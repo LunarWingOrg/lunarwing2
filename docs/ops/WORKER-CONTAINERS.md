@@ -5006,10 +5006,10 @@ push. This records the merge of the off control only; it is not acceptance of
 a bumped worker pin.
 
 **Unchanged guard inputs.** `KIMI_SERVICE_SUBCOMMANDS` still lists the same
-five listener spellings (`kimicode4lunarwing/hooks/headless_command_guard.mjs:4748`)
+five listener spellings (`kimicode4lunarwing/hooks/headless_command_guard.mjs:4750`)
 and the task-env allowlist (`kimicode4lunarwing/scripts/kimi_task_executor.ts:72`)
 still has `2.8.1`'s names scrubbed by default, including
-`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4430-4431` is
+`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4431-4432` is
 unchanged and still matches the read CLI behavior: exit 2 blocks, while a
 hook error or CLI timeout can allow a call.
 
@@ -5100,7 +5100,7 @@ is unchanged from 2.7.2: `export`, `fork`, `provider`, `session`, `acp`,
 `server ensure-daemon`, which spawns or reuses a detached background server and
 bridges stdio to its socket; it is a child of the hidden `server` command, and
 `kimi server` is already denied by `KIMI_SERVICE_SUBCOMMANDS`
-(`hooks/headless_command_guard.mjs:4748`, still `server`, `web`, `rc`,
+(`hooks/headless_command_guard.mjs:4750`, still `server`, `web`, `rc`,
 `remote`, `vis`), so no new spelling is added to the guard and no new surface
 reaches the maintainer. `kill`, `rotate-token` and `install-app` are likewise
 children of `server`/`install-desktop` or local-only. Release notes 2.7.3,
@@ -5153,18 +5153,26 @@ marker never appeared. Hook unit tests pass 147/147 at this revision, and the
 executor suite passes 33/34 with one root-only skip.
 
 **Hook failure and timeout, re-read at 2.8.1.** Unchanged from the sentence at
-`:4430-4431`: `runHook` maps exit 2 to `block`; a hook that cannot start, exits
+`:4431-4432`: `runHook` maps exit 2 to `block`; a hook that cannot start, exits
 with another code, or exceeds its `timeout` (the lane sets 10 s) yields an allow
 result with a logged `hookExecutionError`, and `blockDecision` only blocks on an
 explicit `action: "block"`. The guard's own two-second analysis deadline still
 fits inside that, so the sentence stands.
 
-**Local image.** A Docker-format slim Kimi worker image was built from a `git
-archive` of this branch's head with the 2.8.1 pin and the unmodified base
-digests and Debian snapshot (`20261105T082236Z`), and the shipped image passed
-the builder's test suite and the offline real-CLI gate 7/7. The bump entry's
-revision is the head named in the MR; a protected pipeline on the exact head is
-the remaining gate and is not claimed here.
+**Local image.** A Docker-format slim Kimi worker image was built with
+`podman build --format docker` from a `git archive` of `6bb2c6759` — the
+branch revision that carries the pin, the lock, the executor switch and the
+docs — with the unmodified base digests and Debian snapshot
+(`20261105T082236Z`). All 35 steps ran, the image tagged as
+`localhost/lunarwing-worker-kimi`, and its builder stage passed `npm test` and
+the offline real-CLI gate. Out-of-band checks on the shipped image, all with
+`--network=none` and as UID 10002: `require('/opt/kimi-cli/package.json')`
+reports `2.8.1`, `dist/main.mjs` is root-owned mode 0555 with the feedback
+refusal applied, the installed `/app/scripts/kimi_cli_contract_test.js` passed
+7/7, and the in-image `headless_command_guard_test.js` passed 147/147. The
+commit that adds this entry touches only this document, so the built revision
+is the last code-bearing one. A protected pipeline on the exact head is the
+remaining gate and is not claimed here.
 
 **Record only — no bump.** `git ls-remote https://github.com/nanogpt-community/pebble HEAD`
 returns `2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b`, equal to `PEBBLE_REF`
