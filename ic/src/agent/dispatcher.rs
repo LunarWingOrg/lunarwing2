@@ -3194,21 +3194,23 @@ mod tests {
         profile.assistance.goals = vec![PROFILE_SENTINEL.to_string()];
         workspace
             .write(
-                "PROFILE.md",
+                "context/profile.json",
                 &serde_json::to_string(&profile).expect("serialize profile"),
             )
             .await
-            .expect("write PROFILE.md");
+            .expect("write profile");
 
-        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let agent = make_test_agent_with_workspace(
-            Arc::new(SystemPromptCaptureProvider {
-                prompts: prompts.clone(),
-            }),
-            Arc::new(ToolRegistry::new()),
-            Some(workspace),
-            3,
-        );
+        // Separate agents per turn keep each capture clean: a late
+        // background LLM call from the room turn must not pollute the DM
+        // capture and make the assertions flaky.
+        let make_agent = |prompts: Arc<std::sync::Mutex<Vec<String>>>| {
+            make_test_agent_with_workspace(
+                Arc::new(SystemPromptCaptureProvider { prompts }),
+                Arc::new(ToolRegistry::new()),
+                Some(workspace.clone()),
+                3,
+            )
+        };
 
         async fn run_turn(agent: &Agent, message: IncomingMessage) {
             let session = Arc::new(Mutex::new(Session::new("test-user")));
@@ -3226,6 +3228,8 @@ mod tests {
             .expect("turn must succeed");
         }
 
+        let group_capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let group_agent = make_agent(group_capture.clone());
         let weechat_room = IncomingMessage::new("weechat", "alice", "hello room").with_metadata(
             serde_json::json!({
                 "buffer": "irc.libera.#lunarwing",
@@ -3235,10 +3239,10 @@ mod tests {
                 "chat_type": "group",
             }),
         );
-        run_turn(&agent, weechat_room).await;
+        run_turn(&group_agent, weechat_room).await;
 
         let group_prompts: Vec<String> = {
-            let prompts = prompts.lock().expect("capture lock");
+            let prompts = group_capture.lock().expect("capture lock");
             prompts.clone()
         };
         assert!(!group_prompts.is_empty(), "the turn must reach the LLM");
@@ -3257,8 +3261,8 @@ mod tests {
             );
         }
 
-        prompts.lock().expect("capture lock").clear();
-
+        let dm_capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dm_agent = make_agent(dm_capture.clone());
         let weechat_dm = IncomingMessage::new("weechat", "alice", "hello dm").with_metadata(
             serde_json::json!({
                 "buffer": "irc.libera.alice",
@@ -3268,10 +3272,10 @@ mod tests {
                 "chat_type": "private",
             }),
         );
-        run_turn(&agent, weechat_dm).await;
+        run_turn(&dm_agent, weechat_dm).await;
 
         let dm_prompts: Vec<String> = {
-            let prompts = prompts.lock().expect("capture lock");
+            let prompts = dm_capture.lock().expect("capture lock");
             prompts.clone()
         };
         assert!(!dm_prompts.is_empty(), "the DM turn must reach the LLM");
