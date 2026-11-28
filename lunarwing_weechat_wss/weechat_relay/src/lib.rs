@@ -332,6 +332,11 @@ struct WeechatMessageMetadata {
     nick: String,
     /// Is this a DM or group channel?
     is_dm: bool,
+    /// Conversation shape (`"group"` or `"private"`) for the host's
+    /// `IncomingMessage::is_shared_conversation()` privacy predicates.
+    /// Derived from `is_dm`; absent on legacy metadata.
+    #[serde(default)]
+    chat_type: String,
     /// Versioned sender principal used for pairing and conversation scope.
     #[serde(default)]
     sender_principal: Option<String>,
@@ -341,6 +346,50 @@ struct WeechatMessageMetadata {
     /// IRC case mapping used to normalize the principal.
     #[serde(default)]
     case_mapping: Option<String>,
+}
+
+/// Conversation-shape stamp emitted for a DM buffer.
+const CHAT_TYPE_PRIVATE: &str = "private";
+/// Conversation-shape stamp emitted for a group/channel buffer.
+const CHAT_TYPE_GROUP: &str = "group";
+
+/// Map `is_dm` onto the host-side conversation-shape stamp.
+///
+/// Kept as a single function so the emitted JSON and the host predicate
+/// (`is_shared_conversation()`) can never disagree about which buffers are
+/// shared.
+fn chat_type_for(is_dm: bool) -> &'static str {
+    if is_dm {
+        CHAT_TYPE_PRIVATE
+    } else {
+        CHAT_TYPE_GROUP
+    }
+}
+
+/// Build the metadata stamped onto an emitted inbound message.
+///
+/// Group buffers must stamp `chat_type: "group"` so the host applies its
+/// shared-conversation gates (private-only tools, approval-required tools,
+/// tool-result images) to IRC rooms.
+fn emitted_metadata(
+    buffer_name: &str,
+    network: &str,
+    target: &str,
+    nick: &str,
+    is_dm: bool,
+    identity: &WeechatSenderIdentity,
+) -> WeechatMessageMetadata {
+    WeechatMessageMetadata {
+        buffer: buffer_name.to_string(),
+        network: network.to_string(),
+        target: target.to_string(),
+        nick: nick.to_string(),
+        is_dm,
+        chat_type: chat_type_for(is_dm).to_string(),
+        sender_principal: Some(identity.principal.clone()),
+        account: identity.account.clone(),
+        case_mapping: Some(identity.case_mapping.name().to_string()),
+    }
 }
 
 /// Validated network-qualified target for proactive WeeChat delivery.
@@ -1677,16 +1726,7 @@ fn handle_inbound_line(buffer_name: &str, line: &LineInfo) {
     }
 
     // Emit to agent
-    let metadata = WeechatMessageMetadata {
-        buffer: buffer_name.to_string(),
-        network: network.to_string(),
-        target: target.clone(),
-        nick: nick.to_string(),
-        is_dm,
-        sender_principal: Some(identity.principal.clone()),
-        account: identity.account.clone(),
-        case_mapping: Some(identity.case_mapping.name().to_string()),
-    };
+    let metadata = emitted_metadata(buffer_name, network, &target, nick, is_dm, &identity);
 
     let metadata_json = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string());
 
@@ -2377,6 +2417,7 @@ mod tests {
             target: "#lunarwing".to_string(),
             nick: "alice".to_string(),
             is_dm: false,
+            chat_type: CHAT_TYPE_GROUP.to_string(),
             sender_principal: Some("nick:libera:alice".to_string()),
             account: None,
             case_mapping: Some("rfc1459".to_string()),
@@ -2390,6 +2431,39 @@ mod tests {
         assert_eq!(decoded.target, "#lunarwing");
         assert_eq!(decoded.nick, "alice");
         assert!(!decoded.is_dm);
+    }
+
+    #[test]
+    fn emitted_metadata_stamps_chat_type_for_group_and_dm() {
+        let identity = WeechatSenderIdentity {
+            principal: "nick:libera:alice".to_string(),
+            account: None,
+            case_mapping: IrcCaseMapping::Rfc1459,
+        };
+
+        let group = emitted_metadata(
+            "irc.libera.#lunarwing",
+            "libera",
+            "#lunarwing",
+            "alice",
+            false,
+            &identity,
+        );
+        assert_eq!(group.chat_type, "group");
+        let group_json = serde_json::to_value(&group).expect("metadata should serialize");
+        assert_eq!(group_json["chat_type"], "group");
+
+        let dm = emitted_metadata(
+            "irc.libera.alice",
+            "libera",
+            "alice",
+            "alice",
+            true,
+            &identity,
+        );
+        assert_eq!(dm.chat_type, "private");
+        let dm_json = serde_json::to_value(&dm).expect("metadata should serialize");
+        assert_eq!(dm_json["chat_type"], "private");
     }
 
     #[test]
@@ -3269,5 +3343,9 @@ mod tests {
         assert!(metadata.sender_principal.is_none());
         assert!(metadata.account.is_none());
         assert!(metadata.case_mapping.is_none());
+        assert!(
+            metadata.chat_type.is_empty(),
+            "legacy metadata has no chat_type stamp"
+        );
     }
 }
