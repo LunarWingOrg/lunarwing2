@@ -100,7 +100,9 @@ configuration is never overwritten.
      `poll_buffer` also pre-filters the same tags. See §5.
    - parse `irc.<net>.<target>` → `network_allowed` (allowlist; empty/`all`/`*` = all) →
      exclude-networks → non-empty text → **DM vs group** (`is_dm` = target not starting with
-     `#`/`&`/`!`) → `dm_policy`/`group_policy` + `allow_from` / pairing store.
+     an RFC 2811 channel prefix: `#`, `&`, `!`, or `+`) → `dm_policy`/`group_policy` +
+     `allow_from` / pairing store. The relay uses this fixed prefix list and has no
+     per-network `CHANTYPES` data.
 5. Survivors are emitted via `channel_host::emit_message`; the host (`wrapper.rs`) dispatches
    them to the agent. `on_poll completed … emitted_count=N` is logged.
 

@@ -1504,9 +1504,9 @@ fn network_allowed(networks: &[String], network: &str) -> bool {
 }
 
 /// Whether an IRC `target` (the part after `irc.<network>.`) is a DM/query
-/// rather than a channel — i.e. it does not start with a channel sigil.
+/// rather than a channel, based on the RFC 2811 channel prefixes.
 fn is_dm_target(target: &str) -> bool {
-    !target.starts_with('#') && !target.starts_with('&') && !target.starts_with('!')
+    !target.starts_with(['#', '&', '!', '+'])
 }
 
 /// Whether a buffer `full_name` (`irc.<network>.<target>`) is a DM/query buffer.
@@ -2441,17 +2441,20 @@ mod tests {
             case_mapping: IrcCaseMapping::Rfc1459,
         };
 
-        let group = emitted_metadata(
-            "irc.libera.#lunarwing",
-            "libera",
-            "#lunarwing",
-            "alice",
-            false,
-            &identity,
-        );
-        assert_eq!(group.chat_type, "group");
-        let group_json = serde_json::to_value(&group).expect("metadata should serialize");
-        assert_eq!(group_json["chat_type"], "group");
+        for target in ["#lunarwing", "+modeless"] {
+            let buffer = format!("irc.libera.{target}");
+            let group = emitted_metadata(
+                &buffer,
+                "libera",
+                target,
+                "alice",
+                is_dm_target(target),
+                &identity,
+            );
+            assert_eq!(group.chat_type, "group", "{buffer}");
+            let group_json = serde_json::to_value(&group).expect("metadata should serialize");
+            assert_eq!(group_json["chat_type"], "group", "{buffer}");
+        }
 
         let dm = emitted_metadata(
             "irc.libera.alice",
@@ -2820,6 +2823,7 @@ mod tests {
         assert!(!is_dm_buffer("irc.libera.#chan"));
         assert!(!is_dm_buffer("irc.libera.&local"));
         assert!(!is_dm_buffer("irc.libera.!chan"));
+        assert!(!is_dm_buffer("irc.libera.+modeless"));
         // Non-IRC / malformed → false (conservative).
         assert!(!is_dm_buffer("core.weechat"));
         assert!(!is_dm_buffer("irc.libera"));
