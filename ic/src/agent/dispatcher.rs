@@ -3091,10 +3091,12 @@ mod tests {
     }
 
     /// Records the system prompts the dispatcher sends to the LLM.
+    #[cfg(feature = "libsql")]
     struct SystemPromptCaptureProvider {
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
+    #[cfg(feature = "libsql")]
     impl SystemPromptCaptureProvider {
         fn record(&self, messages: &[crate::llm::ChatMessage]) {
             let mut prompts = self.prompts.lock().expect("capture lock");
@@ -3107,6 +3109,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "libsql")]
     #[async_trait]
     impl LlmProvider for SystemPromptCaptureProvider {
         fn model_name(&self) -> &str {
