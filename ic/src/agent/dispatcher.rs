@@ -3387,8 +3387,41 @@ mod tests {
         }
     }
 
-    /// Calls `desktop_control` once, then answers; records every request.
+    /// Tool that always requires approval, like `shell`.
+    struct ApprovalRequiredFixtureTool;
+
+    #[async_trait]
+    impl crate::tools::Tool for ApprovalRequiredFixtureTool {
+        fn name(&self) -> &str {
+            "shell"
+        }
+        fn description(&self) -> &str {
+            "Runs a shell command"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn requires_approval(
+            &self,
+            _params: &serde_json::Value,
+        ) -> crate::tools::ApprovalRequirement {
+            crate::tools::ApprovalRequirement::UnlessAutoApproved
+        }
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &crate::context::JobContext,
+        ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            Ok(crate::tools::ToolOutput::text(
+                "command output",
+                Duration::ZERO,
+            ))
+        }
+    }
+
+    /// Calls one fixture tool once, then answers; records every request.
     struct PrivateOnlyLoopProvider {
+        tool_name: &'static str,
         requests: std::sync::Mutex<Vec<Vec<crate::llm::ChatMessage>>>,
     }
 
@@ -3430,7 +3463,7 @@ mod tests {
             let tool_calls = if call_idx == 0 {
                 vec![ToolCall {
                     id: crate::llm::generate_tool_call_id(0, 0),
-                    name: "desktop_control".to_string(),
+                    name: self.tool_name.to_string(),
                     arguments: serde_json::json!({}),
                     reasoning: None,
                 }]
@@ -3635,6 +3668,7 @@ mod tests {
         use crate::llm::Role;
 
         let group_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "desktop_control",
             requests: std::sync::Mutex::new(Vec::new()),
         });
         let group_tools = Arc::new(ToolRegistry::new());
@@ -3659,6 +3693,7 @@ mod tests {
         }
 
         let dm_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "desktop_control",
             requests: std::sync::Mutex::new(Vec::new()),
         });
         let dm_tools = Arc::new(ToolRegistry::new());
@@ -3676,6 +3711,63 @@ mod tests {
             assert!(
                 ran.content.contains("desktop ready"),
                 "private-only tool must run in a WeeChat DM: {}",
+                ran.content
+            );
+        }
+    }
+
+    /// WI#933: approval-requiring tools are auto-denied in a WeeChat IRC room
+    /// rather than parking the thread on a prompt everyone in the room sees.
+    #[tokio::test]
+    async fn approval_requiring_tools_are_denied_in_weechat_group_buffers_but_allowed_in_dms() {
+        use crate::llm::Role;
+
+        let group_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "shell",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let group_tools = Arc::new(ToolRegistry::new());
+        group_tools.register_sync(Arc::new(ApprovalRequiredFixtureTool));
+        run_loop_turn(weechat_message(false), group_provider.clone(), group_tools).await;
+        {
+            let group = group_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(group.len(), 2, "tool turn + answer turn");
+            let denied = group[1]
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(
+                denied
+                    .content
+                    .contains("requires approval and cannot run in shared"),
+                "approval-requiring tool must be auto-denied in a WeeChat room: {}",
+                denied.content
+            );
+            assert!(!denied.content.contains("command output"));
+        }
+
+        let dm_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "shell",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let dm_tools = Arc::new(ToolRegistry::new());
+        dm_tools.register_sync(Arc::new(ApprovalRequiredFixtureTool));
+        run_loop_turn(weechat_message(true), dm_provider.clone(), dm_tools).await;
+        {
+            let dm = dm_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ran = dm[1]
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(
+                ran.content.contains("command output"),
+                "approval-requiring tool must run in a WeeChat DM: {}",
                 ran.content
             );
         }
