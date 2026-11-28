@@ -1,9 +1,7 @@
 # Release Notes
 
-The current release-notes draft is
-[v2.2.1.0 — Shinobi (忍び)](../../RELEASE-v2.2.1.0.md). It lives at the
-repository root until the release; the maintainer moves it here at the tag,
-as was done for v2.2.0.0.
+The v2.2.3.0 release-notes draft is pending. Drafts live at the repository
+root until the maintainer moves them here when tagging the release.
 
 ## Released versions
 
@@ -14,6 +12,8 @@ are historical snapshots, not the current backlog.
 
 | Release | Codename | Date | Notes |
 |---------|----------|------|-------|
+| [v2.2.2.0](RELEASE-v2.2.2.0.md) | Kuran (クラン) | 2026-11-27 | Shell capability manifests, credential-free Git grants, worker container refresh on upgrade, adaptive detached-turn budgets |
+| [v2.2.1.0](RELEASE-v2.2.1.0.md) | Shinobi (忍び) | 2026-11-20 | Crate and security advisory refresh, SELinux sandbox relay labeling, Docker tunnel test coverage |
 | [v2.2.0.0](RELEASE-v2.2.0.0.md) | Shinkai (深海) | 2026-11-18 | LunarDepth worker lane, kernel-enforced sandbox egress, opt-in tunnel networking, RSA removal, image-aware tenant upgrades, PostgreSQL 16.16 security refresh |
 | [v2.1.8.0](RELEASE-v2.1.8.0.md) | Umioto (海音) | 2026-11-06 | Wingtip, Engine V2 recovery, silent-reply guards, tenant upgrade hardening, dependency and worker refresh |
 | [v2.1.7.0](RELEASE-v2.1.7.0.md) | Shiranui (不知火) | 2026-10-30 | External-worker isolation, Engine V2 ownership, tenant lifecycle hardening, dependency security refresh |

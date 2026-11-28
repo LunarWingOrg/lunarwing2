@@ -32,7 +32,7 @@ When in doubt about where a change belongs, read [`AGENTS.md`](../../AGENTS.md) 
 
 - The v2.2.2.0 release is the starting point for this cycle. Its release
   notes cover the shell capability manifest, scoped Git grants, and worker
-  readiness. [v2.2.2.0 release notes](../../RELEASE-v2.2.2.0.md)
+  readiness. [v2.2.2.0 release notes](../releases/RELEASE-v2.2.2.0.md)
 - The v2.2.0.0 pre-release checklist (`docs/ops/AGENT_GOALS_2.2.0.0.md`) was the
   authoritative freeze list until it was retired on 2026-11-16; it is kept as
   history. `ic/Cargo.toml` declares daemon package version `2.2.3` for
