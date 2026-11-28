@@ -2499,9 +2499,8 @@ impl Workspace {
         // Add today's memory context (last 2 days of daily logs). Dailies are
         // LLM-appended private notes and a prompt-write surface (see
         // `is_daily_log_file`), so they follow MEMORY.md: direct/main sessions
-        // only, never group chats where other participants read the prompt's
-        // effects (WI#941). Gating here also avoids creating empty day files
-        // in the owner's scope on every room turn.
+        // only, never group chats. Gating here also avoids creating empty day
+        // files in the owner's scope on every room turn (WI#941).
         if !is_group_chat {
             let today = match tz {
                 Some(t) => crate::timezone::today_in_tz(t),
