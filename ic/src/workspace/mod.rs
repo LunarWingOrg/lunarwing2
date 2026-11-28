@@ -3969,6 +3969,51 @@ mod runtime_index_tests {
     }
 
     #[tokio::test]
+    async fn group_chat_prompt_excludes_private_memory_and_daily_logs() {
+        let (workspace, _temp_dir) = create_test_workspace().await;
+        workspace
+            .write("AGENTS.md", "identity marker")
+            .await
+            .expect("write AGENTS.md");
+        workspace
+            .write("MEMORY.md", "memory marker")
+            .await
+            .expect("write MEMORY.md");
+        let today = Utc::now().date_naive();
+        workspace
+            .write(&format!("daily/{today}.md"), "daily marker")
+            .await
+            .expect("write daily log");
+
+        let direct = workspace
+            .system_prompt_for_context(false)
+            .await
+            .expect("direct prompt");
+        assert!(direct.contains("identity marker"));
+        assert!(direct.contains("## Long-Term Memory"));
+        assert!(direct.contains("daily marker"));
+        assert!(direct.contains("## Today's Notes"));
+
+        for group in [
+            workspace
+                .system_prompt_for_context(true)
+                .await
+                .expect("group prompt"),
+            workspace
+                .system_prompt_for_context_tz(true, chrono_tz::UTC)
+                .await
+                .expect("group prompt with timezone"),
+        ] {
+            assert!(group.contains("identity marker"));
+            assert!(!group.contains("## Long-Term Memory"));
+            assert!(!group.contains("memory marker"));
+            assert!(!group.contains("daily marker"));
+            assert!(!group.contains("## Today's Notes"));
+            assert!(!group.contains("## Yesterday's Notes"));
+        }
+    }
+
+    #[tokio::test]
     async fn every_write_lane_rejects_control_bearing_paths_without_persisting() {
         fn assert_invalid_path<T>(result: Result<T, WorkspaceError>) {
             assert!(matches!(result, Err(WorkspaceError::InvalidPath { .. })));
