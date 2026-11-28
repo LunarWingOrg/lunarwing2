@@ -332,6 +332,12 @@ struct WeechatMessageMetadata {
     nick: String,
     /// Is this a DM or group channel?
     is_dm: bool,
+    /// Group-ness for the host's shared-conversation predicate (WI#939).
+    ///
+    /// The host cannot infer rooms from the channel name ("weechat"), so the
+    /// guest publishes it explicitly. Defaults to private on older metadata.
+    #[serde(default = "default_chat_type")]
+    chat_type: String,
     /// Versioned sender principal used for pairing and conversation scope.
     #[serde(default)]
     sender_principal: Option<String>,
@@ -341,6 +347,15 @@ struct WeechatMessageMetadata {
     /// IRC case mapping used to normalize the principal.
     #[serde(default)]
     case_mapping: Option<String>,
+}
+
+/// `chat_type` stamped from the buffer's `is_dm` flag.
+fn chat_type_for(is_dm: bool) -> String {
+    if is_dm { "private" } else { "group" }.to_string()
+}
+
+fn default_chat_type() -> String {
+    "private".to_string()
 }
 
 /// Validated network-qualified target for proactive WeeChat delivery.
@@ -1683,6 +1698,7 @@ fn handle_inbound_line(buffer_name: &str, line: &LineInfo) {
         target: target.clone(),
         nick: nick.to_string(),
         is_dm,
+        chat_type: chat_type_for(is_dm),
         sender_principal: Some(identity.principal.clone()),
         account: identity.account.clone(),
         case_mapping: Some(identity.case_mapping.name().to_string()),
@@ -2377,6 +2393,7 @@ mod tests {
             target: "#lunarwing".to_string(),
             nick: "alice".to_string(),
             is_dm: false,
+            chat_type: chat_type_for(false),
             sender_principal: Some("nick:libera:alice".to_string()),
             account: None,
             case_mapping: Some("rfc1459".to_string()),
@@ -2390,6 +2407,24 @@ mod tests {
         assert_eq!(decoded.target, "#lunarwing");
         assert_eq!(decoded.nick, "alice");
         assert!(!decoded.is_dm);
+        assert_eq!(decoded.chat_type, "group");
+    }
+
+    /// The host's shared-conversation predicate reads `chat_type`; the guest
+    /// must publish it from `is_dm` or every IRC room looks private and
+    /// MEMORY.md/PROFILE leak into the room (WI#939).
+    #[test]
+    fn test_emitted_chat_type_matches_is_dm() {
+        assert_eq!(chat_type_for(false), "group");
+        assert_eq!(chat_type_for(true), "private");
+
+        // Metadata emitted before this field existed must decode as private,
+        // never as group.
+        let legacy: WeechatMessageMetadata = serde_json::from_str(
+            r##"{"buffer":"irc.libera.#lunarwing","network":"libera","target":"#lunarwing","nick":"alice","is_dm":false}"##,
+        )
+        .expect("legacy metadata should deserialize");
+        assert_eq!(legacy.chat_type, "private");
     }
 
     #[test]
