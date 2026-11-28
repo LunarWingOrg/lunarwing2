@@ -104,6 +104,14 @@ configuration is never overwritten.
 5. Survivors are emitted via `channel_host::emit_message`; the host (`wrapper.rs`) dispatches
    them to the agent. `on_poll completed … emitted_count=N` is logged.
 
+   The emitted `metadata_json` carries the routing fields (`buffer`/`network`/`target`/`nick`),
+   `is_dm`, the sender identity fields, and — since WI#933 — `chat_type` (`"group"` for IRC
+   channels, `"private"` for query buffers), derived from the same `is_dm` value used to key the
+   `weechat:dm:v2:*` / `weechat:group:*` thread id. The host's
+   `IncomingMessage::is_shared_conversation()` reads `chat_type`, so private-only tools,
+   approval-required tools, and tool-result images are all gated in IRC rooms. Legacy metadata
+   without `chat_type` still deserializes (the field defaults to empty).
+
 ### Outbound (agent → IRC)
 
 `on_respond` parses the reply's `metadata_json` (buffer/network/target/nick), sanitizes the text
