@@ -3032,28 +3032,26 @@ mod tests {
         use crate::channels::IncomingMessage;
 
         // A WeeChat IRC room stamps chat_type=group and must auto-deny.
-        let weechat_room = IncomingMessage::new("weechat", "u1", "hello").with_metadata(
-            serde_json::json!({
+        let weechat_room =
+            IncomingMessage::new("weechat", "u1", "hello").with_metadata(serde_json::json!({
                 "buffer": "irc.libera.#lunarwing",
                 "target": "#lunarwing",
                 "is_dm": false,
                 "chat_type": "group",
-            }),
-        );
+            }));
         assert!(
             weechat_room.is_shared_conversation(),
             "WeeChat rooms must auto-deny"
         );
 
         // A WeeChat DM is private and must NOT auto-deny.
-        let weechat_dm = IncomingMessage::new("weechat", "u1", "hello").with_metadata(
-            serde_json::json!({
+        let weechat_dm =
+            IncomingMessage::new("weechat", "u1", "hello").with_metadata(serde_json::json!({
                 "buffer": "irc.libera.alice",
                 "target": "alice",
                 "is_dm": true,
                 "chat_type": "private",
-            }),
-        );
+            }));
         assert!(
             !weechat_dm.is_shared_conversation(),
             "WeeChat DMs must not auto-deny"
@@ -3189,9 +3187,14 @@ mod tests {
             .write("MEMORY.md", MEMORY_SENTINEL)
             .await
             .expect("write MEMORY.md");
-        let mut profile = crate::profile::PsychographicProfile::default();
-        profile.confidence = 0.9;
-        profile.assistance.goals = vec![PROFILE_SENTINEL.to_string()];
+        let profile = crate::profile::PsychographicProfile {
+            confidence: 0.9,
+            assistance: crate::profile::AssistancePreferences {
+                goals: vec![PROFILE_SENTINEL.to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         workspace
             .write(
                 "context/profile.json",
@@ -3263,15 +3266,14 @@ mod tests {
 
         let dm_capture = Arc::new(std::sync::Mutex::new(Vec::new()));
         let dm_agent = make_agent(dm_capture.clone());
-        let weechat_dm = IncomingMessage::new("weechat", "alice", "hello dm").with_metadata(
-            serde_json::json!({
+        let weechat_dm =
+            IncomingMessage::new("weechat", "alice", "hello dm").with_metadata(serde_json::json!({
                 "buffer": "irc.libera.alice",
                 "network": "libera",
                 "target": "alice",
                 "is_dm": true,
                 "chat_type": "private",
-            }),
-        );
+            }));
         run_turn(&dm_agent, weechat_dm).await;
 
         let dm_prompts: Vec<String> = {

@@ -171,7 +171,10 @@ impl IncomingMessage {
     /// conversation. Channels must publish the fact explicitly instead of
     /// relying on their channel name (WI#939).
     pub fn is_shared_conversation(&self) -> bool {
-        let chat_type = self.metadata.get("chat_type").and_then(|value| value.as_str());
+        let chat_type = self
+            .metadata
+            .get("chat_type")
+            .and_then(|value| value.as_str());
         matches!(chat_type, Some("group" | "channel" | "supergroup"))
             || self
                 .metadata
@@ -777,24 +780,22 @@ mod tests {
             .with_metadata(serde_json::json!({"chat_type": "group"}));
         // WeeChat stamps chat_type from its per-buffer is_dm (WI#939); without
         // it every IRC room looked private and leaked MEMORY.md/PROFILE.
-        let weechat_room = IncomingMessage::new("weechat", "alice", "hello").with_metadata(
-            serde_json::json!({
+        let weechat_room =
+            IncomingMessage::new("weechat", "alice", "hello").with_metadata(serde_json::json!({
                 "buffer": "irc.libera.#lunarwing",
                 "network": "libera",
                 "target": "#lunarwing",
                 "is_dm": false,
                 "chat_type": "group",
-            }),
-        );
-        let weechat_dm = IncomingMessage::new("weechat", "alice", "hello").with_metadata(
-            serde_json::json!({
+            }));
+        let weechat_dm =
+            IncomingMessage::new("weechat", "alice", "hello").with_metadata(serde_json::json!({
                 "buffer": "irc.libera.alice",
                 "network": "libera",
                 "target": "alice",
                 "is_dm": true,
                 "chat_type": "private",
-            }),
-        );
+            }));
         let telegram_supergroup = IncomingMessage::new("telegram", "room", "hello")
             .with_metadata(serde_json::json!({"chat_type": "supergroup"}));
         // A channel-name suffix is not a group signal: the old `-relay` arm
