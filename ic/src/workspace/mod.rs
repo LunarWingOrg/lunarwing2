@@ -2390,7 +2390,9 @@ impl Workspace {
 
     /// Build the system prompt with timezone-aware daily log dates.
     ///
-    /// Uses the given timezone to determine "today" and "yesterday" for daily log injection.
+    /// Uses the given timezone to determine "today" and "yesterday" for daily
+    /// log injection. Daily logs are injected only when `is_group_chat` is
+    /// false, matching MEMORY.md (WI#941).
     pub async fn system_prompt_for_context_tz(
         &self,
         is_group_chat: bool,
@@ -2402,8 +2404,9 @@ impl Workspace {
 
     /// Build the system prompt, optionally excluding personal memory.
     ///
-    /// When `is_group_chat` is true, MEMORY.md is excluded to prevent
-    /// leaking personal context into group conversations.
+    /// When `is_group_chat` is true, MEMORY.md and the last two daily logs are
+    /// excluded, along with profile/onboarding data, to prevent leaking
+    /// personal context into group conversations.
     pub async fn system_prompt_for_context(
         &self,
         is_group_chat: bool,
@@ -2493,23 +2496,30 @@ impl Workspace {
             parts.push(format!("## Long-Term Memory\n\n{}", doc.content));
         }
 
-        // Add today's memory context (last 2 days of daily logs)
-        let today = match tz {
-            Some(t) => crate::timezone::today_in_tz(t),
-            None => Utc::now().date_naive(),
-        };
-        let yesterday = today.pred_opt().unwrap_or(today);
+        // Add today's memory context (last 2 days of daily logs). Dailies are
+        // LLM-appended private notes and a prompt-write surface (see
+        // `is_daily_log_file`), so they follow MEMORY.md: direct/main sessions
+        // only, never group chats where other participants read the prompt's
+        // effects (WI#941). Gating here also avoids creating empty day files
+        // in the owner's scope on every room turn.
+        if !is_group_chat {
+            let today = match tz {
+                Some(t) => crate::timezone::today_in_tz(t),
+                None => Utc::now().date_naive(),
+            };
+            let yesterday = today.pred_opt().unwrap_or(today);
 
-        for date in [today, yesterday] {
-            if let Ok(doc) = self.daily_log(date).await
-                && !doc.content.is_empty()
-            {
-                let header = if date == today {
-                    "## Today's Notes"
-                } else {
-                    "## Yesterday's Notes"
-                };
-                parts.push(format!("{}\n\n{}", header, doc.content));
+            for date in [today, yesterday] {
+                if let Ok(doc) = self.daily_log(date).await
+                    && !doc.content.is_empty()
+                {
+                    let header = if date == today {
+                        "## Today's Notes"
+                    } else {
+                        "## Yesterday's Notes"
+                    };
+                    parts.push(format!("{}\n\n{}", header, doc.content));
+                }
             }
         }
 
