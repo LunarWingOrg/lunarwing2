@@ -163,22 +163,21 @@ impl IncomingMessage {
 
     /// Whether this message belongs to a room/group where multiple actors can
     /// share one conversation scope.
+    ///
+    /// This is the single source of truth for group-ness. Prompt building
+    /// (MEMORY.md/PROFILE injection), lorebook gating, approval and image
+    /// forwarding, and the tool exposure gates in both engines read it, so a
+    /// channel that does not stamp `chat_type` is treated as a private
+    /// conversation. Channels must publish the fact explicitly instead of
+    /// relying on their channel name (WI#939).
     pub fn is_shared_conversation(&self) -> bool {
-        self.metadata
-            .get("chat_type")
-            .and_then(|value| value.as_str())
-            == Some("group")
+        let chat_type = self.metadata.get("chat_type").and_then(|value| value.as_str());
+        matches!(chat_type, Some("group" | "channel" | "supergroup"))
             || self
                 .metadata
                 .get("xmpp_type")
                 .and_then(|value| value.as_str())
                 == Some("groupchat")
-            || (self.channel.ends_with("-relay")
-                && self
-                    .metadata
-                    .get("event_type")
-                    .and_then(|value| value.as_str())
-                    != Some("direct_message"))
     }
 
     /// Set user name.
@@ -776,17 +775,42 @@ mod tests {
             .with_metadata(serde_json::json!({"xmpp_type": "groupchat"}));
         let signal_group = IncomingMessage::new("signal", "group", "hello")
             .with_metadata(serde_json::json!({"chat_type": "group"}));
-        let relay_room = IncomingMessage::new("darkirc-relay", "room", "hello")
+        // WeeChat stamps chat_type from its per-buffer is_dm (WI#939); without
+        // it every IRC room looked private and leaked MEMORY.md/PROFILE.
+        let weechat_room = IncomingMessage::new("weechat", "alice", "hello").with_metadata(
+            serde_json::json!({
+                "buffer": "irc.libera.#lunarwing",
+                "network": "libera",
+                "target": "#lunarwing",
+                "is_dm": false,
+                "chat_type": "group",
+            }),
+        );
+        let weechat_dm = IncomingMessage::new("weechat", "alice", "hello").with_metadata(
+            serde_json::json!({
+                "buffer": "irc.libera.alice",
+                "network": "libera",
+                "target": "alice",
+                "is_dm": true,
+                "chat_type": "private",
+            }),
+        );
+        let telegram_supergroup = IncomingMessage::new("telegram", "room", "hello")
+            .with_metadata(serde_json::json!({"chat_type": "supergroup"}));
+        // A channel-name suffix is not a group signal: the old `-relay` arm
+        // matched no production channel and let unstamped relays inherit
+        // group-only gates.
+        let unstamped_relay = IncomingMessage::new("darkirc-relay", "room", "hello")
             .with_metadata(serde_json::json!({"event_type": "channel_message"}));
-        let relay_dm = IncomingMessage::new("darkirc-relay", "alice", "hello")
-            .with_metadata(serde_json::json!({"event_type": "direct_message"}));
         let xmpp_dm = IncomingMessage::new("xmpp", "alice@example", "hello")
             .with_metadata(serde_json::json!({"chat_type": "private", "xmpp_type": "chat"}));
 
         assert!(xmpp_room.is_shared_conversation());
         assert!(signal_group.is_shared_conversation());
-        assert!(relay_room.is_shared_conversation());
-        assert!(!relay_dm.is_shared_conversation());
+        assert!(weechat_room.is_shared_conversation());
+        assert!(telegram_supergroup.is_shared_conversation());
+        assert!(!weechat_dm.is_shared_conversation());
+        assert!(!unstamped_relay.is_shared_conversation());
         assert!(!xmpp_dm.is_shared_conversation());
     }
 
