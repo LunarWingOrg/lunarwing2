@@ -5179,6 +5179,13 @@ commit that adds this entry touches only this document, so the built revision
 is the last code-bearing one. A protected pipeline on the exact head is the
 remaining gate and is not claimed here.
 
+**No opencode2 pin moved, so `console_policy_eval.py` has no candidate.** The
+wrapper's forced `OPENCODE_FLAGS=-console_watches,-mcp_events,-artifacts`
+(`opencode2.4lunarwing/scripts/opencode-exposure-guard.sh:181`) and the
+v2.3.2 anchors are unchanged by this branch; `v2.4.2` is WI#947, and its
+removed `mcp_events` gate plus the changed flag registry are that item's work,
+not a side effect of this one.
+
 **Record only — no bump.** `git ls-remote https://github.com/nanogpt-community/pebble HEAD`
 returns `2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b`, equal to `PEBBLE_REF`
 (`pebble4lunarwing/Dockerfile:1`) and to the repository the image fetches
