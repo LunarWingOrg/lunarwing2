@@ -4744,7 +4744,9 @@ function* listenerSegments(text) {
 // Control relay. `vis` binds the session visualizer's HTTP port; `rc` (alias
 // `remote`) runs the local server through Remote Control. Re-read
 // `kimi --help` against this set at every bump: a new subcommand is not
-// covered until it is named here.
+// covered until it is named here. Re-read at 2.8.1 for WI#916: the public
+// subcommand list is unchanged, and 2.8.1's hidden `server ensure-daemon`
+// (detached-server spawn) sits behind `server`, which is already denied.
 const KIMI_SERVICE_SUBCOMMANDS = new Set(["server", "web", "rc", "remote", "vis"]);
 
 // bash glues shell punctuation to a command word: `(kimi`, `$(kimi`,
@@ -4774,10 +4776,11 @@ function* substitutionBodies(text) {
   }
 }
 
-// `kimi --help` at the pinned CLI version (2.7.2, WI#845). A value-taking
-// option consumes the next word, so the subcommand is the first word that is
-// neither an option nor consumed by one. `-S`/`--session` takes an optional
-// id; consuming it as a value matches what the CLI does with a following word.
+// `kimi --help` at the pinned CLI version (re-read at 2.8.1 for WI#916: the
+// table is unchanged from 2.7.2, WI#845). A value-taking option consumes the
+// next word, so the subcommand is the first word that is neither an option nor
+// consumed by one. `-S`/`--session` takes an optional id; consuming it as a
+// value matches what the CLI does with a following word.
 const KIMI_VALUE_OPTIONS = new Set([
   "-S", "--session", "-m", "--model", "-p", "--prompt", "--output-format",
   "--skills-dir", "--agent", "--agent-file", "--add-dir",
