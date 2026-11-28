@@ -70,12 +70,10 @@ impl Agent {
         thread_id: Uuid,
         initial_messages: Vec<ChatMessage>,
     ) -> Result<AgenticLoopResult, Error> {
-        // Detect group chat from channel metadata (needed before loading system prompt)
-        let is_group_chat = message
-            .metadata
-            .get("chat_type")
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t == "group" || t == "channel" || t == "supergroup");
+        // Detect group chat through the shared predicate so prompt building,
+        // lorebook gating and tool gating all agree (WI#939). A channel that
+        // does not stamp chat_type is private, never implicitly grouped.
+        let is_group_chat = message.is_shared_conversation();
 
         // Load workspace system prompt (identity files: AGENTS.md, SOUL.md, etc.)
         // In group chats, MEMORY.md is excluded to prevent leaking personal context.
@@ -2622,6 +2620,17 @@ mod tests {
         tools: Arc<ToolRegistry>,
         max_tool_iterations: usize,
     ) -> Agent {
+        make_test_agent_with_workspace(llm, tools, None, max_tool_iterations)
+    }
+
+    /// Helper variant that attaches a workspace so system-prompt assembly
+    /// (MEMORY.md / PROFILE gating) runs end to end.
+    fn make_test_agent_with_workspace(
+        llm: Arc<dyn LlmProvider>,
+        tools: Arc<ToolRegistry>,
+        workspace: Option<Arc<crate::workspace::Workspace>>,
+        max_tool_iterations: usize,
+    ) -> Agent {
         let deps = AgentDeps {
             owner_id: "default".to_string(),
             vision_service_url: None,
@@ -2635,7 +2644,7 @@ mod tests {
                 injection_check_enabled: false,
             })),
             tools,
-            workspace: None,
+            workspace,
             extension_manager: None,
             skill_registry: None,
             skill_catalog: None,
@@ -3016,34 +3025,47 @@ mod tests {
         assert_eq!(image.path.as_deref(), Some("image.png"));
     }
 
-    /// Test the relay channel auto-deny decision logic:
-    /// approval-requiring tools in non-DM relay channels must be rejected.
+    /// Test the shared-conversation auto-deny decision logic:
+    /// approval-requiring tools in group conversations must be rejected.
     #[test]
     fn test_relay_non_dm_auto_deny_decision() {
         use crate::channels::IncomingMessage;
 
-        // Case 1: relay channel + non-DM → should auto-deny
-        let msg = IncomingMessage::new("xmpp-relay", "u1", "hello")
-            .with_metadata(serde_json::json!({ "event_type": "message" }));
+        // A WeeChat IRC room stamps chat_type=group and must auto-deny.
+        let weechat_room = IncomingMessage::new("weechat", "u1", "hello").with_metadata(
+            serde_json::json!({
+                "buffer": "irc.libera.#lunarwing",
+                "target": "#lunarwing",
+                "is_dm": false,
+                "chat_type": "group",
+            }),
+        );
         assert!(
-            msg.is_shared_conversation(),
-            "Should auto-deny in relay non-DM"
+            weechat_room.is_shared_conversation(),
+            "WeeChat rooms must auto-deny"
         );
 
-        // Case 2: relay channel + DM → should NOT auto-deny
-        let msg_dm = IncomingMessage::new("xmpp-relay", "u1", "hello")
-            .with_metadata(serde_json::json!({ "event_type": "direct_message" }));
+        // A WeeChat DM is private and must NOT auto-deny.
+        let weechat_dm = IncomingMessage::new("weechat", "u1", "hello").with_metadata(
+            serde_json::json!({
+                "buffer": "irc.libera.alice",
+                "target": "alice",
+                "is_dm": true,
+                "chat_type": "private",
+            }),
+        );
         assert!(
-            !msg_dm.is_shared_conversation(),
-            "Should NOT auto-deny in relay DM"
+            !weechat_dm.is_shared_conversation(),
+            "WeeChat DMs must not auto-deny"
         );
 
-        // Case 3: non-relay channel → should NOT auto-deny
-        let msg_web = IncomingMessage::new("web", "u1", "hello")
+        // The old `-relay` name suffix is no longer a group signal: an
+        // unstamped channel is treated as private (WI#939).
+        let unstamped_relay = IncomingMessage::new("darkirc-relay", "u1", "hello")
             .with_metadata(serde_json::json!({ "event_type": "message" }));
         assert!(
-            !msg_web.is_shared_conversation(),
-            "Non-relay channel should not trigger auto-deny"
+            !unstamped_relay.is_shared_conversation(),
+            "A channel name suffix must not imply a group conversation"
         );
 
         let xmpp_room = IncomingMessage::new("xmpp", "room@example", "hello")
@@ -3066,6 +3088,204 @@ mod tests {
         assert!(result_msg.contains("shell"));
         assert!(result_msg.contains("approval"));
         assert!(result_msg.contains("DM"));
+    }
+
+    /// Records the system prompts the dispatcher sends to the LLM.
+    struct SystemPromptCaptureProvider {
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl SystemPromptCaptureProvider {
+        fn record(&self, messages: &[crate::llm::ChatMessage]) {
+            let mut prompts = self.prompts.lock().expect("capture lock");
+            prompts.extend(
+                messages
+                    .iter()
+                    .filter(|message| message.role == crate::llm::Role::System)
+                    .map(|message| message.content.clone()),
+            );
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for SystemPromptCaptureProvider {
+        fn model_name(&self) -> &str {
+            "system-prompt-capture"
+        }
+
+        fn cost_per_token(&self) -> (Decimal, Decimal) {
+            (Decimal::ZERO, Decimal::ZERO)
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, crate::error::LlmError> {
+            self.record(&request.messages);
+            Ok(CompletionResponse {
+                content: "captured".to_string(),
+                reasoning: None,
+                input_tokens: 0,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason: FinishReason::Stop,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, crate::error::LlmError> {
+            self.record(&request.messages);
+            Ok(ToolCompletionResponse {
+                content: Some("captured".to_string()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+                input_tokens: 0,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason: FinishReason::Stop,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+    }
+
+    /// WI#939: a WeeChat IRC room turn must not see MEMORY.md or the
+    /// psychographic PROFILE, and the same workspace must still inject both
+    /// on a WeeChat DM. The two predicates used to disagree, so a room read
+    /// as private and leaked the owner's context while the group guard-rail
+    /// was absent.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn weechat_group_buffer_excludes_memory_and_profile() {
+        use crate::agent::session::Session;
+        use crate::channels::IncomingMessage;
+        use crate::db::Database;
+        use crate::db::libsql::LibSqlBackend;
+        use crate::llm::ChatMessage;
+        use tokio::sync::Mutex;
+
+        const MEMORY_SENTINEL: &str = "wi939-memory-sentinel";
+        const PROFILE_SENTINEL: &str = "wi939-profile-sentinel";
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let backend = LibSqlBackend::new_local(&temp_dir.path().join("wi939.db"))
+            .await
+            .expect("LibSqlBackend");
+        backend.run_migrations().await.expect("migrations");
+        let db: Arc<dyn Database> = Arc::new(backend);
+        let workspace = Arc::new(crate::workspace::Workspace::new_with_db(
+            "wi939-weechat",
+            db,
+        ));
+
+        workspace
+            .write("MEMORY.md", MEMORY_SENTINEL)
+            .await
+            .expect("write MEMORY.md");
+        let mut profile = crate::profile::PsychographicProfile::default();
+        profile.confidence = 0.9;
+        profile.assistance.goals = vec![PROFILE_SENTINEL.to_string()];
+        workspace
+            .write(
+                "PROFILE.md",
+                &serde_json::to_string(&profile).expect("serialize profile"),
+            )
+            .await
+            .expect("write PROFILE.md");
+
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = make_test_agent_with_workspace(
+            Arc::new(SystemPromptCaptureProvider {
+                prompts: prompts.clone(),
+            }),
+            Arc::new(ToolRegistry::new()),
+            Some(workspace),
+            3,
+        );
+
+        async fn run_turn(agent: &Agent, message: IncomingMessage) {
+            let session = Arc::new(Mutex::new(Session::new("test-user")));
+            let thread_id = {
+                let mut sess = session.lock().await;
+                sess.create_thread().id
+            };
+            let initial_messages = vec![ChatMessage::user("hello")];
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                agent.run_agentic_loop(&message, session, thread_id, initial_messages),
+            )
+            .await
+            .expect("turn must finish")
+            .expect("turn must succeed");
+        }
+
+        let weechat_room = IncomingMessage::new("weechat", "alice", "hello room").with_metadata(
+            serde_json::json!({
+                "buffer": "irc.libera.#lunarwing",
+                "network": "libera",
+                "target": "#lunarwing",
+                "is_dm": false,
+                "chat_type": "group",
+            }),
+        );
+        run_turn(&agent, weechat_room).await;
+
+        let group_prompts: Vec<String> = {
+            let prompts = prompts.lock().expect("capture lock");
+            prompts.clone()
+        };
+        assert!(!group_prompts.is_empty(), "the turn must reach the LLM");
+        for prompt in &group_prompts {
+            assert!(
+                !prompt.contains(MEMORY_SENTINEL),
+                "MEMORY.md leaked into a WeeChat IRC room prompt"
+            );
+            assert!(
+                !prompt.contains(PROFILE_SENTINEL),
+                "PROFILE leaked into a WeeChat IRC room prompt"
+            );
+            assert!(
+                prompt.contains("Do not share their private context"),
+                "the group guard-rail must accompany group mode"
+            );
+        }
+
+        prompts.lock().expect("capture lock").clear();
+
+        let weechat_dm = IncomingMessage::new("weechat", "alice", "hello dm").with_metadata(
+            serde_json::json!({
+                "buffer": "irc.libera.alice",
+                "network": "libera",
+                "target": "alice",
+                "is_dm": true,
+                "chat_type": "private",
+            }),
+        );
+        run_turn(&agent, weechat_dm).await;
+
+        let dm_prompts: Vec<String> = {
+            let prompts = prompts.lock().expect("capture lock");
+            prompts.clone()
+        };
+        assert!(!dm_prompts.is_empty(), "the DM turn must reach the LLM");
+        for prompt in &dm_prompts {
+            assert!(
+                prompt.contains(MEMORY_SENTINEL),
+                "a WeeChat DM must still receive MEMORY.md"
+            );
+            assert!(
+                prompt.contains(PROFILE_SENTINEL),
+                "a WeeChat DM must still receive the PROFILE"
+            );
+            assert!(
+                !prompt.contains("Do not share their private context"),
+                "a WeeChat DM must not carry the group guard-rail"
+            );
+        }
     }
 
     // === Mid-turn interrupt + steer wiring tests (item: Hermes-style interrupt) ===

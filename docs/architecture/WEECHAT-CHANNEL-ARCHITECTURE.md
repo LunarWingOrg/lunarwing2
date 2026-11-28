@@ -102,7 +102,12 @@ configuration is never overwritten.
      exclude-networks → non-empty text → **DM vs group** (`is_dm` = target not starting with
      `#`/`&`/`!`) → `dm_policy`/`group_policy` + `allow_from` / pairing store.
 5. Survivors are emitted via `channel_host::emit_message`; the host (`wrapper.rs`) dispatches
-   them to the agent. `on_poll completed … emitted_count=N` is logged.
+   them to the agent. The emitted metadata carries `buffer`/`network`/`target`/`nick`/`is_dm` and
+   `chat_type` (`group` for a room buffer, `private` for a query), which is what the host's
+   `IncomingMessage::is_shared_conversation()` reads. The host cannot infer rooms from the
+   channel name, so the `chat_type` stamp is the only thing that switches room-only guard-rails
+   (MEMORY.md/PROFILE exclusion, private-only tool denial, image forwarding, lorebook group
+   opt-in) on. `on_poll completed … emitted_count=N` is logged.
 
 ### Outbound (agent → IRC)
 
