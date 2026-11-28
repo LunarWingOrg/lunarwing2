@@ -5169,7 +5169,12 @@ the offline real-CLI gate. Out-of-band checks on the shipped image, all with
 `--network=none` and as UID 10002: `require('/opt/kimi-cli/package.json')`
 reports `2.8.1`, `dist/main.mjs` is root-owned mode 0555 with the feedback
 refusal applied, the installed `/app/scripts/kimi_cli_contract_test.js` passed
-7/7, and the in-image `headless_command_guard_test.js` passed 147/147. The
+7/7, and the in-image `headless_command_guard_test.js` reported 147 tests with
+**0 failures** (146 pass, one filtered) when run from a writable working
+directory — run from `/app`, five of its tests fail at `mkdtempSync` because
+that directory is 0555 to the task uid, which is a harness path, not a guard
+verdict; the image's own `npm test` gate runs from `/build/scripts` as root and
+is unaffected. The
 commit that adds this entry touches only this document, so the built revision
 is the last code-bearing one. A protected pipeline on the exact head is the
 remaining gate and is not claimed here.
