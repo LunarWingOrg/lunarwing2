@@ -173,7 +173,7 @@ subtle = "2"  # Constant-time comparisons for token validation
 # Multi-provider LLM support
 # Rig's aggregate `reqwest` feature also enables OS proxy discovery. Enable its
 # shared HTTP features above while preserving LunarWing's environment-only proxy behavior.
-rig-core = { version = "0.40", default-features = false, features = ["rustls"] }
+rig-core = { version = "0.44", default-features = false, features = ["reqwest", "rustls"] }
 
 # Docker sandbox
 bollard = "0.18"
