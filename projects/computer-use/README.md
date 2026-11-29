@@ -211,7 +211,8 @@ The loop the tools are built for:
 
 The frame guard enforces step 2 before every input:
 
-- Only the latest screenshot of each output has a usable `frame_id`.
+- Only the latest screenshot or observation of each output has a usable
+  `frame_id`. Taking either one retires the previous frame of that output.
 - A `frame_id` is single use: the first input call that presents it consumes
   it. That call also invalidates the frames of every other output, so each
   input action needs a screenshot taken after the previous input action, even
@@ -255,7 +256,15 @@ Response size: a screenshot response carries at most 2.5 MiB of base64 (the
 daemon drops the connection on a line over 4 MiB). If a PNG is larger, the
 connector retries as JPEG (`--jpeg-quality`, then lower quality and smaller
 sizes) and says so in the text block; if nothing fits, the call fails and no
-frame is issued.
+frame is issued. `--max-edge` sets the initial resolution cap; this encoding
+and downscale ladder then enforces the connector's tighter transport budget.
+
+The daemon separately validates generic MCP image results: at most four
+images, 5 MiB each and 7 MiB per result. This connector returns at most one
+image per result and stays below its own tighter budget, so it does not
+exercise those daemon limits. In particular, the multi-image count and
+aggregate budgets apply to third-party MCP servers, not to additional images
+that this connector might emit.
 
 ### Keys and text
 
@@ -281,8 +290,10 @@ plus the letter. Lock keys are not supported.
 
 With `--config FILE`, `desktop_observe` captures a monitor, sends it to a
 LunarVision service for a text description with estimated pixel positions,
-and returns that text with a `frame_id`. The file must be a regular file owned
-by the connector's user with mode 0600 and contain exactly:
+and returns that text with a `frame_id`. The observation retires the previous
+frame of that output; always act on the newly returned, single-use `frame_id`.
+The file must be a regular file owned by the connector's user with mode 0600
+and contain exactly:
 
 ```json
 {
