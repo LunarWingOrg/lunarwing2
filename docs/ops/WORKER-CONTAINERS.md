@@ -4008,11 +4008,12 @@ optional for OAuth-backed setups. mt-admin keeps both credentials out of process
 arguments by materializing private `kimi-runtime.env`; API key input uses file
 path rather than plaintext argv. The Kimi Code CLI and bridge are installed
 with `npm ci` from committed integrity locks. `KIMI_CODE_VERSION` defaults to
-`2.7.2` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
-2.5.3 on 2026-11-12, WI#775 to 2.6.3 on 2026-11-19 and WI#804 to 2.7.2 on
-2026-11-21; the engine requirement
-remains `node >=22.19.0`, satisfied by the pinned Node 22 base (2.7.2's
-`ws`/`qrcode`/`chokidar` runtime dependencies are the same as 2.5.3's). The worker uses only headless
+`2.8.1` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
+2.5.3 on 2026-11-12, WI#775 to 2.6.3 on 2026-11-19, WI#804 to 2.7.2 on
+2026-11-21 and WI#916 to 2.8.1 on 2026-11-28; the engine requirement
+remains `node >=22.19.0`, satisfied by the pinned Node 22 base (2.8.1 bundles
+its `ws`/`qrcode`/`chokidar` runtime dependencies, so the lock no longer
+resolves them separately). The worker uses only headless
 `kimi -p --output-format stream-json`, not the server APIs removed in 2.5.0.
 The real-CLI contract gate (`kimi_cli_contract_test.ts`) runs during the image
 build and covers headless invocation, `--yolo` rejection, PreToolUse guard
@@ -4433,9 +4434,9 @@ image and recreate the worker to pick up the updated hook.
 
 WI#833 adds a separate command-position check for Kimi's `server` and `web`
 subcommands and common listener tools. Since WI#852 the Kimi list comes from
-the 2.7.2 command definitions and also denies `kimi rc` (alias `kimi
-remote`) and `kimi vis`, which start the Remote Control server or the
-session visualizer. A print-mode prompt is data, even if its text is one of
+the 2.7.2 command definitions — re-read unchanged at 2.8.1 (WI#916) — and
+also denies `kimi rc` (alias `kimi remote`) and `kimi vis`, which start the
+Remote Control server or the session visualizer. A print-mode prompt is data, even if its text is one of
 those names. Since WI#845 the check reads the pinned CLI's
 option table: a value-taking option (`-m`/`--model`, `-p`/`--prompt`,
 `--output-format`, `--skills-dir`, `--agent`, `--agent-file`, `--add-dir`,
@@ -5005,10 +5006,10 @@ push. This records the merge of the off control only; it is not acceptance of
 a bumped worker pin.
 
 **Unchanged guard inputs.** `KIMI_SERVICE_SUBCOMMANDS` still lists the same
-five listener spellings (`kimicode4lunarwing/hooks/headless_command_guard.mjs:4748`)
+five listener spellings (`kimicode4lunarwing/hooks/headless_command_guard.mjs:4750`)
 and the task-env allowlist (`kimicode4lunarwing/scripts/kimi_task_executor.ts:72`)
 still has `2.8.1`'s names scrubbed by default, including
-`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4430-4431` is
+`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4431-4432` is
 unchanged and still matches the read CLI behavior: exit 2 blocks, while a
 hook error or CLI timeout can allow a call.
 
@@ -5025,3 +5026,173 @@ check and neither is in scope for a bump.
 then re-check the release windows, re-run the bump checklist
 (`:1296`) from the reviewed revision, and refresh the feedback patch's
 SHA-256 anchors and route anchors for the new bundle.
+
+### 2.8.1 bump — WI#916 (2026-11-28)
+
+**Re-check at 2026-11-28 21:06Z.** `@moonshot-ai/kimi-code` was read from the
+npm packument's `dist-tags` and `time` map: `latest` is **2.8.1** (published
+2026-11-26 11:55:36.675Z), and the only other tag is the canary line,
+`2.9.0-canary.20261127130549-5304618`. `git ls-remote --tags` on
+`anomalyco/opencode` still resolves the newest stable `v2.*` tag to **v2.4.2**
+at `fc31a485317970bcf6be7b431a9830aaef875731` and the newest `v1.*` tag to
+**v1.19.6** at `f4e363c8295fa90a03dddc451882fffe8fbce357`, so the opencode2
+and opencode v1 lanes were re-checked and moved nowhere (the v2.4.2 port is its
+own item, WI#947). Canary and pre-release builds were excluded.
+
+**Pins, publication times and the 24-hour rule.** Publication times come from
+the npm `time` map (kimi) and the GitHub release `published_at` (opencode).
+
+| Lane | Pin | Found by | Published | Window ended |
+|---|---|---|---|---|
+| kimi-code | **2.8.1** | npm `dist-tags.latest` | 2026-11-26 11:55:36Z | 2026-11-27 11:55:36Z |
+| opencode2 | **v2.3.2** @ `c0ad18b402eb2827fc1ee71c171b1177b3fc02d1` (re-checked, unchanged) | `git ls-remote` (newest `v2.*` tag) | 2026-11-18 01:35:12Z | 2026-11-19 01:35:12Z |
+| opencode v1 | **v1.19.6** @ `f4e363c8295fa90a03dddc451882fffe8fbce357` (re-checked, unchanged) | `git ls-remote` (newest `v1.*` tag) | 2026-11-17 07:21:32Z | 2026-11-18 07:21:32Z |
+
+2.8.1's window closed on 2026-11-27 11:55:36Z, before anything in this branch
+was installed or run. **2.8.0** (2026-11-25 12:48:36Z) was superseded by 2.8.1
+inside 2.8.0's own window and was never pinned, as were 2.7.3 (2026-11-23
+16:38:52Z) and the earlier candidates recorded in the holds above. Both
+opencode tags are lightweight: `git ls-remote` returns the commit directly and
+no `^{}` line exists. `latest` is 2.8.1 and the taken pin is 2.8.1; the two are
+stated separately because they need not agree (AHU-3).
+
+**Files that moved together (kimi).** the Dockerfile `ARG
+KIMI_CODE_VERSION`, `kimi-cli/package.json`, `kimi-cli/package-lock.json`,
+`.env.example`, the `kimi` case of `.gitlab/scripts/build-worker-image.sh`
+(`source_ref` and `KIMI_CODE_VERSION`), the hooks' service-list and option-table
+comments (`hooks/headless_command_guard.mjs`), and this file's `KIMI_CODE_VERSION`
+paragraph and guard section. A search for `2.7.2` after these edits returns
+only historical mentions: the WI#804 bump entry above, the v2.2.2.0 hold
+records, the guard test and executor comments that state what was verified at
+that pin, the `disable_kimi_feedback.ts` reviewed-bundle table (2.7.2 keeps its
+entry so the patch rejects it as an unreviewed bundle rather than passing it),
+and `config/config.toml`'s note that the hook was verified there. None is a
+live carrier: the Dockerfile default, the lock's resolved package and the build
+argument are all 2.8.1.
+
+**The reproducible pin is verified.** `kimi-cli/package-lock.json` pins
+`node_modules/@moonshot-ai/kimi-code` at `2.8.1` with
+`resolved`: `https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-2.8.1.tgz`
+and `integrity`:
+`sha512-v64td7IvZp4Kd7LTNDs/KvTT/4QERkLNp2qZpJhYDOyb6ZwQDQgleo3qvTKbAg7nkWZjWx/ZNLhuhe2A+WLZqw==`.
+The downloaded tarball hashes to the same SHA-512 and to the registry's
+`shasum` `d3f7318f3ee56ae879597ce5b2aaa5d830be0479`, and an `npm ci
+--ignore-scripts` from the committed lock installs exactly 2.8.1. The package
+still requires `node >=22.19.0`, satisfied by the pinned Node 22 base, and its
+only optional dependency remains `@mariozechner/clipboard`. 2.8.1 bundles
+`ws`, `chokidar` and `qrcode`, so the lock drops from 45 entries to 13 and no
+lock URL other than the kimi tarball remains.
+
+**The bump checklist is followed.** Item 7 was re-read from `:1296` and its
+exposure questions answered below. `disable_kimi_feedback.js` was reviewed
+against the 2.8.1 bundle: its SHA-256 `8239be59…` matches the reviewed entry
+already in `scripts/disable_kimi_feedback.ts`, and both image stages keep
+applying the patch after `npm ci`, so the built-in TUI feedback and the five KAP
+feedback routes stay off without a runtime setting. The offline real-CLI gate
+ran against the installed 2.8.1 CLI and passed 7/7, including the loopback KAP
+probe that finds no advertised capability and 404s all five routes with
+`KIMI_CODE_FEEDBACK_BASE_URL` set.
+
+**Exposure review of 2.8.1 (WI#357).** The public `kimi --help` subcommand list
+is unchanged from 2.7.2: `export`, `fork`, `provider`, `session`, `acp`,
+`web`, `rc|remote`, `login`, `doctor`, `vis`, `install-desktop`, `app`,
+`migrate`, `import-sessions`, `upgrade|update`. 2.8.1 adds one hidden command,
+`server ensure-daemon`, which spawns or reuses a detached background server and
+bridges stdio to its socket; it is a child of the hidden `server` command, and
+`kimi server` is already denied by `KIMI_SERVICE_SUBCOMMANDS`
+(`hooks/headless_command_guard.mjs:4750`, still `server`, `web`, `rc`,
+`remote`, `vis`), so no new spelling is added to the guard and no new surface
+reaches the maintainer. `kill`, `rotate-token` and `install-app` are likewise
+children of `server`/`install-desktop` or local-only. Release notes 2.7.3,
+2.8.0 and 2.8.1 were read for sharing, tunnels, pairing, service mode, remote
+configuration, self-update and new feature flags; nothing in them adds an
+inbound listener, a share target or an auto-update path.
+
+**`KIMI_CODE_*` inventory.** A literal-name scan of the shipped `.js`/`.mjs`
+bytes finds 107 `KIMI_CODE_*` names in 2.8.1 against 108 in 2.7.2. Added:
+`FEEDBACK_BASE_URL` (confirmed read; the patched bundle no longer reads it,
+and it stays off `TASK_SETTABLE_KIMI_CODE_ENV`, so a task cannot supply it).
+Removed: `EXPERIMENTAL_SUBAGENT_FORK` and `EXPERIMENTAL_TOOL_SELECT`. The lane
+sets `HOME`, `LLM_HEADERS_TIMEOUT_MS`, `NO_AUTO_UPDATE`,
+`EXPERIMENTAL_PROMPT_PREDICTION=0` and `EXPERIMENTAL_FLAG=0`; the executor
+drops `DANGEROUS_COMMAND_GUARD`, `PERMISSION_MODE_REMINDER`, `TRUST_WORKSPACE`,
+`REMOTE_CONTROL_RELAY_URL` and both experimental switches from task input;
+`VERSION` and `IMAGE_VERSION` stay the only task-settable names (metadata). Every
+other name is scrubbed from task input by the WI#833 allowlist, so a new one
+reaches the CLI only if the lane or the operator supplies it.
+
+**The B row is enforced and tested (maintainer note 23483/23814).** Prompt
+prediction resolves from its own env first, then the `[experimental]` table of
+`$KIMI_CODE_HOME/config.toml` (which a task owns and can rewrite), then
+`KIMI_CODE_EXPERIMENTAL_FLAG` (2.8.1 `dist/main.mjs` `FlagService.explain`).
+The executor now forces `KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION=0` and
+`KIMI_CODE_EXPERIMENTAL_FLAG=0` after the task merge, like the auto-update and
+telemetry switches, so no task-supplied value and no rewritten config can turn
+either on. `kimi_task_executor_test.ts` covers the drop and the forced values.
+No other interactive web/session input is reachable from the headless lane: the
+worker runs only `kimi -p --output-format stream-json`, never a web server, and
+those inputs live in the Web/TUI clients.
+
+**The three A checks (trust, provider and persistence).** One worker owns its
+state: `KIMI_CODE_HOME` is a per-tenant named volume
+(`kimicode4lunarwing/docker-compose.yml`) and no session or lock store is shared
+between containers, so cross-host lock reclaim has nothing to reclaim. Only the
+baked servers are registered: `config/mcp.json` holds the single `lunarwing`
+stdio server, the executor snapshots and restores that file around every spawn
+(WI#848), and the guard denies a task that writes it. Provider media fetches
+stay inside the per-tenant egress allowlist (`lw-egress-<tenant>`), which is the
+boundary for any new fetch path.
+
+**Guard proven end to end at 2.8.1.** A real `kimi -p --output-format
+stream-json` run against a loopback OpenAI-compatible fixture, with the baked
+`[[hooks]]` PreToolUse entry and an inert local `kimi` shim on PATH, requested
+`kimi web`. The next provider request carried the tool result
+`<system>ERROR: Tool execution failed.</system>` with
+`headless-guard: denied — kimi service mode from a task: kimi web`, and the shim
+marker never appeared. Hook unit tests pass 147/147 at this revision, and the
+executor suite passes 33/34 with one root-only skip.
+
+**Hook failure and timeout, re-read at 2.8.1.** Unchanged from the sentence at
+`:4431-4432`: `runHook` maps exit 2 to `block`; a hook that cannot start, exits
+with another code, or exceeds its `timeout` (the lane sets 10 s) yields an allow
+result with a logged `hookExecutionError`, and `blockDecision` only blocks on an
+explicit `action: "block"`. The guard's own two-second analysis deadline still
+fits inside that, so the sentence stands.
+
+**Local image.** A Docker-format slim Kimi worker image was built with
+`podman build --format docker` from a `git archive` of `6bb2c6759` — the
+branch revision that carries the pin, the lock, the executor switch and the
+docs — with the unmodified base digests and Debian snapshot
+(`20261105T082236Z`). All 35 steps ran, the image tagged as
+`localhost/lunarwing-worker-kimi`, and its builder stage passed `npm test` and
+the offline real-CLI gate. Out-of-band checks on the shipped image, all with
+`--network=none` and as UID 10002: `require('/opt/kimi-cli/package.json')`
+reports `2.8.1`, `dist/main.mjs` is root-owned mode 0555 with the feedback
+refusal applied, the installed `/app/scripts/kimi_cli_contract_test.js` passed
+7/7, and the in-image `headless_command_guard_test.js` reported 147 tests with
+**0 failures** (146 pass, one filtered) when run from a writable working
+directory — run from `/app`, five of its tests fail at `mkdtempSync` because
+that directory is 0555 to the task uid, which is a harness path, not a guard
+verdict; the image's own `npm test` gate runs from `/build/scripts` as root and
+is unaffected. The
+commit that adds this entry touches only this document, so the built revision
+is the last code-bearing one. A protected pipeline on the exact head is the
+remaining gate and is not claimed here.
+
+**No opencode2 pin moved, so `console_policy_eval.py` has no candidate.** The
+wrapper's forced `OPENCODE_FLAGS=-console_watches,-mcp_events,-artifacts`
+(`opencode2.4lunarwing/scripts/opencode-exposure-guard.sh:181`) and the
+v2.3.2 anchors are unchanged by this branch; `v2.4.2` is WI#947, and its
+removed `mcp_events` gate plus the changed flag registry are that item's work,
+not a side effect of this one.
+
+**Record only — no bump.** `git ls-remote https://github.com/nanogpt-community/pebble HEAD`
+returns `2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b`, equal to `PEBBLE_REF`
+(`pebble4lunarwing/Dockerfile:1`) and to the repository the image fetches
+(`:41`, `nanogpt-community/pebble`). `git ls-remote https://git.lunarwing.org/lunarwing/lunardepth HEAD`
+returns `4106cd15771d8c94d73bab22541fb4a980390de8`, ahead of the image pin
+`ca905dfe5e998ebcac29f5c57b5ea04108498468`. Neither moved in this check and
+neither is in scope for a bump. The Pebble record names `nanogpt-community/pebble`
+as the repository it read, which is the one the image fetches; the v2.3.2 entry
+above names `pebble-dev/pebble` and is not the repository this image builds
+from (AJA-4).

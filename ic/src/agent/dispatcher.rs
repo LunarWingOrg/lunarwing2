@@ -3356,6 +3356,186 @@ mod tests {
         }
     }
 
+    /// Tool that opts out of shared conversations, like an `--interactive-only`
+    /// MCP server driving the owner's desktop. Reports that it ran so the test
+    /// can tell execution from a preflight denial.
+    struct PrivateOnlyFixtureTool;
+
+    #[async_trait]
+    impl crate::tools::Tool for PrivateOnlyFixtureTool {
+        fn name(&self) -> &str {
+            "desktop_control"
+        }
+        fn description(&self) -> &str {
+            "Controls the owner's desktop"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn allows_shared_conversation(&self) -> bool {
+            false
+        }
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &crate::context::JobContext,
+        ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            Ok(crate::tools::ToolOutput::text(
+                "desktop ready",
+                Duration::ZERO,
+            ))
+        }
+    }
+
+    /// Tool that always requires approval, like `shell`.
+    struct ApprovalRequiredFixtureTool;
+
+    #[async_trait]
+    impl crate::tools::Tool for ApprovalRequiredFixtureTool {
+        fn name(&self) -> &str {
+            "shell"
+        }
+        fn description(&self) -> &str {
+            "Runs a shell command"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn requires_approval(
+            &self,
+            _params: &serde_json::Value,
+        ) -> crate::tools::ApprovalRequirement {
+            crate::tools::ApprovalRequirement::UnlessAutoApproved
+        }
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &crate::context::JobContext,
+        ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            Ok(crate::tools::ToolOutput::text(
+                "command output",
+                Duration::ZERO,
+            ))
+        }
+    }
+
+    /// Calls one fixture tool once, then answers; records every request.
+    struct PrivateOnlyLoopProvider {
+        tool_name: &'static str,
+        requests: std::sync::Mutex<Vec<Vec<crate::llm::ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for PrivateOnlyLoopProvider {
+        fn model_name(&self) -> &str {
+            "private-only-loop"
+        }
+
+        fn cost_per_token(&self) -> (Decimal, Decimal) {
+            (Decimal::ZERO, Decimal::ZERO)
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, crate::error::LlmError> {
+            Ok(CompletionResponse {
+                content: "done".to_string(),
+                reasoning: None,
+                input_tokens: 0,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason: FinishReason::Stop,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, crate::error::LlmError> {
+            let call_idx = {
+                let mut log = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+                log.push(request.messages.clone());
+                log.len() - 1
+            };
+            let tool_calls = if call_idx == 0 {
+                vec![ToolCall {
+                    id: crate::llm::generate_tool_call_id(0, 0),
+                    name: self.tool_name.to_string(),
+                    arguments: serde_json::json!({}),
+                    reasoning: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            let finish_reason = if tool_calls.is_empty() {
+                FinishReason::Stop
+            } else {
+                FinishReason::ToolUse
+            };
+            Ok(ToolCompletionResponse {
+                content: tool_calls.is_empty().then(|| "done".to_string()),
+                tool_calls,
+                reasoning: None,
+                input_tokens: 0,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+    }
+
+    /// The metadata the WeeChat guest emits for a buffer (WI#933 stamp shape).
+    fn weechat_message(is_dm: bool) -> crate::channels::IncomingMessage {
+        let (buffer, target, chat_type) = if is_dm {
+            ("irc.libera.alice", "alice", "private")
+        } else {
+            ("irc.libera.#lunarwing", "#lunarwing", "group")
+        };
+        crate::channels::IncomingMessage::new("weechat", "nick:libera:alice", "hello")
+            .with_metadata(serde_json::json!({
+                "buffer": buffer,
+                "network": "libera",
+                "target": target,
+                "nick": "alice",
+                "is_dm": is_dm,
+                "chat_type": chat_type,
+            }))
+    }
+
+    /// Run one tool-loop turn for `message` to completion.
+    async fn run_loop_turn(
+        message: crate::channels::IncomingMessage,
+        llm: Arc<dyn LlmProvider>,
+        tools: Arc<ToolRegistry>,
+    ) {
+        let session = Arc::new(tokio::sync::Mutex::new(Session::new("test-user")));
+        let thread_id = {
+            let mut sess = session.lock().await;
+            let thread = sess.create_thread();
+            thread.start_turn("hello");
+            thread.id
+        };
+        let agent = make_test_agent_with_tools(llm, tools, 8);
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            agent.run_agentic_loop(
+                &message,
+                session.clone(),
+                thread_id,
+                vec![crate::llm::ChatMessage::user("hello")],
+            ),
+        )
+        .await
+        .expect("loop completes")
+        .expect("loop does not error");
+    }
+
     #[tokio::test]
     async fn tool_result_images_reach_the_next_llm_request_after_the_tool_results() {
         use crate::channels::IncomingMessage;
@@ -3478,6 +3658,172 @@ mod tests {
             .find(|m| m.role == Role::Tool)
             .expect("tool result");
         assert!(tool.content.contains("not shown in shared conversations"));
+    }
+
+    /// WI#933: the WeeChat guest now stamps `chat_type`, so an
+    /// `--interactive-only` (private-only) tool is denied in an IRC room and
+    /// allowed in a DM.
+    #[tokio::test]
+    async fn private_only_tools_are_denied_in_weechat_group_buffers_but_allowed_in_dms() {
+        use crate::llm::Role;
+
+        let group_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "desktop_control",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let group_tools = Arc::new(ToolRegistry::new());
+        group_tools.register_sync(Arc::new(PrivateOnlyFixtureTool));
+        run_loop_turn(weechat_message(false), group_provider.clone(), group_tools).await;
+        {
+            let group = group_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(group.len(), 2, "tool turn + answer turn");
+            let denied = group[1]
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(
+                denied.content.contains("cannot run in shared channels"),
+                "private-only tool must be denied in a WeeChat room: {}",
+                denied.content
+            );
+            assert!(!denied.content.contains("desktop ready"));
+        }
+
+        let dm_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "desktop_control",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let dm_tools = Arc::new(ToolRegistry::new());
+        dm_tools.register_sync(Arc::new(PrivateOnlyFixtureTool));
+        run_loop_turn(weechat_message(true), dm_provider.clone(), dm_tools).await;
+        {
+            let dm = dm_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ran = dm[1]
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(
+                ran.content.contains("desktop ready"),
+                "private-only tool must run in a WeeChat DM: {}",
+                ran.content
+            );
+        }
+    }
+
+    /// WI#933: approval-requiring tools are auto-denied in a WeeChat IRC room
+    /// rather than parking the thread on a prompt everyone in the room sees.
+    #[tokio::test]
+    async fn approval_requiring_tools_are_denied_in_weechat_group_buffers_but_allowed_in_dms() {
+        use crate::llm::Role;
+
+        let group_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "shell",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let group_tools = Arc::new(ToolRegistry::new());
+        group_tools.register_sync(Arc::new(ApprovalRequiredFixtureTool));
+        run_loop_turn(weechat_message(false), group_provider.clone(), group_tools).await;
+        {
+            let group = group_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(group.len(), 2, "tool turn + answer turn");
+            let denied = group[1]
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(
+                denied
+                    .content
+                    .contains("requires approval and cannot run in shared"),
+                "approval-requiring tool must be auto-denied in a WeeChat room: {}",
+                denied.content
+            );
+            assert!(!denied.content.contains("command output"));
+        }
+
+        let dm_provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "shell",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let dm_tools = Arc::new(ToolRegistry::new());
+        dm_tools.register_sync(Arc::new(ApprovalRequiredFixtureTool));
+        run_loop_turn(weechat_message(true), dm_provider.clone(), dm_tools).await;
+        {
+            let dm = dm_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ran = dm[1]
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(
+                ran.content.contains("command output"),
+                "approval-requiring tool must run in a WeeChat DM: {}",
+                ran.content
+            );
+        }
+    }
+
+    /// WI#933: tool-result images are skipped in a WeeChat IRC room and kept
+    /// in a DM.
+    #[tokio::test]
+    async fn weechat_group_buffers_skip_tool_result_images_but_dms_keep_them() {
+        use crate::llm::Role;
+
+        let group_provider = Arc::new(ScreenshotLoopProvider {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let group_tools = Arc::new(ToolRegistry::new());
+        group_tools.register_sync(Arc::new(ScreenshotFixtureTool));
+        run_loop_turn(weechat_message(false), group_provider.clone(), group_tools).await;
+        {
+            let requests = group_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(requests.len(), 2, "tool turn + answer turn");
+            let second = &requests[1];
+            assert!(
+                second.iter().all(|m| m.content_parts.is_empty()),
+                "no image parts in a shared conversation"
+            );
+            let tool = second
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(tool.content.contains("not shown in shared conversations"));
+        }
+
+        let dm_provider = Arc::new(ScreenshotLoopProvider {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let dm_tools = Arc::new(ToolRegistry::new());
+        dm_tools.register_sync(Arc::new(ScreenshotFixtureTool));
+        run_loop_turn(weechat_message(true), dm_provider.clone(), dm_tools).await;
+        {
+            let requests = dm_provider
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let second = &requests[1];
+            let tool_pos = second
+                .iter()
+                .position(|m| m.role == Role::Tool)
+                .expect("tool result");
+            assert!(
+                crate::agent::tool_images::is_tool_images_message(&second[tool_pos + 1]),
+                "a DM keeps the tool-result image"
+            );
+        }
     }
 
     /// Regression: a steer note queued mid-tool-loop is delivered at the next

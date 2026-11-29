@@ -62,8 +62,9 @@ pooled preview workspace for the same scope.
 Group context excludes `MEMORY.md` and profile/onboarding personalization, but
 still includes other identity sources and daily notes. This control previews
 workspace composition; it does not change channel routing or the live engine.
-Engine V2 currently loads the workspace component in direct context using UTC
-dates at manager initialization. The legacy dispatcher selects group context and
+Engine V2 loads both variants at manager initialization — direct context for DMs
+and group context for threads whose `shared_conversation` is set — and selects
+per thread; both use UTC dates. The legacy dispatcher selects group context and
 timezone per request.
 
 This is **not the full effective prompt of a running thread**. Engine templates,

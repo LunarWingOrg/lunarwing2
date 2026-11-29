@@ -58,7 +58,7 @@
   another mode. The `capability_evidence` record names the request, the
   effective policy and the refusals, and never records a secret value. The
   guide is
-  [`docs/guides/SANDBOX_CAPABILITY_MANIFEST.md`](docs/guides/SANDBOX_CAPABILITY_MANIFEST.md).
+  [`docs/guides/SANDBOX_CAPABILITY_MANIFEST.md`](../guides/SANDBOX_CAPABILITY_MANIFEST.md).
 - **Git remotes are the one grantable extension, and the grant carries no
   credential (WI#816).** `SANDBOX_GIT_REMOTES` holds `name=url[,name=url...]`;
   `"extensions": ["git-remotes"]` with `"git": {"remotes": ["origin"]}` selects
@@ -150,7 +150,7 @@
   `2.7.2` was taken after its own window closed at 2026-11-21 09:15Z. The
   Dockerfile `ARG KIMI_CODE_VERSION`, `kimi-cli/package.json`, its lockfile,
   `.env.example`, the build script's `source_ref`, the contract tests and the
-  bump entry in [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
+  bump entry in [`docs/ops/WORKER-CONTAINERS.md`](../ops/WORKER-CONTAINERS.md)
   move together. The three 2.7.x releases add one feature flag
   (`KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION`, TUI-only and off by default) and
   export the task's own session and workspace identifiers; the lane takes
@@ -394,7 +394,7 @@
   `tool_calls` and `elapsed_ms`, so "it felt long" becomes "eight calls earned
   a 1,320-second allowance, and `budget_exhausted` says whether the model
   finished inside it". No probe run is claimed in this draft. The section is in
-  [`docs/ops/PRE-RELEASE-TESTING.md`](docs/ops/PRE-RELEASE-TESTING.md).
+  [`docs/ops/PRE-RELEASE-TESTING.md`](../ops/PRE-RELEASE-TESTING.md).
 - **The TUI's sealing windows follow the longer late budget (WI#837).**
   `YOUNG_FAILED_TURN_MS` moves from 610,000 to 2,530,000 ms, the daemon's
   longest late window (610 s wait budget `OUTCOME_TIMEOUT` + the capped
@@ -435,7 +435,7 @@
   switch provider or model do not train, and cost is not learned. Unlike the
   tool estimates it is on unless `LUNARWING_LLM_TIMINGS=0`; it is in memory,
   keyed by configured provider and model with no user identity, and resets on
-  restart ([`docs/ops/TENANT-CONFIGURATION.md`](docs/ops/TENANT-CONFIGURATION.md)).
+  restart ([`docs/ops/TENANT-CONFIGURATION.md`](../ops/TENANT-CONFIGURATION.md)).
 - **Approval hints are opt-in and say what they are (WI#318).** With
   `LUNARWING_TOOL_ESTIMATES=1`, an approval description gains one line such as
   "Typical tool runtime: ~2.00s (EMA, 5 completed calls, low confidence).
@@ -453,7 +453,7 @@
   it to set the category allowlist manually; it changes no
   runtime behaviour and the default remains observe-only. The operator
   procedure is in
-  [`docs/plans/WI191_PERFORMANCE_EMA_INTEGRATION.md`](docs/plans/WI191_PERFORMANCE_EMA_INTEGRATION.md).
+  [`docs/plans/WI191_PERFORMANCE_EMA_INTEGRATION.md`](../plans/WI191_PERFORMANCE_EMA_INTEGRATION.md).
 
 - **Job and mission timing (WI#318 Phase C).** A local job gets an estimate
   frozen at dispatch from a per-user model kept apart by kind (routine runs and
@@ -492,7 +492,7 @@
   source is empty (`:branch`, or a bare `:`) is refused with `NotAuthorized`
   before git runs, alongside the existing refusal of a leading `-` and of a
   leading `+`. Before this, only force-push was refused.
-  [`docs/ops/SSH-HARNESS-SETUP.md`](docs/ops/SSH-HARNESS-SETUP.md) and
+  [`docs/ops/SSH-HARNESS-SETUP.md`](../ops/SSH-HARNESS-SETUP.md) and
   `docs/guides/SSH-TOOL-TESTING.md` say so.
 - **The XMPP channel drains a backlog in pages without replaying it
   (WI#850).** The bridge serves `GET /v1/messages` in pages (`limit`, default
@@ -578,15 +578,15 @@
   anchor walkers passed on all 54 documents, and no live provisioning or
   migration is claimed.
 - **New and extended operator material.**
-  [`docs/guides/SANDBOX_CAPABILITY_MANIFEST.md`](docs/guides/SANDBOX_CAPABILITY_MANIFEST.md)
+  [`docs/guides/SANDBOX_CAPABILITY_MANIFEST.md`](../guides/SANDBOX_CAPABILITY_MANIFEST.md)
   (WI#797, extended by WI#816),
-  [`docs/ops/SELF_IMPROVEMENT_OPTIMIZATION_WI793.md`](docs/ops/SELF_IMPROVEMENT_OPTIMIZATION_WI793.md)
+  [`docs/ops/SELF_IMPROVEMENT_OPTIMIZATION_WI793.md`](../ops/SELF_IMPROVEMENT_OPTIMIZATION_WI793.md)
   (WI#793),
-  [`docs/ops/v2.2.2.0_CARGO_DENY_AUDIT.md`](docs/ops/v2.2.2.0_CARGO_DENY_AUDIT.md)
+  [`docs/ops/v2.2.2.0_CARGO_DENY_AUDIT.md`](../ops/v2.2.2.0_CARGO_DENY_AUDIT.md)
   and
-  [`docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md`](docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md)
+  [`docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md`](../ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md)
   (WI#800, WI#779), the bounded-turn section of
-  [`docs/ops/PRE-RELEASE-TESTING.md`](docs/ops/PRE-RELEASE-TESTING.md) (WI#807),
+  [`docs/ops/PRE-RELEASE-TESTING.md`](../ops/PRE-RELEASE-TESTING.md) (WI#807),
   and the artifact-retention correction (WI#805).
 - **The plans index is `docs/plans/README.md` (WI#819, WI#794).** The file was
   renamed from `REORG.md`, its four inbound links were updated, and superseded
@@ -695,7 +695,7 @@ do not replace those gates.
   dumps, other encodings, arbitrary fragments and unmarked truncation are not
   comprehensively covered. The external-worker isolation boundary remains
   per-task-container authority; see
-  [`docs/architecture/HARNESS_WORKER_CAPABILITIES.md`](docs/architecture/HARNESS_WORKER_CAPABILITIES.md).
+  [`docs/architecture/HARNESS_WORKER_CAPABILITIES.md`](../architecture/HARNESS_WORKER_CAPABILITIES.md).
 - **Wingtip socket work is still M4.** The daemon Unix socket supports
   protocol 1, but Wingtip's own socket transport and reconnect suite remain
   future work. A missing or replaced daemon socket is logged without automatic

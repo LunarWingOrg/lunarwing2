@@ -8,6 +8,6 @@ pub mod retrieval;
 pub mod skill_tracker;
 pub mod store;
 
-pub use retrieval::RetrievalEngine;
+pub use retrieval::{ConversationScope, RetrievalEngine};
 pub use skill_tracker::SkillTracker;
 pub use store::MemoryStore;

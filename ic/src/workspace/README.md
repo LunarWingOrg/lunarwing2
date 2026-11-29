@@ -307,9 +307,11 @@ and `BOOTSTRAP.md` through ordinary `Workspace::write()` validation/indexing.
 `POST /api/prompts/write` saves one; `GET /api/prompts/preview` invokes
 `system_prompt_for_context_tz()` with explicit group/timezone controls.
 
-The preview shows current saved workspace composition. Engine V2 snapshots that
-component at thread-manager initialization and retains assembled System messages
-on existing threads. Activating edits there requires a tenant restart followed
+The preview shows current saved workspace composition. Engine V2 snapshots both
+contexts at thread-manager initialization (direct and group) and selects per
+thread from the thread's `shared_conversation` flag, so a room turn never gets
+`MEMORY.md`/profile personalization; it retains assembled System messages on
+existing threads. Activating edits there requires a tenant restart followed
 by a new conversation. See the [operator guide](../../../docs/guides/TENANT-SYSTEM-PROMPTS.md)
 for scope, preview, activation and API details.
 
@@ -520,6 +522,17 @@ When a workspace has additional read scopes (via `with_additional_read_scopes`),
 **Why:** Without this, a user with read access to another scope could silently inherit that scope's identity if their own copy is missing. The agent would present itself as the wrong user — a correctness and security issue.
 
 **Design rule:** If you want shared identity across users, seed the same content into each user's scope at setup time. Don't rely on multi-scope fallback for identity files.
+
+### Group-Chat Prompt Gating (WI#941)
+
+`system_prompt_for_context(true)` and `system_prompt_for_context_tz(true, tz)` build
+the prompt for a shared conversation. Because other participants read the agent's
+output, group prompts exclude the owner's private notes: `MEMORY.md`, the last
+two `daily/*.md` logs (today and yesterday), `context/profile.json` (both
+tiers), profile onboarding, and `context/assistant-directives.md`. Identity and
+configuration files (`AGENTS.md`, `SOUL.md`, `USER.md`, `IDENTITY.md`,
+`TOOLS.md`) are still injected. Daily logs were previously injected into every
+prompt regardless of `is_group_chat`; they follow `MEMORY.md` now.
 
 ### Lorebooks
 

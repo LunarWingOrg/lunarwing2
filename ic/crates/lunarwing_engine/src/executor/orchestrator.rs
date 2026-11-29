@@ -2194,12 +2194,26 @@ async fn handle_retrieve_docs(
         })
         .unwrap_or(5);
 
+    // WI#940: room threads may only recall shared docs; direct threads keep
+    // personal recall. Scope comes from the host-stamped thread config, never
+    // from model input.
+    let scope = match thread.config.shared_conversation {
+        true => crate::memory::ConversationScope::Shared,
+        false => crate::memory::ConversationScope::Direct,
+    };
+
     let result =
         if let crate::types::thread::MissionContext::ConversationInsights { recall_query, .. } =
             &thread.config.mission_context
         {
             retrieval
-                .retrieve_context(thread.project_id, &thread.user_id, recall_query, max_docs)
+                .retrieve_context(
+                    thread.project_id,
+                    &thread.user_id,
+                    recall_query,
+                    max_docs,
+                    scope,
+                )
                 .await
         } else if thread.thread_type == crate::types::thread::ThreadType::Mission
             || thread.config.mission_child
@@ -2209,7 +2223,7 @@ async fn handle_retrieve_docs(
                 .await
         } else {
             retrieval
-                .retrieve_context(thread.project_id, &thread.user_id, &goal, max_docs)
+                .retrieve_context(thread.project_id, &thread.user_id, &goal, max_docs, scope)
                 .await
         };
     match result {

@@ -1915,14 +1915,27 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
     // threads speak in the agent's own voice and see its memory — mirroring the
     // legacy dispatcher's system_prompt loading. The engine crate is
     // workspace-agnostic, so the bridge (which holds the workspace) supplies it.
+    //
+    // Two variants are loaded because the prompt is per-thread, not per-tenant
+    // (WI#940): shared (room) threads get the group prompt, which omits
+    // MEMORY.md, the profile and assistant directives, while direct threads get
+    // the full one. The workspace stays the single owner of prompt composition.
     if let Some(ws) = agent.workspace() {
-        match ws.system_prompt().await {
+        match ws.system_prompt_for_context(false).await {
             Ok(prompt) if !prompt.trim().is_empty() => {
                 thread_manager_inner.set_identity_preamble(Some(prompt));
                 debug!("engine v2: loaded workspace identity/persona into thread manager");
             }
             Ok(_) => debug!("engine v2: workspace system prompt empty; using generic persona"),
             Err(e) => debug!("engine v2: could not load workspace system prompt: {e}"),
+        }
+        match ws.system_prompt_for_context(true).await {
+            Ok(prompt) if !prompt.trim().is_empty() => {
+                thread_manager_inner.set_identity_preamble_group(Some(prompt));
+                debug!("engine v2: loaded group-aware workspace prompt into thread manager");
+            }
+            Ok(_) => debug!("engine v2: group workspace prompt empty; shared threads fall back"),
+            Err(e) => debug!("engine v2: could not load group workspace prompt: {e}"),
         }
     }
 
@@ -9933,6 +9946,21 @@ pub(crate) mod tests {
                 instructions: "configure token".to_string(),
                 auth_url: None,
             }
+        ));
+
+        // WI#933: the WeeChat guest's `chat_type` stamp must reach the Engine V2
+        // gate path, which is seeded from the same predicate.
+        let weechat_room = IncomingMessage::new("weechat", "nick:libera:alice", "run ssh")
+            .with_metadata(serde_json::json!({"is_dm": false, "chat_type": "group"}));
+        assert!(shared_channel_blocks_gate(
+            &weechat_room,
+            &lunarwing_engine::ResumeKind::Approval { allow_always: true }
+        ));
+        let weechat_dm = IncomingMessage::new("weechat", "nick:libera:alice", "run ssh")
+            .with_metadata(serde_json::json!({"is_dm": true, "chat_type": "private"}));
+        assert!(!shared_channel_blocks_gate(
+            &weechat_dm,
+            &lunarwing_engine::ResumeKind::Approval { allow_always: true }
         ));
     }
 
