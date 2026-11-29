@@ -700,6 +700,12 @@ fn decode_image_field(image: &str) -> Result<Vec<u8>, AppError> {
     }
 }
 
+fn decode_and_normalize_image(image: &str) -> Result<(Vec<u8>, String), AppError> {
+    let image_bytes = decode_image_field(image)?;
+    let normalized_image = base64::engine::general_purpose::STANDARD.encode(&image_bytes);
+    Ok((image_bytes, normalized_image))
+}
+
 /// Heuristic for "this is a filesystem path, not a base64 payload".
 ///
 /// Only consulted after base64 decoding fails, so a valid payload can never be
@@ -1125,7 +1131,8 @@ async fn vision_analyze_handler(
     let req: VisionAnalyzeRequest = serde_json::from_slice(&body)
         .map_err(|e| warp::reject::custom(AppError::BadRequest(e.to_string())))?;
 
-    let image_bytes = decode_image_field(&req.image).map_err(warp::reject::custom)?;
+    let (image_bytes, normalized_image) =
+        decode_and_normalize_image(&req.image).map_err(warp::reject::custom)?;
 
     validate_image_size(&image_bytes).map_err(warp::reject::custom)?;
     let image_mime_type = image_mime_type(&image_bytes).map_err(warp::reject::custom)?;
@@ -1138,7 +1145,8 @@ async fn vision_analyze_handler(
 
     // Check cache
     if state.config.enable_cache {
-        let cache_key = generate_cache_key(&req.image, &req.prompt, &req.mode, &req.detail_level);
+        let cache_key =
+            generate_cache_key(&normalized_image, &req.prompt, &req.mode, &req.detail_level);
         if let Some(cached) = check_cache(&state.cache, &cache_key, &cache_dir) {
             state
                 .metrics
@@ -1180,7 +1188,7 @@ async fn vision_analyze_handler(
             let (vl_prompt, is_question) = build_vl_prompt(&req.prompt, &req.detail_level, task);
             let max_tokens = task.max_tokens();
             match run_vl(
-                &req.image,
+                &normalized_image,
                 image_mime_type,
                 &vl_prompt,
                 &state.config,
@@ -1245,7 +1253,8 @@ async fn vision_analyze_handler(
 
     // Store in cache
     if state.config.enable_cache {
-        let cache_key = generate_cache_key(&req.image, &req.prompt, &req.mode, &req.detail_level);
+        let cache_key =
+            generate_cache_key(&normalized_image, &req.prompt, &req.mode, &req.detail_level);
         if let Ok(json_str) = serde_json::to_string(&response) {
             store_cache(&state.cache, cache_key, json_str, &cache_dir);
         }
