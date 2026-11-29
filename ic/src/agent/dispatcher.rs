@@ -2618,6 +2618,15 @@ mod tests {
         tools: Arc<ToolRegistry>,
         max_tool_iterations: usize,
     ) -> Agent {
+        make_test_agent_with_workspace(llm, tools, None, max_tool_iterations)
+    }
+
+    fn make_test_agent_with_workspace(
+        llm: Arc<dyn LlmProvider>,
+        tools: Arc<ToolRegistry>,
+        workspace: Option<Arc<crate::workspace::Workspace>>,
+        max_tool_iterations: usize,
+    ) -> Agent {
         let deps = AgentDeps {
             owner_id: "default".to_string(),
             vision_service_url: None,
@@ -2631,7 +2640,7 @@ mod tests {
                 injection_check_enabled: false,
             })),
             tools,
-            workspace: None,
+            workspace,
             extension_manager: None,
             skill_registry: None,
             skill_catalog: None,
@@ -3068,6 +3077,201 @@ mod tests {
         assert!(result_msg.contains("shell"));
         assert!(result_msg.contains("approval"));
         assert!(result_msg.contains("DM"));
+    }
+
+    #[cfg(feature = "libsql")]
+    mod weechat_prompt_tests {
+        use std::sync::Mutex as StdMutex;
+
+        use tokio::sync::Mutex;
+
+        use super::*;
+        use crate::channels::IncomingMessage;
+        use crate::llm::ChatMessage;
+
+        const MEMORY_SENTINEL: &str = "wi939-memory-sentinel";
+        const PROFILE_SENTINEL: &str = "wi939-profile-sentinel";
+        const GROUP_GUARD: &str = "Do not share their private context";
+
+        struct SystemPromptCaptureProvider {
+            prompts: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl SystemPromptCaptureProvider {
+            fn record(&self, messages: &[crate::llm::ChatMessage]) {
+                let mut prompts = self.prompts.lock().expect("capture lock");
+                prompts.extend(
+                    messages
+                        .iter()
+                        .filter(|message| message.role == crate::llm::Role::System)
+                        .map(|message| message.content.clone()),
+                );
+            }
+        }
+
+        #[async_trait]
+        impl LlmProvider for SystemPromptCaptureProvider {
+            fn model_name(&self) -> &str {
+                "system-prompt-capture"
+            }
+
+            fn cost_per_token(&self) -> (Decimal, Decimal) {
+                (Decimal::ZERO, Decimal::ZERO)
+            }
+
+            async fn complete(
+                &self,
+                request: CompletionRequest,
+            ) -> Result<CompletionResponse, crate::error::LlmError> {
+                self.record(&request.messages);
+                Ok(CompletionResponse {
+                    content: "captured".to_string(),
+                    reasoning: None,
+                    input_tokens: 0,
+                    output_tokens: 1,
+                    reasoning_tokens: 0,
+                    finish_reason: FinishReason::Stop,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                })
+            }
+
+            async fn complete_with_tools(
+                &self,
+                request: ToolCompletionRequest,
+            ) -> Result<ToolCompletionResponse, crate::error::LlmError> {
+                self.record(&request.messages);
+                Ok(ToolCompletionResponse {
+                    content: Some("captured".to_string()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    input_tokens: 0,
+                    output_tokens: 1,
+                    reasoning_tokens: 0,
+                    finish_reason: FinishReason::Stop,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                })
+            }
+        }
+
+        fn capture_agent(
+            workspace: &Arc<crate::workspace::Workspace>,
+            prompts: Arc<StdMutex<Vec<String>>>,
+        ) -> Agent {
+            make_test_agent_with_workspace(
+                Arc::new(SystemPromptCaptureProvider { prompts }),
+                Arc::new(ToolRegistry::new()),
+                Some(workspace.clone()),
+                3,
+            )
+        }
+
+        async fn run_turn(agent: &Agent, message: IncomingMessage) {
+            let session = Arc::new(Mutex::new(Session::new("test-user")));
+            let thread_id = session.lock().await.create_thread().id;
+            let initial_messages = vec![ChatMessage::user("hello")];
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                agent.run_agentic_loop(&message, session, thread_id, initial_messages),
+            )
+            .await
+            .expect("turn must finish")
+            .expect("turn must succeed");
+        }
+
+        fn weechat_message(is_dm: bool) -> IncomingMessage {
+            let (buffer, target, chat_type) = if is_dm {
+                ("irc.libera.alice", "alice", "private")
+            } else {
+                ("irc.libera.#lunarwing", "#lunarwing", "group")
+            };
+            IncomingMessage::new("weechat", "alice", "hello").with_metadata(serde_json::json!({
+                "buffer": buffer,
+                "network": "libera",
+                "target": target,
+                "is_dm": is_dm,
+                "chat_type": chat_type,
+            }))
+        }
+
+        fn captured_prompts(capture: &StdMutex<Vec<String>>) -> Vec<String> {
+            capture.lock().expect("capture lock").clone()
+        }
+
+        fn assert_room_prompts(prompts: &[String]) {
+            assert!(!prompts.is_empty(), "the room turn must reach the LLM");
+            for prompt in prompts {
+                assert!(
+                    !prompt.contains(MEMORY_SENTINEL),
+                    "MEMORY.md leaked into a WeeChat IRC room prompt"
+                );
+                assert!(
+                    !prompt.contains(PROFILE_SENTINEL),
+                    "PROFILE leaked into a WeeChat IRC room prompt"
+                );
+                assert!(
+                    prompt.contains(GROUP_GUARD),
+                    "the group guard-rail must accompany group mode"
+                );
+            }
+        }
+
+        fn assert_dm_prompts(prompts: &[String]) {
+            assert!(!prompts.is_empty(), "the DM turn must reach the LLM");
+            for prompt in prompts {
+                assert!(
+                    prompt.contains(MEMORY_SENTINEL),
+                    "a WeeChat DM must still receive MEMORY.md"
+                );
+                assert!(
+                    prompt.contains(PROFILE_SENTINEL),
+                    "a WeeChat DM must still receive the PROFILE"
+                );
+                assert!(
+                    !prompt.contains(GROUP_GUARD),
+                    "a WeeChat DM must not carry the group guard-rail"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn weechat_group_buffer_excludes_memory_and_profile() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Arc::new(crate::workspace::Workspace::new_with_db(
+                "wi939-weechat",
+                db,
+            ));
+            workspace
+                .write("MEMORY.md", MEMORY_SENTINEL)
+                .await
+                .expect("write MEMORY.md");
+            let profile = crate::profile::PsychographicProfile {
+                confidence: 0.9,
+                assistance: crate::profile::AssistancePreferences {
+                    goals: vec![PROFILE_SENTINEL.to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            workspace
+                .write(
+                    "context/profile.json",
+                    &serde_json::to_string(&profile).expect("serialize profile"),
+                )
+                .await
+                .expect("write profile");
+
+            let room_capture = Arc::new(StdMutex::new(Vec::new()));
+            let room_agent = capture_agent(&workspace, room_capture.clone());
+            run_turn(&room_agent, weechat_message(false)).await;
+            assert_room_prompts(&captured_prompts(&room_capture));
+
+            let dm_capture = Arc::new(StdMutex::new(Vec::new()));
+            let dm_agent = capture_agent(&workspace, dm_capture.clone());
+            run_turn(&dm_agent, weechat_message(true)).await;
+            assert_dm_prompts(&captured_prompts(&dm_capture));
+        }
     }
 
     // === Mid-turn interrupt + steer wiring tests (item: Hermes-style interrupt) ===
