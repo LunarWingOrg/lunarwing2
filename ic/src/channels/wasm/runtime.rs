@@ -369,8 +369,7 @@ mod tests {
 
     #[test]
     fn test_runtime_rejects_gc_modules() {
-        let runtime =
-            WasmChannelRuntime::new(WasmChannelRuntimeConfig::for_testing()).unwrap();
+        let runtime = WasmChannelRuntime::new(WasmChannelRuntimeConfig::for_testing()).unwrap();
         let gc_module = r#"(module (type (struct (field i32))))"#;
         assert!(Module::new(runtime.engine(), gc_module).is_err());
     }
