@@ -529,3 +529,39 @@ pub fn inject_single_var(key: &str, value: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn build_uses_workspace_parser_for_gateway_workspace_environment() {
+        let _guard = helpers::lock_env();
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::set_var("GATEWAY_ENABLED", "true");
+            std::env::remove_var("GATEWAY_USER_TOKENS");
+            std::env::remove_var("WORKSPACE_READ_SCOPES");
+            std::env::set_var("MEMORY_LAYERS", r#"[{"name":"记忆","scope":"owner"}]"#);
+        }
+
+        let config = Config::build(&Settings::default())
+            .await
+            .expect("Unicode memory layers should pass full config resolution");
+        assert!(config.channels.gateway.is_some());
+        assert_eq!(config.workspace.memory_layers[0].name, "记忆");
+
+        let scope = format!("{}é{}", "a".repeat(31), "b".repeat(120));
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::remove_var("MEMORY_LAYERS");
+            std::env::set_var("WORKSPACE_READ_SCOPES", &scope);
+        }
+        let error = Config::build(&Settings::default())
+            .await
+            .expect_err("overlong scope should return an error, not panic")
+            .to_string();
+        assert!(error.contains("WORKSPACE_READ_SCOPES"), "{error}");
+        assert!(error.contains("exceeds 128 characters"), "{error}");
+    }
+}
