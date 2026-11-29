@@ -146,6 +146,12 @@ impl WasmChannelRuntime {
         // Disable threads (simplifies security model)
         wasmtime_config.wasm_threads(false);
 
+        // Preserve the existing guest sandbox surface instead of opting into Wasm 3.
+        wasmtime_config
+            .wasm_gc(false)
+            .wasm_function_references(false)
+            .wasm_exceptions(false);
+
         // Set optimization level
         wasmtime_config.cranelift_opt_level(config.optimization_level);
 
@@ -359,6 +365,14 @@ mod tests {
         let config = WasmChannelRuntimeConfig::for_testing();
         let runtime = WasmChannelRuntime::new(config).unwrap();
         assert!(runtime.config().fuel_config.enabled);
+    }
+
+    #[test]
+    fn test_runtime_rejects_gc_modules() {
+        let runtime =
+            WasmChannelRuntime::new(WasmChannelRuntimeConfig::for_testing()).unwrap();
+        let gc_module = r#"(module (type (struct (field i32))))"#;
+        assert!(Module::new(runtime.engine(), gc_module).is_err());
     }
 
     #[tokio::test]
