@@ -437,8 +437,8 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
     lunarwing::bridge::reset_engine_state().await;
 
     let dropped = Arc::new(AtomicUsize::new(0));
-    let pending = Arc::new(PendingLlm::new(Arc::clone(&dropped)));
-    let llm: Arc<dyn LlmProvider> = pending.clone();
+    let provider = Arc::new(FirstPendingThenReplyLlm::new(Arc::clone(&dropped)));
+    let llm: Arc<dyn LlmProvider> = provider.clone();
     let rig = TestRigBuilder::new()
         .with_channel_name("gateway")
         .with_llm(llm)
@@ -448,14 +448,18 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
 
     rig.send_incoming(gateway_message(thread_id, "active"))
         .await;
-    tokio::time::timeout(Duration::from_secs(2), pending.started.notified())
+    tokio::time::timeout(Duration::from_secs(2), provider.first_started.notified())
         .await
         .expect("active provider call should start");
     tokio::time::timeout(Duration::from_secs(2), async {
-        for _ in 0..=256 {
+        for _ in 0..255 {
             rig.send_incoming(gateway_message(thread_id, "/clear"))
                 .await;
         }
+        rig.send_incoming(gateway_message(thread_id, "drain sentinel"))
+            .await;
+        rig.send_incoming(gateway_message(thread_id, "/clear"))
+            .await;
     })
     .await
     .expect("dispatcher should keep draining channel input while the turn is active");
@@ -472,8 +476,18 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
     let responses = rig.wait_for_responses(2, Duration::from_secs(2)).await;
     assert_eq!(responses[1].content, "Interrupted.");
 
-    let responses = rig.wait_for_responses(258, Duration::from_secs(10)).await;
+    // The sentinel is the last deferred message. Its provider call is a FIFO barrier:
+    // every earlier clear has responded, however long the loaded runner needed to drain.
+    // The CI job timeout guards a genuinely stuck dispatcher instead of a per-test deadline.
+    provider.later_started.notified().await;
+    let responses = rig.wait_for_responses(258, Duration::from_secs(2)).await;
     assert_eq!(responses.len(), 258);
+    assert!(
+        responses[2..257]
+            .iter()
+            .all(|response| response.content == "Thread cleared.")
+    );
+    assert_eq!(responses[257].content, "response-1");
 
     rig.shutdown_and_wait().await;
     env.cleanup().await;
