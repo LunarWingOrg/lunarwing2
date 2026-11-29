@@ -1568,7 +1568,7 @@ impl WasmChannel {
     ///
     /// Trap reasons come from the error's root cause; `Display` on a Wasmtime
     /// trap shows only its backtrace context (WI#891).
-    fn map_wasm_error(e: anyhow::Error, name: &str, fuel_limit: u64) -> WasmChannelError {
+    fn map_wasm_error(e: wasmtime::Error, name: &str, fuel_limit: u64) -> WasmChannelError {
         if crate::tools::wasm::trap::is_fuel_exhausted(&e) {
             WasmChannelError::FuelExhausted {
                 name: name.to_string(),
