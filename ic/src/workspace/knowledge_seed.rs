@@ -17,8 +17,9 @@
 //! - **Runs once.** A valid JSON state file records a completed pass and
 //!   suppresses bootstrap on later startups. Operational failures and invalid
 //!   source notes are logged and recorded without blocking the marker, which
-//!   is published atomically after the pass. If no valid marker is present, the next enabled startup
-//!   retries the import. An operator can force a re-seed by deleting the
+//!   is published atomically after the pass. If no valid marker is present,
+//!   the next enabled startup retries the import. An operator can force a
+//!   re-seed by deleting the
 //!   state file.
 //! - **Never overwrites.** A note whose workspace path already exists is
 //!   skipped, so operator-authored notes survive even a forced re-seed. The
