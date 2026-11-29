@@ -31,13 +31,21 @@
 //      globals: [VMGlobalDefinition; module.num_defined_globals],
 //      tags: [VMTagDefinition; module.num_defined_tags],
 //      func_refs: [VMFuncRef; module.num_escaped_funcs],
+//      startup_func_ref: [VMFuncRef; module.has_startup_func ? 1 : 0],
+//      runtime_data_bases: [*const u8; module.num_runtime_data],
+//      runtime_data_lengths: [u32; module.num_runtime_data],
 // }
 
 use crate::{
     DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, DefinedTagIndex, FuncIndex,
-    FuncRefIndex, GlobalIndex, MemoryIndex, Module, OwnedMemoryIndex, TableIndex, TagIndex,
+    FuncRefIndex, GlobalIndex, MemoryIndex, Module, OwnedMemoryIndex, RuntimeDataIndex, TableIndex,
+    TagIndex,
 };
 use cranelift_entity::packed_option::ReservedValue;
+
+/// Number of slots in for `component_context` in the `VMStoreContext`. This is
+/// defined by the component model's `context.{get,set}` intrinsics.
+pub const NUM_COMPONENT_CONTEXT_SLOTS: usize = 2;
 
 #[cfg(target_pointer_width = "32")]
 fn cast_to_u32(sz: usize) -> u32 {
@@ -52,6 +60,272 @@ fn cast_to_u32(sz: usize) -> u32 {
 #[inline]
 fn align(offset: u32, width: u32) -> u32 {
     (offset + (width - 1)) / width * width
+}
+
+/// Generate the [`offsets`] module: a `struct VMFoo<P: PtrSize>(P)` for each
+/// `VM*` type, with a method per field returning that field's offset, plus
+/// `size` and `align` methods.
+macro_rules! define_vm_type_offsets {
+    // `UnsafeCell<T>` is `repr(transparent)`, so it has exactly `T`'s layout;
+    // delegate to the inner type.
+    (@size ($p:expr) UnsafeCell < $inner:tt >) => { define_vm_type_offsets!(@size ($p) $inner) };
+
+    // Classify a field type to its size in bytes as a `u32`, given `$p` (the
+    // target pointer size as a `u8`). All `VmPtr<_>` and `Option<VmPtr<_>>`
+    // fields are pointer-sized; the `Defined*Index` types are `u32` entity
+    // references; and `VMGlobalKind` is a `repr(C, u32)` enum with a `u32`
+    // payload.
+    (@size ($p:expr) VmPtr < $g:ty >) => { u32::from($p) };
+    (@size ($p:expr) Option < VmPtr < $g:ty >>) => { u32::from($p) };
+    (@size ($p:expr) AtomicUsize) => { u32::from($p) };
+    (@size ($p:expr) usize) => { u32::from($p) };
+    (@size ($p:expr) i64) => { 8u32 };
+    (@size ($p:expr) u64) => { 8u32 };
+    (@size ($p:expr) u32) => { 4u32 };
+    (@size ($p:expr) [u8; 16]) => { 16u32 };
+    (@size ($p:expr) [u32; $n:expr]) => { 4u32 * u32::try_from($n).unwrap() };
+    (@size ($p:expr) VMSharedTypeIndex) => { u32::from(($p).size_of_vmshared_type_index()) };
+    (@size ($p:expr) DefinedTableIndex) => { 4u32 };
+    (@size ($p:expr) DefinedMemoryIndex) => { 4u32 };
+    (@size ($p:expr) DefinedTagIndex) => { 4u32 };
+    (@size ($p:expr) VMGlobalKind) => { 8u32 };
+    // `Range<T>` is a two-field `{ start: T, end: T }` struct.
+    (@size ($p:expr) Range < *mut u8 >) => { 2u32 * u32::from($p) };
+    // Nested `VM*` types recurse through their own generated offsets, keeping
+    // this macro the single source of truth for their layout too.
+    (@size ($p:expr) VMMemoryDefinition) => { u32::from(($p).vm_memory_definition().size()) };
+    (@size ($p:expr) VMLazyThread) => { u32::from(($p).vm_lazy_thread().size()) };
+    // `VMStackChain` is a `repr(usize, C)` enum, and is not itself defined by
+    // `for_each_vm_type!`.
+    (@size ($p:expr) VMStackChain) => { u32::from(($p).size_of_vmstack_chain()) };
+
+    // As with `@size` above, `UnsafeCell<T>` has exactly `T`'s alignment.
+    (@align ($p:expr) UnsafeCell < $inner:tt >) => { define_vm_type_offsets!(@align ($p) $inner) };
+
+    // Classify a field type to its alignment in bytes as a `u32`, given `$p`
+    // (the target pointer size as a `u8`).
+    //
+    // NB: 64-bit integers are assumed to be 8-aligned, which holds everywhere except
+    // `i686-unknown-linux-gnu`, and the pointer size alone can't tell those apart. Types
+    // with 64-bit fields must therefore put them first and force their own alignment with
+    // `#[repr(C, align(8))]`, as `VMStoreContext` does.
+    (@align ($p:expr) VmPtr < $g:ty >) => { u32::from($p) };
+    (@align ($p:expr) Option < VmPtr < $g:ty >>) => { u32::from($p) };
+    (@align ($p:expr) AtomicUsize) => { u32::from($p) };
+    (@align ($p:expr) usize) => { u32::from($p) };
+    (@align ($p:expr) i64) => { 8u32 };
+    (@align ($p:expr) u64) => { 8u32 };
+    (@align ($p:expr) u32) => { 4u32 };
+    (@align ($p:expr) [u8; 16]) => { 16u32 };
+    (@align ($p:expr) [u32; $n:expr]) => { 4u32 };
+    (@align ($p:expr) VMSharedTypeIndex) => { u32::from(($p).align_of_vmshared_type_index()) };
+    (@align ($p:expr) DefinedTableIndex) => { 4u32 };
+    (@align ($p:expr) DefinedMemoryIndex) => { 4u32 };
+    (@align ($p:expr) DefinedTagIndex) => { 4u32 };
+    (@align ($p:expr) VMGlobalKind) => { 4u32 };
+    (@align ($p:expr) Range < *mut u8 >) => { u32::from($p) };
+    (@align ($p:expr) VMMemoryDefinition) => { u32::from(($p).vm_memory_definition().align()) };
+    (@align ($p:expr) VMLazyThread) => { u32::from(($p).vm_lazy_thread().align()) };
+    (@align ($p:expr) VMStackChain) => { u32::from($p) };
+
+    // Classify a `#[repr(...)]` to the minimum alignment it forces, as a `u32`.
+    (@repr_align C) => { 1u32 };
+    (@repr_align transparent) => { 1u32 };
+    (@repr_align C, align($n:literal)) => {{ let align: u32 = $n; align }};
+
+    // Emit a `pub fn` per field returning that field's offset, computed by
+    // accumulating the aligned size of each preceding field. `$p`/`$o` are
+    // caller-minted identifiers (for the pointer size and running offset) that
+    // are threaded through the recursion so their hygiene stays consistent
+    // across the emitted `let` bindings.
+    //
+    // Fields arrive pre-split into `[ $fname : $fty... ]` groups (see `@impl`
+    // below), so each field's type is a raw token sequence that the `@size`
+    // and `@align` classifiers can match against structurally.
+    (@fields $Name:ident ($p:ident, $o:ident) prefix( $($prefix:tt)* )) => {};
+    (@fields $Name:ident ($p:ident, $o:ident) prefix( $($prefix:tt)* )
+        [ $fname:ident : $($fty:tt)* ]
+        $($rest:tt)*
+    ) => {
+        #[doc = concat!(
+            "The offset of the `", stringify!($fname),
+            "` field of `", stringify!($Name), "`."
+        )]
+        #[inline]
+        pub fn $fname(&self) -> u8 {
+            let $p = self.0.size();
+            let $o: u32 = 0;
+            $($prefix)*
+            let $o = align($o, define_vm_type_offsets!(@align ($p) $($fty)*));
+            let _ = $p;
+            u8::try_from($o).unwrap()
+        }
+        define_vm_type_offsets!(@fields $Name ($p, $o)
+            prefix(
+                $($prefix)*
+                let $o = align($o, define_vm_type_offsets!(@align ($p) $($fty)*));
+                let $o = $o + define_vm_type_offsets!(@size ($p) $($fty)*);
+            )
+            $($rest)*
+        );
+    };
+
+    // Emit an `offsets::VMFoo` type's inherent `impl`. Fields are peeled off
+    // the raw struct body one at a time into `[ $fname : $fty... ]` groups
+    // accumulated in the `{ ... }` list; once the body is exhausted, the
+    // terminal arm emits the per-field offset methods plus `align`/`size`.
+    //
+    // Splitting the body by hand (rather than matching `$fty:tt $(< $fgen:ty
+    // >)?` within a repetition) is what lets each field's type reach the
+    // `@size`/`@align` classifiers as raw tokens, so those classifiers can
+    // require `Option`s to specifically be `Option<VmPtr<_>>`.
+    (@impl $Name:ident [$($repr:tt)*] { $( [ $fname:ident : $($fty:tt)* ] )* }) => {
+        impl<P: PtrSize> $Name<P> {
+            define_vm_type_offsets!(@fields $Name (p, o) prefix()
+                $( [ $fname : $($fty)* ] )*
+            );
+
+            #[doc = concat!("The alignment of the `", stringify!($Name), "` type.")]
+            #[inline]
+            pub fn align(&self) -> u8 {
+                let p = self.0.size();
+                let a: u32 = define_vm_type_offsets!(@repr_align $($repr)*);
+                $(
+                    let a = core::cmp::max(
+                        a,
+                        define_vm_type_offsets!(@align (p) $($fty)*),
+                    );
+                )*
+                let _ = p;
+                u8::try_from(a).unwrap()
+            }
+
+            #[doc = concat!("The size of the `", stringify!($Name), "` type.")]
+            #[inline]
+            pub fn size(&self) -> u8 {
+                let p = self.0.size();
+                let o: u32 = 0;
+                $(
+                    let o = align(o, define_vm_type_offsets!(@align (p) $($fty)*));
+                    let o = o + define_vm_type_offsets!(@size (p) $($fty)*);
+                )*
+                let o = align(o, u32::from(self.align()));
+                let _ = p;
+                u8::try_from(o).unwrap()
+            }
+        }
+    };
+    // Consume one field's attributes, visibility, and name, then collect its
+    // type tokens. None of the field attributes (doc comments and the
+    // `#[aggregate]`/`#[readonly]`/`#[can_move]` markers) affect layout, so they
+    // are all discarded here.
+    (@impl $Name:ident $repr:tt { $($groups:tt)* }
+        $(#[$($attr:tt)*])* $fvis:vis $fname:ident : $($rest:tt)*
+    ) => {
+        define_vm_type_offsets!(@impl_ty $Name $repr { $($groups)* } $fname [] $($rest)*);
+    };
+    // Accumulate one field's type tokens up to its terminating comma, then
+    // append the completed `[ $fname : $fty... ]` group and resume `@impl`.
+    (@impl_ty $Name:ident $repr:tt { $($groups:tt)* } $fname:ident [ $($fty:tt)* ] , $($rest:tt)*) => {
+        define_vm_type_offsets!(@impl $Name $repr { $($groups)* [ $fname : $($fty)* ] } $($rest)*);
+    };
+    (@impl_ty $Name:ident $repr:tt { $($groups:tt)* } $fname:ident [ $($fty:tt)* ] $tok:tt $($rest:tt)*) => {
+        define_vm_type_offsets!(@impl_ty $Name $repr { $($groups)* } $fname [ $($fty)* $tok ] $($rest)*);
+    };
+
+    // Top-level entry: the list of `VM*` type definitions.
+    ( $(
+        $(#[doc = $sdoc:literal])*
+        $(#[derive($($d:ident),*)])?
+        #[repr($($repr:tt)*)]
+        #[snake_name = $snake:ident]
+        $svis:vis struct $Name:ident {
+            $($body:tt)*
+        }
+    )* ) => {
+        /// Offsets of fields within the various `VM*` types, parameterized over
+        /// a target [`PtrSize`] so that they can be computed during cross
+        /// compilation.
+        ///
+        /// These types are namespaced within their own module so that they never
+        /// collide with the real definitions of the `VM*` types themselves.
+        pub mod offsets {
+            use super::{align, PtrSize, NUM_COMPONENT_CONTEXT_SLOTS};
+
+            $(
+                #[doc = concat!("Offsets of fields within the `", stringify!($Name), "` type.")]
+                pub struct $Name<P: PtrSize>(pub P);
+
+                define_vm_type_offsets!(@impl $Name [$($repr)*] {} $($body)*);
+            )*
+        }
+    };
+}
+for_each_vm_type!(define_vm_type_offsets);
+
+/// The size, in bytes, of one `context.{get,set}` slot. These slots are `u32`s,
+/// both in `VMStoreContext::component_context` and in
+/// `VMDeferredThread::saved_context`.
+const COMPONENT_CONTEXT_SLOT_SIZE: u8 = 4;
+
+/// Offsets within a `VMStoreContext` that are not simply the offset of one of
+/// its fields, and so are not generated by `for_each_vm_type!`.
+impl<P: PtrSize> offsets::VMStoreContext<P> {
+    /// The offset of the `gc_heap.base` field within a `VMStoreContext`.
+    pub fn gc_heap_base(&self) -> u8 {
+        let offset = self.gc_heap() + self.0.vm_memory_definition().base();
+        debug_assert!(offset < self.last_wasm_exit_trampoline_fp());
+        offset
+    }
+
+    /// The offset of the `gc_heap.current_length` field within a
+    /// `VMStoreContext`.
+    pub fn gc_heap_current_length(&self) -> u8 {
+        let offset = self.gc_heap() + self.0.vm_memory_definition().current_length();
+        debug_assert!(offset < self.last_wasm_exit_trampoline_fp());
+        offset
+    }
+
+    /// The offset of the `component_context[i]` slot within a `VMStoreContext`.
+    pub fn component_context_slot(&self, i: u8) -> u8 {
+        assert!(usize::from(i) < NUM_COMPONENT_CONTEXT_SLOTS);
+        self.component_context() + i * COMPONENT_CONTEXT_SLOT_SIZE
+    }
+}
+
+/// Offsets within a `VMDeferredThread` that are not simply the offset of one of
+/// its fields, and so are not generated by `for_each_vm_type!`.
+impl<P: PtrSize> offsets::VMDeferredThread<P> {
+    /// The offset of the `saved_context[i]` slot within a `VMDeferredThread`.
+    pub fn saved_context_slot(&self, i: u8) -> u8 {
+        assert!(usize::from(i) < NUM_COMPONENT_CONTEXT_SLOTS);
+        self.saved_context() + i * COMPONENT_CONTEXT_SLOT_SIZE
+    }
+}
+
+/// Add a `fn vm_foo(&self) -> offsets::VMFoo<&Self>` accessor to [`PtrSize`] for
+/// each `VM*` type, using the `#[snake_name = ...]` attribute for the method
+/// name.
+macro_rules! define_ptr_size_vm_type_accessors {
+    ( $(
+        $(#[doc = $sdoc:literal])*
+        $(#[derive($($d:ident),*)])?
+        #[repr($($repr:tt)*)]
+        #[snake_name = $snake:ident]
+        $svis:vis struct $Name:ident {
+            // This macro only needs each type's name and snake name, so the
+            // body is captured raw rather than parsed into fields.
+            $($body:tt)*
+        }
+    )* ) => {
+        $(
+            #[doc = concat!("Get the [`offsets::", stringify!($Name), "`] offsets for this pointer size.")]
+            #[inline]
+            fn $snake(&self) -> offsets::$Name<&Self> {
+                offsets::$Name(self)
+            }
+        )*
+    };
 }
 
 /// This class computes offsets to fields within `VMContext` and other
@@ -83,6 +357,10 @@ pub struct VMOffsets<P> {
     /// The number of escaped functions in the module, the size of the func_refs
     /// array.
     pub num_escaped_funcs: u32,
+    /// The number of runtime data segments in the module.
+    pub num_runtime_data: u32,
+    /// Whether or not the module has a start function.
+    pub has_startup_func: bool,
 
     // precalculated offsets of various member fields
     imported_functions: u32,
@@ -96,6 +374,9 @@ pub struct VMOffsets<P> {
     defined_globals: u32,
     defined_tags: u32,
     defined_func_refs: u32,
+    startup_func_ref: u32,
+    runtime_data_bases: u32,
+    runtime_data_lengths: u32,
     size: u32,
 }
 
@@ -103,6 +384,11 @@ pub struct VMOffsets<P> {
 pub trait PtrSize {
     /// Returns the pointer size, in bytes, for the target.
     fn size(&self) -> u8;
+
+    // Generate a `fn vm_foo(&self) -> offsets::VMFoo<&Self>` accessor for each
+    // `VM*` type, giving access to that type's field offsets, size, and
+    // alignment for this pointer size.
+    for_each_vm_type!(define_ptr_size_vm_type_accessors);
 
     /// The offset of the `VMContext::store_context` field
     fn vmcontext_store_context(&self) -> u8 {
@@ -118,127 +404,22 @@ pub trait PtrSize {
         self.vmcontext_store_context() + self.size()
     }
 
-    /// The offset of the `array_call` field.
+    /// Return the size of `VMSharedTypeIndex`.
     #[inline]
-    fn vm_func_ref_array_call(&self) -> u8 {
-        0 * self.size()
-    }
-
-    /// The offset of the `wasm_call` field.
-    #[inline]
-    fn vm_func_ref_wasm_call(&self) -> u8 {
-        1 * self.size()
-    }
-
-    /// The offset of the `type_index` field.
-    #[inline]
-    fn vm_func_ref_type_index(&self) -> u8 {
-        2 * self.size()
-    }
-
-    /// The offset of the `vmctx` field.
-    #[inline]
-    fn vm_func_ref_vmctx(&self) -> u8 {
-        3 * self.size()
-    }
-
-    /// Return the size of `VMFuncRef`.
-    #[inline]
-    fn size_of_vm_func_ref(&self) -> u8 {
-        4 * self.size()
-    }
-
-    /// Return the size of `VMGlobalDefinition`; this is the size of the largest value type (i.e. a
-    /// V128).
-    #[inline]
-    fn size_of_vmglobal_definition(&self) -> u8 {
-        16
-    }
-
-    /// Return the size of `VMTagDefinition`.
-    #[inline]
-    fn size_of_vmtag_definition(&self) -> u8 {
+    fn size_of_vmshared_type_index(&self) -> u8 {
         4
     }
 
-    // Offsets within `VMStoreContext`
-
-    /// Return the offset of the `fuel_consumed` field of `VMStoreContext`
+    /// Return the alignment of `VMSharedTypeIndex`.
     #[inline]
-    fn vmstore_context_fuel_consumed(&self) -> u8 {
-        0
+    fn align_of_vmshared_type_index(&self) -> u8 {
+        4
     }
 
-    /// Return the offset of the `epoch_deadline` field of `VMStoreContext`
+    /// This is the size of the largest value type (i.e. a V128).
     #[inline]
-    fn vmstore_context_epoch_deadline(&self) -> u8 {
-        self.vmstore_context_fuel_consumed() + 8
-    }
-
-    /// Return the offset of the `stack_limit` field of `VMStoreContext`
-    #[inline]
-    fn vmstore_context_stack_limit(&self) -> u8 {
-        self.vmstore_context_epoch_deadline() + 8
-    }
-
-    /// Return the offset of the `gc_heap` field of `VMStoreContext`.
-    #[inline]
-    fn vmstore_context_gc_heap(&self) -> u8 {
-        self.vmstore_context_stack_limit() + self.size()
-    }
-
-    /// Return the offset of the `gc_heap.base` field within a `VMStoreContext`.
-    fn vmstore_context_gc_heap_base(&self) -> u8 {
-        let offset = self.vmstore_context_gc_heap() + self.vmmemory_definition_base();
-        debug_assert!(offset < self.vmstore_context_last_wasm_exit_fp());
-        offset
-    }
-
-    /// Return the offset of the `gc_heap.current_length` field within a `VMStoreContext`.
-    fn vmstore_context_gc_heap_current_length(&self) -> u8 {
-        let offset = self.vmstore_context_gc_heap() + self.vmmemory_definition_current_length();
-        debug_assert!(offset < self.vmstore_context_last_wasm_exit_fp());
-        offset
-    }
-
-    /// Return the offset of the `last_wasm_exit_fp` field of `VMStoreContext`.
-    fn vmstore_context_last_wasm_exit_fp(&self) -> u8 {
-        self.vmstore_context_gc_heap() + self.size_of_vmmemory_definition()
-    }
-
-    /// Return the offset of the `last_wasm_exit_pc` field of `VMStoreContext`.
-    fn vmstore_context_last_wasm_exit_pc(&self) -> u8 {
-        self.vmstore_context_last_wasm_exit_fp() + self.size()
-    }
-
-    /// Return the offset of the `last_wasm_entry_fp` field of `VMStoreContext`.
-    fn vmstore_context_last_wasm_entry_fp(&self) -> u8 {
-        self.vmstore_context_last_wasm_exit_pc() + self.size()
-    }
-
-    /// Return the offset of the `stack_chain` field of `VMStoreContext`.
-    fn vmstore_context_stack_chain(&self) -> u8 {
-        self.vmstore_context_last_wasm_entry_fp() + self.size()
-    }
-
-    // Offsets within `VMMemoryDefinition`
-
-    /// The offset of the `base` field.
-    #[inline]
-    fn vmmemory_definition_base(&self) -> u8 {
-        0 * self.size()
-    }
-
-    /// The offset of the `current_length` field.
-    #[inline]
-    fn vmmemory_definition_current_length(&self) -> u8 {
-        1 * self.size()
-    }
-
-    /// Return the size of `VMMemoryDefinition`.
-    #[inline]
-    fn size_of_vmmemory_definition(&self) -> u8 {
-        2 * self.size()
+    fn maximum_value_size(&self) -> u8 {
+        self.vm_global_definition().size()
     }
 
     /// Return the size of `*mut VMMemoryDefinition`.
@@ -275,6 +456,16 @@ pub trait PtrSize {
         self.size()
     }
 
+    /// Return the offset of `VMStackLimits::last_wasm_entry_sp`.
+    fn vmstack_limits_last_wasm_entry_sp(&self) -> u8 {
+        self.vmstack_limits_last_wasm_entry_fp() + self.size()
+    }
+
+    /// Return the offset of `VMStackLimits::last_wasm_entry_trap_handler`.
+    fn vmstack_limits_last_wasm_entry_trap_handler(&self) -> u8 {
+        self.vmstack_limits_last_wasm_entry_sp() + self.size()
+    }
+
     // Offsets within `VMHostArray`
 
     /// Return the offset of `VMHostArray::length`.
@@ -306,7 +497,7 @@ pub trait PtrSize {
 
     /// Return the offset of `VMCommonStackInformation::state`.
     fn vmcommon_stack_information_state(&self) -> u8 {
-        2 * self.size()
+        4 * self.size()
     }
 
     /// Return the offset of `VMCommonStackInformation::handlers`.
@@ -327,6 +518,28 @@ pub trait PtrSize {
     fn size_of_vmcommon_stack_information(&self) -> u8 {
         u8::try_from(align(
             self.vmcommon_stack_information_first_switch_handler_index() as u32 + 4,
+            u32::from(self.size()),
+        ))
+        .unwrap()
+    }
+
+    // Offsets within `VMContObj`
+
+    /// Return the offset of `VMContObj::contref`
+    fn vmcontobj_contref(&self) -> u8 {
+        0
+    }
+
+    /// Return the offset of `VMContObj::revision`
+    fn vmcontobj_revision(&self) -> u8 {
+        self.size()
+    }
+
+    /// Return the size of `VMContObj`.
+    fn size_of_vmcontobj(&self) -> u8 {
+        u8::try_from(align(
+            u32::from(self.vmcontobj_revision())
+                + u32::try_from(core::mem::size_of::<usize>()).unwrap(),
             u32::from(self.size()),
         ))
         .unwrap()
@@ -361,7 +574,7 @@ pub trait PtrSize {
 
     /// Return the offset of `VMContRef::stack`.
     fn vmcontref_stack(&self) -> u8 {
-        self.vmcontref_revision() + 8
+        self.vmcontref_revision() + self.size()
     }
 
     /// Return the offset of `VMContRef::args`.
@@ -411,6 +624,65 @@ pub trait PtrSize {
         self.vmctx_epoch_ptr() + self.size()
     }
 
+    /// Return the offset of the `over_approximated_stack_roots` field within
+    /// `VMDrcHeapData`.
+    #[inline]
+    fn vmdrc_heap_data_over_approximated_stack_roots(&self) -> u8 {
+        0
+    }
+
+    /// Return the offset of the `current_over_approximated_stack_roots_len`
+    /// field within `VMDrcHeapData`.
+    #[inline]
+    fn vmdrc_heap_data_current_over_approximated_stack_roots_len(&self) -> u8 {
+        4
+    }
+
+    /// Return the offset of the
+    /// `over_approximated_stack_roots_len_after_last_gc` field within
+    /// `VMDrcHeapData`.
+    #[inline]
+    fn vmdrc_heap_data_over_approximated_stack_roots_len_after_last_gc(&self) -> u8 {
+        8
+    }
+
+    /// Return the size of `VMDrcHeapData`.
+    #[inline]
+    fn size_of_vmdrc_heap_data(&self) -> u8 {
+        12
+    }
+
+    /// Return the alignment of `VMDrcHeapData`.
+    #[inline]
+    fn align_of_vmdrc_heap_data(&self) -> u8 {
+        4
+    }
+
+    /// Return the offset of the `bump_ptr` field within `VMCopyingHeapData`.
+    #[inline]
+    fn vmcopying_heap_data_bump_ptr(&self) -> u8 {
+        0
+    }
+
+    /// Return the offset of the `active_space_end` field within
+    /// `VMCopyingHeapData`.
+    #[inline]
+    fn vmcopying_heap_data_active_space_end(&self) -> u8 {
+        4
+    }
+
+    /// Return the size of `VMCopyingHeapData`.
+    #[inline]
+    fn size_of_vmcopying_heap_data(&self) -> u8 {
+        8
+    }
+
+    /// Return the alignment of `VMCopyingHeapData`.
+    #[inline]
+    fn align_of_vmcopying_heap_data(&self) -> u8 {
+        4
+    }
+
     /// The offset of the `type_ids` array pointer.
     #[inline]
     fn vmctx_type_ids_array(&self) -> u8 {
@@ -423,6 +695,27 @@ pub trait PtrSize {
     #[inline]
     fn vmctx_dynamic_data_start(&self) -> u8 {
         self.vmctx_type_ids_array() + self.size()
+    }
+}
+
+/// A trait to abstract over various types that contain a `P: PtrSize`.
+pub trait GetPtrSize {
+    /// The type that implements `PtrSize`.
+    type Ptr: PtrSize;
+
+    /// Get a `&P` where `P: PtrSize`.
+    fn get_ptr_size(&self) -> &Self::Ptr;
+}
+
+impl<P> GetPtrSize for P
+where
+    P: PtrSize,
+{
+    type Ptr = Self;
+
+    #[inline]
+    fn get_ptr_size(&self) -> &Self::Ptr {
+        self
     }
 }
 
@@ -441,6 +734,16 @@ impl PtrSize for u8 {
     #[inline]
     fn size(&self) -> u8 {
         *self
+    }
+}
+
+impl<P> PtrSize for &'_ P
+where
+    P: PtrSize + ?Sized,
+{
+    #[inline]
+    fn size(&self) -> u8 {
+        (**self).size()
     }
 }
 
@@ -472,6 +775,10 @@ pub struct VMOffsetsFields<P> {
     /// The number of escaped functions in the module, the size of the function
     /// references array.
     pub num_escaped_funcs: u32,
+    /// The number of runtime data segments in the module.
+    pub num_runtime_data: u32,
+    /// Whether or not the module has a start function.
+    pub has_startup_func: bool,
 }
 
 impl<P: PtrSize> VMOffsets<P> {
@@ -498,6 +805,8 @@ impl<P: PtrSize> VMOffsets<P> {
             num_defined_globals: cast_to_u32(module.globals.len() - module.num_imported_globals),
             num_defined_tags: cast_to_u32(module.tags.len() - module.num_imported_tags),
             num_escaped_funcs: cast_to_u32(module.num_escaped_funcs),
+            num_runtime_data: cast_to_u32(module.runtime_data.len()),
+            has_startup_func: !module.startup.is_none(),
         })
     }
 
@@ -529,6 +838,8 @@ impl<P: PtrSize> VMOffsets<P> {
                     num_defined_tags: _,
                     num_owned_memories: _,
                     num_escaped_funcs: _,
+                    num_runtime_data: _,
+                    has_startup_func: _,
 
                     // used as the initial size below
                     size,
@@ -557,6 +868,9 @@ impl<P: PtrSize> VMOffsets<P> {
         }
 
         calculate_sizes! {
+            runtime_data_lengths: "runtime data lengths",
+            runtime_data_bases: "runtime data base pointers",
+            startup_func_ref: "startup funcref",
             defined_func_refs: "module functions",
             defined_tags: "defined tags",
             defined_globals: "defined globals",
@@ -569,6 +883,15 @@ impl<P: PtrSize> VMOffsets<P> {
             defined_memories: "defined memories",
             imported_memories: "imported memories",
         }
+    }
+}
+
+impl<P: PtrSize> GetPtrSize for VMOffsets<P> {
+    type Ptr = P;
+
+    #[inline]
+    fn get_ptr_size(&self) -> &Self::Ptr {
+        &self.ptr
     }
 }
 
@@ -587,6 +910,8 @@ impl<P: PtrSize> From<VMOffsetsFields<P>> for VMOffsets<P> {
             num_defined_globals: fields.num_defined_globals,
             num_defined_tags: fields.num_defined_tags,
             num_escaped_funcs: fields.num_escaped_funcs,
+            num_runtime_data: fields.num_runtime_data,
+            has_startup_func: fields.has_startup_func,
             imported_functions: 0,
             imported_tables: 0,
             imported_memories: 0,
@@ -598,6 +923,9 @@ impl<P: PtrSize> From<VMOffsetsFields<P>> for VMOffsets<P> {
             defined_globals: 0,
             defined_tags: 0,
             defined_func_refs: 0,
+            startup_func_ref: 0,
+            runtime_data_bases: 0,
+            runtime_data_lengths: 0,
             size: 0,
         };
 
@@ -632,61 +960,43 @@ impl<P: PtrSize> From<VMOffsetsFields<P>> for VMOffsets<P> {
 
         fields! {
             size(imported_memories)
-                = cmul(ret.num_imported_memories, ret.size_of_vmmemory_import()),
+                = cmul(ret.num_imported_memories, ret.ptr.vm_memory_import().size()),
             size(defined_memories)
                 = cmul(ret.num_defined_memories, ret.ptr.size_of_vmmemory_pointer()),
             size(owned_memories)
-                = cmul(ret.num_owned_memories, ret.ptr.size_of_vmmemory_definition()),
+                = cmul(ret.num_owned_memories, ret.ptr.vm_memory_definition().size()),
             size(imported_functions)
-                = cmul(ret.num_imported_functions, ret.size_of_vmfunction_import()),
+                = cmul(ret.num_imported_functions, ret.ptr.vm_function_import().size()),
             size(imported_tables)
-                = cmul(ret.num_imported_tables, ret.size_of_vmtable_import()),
+                = cmul(ret.num_imported_tables, ret.ptr.vm_table_import().size()),
             size(imported_globals)
-                = cmul(ret.num_imported_globals, ret.size_of_vmglobal_import()),
+                = cmul(ret.num_imported_globals, ret.ptr.vm_global_import().size()),
             size(imported_tags)
-                = cmul(ret.num_imported_tags, ret.size_of_vmtag_import()),
+                = cmul(ret.num_imported_tags, ret.ptr.vm_tag_import().size()),
             size(defined_tables)
-                = cmul(ret.num_defined_tables, ret.size_of_vmtable_definition()),
+                = cmul(ret.num_defined_tables, ret.ptr.vm_table_definition().size()),
             align(16),
             size(defined_globals)
-                = cmul(ret.num_defined_globals, ret.ptr.size_of_vmglobal_definition()),
+                = cmul(ret.num_defined_globals, ret.ptr.vm_global_definition().size()),
             size(defined_tags)
-                = cmul(ret.num_defined_tags, ret.ptr.size_of_vmtag_definition()),
+                = cmul(ret.num_defined_tags, ret.ptr.vm_tag_definition().size()),
+            align(u32::from(ret.ptr.size())),
             size(defined_func_refs) = cmul(
                 ret.num_escaped_funcs,
-                ret.ptr.size_of_vm_func_ref(),
+                ret.ptr.vm_func_ref().size(),
             ),
+            size(startup_func_ref) = if ret.has_startup_func {
+                ret.ptr.vm_func_ref().size()
+            } else {
+                0
+            },
+            size(runtime_data_bases) = cmul(ret.num_runtime_data, ret.ptr.size()),
+            size(runtime_data_lengths) = cmul(ret.num_runtime_data, 4),
         }
 
         ret.size = next_field_offset;
 
         return ret;
-    }
-}
-
-impl<P: PtrSize> VMOffsets<P> {
-    /// The offset of the `wasm_call` field.
-    #[inline]
-    pub fn vmfunction_import_wasm_call(&self) -> u8 {
-        0 * self.pointer_size()
-    }
-
-    /// The offset of the `array_call` field.
-    #[inline]
-    pub fn vmfunction_import_array_call(&self) -> u8 {
-        1 * self.pointer_size()
-    }
-
-    /// The offset of the `vmctx` field.
-    #[inline]
-    pub fn vmfunction_import_vmctx(&self) -> u8 {
-        2 * self.pointer_size()
-    }
-
-    /// Return the size of `VMFunctionImport`.
-    #[inline]
-    pub fn size_of_vmfunction_import(&self) -> u8 {
-        3 * self.pointer_size()
     }
 }
 
@@ -698,99 +1008,12 @@ impl<P: PtrSize> VMOffsets<P> {
     }
 }
 
-/// Offsets for `VMTableImport`.
-impl<P: PtrSize> VMOffsets<P> {
-    /// The offset of the `from` field.
-    #[inline]
-    pub fn vmtable_import_from(&self) -> u8 {
-        0 * self.pointer_size()
-    }
-
-    /// The offset of the `vmctx` field.
-    #[inline]
-    pub fn vmtable_import_vmctx(&self) -> u8 {
-        1 * self.pointer_size()
-    }
-
-    /// The offset of the `index` field.
-    #[inline]
-    pub fn vmtable_import_index(&self) -> u8 {
-        2 * self.pointer_size()
-    }
-
-    /// Return the size of `VMTableImport`.
-    #[inline]
-    pub fn size_of_vmtable_import(&self) -> u8 {
-        3 * self.pointer_size()
-    }
-}
-
 /// Offsets for `VMTableDefinition`.
 impl<P: PtrSize> VMOffsets<P> {
-    /// The offset of the `base` field.
-    #[inline]
-    pub fn vmtable_definition_base(&self) -> u8 {
-        0 * self.pointer_size()
-    }
-
-    /// The offset of the `current_elements` field.
-    pub fn vmtable_definition_current_elements(&self) -> u8 {
-        1 * self.pointer_size()
-    }
-
     /// The size of the `current_elements` field.
     #[inline]
     pub fn size_of_vmtable_definition_current_elements(&self) -> u8 {
         self.pointer_size()
-    }
-
-    /// Return the size of `VMTableDefinition`.
-    #[inline]
-    pub fn size_of_vmtable_definition(&self) -> u8 {
-        2 * self.pointer_size()
-    }
-}
-
-/// Offsets for `VMMemoryImport`.
-impl<P: PtrSize> VMOffsets<P> {
-    /// The offset of the `from` field.
-    #[inline]
-    pub fn vmmemory_import_from(&self) -> u8 {
-        0 * self.pointer_size()
-    }
-
-    /// The offset of the `vmctx` field.
-    #[inline]
-    pub fn vmmemory_import_vmctx(&self) -> u8 {
-        1 * self.pointer_size()
-    }
-
-    /// The offset of the `index` field.
-    #[inline]
-    pub fn vmmemory_import_index(&self) -> u8 {
-        2 * self.pointer_size()
-    }
-
-    /// Return the size of `VMMemoryImport`.
-    #[inline]
-    pub fn size_of_vmmemory_import(&self) -> u8 {
-        3 * self.pointer_size()
-    }
-}
-
-/// Offsets for `VMGlobalImport`.
-impl<P: PtrSize> VMOffsets<P> {
-    /// The offset of the `from` field.
-    #[inline]
-    pub fn vmglobal_import_from(&self) -> u8 {
-        0 * self.pointer_size()
-    }
-
-    /// Return the size of `VMGlobalImport`.
-    #[inline]
-    pub fn size_of_vmglobal_import(&self) -> u8 {
-        // `VMGlobalImport` has two pointers plus 8 bytes for `VMGlobalKind`
-        2 * self.pointer_size() + 8
     }
 }
 
@@ -799,22 +1022,7 @@ impl<P: PtrSize> VMOffsets<P> {
     /// Return the size of `VMSharedTypeIndex`.
     #[inline]
     pub fn size_of_vmshared_type_index(&self) -> u8 {
-        4
-    }
-}
-
-/// Offsets for `VMTagImport`.
-impl<P: PtrSize> VMOffsets<P> {
-    /// The offset of the `from` field.
-    #[inline]
-    pub fn vmtag_import_from(&self) -> u8 {
-        0 * self.pointer_size()
-    }
-
-    /// Return the size of `VMTagImport`.
-    #[inline]
-    pub fn size_of_vmtag_import(&self) -> u8 {
-        3 * self.pointer_size()
+        self.ptr.size_of_vmshared_type_index()
     }
 }
 
@@ -886,6 +1094,18 @@ impl<P: PtrSize> VMOffsets<P> {
         self.defined_func_refs
     }
 
+    /// The offset of the `runtime_data_bases` array.
+    #[inline]
+    pub fn vmctx_runtime_data_bases_begin(&self) -> u32 {
+        self.runtime_data_bases
+    }
+
+    /// The offset of the `runtime_data_lengths` array.
+    #[inline]
+    pub fn vmctx_runtime_data_lengths_begin(&self) -> u32 {
+        self.runtime_data_lengths
+    }
+
     /// Return the size of the `VMContext` allocation.
     #[inline]
     pub fn size_of_vmctx(&self) -> u32 {
@@ -897,7 +1117,7 @@ impl<P: PtrSize> VMOffsets<P> {
     pub fn vmctx_vmfunction_import(&self, index: FuncIndex) -> u32 {
         assert!(index.as_u32() < self.num_imported_functions);
         self.vmctx_imported_functions_begin()
-            + index.as_u32() * u32::from(self.size_of_vmfunction_import())
+            + index.as_u32() * u32::from(self.ptr.vm_function_import().size())
     }
 
     /// Return the offset to `VMTable` index `index`.
@@ -905,7 +1125,7 @@ impl<P: PtrSize> VMOffsets<P> {
     pub fn vmctx_vmtable_import(&self, index: TableIndex) -> u32 {
         assert!(index.as_u32() < self.num_imported_tables);
         self.vmctx_imported_tables_begin()
-            + index.as_u32() * u32::from(self.size_of_vmtable_import())
+            + index.as_u32() * u32::from(self.ptr.vm_table_import().size())
     }
 
     /// Return the offset to `VMMemoryImport` index `index`.
@@ -913,7 +1133,7 @@ impl<P: PtrSize> VMOffsets<P> {
     pub fn vmctx_vmmemory_import(&self, index: MemoryIndex) -> u32 {
         assert!(index.as_u32() < self.num_imported_memories);
         self.vmctx_imported_memories_begin()
-            + index.as_u32() * u32::from(self.size_of_vmmemory_import())
+            + index.as_u32() * u32::from(self.ptr.vm_memory_import().size())
     }
 
     /// Return the offset to `VMGlobalImport` index `index`.
@@ -921,21 +1141,23 @@ impl<P: PtrSize> VMOffsets<P> {
     pub fn vmctx_vmglobal_import(&self, index: GlobalIndex) -> u32 {
         assert!(index.as_u32() < self.num_imported_globals);
         self.vmctx_imported_globals_begin()
-            + index.as_u32() * u32::from(self.size_of_vmglobal_import())
+            + index.as_u32() * u32::from(self.ptr.vm_global_import().size())
     }
 
     /// Return the offset to `VMTagImport` index `index`.
     #[inline]
     pub fn vmctx_vmtag_import(&self, index: TagIndex) -> u32 {
         assert!(index.as_u32() < self.num_imported_tags);
-        self.vmctx_imported_tags_begin() + index.as_u32() * u32::from(self.size_of_vmtag_import())
+        self.vmctx_imported_tags_begin()
+            + index.as_u32() * u32::from(self.ptr.vm_tag_import().size())
     }
 
     /// Return the offset to `VMTableDefinition` index `index`.
     #[inline]
     pub fn vmctx_vmtable_definition(&self, index: DefinedTableIndex) -> u32 {
         assert!(index.as_u32() < self.num_defined_tables);
-        self.vmctx_tables_begin() + index.as_u32() * u32::from(self.size_of_vmtable_definition())
+        self.vmctx_tables_begin()
+            + index.as_u32() * u32::from(self.ptr.vm_table_definition().size())
     }
 
     /// Return the offset to the `*mut VMMemoryDefinition` at index `index`.
@@ -951,7 +1173,7 @@ impl<P: PtrSize> VMOffsets<P> {
     pub fn vmctx_vmmemory_definition(&self, index: OwnedMemoryIndex) -> u32 {
         assert!(index.as_u32() < self.num_owned_memories);
         self.vmctx_owned_memories_begin()
-            + index.as_u32() * u32::from(self.ptr.size_of_vmmemory_definition())
+            + index.as_u32() * u32::from(self.ptr.vm_memory_definition().size())
     }
 
     /// Return the offset to the `VMGlobalDefinition` index `index`.
@@ -959,14 +1181,14 @@ impl<P: PtrSize> VMOffsets<P> {
     pub fn vmctx_vmglobal_definition(&self, index: DefinedGlobalIndex) -> u32 {
         assert!(index.as_u32() < self.num_defined_globals);
         self.vmctx_globals_begin()
-            + index.as_u32() * u32::from(self.ptr.size_of_vmglobal_definition())
+            + index.as_u32() * u32::from(self.ptr.vm_global_definition().size())
     }
 
     /// Return the offset to the `VMTagDefinition` index `index`.
     #[inline]
     pub fn vmctx_vmtag_definition(&self, index: DefinedTagIndex) -> u32 {
         assert!(index.as_u32() < self.num_defined_tags);
-        self.vmctx_tags_begin() + index.as_u32() * u32::from(self.ptr.size_of_vmtag_definition())
+        self.vmctx_tags_begin() + index.as_u32() * u32::from(self.ptr.vm_tag_definition().size())
     }
 
     /// Return the offset to the `VMFuncRef` for the given function
@@ -975,75 +1197,113 @@ impl<P: PtrSize> VMOffsets<P> {
     pub fn vmctx_func_ref(&self, index: FuncRefIndex) -> u32 {
         assert!(!index.is_reserved_value());
         assert!(index.as_u32() < self.num_escaped_funcs);
-        self.vmctx_func_refs_begin() + index.as_u32() * u32::from(self.ptr.size_of_vm_func_ref())
+        self.vmctx_func_refs_begin() + index.as_u32() * u32::from(self.ptr.vm_func_ref().size())
+    }
+
+    /// Returns the offset to the `VMFuncRef` for the module startup function.
+    ///
+    /// Panics if this module does not have a startup function.
+    #[inline]
+    pub fn vmctx_startup_func_ref(&self) -> u32 {
+        assert!(self.has_startup_func);
+        self.startup_func_ref
+    }
+
+    /// Return the offset to the base of the runtime data segment at `index`.
+    #[inline]
+    pub fn vmctx_runtime_data_base(&self, index: RuntimeDataIndex) -> u32 {
+        assert!(!index.is_reserved_value());
+        assert!(index.as_u32() < self.num_runtime_data);
+        self.vmctx_runtime_data_bases_begin() + index.as_u32() * u32::from(self.ptr.size())
+    }
+
+    /// Return the offset to the length of the runtime data segment at `index`.
+    #[inline]
+    pub fn vmctx_runtime_data_length(&self, index: RuntimeDataIndex) -> u32 {
+        assert!(!index.is_reserved_value());
+        assert!(index.as_u32() < self.num_runtime_data);
+        self.vmctx_runtime_data_lengths_begin() + index.as_u32() * 4
     }
 
     /// Return the offset to the `wasm_call` field in `*const VMFunctionBody` index `index`.
     #[inline]
     pub fn vmctx_vmfunction_import_wasm_call(&self, index: FuncIndex) -> u32 {
-        self.vmctx_vmfunction_import(index) + u32::from(self.vmfunction_import_wasm_call())
+        self.vmctx_vmfunction_import(index) + u32::from(self.ptr.vm_function_import().wasm_call())
     }
 
     /// Return the offset to the `array_call` field in `*const VMFunctionBody` index `index`.
     #[inline]
     pub fn vmctx_vmfunction_import_array_call(&self, index: FuncIndex) -> u32 {
-        self.vmctx_vmfunction_import(index) + u32::from(self.vmfunction_import_array_call())
+        self.vmctx_vmfunction_import(index) + u32::from(self.ptr.vm_function_import().array_call())
     }
 
     /// Return the offset to the `vmctx` field in `*const VMFunctionBody` index `index`.
     #[inline]
     pub fn vmctx_vmfunction_import_vmctx(&self, index: FuncIndex) -> u32 {
-        self.vmctx_vmfunction_import(index) + u32::from(self.vmfunction_import_vmctx())
+        self.vmctx_vmfunction_import(index) + u32::from(self.ptr.vm_function_import().vmctx())
     }
 
     /// Return the offset to the `from` field in the imported `VMTable` at index
     /// `index`.
     #[inline]
     pub fn vmctx_vmtable_from(&self, index: TableIndex) -> u32 {
-        self.vmctx_vmtable_import(index) + u32::from(self.vmtable_import_from())
+        self.vmctx_vmtable_import(index) + u32::from(self.ptr.vm_table_import().from())
     }
 
     /// Return the offset to the `base` field in `VMTableDefinition` index `index`.
     #[inline]
     pub fn vmctx_vmtable_definition_base(&self, index: DefinedTableIndex) -> u32 {
-        self.vmctx_vmtable_definition(index) + u32::from(self.vmtable_definition_base())
+        self.vmctx_vmtable_definition(index) + u32::from(self.ptr.vm_table_definition().base())
     }
 
     /// Return the offset to the `current_elements` field in `VMTableDefinition` index `index`.
     #[inline]
     pub fn vmctx_vmtable_definition_current_elements(&self, index: DefinedTableIndex) -> u32 {
-        self.vmctx_vmtable_definition(index) + u32::from(self.vmtable_definition_current_elements())
+        self.vmctx_vmtable_definition(index)
+            + u32::from(self.ptr.vm_table_definition().current_elements())
     }
 
     /// Return the offset to the `from` field in `VMMemoryImport` index `index`.
     #[inline]
     pub fn vmctx_vmmemory_import_from(&self, index: MemoryIndex) -> u32 {
-        self.vmctx_vmmemory_import(index) + u32::from(self.vmmemory_import_from())
+        self.vmctx_vmmemory_import(index) + u32::from(self.ptr.vm_memory_import().from())
     }
 
     /// Return the offset to the `base` field in `VMMemoryDefinition` index `index`.
     #[inline]
     pub fn vmctx_vmmemory_definition_base(&self, index: OwnedMemoryIndex) -> u32 {
-        self.vmctx_vmmemory_definition(index) + u32::from(self.ptr.vmmemory_definition_base())
+        self.vmctx_vmmemory_definition(index) + u32::from(self.ptr.vm_memory_definition().base())
     }
 
     /// Return the offset to the `current_length` field in `VMMemoryDefinition` index `index`.
     #[inline]
     pub fn vmctx_vmmemory_definition_current_length(&self, index: OwnedMemoryIndex) -> u32 {
         self.vmctx_vmmemory_definition(index)
-            + u32::from(self.ptr.vmmemory_definition_current_length())
+            + u32::from(self.ptr.vm_memory_definition().current_length())
     }
 
     /// Return the offset to the `from` field in `VMGlobalImport` index `index`.
     #[inline]
     pub fn vmctx_vmglobal_import_from(&self, index: GlobalIndex) -> u32 {
-        self.vmctx_vmglobal_import(index) + u32::from(self.vmglobal_import_from())
+        self.vmctx_vmglobal_import(index) + u32::from(self.ptr.vm_global_import().from())
     }
 
     /// Return the offset to the `from` field in `VMTagImport` index `index`.
     #[inline]
     pub fn vmctx_vmtag_import_from(&self, index: TagIndex) -> u32 {
-        self.vmctx_vmtag_import(index) + u32::from(self.vmtag_import_from())
+        self.vmctx_vmtag_import(index) + u32::from(self.ptr.vm_tag_import().from())
+    }
+
+    /// Return the offset to the `vmctx` field in `VMTagImport` index `index`.
+    #[inline]
+    pub fn vmctx_vmtag_import_vmctx(&self, index: TagIndex) -> u32 {
+        self.vmctx_vmtag_import(index) + u32::from(self.ptr.vm_tag_import().vmctx())
+    }
+
+    /// Return the offset to the `index` field in `VMTagImport` index `index`.
+    #[inline]
+    pub fn vmctx_vmtag_import_index(&self, index: TagIndex) -> u32 {
+        self.vmctx_vmtag_import(index) + u32::from(self.ptr.vm_tag_import().index())
     }
 }
 
@@ -1099,7 +1359,7 @@ pub const VM_ARRAY_CALL_HOST_FUNC_MAGIC: u32 = u32::from_le_bytes(*b"ACHF");
 
 #[cfg(test)]
 mod tests {
-    use crate::vmoffsets::align;
+    use crate::vmoffsets::{VMOffsets, VMOffsetsFields, align};
 
     #[test]
     fn alignment() {
@@ -1111,4 +1371,35 @@ mod tests {
         assert!(is_aligned(align(33, 16)));
         assert!(is_aligned(align(31, 16)));
     }
+
+    #[test]
+    fn pointer_fields_aligned_after_tags() {
+        for ptr in [4u8, 8] {
+            for num_defined_tags in 0..4 {
+                let offsets = VMOffsets::from(VMOffsetsFields {
+                    ptr,
+                    num_imported_functions: 0,
+                    num_imported_tables: 0,
+                    num_imported_memories: 0,
+                    num_imported_globals: 0,
+                    num_imported_tags: 0,
+                    num_defined_tables: 0,
+                    num_defined_memories: 0,
+                    num_owned_memories: 0,
+                    num_defined_globals: 0,
+                    num_defined_tags,
+                    num_escaped_funcs: 1,
+                    num_runtime_data: 1,
+                    has_startup_func: true,
+                });
+                let ptr = u32::from(ptr);
+                assert_eq!(offsets.defined_func_refs % ptr, 0);
+                assert_eq!(offsets.startup_func_ref % ptr, 0);
+                assert_eq!(offsets.runtime_data_bases % ptr, 0);
+            }
+        }
+    }
 }
+
+/// The bit pattern of `VMLazyThread::forced()`.
+pub const VM_LAZY_THREAD_FORCED: u64 = 1;

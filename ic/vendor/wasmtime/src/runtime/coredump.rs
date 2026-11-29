@@ -9,12 +9,12 @@ use std::fmt;
 /// Representation of a core dump of a WebAssembly module
 ///
 /// When the Config::coredump_on_trap option is enabled this structure is
-/// attached to the [`anyhow::Error`] returned from many Wasmtime functions that
-/// execute WebAssembly such as [`Instance::new`] or [`Func::call`]. This can be
-/// acquired with the [`anyhow::Error::downcast`] family of methods to
-/// programmatically inspect the coredump. Otherwise since it's part of the
-/// error returned this will get printed along with the rest of the error when
-/// the error is logged.
+/// attached to the [`Error`](crate::Error) returned from many Wasmtime functions
+/// that execute WebAssembly such as [`Instance::new`] or [`Func::call`]. This
+/// can be acquired with the [`Error::downcast`](crate::Error::downcast) family
+/// of methods to programmatically inspect the coredump. Otherwise since it's
+/// part of the error returned this will get printed along with the rest of the
+/// error when the error is logged.
 ///
 /// Note that some state, such as Wasm locals or values on the operand stack,
 /// may be optimized away by the compiler or otherwise not recovered in the
@@ -39,10 +39,14 @@ pub struct WasmCoreDump {
 
 impl WasmCoreDump {
     pub(crate) fn new(store: &mut StoreOpaque, backtrace: WasmBacktrace) -> WasmCoreDump {
-        let modules: Vec<_> = store.modules().all_modules().cloned().collect();
+        let modules = store
+            .modules()
+            .all_modules()
+            .map(|(_, m)| m.clone())
+            .collect::<Vec<_>>();
         let instances: Vec<Instance> = store.all_instances().collect();
-        let mut store_memories: Vec<Memory> = store.all_memories().collect();
-        store_memories.retain(|m| !m.wasmtime_ty(store).shared);
+        let store_memories: Vec<Memory> =
+            store.all_memories().filter_map(|m| m.unshared()).collect();
 
         let mut store_globals: Vec<Global> = vec![];
         store.for_each_global(|_store, global| store_globals.push(global));
@@ -211,6 +215,12 @@ impl WasmCoreDump {
                             ty: wasm_encoder::AbstractHeapType::Exn,
                         })
                     }
+                    Val::ContRef(_) => {
+                        wasm_encoder::ConstExpr::ref_null(wasm_encoder::HeapType::Abstract {
+                            shared: false,
+                            ty: wasm_encoder::AbstractHeapType::Cont,
+                        })
+                    }
                 };
                 globals.global(
                     wasm_encoder::GlobalType {
@@ -261,9 +271,8 @@ impl WasmCoreDump {
 
                 let memories = instance
                     .all_memories(store.0)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|(_i, memory)| {
+                    .filter_map(|(_, m)| m.unshared())
+                    .map(|memory| {
                         memory_to_idx
                             .get(&memory.hash_key(&store.0))
                             .copied()

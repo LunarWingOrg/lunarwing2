@@ -1,14 +1,13 @@
-use anyhow::Result;
 use std::io::Write;
 use std::sync::Mutex;
 use std::time::Duration;
+use wasmtime::Result;
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime_wasi::p2::add_to_linker_async;
 use wasmtime_wasi::p2::bindings::{Command, clocks::wall_clock, filesystem::types as filesystem};
 use wasmtime_wasi::{
-    DirPerms, FilePerms, HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder, WasiCtxView,
-    WasiView,
+    FsPerms, HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
 };
 
 struct CommandCtx {
@@ -27,12 +26,10 @@ impl WasiView for CommandCtx {
 
 use test_programs_artifacts::*;
 
-foreach_api!(assert_test_exists);
+foreach_p2_api!(assert_test_exists);
 
 async fn instantiate(path: &str, ctx: CommandCtx) -> Result<(Store<CommandCtx>, Command)> {
-    let engine = test_programs_artifacts::engine(|config| {
-        config.async_support(true);
-    });
+    let engine = test_programs_artifacts::engine(|_config| {});
     let mut linker = Linker::new(&engine);
     add_to_linker_async(&mut linker)?;
 
@@ -43,7 +40,7 @@ async fn instantiate(path: &str, ctx: CommandCtx) -> Result<(Store<CommandCtx>, 
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
-async fn api_time() -> Result<()> {
+async fn p2_api_time() -> Result<()> {
     struct FakeWallClock;
 
     impl HostWallClock for FakeWallClock {
@@ -79,17 +76,18 @@ async fn api_time() -> Result<()> {
         .wall_clock(FakeWallClock)
         .build();
 
-    let (mut store, command) = instantiate(API_TIME_COMPONENT, CommandCtx { table, wasi }).await?;
+    let (mut store, command) =
+        instantiate(P2_API_TIME_COMPONENT, CommandCtx { table, wasi }).await?;
 
     command
         .wasi_cli_run()
         .call_run(&mut store)
         .await?
-        .map_err(|()| anyhow::anyhow!("command returned with failing exit status"))
+        .map_err(|()| wasmtime::format_err!("command returned with failing exit status"))
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
-async fn api_read_only() -> Result<()> {
+async fn p2_api_read_only() -> Result<()> {
     let dir = tempfile::tempdir()?;
 
     std::fs::File::create(dir.path().join("bar.txt"))?.write_all(b"And stood awhile in thought")?;
@@ -97,36 +95,36 @@ async fn api_read_only() -> Result<()> {
 
     let table = ResourceTable::new();
     let wasi = WasiCtxBuilder::new()
-        .preopened_dir(dir.path(), "/", DirPerms::READ, FilePerms::READ)?
+        .preopened_dir(dir.path(), "/", FsPerms::ReadOnly)?
         .build();
 
     let (mut store, command) =
-        instantiate(API_READ_ONLY_COMPONENT, CommandCtx { table, wasi }).await?;
+        instantiate(P2_API_READ_ONLY_COMPONENT, CommandCtx { table, wasi }).await?;
 
     command
         .wasi_cli_run()
         .call_run(&mut store)
         .await?
-        .map_err(|()| anyhow::anyhow!("command returned with failing exit status"))
+        .map_err(|()| wasmtime::format_err!("command returned with failing exit status"))
 }
 
 #[expect(
     dead_code,
     reason = "tested in the wasi-http crate, satisfying foreach_api! macro"
 )]
-fn api_proxy() {}
+fn p2_api_proxy() {}
 
 #[expect(
     dead_code,
     reason = "tested in the wasi-http crate, satisfying foreach_api! macro"
 )]
-fn api_proxy_streaming() {}
+fn p2_api_proxy_streaming() {}
 
 #[expect(
     dead_code,
     reason = "tested in the wasi-http crate, satisfying foreach_api! macro"
 )]
-fn api_proxy_forward_request() {}
+fn p2_api_proxy_forward_request() {}
 
 wasmtime::component::bindgen!({
     path: "src/p2/wit",
@@ -141,17 +139,15 @@ wasmtime::component::bindgen!({
 });
 
 #[test_log::test(tokio::test)]
-async fn api_reactor() -> Result<()> {
+async fn p2_api_reactor() -> Result<()> {
     let table = ResourceTable::new();
     let wasi = WasiCtxBuilder::new().env("GOOD_DOG", "gussie").build();
-    let engine = test_programs_artifacts::engine(|config| {
-        config.async_support(true);
-    });
+    let engine = test_programs_artifacts::engine(|_config| {});
     let mut linker = Linker::new(&engine);
     add_to_linker_async(&mut linker)?;
 
     let mut store = Store::new(&engine, CommandCtx { table, wasi });
-    let component = Component::from_file(&engine, API_REACTOR_COMPONENT)?;
+    let component = Component::from_file(&engine, P2_API_REACTOR_COMPONENT)?;
     let reactor = TestReactor::instantiate_async(&mut store, &component, &linker).await?;
 
     // Show that integration with the WASI context is working - the guest will

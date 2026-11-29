@@ -1,13 +1,10 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::mem;
 use std::ops::Deref;
 use wit_parser::*;
-
-// NB: keep in sync with `crates/wit-parser/src/ast/lex.rs`
-const PRINT_F32_F64_DEFAULT: bool = true;
 
 /// A utility for printing WebAssembly interface definitions to a string.
 pub struct WitPrinter<O: Output = OutputToString> {
@@ -20,8 +17,6 @@ pub struct WitPrinter<O: Output = OutputToString> {
 
     // Whether to print doc comments.
     emit_docs: bool,
-
-    print_f32_f64: bool,
 }
 
 impl Default for WitPrinter {
@@ -31,16 +26,12 @@ impl Default for WitPrinter {
 }
 
 impl<O: Output> WitPrinter<O> {
-    /// Craete new instance.
+    /// Create new instance.
     pub fn new(output: O) -> Self {
         Self {
             output,
             any_items: false,
             emit_docs: true,
-            print_f32_f64: match std::env::var("WIT_REQUIRE_F32_F64") {
-                Ok(s) => s == "1",
-                Err(_) => PRINT_F32_F64_DEFAULT,
-            },
         }
     }
 
@@ -180,6 +171,7 @@ impl<O: Output> WitPrinter<O> {
             self.new_item();
             self.print_docs(&func.docs);
             self.print_stability(&func.stability);
+            self.print_external_id(func.external_id.as_deref());
             self.print_name_type(func.item_name(), TypeKind::FunctionFreestanding);
             self.output.str(": ");
             self.print_function(resolve, func)?;
@@ -202,29 +194,40 @@ impl<O: Output> WitPrinter<O> {
         // Partition types defined in this interface into either those imported
         // from foreign interfaces or those defined locally.
         let mut types_to_declare = Vec::new();
-        let mut types_to_import: Vec<(_, &_, Vec<_>)> = Vec::new();
+        let mut types_to_import: Vec<(_, &TypeDef, Vec<_>)> = Vec::new();
         for (name, ty_id) in types {
             let ty = &resolve.types[ty_id];
+
+            // If `ty` points to another type, `other`, then this might actually
+            // be a `use`.
             if let TypeDefKind::Type(Type::Id(other)) = ty.kind {
                 let other = &resolve.types[other];
                 match other.owner {
                     TypeOwner::None => {}
+
+                    // `use` is only applicable when the owner of the current
+                    // set of types is different than the owner of `other`. Once
+                    // this is detected `types_to_import` is going to get
+                    // modified.
                     other_owner if owner != other_owner => {
                         let other_name = other
                             .name
                             .as_ref()
                             .ok_or_else(|| anyhow!("cannot import unnamed type"))?;
-                        if let Some((owner, stability, list)) = types_to_import.last_mut() {
-                            if *owner == other_owner && ty.stability == **stability {
+
+                        // As a convenience push onto the last set of types to
+                        // import if it's to the same interface and with
+                        // matching attributes.
+                        if let Some((prev_owner, prev_ty, list)) = types_to_import.last_mut() {
+                            if *prev_owner == other_owner
+                                && ty.stability == prev_ty.stability
+                                && ty.external_id == prev_ty.external_id
+                            {
                                 list.push((name, other_name));
                                 continue;
                             }
                         }
-                        types_to_import.push((
-                            other_owner,
-                            &ty.stability,
-                            vec![(name, other_name)],
-                        ));
+                        types_to_import.push((other_owner, ty, vec![(name, other_name)]));
                         continue;
                     }
                     _ => {}
@@ -240,9 +243,10 @@ impl<O: Output> WitPrinter<O> {
             TypeOwner::World(id) => resolve.worlds[id].package.unwrap(),
             TypeOwner::None => unreachable!(),
         };
-        for (owner, stability, tys) in types_to_import {
+        for (owner, ty, tys) in types_to_import {
             self.any_items = true;
-            self.print_stability(stability);
+            self.print_stability(&ty.stability);
+            self.print_external_id(ty.external_id.as_deref());
             self.output.keyword("use");
             self.output.str(" ");
             let id = match owner {
@@ -275,6 +279,7 @@ impl<O: Output> WitPrinter<O> {
             self.new_item();
             self.print_docs(&resolve.types[id].docs);
             self.print_stability(&resolve.types[id].stability);
+            self.print_external_id(resolve.types[id].external_id.as_deref());
             match resolve.types[id].kind {
                 TypeDefKind::Resource => self.print_resource(
                     resolve,
@@ -304,6 +309,7 @@ impl<O: Output> WitPrinter<O> {
         for func in funcs {
             self.print_docs(&func.docs);
             self.print_stability(&func.stability);
+            self.print_external_id(func.external_id.as_deref());
 
             match &func.kind {
                 FunctionKind::Constructor(_) => {}
@@ -361,18 +367,18 @@ impl<O: Output> WitPrinter<O> {
             FunctionKind::Method(_) | FunctionKind::AsyncMethod(_) => 1,
             _ => 0,
         };
-        for (i, (name, ty)) in func.params.iter().skip(params_to_skip).enumerate() {
+        for (i, param) in func.params.iter().skip(params_to_skip).enumerate() {
             if i > 0 {
                 self.output.str(", ");
             }
-            self.print_name_param(name);
+            self.print_name_param(&param.name);
             self.output.str(": ");
-            self.print_type_name(resolve, ty)?;
+            self.print_type_name(resolve, &param.ty)?;
         }
         self.output.str(")");
 
-        // constructors don't have their results printed
-        if let FunctionKind::Constructor(_) = func.kind {
+        // shorthand constructors don't have their results printed
+        if func.is_constructor_shorthand(resolve) {
             return Ok(());
         }
 
@@ -383,16 +389,36 @@ impl<O: Output> WitPrinter<O> {
         Ok(())
     }
 
+    /// Prints the world `id` within `resolve`.
+    ///
+    /// This is a little tricky to preserve round-tripping that WIT wants. This
+    /// function inherently can't preserve ordering of imports because resource
+    /// functions aren't guaranteed to be all adjacent to the resource itself
+    /// they're attached to. That means that at the very least, when printing
+    /// resource functions, items may be printed out-of-order.
+    ///
+    /// To help solve this the printing here is kept in sync with WIT encoding
+    /// of worlds which is to print items in the order of:
+    ///
+    /// * Any imported interface. Ordering between interfaces is preserved.
+    /// * Any types, including resource functions on those types. Ordering
+    ///   between types is preserved.
+    /// * Any functions, which may refer to those types. Ordering between
+    ///   functions is preserved.
+    ///
+    /// This keeps things printed in a roughly topological fashion and makes
+    /// round-tripping a bit more reliable.
     fn print_world(&mut self, resolve: &Resolve, id: WorldId) -> Result<()> {
         let prev_items = mem::replace(&mut self.any_items, false);
         let world = &resolve.worlds[id];
         let pkgid = world.package.unwrap();
         let mut types = Vec::new();
         let mut resource_funcs = HashMap::new();
+        let mut function_imports_to_print = Vec::new();
         for (name, import) in world.imports.iter() {
             match import {
-                WorldItem::Type(t) => match name {
-                    WorldKey::Name(s) => types.push((s.as_str(), *t)),
+                WorldItem::Type { id, .. } => match name {
+                    WorldKey::Name(s) => types.push((s.as_str(), *id)),
                     WorldKey::Interface(_) => unreachable!(),
                 },
                 _ => {
@@ -401,6 +427,8 @@ impl<O: Output> WitPrinter<O> {
                             resource_funcs.entry(id).or_insert(Vec::new()).push(f);
                             continue;
                         }
+                        function_imports_to_print.push((name, import));
+                        continue;
                     }
                     self.print_world_item(resolve, name, import, pkgid, "import")?;
                     // Don't put a blank line between imports, but count
@@ -416,6 +444,11 @@ impl<O: Output> WitPrinter<O> {
             types.into_iter(),
             &resource_funcs,
         )?;
+
+        for (name, import) in function_imports_to_print {
+            self.print_world_item(resolve, name, import, pkgid, "import")?;
+            self.any_items = true;
+        }
         if !world.exports.is_empty() {
             self.new_item();
         }
@@ -434,37 +467,58 @@ impl<O: Output> WitPrinter<O> {
         cur_pkg: PackageId,
         import_or_export_keyword: &str,
     ) -> Result<()> {
-        // Print inline item docs
-        if matches!(name, WorldKey::Name(_)) {
-            self.print_docs(match item {
-                WorldItem::Interface { id, .. } => &resolve.interfaces[*id].docs,
-                WorldItem::Function(f) => &f.docs,
-                // Types are handled separately
-                WorldItem::Type(_) => unreachable!(),
-            });
+        // Print docs for this import/export statement. For interfaces, prefer
+        // the docs attached to the statement itself (`WorldItem::Interface`'s
+        // `docs`); for an inline `import x: interface { .. }` with no statement
+        // docs fall back to the interface definition's docs.
+        let docs = match item {
+            WorldItem::Interface { id, docs, .. } => {
+                if docs.contents.is_some() {
+                    Some(docs)
+                } else if matches!(name, WorldKey::Name(_)) {
+                    Some(&resolve.interfaces[*id].docs)
+                } else {
+                    None
+                }
+            }
+            WorldItem::Function(f) => Some(&f.docs),
+            // Types are handled separately
+            WorldItem::Type { .. } => unreachable!(),
+        };
+        if let Some(docs) = docs {
+            self.print_docs(docs);
         }
 
         self.print_stability(item.stability(resolve));
+        self.print_external_id(resolve.external_id_value(name, item).as_deref());
         self.output.keyword(import_or_export_keyword);
         self.output.str(" ");
         match name {
             WorldKey::Name(name) => {
-                self.print_name_type(name, TypeKind::Other);
-                self.output.str(": ");
                 match item {
                     WorldItem::Interface { id, .. } => {
-                        assert!(resolve.interfaces[*id].name.is_none());
-                        self.output.keyword("interface");
-                        self.output.indent_start();
-                        self.print_interface(resolve, *id)?;
-                        self.output.indent_end();
+                        self.print_name_type(name, TypeKind::Other);
+                        self.output.str(": ");
+                        if resolve.interfaces[*id].name.is_none() {
+                            // `import label: interface { .. }` syntax
+                            self.output.keyword("interface");
+                            self.output.indent_start();
+                            self.print_interface(resolve, *id)?;
+                            self.output.indent_end();
+                        } else {
+                            // `import label: use-path;` syntax
+                            self.print_path_to_interface(resolve, *id, cur_pkg)?;
+                            self.output.semicolon();
+                        }
                     }
                     WorldItem::Function(f) => {
+                        self.print_name_type(&f.name, TypeKind::Other);
+                        self.output.str(": ");
                         self.print_function(resolve, f)?;
                         self.output.semicolon();
                     }
                     // Types are handled separately
-                    WorldItem::Type(_) => unreachable!(),
+                    WorldItem::Type { .. } => unreachable!(),
                 }
             }
             WorldKey::Interface(id) => {
@@ -514,20 +568,8 @@ impl<O: Output> WitPrinter<O> {
             Type::S16 => self.output.ty("s16", TypeKind::BuiltIn),
             Type::S32 => self.output.ty("s32", TypeKind::BuiltIn),
             Type::S64 => self.output.ty("s64", TypeKind::BuiltIn),
-            Type::F32 => {
-                if self.print_f32_f64 {
-                    self.output.ty("f32", TypeKind::BuiltIn)
-                } else {
-                    self.output.ty("f32", TypeKind::BuiltIn)
-                }
-            }
-            Type::F64 => {
-                if self.print_f32_f64 {
-                    self.output.ty("f64", TypeKind::BuiltIn)
-                } else {
-                    self.output.ty("f64", TypeKind::BuiltIn)
-                }
-            }
+            Type::F32 => self.output.ty("f32", TypeKind::BuiltIn),
+            Type::F64 => self.output.ty("f64", TypeKind::BuiltIn),
             Type::Char => self.output.ty("char", TypeKind::BuiltIn),
             Type::String => self.output.ty("string", TypeKind::BuiltIn),
             Type::ErrorContext => self.output.ty("error-context", TypeKind::BuiltIn),
@@ -571,6 +613,21 @@ impl<O: Output> WitPrinter<O> {
                         self.output.ty("list", TypeKind::BuiltIn);
                         self.output.generic_args_start();
                         self.print_type_name(resolve, ty)?;
+                        self.output.generic_args_end();
+                    }
+                    TypeDefKind::Map(key_ty, value_ty) => {
+                        self.output.ty("map", TypeKind::BuiltIn);
+                        self.output.generic_args_start();
+                        self.print_type_name(resolve, key_ty)?;
+                        self.output.str(", ");
+                        self.print_type_name(resolve, value_ty)?;
+                        self.output.generic_args_end();
+                    }
+                    TypeDefKind::FixedLengthList(ty, size) => {
+                        self.output.ty("list", TypeKind::BuiltIn);
+                        self.output.generic_args_start();
+                        self.print_type_name(resolve, ty)?;
+                        self.output.push_str(&format!(", {}", *size));
                         self.output.generic_args_end();
                     }
                     TypeDefKind::Type(ty) => self.print_type_name(resolve, ty)?,
@@ -746,6 +803,12 @@ impl<O: Output> WitPrinter<O> {
                     TypeDefKind::Enum(e) => self.declare_enum(ty.name.as_deref(), e)?,
                     TypeDefKind::List(inner) => {
                         self.declare_list(resolve, ty.name.as_deref(), inner)?
+                    }
+                    TypeDefKind::Map(key, value) => {
+                        self.declare_map(resolve, ty.name.as_deref(), key, value)?
+                    }
+                    TypeDefKind::FixedLengthList(inner, size) => {
+                        self.declare_fixed_length_list(resolve, ty.name.as_deref(), inner, *size)?
                     }
                     TypeDefKind::Type(inner) => match ty.name.as_deref() {
                         Some(name) => {
@@ -960,6 +1023,55 @@ impl<O: Output> WitPrinter<O> {
         Ok(())
     }
 
+    fn declare_map(
+        &mut self,
+        resolve: &Resolve,
+        name: Option<&str>,
+        key_ty: &Type,
+        value_ty: &Type,
+    ) -> Result<()> {
+        if let Some(name) = name {
+            self.output.keyword("type");
+            self.output.str(" ");
+            self.print_name_type(name, TypeKind::Map);
+            self.output.str(" = ");
+            self.output.ty("map", TypeKind::BuiltIn);
+            self.output.str("<");
+            self.print_type_name(resolve, key_ty)?;
+            self.output.str(", ");
+            self.print_type_name(resolve, value_ty)?;
+            self.output.str(">");
+            self.output.semicolon();
+            return Ok(());
+        }
+
+        Ok(())
+    }
+
+    fn declare_fixed_length_list(
+        &mut self,
+        resolve: &Resolve,
+        name: Option<&str>,
+        ty: &Type,
+        elements: u32,
+    ) -> Result<()> {
+        if let Some(name) = name {
+            self.output.keyword("type");
+            self.output.str(" ");
+            self.print_name_type(name, TypeKind::List);
+            self.output.str(" = ");
+            self.output.ty("list", TypeKind::BuiltIn);
+            self.output.str("<");
+            self.print_type_name(resolve, ty)?;
+            self.output.str(&format!(", {elements}"));
+            self.output.str(">");
+            self.output.semicolon();
+            return Ok(());
+        }
+
+        Ok(())
+    }
+
     fn declare_stream(
         &mut self,
         resolve: &Resolve,
@@ -1006,7 +1118,7 @@ impl<O: Output> WitPrinter<O> {
         Ok(())
     }
 
-    fn escape_name(name: &str) -> Cow<str> {
+    fn escape_name(name: &str) -> Cow<'_, str> {
         if is_keyword(name) {
             Cow::Owned(format!("%{name}"))
         } else {
@@ -1080,6 +1192,40 @@ impl<O: Output> WitPrinter<O> {
             }
         }
     }
+
+    fn print_external_id(&mut self, id: Option<&str>) {
+        let Some(id) = id else {
+            return;
+        };
+        self.output.keyword("@external-id");
+        self.output.str("(\"");
+        let mut buf = [0; 4];
+        for c in id.chars() {
+            if c.is_ascii_alphanumeric()
+                || c == '-'
+                || c == '_'
+                || c == '.'
+                || c == '/'
+                || c == ':'
+                || c == ' '
+            {
+                self.output.push_str(c.encode_utf8(&mut buf));
+                continue;
+            }
+            match c {
+                '\\' => self.output.push_str("\\\\"),
+                '"' => self.output.push_str("\\\""),
+                '\n' => self.output.push_str("\\n"),
+                '\r' => self.output.push_str("\\r"),
+                '\t' => self.output.push_str("\\t"),
+                _ => {
+                    self.output.push_str(&format!("\\u{{{:x}}}", c as u32));
+                }
+            }
+        }
+        self.output.str("\")");
+        self.output.newline();
+    }
 }
 
 fn is_keyword(name: &str) -> bool {
@@ -1130,6 +1276,7 @@ fn is_keyword(name: &str) -> bool {
             | "constructor"
             | "error-context"
             | "async"
+            | "map"
     )
 }
 
@@ -1141,8 +1288,8 @@ fn is_keyword(name: &str) -> bool {
 pub trait Output {
     /// Push a string slice into a buffer or an output.
     ///
-    /// Parameter `src` can contain punctation characters, and must be escaped
-    /// when outputing to languages like HTML.
+    /// Parameter `src` can contain punctuation characters, and must be escaped
+    /// when outputting to languages like HTML.
     /// Helper function used exclusively by the default implementations of trait methods.
     /// This function is not called directly by `WitPrinter`.
     /// When overriding all the trait methods, users do not need to handle this function.
@@ -1165,9 +1312,9 @@ pub trait Output {
     /// Called only from the default implementation functions of this trait.
     fn indent_and_print(&mut self, src: &str) {
         assert!(!src.contains('\n'));
-        let idented = self.indent_if_needed();
-        if idented && src.starts_with(' ') {
-            panic!("cannot add a space at the begining of a line");
+        let indented = self.indent_if_needed();
+        if indented && src.starts_with(' ') {
+            panic!("cannot add a space at the beginning of a line");
         }
         self.push_str(src);
     }
@@ -1238,8 +1385,8 @@ pub trait Output {
     }
 
     /// Any string that does not have a specialized function is added.
-    /// Parameter `src` can contain punctation characters, and must be escaped
-    /// when outputing to languages like HTML.
+    /// Parameter `src` can contain punctuation characters, and must be escaped
+    /// when outputting to languages like HTML.
     fn str(&mut self, src: &str) {
         self.indent_and_print(src);
     }
@@ -1276,6 +1423,8 @@ pub enum TypeKind {
     InterfacePath,
     /// A list type name.
     List,
+    /// A map type name.
+    Map,
     /// A namespace declaration.
     NamespaceDeclaration,
     /// A namespace when printing a path, for example in `use`.

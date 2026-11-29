@@ -4,8 +4,10 @@
 //      magic: u32,
 //      builtins: &'static VMComponentBuiltins,
 //      limits: *const VMStoreContext,
-//      flags: [VMGlobalDefinition; component.num_runtime_component_instances],
+//      may_leave: [VMGlobalDefinition; component.num_runtime_component_instances],
+//      task_may_block: u32,
 //      trampoline_func_refs: [VMFuncRef; component.num_trampolines],
+//      unsafe_intrinsics: [VMFuncRef; component.num_unsafe_intrinsics],
 //      lowerings: [VMLowering; component.num_lowerings],
 //      memories: [*mut VMMemoryDefinition; component.num_runtime_memories],
 //      tables: [VMTable; component.num_runtime_tables],
@@ -14,6 +16,7 @@
 //      resource_destructors: [*mut VMFuncRef; component.num_resources],
 // }
 
+use crate::GetPtrSize;
 use crate::PtrSize;
 use crate::component::*;
 
@@ -22,18 +25,6 @@ use crate::component::*;
 /// This is stored at the start of all `VMComponentContext` structures and
 /// double-checked on `VMComponentContext::from_opaque`.
 pub const VMCOMPONENT_MAGIC: u32 = u32::from_le_bytes(*b"comp");
-
-/// Flag for the `VMComponentContext::flags` field which corresponds to the
-/// canonical ABI flag `may_leave`
-pub const FLAG_MAY_LEAVE: i32 = 1 << 0;
-
-/// Flag for the `VMComponentContext::flags` field which corresponds to the
-/// canonical ABI flag `may_enter`
-pub const FLAG_MAY_ENTER: i32 = 1 << 1;
-
-/// Flag for the `VMComponentContext::flags` field which is set whenever a
-/// function is called to indicate that `post_return` must be called next.
-pub const FLAG_NEEDS_POST_RETURN: i32 = 1 << 2;
 
 /// Runtime offsets within a `VMComponentContext` for a specific component.
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +49,9 @@ pub struct VMComponentOffsets<P> {
     pub num_runtime_component_instances: u32,
     /// Number of cranelift-compiled trampolines required for this component.
     pub num_trampolines: u32,
+    /// Number of `VMFuncRef`s for unsafe intrinsics within this component's
+    /// context.
+    pub num_unsafe_intrinsics: u32,
     /// Number of resources within a component which need destructors stored.
     pub num_resources: u32,
 
@@ -65,8 +59,10 @@ pub struct VMComponentOffsets<P> {
     magic: u32,
     builtins: u32,
     vm_store_context: u32,
-    flags: u32,
+    may_leave: u32,
+    task_may_block: u32,
     trampoline_func_refs: u32,
+    intrinsic_func_refs: u32,
     lowerings: u32,
     memories: u32,
     tables: u32,
@@ -75,6 +71,15 @@ pub struct VMComponentOffsets<P> {
     post_returns: u32,
     resource_destructors: u32,
     size: u32,
+}
+
+impl<P: PtrSize> GetPtrSize for VMComponentOffsets<P> {
+    type Ptr = P;
+
+    #[inline]
+    fn get_ptr_size(&self) -> &Self::Ptr {
+        &self.ptr
+    }
 }
 
 #[inline]
@@ -97,12 +102,36 @@ impl<P: PtrSize> VMComponentOffsets<P> {
             num_runtime_post_returns: component.num_runtime_post_returns,
             num_runtime_component_instances: component.num_runtime_component_instances,
             num_trampolines: component.trampolines.len().try_into().unwrap(),
+            num_unsafe_intrinsics: if let Some(i) = component
+                .unsafe_intrinsics
+                .iter()
+                .rposition(|x| x.is_some())
+            {
+                // Note: We do not currently have an indirection between "the
+                // `i`th unsafe intrinsic in the vmctx" and
+                // `UnsafeIntrinsic::from_u32(i)`, so therefore if we are
+                // compiling in *any* intrinsics, we need to include space for
+                // all of them up to the max `i` that is used.
+                //
+                // We _could_ introduce such an indirection via a map in
+                // `Component` like `PrimaryMap<UnsafeIntrinsicIndex,
+                // UnsafeIntrinsic>`, and that would allow us to densely pack
+                // intrinsics in the vmctx. However we do not do that today
+                // because there are very few unsafe intrinsics, and we do not
+                // see that changing anytime soon, so we aren't wasting much
+                // space.
+                u32::try_from(i + 1).unwrap()
+            } else {
+                0
+            },
             num_resources: component.num_resources,
             magic: 0,
             builtins: 0,
             vm_store_context: 0,
-            flags: 0,
+            may_leave: 0,
+            task_may_block: 0,
             trampoline_func_refs: 0,
+            intrinsic_func_refs: 0,
             lowerings: 0,
             memories: 0,
             tables: 0,
@@ -143,12 +172,14 @@ impl<P: PtrSize> VMComponentOffsets<P> {
             size(builtins) = ret.ptr.size(),
             size(vm_store_context) = ret.ptr.size(),
             align(16),
-            size(flags) = cmul(ret.num_runtime_component_instances, ret.ptr.size_of_vmglobal_definition()),
+            size(may_leave) = cmul(ret.num_runtime_component_instances, ret.ptr.vm_global_definition().size()),
+            size(task_may_block) = ret.ptr.vm_global_definition().size(),
             align(u32::from(ret.ptr.size())),
-            size(trampoline_func_refs) = cmul(ret.num_trampolines, ret.ptr.size_of_vm_func_ref()),
+            size(trampoline_func_refs) = cmul(ret.num_trampolines, ret.ptr.vm_func_ref().size()),
+            size(intrinsic_func_refs) = cmul(ret.num_unsafe_intrinsics, ret.ptr.vm_func_ref().size()),
             size(lowerings) = cmul(ret.num_lowerings, ret.ptr.size() * 2),
             size(memories) = cmul(ret.num_runtime_memories, ret.ptr.size()),
-            size(tables) = cmul(ret.num_runtime_tables, ret.size_of_vmtable_import()),
+            size(tables) = cmul(ret.num_runtime_tables, ret.ptr.vm_table_import().size()),
             size(reallocs) = cmul(ret.num_runtime_reallocs, ret.ptr.size()),
             size(callbacks) = cmul(ret.num_runtime_callbacks, ret.ptr.size()),
             size(post_returns) = cmul(ret.num_runtime_post_returns, ret.ptr.size()),
@@ -183,11 +214,16 @@ impl<P: PtrSize> VMComponentOffsets<P> {
         self.builtins
     }
 
-    /// The offset of the `flags` field.
+    /// The offset of the `may_leave` flag for the given component instance.
     #[inline]
-    pub fn instance_flags(&self, index: RuntimeComponentInstanceIndex) -> u32 {
+    pub fn may_leave(&self, index: RuntimeComponentInstanceIndex) -> u32 {
         assert!(index.as_u32() < self.num_runtime_component_instances);
-        self.flags + index.as_u32() * u32::from(self.ptr.size_of_vmglobal_definition())
+        self.may_leave + index.as_u32() * u32::from(self.ptr.vm_global_definition().size())
+    }
+
+    /// The offset of the `task_may_block` field.
+    pub fn task_may_block(&self) -> u32 {
+        self.task_may_block
     }
 
     /// The offset of the `vm_store_context` field.
@@ -206,7 +242,21 @@ impl<P: PtrSize> VMComponentOffsets<P> {
     #[inline]
     pub fn trampoline_func_ref(&self, index: TrampolineIndex) -> u32 {
         assert!(index.as_u32() < self.num_trampolines);
-        self.trampoline_func_refs() + index.as_u32() * u32::from(self.ptr.size_of_vm_func_ref())
+        self.trampoline_func_refs() + index.as_u32() * u32::from(self.ptr.vm_func_ref().size())
+    }
+
+    /// The offset of the `unsafe_intrinsic_func_refs` field.
+    #[inline]
+    pub fn unsafe_intrinsic_func_refs(&self) -> u32 {
+        self.intrinsic_func_refs
+    }
+
+    /// The offset of the `VMFuncRef` for the `intrinsic` specified.
+    #[inline]
+    pub fn unsafe_intrinsic_func_ref(&self, intrinsic: UnsafeIntrinsic) -> u32 {
+        assert!(intrinsic.index() < self.num_unsafe_intrinsics);
+        self.unsafe_intrinsic_func_refs()
+            + intrinsic.index() * u32::from(self.ptr.vm_func_ref().size())
     }
 
     /// The offset of the `lowerings` field.
@@ -276,14 +326,7 @@ impl<P: PtrSize> VMComponentOffsets<P> {
     #[inline]
     pub fn runtime_table(&self, index: RuntimeTableIndex) -> u32 {
         assert!(index.as_u32() < self.num_runtime_tables);
-        self.runtime_tables() + index.as_u32() * u32::from(self.size_of_vmtable_import())
-    }
-
-    /// Return the size of `VMTableImport`, used here to hold the pointers to
-    /// the `VMTableDefinition` and `VMContext`.
-    #[inline]
-    pub fn size_of_vmtable_import(&self) -> u8 {
-        3 * self.pointer_size()
+        self.runtime_tables() + index.as_u32() * u32::from(self.ptr.vm_table_import().size())
     }
 
     /// The offset of the base of the `runtime_reallocs` field

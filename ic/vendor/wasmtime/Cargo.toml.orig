@@ -17,7 +17,6 @@ workspace = true
 all-features = true
 
 [dependencies]
-wasmtime-asm-macros = { workspace = true, optional = true }
 wasmtime-environ = { workspace = true }
 wasmtime-jit-debug = { workspace = true, optional = true }
 wasmtime-jit-icache-coherence = { workspace = true, optional = true }
@@ -28,37 +27,35 @@ wasmtime-unwinder = { workspace = true, optional = true }
 wasmtime-winch = { workspace = true, optional = true }
 wasmtime-component-macro = { workspace = true, optional = true }
 wasmtime-component-util = { workspace = true, optional = true }
-wasmtime-slab = { workspace = true, optional = true }
 wasmtime-versioned-export-macros = { workspace = true }
 wasmtime-wmemcheck = { workspace = true, optional = true }
-wasmtime-math = { workspace = true }
+wasmtime-core = { workspace = true, features = ['serde'] }
 pulley-interpreter = { workspace = true }
 target-lexicon = { workspace = true }
 wasmparser = { workspace = true }
 wasm-encoder = { workspace = true, optional = true }
 wasm-wave = { workspace = true, optional = true }
-anyhow = { workspace = true }
+wasm-compose = { workspace = true, optional = true }
+wit-parser = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 libc = { workspace = true }
-cfg-if = { workspace = true }
 log = { workspace = true }
 wat = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true, optional = true }
 postcard = { workspace = true }
-indexmap = { workspace = true }
 once_cell = { version = "1.12.0", optional = true }
-rayon = { version = "1.0", optional = true }
+rayon = { workspace = true, optional = true }
 object = { workspace = true, features = ['unaligned'] }
 async-trait = { workspace = true, optional = true }
 encoding_rs = { version = "0.8.31", optional = true }
-bumpalo = "3.11.0"
-fxprof-processed-profile = { version = "0.6.0", optional = true }
+bumpalo = { workspace = true }
+fxprof-processed-profile = { version = "0.8.1", optional = true }
 gimli = { workspace = true, optional = true }
 addr2line = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true }
-hashbrown = { workspace = true, features = ["default-hasher"] }
 bitflags = { workspace = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
 bytes = { workspace = true, optional = true }
@@ -98,12 +95,12 @@ rustix = { workspace = true, optional = true, features = ["mm", "param"] }
 [dev-dependencies]
 env_logger = { workspace = true }
 proptest = { workspace = true }
-rand = { workspace = true }
+rand = { workspace = true, features = ['thread_rng'] }
 tempfile = { workspace = true }
-wasi-common = { path = "../wasi-common", default-features = true }
 libtest-mimic = { workspace = true }
 cranelift-native = { workspace = true }
 wasmtime-test-util = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync", "rt-multi-thread"] }
 
 [build-dependencies]
 cc = { workspace = true, optional = true }
@@ -111,6 +108,10 @@ wasmtime-versioned-export-macros = { workspace = true, optional = true }
 
 [[test]]
 name = "host_segfault"
+harness = false
+
+[[test]]
+name = "engine_across_forks"
 harness = false
 
 [[test]]
@@ -128,9 +129,12 @@ harness = false
 # for a particular embedding.
 [features]
 default = [
+  'anyhow',
   'async',
+  'backtrace',
   'cache',
   'gc',
+  'gc-copying',
   'gc-drc',
   'gc-null',
   'wat',
@@ -144,10 +148,20 @@ default = [
   'debug-builtins',
   'runtime',
   'component-model',
+  'component-model-async',
   'threads',
   'stack-switching',
   'std',
+  'debug',
+  'compile-time-builtins',
+  'wit-parser',
 ]
+
+# Enables conversion helpers between `anyhow::Error` and `wasmtime::Error`.
+anyhow = ["wasmtime-environ/anyhow"]
+
+# Enables backtrace capturing in `wasmtime::Error`.
+backtrace = ["std", "wasmtime-environ/backtrace"]
 
 # An on-by-default feature enabling runtime compilation of WebAssembly modules
 # with the Cranelift compiler. Cranelift is the default compilation backend of
@@ -173,7 +187,7 @@ pulley = [
 ]
 
 # Enables support for incremental compilation cache to be enabled in `Config`.
-incremental-cache = ["wasmtime-cranelift?/incremental-cache", "std"]
+incremental-cache = ["std"]
 
 # Enables support for profiling guest modules.
 profiling = [
@@ -196,7 +210,6 @@ cache = ["dep:wasmtime-cache", "std"]
 # `async fn` and calling functions asynchronously.
 async = [
   "dep:wasmtime-fiber",
-  "dep:async-trait",
   "wasmtime-component-macro?/async",
   "runtime",
 ]
@@ -217,8 +230,6 @@ all-arch = ["wasmtime-cranelift?/all-arch", "wasmtime-winch?/all-arch", "pulley"
 # testing purposes.
 component-model = [
   "wasmtime-environ/component-model",
-  "wasmtime-cranelift?/component-model",
-  "wasmtime-winch?/component-model",
   "dep:wasmtime-component-macro",
   "dep:wasmtime-component-util",
   "dep:encoding_rs",
@@ -227,8 +238,6 @@ component-model = [
 
 wmemcheck = [
   "dep:wasmtime-wmemcheck",
-  "wasmtime-cranelift?/wmemcheck",
-  "wasmtime-winch?/wmemcheck",
   "wasmtime-environ/wmemcheck",
   "std",
 ]
@@ -238,7 +247,7 @@ trace-log = ["wasmtime-cranelift?/trace-log"]
 
 # Enables support for demangling WebAssembly function names at runtime in
 # errors such as backtraces.
-demangle = ["wasmtime-environ/demangle", "std"]
+demangle = ["wasmtime-environ/demangle"]
 
 # Enable support for generating core dumps on traps.
 coredump = ["dep:wasm-encoder", "runtime", "std"]
@@ -255,12 +264,11 @@ runtime = [
   "dep:smallvec",
   "dep:mach2",
   "dep:memfd",
-  "dep:wasmtime-asm-macros",
-  "dep:wasmtime-slab",
   "dep:wasmtime-versioned-export-macros",
   "dep:windows-sys",
   "pulley-interpreter/interp",
   "dep:wasmtime-unwinder",
+  "dep:async-trait",
 ]
 
 # Enable support for garbage collection-related things.
@@ -279,42 +287,25 @@ runtime = [
 # load and run Wasm that uses those proposals.
 #
 # You can additionally configure which GC implementations are enabled via the
-# `gc-drc` and `gc-null` features.
-gc = [
-  "wasmtime-environ/gc",
-  "wasmtime-cranelift?/gc",
-  "wasmtime-winch?/gc",
-]
+# `gc-drc`, `gc-null`, and `gc-copying` features.
+gc = ["wasmtime-environ/gc"]
 
 # Enable the deferred reference counting garbage collector.
-gc-drc = [
-  "gc",
-  "wasmtime-environ/gc-drc",
-  "wasmtime-cranelift?/gc-drc",
-  "wasmtime-winch?/gc-drc",
-]
+gc-drc = ["gc", "wasmtime-environ/gc-drc"]
 
 # Enable the null garbage collector.
-gc-null = [
-  "gc",
-  "wasmtime-environ/gc-null",
-  "wasmtime-cranelift?/gc-null",
-  "wasmtime-winch?/gc-null",
-]
+gc-null = ["gc", "wasmtime-environ/gc-null"]
+
+# Enable the copying garbage collector.
+gc-copying = ["gc", "wasmtime-environ/gc-copying"]
 
 # Enable runtime support for the WebAssembly threads proposal.
-threads = [
-  "wasmtime-cranelift?/threads",
-  "wasmtime-winch?/threads",
-  "std",
-]
+threads = ["std"]
 
 stack-switching = [
   "runtime",
   "std",
   "wasmtime-environ/stack-switching",
-  "wasmtime-cranelift?/stack-switching",
-  "wasmtime-winch?/stack-switching",
 ]
 
 # Controls whether backtraces will attempt to parse DWARF information in
@@ -330,15 +321,16 @@ addr2line = ["dep:addr2line", "dep:gimli", "std"]
 std = [
   'postcard/use-std',
   'wasmtime-environ/std',
+  'wasmtime-core/std',
   'object/std',
   'once_cell',
   'wasmtime-fiber?/std',
   'pulley-interpreter/std',
-  'wasmtime-math/std',
   'addr2line?/std',
   "dep:rustix",
   "wasmtime-jit-icache-coherence",
   "wasmtime-jit-debug?/std",
+  "futures?/std",
 ]
 
 # Enables support for the `Store::call_hook` API which enables injecting custom
@@ -348,7 +340,12 @@ call-hook = []
 
 # Enables support for "memory protection keys" which can be used in conjunction
 # with the pooling allocator on x64 to compact linear memory allocations.
-memory-protection-keys = ["pooling-allocator"]
+memory-protection-keys = [
+  "pooling-allocator",
+  # MPK currently relies on call-hooks to manage the PKRU register for the host,
+  # so this is implicitly enabled when MPK is enabled.
+  "call-hook",
+]
 
 # Enables a re-export of wasmparser, so that an embedder of Wasmtime can use
 # exactly the version of the parser library that Wasmtime does. Sometimes this
@@ -368,7 +365,10 @@ reexport-wasmparser = []
 
 # Enables instances of the traits defined in the wasm-wave crate, which
 # provides a human-readable text format for component values.
-wave = ["dep:wasm-wave", 'component-model']
+wave = ["dep:wasm-wave", "component-model", "std"]
+
+# Enables instance of ExportLookup for wit_parser::ItemName
+wit-parser = ["dep:wit-parser", "component-model", "std"]
 
 # For platforms that Wasmtime does not have support for Wasmtime will disable
 # the use of virtual memory by default, for example allocating linear memories
@@ -385,24 +385,50 @@ custom-virtual-memory = []
 # Same as `custom-virtual-memory` above, but for custom signal-handling APIs.
 custom-native-signals = []
 
+# Same as `custom-virtual-memory` above, but for custom sync primitive APIs.
+custom-sync-primitives = []
+
+# Same as `custom-virtual-memory` above, but for custom fiber APIs.
+custom-fiber = ["wasmtime-fiber?/custom"]
+
 # Off-by-default support to profile the Pulley interpreter. This has a
 # performance hit, even when not profiling, so it's disabled by default at
 # compile time.
-profile-pulley = ['pulley', 'profiling', 'pulley-interpreter/profile']
+profile-pulley = [
+    "anyhow",
+    "profiling",
+    "pulley",
+    "pulley-interpreter/interp",
+    "pulley-interpreter/profile",
+]
 
 # Enables support for the Component Model Async ABI, along with `future`,
 # `stream`, and `error-context` types.
 component-model-async = [
   "async",
   "component-model",
-  "std",
   "wasmtime-component-macro?/component-model-async",
   "dep:futures",
-  "futures/std",
 ]
 
-# Enables support for `stream` interop with the `bytes` crate.
-component-model-async-bytes = [
-  "component-model-async",
+# Enables support and interop with the `Bytes` and `BytesMut` types contained
+# within the `bytes` crate. This enables lift/lower impls, for example, as well
+# as stream-related impls for `component-model-async` if that's enabled.
+component-model-bytes = [
   "dep:bytes",
+]
+
+# Enables support for guest debugging.
+debug = [
+    'runtime',
+    'async'
+]
+
+# Enables support for defining compile-time builtins.
+compile-time-builtins = ['anyhow', 'dep:wasm-compose', 'dep:tempfile']
+
+# Enable support for the common base infrastructure of record/replay
+rr = [
+  "component-model",
+  "wasmtime-environ/rr"
 ]

@@ -10,15 +10,14 @@ bitflags::bitflags! {
         const STORE = 1 << 2;
         const TRACING = 1 << 3;
         const VERBOSE_TRACING = 1 << 4;
-        const IGNORE_WIT = 1 << 5;
-        const EXACT = 1 << 6;
+        const EXACT = 1 << 5;
     }
 }
 
 #[derive(Default, Debug, Clone)]
 pub struct FunctionConfig {
     rules: Vec<FunctionRule>,
-    default: FunctionFlags,
+    pub(crate) default: FunctionFlags,
 }
 
 #[derive(Debug, Clone)]
@@ -89,9 +88,7 @@ impl FunctionConfig {
 
         let mut ret = FunctionFlags::empty();
         self.add_function_flags(resolve, ns, &func.name, &mut ret);
-        if !ret.contains(FunctionFlags::IGNORE_WIT) {
-            ret |= wit_flags;
-        }
+        ret |= wit_flags;
         ret
     }
 
@@ -124,7 +121,7 @@ impl FunctionConfig {
                 rule.used = true;
                 *base |= rule.flags;
 
-                // only the first fule is used.
+                // only the first rule is used.
                 return true;
             }
 

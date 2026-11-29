@@ -9,22 +9,13 @@
 //! immediately get flushed every time we push onto it.
 
 use super::PoolingInstanceAllocator;
+use crate::vm::sys::vm::{decommit_pages, iovec};
 use crate::vm::{MemoryAllocationIndex, MemoryImageSlot, Table, TableAllocationIndex};
 use smallvec::SmallVec;
+use std::io;
 
 #[cfg(feature = "async")]
 use wasmtime_fiber::FiberStack;
-
-#[cfg(unix)]
-#[expect(non_camel_case_types, reason = "matching libc naming")]
-type iovec = libc::iovec;
-
-#[cfg(not(unix))]
-#[expect(non_camel_case_types, reason = "matching libc naming")]
-struct iovec {
-    iov_base: *mut libc::c_void,
-    iov_len: libc::size_t,
-}
 
 #[repr(transparent)]
 struct IoVec(iovec);
@@ -51,10 +42,10 @@ unsafe impl Sync for SendSyncStack {}
 #[derive(Default)]
 pub struct DecommitQueue {
     raw: SmallVec<[IoVec; 2]>,
-    memories: SmallVec<[(MemoryAllocationIndex, MemoryImageSlot); 1]>,
-    tables: SmallVec<[(TableAllocationIndex, Table); 1]>,
+    memories: SmallVec<[(MemoryAllocationIndex, MemoryImageSlot, usize); 1]>,
+    tables: SmallVec<[(TableAllocationIndex, Table, usize); 1]>,
     #[cfg(feature = "async")]
-    stacks: SmallVec<[SendSyncStack; 1]>,
+    stacks: SmallVec<[(SendSyncStack, usize); 1]>,
     //
     // TODO: GC heaps are not well-integrated with the pooling allocator
     // yet. Once we better integrate them, we should start (optionally) zeroing
@@ -123,8 +114,10 @@ impl DecommitQueue {
         &mut self,
         allocation_index: MemoryAllocationIndex,
         image: MemoryImageSlot,
+        bytes_resident: usize,
     ) {
-        self.memories.push((allocation_index, image));
+        self.memories
+            .push((allocation_index, image, bytes_resident));
     }
 
     /// Push a table into the queue.
@@ -133,8 +126,13 @@ impl DecommitQueue {
     ///
     /// This table should not be in use, and its decommit regions must have
     /// already been enqueued via `self.enqueue_raw`.
-    pub unsafe fn push_table(&mut self, allocation_index: TableAllocationIndex, table: Table) {
-        self.tables.push((allocation_index, table));
+    pub unsafe fn push_table(
+        &mut self,
+        allocation_index: TableAllocationIndex,
+        table: Table,
+        bytes_resident: usize,
+    ) {
+        self.tables.push((allocation_index, table, bytes_resident));
     }
 
     /// Push a stack into the queue.
@@ -144,22 +142,24 @@ impl DecommitQueue {
     /// This stack should not be in use, and its decommit regions must have
     /// already been enqueued via `self.enqueue_raw`.
     #[cfg(feature = "async")]
-    pub unsafe fn push_stack(&mut self, stack: FiberStack) {
-        self.stacks.push(SendSyncStack(stack));
+    pub unsafe fn push_stack(&mut self, stack: FiberStack, bytes_resident: usize) {
+        self.stacks.push((SendSyncStack(stack), bytes_resident));
     }
 
-    fn decommit_all_raw(&mut self) {
-        for iovec in self.raw.drain(..) {
-            unsafe {
-                crate::vm::sys::vm::decommit_pages(iovec.0.iov_base.cast(), iovec.0.iov_len)
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "failed to decommit ptr={:#p}, len={:#x}: {e}",
-                            iovec.0.iov_base, iovec.0.iov_len
-                        )
-                    });
-            }
+    /// Returns if any decommit call failed.
+    fn decommit_all_raw(&mut self) -> io::Result<()> {
+        let iov: &[IoVec] = self.raw.as_slice();
+        // SAFETY: `IoVec` is `repr(transparent)` over `iovec` so it should be
+        // safe to reinterpret the slice as the same type.
+        let iov = unsafe { &*(iov as *const [IoVec] as *const [iovec]) };
+
+        // SAFETY: the safety of this function depends on the caller of `push_*`
+        // functions, otherwise this is just forwarding its safety requirements.
+        unsafe {
+            decommit_pages(iov)?;
         }
+        self.raw.clear();
+        Ok(())
     }
 
     /// Flush this queue, decommitting all enqueued regions in batch.
@@ -168,29 +168,64 @@ impl DecommitQueue {
     /// the associated free lists; `false` if the queue was empty.
     pub fn flush(mut self, pool: &PoolingInstanceAllocator) -> bool {
         // First, do the raw decommit syscall(s).
-        self.decommit_all_raw();
+        let decommit_succeeded = self.decommit_all_raw().is_ok();
 
         // Second, restore the various entities to their associated pools' free
         // lists. This is safe, and they are ready for reuse, now that their
-        // memory regions have been decommitted.
+        // memory regions have been decommitted. Each pool's slots are returned
+        // in batch so its index-allocator lock is only acquired once per
+        // flush.
         let mut deallocated_any = false;
-        for (allocation_index, image) in self.memories {
+        if !self.memories.is_empty() {
             deallocated_any = true;
             unsafe {
-                pool.memories.deallocate(allocation_index, image);
+                pool.memories.deallocate_many(self.memories.into_iter().map(
+                    |(allocation_index, image, bytes_resident)| {
+                        // Note that for memory images the images are all dropped
+                        // here and ignored if any decommits failed. This signifies
+                        // how the state of the slot is unknown and needs to be
+                        // paved over in the future. Also note that
+                        // `bytes_resident` is probably too low, but there's no
+                        // other precise way to know, so it's left here as-is and
+                        // it'll get reset when the slot is reused.
+                        let image = if decommit_succeeded {
+                            Some(image)
+                        } else {
+                            None
+                        };
+                        (allocation_index, image, bytes_resident)
+                    },
+                ));
             }
         }
-        for (allocation_index, table) in self.tables {
+        if !self.tables.is_empty() {
             deallocated_any = true;
             unsafe {
-                pool.tables.deallocate(allocation_index, table);
+                pool.tables.deallocate_many(self.tables.into_iter().map(
+                    |(allocation_index, mut table, bytes_resident)| {
+                        // Like with memories, if any decommit failed then we need
+                        // to ensure that tables are still in a defined state.
+                        // Unlike memories which track this via images tables are
+                        // always assumed to be all-null on returning to the
+                        // allocator. If the OS couldn't do it then manually do it
+                        // ourselves here.
+                        if !decommit_succeeded {
+                            table.manually_memset_zeros();
+                        }
+                        (allocation_index, table, bytes_resident)
+                    },
+                ));
             }
         }
         #[cfg(feature = "async")]
-        for stack in self.stacks {
+        if !self.stacks.is_empty() {
             deallocated_any = true;
             unsafe {
-                pool.stacks.deallocate(stack.0);
+                pool.stacks.deallocate_many(
+                    self.stacks
+                        .into_iter()
+                        .map(|(stack, bytes_resident)| (stack.0, bytes_resident)),
+                );
             }
         }
 

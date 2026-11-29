@@ -1,205 +1,24 @@
+use crate::StoreContextMut;
+#[cfg(feature = "component-model-async")]
+use crate::component::concurrent::ConcurrentState;
 use crate::component::matching::InstanceType;
 use crate::component::resources::{HostResourceData, HostResourceIndex, HostResourceTables};
-use crate::component::{Instance, ResourceType};
+use crate::component::store::ComponentTaskState;
+use crate::component::{Instance, ResourceType, RuntimeInstance};
 use crate::prelude::*;
+use crate::runtime::vm::VMFuncRef;
 use crate::runtime::vm::component::{
-    CallContexts, ComponentInstance, HandleCounter, InstanceFlags, ResourceTable, ResourceTables,
+    ComponentInstance, HandleCounter, HandleTable, ResourceTables,
 };
-use crate::runtime::vm::{VMFuncRef, VMMemoryDefinition};
 use crate::store::{StoreId, StoreOpaque};
-use crate::{FuncType, StoreContextMut};
 use alloc::sync::Arc;
+use core::fmt;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use wasmtime_environ::component::{
-    CanonicalOptions, CanonicalOptionsDataModel, ComponentTypes, OptionsIndex, StringEncoding,
+    CanonicalOptions, CanonicalOptionsDataModel, ComponentTypes, OptionsIndex,
     TypeResourceTableIndex,
 };
-
-/// Runtime representation of canonical ABI options in the component model.
-///
-/// This structure packages up the runtime representation of each option from
-/// memories to reallocs to string encodings. Note that this is a "standalone"
-/// structure which has raw pointers internally. This allows it to be created
-/// out of thin air for a host function import, for example. The `store_id`
-/// field, however, is what is used to pair this set of options with a store
-/// reference to actually use the pointers.
-#[derive(Copy, Clone)]
-pub struct Options {
-    /// The store from which this options originated.
-    store_id: StoreId,
-
-    /// An optional pointer for the memory that this set of options is referring
-    /// to. This option is not required to be specified in the canonical ABI
-    /// hence the `Option`.
-    ///
-    /// Note that this pointer cannot be safely dereferenced unless a store,
-    /// verified with `self.store_id`, has the appropriate borrow available.
-    memory: Option<NonNull<VMMemoryDefinition>>,
-
-    /// Similar to `memory` but corresponds to the `canonical_abi_realloc`
-    /// function.
-    ///
-    /// Safely using this pointer has the same restrictions as `memory` above.
-    realloc: Option<NonNull<VMFuncRef>>,
-
-    /// The encoding used for strings, if found.
-    ///
-    /// This defaults to utf-8 but can be changed if necessary.
-    string_encoding: StringEncoding,
-
-    /// Whether or not this the async option was set when lowering.
-    async_: bool,
-
-    #[cfg(feature = "component-model-async")]
-    callback: Option<NonNull<VMFuncRef>>,
-}
-
-// The `Options` structure stores raw pointers but they're never used unless a
-// `Store` is available so this should be threadsafe and largely inherit the
-// thread-safety story of `Store<T>` itself.
-unsafe impl Send for Options {}
-unsafe impl Sync for Options {}
-
-impl Options {
-    // FIXME(#4311): prevent a ctor where the memory is memory64
-
-    /// Creates a new [`Options`] from the given [`OptionsIndex`] belonging to
-    /// the specified [`Instance`]
-    ///
-    /// # Panics
-    ///
-    /// Panics if `instance` is not owned by `store` or if `index` is not valid
-    /// for `instance`'s component.
-    pub fn new_index(store: &StoreOpaque, instance: Instance, index: OptionsIndex) -> Options {
-        let instance = instance.id().get(store);
-        let CanonicalOptions {
-            string_encoding,
-            async_,
-            callback,
-            ref data_model,
-            ..
-        } = instance.component().env_component().options[index];
-        let (memory, realloc) = match data_model {
-            CanonicalOptionsDataModel::Gc { .. } => (None, None),
-            CanonicalOptionsDataModel::LinearMemory(o) => (o.memory, o.realloc),
-        };
-        let memory = memory.map(|i| NonNull::new(instance.runtime_memory(i)).unwrap());
-        let realloc = realloc.map(|i| instance.runtime_realloc(i));
-        let callback = callback.map(|i| instance.runtime_callback(i));
-        let _ = callback;
-
-        Options {
-            store_id: store.id(),
-            memory,
-            realloc,
-            string_encoding,
-            async_,
-            #[cfg(feature = "component-model-async")]
-            callback,
-        }
-    }
-
-    fn realloc<'a, T>(
-        &self,
-        store: &'a mut StoreContextMut<'_, T>,
-        realloc_ty: &FuncType,
-        old: usize,
-        old_size: usize,
-        old_align: u32,
-        new_size: usize,
-    ) -> Result<(&'a mut [u8], usize)> {
-        self.store_id.assert_belongs_to(store.0.id());
-
-        let realloc = self.realloc.unwrap();
-
-        let params = (
-            u32::try_from(old)?,
-            u32::try_from(old_size)?,
-            old_align,
-            u32::try_from(new_size)?,
-        );
-
-        type ReallocFunc = crate::TypedFunc<(u32, u32, u32, u32), u32>;
-
-        // Invoke the wasm malloc function using its raw and statically known
-        // signature.
-        let result = unsafe { ReallocFunc::call_raw(store, realloc_ty, realloc, params)? };
-
-        if result % old_align != 0 {
-            bail!("realloc return: result not aligned");
-        }
-        let result = usize::try_from(result)?;
-
-        let memory = self.memory_mut(store.0);
-
-        let result_slice = match memory.get_mut(result..).and_then(|s| s.get_mut(..new_size)) {
-            Some(end) => end,
-            None => bail!("realloc return: beyond end of memory"),
-        };
-
-        Ok((result_slice, result))
-    }
-
-    /// Asserts that this function has an associated memory attached to it and
-    /// then returns the slice of memory tied to the lifetime of the provided
-    /// store.
-    pub fn memory<'a>(&self, store: &'a StoreOpaque) -> &'a [u8] {
-        self.store_id.assert_belongs_to(store.id());
-
-        // The unsafety here is intended to be encapsulated by the two
-        // preceding assertions. Namely we assert that the `store` is the same
-        // as the original store of this `Options`, meaning that we safely have
-        // either a shared reference or a mutable reference (as below) which
-        // means it's safe to view the memory (aka it's not a different store
-        // where our original store is on some other thread or something like
-        // that).
-        //
-        // Additionally the memory itself is asserted to be present as memory
-        // is an optional configuration in canonical ABI options.
-        unsafe {
-            let memory = self.memory.unwrap().as_ref();
-            core::slice::from_raw_parts(memory.base.as_ptr(), memory.current_length())
-        }
-    }
-
-    /// Same as above, just `_mut`
-    pub fn memory_mut<'a>(&self, store: &'a mut StoreOpaque) -> &'a mut [u8] {
-        self.store_id.assert_belongs_to(store.id());
-
-        // See comments in `memory` about the unsafety
-        unsafe {
-            let memory = self.memory.unwrap().as_ref();
-            core::slice::from_raw_parts_mut(memory.base.as_ptr(), memory.current_length())
-        }
-    }
-
-    /// Returns the underlying encoding used for strings in this
-    /// lifting/lowering.
-    pub fn string_encoding(&self) -> StringEncoding {
-        self.string_encoding
-    }
-
-    /// Returns the id of the store that this `Options` is connected to.
-    pub fn store_id(&self) -> StoreId {
-        self.store_id
-    }
-
-    /// Returns whether this lifting or lowering uses the async ABI.
-    pub fn async_(&self) -> bool {
-        self.async_
-    }
-
-    #[cfg(feature = "component-model-async")]
-    pub(crate) fn callback(&self) -> Option<NonNull<VMFuncRef>> {
-        self.callback
-    }
-
-    #[cfg(feature = "component-model-async")]
-    pub(crate) fn memory_raw(&self) -> Option<NonNull<VMMemoryDefinition>> {
-        self.memory
-    }
-}
 
 /// A helper structure which is a "package" of the context used during lowering
 /// values into a component (or storing them into memory).
@@ -220,7 +39,7 @@ pub struct LowerContext<'a, T: 'static> {
     /// canonical ABI. For example details like string encoding are contained
     /// here along with which memory pointers are relative to or what the memory
     /// allocation function is.
-    pub options: &'a Options,
+    options: OptionsIndex,
 
     /// Lowering happens within the context of a component instance and this
     /// field stores the type information of that component instance. This is
@@ -240,20 +59,20 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     /// Creates a new lowering context from the specified parameters.
     pub fn new(
         store: StoreContextMut<'a, T>,
-        options: &'a Options,
-        types: &'a ComponentTypes,
+        options: OptionsIndex,
         instance: Instance,
     ) -> LowerContext<'a, T> {
-        #[cfg(all(debug_assertions, feature = "component-model-async"))]
-        if store.engine().config().async_support {
-            // Assert that we're running on a fiber, which is necessary in
-            // case we call the guest's realloc function.
-            store.0.with_blocking(|_, _| {});
+        // Debug-assert that if we can't block that blocking is indeed allowed.
+        // This'll catch when this is accidentally created outside of a fiber
+        // when we need to be on a fiber.
+        if cfg!(debug_assertions) && !store.0.can_block() {
+            store.0.validate_sync_call().unwrap();
         }
+        let (component, store) = instance.component_and_store_mut(store.0);
         LowerContext {
-            store,
+            store: StoreContextMut(store),
             options,
-            types,
+            types: component.types(),
             instance,
             allow_realloc: true,
         }
@@ -270,17 +89,22 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     #[cfg(feature = "component-model-async")]
     pub(crate) fn new_without_realloc(
         store: StoreContextMut<'a, T>,
-        options: &'a Options,
-        types: &'a ComponentTypes,
+        options: OptionsIndex,
         instance: Instance,
     ) -> LowerContext<'a, T> {
+        let (component, store) = instance.component_and_store_mut(store.0);
         LowerContext {
-            store,
+            store: StoreContextMut(store),
             options,
-            types,
+            types: component.types(),
             instance,
             allow_realloc: false,
         }
+    }
+
+    /// Returns the `Instance` that's being lowered into.
+    pub fn instance_handle(&self) -> Instance {
+        self.instance
     }
 
     /// Returns the `&ComponentInstance` that's being lowered into.
@@ -293,6 +117,11 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         self.instance.id().get_mut(self.store.0)
     }
 
+    /// Returns the canonical options that are being used during lifting.
+    pub fn options(&self) -> &CanonicalOptions {
+        &self.instance().component().env_component().options[self.options]
+    }
+
     /// Returns a view into memory as a mutable slice of bytes.
     ///
     /// # Panics
@@ -300,7 +129,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     /// This will panic if memory has not been configured for this lowering
     /// (e.g. it wasn't present during the specification of canonical options).
     pub fn as_slice_mut(&mut self) -> &mut [u8] {
-        self.options.memory_mut(self.store.0)
+        self.instance.options_memory_mut(self.store.0, self.options)
     }
 
     /// Invokes the memory allocation function (which is style after `realloc`)
@@ -319,17 +148,74 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     ) -> Result<usize> {
         assert!(self.allow_realloc);
 
-        let realloc_func_ty = Arc::clone(self.instance().component().realloc_func_ty());
-        self.options
-            .realloc(
-                &mut self.store,
-                &realloc_func_ty,
-                old,
-                old_size,
-                old_align,
-                new_size,
-            )
-            .map(|(_, ptr)| ptr)
+        // All calls to `realloc` options in the canonical ABI zero out the
+        // `context.{get,set}` slots for the duration of the call. This sort of
+        // fakes a "fresh thread" for each call, but this is the only observable
+        // state so nothing else needs adjusting. Note though that the original
+        // values are preserved still to get restored after this call.
+        #[cfg(feature = "component-model-async")]
+        let orig_context = core::mem::replace(
+            self.store.0.vm_store_context_mut().component_context_mut(),
+            Default::default(),
+        );
+
+        let (component, store) = self.instance.component_and_store_mut(self.store.0);
+        let instance = self.instance.id().get(store);
+        let options = &component.env_component().options[self.options];
+        let realloc_ty = component.realloc_func_ty();
+        let realloc = match options.data_model {
+            CanonicalOptionsDataModel::Gc {} => unreachable!(),
+            CanonicalOptionsDataModel::LinearMemory(m) => m.realloc.unwrap(),
+        };
+        let realloc = instance.runtime_realloc(realloc);
+        let mut flags = instance.instance_flags(options.instance);
+
+        let params = (
+            u32::try_from(old)?,
+            u32::try_from(old_size)?,
+            old_align,
+            u32::try_from(new_size)?,
+        );
+
+        type ReallocFunc = crate::TypedFunc<(u32, u32, u32, u32), u32>;
+
+        // Invoke the wasm malloc function using its raw and statically known
+        // signature.
+        //
+        // Per the canonical ABI `realloc` always runs with `may_leave` cleared
+        // so it can't call imports or intrinsics.
+        let result = unsafe {
+            let prev_may_leave = flags.may_leave();
+            flags.set_may_leave(false);
+            let result =
+                ReallocFunc::call_raw(&mut StoreContextMut(store), &realloc_ty, realloc, params);
+            flags.set_may_leave(prev_may_leave);
+            result?
+        };
+
+        if result % old_align != 0 {
+            bail!("realloc return: result not aligned");
+        }
+        let result = usize::try_from(result)?;
+
+        if self
+            .as_slice_mut()
+            .get_mut(result..)
+            .and_then(|s| s.get_mut(..new_size))
+            .is_none()
+        {
+            bail!("realloc return: beyond end of memory")
+        }
+
+        // Note that this restoration isn't part of a `Drop` guard which works
+        // because once a component traps it's locked-down and inaccessible, so
+        // it's ok if this isn't restored.
+        #[cfg(feature = "component-model-async")]
+        {
+            *self.store.0.vm_store_context_mut().component_context_mut() = orig_context;
+        }
+
+        Ok(result)
     }
 
     /// Returns a fixed mutable slice of memory `N` bytes large starting at
@@ -365,7 +251,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         ty: TypeResourceTableIndex,
         rep: u32,
     ) -> Result<u32> {
-        self.resource_tables().guest_resource_lower_own(rep, ty)
+        self.resource_tables()?.guest_resource_lower_own(rep, ty)
     }
 
     /// Lowers a `borrow` resource into the guest, converting the `rep` to a
@@ -386,19 +272,19 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         if self.instance().resource_owned_by_own_instance(ty) {
             return Ok(rep);
         }
-        self.resource_tables().guest_resource_lower_borrow(rep, ty)
+        self.resource_tables()?.guest_resource_lower_borrow(rep, ty)
     }
 
     /// Lifts a host-owned `own` resource at the `idx` specified into the
     /// representation of that resource.
     pub fn host_resource_lift_own(&mut self, idx: HostResourceIndex) -> Result<u32> {
-        self.resource_tables().host_resource_lift_own(idx)
+        self.resource_tables()?.host_resource_lift_own(idx)
     }
 
     /// Lifts a host-owned `borrow` resource at the `idx` specified into the
     /// representation of that resource.
     pub fn host_resource_lift_borrow(&mut self, idx: HostResourceIndex) -> Result<u32> {
-        self.resource_tables().host_resource_lift_borrow(idx)
+        self.resource_tables()?.host_resource_lift_borrow(idx)
     }
 
     /// Lowers a resource into the host-owned table, returning the index it was
@@ -410,10 +296,10 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         &mut self,
         rep: u32,
         dtor: Option<NonNull<VMFuncRef>>,
-        flags: Option<InstanceFlags>,
+        instance: Option<RuntimeInstance>,
     ) -> Result<HostResourceIndex> {
-        self.resource_tables()
-            .host_resource_lower_own(rep, dtor, flags)
+        self.resource_tables()?
+            .host_resource_lower_own(rep, dtor, instance)
     }
 
     /// Returns the underlying resource type for the `ty` table specified.
@@ -427,32 +313,18 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         InstanceType::new(self.instance())
     }
 
-    fn resource_tables(&mut self) -> HostResourceTables<'_> {
-        let (calls, host_table, handle_counter, host_resource_data, instance) = self
+    fn resource_tables(&mut self) -> Result<HostResourceTables<'_>> {
+        let (tables, data) = self
             .store
             .0
-            .component_resource_state_with_instance(self.instance);
-        HostResourceTables::from_parts(
-            ResourceTables {
-                host_table: Some(host_table),
-                handle_counter,
-                calls,
-                guest: Some(instance.guest_tables()),
-            },
-            host_resource_data,
-        )
+            .component_resource_tables_and_host_resource_data(Some(self.instance))?;
+        Ok(HostResourceTables::from_parts(tables, data))
     }
 
-    /// See [`HostResourceTables::enter_call`].
+    /// See [`HostResourceTables::validate_scope_exit`].
     #[inline]
-    pub fn enter_call(&mut self) {
-        self.resource_tables().enter_call()
-    }
-
-    /// See [`HostResourceTables::exit_call`].
-    #[inline]
-    pub fn exit_call(&mut self) -> Result<()> {
-        self.resource_tables().exit_call()
+    pub fn validate_scope_exit(&mut self) -> Result<()> {
+        self.resource_tables()?.validate_scope_exit()
     }
 }
 
@@ -463,22 +335,24 @@ impl<'a, T: 'static> LowerContext<'a, T> {
 /// operations (or loading from memory).
 #[doc(hidden)]
 pub struct LiftContext<'a> {
+    store_id: StoreId,
+    current_scope_id: Option<u32>,
     /// Like lowering, lifting always has options configured.
-    pub options: &'a Options,
+    options: OptionsIndex,
 
     /// Instance type information, like with lowering.
     pub types: &'a Arc<ComponentTypes>,
 
-    memory: Option<&'a [u8]>,
+    memory: &'a [u8],
 
     instance: Pin<&'a mut ComponentInstance>,
     instance_handle: Instance,
 
-    host_table: &'a mut ResourceTable,
+    host_table: &'a mut HandleTable,
     handle_counter: &'a mut HandleCounter,
     host_resource_data: &'a mut HostResourceData,
 
-    calls: &'a mut CallContexts,
+    task_state: &'a mut ComponentTaskState,
 
     /// Remaining fuel for this hostcall/lift operation.
     ///
@@ -493,35 +367,48 @@ impl<'a> LiftContext<'a> {
     #[inline]
     pub fn new(
         store: &'a mut StoreOpaque,
-        options: &'a Options,
+        options: OptionsIndex,
         instance_handle: Instance,
-    ) -> LiftContext<'a> {
+    ) -> Result<LiftContext<'a>> {
+        let store_id = store.id();
         let hostcall_fuel = store.hostcall_fuel();
+        let current_scope_id = store.current_scope_id()?;
         // From `&mut StoreOpaque` provided the goal here is to project out
         // three different disjoint fields owned by the store: memory,
-        // `CallContexts`, and `ResourceTable`. There's no native API for that
+        // `CallContexts`, and `HandleTable`. There's no native API for that
         // so it's hacked around a bit. This unsafe pointer cast could be fixed
         // with more methods in more places, but it doesn't seem worth doing it
         // at this time.
-        let memory = options
-            .memory
-            .map(|_| options.memory(unsafe { &*(store as *const StoreOpaque) }));
-        let (calls, host_table, handle_counter, host_resource_data, instance) =
-            store.component_resource_state_with_instance(instance_handle);
+        let memory =
+            instance_handle.options_memory(unsafe { &*(store as *const StoreOpaque) }, options);
+        let (task_state, host_table, handle_counter, host_resource_data, instance) =
+            store.lift_context_parts(instance_handle);
         let (component, instance) = instance.component_and_self();
 
-        LiftContext {
+        Ok(LiftContext {
+            store_id,
+            current_scope_id,
             memory,
             options,
             types: component.types(),
             instance,
             instance_handle,
-            calls,
+            task_state,
             host_table,
             handle_counter,
             host_resource_data,
             hostcall_fuel,
-        }
+        })
+    }
+
+    /// Returns the canonical options that are being used during lifting.
+    pub fn options(&self) -> &CanonicalOptions {
+        &self.instance.component().env_component().options[self.options]
+    }
+
+    /// Returns the `OptionsIndex` being used during lifting.
+    pub fn options_index(&self) -> OptionsIndex {
+        self.options
     }
 
     /// Returns the entire contents of linear memory for this set of lifting
@@ -532,13 +419,13 @@ impl<'a> LiftContext<'a> {
     /// This will panic if memory has not been configured for this lifting
     /// operation.
     pub fn memory(&self) -> &'a [u8] {
-        self.memory.unwrap()
+        self.memory
     }
 
     /// Returns an identifier for the store from which this `LiftContext` was
     /// created.
     pub fn store_id(&self) -> StoreId {
-        self.options.store_id
+        self.store_id
     }
 
     /// Returns the component instance that is being lifted from.
@@ -550,6 +437,21 @@ impl<'a> LiftContext<'a> {
         self.instance_handle
     }
 
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn concurrent_state_and_instance_mut(
+        &mut self,
+    ) -> (
+        &mut ConcurrentState,
+        Pin<&mut ComponentInstance>,
+        &mut HandleCounter,
+    ) {
+        (
+            self.task_state.concurrent_state_mut(),
+            self.instance.as_mut(),
+            self.handle_counter,
+        )
+    }
+
     /// Lifts an `own` resource from the guest at the `idx` specified into its
     /// representation.
     ///
@@ -559,10 +461,10 @@ impl<'a> LiftContext<'a> {
         &mut self,
         ty: TypeResourceTableIndex,
         idx: u32,
-    ) -> Result<(u32, Option<NonNull<VMFuncRef>>, Option<InstanceFlags>)> {
+    ) -> Result<(u32, Option<NonNull<VMFuncRef>>, Option<RuntimeInstance>)> {
         let idx = self.resource_tables().guest_resource_lift_own(idx, ty)?;
-        let (dtor, flags) = self.instance.dtor_and_flags(ty);
-        Ok((idx, dtor, flags))
+        let (dtor, instance) = self.instance.dtor_and_instance(ty);
+        Ok((idx, dtor, instance))
     }
 
     /// Lifts a `borrow` resource from the guest at the `idx` specified.
@@ -580,10 +482,10 @@ impl<'a> LiftContext<'a> {
         &mut self,
         rep: u32,
         dtor: Option<NonNull<VMFuncRef>>,
-        flags: Option<InstanceFlags>,
+        instance: Option<RuntimeInstance>,
     ) -> Result<HostResourceIndex> {
         self.resource_tables()
-            .host_resource_lower_own(rep, dtor, flags)
+            .host_resource_lower_own(rep, dtor, instance)
     }
 
     /// Lowers a resource into the host-owned table, returning the index it was
@@ -606,27 +508,20 @@ impl<'a> LiftContext<'a> {
     fn resource_tables(&mut self) -> HostResourceTables<'_> {
         HostResourceTables::from_parts(
             ResourceTables {
-                host_table: Some(self.host_table),
+                host_table: self.host_table,
                 handle_counter: self.handle_counter,
-                calls: self.calls,
-                // Note that the unsafety here should be valid given the contract of
-                // `LiftContext::new`.
-                guest: Some(self.instance.as_mut().guest_tables()),
+                task_state: self.task_state,
+                guest: Some(self.instance.as_mut().instance_states()),
+                current_scope_id: self.current_scope_id,
             },
             self.host_resource_data,
         )
     }
 
-    /// See [`HostResourceTables::enter_call`].
+    /// See [`HostResourceTables::validate_scope_exit`].
     #[inline]
-    pub fn enter_call(&mut self) {
-        self.resource_tables().enter_call()
-    }
-
-    /// See [`HostResourceTables::exit_call`].
-    #[inline]
-    pub fn exit_call(&mut self) -> Result<()> {
-        self.resource_tables().exit_call()
+    pub fn validate_scope_exit(&mut self) -> Result<()> {
+        self.resource_tables().validate_scope_exit()
     }
 
     /// Consumes `amt` units of fuel, typically a number of bytes, from this
@@ -638,10 +533,7 @@ impl<'a> LiftContext<'a> {
     pub fn consume_fuel(&mut self, amt: usize) -> Result<()> {
         match self.hostcall_fuel.checked_sub(amt) {
             Some(new) => self.hostcall_fuel = new,
-            None => bail!(
-                "too much data is being copied between the host and the guest: \
-                 fuel allocated for hostcalls has been exhausted"
-            ),
+            None => bail!(HostcallFuelExhausted),
         }
         Ok(())
     }
@@ -651,10 +543,22 @@ impl<'a> LiftContext<'a> {
     pub fn consume_fuel_array(&mut self, len: usize, size: usize) -> Result<()> {
         match len.checked_mul(size) {
             Some(bytes) => self.consume_fuel(bytes),
-            None => bail!(
-                "too much data is being copied between the host and the guest: \
-                 fuel allocated for hostcalls has been exhausted"
-            ),
+            None => bail!(HostcallFuelExhausted),
         }
     }
 }
+
+#[derive(Debug)]
+struct HostcallFuelExhausted;
+
+impl fmt::Display for HostcallFuelExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "too much data is being copied between the host and the guest: \
+             fuel allocated for hostcalls has been exhausted"
+        )
+    }
+}
+
+impl core::error::Error for HostcallFuelExhausted {}

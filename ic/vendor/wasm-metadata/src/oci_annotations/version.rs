@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
-use anyhow::{ensure, Error, Result};
+use anyhow::{Error, Result, ensure};
 use serde::Serialize;
 use wasm_encoder::{ComponentSection, CustomSection, Encode, Section};
 use wasmparser::CustomSectionReader;
@@ -12,7 +12,7 @@ use wasmparser::CustomSectionReader;
 pub struct Version(CustomSection<'static>);
 
 impl Version {
-    /// Create a new instance of `Desrciption`.
+    /// Create a new instance of `Description`.
     pub fn new<S: Into<Cow<'static, str>>>(s: S) -> Self {
         Self(CustomSection {
             name: "version".into(),

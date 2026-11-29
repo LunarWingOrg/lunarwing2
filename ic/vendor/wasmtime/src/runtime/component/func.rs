@@ -1,22 +1,19 @@
 use crate::component::instance::Instance;
 use crate::component::matching::InstanceType;
 use crate::component::storage::storage_as_slice;
-use crate::component::types::Type;
+use crate::component::types::ComponentFunc;
 use crate::component::values::Val;
 use crate::prelude::*;
-use crate::runtime::vm::component::{ComponentInstance, InstanceFlags, ResourceTables};
+use crate::runtime::vm::component::{ComponentInstance, InstanceFlags};
 use crate::runtime::vm::{Export, VMFuncRef};
 use crate::store::StoreOpaque;
 use crate::{AsContext, AsContextMut, StoreContextMut, ValRaw};
 use core::mem::{self, MaybeUninit};
 use core::ptr::NonNull;
 use wasmtime_environ::component::{
-    CanonicalOptions, ExportIndex, InterfaceType, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, TypeFuncIndex,
-    TypeTuple,
+    CanonicalOptions, ExportIndex, InterfaceType, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, OptionsIndex,
+    TypeFuncIndex, TypeTuple,
 };
-
-#[cfg(feature = "component-model-async")]
-use crate::component::concurrent::{self, AsAccessor, PreparedCall};
 
 mod host;
 mod options;
@@ -90,6 +87,10 @@ impl Func {
     /// If the function does not actually take `Params` as its parameters or
     /// return `Return` then an error will be returned.
     ///
+    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
+    /// memory allocation fails. See the `OutOfMemory` type's documentation for
+    /// details on Wasmtime's out-of-memory handling.
+    ///
     /// # Panics
     ///
     /// This function will panic if `self` is not owned by the `store`
@@ -102,7 +103,7 @@ impl Func {
     /// ```
     /// # use wasmtime::component::Func;
     /// # use wasmtime::Store;
-    /// # fn foo(func: &Func, store: &mut Store<()>) -> anyhow::Result<()> {
+    /// # fn foo(func: &Func, store: &mut Store<()>) -> wasmtime::Result<()> {
     /// let typed = func.typed::<(), ()>(&store)?;
     /// typed.call(store, ())?;
     /// # Ok(())
@@ -115,7 +116,7 @@ impl Func {
     /// ```
     /// # use wasmtime::component::Func;
     /// # use wasmtime::Store;
-    /// # fn foo(func: &Func, mut store: Store<()>) -> anyhow::Result<()> {
+    /// # fn foo(func: &Func, mut store: Store<()>) -> wasmtime::Result<()> {
     /// let typed = func.typed::<(&str,), (String,)>(&store)?;
     /// let ret = typed.call(&mut store, ("Hello, ",))?.0;
     /// println!("returned string was: {}", ret);
@@ -128,7 +129,7 @@ impl Func {
     /// ```
     /// # use wasmtime::component::Func;
     /// # use wasmtime::Store;
-    /// # fn foo(func: &Func, mut store: Store<()>) -> anyhow::Result<()> {
+    /// # fn foo(func: &Func, mut store: Store<()>) -> wasmtime::Result<()> {
     /// let typed = func.typed::<(u32, Option<&str>, &[u8]), (bool,)>(&store)?;
     /// let ok: bool = typed.call(&mut store, (1, Some("hello"), b"bytes!"))?.0;
     /// println!("return value was: {ok}");
@@ -166,7 +167,7 @@ impl Func {
         Return: ComponentNamedList + Lift,
     {
         let cx = InstanceType::new(instance.unwrap_or_else(|| self.instance.id().get(store)));
-        let ty = &cx.types[self.ty(store)];
+        let ty = &cx.types[self.ty_index(store)];
 
         Params::typecheck(&InterfaceType::Tuple(ty.params), &cx)
             .context("type mismatch with parameters")?;
@@ -176,34 +177,18 @@ impl Func {
         Ok(())
     }
 
-    /// Get the parameter names and types for this function.
-    pub fn params(&self, store: impl AsContext) -> Box<[(String, Type)]> {
-        let store = store.as_context();
-        let instance = self.instance.id().get(store.0);
-        let types = instance.component().types();
-        let func_ty = &types[self.ty(store.0)];
-        types[func_ty.params]
-            .types
-            .iter()
-            .zip(&func_ty.param_names)
-            .map(|(ty, name)| (name.clone(), Type::from(ty, &InstanceType::new(instance))))
-            .collect()
+    /// Get the type of this function.
+    pub fn ty(&self, store: impl AsContext) -> ComponentFunc {
+        self.ty_(store.as_context().0)
     }
 
-    /// Get the result types for this function.
-    pub fn results(&self, store: impl AsContext) -> Box<[Type]> {
-        let store = store.as_context();
-        let instance = self.instance.id().get(store.0);
-        let types = instance.component().types();
-        let ty = self.ty(store.0);
-        types[types[ty].results]
-            .types
-            .iter()
-            .map(|ty| Type::from(ty, &InstanceType::new(instance)))
-            .collect()
+    fn ty_(&self, store: &StoreOpaque) -> ComponentFunc {
+        let cx = InstanceType::new(self.instance.id().get(store));
+        let ty = self.ty_index(store);
+        ComponentFunc::from(ty, &cx)
     }
 
-    fn ty(&self, store: &StoreOpaque) -> TypeFuncIndex {
+    fn ty_index(&self, store: &StoreOpaque) -> TypeFuncIndex {
         let instance = self.instance.id().get(store);
         let (ty, _, _) = instance.component().export_lifted_function(self.index);
         ty
@@ -219,10 +204,7 @@ impl Func {
     /// size of `results` exactly matches the number of results that this
     /// function produces.
     ///
-    /// Note that after a function is invoked the embedder needs to invoke
-    /// [`Func::post_return`] to execute any final cleanup required by the
-    /// guest. This function call is required to either call the function again
-    /// or to call another function.
+    /// This will also call the corresponding `post-return` function, if any.
     ///
     /// For more detailed information see the documentation of
     /// [`TypedFunc::call`].
@@ -235,15 +217,22 @@ impl Func {
     /// * `results` is not the right size
     /// * A trap occurs while executing the function
     /// * The function calls a host function which returns an error
+    /// * The `store` used requires the use of [`Func::call_async`] instead. See
+    ///   [store documentation](crate#async) for more information.
+    /// * If the function is async-lifted, in which case either
+    ///   [`Self::call_async`] or [`Self::call_concurrent`] must be used.
+    /// * The call is recursive from within e.g. a `call_async` invocation.
     ///
     /// See [`TypedFunc::call`] for more information in addition to
     /// [`wasmtime::Func::call`](crate::Func::call).
     ///
+    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
+    /// memory allocation fails. See the `OutOfMemory` type's documentation for
+    /// details on Wasmtime's out-of-memory handling.
+    ///
     /// # Panics
     ///
-    /// Panics if this is called on a function in an asynchronous store. This
-    /// only works with functions defined within a synchronous store. Also
-    /// panics if `store` does not own this function.
+    /// Panics if `store` does not own this function.
     pub fn call(
         &self,
         mut store: impl AsContextMut,
@@ -251,23 +240,22 @@ impl Func {
         results: &mut [Val],
     ) -> Result<()> {
         let mut store = store.as_context_mut();
-        assert!(
-            !store.0.async_support(),
-            "must use `call_async` when async support is enabled on the config"
-        );
-        self.call_impl(&mut store.as_context_mut(), params, results)
+        store.0.validate_sync_call()?;
+        self.call_impl(store.as_context_mut(), params, results)?;
+        Ok(())
     }
 
     /// Exactly like [`Self::call`] except for use on async stores.
     ///
-    /// Note that after this [`Func::post_return_async`] will be used instead of
-    /// the synchronous version at [`Func::post_return`].
+    /// # Errors
+    ///
+    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
+    /// memory allocation fails. See the `OutOfMemory` type's documentation for
+    /// details on Wasmtime's out-of-memory handling.
     ///
     /// # Panics
     ///
-    /// Panics if this is called on a function in a synchronous store. This
-    /// only works with functions defined within an asynchronous store. Also
-    /// panics if `store` does not own this function.
+    /// Panics if `store` does not own this function.
     #[cfg(feature = "async")]
     pub async fn call_async(
         &self,
@@ -278,144 +266,44 @@ impl Func {
         let mut store = store.as_context_mut();
 
         #[cfg(feature = "component-model-async")]
-        {
-            self.instance
-                .run_concurrent(&mut store, async |store| {
-                    self.call_concurrent_dynamic(store, params, results, false)
-                        .await
+        if store.0.concurrency_support() {
+            let call = self.start_call_concurrent(&mut store, params, results)?;
+            return store
+                .run_concurrent_trap_on_idle(async |store| {
+                    self.finish_call_concurrent(store, call).await
                 })
-                .await?
+                .await?;
         }
-        #[cfg(not(feature = "component-model-async"))]
-        {
-            assert!(
-                store.0.async_support(),
-                "cannot use `call_async` without enabling async support in the config"
-            );
-            store
-                .on_fiber(|store| self.call_impl(store, params, results))
-                .await?
-        }
+
+        store
+            .on_fiber(|store| self.call_impl(store, params, results))
+            .await?
     }
 
-    fn check_params_results<T>(
+    pub(crate) fn check_params_results<T>(
         &self,
         store: StoreContextMut<T>,
         params: &[Val],
         results: &mut [Val],
     ) -> Result<()> {
-        let param_tys = self.params(&store);
-        if param_tys.len() != params.len() {
+        let ty = self.ty(&store);
+        if ty.params().len() != params.len() {
             bail!(
                 "expected {} argument(s), got {}",
-                param_tys.len(),
+                ty.params().len(),
                 params.len(),
             );
         }
 
-        let result_tys = self.results(&store);
-
-        if result_tys.len() != results.len() {
+        if ty.results().len() != results.len() {
             bail!(
                 "expected {} result(s), got {}",
-                result_tys.len(),
+                ty.results().len(),
                 results.len(),
             );
         }
 
         Ok(())
-    }
-
-    /// Start a concurrent call to this function.
-    ///
-    /// Unlike [`Self::call`] and [`Self::call_async`] (both of which require
-    /// exclusive access to the store until the completion of the call), calls
-    /// made using this method may run concurrently with other calls to the same
-    /// instance.  In addition, the runtime will call the `post-return` function
-    /// (if any) automatically when the guest task completes -- no need to
-    /// explicitly call `Func::post_return` afterward.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the store that the [`Accessor`] is derived from does not own
-    /// this function.
-    #[cfg(feature = "component-model-async")]
-    pub async fn call_concurrent(
-        self,
-        accessor: impl AsAccessor<Data: Send>,
-        params: &[Val],
-        results: &mut [Val],
-    ) -> Result<()> {
-        self.call_concurrent_dynamic(accessor.as_accessor(), params, results, true)
-            .await
-    }
-
-    /// Internal helper function for `call_async` and `call_concurrent`.
-    #[cfg(feature = "component-model-async")]
-    async fn call_concurrent_dynamic(
-        self,
-        store: impl AsAccessor<Data: Send>,
-        params: &[Val],
-        results: &mut [Val],
-        call_post_return_automatically: bool,
-    ) -> Result<()> {
-        let store = store.as_accessor();
-        let result = store.with(|mut store| {
-            assert!(
-                store.as_context_mut().0.async_support(),
-                "cannot use `call_concurrent` when async support is not enabled on the config"
-            );
-            self.check_params_results(store.as_context_mut(), params, results)?;
-            let prepared = self.prepare_call_dynamic(
-                store.as_context_mut(),
-                params.to_vec(),
-                call_post_return_automatically,
-            )?;
-            concurrent::queue_call(store.as_context_mut(), prepared)
-        })?;
-
-        let run_results = result.await?;
-        assert_eq!(run_results.len(), results.len());
-        for (result, slot) in run_results.into_iter().zip(results) {
-            *slot = result;
-        }
-        Ok(())
-    }
-
-    /// Calls `concurrent::prepare_call` with monomorphized functions for
-    /// lowering the parameters and lifting the result.
-    #[cfg(feature = "component-model-async")]
-    fn prepare_call_dynamic<'a, T: Send + 'static>(
-        self,
-        mut store: StoreContextMut<'a, T>,
-        params: Vec<Val>,
-        call_post_return_automatically: bool,
-    ) -> Result<PreparedCall<Vec<Val>>> {
-        let store = store.as_context_mut();
-
-        concurrent::prepare_call(
-            store,
-            self,
-            MAX_FLAT_PARAMS,
-            true,
-            call_post_return_automatically,
-            move |func, store, params_out| {
-                func.with_lower_context(store, call_post_return_automatically, |cx, ty| {
-                    Self::lower_args(cx, &params, ty, params_out)
-                })
-            },
-            move |func, store, results| {
-                let max_flat = if func.abi_async(store) {
-                    MAX_FLAT_PARAMS
-                } else {
-                    MAX_FLAT_RESULTS
-                };
-                let results = func.with_lift_context(store, |cx, ty| {
-                    Self::lift_results(cx, ty, results, max_flat)?.collect::<Result<Vec<_>>>()
-                })?;
-                Ok(Box::new(results))
-            },
-        )
     }
 
     fn call_impl(
@@ -429,9 +317,9 @@ impl Func {
         self.check_params_results(store.as_context_mut(), params, results)?;
 
         if self.abi_async(store.0) {
-            unreachable!(
-                "async-lifted exports should have failed validation \
-                 when `component-model-async` feature disabled"
+            bail!(
+                "cannot synchronously call an async-lifted export; \
+                 use `call_async` or `call_concurrent` instead"
             );
         }
 
@@ -451,9 +339,9 @@ impl Func {
         //   safe in Rust, however, due to `ValRaw` being a `union`. The
         //   contents should dynamically not be read due to the type of the
         //   function used here matching the actual lift.
-        unsafe {
+        let (_, post_return_arg) = unsafe {
             self.call_raw(
-                store,
+                store.as_context_mut(),
                 |cx, ty, dst: &mut MaybeUninit<[MaybeUninit<ValRaw>; MAX_FLAT_PARAMS]>| {
                     // SAFETY: it's safe to assume that
                     // `MaybeUninit<array-of-maybe-uninit>` is initialized because
@@ -470,8 +358,10 @@ impl Func {
                     }
                     Ok(())
                 },
-            )
-        }
+            )?
+        };
+
+        self.post_return_impl(store, post_return_arg)
     }
 
     pub(crate) fn lifted_core_func(&self, store: &mut StoreOpaque) -> NonNull<VMFuncRef> {
@@ -504,14 +394,18 @@ impl Func {
     pub(crate) fn abi_info<'a>(
         &self,
         store: &'a StoreOpaque,
-    ) -> (Options, InstanceFlags, TypeFuncIndex, &'a CanonicalOptions) {
+    ) -> (
+        OptionsIndex,
+        InstanceFlags,
+        TypeFuncIndex,
+        &'a CanonicalOptions,
+    ) {
         let vminstance = self.instance.id().get(store);
         let component = vminstance.component();
         let (ty, _def, options_index) = component.export_lifted_function(self.index);
         let raw_options = &component.env_component().options[options_index];
-        let options = Options::new_index(store, self.instance, options_index);
         (
-            options,
+            options_index,
             vminstance.instance_flags(raw_options.instance),
             ty,
             raw_options,
@@ -542,12 +436,21 @@ impl Func {
             &mut MaybeUninit<LowerParams>,
         ) -> Result<()>,
         lift: impl FnOnce(&mut LiftContext<'_>, InterfaceType, &LowerReturn) -> Result<Return>,
-    ) -> Result<Return>
+    ) -> Result<(Return, ValRaw)>
     where
         LowerParams: Copy,
         LowerReturn: Copy,
     {
         let export = self.lifted_core_func(store.0);
+        let (_options, _flags, _ty, raw_options) = self.abi_info(store.0);
+        let instance = self.instance.runtime_instance(raw_options.instance);
+
+        if !store.0.may_enter(instance)? {
+            bail!(crate::Trap::CannotEnterComponent);
+        }
+
+        let async_type = self.abi_async(store.0);
+        store.0.enter_guest_sync_call(None, async_type, instance)?;
 
         #[repr(C)]
         union Union<Params: Copy, Return: Copy> {
@@ -572,8 +475,7 @@ impl Func {
         assert!(mem::align_of_val(map_maybe_uninit!(space.params)) == val_align);
         assert!(mem::align_of_val(map_maybe_uninit!(space.ret)) == val_align);
 
-        self.with_lower_context(store.as_context_mut(), false, |cx, ty| {
-            cx.enter_call();
+        self.with_lower_context(store.as_context_mut(), |cx, ty| {
             lower(cx, ty, map_maybe_uninit!(space.params))
         })?;
 
@@ -596,6 +498,13 @@ impl Func {
             )?;
         }
 
+        // Validate that the task, after returning, has no more active borrows
+        // as they're required to have been dropped by this point.
+        store
+            .0
+            .component_resource_tables(Some(self.instance))?
+            .validate_scope_exit()?;
+
         // SAFETY: We're relying on the correctness of the structure of
         // `LowerReturn` and the type-checking performed to acquire the
         // `TypedFunc` to make this safe. It should be the case that
@@ -612,81 +521,36 @@ impl Func {
         // is currently required to be 0 or 1 values according to the
         // canonical ABI, is saved within the `Store`'s `FuncData`. This'll
         // later get used in post-return.
-        // flags.set_needs_post_return(true);
         let val = self.with_lift_context(store.0, |cx, ty| lift(cx, ty, ret))?;
 
         // SAFETY: it's a contract of this function that `LowerReturn` is an
         // appropriate representation of the result of this function.
         let ret_slice = unsafe { storage_as_slice(ret) };
 
-        self.instance.id().get_mut(store.0).post_return_arg_set(
-            self.index,
+        Ok((
+            val,
             match ret_slice.len() {
                 0 => ValRaw::i32(0),
                 1 => ret_slice[0],
                 _ => unreachable!(),
             },
-        );
-        return Ok(val);
+        ))
     }
 
-    /// Invokes the `post-return` canonical ABI option, if specified, after a
-    /// [`Func::call`] has finished.
-    ///
-    /// This function is a required method call after a [`Func::call`] completes
-    /// successfully. After the embedder has finished processing the return
-    /// value then this function must be invoked.
-    ///
-    /// # Errors
-    ///
-    /// This function will return an error in the case of a WebAssembly trap
-    /// happening during the execution of the `post-return` function, if
-    /// specified.
-    ///
-    /// # Panics
-    ///
-    /// This function will panic if it's not called under the correct
-    /// conditions. This can only be called after a previous invocation of
-    /// [`Func::call`] completes successfully, and this function can only
-    /// be called for the same [`Func`] that was `call`'d.
-    ///
-    /// If this function is called when [`Func::call`] was not previously
-    /// called, then it will panic. If a different [`Func`] for the same
-    /// component instance was invoked then this function will also panic
-    /// because the `post-return` needs to happen for the other function.
-    ///
-    /// Panics if this is called on a function in an asynchronous store.
-    /// This only works with functions defined within a synchronous store.
-    #[inline]
-    pub fn post_return(&self, mut store: impl AsContextMut) -> Result<()> {
-        let store = store.as_context_mut();
-        assert!(
-            !store.0.async_support(),
-            "must use `post_return_async` when async support is enabled on the config"
-        );
-        self.post_return_impl(store)
+    #[doc(hidden)]
+    #[deprecated(note = "no longer needs to be called; this function has no effect")]
+    pub fn post_return(&self, _store: impl AsContextMut) -> Result<()> {
+        Ok(())
     }
 
-    /// Exactly like [`Self::post_return`] except for use on async stores.
-    ///
-    /// # Panics
-    ///
-    /// Panics if this is called on a function in a synchronous store. This
-    /// only works with functions defined within an asynchronous store.
+    #[doc(hidden)]
+    #[deprecated(note = "no longer needs to be called; this function has no effect")]
     #[cfg(feature = "async")]
-    pub async fn post_return_async(&self, mut store: impl AsContextMut<Data: Send>) -> Result<()> {
-        let mut store = store.as_context_mut();
-        assert!(
-            store.0.async_support(),
-            "cannot use `post_return_async` without enabling async support in the config"
-        );
-        // Future optimization opportunity: conditionally use a fiber here since
-        // some func's post_return will not need the async context (i.e. end up
-        // calling async host functionality)
-        store.on_fiber(|store| self.post_return_impl(store)).await?
+    pub async fn post_return_async(&self, _store: impl AsContextMut<Data: Send>) -> Result<()> {
+        Ok(())
     }
 
-    fn post_return_impl(&self, mut store: impl AsContextMut) -> Result<()> {
+    pub(crate) fn post_return_impl(&self, mut store: impl AsContextMut, arg: ValRaw) -> Result<()> {
         let mut store = store.as_context_mut();
 
         let index = self.index;
@@ -694,77 +558,16 @@ impl Func {
         let component = vminstance.component();
         let (_ty, _def, options) = component.export_lifted_function(index);
         let post_return = self.post_return_core_func(store.0);
-        let mut flags =
-            vminstance.instance_flags(component.env_component().options[options].instance);
-        let mut instance = self.instance.id().get_mut(store.0);
-        let post_return_arg = instance.as_mut().post_return_arg_take(index);
+        let flags = vminstance.instance_flags(component.env_component().options[options].instance);
 
         unsafe {
-            // First assert that the instance is in a "needs post return" state.
-            // This will ensure that the previous action on the instance was a
-            // function call above. This flag is only set after a component
-            // function returns so this also can't be called (as expected)
-            // during a host import for example.
-            //
-            // Note, though, that this assert is not sufficient because it just
-            // means some function on this instance needs its post-return
-            // called. We need a precise post-return for a particular function
-            // which is the second assert here (the `.expect`). That will assert
-            // that this function itself needs to have its post-return called.
-            //
-            // The theory at least is that these two asserts ensure component
-            // model semantics are upheld where the host properly calls
-            // `post_return` on the right function despite the call being a
-            // separate step in the API.
-            assert!(
-                flags.needs_post_return(),
-                "post_return can only be called after a function has previously been called",
-            );
-            let post_return_arg = post_return_arg.expect("calling post_return on wrong function");
-
-            // This is a sanity-check assert which shouldn't ever trip.
-            assert!(!flags.may_enter());
-
-            // Unset the "needs post return" flag now that post-return is being
-            // processed. This will cause future invocations of this method to
-            // panic, even if the function call below traps.
-            flags.set_needs_post_return(false);
-
-            // If the function actually had a `post-return` configured in its
-            // canonical options that's executed here.
-            //
-            // Note that if this traps (returns an error) this function
-            // intentionally leaves the instance in a "poisoned" state where it
-            // can no longer be entered because `may_enter` is `false`.
-            if let Some(func) = post_return {
-                crate::Func::call_unchecked_raw(
-                    &mut store,
-                    func,
-                    NonNull::new(core::ptr::slice_from_raw_parts(&post_return_arg, 1).cast_mut())
-                        .unwrap(),
-                )?;
-            }
-
-            // And finally if everything completed successfully then the "may
-            // enter" flag is set to `true` again here which enables further use
-            // of the component.
-            flags.set_may_enter(true);
-
-            let (calls, host_table, handle_counter, _, instance) = store
-                .0
-                .component_resource_state_with_instance(self.instance);
-            ResourceTables {
-                host_table: Some(host_table),
-                handle_counter,
-                calls,
-                guest: Some(instance.guest_tables()),
-            }
-            .exit_call()?;
+            call_post_return(&mut store, post_return, arg, flags)?;
+            store.0.exit_guest_sync_call()?;
         }
         Ok(())
     }
 
-    fn lower_args<T>(
+    pub(crate) fn lower_args<T>(
         cx: &mut LowerContext<'_, T>,
         params: &[Val],
         params_ty: InterfaceType,
@@ -805,7 +608,7 @@ impl Func {
         Ok(())
     }
 
-    fn lift_results<'a, 'b>(
+    pub(crate) fn lift_results<'a, 'b>(
         cx: &'a mut LiftContext<'b>,
         results_ty: InterfaceType,
         src: &'a [ValRaw],
@@ -817,15 +620,15 @@ impl Func {
         };
         if results_ty.abi.flat_count(max_flat).is_some() {
             let mut flat = src.iter();
-            Ok(Box::new(
+            Ok(try_new::<Box<_>>(
                 results_ty
                     .types
                     .iter()
                     .map(move |ty| Val::lift(cx, *ty, &mut flat)),
-            ))
+            )?)
         } else {
             let iter = Self::load_results(cx, results_ty, &mut src.iter())?;
-            Ok(Box::new(iter))
+            Ok(try_new::<Box<_>>(iter)?)
         }
     }
 
@@ -844,7 +647,7 @@ impl Func {
             .memory()
             .get(ptr..)
             .and_then(|b| b.get(..usize::try_from(results_ty.abi.size32).unwrap()))
-            .ok_or_else(|| anyhow::anyhow!("pointer out of bounds of memory"))?;
+            .ok_or_else(|| crate::format_err!("pointer out of bounds of memory"))?;
 
         let mut offset = 0;
         Ok(results_ty.types.iter().map(move |ty| {
@@ -859,64 +662,21 @@ impl Func {
         self.instance
     }
 
-    #[cfg(feature = "component-model-async")]
-    pub(crate) fn index(self) -> ExportIndex {
-        self.index
-    }
-
     /// Creates a `LowerContext` using the configuration values of this lifted
     /// function.
     ///
     /// The `lower` closure provided should perform the actual lowering and
     /// return the result of the lowering operation which is then returned from
     /// this function as well.
-    fn with_lower_context<T>(
+    pub(crate) fn with_lower_context<T>(
         self,
         mut store: StoreContextMut<T>,
-        may_enter: bool,
         lower: impl FnOnce(&mut LowerContext<T>, InterfaceType) -> Result<()>,
     ) -> Result<()> {
-        let types = self.instance.id().get(store.0).component().types().clone();
-        let (options, mut flags, ty, _) = self.abi_info(store.0);
-
-        // Test the "may enter" flag which is a "lock" on this instance.
-        // This is immediately set to `false` afterwards and note that
-        // there's no on-cleanup setting this flag back to true. That's an
-        // intentional design aspect where if anything goes wrong internally
-        // from this point on the instance is considered "poisoned" and can
-        // never be entered again. The only time this flag is set to `true`
-        // again is after post-return logic has completed successfully.
-        unsafe {
-            if !flags.may_enter() {
-                bail!(crate::Trap::CannotEnterComponent);
-            }
-            flags.set_may_enter(false);
-        }
-
-        // Perform the actual lowering, where while this is running the
-        // component is forbidden from calling imports.
-        unsafe {
-            debug_assert!(flags.may_leave());
-            flags.set_may_leave(false);
-        }
-        let mut cx = LowerContext::new(store.as_context_mut(), &options, &types, self.instance);
-        let result = lower(&mut cx, InterfaceType::Tuple(types[ty].params));
-        unsafe { flags.set_may_leave(true) };
-        result?;
-
-        // If this is an async function and `may_enter == true` then we're
-        // allowed to reenter the component at this point, and otherwise flag a
-        // post-return call being required as we're about to enter wasm and
-        // afterwards need a post-return.
-        unsafe {
-            if may_enter && options.async_() {
-                flags.set_may_enter(true);
-            } else {
-                flags.set_needs_post_return(true);
-            }
-        }
-
-        Ok(())
+        let (options_idx, _, ty, _) = self.abi_info(store.0);
+        let mut cx = LowerContext::new(store.as_context_mut(), options_idx, self.instance);
+        let param_ty = InterfaceType::Tuple(cx.types[ty].params);
+        lower(&mut cx, param_ty)
     }
 
     /// Creates a `LiftContext` using the configuration values with this lifted
@@ -924,14 +684,44 @@ impl Func {
     ///
     /// The closure `lift` provided should actually perform the lift itself and
     /// the result of that closure is returned from this function call as well.
-    fn with_lift_context<R>(
+    pub(crate) fn with_lift_context<R>(
         self,
         store: &mut StoreOpaque,
         lift: impl FnOnce(&mut LiftContext, InterfaceType) -> Result<R>,
     ) -> Result<R> {
         let (options, _flags, ty, _) = self.abi_info(store);
-        let mut cx = LiftContext::new(store, &options, self.instance);
+        let mut cx = LiftContext::new(store, options, self.instance)?;
         let ty = InterfaceType::Tuple(cx.types[ty].results);
         lift(&mut cx, ty)
     }
+}
+
+pub(crate) unsafe fn call_post_return(
+    mut store: impl AsContextMut,
+    func: Option<NonNull<VMFuncRef>>,
+    arg: ValRaw,
+    mut flags: InstanceFlags,
+) -> Result<()> {
+    unsafe {
+        // Post return functions are forbidden from calling imports or
+        // intrinsics.
+        flags.set_may_leave(false);
+
+        // If the function actually had a `post-return` configured in its
+        // canonical options that's executed here.
+        if let Some(func) = func {
+            crate::Func::call_unchecked_raw(
+                &mut store.as_context_mut(),
+                func,
+                core::slice::from_ref(&arg).into(),
+            )?;
+        }
+
+        // And finally if everything completed successfully then the "may
+        // leave" flags is set to `true` again here which enables further
+        // use of the component.
+        flags.set_may_leave(true);
+    }
+
+    Ok(())
 }

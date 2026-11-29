@@ -8,6 +8,7 @@ use crate::isa::riscv64::lower::isle::generated_code::{
 use cranelift_control::ControlPlane;
 
 pub struct EmitInfo {
+    #[expect(dead_code, reason = "may want to be used in the future")]
     shared_flag: settings::Flags,
     isa_flags: super::super::riscv_settings::Flags,
 }
@@ -170,7 +171,9 @@ impl Inst {
             | Inst::ReturnCallInd { .. }
             | Inst::Jal { .. }
             | Inst::CondBr { .. }
-            | Inst::LoadExtName { .. }
+            | Inst::LoadExtNameGot { .. }
+            | Inst::LoadExtNameNear { .. }
+            | Inst::LoadExtNameFar { .. }
             | Inst::ElfTlsGetAddr { .. }
             | Inst::LoadAddr { .. }
             | Inst::Mov { .. }
@@ -191,6 +194,8 @@ impl Inst {
             | Inst::TrapIf { .. }
             | Inst::Unwind { .. }
             | Inst::DummyUse { .. }
+            | Inst::LabelAddress { .. }
+            | Inst::SequencePoint { .. }
             | Inst::Popcnt { .. }
             | Inst::Cltz { .. }
             | Inst::Brev8 { .. }
@@ -895,7 +900,7 @@ impl Inst {
                 Inst::Load {
                     rd,
                     op: LoadOP::from_type(ty),
-                    flags: MemFlags::new(),
+                    flags: MemFlagsData::new(),
                     from: AMode::Label(label_data),
                 }
                 .emit(sink, emit_info, state);
@@ -1191,6 +1196,7 @@ impl Inst {
             &Inst::Call { ref info } => {
                 sink.add_reloc(Reloc::RiscvCallPlt, &info.dest, 0);
 
+                let start = sink.cur_offset();
                 Inst::construct_auipc_and_jalr(Some(writable_link_reg()), writable_link_reg(), 0)
                     .into_iter()
                     .for_each(|i| i.emit_uncompressed(sink, emit_info, state, start_off));
@@ -1201,7 +1207,10 @@ impl Inst {
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
-                    sink.add_try_call_site(try_call.exception_handlers(&state.frame_layout));
+                    sink.add_try_call_site(
+                        Some(state.frame_layout.sp_to_fp()),
+                        try_call.exception_handlers(&state.frame_layout),
+                    );
                 } else {
                     sink.add_call_site();
                 }
@@ -1213,12 +1222,16 @@ impl Inst {
                     }
                 }
 
-                // Load any stack-carried return values.
-                info.emit_retval_loads::<Riscv64MachineDeps, _, _>(
-                    state.frame_layout().stackslots_size,
-                    |inst| inst.emit(sink, emit_info, state),
-                    |needed_space| Some(Inst::EmitIsland { needed_space }),
-                );
+                if info.patchable {
+                    sink.add_patchable_call_site(sink.cur_offset() - start);
+                } else {
+                    // Load any stack-carried return values.
+                    info.emit_retval_loads::<Riscv64MachineDeps, _, _>(
+                        state.frame_layout().stackslots_size,
+                        |inst| inst.emit(sink, emit_info, state),
+                        |needed_space| Some(Inst::EmitIsland { needed_space }),
+                    );
+                }
 
                 // If this is a try-call, jump to the continuation
                 // (normal-return) block.
@@ -1245,7 +1258,10 @@ impl Inst {
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
-                    sink.add_try_call_site(try_call.exception_handlers(&state.frame_layout));
+                    sink.add_try_call_site(
+                        Some(state.frame_layout.sp_to_fp()),
+                        try_call.exception_handlers(&state.frame_layout),
+                    );
                 } else {
                     sink.add_call_site();
                 }
@@ -1526,7 +1542,7 @@ impl Inst {
                 amo,
             } => {
                 // TODO: get flags from original CLIF atomic instruction
-                let flags = MemFlags::new();
+                let flags = MemFlagsData::new();
                 if let Some(trap_code) = flags.trap_code() {
                     sink.add_trap(trap_code);
                 }
@@ -1808,7 +1824,9 @@ impl Inst {
                     amo: AMO::SeqCst,
                 }
                 .emit(sink, emit_info, state);
-                //
+                // For sub-word ops the merge step needs the original full word.
+                // Stash it in spilltmp2 before `extract` clobbers `dst`; reusing
+                // the value avoids a second LR that would cancel the reservation.
 
                 let store_value: Reg = match op {
                     crate::ir::AtomicRmwOp::Add
@@ -1816,6 +1834,8 @@ impl Inst {
                     | crate::ir::AtomicRmwOp::And
                     | crate::ir::AtomicRmwOp::Or
                     | crate::ir::AtomicRmwOp::Xor => {
+                        Inst::gen_move(writable_spilltmp_reg2(), dst.to_reg(), I64)
+                            .emit(sink, emit_info, state);
                         AtomicOP::extract(dst, offset, dst.to_reg(), ty)
                             .iter()
                             .for_each(|i| i.emit(sink, emit_info, state));
@@ -1833,14 +1853,6 @@ impl Inst {
                             rs2: x,
                         }
                         .emit(sink, emit_info, state);
-                        Inst::Atomic {
-                            op: AtomicOP::load_op(ty),
-                            rd: writable_spilltmp_reg2(),
-                            addr: p,
-                            src: zero_reg(),
-                            amo: AMO::SeqCst,
-                        }
-                        .emit(sink, emit_info, state);
                         AtomicOP::merge(
                             writable_spilltmp_reg2(),
                             writable_spilltmp_reg(),
@@ -1854,6 +1866,8 @@ impl Inst {
                     }
                     crate::ir::AtomicRmwOp::Nand => {
                         if ty.bits() < 32 {
+                            Inst::gen_move(writable_spilltmp_reg2(), dst.to_reg(), I64)
+                                .emit(sink, emit_info, state);
                             AtomicOP::extract(dst, offset, dst.to_reg(), ty)
                                 .iter()
                                 .for_each(|i| i.emit(sink, emit_info, state));
@@ -1867,14 +1881,6 @@ impl Inst {
                         .emit(sink, emit_info, state);
                         Inst::construct_bit_not(t0, t0.to_reg()).emit(sink, emit_info, state);
                         if ty.bits() < 32 {
-                            Inst::Atomic {
-                                op: AtomicOP::load_op(ty),
-                                rd: writable_spilltmp_reg2(),
-                                addr: p,
-                                src: zero_reg(),
-                                amo: AMO::SeqCst,
-                            }
-                            .emit(sink, emit_info, state);
                             AtomicOP::merge(
                                 writable_spilltmp_reg2(),
                                 writable_spilltmp_reg(),
@@ -1896,6 +1902,8 @@ impl Inst {
                     | crate::ir::AtomicRmwOp::Smax => {
                         let label_select_dst = sink.get_label();
                         let label_select_done = sink.get_label();
+                        Inst::gen_move(writable_spilltmp_reg2(), dst.to_reg(), I64)
+                            .emit(sink, emit_info, state);
                         if op == crate::ir::AtomicRmwOp::Umin || op == crate::ir::AtomicRmwOp::Umax
                         {
                             AtomicOP::extract(dst, offset, dst.to_reg(), ty)
@@ -1927,14 +1935,6 @@ impl Inst {
                         sink.bind_label(label_select_dst, &mut state.ctrl_plane);
                         Inst::gen_move(t0, dst.to_reg(), I64).emit(sink, emit_info, state);
                         sink.bind_label(label_select_done, &mut state.ctrl_plane);
-                        Inst::Atomic {
-                            op: AtomicOP::load_op(ty),
-                            rd: writable_spilltmp_reg2(),
-                            addr: p,
-                            src: zero_reg(),
-                            amo: AMO::SeqCst,
-                        }
-                        .emit(sink, emit_info, state);
                         AtomicOP::merge(
                             writable_spilltmp_reg2(),
                             writable_spilltmp_reg(),
@@ -1947,17 +1947,11 @@ impl Inst {
                         spilltmp_reg2()
                     }
                     crate::ir::AtomicRmwOp::Xchg => {
+                        Inst::gen_move(writable_spilltmp_reg2(), dst.to_reg(), I64)
+                            .emit(sink, emit_info, state);
                         AtomicOP::extract(dst, offset, dst.to_reg(), ty)
                             .iter()
                             .for_each(|i| i.emit(sink, emit_info, state));
-                        Inst::Atomic {
-                            op: AtomicOP::load_op(ty),
-                            rd: writable_spilltmp_reg2(),
-                            addr: p,
-                            src: zero_reg(),
-                            amo: AMO::SeqCst,
-                        }
-                        .emit(sink, emit_info, state);
                         AtomicOP::merge(
                             writable_spilltmp_reg2(),
                             writable_spilltmp_reg(),
@@ -1993,76 +1987,128 @@ impl Inst {
                 .emit(sink, emit_info, state);
             }
 
-            &Inst::LoadExtName {
+            &Inst::LoadExtNameGot { rd, ref name } => {
+                // Load a PC-relative address into a register.
+                // RISC-V does this slightly differently from other arches. We emit a relocation
+                // with a label, instead of the symbol itself.
+                //
+                // See: https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#pc-relative-symbol-addresses
+                //
+                // Emit the following code:
+                // label:
+                //   auipc rd, 0              # R_RISCV_GOT_HI20 (symbol_name)
+                //   ld    rd, rd, 0          # R_RISCV_PCREL_LO12_I (label)
+
+                // Create the label that is going to be published to the final binary object.
+                let auipc_label = sink.get_label();
+                sink.bind_label(auipc_label, &mut state.ctrl_plane);
+
+                // Get the current PC.
+                sink.add_reloc(Reloc::RiscvGotHi20, &**name, 0);
+                Inst::Auipc {
+                    rd,
+                    imm: Imm20::from_i32(0),
+                }
+                .emit_uncompressed(sink, emit_info, state, start_off);
+
+                // The `ld` here, points to the `auipc` label instead of directly to the symbol.
+                sink.add_reloc(Reloc::RiscvPCRelLo12I, &auipc_label, 0);
+                Inst::Load {
+                    rd,
+                    op: LoadOP::Ld,
+                    flags: MemFlagsData::trusted(),
+                    from: AMode::RegOffset(rd.to_reg(), 0),
+                }
+                .emit_uncompressed(sink, emit_info, state, start_off);
+            }
+
+            &Inst::LoadExtNameFar {
                 rd,
                 ref name,
                 offset,
             } => {
-                if emit_info.shared_flag.is_pic() {
-                    // Load a PC-relative address into a register.
-                    // RISC-V does this slightly differently from other arches. We emit a relocation
-                    // with a label, instead of the symbol itself.
-                    //
-                    // See: https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#pc-relative-symbol-addresses
-                    //
-                    // Emit the following code:
-                    // label:
-                    //   auipc rd, 0              # R_RISCV_GOT_HI20 (symbol_name)
-                    //   ld    rd, rd, 0          # R_RISCV_PCREL_LO12_I (label)
+                // In the non PIC sequence we relocate the absolute address into
+                // a preallocated space, load it into a register and jump over
+                // it.
+                //
+                // Emit the following code:
+                //   ld rd, label_data
+                //   j label_end
+                // label_data:
+                //   <8 byte space>           # ABS8
+                // label_end:
 
-                    // Create the label that is going to be published to the final binary object.
-                    let auipc_label = sink.get_label();
-                    sink.bind_label(auipc_label, &mut state.ctrl_plane);
+                let label_data = sink.get_label();
+                let label_end = sink.get_label();
 
-                    // Get the current PC.
-                    sink.add_reloc(Reloc::RiscvGotHi20, &**name, 0);
-                    Inst::Auipc {
-                        rd,
-                        imm: Imm20::from_i32(0),
-                    }
-                    .emit_uncompressed(sink, emit_info, state, start_off);
-
-                    // The `ld` here, points to the `auipc` label instead of directly to the symbol.
-                    sink.add_reloc(Reloc::RiscvPCRelLo12I, &auipc_label, 0);
-                    Inst::Load {
-                        rd,
-                        op: LoadOP::Ld,
-                        flags: MemFlags::trusted(),
-                        from: AMode::RegOffset(rd.to_reg(), 0),
-                    }
-                    .emit_uncompressed(sink, emit_info, state, start_off);
-                } else {
-                    // In the non PIC sequence we relocate the absolute address into
-                    // a prealocatted space, load it into a register and jump over it.
-                    //
-                    // Emit the following code:
-                    //   ld rd, label_data
-                    //   j label_end
-                    // label_data:
-                    //   <8 byte space>           # ABS8
-                    // label_end:
-
-                    let label_data = sink.get_label();
-                    let label_end = sink.get_label();
-
-                    // Load the value from a label
-                    Inst::Load {
-                        rd,
-                        op: LoadOP::Ld,
-                        flags: MemFlags::trusted(),
-                        from: AMode::Label(label_data),
-                    }
-                    .emit(sink, emit_info, state);
-
-                    // Jump over the data
-                    Inst::gen_jump(label_end).emit(sink, emit_info, state);
-
-                    sink.bind_label(label_data, &mut state.ctrl_plane);
-                    sink.add_reloc(Reloc::Abs8, name.as_ref(), offset);
-                    sink.put8(0);
-
-                    sink.bind_label(label_end, &mut state.ctrl_plane);
+                // Load the value from a label
+                Inst::Load {
+                    rd,
+                    op: LoadOP::Ld,
+                    flags: MemFlagsData::trusted(),
+                    from: AMode::Label(label_data),
                 }
+                .emit(sink, emit_info, state);
+
+                // Jump over the data
+                Inst::gen_jump(label_end).emit(sink, emit_info, state);
+
+                sink.bind_label(label_data, &mut state.ctrl_plane);
+                sink.add_reloc(Reloc::Abs8, name.as_ref(), offset);
+                sink.put8(0);
+
+                sink.bind_label(label_end, &mut state.ctrl_plane);
+            }
+
+            &Inst::LoadExtNameNear {
+                rd,
+                ref name,
+                offset,
+            } => {
+                // Emit the following code:
+                // label:
+                //   auipc rd, 0              # R_RISCV_PCREL_HI20 (symbol_name)
+                //   ld    rd, rd, 0          # R_RISCV_PCREL_LO12_I (label)
+
+                let auipc_label = sink.get_label();
+                sink.bind_label(auipc_label, &mut state.ctrl_plane);
+
+                // Get the current PC.
+                sink.add_reloc(Reloc::RiscvPCRelHi20, &**name, offset);
+                Inst::Auipc {
+                    rd,
+                    imm: Imm20::from_i32(0),
+                }
+                .emit_uncompressed(sink, emit_info, state, start_off);
+
+                sink.add_reloc(Reloc::RiscvPCRelLo12I, &auipc_label, 0);
+                Inst::AluRRImm12 {
+                    alu_op: AluOPRRI::Addi,
+                    rd,
+                    rs: rd.to_reg(),
+                    imm12: Imm12::ZERO,
+                }
+                .emit_uncompressed(sink, emit_info, state, start_off);
+            }
+
+            &Inst::LabelAddress { dst, label } => {
+                let offset = sink.cur_offset();
+                Inst::Auipc {
+                    rd: dst,
+                    imm: Imm20::from_i32(0),
+                }
+                .emit_uncompressed(sink, emit_info, state, start_off);
+                sink.use_label_at_offset(offset, label, LabelUse::PCRelHi20);
+
+                let offset = sink.cur_offset();
+                Inst::AluRRImm12 {
+                    alu_op: AluOPRRI::Addi,
+                    rd: dst,
+                    rs: dst.to_reg(),
+                    imm12: Imm12::ZERO,
+                }
+                .emit_uncompressed(sink, emit_info, state, start_off);
+                sink.use_label_at_offset(offset, label, LabelUse::PCRelLo12I);
             }
 
             &Inst::ElfTlsGetAddr { rd, ref name } => {
@@ -2112,20 +2158,14 @@ impl Inst {
                 .emit_uncompressed(sink, emit_info, state, start_off);
             }
 
-            &Inst::TrapIf {
-                rs1,
-                rs2,
-                cc,
-                trap_code,
-            } => {
+            &Inst::TrapIf { cmp, trap_code } => {
                 let label_end = sink.get_label();
-                let cond = IntegerCompare { kind: cc, rs1, rs2 };
 
                 // Jump over the trap if we the condition is false.
                 Inst::CondBr {
                     taken: CondBrTarget::Label(label_end),
                     not_taken: CondBrTarget::Fallthrough,
-                    kind: cond.inverse(),
+                    kind: cmp.inverse(),
                 }
                 .emit(sink, emit_info, state);
                 Inst::Udf { trap_code }.emit(sink, emit_info, state);
@@ -2147,7 +2187,7 @@ impl Inst {
                 Inst::Load {
                     rd,
                     op: LoadOP::from_type(ty),
-                    flags: MemFlags::new(),
+                    flags: MemFlagsData::new(),
                     from: AMode::RegOffset(p, 0),
                 }
                 .emit(sink, emit_info, state);
@@ -2166,7 +2206,7 @@ impl Inst {
                 Inst::Store {
                     to: AMode::RegOffset(p, 0),
                     op: StoreOP::from_type(ty),
-                    flags: MemFlags::new(),
+                    flags: MemFlagsData::new(),
                     src,
                 }
                 .emit(sink, emit_info, state);
@@ -2514,7 +2554,7 @@ impl Inst {
                 Inst::Store {
                     to: AMode::RegOffset(spilltmp_reg2(), 0),
                     op: StoreOP::Sb,
-                    flags: MemFlags::new(),
+                    flags: MemFlagsData::new(),
                     src: zero_reg(),
                 }
                 .emit(sink, emit_info, state);
@@ -2707,6 +2747,10 @@ impl Inst {
                     sink.bind_label(jump_around_label, &mut state.ctrl_plane);
                 }
             }
+
+            Inst::SequencePoint { .. } => {
+                // Nothing.
+            }
         }
     }
 }
@@ -2773,7 +2817,7 @@ fn return_call_emit_impl<T>(
             reg.map(Reg::from),
             AMode::SPOffset(clobber_offset),
             ty,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
         )
         .emit(sink, emit_info, state);
 
@@ -2787,7 +2831,7 @@ fn return_call_emit_impl<T>(
             writable_link_reg(),
             AMode::SPOffset(sp_to_fp_offset + 8),
             I64,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
         )
         .emit(sink, emit_info, state);
 
@@ -2795,7 +2839,7 @@ fn return_call_emit_impl<T>(
             writable_fp_reg(),
             AMode::SPOffset(sp_to_fp_offset),
             I64,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
         )
         .emit(sink, emit_info, state);
     }

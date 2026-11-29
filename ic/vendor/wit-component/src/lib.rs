@@ -1,12 +1,12 @@
 //! The WebAssembly component tooling.
 
 #![deny(missing_docs)]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::str::FromStr;
 use std::{borrow::Cow, fmt::Display};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use wasm_encoder::{CanonicalOption, Encode, Section};
 use wit_parser::{Resolve, WorldId};
 
@@ -17,11 +17,12 @@ mod printing;
 mod targets;
 mod validation;
 
-pub use encoding::{encode, ComponentEncoder};
+pub use encoding::{ComponentEncoder, LibraryInfo, encode};
 pub use linking::Linker;
 pub use printing::*;
 pub use targets::*;
-pub use wit_parser::decoding::{decode, decode_reader, DecodedWasm};
+pub use validation::AdapterModuleDidNotExport;
+pub use wit_parser::decoding::{DecodedWasm, decode, decode_reader};
 
 pub mod metadata;
 
@@ -65,7 +66,7 @@ impl FromStr for StringEncoding {
             "utf8" => Ok(StringEncoding::UTF8),
             "utf16" => Ok(StringEncoding::UTF16),
             "compact-utf16" => Ok(StringEncoding::CompactUTF16),
-            _ => bail!("unknown string encoding `{}`", s),
+            _ => bail!("unknown string encoding `{s}`"),
         }
     }
 }
@@ -113,7 +114,7 @@ mod tests {
     use wasmparser::Payload;
     use wit_parser::Resolve;
 
-    use super::{embed_component_metadata, StringEncoding};
+    use super::{StringEncoding, embed_component_metadata};
 
     const MODULE_WAT: &str = r#"
 (module
@@ -147,7 +148,7 @@ world test-world {}
         // Parse pre-canned WIT to build resolver
         let mut resolver = Resolve::default();
         let pkg = resolver.push_str("in-code.wit", COMPONENT_WIT)?;
-        let world = resolver.select_world(pkg, Some("test-world"))?;
+        let world = resolver.select_world(&[pkg], Some("test-world"))?;
 
         // Embed component metadata
         embed_component_metadata(&mut bytes, &resolver, world, StringEncoding::UTF8)?;

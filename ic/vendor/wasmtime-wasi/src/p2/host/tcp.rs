@@ -1,106 +1,145 @@
-use crate::p2::bindings::{
-    sockets::network::{IpAddressFamily, IpSocketAddress, Network},
-    sockets::tcp::{self, ShutdownType},
+use crate::p2::{Pollable, SocketResult, tcp::TcpSocket};
+use crate::p2::{
+    bindings::sockets::{
+        network::{ErrorCode, IpAddressFamily, IpSocketAddress, Network},
+        tcp::{self, ShutdownType},
+    },
+    tcp::AsyncOperation,
 };
-use crate::p2::{SocketResult, WasiCtxView};
-use crate::sockets::{SocketAddrUse, SocketAddressFamily};
+use crate::sockets::{WasiSocketsCtxView, noop_cx};
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::task::Poll;
 use wasmtime::component::Resource;
 use wasmtime_wasi_io::{
     poll::DynPollable,
     streams::{DynInputStream, DynOutputStream},
 };
 
-impl tcp::Host for WasiCtxView<'_> {}
+impl tcp::Host for WasiSocketsCtxView<'_> {}
 
-impl crate::p2::host::tcp::tcp::HostTcpSocket for WasiCtxView<'_> {
+impl crate::p2::host::tcp::tcp::HostTcpSocket for WasiSocketsCtxView<'_> {
     async fn start_bind(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         network: Resource<Network>,
         local_address: IpSocketAddress,
     ) -> SocketResult<()> {
-        self.ctx.sockets.allowed_network_uses.check_allowed_tcp()?;
-        let network = self.table.get(&network)?;
+        // The network resource itself represents the capability to use this
+        // method, so we need to check its validity. Other than that, we have no
+        // use for it.
+        _ = self.table.get(&network)?;
+
         let local_address: SocketAddr = local_address.into();
+        let socket = self.table.get_mut(&this)?;
+        if socket.in_progress_operation.is_some() {
+            return Err(ErrorCode::ConcurrencyConflict.into());
+        }
 
-        // Ensure that we're allowed to connect to this address.
-        network
-            .check_socket_addr(local_address, SocketAddrUse::TcpBind)
-            .await?;
-
-        // Bind to the address.
-        self.table.get_mut(&this)?.start_bind(local_address)?;
-
+        socket.inner.bind(local_address).await?;
+        socket.in_progress_operation = Some(AsyncOperation::Bind);
         Ok(())
     }
 
-    fn finish_bind(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<()> {
+    fn finish_bind(&mut self, this: Resource<TcpSocket>) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
-
-        socket.finish_bind()
+        if socket.in_progress_operation != Some(AsyncOperation::Bind) {
+            return Err(ErrorCode::NotInProgress.into());
+        };
+        socket.in_progress_operation = None;
+        Ok(())
     }
 
-    async fn start_connect(
+    fn start_connect(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         network: Resource<Network>,
         remote_address: IpSocketAddress,
     ) -> SocketResult<()> {
-        self.ctx.sockets.allowed_network_uses.check_allowed_tcp()?;
-        let network = self.table.get(&network)?;
+        // The network resource itself represents the capability to use this
+        // method, so we need to check its validity. Other than that, we have no
+        // use for it.
+        _ = self.table.get(&network)?;
+
         let remote_address: SocketAddr = remote_address.into();
+        let socket = self.table.get_mut(&this)?;
+        if socket.in_progress_operation.is_some() {
+            return Err(ErrorCode::ConcurrencyConflict.into());
+        }
 
-        // Ensure that we're allowed to connect to this address.
-        network
-            .check_socket_addr(remote_address, SocketAddrUse::TcpConnect)
-            .await?;
-
-        // Start connection
-        self.table.get_mut(&this)?.start_connect(remote_address)?;
-
+        socket.inner.start_connect(remote_address)?;
+        socket.in_progress_operation = Some(AsyncOperation::Connect);
         Ok(())
     }
 
     fn finish_connect(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
     ) -> SocketResult<(Resource<DynInputStream>, Resource<DynOutputStream>)> {
         let socket = self.table.get_mut(&this)?;
+        if socket.in_progress_operation != Some(AsyncOperation::Connect) {
+            return Err(ErrorCode::NotInProgress.into());
+        };
 
-        let (input, output) = socket.finish_connect()?;
+        let Poll::Ready(result) = socket.inner.poll_finish_connect(&mut noop_cx()) else {
+            return Err(ErrorCode::WouldBlock.into());
+        };
+        socket.in_progress_operation = None;
 
-        let input_stream = self.table.push_child(input, &this)?;
-        let output_stream = self.table.push_child(output, &this)?;
+        if let Err(e) = result {
+            return Err(e.into());
+        }
 
-        Ok((input_stream, output_stream))
+        let (input, output) = socket.take_streams()?;
+        let input = self.table.push_child(input, &this)?;
+        let output = self.table.push_child(output, &this)?;
+        Ok((input, output))
     }
 
-    fn start_listen(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<()> {
-        self.ctx.sockets.allowed_network_uses.check_allowed_tcp()?;
+    async fn start_listen(&mut self, this: Resource<TcpSocket>) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
+        if socket.in_progress_operation.is_some() {
+            return Err(ErrorCode::ConcurrencyConflict.into());
+        }
 
-        socket.start_listen()
+        if !socket.inner.is_bound() {
+            // In WASI 0.2, sockets had to be explicitly bound before listening.
+            return Err(ErrorCode::InvalidState.into());
+        }
+
+        let listener = socket.inner.listen().await?;
+        socket.in_progress_operation = Some(AsyncOperation::Listen);
+        socket.listener = Some(listener);
+        Ok(())
     }
 
-    fn finish_listen(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<()> {
+    fn finish_listen(&mut self, this: Resource<TcpSocket>) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
-        socket.finish_listen()
+        if socket.in_progress_operation != Some(AsyncOperation::Listen) {
+            return Err(ErrorCode::NotInProgress.into());
+        };
+        socket.in_progress_operation = None;
+        Ok(())
     }
 
     fn accept(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
     ) -> SocketResult<(
-        Resource<tcp::TcpSocket>,
+        Resource<TcpSocket>,
         Resource<DynInputStream>,
         Resource<DynOutputStream>,
     )> {
-        self.ctx.sockets.allowed_network_uses.check_allowed_tcp()?;
         let socket = self.table.get_mut(&this)?;
+        let Some(listener) = &mut socket.listener else {
+            return Err(ErrorCode::InvalidState.into());
+        };
 
-        let (tcp_socket, input, output) = socket.accept()?;
+        let accepted = match listener.poll_accept(&mut noop_cx()) {
+            Poll::Pending => return Err(ErrorCode::WouldBlock.into()),
+            Poll::Ready(accepted) => accepted,
+        };
+        let mut tcp_socket = TcpSocket::new(accepted);
+        let (input, output) = tcp_socket.take_streams()?;
 
         let tcp_socket = self.table.push(tcp_socket)?;
         let input_stream = self.table.push_child(input, &tcp_socket)?;
@@ -109,168 +148,147 @@ impl crate::p2::host::tcp::tcp::HostTcpSocket for WasiCtxView<'_> {
         Ok((tcp_socket, input_stream, output_stream))
     }
 
-    fn local_address(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<IpSocketAddress> {
-        let socket = self.table.get(&this)?;
-
-        socket.local_address().map(Into::into)
+    fn local_address(&mut self, this: Resource<TcpSocket>) -> SocketResult<IpSocketAddress> {
+        let socket = self.table.get_mut(&this)?;
+        Ok(socket.inner.local_address()?.into())
     }
 
-    fn remote_address(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<IpSocketAddress> {
+    fn remote_address(&mut self, this: Resource<TcpSocket>) -> SocketResult<IpSocketAddress> {
         let socket = self.table.get(&this)?;
-
-        socket.remote_address().map(Into::into)
+        Ok(socket.inner.remote_address()?.into())
     }
 
-    fn is_listening(&mut self, this: Resource<tcp::TcpSocket>) -> Result<bool, anyhow::Error> {
+    fn is_listening(&mut self, this: Resource<TcpSocket>) -> Result<bool, wasmtime::Error> {
         let socket = self.table.get(&this)?;
-
-        Ok(socket.is_listening())
+        Ok(socket.inner.is_listening())
     }
 
     fn address_family(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
-    ) -> Result<IpAddressFamily, anyhow::Error> {
+        this: Resource<TcpSocket>,
+    ) -> Result<IpAddressFamily, wasmtime::Error> {
         let socket = self.table.get(&this)?;
-
-        match socket.address_family() {
-            SocketAddressFamily::Ipv4 => Ok(IpAddressFamily::Ipv4),
-            SocketAddressFamily::Ipv6 => Ok(IpAddressFamily::Ipv6),
-        }
+        Ok(socket.inner.address_family().into())
     }
 
     fn set_listen_backlog_size(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         value: u64,
     ) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
-
-        // Silently clamp backlog size. This is OK for us to do, because operating systems do this too.
-        let value = value.try_into().unwrap_or(u32::MAX);
-
-        socket.set_listen_backlog_size(value)
+        socket.inner.set_listen_backlog_size(value)?;
+        Ok(())
     }
 
-    fn keep_alive_enabled(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<bool> {
+    fn keep_alive_enabled(&mut self, this: Resource<TcpSocket>) -> SocketResult<bool> {
         let socket = self.table.get(&this)?;
-        socket.keep_alive_enabled()
+        Ok(socket.inner.keep_alive_enabled()?)
     }
 
     fn set_keep_alive_enabled(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         value: bool,
     ) -> SocketResult<()> {
         let socket = self.table.get(&this)?;
-        socket.set_keep_alive_enabled(value)
+        socket.inner.set_keep_alive_enabled(value)?;
+        Ok(())
     }
 
-    fn keep_alive_idle_time(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<u64> {
+    fn keep_alive_idle_time(&mut self, this: Resource<TcpSocket>) -> SocketResult<u64> {
         let socket = self.table.get(&this)?;
-        Ok(socket.keep_alive_idle_time()?.as_nanos() as u64)
+        Ok(socket.inner.keep_alive_idle_time()?)
     }
 
     fn set_keep_alive_idle_time(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         value: u64,
     ) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
-        socket.set_keep_alive_idle_time(value)
+        socket.inner.set_keep_alive_idle_time(value)?;
+        Ok(())
     }
 
-    fn keep_alive_interval(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<u64> {
+    fn keep_alive_interval(&mut self, this: Resource<TcpSocket>) -> SocketResult<u64> {
         let socket = self.table.get(&this)?;
-        Ok(socket.keep_alive_interval()?.as_nanos() as u64)
+        Ok(socket.inner.keep_alive_interval()?)
     }
 
     fn set_keep_alive_interval(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         value: u64,
     ) -> SocketResult<()> {
         let socket = self.table.get(&this)?;
-        socket.set_keep_alive_interval(Duration::from_nanos(value))
+        socket.inner.set_keep_alive_interval(value)?;
+        Ok(())
     }
 
-    fn keep_alive_count(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<u32> {
+    fn keep_alive_count(&mut self, this: Resource<TcpSocket>) -> SocketResult<u32> {
         let socket = self.table.get(&this)?;
-        socket.keep_alive_count()
+        Ok(socket.inner.keep_alive_count()?)
     }
 
-    fn set_keep_alive_count(
-        &mut self,
-        this: Resource<tcp::TcpSocket>,
-        value: u32,
-    ) -> SocketResult<()> {
+    fn set_keep_alive_count(&mut self, this: Resource<TcpSocket>, value: u32) -> SocketResult<()> {
         let socket = self.table.get(&this)?;
-        socket.set_keep_alive_count(value)
+        socket.inner.set_keep_alive_count(value)?;
+        Ok(())
     }
 
-    fn hop_limit(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<u8> {
+    fn hop_limit(&mut self, this: Resource<TcpSocket>) -> SocketResult<u8> {
         let socket = self.table.get(&this)?;
-        socket.hop_limit()
+        Ok(socket.inner.hop_limit()?)
     }
 
-    fn set_hop_limit(&mut self, this: Resource<tcp::TcpSocket>, value: u8) -> SocketResult<()> {
+    fn set_hop_limit(&mut self, this: Resource<TcpSocket>, value: u8) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
-        socket.set_hop_limit(value)
+        socket.inner.set_hop_limit(value)?;
+        Ok(())
     }
 
-    fn receive_buffer_size(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<u64> {
+    fn receive_buffer_size(&mut self, this: Resource<TcpSocket>) -> SocketResult<u64> {
         let socket = self.table.get(&this)?;
-
-        Ok(socket.receive_buffer_size()?)
+        Ok(socket.inner.receive_buffer_size()?)
     }
 
     fn set_receive_buffer_size(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         value: u64,
     ) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
-        socket.set_receive_buffer_size(value)
+        socket.inner.set_receive_buffer_size(value)?;
+        Ok(())
     }
 
-    fn send_buffer_size(&mut self, this: Resource<tcp::TcpSocket>) -> SocketResult<u64> {
+    fn send_buffer_size(&mut self, this: Resource<TcpSocket>) -> SocketResult<u64> {
         let socket = self.table.get(&this)?;
-
-        Ok(socket.send_buffer_size()?)
+        Ok(socket.inner.send_buffer_size()?)
     }
 
-    fn set_send_buffer_size(
-        &mut self,
-        this: Resource<tcp::TcpSocket>,
-        value: u64,
-    ) -> SocketResult<()> {
+    fn set_send_buffer_size(&mut self, this: Resource<TcpSocket>, value: u64) -> SocketResult<()> {
         let socket = self.table.get_mut(&this)?;
-        socket.set_send_buffer_size(value)
+        socket.inner.set_send_buffer_size(value)?;
+        Ok(())
     }
 
-    fn subscribe(
-        &mut self,
-        this: Resource<tcp::TcpSocket>,
-    ) -> anyhow::Result<Resource<DynPollable>> {
+    fn subscribe(&mut self, this: Resource<TcpSocket>) -> wasmtime::Result<Resource<DynPollable>> {
         wasmtime_wasi_io::poll::subscribe(self.table, this)
     }
 
     fn shutdown(
         &mut self,
-        this: Resource<tcp::TcpSocket>,
+        this: Resource<TcpSocket>,
         shutdown_type: ShutdownType,
     ) -> SocketResult<()> {
-        let socket = self.table.get(&this)?;
-
-        let how = match shutdown_type {
-            ShutdownType::Receive => std::net::Shutdown::Read,
-            ShutdownType::Send => std::net::Shutdown::Write,
-            ShutdownType::Both => std::net::Shutdown::Both,
-        };
-        socket.shutdown(how)
+        let socket = self.table.get_mut(&this)?;
+        socket.shutdown(shutdown_type.into())?;
+        Ok(())
     }
 
-    fn drop(&mut self, this: Resource<tcp::TcpSocket>) -> Result<(), anyhow::Error> {
+    fn drop(&mut self, this: Resource<TcpSocket>) -> Result<(), wasmtime::Error> {
         // As in the filesystem implementation, we assume closing a socket
         // doesn't block.
         let dropped = self.table.delete(this)?;
@@ -280,11 +298,24 @@ impl crate::p2::host::tcp::tcp::HostTcpSocket for WasiCtxView<'_> {
     }
 }
 
-pub mod sync {
-    use wasmtime::component::Resource;
+#[async_trait::async_trait]
+impl Pollable for TcpSocket {
+    async fn ready(&mut self) {
+        match &self.in_progress_operation {
+            Some(AsyncOperation::Connect) => {
+                _ = std::future::poll_fn(|cx| self.inner.poll_finish_connect(cx)).await;
+            }
+            None if let Some(listener) = &mut self.listener => {
+                std::future::poll_fn(|cx| listener.poll_ready(cx)).await;
+            }
+            _ => {}
+        }
+    }
+}
 
+pub mod sync {
     use crate::p2::{
-        SocketError, WasiCtxView,
+        SocketError,
         bindings::{
             sockets::{
                 network::Network,
@@ -297,10 +328,12 @@ pub mod sync {
         },
     };
     use crate::runtime::in_tokio;
+    use crate::sockets::WasiSocketsCtxView;
+    use wasmtime::component::Resource;
 
-    impl tcp::Host for WasiCtxView<'_> {}
+    impl tcp::Host for WasiSocketsCtxView<'_> {}
 
-    impl HostTcpSocket for WasiCtxView<'_> {
+    impl HostTcpSocket for WasiSocketsCtxView<'_> {
         fn start_bind(
             &mut self,
             self_: Resource<TcpSocket>,
@@ -322,9 +355,7 @@ pub mod sync {
             network: Resource<Network>,
             remote_address: IpSocketAddress,
         ) -> Result<(), SocketError> {
-            in_tokio(async {
-                AsyncHostTcpSocket::start_connect(self, self_, network, remote_address).await
-            })
+            AsyncHostTcpSocket::start_connect(self, self_, network, remote_address)
         }
 
         fn finish_connect(
@@ -335,7 +366,7 @@ pub mod sync {
         }
 
         fn start_listen(&mut self, self_: Resource<TcpSocket>) -> Result<(), SocketError> {
-            AsyncHostTcpSocket::start_listen(self, self_)
+            in_tokio(async { AsyncHostTcpSocket::start_listen(self, self_).await })
         }
 
         fn finish_listen(&mut self, self_: Resource<TcpSocket>) -> Result<(), SocketError> {

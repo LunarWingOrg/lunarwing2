@@ -6,16 +6,21 @@
 //! Eventually it's intended that module-to-module calls, which would be
 //! cranelift-compiled adapters, will use this `VMComponentContext` as well.
 
+use crate::Result;
 use crate::component::{Component, Instance, InstancePre, ResourceType, RuntimeImport};
-use crate::runtime::component::ComponentInstanceId;
+use crate::module::ModuleRegistry;
+#[cfg(feature = "component-model-async")]
+use crate::runtime::component::concurrent::ConcurrentInstanceState;
+use crate::runtime::component::{ComponentInstanceId, RuntimeInstance};
 use crate::runtime::vm::instance::{InstanceLayout, OwnedInstance, OwnedVMContext};
 use crate::runtime::vm::vmcontext::VMFunctionBody;
 use crate::runtime::vm::{
-    SendSyncPtr, VMArrayCallFunction, VMFuncRef, VMGlobalDefinition, VMMemoryDefinition,
-    VMOpaqueContext, VMStore, VMStoreRawPtr, VMTableImport, VMWasmCallFunction, ValRaw, VmPtr,
-    VmSafe,
+    HostResult, SendSyncPtr, VMArrayCallFunction, VMFuncRef, VMGlobalDefinition,
+    VMMemoryDefinition, VMOpaqueContext, VMStore, VMStoreRawPtr, VMTableImport, VMWasmCallFunction,
+    ValRaw, VmPtr, VmSafe, catch_unwind_and_record_trap,
 };
 use crate::store::InstanceId;
+use crate::{Func, vm};
 use alloc::alloc::Layout;
 use alloc::sync::Arc;
 use core::mem;
@@ -23,6 +28,8 @@ use core::mem::offset_of;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use wasmtime_environ::component::*;
+use wasmtime_environ::error::OutOfMemory;
+use wasmtime_environ::prelude::TryPrimaryMap;
 use wasmtime_environ::{HostPtr, PrimaryMap, VMSharedTypeIndex};
 
 #[allow(
@@ -31,17 +38,54 @@ use wasmtime_environ::{HostPtr, PrimaryMap, VMSharedTypeIndex};
 )]
 const INVALID_PTR: usize = 0xdead_dead_beef_beef_u64 as usize;
 
+mod handle_table;
 mod libcalls;
 mod resources;
 
+pub use self::handle_table::{HandleCounter, HandleTable, RemovedResource};
 #[cfg(feature = "component-model-async")]
-pub use self::resources::CallContext;
-pub use self::resources::{
-    CallContexts, HandleCounter, ResourceTable, ResourceTables, TypedResource, TypedResourceIndex,
-};
+pub use self::handle_table::{ThreadHandleTable, TransmitLocalState, Waitable};
+pub use self::resources::{CallContext, ResourceTables, TypedResource, TypedResourceIndex};
 
-#[cfg(feature = "component-model-async")]
-use crate::component::concurrent;
+/// Represents the state of a (sub-)component instance.
+#[derive(Default)]
+pub struct InstanceState {
+    /// Represents the Component Model Async state of a (sub-)component instance.
+    #[cfg(feature = "component-model-async")]
+    concurrent_state: ConcurrentInstanceState,
+
+    /// State of handles (e.g. resources, waitables, etc.) for this instance.
+    ///
+    /// For resource handles, this is paired with other information to create a
+    /// `ResourceTables` and manipulated through that.  For other handles, this
+    /// is used directly to translate guest handles to host representations and
+    /// vice-versa.
+    handle_table: HandleTable,
+
+    /// Dedicated table for threads that is separate from `handle_table`. Part
+    /// of the component-model-threading proposal.
+    #[cfg(feature = "component-model-async")]
+    thread_handle_table: ThreadHandleTable,
+}
+
+impl InstanceState {
+    /// Represents the Component Model Async state of a (sub-)component instance.
+    #[cfg(feature = "component-model-async")]
+    pub fn concurrent_state(&mut self) -> &mut ConcurrentInstanceState {
+        &mut self.concurrent_state
+    }
+
+    /// State of handles (e.g. resources, waitables, etc.) for this instance.
+    pub fn handle_table(&mut self) -> &mut HandleTable {
+        &mut self.handle_table
+    }
+
+    /// State of thread handles.
+    #[cfg(feature = "component-model-async")]
+    pub fn thread_handle_table(&mut self) -> &mut ThreadHandleTable {
+        &mut self.thread_handle_table
+    }
+}
 
 /// Runtime representation of a component instance and all state necessary for
 /// the instance itself.
@@ -76,26 +120,25 @@ pub struct ComponentInstance {
     // Otherwise the full guts of this component should only ever be used during
     // the instantiation of this instance, meaning that after instantiation much
     // of the component can be thrown away (theoretically).
+    //
+    // SAFETY: this field cannot be overwritten after an instance is created. It
+    // must contain this exact same value for the entire lifetime of this
+    // instance. This enables borrowing the component and this instance at the
+    // same time (instance mutably, component not). Additionally it enables
+    // borrowing a store mutably at the same time as a contained instance.
     component: Component,
 
-    /// State of resources for this component.
-    ///
-    /// This is paired with other information to create a `ResourceTables` which
-    /// is how this field is manipulated.
-    instance_resource_tables: PrimaryMap<RuntimeComponentInstanceIndex, ResourceTable>,
-
-    /// State related to async for this component, e.g. futures, streams, tasks,
-    /// etc.
-    #[cfg(feature = "component-model-async")]
-    concurrent_state: concurrent::ConcurrentState,
+    /// Contains state specific to each (sub-)component instance within this
+    /// top-level instance.
+    instance_states: TryPrimaryMap<RuntimeComponentInstanceIndex, InstanceState>,
 
     /// What all compile-time-identified core instances are mapped to within the
     /// `Store` that this component belongs to.
-    instances: PrimaryMap<RuntimeInstanceIndex, InstanceId>,
+    instances: TryPrimaryMap<RuntimeInstanceIndex, InstanceId>,
 
     /// Storage for the type information about resources within this component
     /// instance.
-    resource_types: Arc<PrimaryMap<ResourceIndex, ResourceType>>,
+    resource_types: Arc<TryPrimaryMap<ResourceIndex, ResourceType>>,
 
     /// Arguments that this instance used to be instantiated.
     ///
@@ -114,12 +157,6 @@ pub struct ComponentInstance {
 
     /// Self-pointer back to `Store<T>` and its functions.
     store: VMStoreRawPtr,
-
-    /// Cached ABI return value from the last-invoked function call along with
-    /// the function index that was invoked.
-    ///
-    /// Used in `post_return_arg_set` and `post_return_arg_take` below.
-    post_return_arg: Option<(ExportIndex, ValRaw)>,
 
     /// Required by `InstanceLayout`, also required to be the last field (with
     /// repr(C))
@@ -150,7 +187,7 @@ pub struct ComponentInstance {
 /// This function returns a `bool` which indicates whether the call succeeded
 /// or not. On failure this function records trap information in TLS which
 /// should be suitable for reading later.
-pub type VMLoweringCallee = extern "C" fn(
+pub type VMLoweringCallee = unsafe extern "C" fn(
     vmctx: NonNull<VMOpaqueContext>,
     data: NonNull<u8>,
     ty: u32,
@@ -199,6 +236,10 @@ impl ComponentInstance {
     /// Converts the `vmctx` provided into a `ComponentInstance` and runs the
     /// provided closure with that instance.
     ///
+    /// This function will also catch any failures that `f` produces and returns
+    /// an appropriate ABI value to return to wasm. This includes normal errors
+    /// such as traps as well as Rust-side panics which require wasm to unwind.
+    ///
     /// # Unsafety
     ///
     /// This is `unsafe` because `vmctx` cannot be guaranteed to be a valid
@@ -206,17 +247,17 @@ impl ComponentInstance {
     /// mutable reference at this time to the instance from `vmctx`. Note that
     /// it must be also safe to borrow the store mutably, meaning it can't
     /// already be in use elsewhere.
-    pub unsafe fn from_vmctx<R>(
+    pub unsafe fn enter_host_from_wasm<R>(
         vmctx: NonNull<VMComponentContext>,
         f: impl FnOnce(&mut dyn VMStore, Instance) -> R,
-    ) -> R {
+    ) -> R::Abi
+    where
+        R: HostResult,
+    {
         // SAFETY: it's a contract of this function that `vmctx` is a valid
         // allocation which can go backwards to a `ComponentInstance`.
-        let mut ptr = unsafe {
-            vmctx
-                .byte_sub(mem::size_of::<ComponentInstance>())
-                .cast::<ComponentInstance>()
-        };
+        let mut ptr = unsafe { Self::from_vmctx(vmctx) };
+
         // SAFETY: it's a contract of this function that it's safe to use `ptr`
         // as a mutable reference.
         let reference = unsafe { ptr.as_mut() };
@@ -226,7 +267,24 @@ impl ComponentInstance {
         let store = unsafe { &mut *reference.store.0.as_ptr() };
 
         let instance = Instance::from_wasmtime(store, reference.id);
-        f(store, instance)
+        catch_unwind_and_record_trap(store, |store| f(store, instance))
+    }
+
+    /// Returns the `InstanceId` associated with the `vmctx` provided.
+    ///
+    /// # Safety
+    ///
+    /// The `vmctx` pointer must be a valid pointer and allocation within a
+    /// `ComponentInstance`. See `Instance::from_vmctx` for some more
+    /// information.
+    unsafe fn from_vmctx(vmctx: NonNull<VMComponentContext>) -> NonNull<ComponentInstance> {
+        // SAFETY: it's a contract of this function that `vmctx` is a valid
+        // pointer to do this pointer arithmetic on.
+        unsafe {
+            vmctx
+                .byte_sub(mem::size_of::<ComponentInstance>())
+                .cast::<ComponentInstance>()
+        }
     }
 
     /// Returns the `InstanceId` associated with the `vmctx` provided.
@@ -240,13 +298,7 @@ impl ComponentInstance {
     ) -> ComponentInstanceId {
         // SAFETY: it's a contract of this function that `vmctx` is a valid
         // pointer with a `ComponentInstance` in front which can be read.
-        unsafe {
-            vmctx
-                .byte_sub(mem::size_of::<ComponentInstance>())
-                .cast::<ComponentInstance>()
-                .as_ref()
-                .id
-        }
+        unsafe { Self::from_vmctx(vmctx).as_ref().id }
     }
 
     /// Returns the layout corresponding to what would be an allocation of a
@@ -267,42 +319,40 @@ impl ComponentInstance {
     pub(crate) fn new(
         id: ComponentInstanceId,
         component: &Component,
-        resource_types: Arc<PrimaryMap<ResourceIndex, ResourceType>>,
+        resource_types: Arc<TryPrimaryMap<ResourceIndex, ResourceType>>,
         imports: &Arc<PrimaryMap<RuntimeImportIndex, RuntimeImport>>,
         store: NonNull<dyn VMStore>,
-    ) -> OwnedComponentInstance {
+    ) -> Result<OwnedComponentInstance, OutOfMemory> {
         let offsets = VMComponentOffsets::new(HostPtr, component.env_component());
         let num_instances = component.env_component().num_runtime_component_instances;
-        let mut instance_resource_tables =
-            PrimaryMap::with_capacity(num_instances.try_into().unwrap());
+        let mut instance_states = TryPrimaryMap::with_capacity(num_instances.try_into().unwrap())?;
         for _ in 0..num_instances {
-            instance_resource_tables.push(ResourceTable::default());
+            instance_states.push(InstanceState::default())?;
         }
+
+        let instances = TryPrimaryMap::with_capacity(
+            component
+                .env_component()
+                .num_runtime_instances
+                .try_into()
+                .unwrap(),
+        )?;
 
         let mut ret = OwnedInstance::new(ComponentInstance {
             id,
             offsets,
-            instance_resource_tables,
-            instances: PrimaryMap::with_capacity(
-                component
-                    .env_component()
-                    .num_runtime_instances
-                    .try_into()
-                    .unwrap(),
-            ),
+            instance_states,
+            instances,
             component: component.clone(),
             resource_types,
             imports: imports.clone(),
             store: VMStoreRawPtr(store),
-            post_return_arg: None,
-            #[cfg(feature = "component-model-async")]
-            concurrent_state: concurrent::ConcurrentState::new(component),
             vmctx: OwnedVMContext::new(),
-        });
+        })?;
         unsafe {
             ret.get_mut().initialize_vmctx();
         }
-        ret
+        Ok(ret)
     }
 
     #[inline]
@@ -315,8 +365,8 @@ impl ComponentInstance {
     #[inline]
     pub fn instance_flags(&self, instance: RuntimeComponentInstanceIndex) -> InstanceFlags {
         unsafe {
-            let ptr = self
-                .vmctx_plus_offset_raw::<VMGlobalDefinition>(self.offsets.instance_flags(instance));
+            let ptr =
+                self.vmctx_plus_offset_raw::<VMGlobalDefinition>(self.offsets.may_leave(instance));
             InstanceFlags(SendSyncPtr::new(ptr))
         }
     }
@@ -326,11 +376,11 @@ impl ComponentInstance {
     ///
     /// This can only be called after `idx` has been initialized at runtime
     /// during the instantiation process of a component.
-    pub fn runtime_memory(&self, idx: RuntimeMemoryIndex) -> *mut VMMemoryDefinition {
+    pub fn runtime_memory(&self, idx: RuntimeMemoryIndex) -> NonNull<VMMemoryDefinition> {
         unsafe {
             let ret = *self.vmctx_plus_offset::<VmPtr<_>>(self.offsets.runtime_memory(idx));
             debug_assert!(ret.as_ptr() as usize != INVALID_PTR);
-            ret.as_ptr()
+            ret.as_non_null()
         }
     }
 
@@ -345,6 +395,32 @@ impl ComponentInstance {
             debug_assert!(ret.from.as_ptr() as usize != INVALID_PTR);
             debug_assert!(ret.vmctx.as_ptr() as usize != INVALID_PTR);
             ret
+        }
+    }
+
+    /// Returns the `Func` at index `func_idx` in the funcref table at `table_idx`.
+    pub fn index_runtime_func_table(
+        &self,
+        registry: &ModuleRegistry,
+        table_idx: RuntimeTableIndex,
+        func_idx: u64,
+    ) -> Result<Option<Func>> {
+        unsafe {
+            let store = self.store.0.as_ref();
+            let table = self.runtime_table(table_idx);
+            let vmctx = table.vmctx.as_non_null();
+            // SAFETY: it's a contract of this function that `vmctx` is a valid
+            // allocation which can go backwards to a `ComponentInstance`.
+            let mut instance_ptr = vm::Instance::from_vmctx(vmctx);
+            // SAFETY: We just constructed `instance_ptr` from a valid pointer. This pointer won't leave
+            // this call, so we don't need a lifetime to bind it to.
+            let instance = Pin::new_unchecked(instance_ptr.as_mut());
+            let table =
+                instance.get_defined_table_with_lazy_init(registry, table.index, [func_idx]);
+            let func = table
+                .get_func(func_idx)?
+                .map(|funcref| Func::from_vm_func_ref(store.id(), funcref));
+            Ok(func)
         }
     }
 
@@ -409,6 +485,20 @@ impl ComponentInstance {
     pub fn trampoline_func_ref(&self, idx: TrampolineIndex) -> NonNull<VMFuncRef> {
         unsafe {
             let offset = self.offsets.trampoline_func_ref(idx);
+            let ret = self.vmctx_plus_offset_raw::<VMFuncRef>(offset);
+            debug_assert!(
+                mem::transmute::<Option<VmPtr<VMWasmCallFunction>>, usize>(ret.as_ref().wasm_call)
+                    != INVALID_PTR
+            );
+            debug_assert!(ret.as_ref().vmctx.as_ptr() as usize != INVALID_PTR);
+            ret
+        }
+    }
+
+    /// Get the core Wasm function reference for the given unsafe intrinsic.
+    pub fn unsafe_intrinsic_func_ref(&self, idx: UnsafeIntrinsic) -> NonNull<VMFuncRef> {
+        unsafe {
+            let offset = self.offsets.unsafe_intrinsic_func_ref(idx);
             let ret = self.vmctx_plus_offset_raw::<VMFuncRef>(offset);
             debug_assert!(
                 mem::transmute::<Option<VmPtr<VMWasmCallFunction>>, usize>(ret.as_ref().wasm_call)
@@ -534,6 +624,27 @@ impl ComponentInstance {
         }
     }
 
+    /// Same as `set_trampoline` but for intrinsic functions.
+    pub fn set_intrinsic(
+        self: Pin<&mut Self>,
+        intrinsic: UnsafeIntrinsic,
+        wasm_call: NonNull<VMWasmCallFunction>,
+        array_call: NonNull<VMArrayCallFunction>,
+        type_index: VMSharedTypeIndex,
+    ) {
+        unsafe {
+            let offset = self.offsets.unsafe_intrinsic_func_ref(intrinsic);
+            debug_assert!(*self.vmctx_plus_offset::<usize>(offset) == INVALID_PTR);
+            let vmctx = VMOpaqueContext::from_vmcomponent(self.vmctx());
+            *self.vmctx_plus_offset_mut(offset) = VMFuncRef {
+                wasm_call: Some(wasm_call.into()),
+                array_call: array_call.into(),
+                type_index,
+                vmctx: vmctx.into(),
+            };
+        }
+    }
+
     /// Configures the destructor for a resource at the `idx` specified.
     ///
     /// This is required to be called for each resource as it's defined within a
@@ -593,9 +704,9 @@ impl ComponentInstance {
             let i = RuntimeComponentInstanceIndex::from_u32(i);
             let mut def = VMGlobalDefinition::new();
             // SAFETY: this is a valid initialization of all globals which are
-            // 32-bit values.
+            // 32-bit values. The `may_leave` flag starts out `true`.
             unsafe {
-                *def.as_i32_mut() = FLAG_MAY_ENTER | FLAG_MAY_LEAVE;
+                *def.as_i32_mut() = 1;
                 self.instance_flags(i).as_raw().write(def);
             }
         }
@@ -624,6 +735,14 @@ impl ComponentInstance {
             for i in 0..self.offsets.num_trampolines {
                 let i = TrampolineIndex::from_u32(i);
                 let offset = self.offsets.trampoline_func_ref(i);
+                // SAFETY: see above
+                unsafe {
+                    *self.as_mut().vmctx_plus_offset_mut(offset) = INVALID_PTR;
+                }
+            }
+            for i in 0..self.offsets.num_unsafe_intrinsics {
+                let i = UnsafeIntrinsic::from_u32(i);
+                let offset = self.offsets.unsafe_intrinsic_func_ref(i);
                 // SAFETY: see above
                 unsafe {
                     *self.as_mut().vmctx_plus_offset_mut(offset) = INVALID_PTR;
@@ -673,8 +792,14 @@ impl ComponentInstance {
                 let i = RuntimeTableIndex::from_u32(i);
                 let offset = self.offsets.runtime_table(i);
                 // SAFETY: see above
+                #[allow(clippy::cast_possible_truncation, reason = "known to not overflow")]
                 unsafe {
-                    *self.as_mut().vmctx_plus_offset_mut(offset) = INVALID_PTR;
+                    *self.as_mut().vmctx_plus_offset_mut::<usize>(
+                        offset + offset_of!(VMTableImport, from) as u32,
+                    ) = INVALID_PTR;
+                    *self.as_mut().vmctx_plus_offset_mut::<usize>(
+                        offset + offset_of!(VMTableImport, vmctx) as u32,
+                    ) = INVALID_PTR;
                 }
             }
         }
@@ -701,14 +826,14 @@ impl ComponentInstance {
     }
 
     /// Returns a reference to the resource type information.
-    pub fn resource_types(&self) -> &Arc<PrimaryMap<ResourceIndex, ResourceType>> {
+    pub fn resource_types(&self) -> &Arc<TryPrimaryMap<ResourceIndex, ResourceType>> {
         &self.resource_types
     }
 
     /// Returns a mutable reference to the resource type information.
     pub fn resource_types_mut(
         self: Pin<&mut Self>,
-    ) -> &mut Arc<PrimaryMap<ResourceIndex, ResourceType>> {
+    ) -> &mut Arc<TryPrimaryMap<ResourceIndex, ResourceType>> {
         // SAFETY: we've chosen the `Pin` guarantee of `Self` to not apply to
         // the map returned.
         unsafe { &mut self.get_unchecked_mut().resource_types }
@@ -720,29 +845,40 @@ impl ComponentInstance {
     /// This is used when lowering borrows to skip table management and instead
     /// thread through the underlying representation directly.
     pub fn resource_owned_by_own_instance(&self, ty: TypeResourceTableIndex) -> bool {
-        let resource = &self.component.types()[ty];
+        let (resource_ty, resource_instance) = match self.component.types()[ty] {
+            TypeResourceTable::Concrete { ty, instance } => (ty, instance),
+            TypeResourceTable::Abstract(_) => return false,
+        };
         let component = self.component.env_component();
-        let idx = match component.defined_resource_index(resource.ty) {
+        let idx = match component.defined_resource_index(resource_ty) {
             Some(idx) => idx,
             None => return false,
         };
-        resource.instance == component.defined_resource_instances[idx]
+        resource_instance == component.defined_resource_instances[idx]
     }
 
-    /// Returns the runtime state of resources associated with this component.
+    /// Returns the runtime state of resources and concurrency associated with
+    /// this component.
     #[inline]
-    pub fn guest_tables(
+    pub fn instance_states(
         self: Pin<&mut Self>,
     ) -> (
-        &mut PrimaryMap<RuntimeComponentInstanceIndex, ResourceTable>,
+        &mut TryPrimaryMap<RuntimeComponentInstanceIndex, InstanceState>,
         &ComponentTypes,
     ) {
         // safety: we've chosen the `pin` guarantee of `self` to not apply to
         // the map returned.
         unsafe {
             let me = self.get_unchecked_mut();
-            (&mut me.instance_resource_tables, me.component.types())
+            (&mut me.instance_states, me.component.types())
         }
+    }
+
+    pub fn instance_state(
+        self: Pin<&mut Self>,
+        instance: RuntimeComponentInstanceIndex,
+    ) -> &mut InstanceState {
+        &mut self.instance_states().0[instance]
     }
 
     /// Returns the destructor and instance flags for the specified resource
@@ -750,18 +886,20 @@ impl ComponentInstance {
     ///
     /// This will lookup the origin definition of the `ty` table and return the
     /// destructor/flags for that.
-    pub fn dtor_and_flags(
+    pub fn dtor_and_instance(
         &self,
         ty: TypeResourceTableIndex,
-    ) -> (Option<NonNull<VMFuncRef>>, Option<InstanceFlags>) {
-        let resource = self.component.types()[ty].ty;
+    ) -> (Option<NonNull<VMFuncRef>>, Option<RuntimeInstance>) {
+        let resource = self.component.types()[ty].unwrap_concrete_ty();
         let dtor = self.resource_destructor(resource);
         let component = self.component.env_component();
-        let flags = component.defined_resource_index(resource).map(|i| {
-            let instance = component.defined_resource_instances[i];
-            self.instance_flags(instance)
-        });
-        (dtor, flags)
+        let instance = component
+            .defined_resource_index(resource)
+            .map(|i| RuntimeInstance {
+                instance: self.id(),
+                index: component.defined_resource_instances[i],
+            });
+        (dtor, instance)
     }
 
     /// Returns the store-local id that points to this component.
@@ -771,7 +909,10 @@ impl ComponentInstance {
 
     /// Pushes a new runtime instance that's been created into
     /// `self.instances`.
-    pub fn push_instance_id(self: Pin<&mut Self>, id: InstanceId) -> RuntimeInstanceIndex {
+    pub fn push_instance_id(
+        self: Pin<&mut Self>,
+        id: InstanceId,
+    ) -> Result<RuntimeInstanceIndex, OutOfMemory> {
         self.instances_mut().push(id)
     }
 
@@ -785,7 +926,7 @@ impl ComponentInstance {
         self.instances[idx]
     }
 
-    fn instances_mut(self: Pin<&mut Self>) -> &mut PrimaryMap<RuntimeInstanceIndex, InstanceId> {
+    fn instances_mut(self: Pin<&mut Self>) -> &mut TryPrimaryMap<RuntimeInstanceIndex, InstanceId> {
         // SAFETY: we've chosen the `Pin` guarantee of `Self` to not apply to
         // the map returned.
         unsafe { &mut self.get_unchecked_mut().instances }
@@ -821,55 +962,18 @@ impl ComponentInstance {
         }
     }
 
-    /// Sets the cached argument for the canonical ABI option `post-return` to
-    /// the `arg` specified.
-    ///
-    /// This function is used in conjunction with function calls to record,
-    /// after a function call completes, the optional ABI return value. This
-    /// return value is cached within this instance for future use when the
-    /// `post_return` Rust-API-level function is invoked.
-    ///
-    /// Note that `index` here is the index of the export that was just
-    /// invoked, and this is used to ensure that `post_return` is called on the
-    /// same function afterwards. This restriction technically isn't necessary
-    /// though and may be one we want to lift in the future.
-    ///
-    /// # Panics
-    ///
-    /// This function will panic if `post_return_arg` is already set to `Some`.
-    pub fn post_return_arg_set(self: Pin<&mut Self>, index: ExportIndex, arg: ValRaw) {
-        assert!(self.post_return_arg.is_none());
-        *self.post_return_arg_mut() = Some((index, arg));
-    }
-
-    /// Re-acquires the value originally saved via `post_return_arg_set`.
-    ///
-    /// This function will take a function `index` that's having its
-    /// `post_return` function called. If an argument was previously stored and
-    /// `index` matches the index that was stored then `Some(arg)` is returned.
-    /// Otherwise `None` is returned.
-    pub fn post_return_arg_take(self: Pin<&mut Self>, index: ExportIndex) -> Option<ValRaw> {
-        let post_return_arg = self.post_return_arg_mut();
-        let (expected_index, arg) = post_return_arg.take()?;
-        if index != expected_index {
-            *post_return_arg = Some((expected_index, arg));
-            None
-        } else {
-            Some(arg)
-        }
-    }
-
-    fn post_return_arg_mut(self: Pin<&mut Self>) -> &mut Option<(ExportIndex, ValRaw)> {
-        // SAFETY: we've chosen the `Pin` guarantee of `Self` to not apply to
-        // the map returned.
-        unsafe { &mut self.get_unchecked_mut().post_return_arg }
+    pub(crate) fn task_may_block(&self) -> NonNull<VMGlobalDefinition> {
+        unsafe { self.vmctx_plus_offset_raw::<VMGlobalDefinition>(self.offsets.task_may_block()) }
     }
 
     #[cfg(feature = "component-model-async")]
-    pub(crate) fn concurrent_state_mut(self: Pin<&mut Self>) -> &mut concurrent::ConcurrentState {
-        // SAFETY: we've chosen the `Pin` guarantee of `Self` to not apply to
-        // the map returned.
-        unsafe { &mut self.get_unchecked_mut().concurrent_state }
+    pub(crate) fn get_task_may_block(&self) -> bool {
+        unsafe { *self.task_may_block().as_ref().as_i32() != 0 }
+    }
+
+    #[cfg(feature = "component-model-async")]
+    pub(crate) fn set_task_may_block(self: Pin<&mut Self>, val: bool) {
+        unsafe { *self.task_may_block().as_mut().as_i32_mut() = if val { 1 } else { 0 } }
     }
 }
 
@@ -958,49 +1062,13 @@ impl InstanceFlags {
 
     #[inline]
     pub unsafe fn may_leave(&self) -> bool {
-        unsafe { *self.as_raw().as_ref().as_i32() & FLAG_MAY_LEAVE != 0 }
+        unsafe { *self.as_raw().as_ref().as_i32() != 0 }
     }
 
     #[inline]
     pub unsafe fn set_may_leave(&mut self, val: bool) {
         unsafe {
-            if val {
-                *self.as_raw().as_mut().as_i32_mut() |= FLAG_MAY_LEAVE;
-            } else {
-                *self.as_raw().as_mut().as_i32_mut() &= !FLAG_MAY_LEAVE;
-            }
-        }
-    }
-
-    #[inline]
-    pub unsafe fn may_enter(&self) -> bool {
-        unsafe { *self.as_raw().as_ref().as_i32() & FLAG_MAY_ENTER != 0 }
-    }
-
-    #[inline]
-    pub unsafe fn set_may_enter(&mut self, val: bool) {
-        unsafe {
-            if val {
-                *self.as_raw().as_mut().as_i32_mut() |= FLAG_MAY_ENTER;
-            } else {
-                *self.as_raw().as_mut().as_i32_mut() &= !FLAG_MAY_ENTER;
-            }
-        }
-    }
-
-    #[inline]
-    pub unsafe fn needs_post_return(&self) -> bool {
-        unsafe { *self.as_raw().as_ref().as_i32() & FLAG_NEEDS_POST_RETURN != 0 }
-    }
-
-    #[inline]
-    pub unsafe fn set_needs_post_return(&mut self, val: bool) {
-        unsafe {
-            if val {
-                *self.as_raw().as_mut().as_i32_mut() |= FLAG_NEEDS_POST_RETURN;
-            } else {
-                *self.as_raw().as_mut().as_i32_mut() &= !FLAG_NEEDS_POST_RETURN;
-            }
+            *self.as_raw().as_mut().as_i32_mut() = val as i32;
         }
     }
 

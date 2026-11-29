@@ -11,10 +11,7 @@
 //! * `ResourceTables` - the "here's everything" context which is required to
 //!   perform canonical ABI operations.
 //!
-//! * `ResourceTable` - an individual instance of a table of resources,
-//!   basically "just a slab" though.
-//!
-//! * `CallContexts` - store-local information about active calls and borrows
+//! * `CallContext` - per-task information about active calls and borrows
 //!   and runtime state tracking that to ensure that everything is handled
 //!   correctly.
 //!
@@ -23,61 +20,17 @@
 //! about ABI details can be found in lifting/lowering throughout Wasmtime,
 //! namely in the `Resource<T>` and `ResourceAny` types.
 
+use super::{HandleCounter, HandleTable, InstanceState, RemovedResource};
+use crate::bail_bug;
+use crate::component::store::ComponentTaskState;
 use crate::prelude::*;
 use core::error::Error;
 use core::fmt;
 use core::mem;
-use wasmtime_environ::PrimaryMap;
 use wasmtime_environ::component::{
     ComponentTypes, RuntimeComponentInstanceIndex, TypeResourceTableIndex,
 };
-
-/// The maximum handle value is specified in
-/// <https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md>
-/// currently and keeps the upper bit free for use in the component.
-const MAX_RESOURCE_HANDLE: u32 = 1 << 30;
-
-/// Live-handle count for all `ResourceTable`s in a store.
-///
-/// `MAX_RESOURCE_HANDLE` only caps each table; total handles would otherwise
-/// scale with the guest-controlled number of instances. This imposes one
-/// store-wide ceiling instead.
-///
-/// A single one of these lives in the store and is passed by `&mut` to every
-/// table operation that inserts or removes a handle.
-///
-/// This count and limit is intended to roughly correspond with the amount of
-/// host memory being used to track handles within a store. This includes
-/// operations such as:
-///
-/// * Creating a handle (via `insert`) retains space for this. This is later
-///   decremented in `remove`.
-/// * Tracking lends to create a `borrow` (via `resource_lift_borrow`) allocates
-///   memory. This is later decremented in `exit_call`.
-///
-/// This means that sometimes a handle is double-counted (e.g. borrows in some
-/// situations), but this is intended to still reflect live active memory use.
-pub struct HandleCounter {
-    live: usize,
-    limit: usize,
-}
-
-impl HandleCounter {
-    /// Creates a counter with no live handles and the given `limit`.
-    pub fn new(limit: usize) -> HandleCounter {
-        HandleCounter { live: 0, limit }
-    }
-
-    /// Returns the configured limit on simultaneously-live handles.
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
-
-    /// Updates the limit. Does not retroactively trap tables already over it.
-    pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit;
-    }
-}
+use wasmtime_environ::prelude::TryPrimaryMap;
 
 /// Contextual state necessary to perform resource-related operations.
 ///
@@ -103,7 +56,7 @@ pub struct ResourceTables<'a> {
     /// `ResourceAny::resource_drop` which won't consult this table as it's
     /// only operating over the host table.
     pub guest: Option<(
-        &'a mut PrimaryMap<RuntimeComponentInstanceIndex, ResourceTable>,
+        &'a mut TryPrimaryMap<RuntimeComponentInstanceIndex, InstanceState>,
         &'a ComponentTypes,
     )>,
 
@@ -114,25 +67,19 @@ pub struct ResourceTables<'a> {
     /// as-if they're in-component resources. The major distinction though is
     /// that this is a heterogeneous table instead of only containing a single
     /// type.
-    pub host_table: Option<&'a mut ResourceTable>,
+    pub host_table: &'a mut HandleTable,
 
     /// The store-wide live-handle counter, charged by every insertion into and
     /// removal from any of the tables above.
     pub handle_counter: &'a mut HandleCounter,
 
-    /// Scope information about calls actively in use to track information such
+    /// Task information about calls actively in use to track information such
     /// as borrow counts.
-    pub calls: &'a mut CallContexts,
-}
+    pub task_state: &'a mut ComponentTaskState,
 
-/// An individual slab of resources used for a single table within a component.
-/// Not much fancier than a general slab data structure.
-#[derive(Default)]
-pub struct ResourceTable {
-    /// Next slot to allocate, or `self.slots.len()` if they're all full.
-    next: u32,
-    /// Runtime state of all slots.
-    slots: Vec<Slot>,
+    /// Identifier for the current "scope" which is used for various functions
+    /// on `task_state` above to mutate borrows/etc of the current scope.
+    pub current_scope_id: Option<u32>,
 }
 
 /// Typed representation of a "rep" for a resource.
@@ -166,7 +113,7 @@ pub enum TypedResource {
 }
 
 impl TypedResource {
-    fn rep(&self, access_ty: &TypedResourceIndex) -> Result<u32> {
+    pub(super) fn rep(&self, access_ty: &TypedResourceIndex) -> Result<u32> {
         match (self, access_ty) {
             (Self::Host(rep), TypedResourceIndex::Host(_)) => Ok(*rep),
             (Self::Host(_), expected) => bail!(ResourceTypeMismatch {
@@ -214,7 +161,7 @@ pub enum TypedResourceIndex {
 }
 
 impl TypedResourceIndex {
-    fn raw_index(&self) -> u32 {
+    pub(super) fn raw_index(&self) -> u32 {
         match self {
             Self::Host(index) | Self::Component { index, .. } => *index,
         }
@@ -225,49 +172,6 @@ impl TypedResourceIndex {
             Self::Host(_) => "host resource",
             Self::Component { .. } => "guest-defined resource",
         }
-    }
-}
-
-enum Slot {
-    /// This slot is free and points to the next free slot, forming a linked
-    /// list of free slots.
-    Free { next: u32 },
-
-    /// This slot contains an owned resource with the listed representation.
-    ///
-    /// The `lend_count` tracks how many times this has been lent out as a
-    /// `borrow` and if nonzero this can't be removed.
-    Own {
-        resource: TypedResource,
-        lend_count: u32,
-    },
-
-    /// This slot contains a `borrow` resource that's connected to the `scope`
-    /// provided. The `rep` is listed and dropping this borrow will decrement
-    /// the borrow count of the `scope`.
-    Borrow {
-        resource: TypedResource,
-        scope: usize,
-    },
-}
-
-/// State related to borrows and calls within a component.
-///
-/// This is created once per `Store` and updated and modified throughout the
-/// lifetime of the store. This primarily tracks borrow counts and what slots
-/// should be updated when calls go out of scope.
-#[derive(Default)]
-pub struct CallContexts {
-    scopes: Vec<CallContext>,
-}
-
-impl CallContexts {
-    pub fn push(&mut self, cx: CallContext) {
-        self.scopes.push(cx);
-    }
-
-    pub fn pop(&mut self) -> Option<CallContext> {
-        self.scopes.pop()
     }
 }
 
@@ -282,12 +186,12 @@ impl ResourceTables<'_> {
     fn table_for_resource(
         &mut self,
         resource: &TypedResource,
-    ) -> (&mut ResourceTable, &mut HandleCounter) {
+    ) -> (&mut HandleTable, &mut HandleCounter) {
         let table = match resource {
-            TypedResource::Host(_) => self.host_table.as_mut().unwrap(),
+            TypedResource::Host(_) => &mut *self.host_table,
             TypedResource::Component { ty, .. } => {
-                let (tables, types) = self.guest.as_mut().unwrap();
-                &mut tables[types[*ty].instance]
+                let (states, types) = self.guest.as_mut().unwrap();
+                states[types[*ty].unwrap_concrete_instance()].handle_table()
             }
         };
         (table, &mut *self.handle_counter)
@@ -296,12 +200,12 @@ impl ResourceTables<'_> {
     fn table_for_index(
         &mut self,
         index: &TypedResourceIndex,
-    ) -> (&mut ResourceTable, &mut HandleCounter) {
+    ) -> (&mut HandleTable, &mut HandleCounter) {
         let table = match index {
-            TypedResourceIndex::Host(_) => self.host_table.as_mut().unwrap(),
+            TypedResourceIndex::Host(_) => &mut *self.host_table,
             TypedResourceIndex::Component { ty, .. } => {
-                let (tables, types) = self.guest.as_mut().unwrap();
-                &mut tables[types[*ty].instance]
+                let (states, types) = self.guest.as_mut().unwrap();
+                states[types[*ty].unwrap_concrete_instance()].handle_table()
             }
         };
         (table, &mut *self.handle_counter)
@@ -312,20 +216,14 @@ impl ResourceTables<'_> {
     /// Note that this is the same as `resource_lower_own`.
     pub fn resource_new(&mut self, resource: TypedResource) -> Result<u32> {
         let (table, counter) = self.table_for_resource(&resource);
-        table.insert(
-            counter,
-            Slot::Own {
-                resource,
-                lend_count: 0,
-            },
-        )
+        table.resource_own_insert(counter, resource)
     }
 
     /// Implementation of the `resource.rep` canonical intrinsic.
     ///
     /// This one's one of the simpler ones: "just get the rep please"
     pub fn resource_rep(&mut self, index: TypedResourceIndex) -> Result<u32> {
-        self.table_for_index(&index).0.rep(index)
+        self.table_for_index(&index).0.resource_rep(index)
     }
 
     /// Implementation of the `resource.drop` canonical intrinsic minus the
@@ -343,22 +241,12 @@ impl ResourceTables<'_> {
     /// removed and no destructor is necessary.
     pub fn resource_drop(&mut self, index: TypedResourceIndex) -> Result<Option<u32>> {
         let (table, counter) = self.table_for_index(&index);
-        match table.remove(counter, index)? {
-            Slot::Own {
-                resource,
-                lend_count: 0,
-            } => resource.rep(&index).map(Some),
-            Slot::Own { .. } => bail!("cannot remove owned resource while borrowed"),
-            Slot::Borrow {
-                scope, resource, ..
-            } => {
-                // Validate that this borrow has the correct type to ensure a
-                // trap is returned if this is a mis-typed `resource.drop`.
-                resource.rep(&index)?;
-                self.calls.scopes[scope].borrow_count -= 1;
+        match table.remove_resource(counter, index)? {
+            RemovedResource::Own { rep } => Ok(Some(rep)),
+            RemovedResource::Borrow { scope } => {
+                self.task_state.call_context(scope)?.borrow_count -= 1;
                 Ok(None)
             }
-            Slot::Free { .. } => unreachable!(),
         }
     }
 
@@ -373,13 +261,7 @@ impl ResourceTables<'_> {
     /// This is an implementation of the canonical ABI `lower_own` function.
     pub fn resource_lower_own(&mut self, resource: TypedResource) -> Result<u32> {
         let (table, counter) = self.table_for_resource(&resource);
-        table.insert(
-            counter,
-            Slot::Own {
-                resource,
-                lend_count: 0,
-            },
-        )
+        table.resource_own_insert(counter, resource)
     }
 
     /// Attempts to remove an "own" handle from the specified table and its
@@ -392,14 +274,16 @@ impl ResourceTables<'_> {
     /// This is an implementation of the canonical ABI `lift_own` function.
     pub fn resource_lift_own(&mut self, index: TypedResourceIndex) -> Result<u32> {
         let (table, counter) = self.table_for_index(&index);
-        match table.remove(counter, index)? {
-            Slot::Own {
-                resource,
-                lend_count: 0,
-            } => resource.rep(&index),
-            Slot::Own { .. } => bail!("cannot remove owned resource while borrowed"),
-            Slot::Borrow { .. } => bail!("cannot lift own resource from a borrow"),
-            Slot::Free { .. } => unreachable!(),
+        match table.remove_resource(counter, index)? {
+            RemovedResource::Own { rep } => Ok(rep),
+            RemovedResource::Borrow { .. } => bail!("cannot lift own resource from a borrow"),
+        }
+    }
+
+    fn current_scope_id(&self) -> Result<u32> {
+        match self.current_scope_id {
+            Some(id) => Ok(id),
+            None => bail_bug!("no current scope"),
         }
     }
 
@@ -414,29 +298,12 @@ impl ResourceTables<'_> {
     /// This is an implementation of the canonical ABI `lift_borrow` function.
     pub fn resource_lift_borrow(&mut self, index: TypedResourceIndex) -> Result<u32> {
         let (table, counter) = self.table_for_index(&index);
-        match table.get_mut(index)? {
-            Slot::Own {
-                resource,
-                lend_count,
-            } => {
-                let rep = resource.rep(&index)?;
-                // The decrement to this count, and to `counter`, happens in
-                // `exit_call`.
-                let Some(new_lend_count) = lend_count.checked_add(1) else {
-                    bail!("cannot lend resource: too many active lends")
-                };
-                if counter.live >= counter.limit {
-                    bail!("cannot lend resource: store handle limit exceeded");
-                }
-                counter.live += 1;
-                *lend_count = new_lend_count;
-                let scope = self.calls.scopes.last_mut().unwrap();
-                scope.lenders.push(index);
-                Ok(rep)
-            }
-            Slot::Borrow { resource, .. } => resource.rep(&index),
-            Slot::Free { .. } => unreachable!(),
+        let (rep, is_own) = table.resource_lend(counter, index)?;
+        if is_own {
+            let current = self.current_scope_id()?;
+            self.task_state.call_context(current)?.lenders.push(index);
         }
+        Ok(rep)
     }
 
     /// Records a new `borrow` resource with the given representation within the
@@ -452,132 +319,34 @@ impl ResourceTables<'_> {
     /// `VMComponentContext` which handles the special case of avoiding borrow
     /// tracking entirely.
     pub fn resource_lower_borrow(&mut self, resource: TypedResource) -> Result<u32> {
-        let scope = self.calls.scopes.len() - 1;
-        let borrow_count = &mut self.calls.scopes.last_mut().unwrap().borrow_count;
-        *borrow_count = borrow_count.checked_add(1).unwrap();
+        let scope = self.current_scope_id()?;
+        let cx = self.task_state.call_context(scope)?;
+        cx.borrow_count = cx.borrow_count.checked_add(1).unwrap();
         let (table, counter) = self.table_for_resource(&resource);
-        table.insert(counter, Slot::Borrow { resource, scope })
+        table.resource_borrow_insert(counter, resource, scope)
     }
 
-    /// Enters a new calling context, starting a fresh count of borrows and
-    /// such.
-    #[inline]
-    pub fn enter_call(&mut self) {
-        self.calls.scopes.push(CallContext::default());
-    }
-
-    /// Exits the previously pushed calling context.
+    /// Validates that the current scope can be exited.
     ///
-    /// This requires all information to be available within this
-    /// `ResourceTables` and is only called during lowering/lifting operations
-    /// at this time.
+    /// This will ensure that this context's active borrows have all been
+    /// dropped. This will then commit the lend decrements back to the owned
+    /// resources that were originally passed in.
     #[inline]
-    pub fn exit_call(&mut self) -> Result<()> {
-        let cx = self.calls.scopes.pop().unwrap();
+    pub fn validate_scope_exit(&mut self) -> Result<()> {
+        let cx = self.task_state.call_context(self.current_scope_id()?)?;
         if cx.borrow_count > 0 {
             bail!("borrow handles still remain at the end of the call")
         }
-        for lender in cx.lenders.iter() {
+        for lender in mem::take(&mut cx.lenders) {
             // Note the panics here which should never get triggered in theory
             // due to the dynamic tracking of borrows and such employed for
             // resources.
-            let (table, counter) = self.table_for_index(lender);
-            match table.get_mut(*lender).unwrap() {
-                Slot::Own { lend_count, .. } => {
-                    *lend_count -= 1;
-                    counter.live -= 1;
-                }
-                _ => unreachable!(),
-            }
+            let (table, counter) = self.table_for_index(&lender);
+            table.resource_undo_lend(counter, lender).unwrap();
         }
         Ok(())
     }
 }
-
-impl ResourceTable {
-    fn insert(&mut self, counter: &mut HandleCounter, new: Slot) -> Result<u32> {
-        // Enforce the store-wide cap before mutating; `MAX_RESOURCE_HANDLE`
-        // alone scales with the guest-controlled instance count. See
-        // `HandleCounter`.
-        if counter.live >= counter.limit {
-            bail!("cannot allocate another handle: store handle limit exceeded");
-        }
-
-        let next = self.next as usize;
-        if next == self.slots.len() {
-            self.slots.push(Slot::Free {
-                next: self.next.checked_add(1).unwrap(),
-            });
-        }
-        let ret = self.next;
-        self.next = match mem::replace(&mut self.slots[next], new) {
-            Slot::Free { next } => next,
-            _ => unreachable!(),
-        };
-
-        // The component model reserves index 0 as never allocatable so add one
-        // to the table index to start the numbering at 1 instead. Also note
-        // that the component model places an upper-limit per-table on the
-        // maximum allowed index.
-        let ret = ret + 1;
-        if ret >= MAX_RESOURCE_HANDLE {
-            bail!("cannot allocate another handle: index overflow");
-        }
-
-        // Count the handle only once its slot is committed; pairs with the
-        // decrement in `remove`.
-        counter.live += 1;
-        Ok(ret)
-    }
-
-    fn handle_index_to_table_index(&self, idx: u32) -> Option<usize> {
-        // NB: `idx` is decremented by one to account for the `+1` above during
-        // allocation.
-        let idx = idx.checked_sub(1)?;
-        usize::try_from(idx).ok()
-    }
-
-    fn rep(&self, idx: TypedResourceIndex) -> Result<u32> {
-        let slot = self
-            .handle_index_to_table_index(idx.raw_index())
-            .and_then(|i| self.slots.get(i));
-        match slot {
-            None | Some(Slot::Free { .. }) => bail!(UnknownHandleIndex(idx)),
-            Some(Slot::Own { resource, .. } | Slot::Borrow { resource, .. }) => resource.rep(&idx),
-        }
-    }
-
-    fn get_mut(&mut self, idx: TypedResourceIndex) -> Result<&mut Slot> {
-        let slot = self
-            .handle_index_to_table_index(idx.raw_index())
-            .and_then(|i| self.slots.get_mut(i));
-        match slot {
-            None | Some(Slot::Free { .. }) => bail!(UnknownHandleIndex(idx)),
-            Some(other) => Ok(other),
-        }
-    }
-
-    fn remove(&mut self, counter: &mut HandleCounter, idx: TypedResourceIndex) -> Result<Slot> {
-        let to_fill = Slot::Free { next: self.next };
-        // `get_mut` rejects a freed slot, so a successful lookup means a live
-        // handle is being removed; decrement only after this `?`.
-        let ret = mem::replace(self.get_mut(idx)?, to_fill);
-        self.next = idx.raw_index() - 1;
-        counter.live -= 1;
-        Ok(ret)
-    }
-}
-
-#[derive(Debug)]
-struct UnknownHandleIndex(TypedResourceIndex);
-
-impl fmt::Display for UnknownHandleIndex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown handle index {}", self.0.raw_index())
-    }
-}
-
-impl Error for UnknownHandleIndex {}
 
 #[derive(Debug)]
 struct ResourceTypeMismatch {

@@ -33,16 +33,16 @@
 //!
 //! This means that the top-level `encode` function takes a `Resolve`, a
 //! `WorldId`, and a `StringEncoding`. Note that the top-level `decode` function
-//! is slightly difference because it's taking all custom sections in a core
+//! is slightly different because it's taking all custom sections in a core
 //! wasm binary, possibly from multiple invocations of bindgen, and unioning
 //! them all together. This means that the output is a `Bindgen` which
 //! represents the union of all previous bindings.
 //!
-//! The dual of `encode` is the `decode_custom_section` fucntion which decodes
+//! The dual of `encode` is the `decode_custom_section` function which decodes
 //! the three arguments originally passed to `encode`.
 
 use crate::{DecodedWasm, StringEncoding};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use indexmap::{IndexMap, IndexSet};
 use std::borrow::Cow;
 use wasm_encoder::{
@@ -50,7 +50,7 @@ use wasm_encoder::{
 };
 use wasm_metadata::Producers;
 use wasmparser::{BinaryReader, Encoding, Parser, Payload};
-use wit_parser::{Package, PackageName, Resolve, World, WorldId, WorldItem, WorldKey};
+use wit_parser::{CloneMaps, Package, PackageName, Resolve, World, WorldId, WorldItem, WorldKey};
 
 const CURRENT_VERSION: u8 = 0x04;
 const CUSTOM_SECTION_NAME: &str = "wit-component-encoding";
@@ -89,9 +89,9 @@ impl Default for Bindgen {
             imports: Default::default(),
             exports: Default::default(),
             includes: Default::default(),
-            include_names: Default::default(),
             package: Some(package),
             stability: Default::default(),
+            span: Default::default(),
         });
         resolve.packages[package]
             .worlds
@@ -169,7 +169,7 @@ impl EncodingMap {
                         self.encodings.insert(key, encoding);
                     }
                 }
-                WorldItem::Type(_) => {}
+                WorldItem::Type { .. } => {}
             }
         }
     }
@@ -280,7 +280,7 @@ pub fn encode(
     let mut outer_ty = ComponentType::new();
     outer_ty.ty().component(&ty);
     outer_ty.export(
-        &resolve.id_of_name(world.package.unwrap(), &world.name),
+        resolve.id_of_name(world.package.unwrap(), &world.name),
         ComponentTypeRef::Component(0),
     );
 
@@ -292,7 +292,7 @@ pub fn encode(
         data: Cow::Borrowed(&[CURRENT_VERSION, string_encoding]),
     });
 
-    let ty = builder.type_component(&outer_ty);
+    let ty = builder.type_component(None, &outer_ty);
     builder.export(&world.name, ComponentExportKind::Type, ty, None);
 
     let mut producers = crate::base_producers();
@@ -364,7 +364,7 @@ impl Bindgen {
                     DecodedWasm::Component(..) => bail!("expected encoded wit package(s)"),
                 };
                 resolve = r;
-                world = resolve.select_world(pkg, Some(world_name.into()))?;
+                world = resolve.select_world(&[pkg], Some(world_name.into()))?;
             }
 
             // Current format where `data` is a wasm component itself.
@@ -410,10 +410,10 @@ impl Bindgen {
             .resolve
             .merge(resolve)
             .context("failed to merge WIT package sets together")?;
-        let world = remap.map_world(world, None)?;
+        let world = remap.map_world(world, Default::default())?;
         let exports = self.resolve.worlds[world].exports.keys().cloned().collect();
         self.resolve
-            .merge_worlds(world, self.world)
+            .merge_worlds(world, self.world, &mut CloneMaps::default())
             .context("failed to merge worlds from two documents")?;
 
         self.metadata.import_encodings.merge(import_encodings)?;

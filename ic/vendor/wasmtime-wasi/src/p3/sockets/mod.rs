@@ -1,15 +1,13 @@
 use crate::TrappableError;
-use crate::p3::bindings::sockets;
-use crate::sockets::{WasiSocketsCtxView, WasiSocketsView};
-use wasmtime::component::{HasData, Linker};
+use crate::p3::bindings::sockets::{ip_name_lookup, types};
+use crate::sockets::{WasiSockets, WasiSocketsView};
+use wasmtime::component::Linker;
 
 mod conv;
 mod host;
-pub mod tcp;
-pub mod udp;
 
 pub type SocketResult<T> = Result<T, SocketError>;
-pub type SocketError = TrappableError<sockets::types::ErrorCode>;
+pub type SocketError = TrappableError<types::ErrorCode>;
 
 /// Add all WASI interfaces from this module into the `linker` provided.
 ///
@@ -30,7 +28,6 @@ pub type SocketError = TrappableError<sockets::types::ErrorCode>;
 ///
 /// fn main() -> Result<()> {
 ///     let mut config = Config::new();
-///     config.async_support(true);
 ///     config.wasm_component_model_async(true);
 ///     let engine = Engine::new(&config)?;
 ///
@@ -67,13 +64,7 @@ pub fn add_to_linker<T>(linker: &mut Linker<T>) -> wasmtime::Result<()>
 where
     T: WasiSocketsView + 'static,
 {
-    sockets::ip_name_lookup::add_to_linker::<_, WasiSockets>(linker, T::sockets)?;
-    sockets::types::add_to_linker::<_, WasiSockets>(linker, T::sockets)?;
+    ip_name_lookup::add_to_linker::<_, WasiSockets>(linker, T::sockets)?;
+    types::add_to_linker::<_, WasiSockets>(linker, T::sockets)?;
     Ok(())
-}
-
-struct WasiSockets;
-
-impl HasData for WasiSockets {
-    type Data<'a> = WasiSocketsCtxView<'a>;
 }

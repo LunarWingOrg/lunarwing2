@@ -3,6 +3,7 @@ use libtest_mimic::{Arguments, Trial};
 use pretty_assertions::assert_eq;
 use std::fs;
 use std::path::Path;
+use wasmparser::WasmFeatures;
 use wit_component::WitPrinter;
 use wit_parser::{PackageId, Resolve, UnresolvedPackageGroup};
 
@@ -61,7 +62,7 @@ fn run_test(path: &Path, is_dir: bool) -> Result<()> {
     let wasm = wit_component::encode(&resolve, package)?;
     let wat = wasmprinter::print_bytes(&wasm)?;
     assert_output(&path.with_extension("wat"), &wat)?;
-    wasmparser::Validator::new()
+    wasmparser::Validator::new_with_features(WasmFeatures::all())
         .validate_all(&wasm)
         .context("failed to validate wasm output")?;
 
@@ -97,7 +98,9 @@ fn assert_print(resolve: &Resolve, pkg_id: PackageId, path: &Path, is_dir: bool)
     };
     assert_output(&expected, &output)?;
 
-    UnresolvedPackageGroup::parse("foo.wit", &output).context("failed to parse printed output")?;
+    UnresolvedPackageGroup::parse("foo.wit", &output)
+        .map_err(|(map, e)| anyhow::anyhow!("{}", e.render(&map)))
+        .context("failed to parse printed output")?;
     Ok(())
 }
 
@@ -107,6 +110,11 @@ fn assert_output(expected: &Path, actual: &str) -> Result<()> {
         "\"$CARGO_PKG_VERSION\"",
     );
     if std::env::var_os("BLESS").is_some() {
+        if let Ok(prev) = fs::read_to_string(&expected)
+            && prev == actual
+        {
+            return Ok(());
+        }
         fs::write(expected, actual).with_context(|| format!("failed to write {expected:?}"))?;
     } else {
         assert_eq!(

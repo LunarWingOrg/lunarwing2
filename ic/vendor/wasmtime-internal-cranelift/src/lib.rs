@@ -25,7 +25,7 @@ use cranelift_entity::PrimaryMap;
 
 use target_lexicon::Architecture;
 use wasmtime_environ::{
-    BuiltinFunctionIndex, FlagValue, FuncIndex, RelocationTarget, Trap, TrapInformation, Tunables,
+    BuiltinFunctionIndex, CompiledTrap, FlagValue, FuncKey, Trap, TrapInformation, Tunables,
     WasmFuncType, WasmHeapTopType, WasmHeapType, WasmValType,
 };
 
@@ -37,12 +37,14 @@ pub use obj::*;
 mod compiled_function;
 pub use compiled_function::*;
 
+mod alias_region;
 mod bounds_checks;
 mod builder;
 mod compiler;
 mod debug;
 mod func_environ;
 mod translate;
+mod trap;
 
 use self::compiler::Compiler;
 
@@ -61,11 +63,10 @@ use self::compiler::Compiler;
 pub const MAX_BR_TABLE_TARGETS: u32 = 65520;
 
 const TRAP_INTERNAL_ASSERT: TrapCode = TrapCode::unwrap_user(1);
-const TRAP_OFFSET: u8 = 2;
-pub const TRAP_ALWAYS: TrapCode =
-    TrapCode::unwrap_user(Trap::AlwaysTrapAdapter as u8 + TRAP_OFFSET);
-pub const TRAP_CANNOT_ENTER: TrapCode =
-    TrapCode::unwrap_user(Trap::CannotEnterComponent as u8 + TRAP_OFFSET);
+const TRAP_GC_HEAP_CORRUPT: TrapCode = TrapCode::unwrap_user(2);
+const TRAP_OFFSET: u8 = 3;
+pub const TRAP_CANNOT_LEAVE_COMPONENT: TrapCode =
+    TrapCode::unwrap_user(Trap::CannotLeaveComponent as u8 + TRAP_OFFSET);
 pub const TRAP_INDIRECT_CALL_TO_NULL: TrapCode =
     TrapCode::unwrap_user(Trap::IndirectCallToNull as u8 + TRAP_OFFSET);
 pub const TRAP_BAD_SIGNATURE: TrapCode =
@@ -88,6 +89,8 @@ pub const TRAP_CONTINUATION_ALREADY_CONSUMED: TrapCode =
     TrapCode::unwrap_user(Trap::ContinuationAlreadyConsumed as u8 + TRAP_OFFSET);
 pub const TRAP_CAST_FAILURE: TrapCode =
     TrapCode::unwrap_user(Trap::CastFailure as u8 + TRAP_OFFSET);
+pub const TRAP_UNCAUGHT_EXCEPTION: TrapCode =
+    TrapCode::unwrap_user(Trap::UncaughtException as u8 + TRAP_OFFSET);
 
 /// Creates a new cranelift `Signature` with no wasm params/results for the
 /// given calling convention.
@@ -115,7 +118,7 @@ fn blank_sig(isa: &dyn TargetIsa, call_conv: CallConv) -> ir::Signature {
 /// convention.
 fn unbarriered_store_type_at_offset(
     pos: &mut FuncCursor,
-    flags: ir::MemFlags,
+    flags: ir::MemFlagsData,
     base: ir::Value,
     offset: i32,
     value: ir::Value,
@@ -136,7 +139,7 @@ fn unbarriered_load_type_at_offset(
     isa: &dyn TargetIsa,
     pos: &mut FuncCursor,
     ty: WasmValType,
-    flags: ir::MemFlags,
+    flags: ir::MemFlagsData,
     base: ir::Value,
     offset: i32,
 ) -> ir::Value {
@@ -218,7 +221,7 @@ fn wasm_call_signature(
     let mut sig = blank_sig(isa, call_conv);
     let cvt = |ty: &WasmValType| ir::AbiParam::new(value_type(isa, *ty));
     sig.params.extend(wasm_func_ty.params().iter().map(&cvt));
-    sig.returns.extend(wasm_func_ty.returns().iter().map(&cvt));
+    sig.returns.extend(wasm_func_ty.results().iter().map(&cvt));
     sig
 }
 
@@ -227,31 +230,14 @@ fn reference_type(wasm_ht: WasmHeapType, pointer_type: ir::Type) -> ir::Type {
     match wasm_ht.top() {
         WasmHeapTopType::Func => pointer_type,
         WasmHeapTopType::Any | WasmHeapTopType::Extern | WasmHeapTopType::Exn => ir::types::I32,
-        WasmHeapTopType::Cont =>
-        // TODO(10248) This is added in a follow-up PR
-        {
-            unimplemented!("codegen for stack switching types not implemented, yet")
+        WasmHeapTopType::Cont => {
+            // VMContObj is 2 * pointer_size (pointer + usize revision)
+            ir::Type::int((2 * pointer_type.bits()).try_into().unwrap()).unwrap()
         }
     }
 }
 
 // List of namespaces which are processed in `mach_reloc_to_reloc` below.
-
-/// Namespace corresponding to wasm functions, the index is the index of the
-/// defined function that's being referenced.
-pub const NS_WASM_FUNC: u32 = 0;
-
-/// Namespace for builtin function trampolines. The index is the index of the
-/// builtin that's being referenced. These trampolines invoke the real host
-/// function through an indirect function call loaded by the `VMContext`.
-pub const NS_WASMTIME_BUILTIN: u32 = 1;
-
-/// Namespace used to when a call from Pulley to the host is being made. This is
-/// used with a `colocated: false` name to trigger codegen for a special opcode
-/// for pulley-to-host communication. The index of the functions used in this
-/// namespace correspond to the function signature of `for_each_host_signature!`
-/// in the pulley_interpreter crate.
-pub const NS_PULLEY_HOSTCALL: u32 = 2;
 
 /// A record of a relocation to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,7 +245,7 @@ pub struct Relocation {
     /// The relocation code.
     pub reloc: binemit::Reloc,
     /// Relocation target.
-    pub reloc_target: RelocationTarget,
+    pub reloc_target: FuncKey,
     /// The offset where to apply the relocation.
     pub offset: binemit::CodeOffset,
     /// The addend to add to the relocation value.
@@ -286,29 +272,39 @@ fn to_flag_value(v: &settings::Value) -> FlagValue<'static> {
 }
 
 /// Converts machine traps to trap information.
-pub fn mach_trap_to_trap(trap: &MachTrap) -> Option<TrapInformation> {
+pub fn mach_trap_to_trap(trap: &MachTrap, tunables: &Tunables) -> Option<TrapInformation> {
     let &MachTrap { offset, code } = trap;
     Some(TrapInformation {
         code_offset: offset,
-        trap_code: clif_trap_to_env_trap(code)?,
+        trap_code: clif_trap_to_env_trap(code, tunables)?,
     })
 }
 
-fn clif_trap_to_env_trap(trap: ir::TrapCode) -> Option<Trap> {
-    Some(match trap {
+fn clif_trap_to_env_trap(trap: ir::TrapCode, tunables: &Tunables) -> Option<CompiledTrap> {
+    Some(CompiledTrap::Normal(match trap {
         ir::TrapCode::STACK_OVERFLOW => Trap::StackOverflow,
         ir::TrapCode::HEAP_OUT_OF_BOUNDS => Trap::MemoryOutOfBounds,
         ir::TrapCode::INTEGER_OVERFLOW => Trap::IntegerOverflow,
         ir::TrapCode::INTEGER_DIVISION_BY_ZERO => Trap::IntegerDivisionByZero,
         ir::TrapCode::BAD_CONVERSION_TO_INTEGER => Trap::BadConversionToInteger,
 
-        // These do not get converted to wasmtime traps, since they
-        // shouldn't ever be hit in theory. Instead of catching and handling
-        // these, we let the signal crash the process.
-        TRAP_INTERNAL_ASSERT => return None,
+        TRAP_INTERNAL_ASSERT => {
+            return if tunables.metadata_for_internal_asserts {
+                Some(CompiledTrap::InternalAssert)
+            } else {
+                None
+            };
+        }
+        TRAP_GC_HEAP_CORRUPT => {
+            return if tunables.metadata_for_gc_heap_corruption {
+                Some(CompiledTrap::GcHeapCorrupt)
+            } else {
+                None
+            };
+        }
 
         other => Trap::from_u8(other.as_raw().get() - TRAP_OFFSET).unwrap(),
-    })
+    }))
 }
 
 /// Converts machine relocations to relocation information
@@ -326,21 +322,14 @@ fn mach_reloc_to_reloc(
     let reloc_target = match *target {
         FinalizedRelocTarget::ExternalName(ExternalName::User(user_func_ref)) => {
             let name = &name_map[user_func_ref];
-            match name.namespace {
-                NS_WASM_FUNC => RelocationTarget::Wasm(FuncIndex::from_u32(name.index)),
-                NS_WASMTIME_BUILTIN => {
-                    RelocationTarget::Builtin(BuiltinFunctionIndex::from_u32(name.index))
-                }
-                NS_PULLEY_HOSTCALL => RelocationTarget::PulleyHostcall(name.index),
-                _ => panic!("unknown namespace {}", name.namespace),
-            }
+            FuncKey::from_raw_parts(name.namespace, name.index)
         }
         FinalizedRelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
             // We should have avoided any code that needs this style of libcalls
             // in the Wasm-to-Cranelift translator.
             panic!("unexpected libcall {libcall:?}");
         }
-        _ => panic!("unrecognized external name"),
+        _ => panic!("unrecognized external name {target:?}"),
     };
     Relocation {
         reloc: kind,
@@ -411,6 +400,10 @@ impl BuiltinFunctionSignatures {
 
     fn bool(&self) -> AbiParam {
         AbiParam::new(ir::types::I8)
+    }
+
+    fn size(&self) -> AbiParam {
+        AbiParam::new(self.pointer_type)
     }
 
     fn wasm_signature(&self, builtin: BuiltinFunctionIndex) -> Signature {

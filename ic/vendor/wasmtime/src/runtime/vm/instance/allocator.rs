@@ -1,19 +1,16 @@
 use crate::prelude::*;
-use crate::runtime::vm::const_expr::{ConstEvalContext, ConstExprEvaluator};
 use crate::runtime::vm::imports::Imports;
 use crate::runtime::vm::instance::{Instance, InstanceHandle};
 use crate::runtime::vm::memory::Memory;
 use crate::runtime::vm::mpk::ProtectionKey;
 use crate::runtime::vm::table::Table;
-use crate::runtime::vm::{CompiledModuleId, ModuleRuntimeInfo, VMFuncRef, VMGcRef, VMStore};
-use crate::store::{AutoAssertNoGc, InstanceId, StoreOpaque};
-use crate::vm::VMGlobalDefinition;
-use core::ptr::NonNull;
-use core::{mem, ptr};
+use crate::runtime::vm::{CompiledModuleId, ModuleRuntimeInfo};
+use crate::store::{InstanceId, StoreOpaque, StoreResourceLimiter};
+use core::future::Future;
+use core::mem;
+use core::pin::Pin;
 use wasmtime_environ::{
-    DefinedMemoryIndex, DefinedTableIndex, HostPtr, InitMemory, MemoryInitialization,
-    MemoryInitializer, Module, PrimaryMap, SizeOverflow, TableInitialValue, Trap, Tunables,
-    VMOffsets, WasmHeapTopType,
+    DefinedMemoryIndex, DefinedTableIndex, HostPtr, MemoryKind, Module, VMOffsets,
 };
 
 #[cfg(feature = "gc")]
@@ -32,12 +29,11 @@ pub use self::on_demand::OnDemandInstanceAllocator;
 mod pooling;
 #[cfg(feature = "pooling-allocator")]
 pub use self::pooling::{
-    InstanceLimits, PoolConcurrencyLimitError, PoolingInstanceAllocator,
-    PoolingInstanceAllocatorConfig,
+    PoolConcurrencyLimitError, PoolingAllocatorMetrics, PoolingInstanceAllocator,
 };
 
 /// Represents a request for a new runtime instance.
-pub struct InstanceAllocationRequest<'a> {
+pub struct InstanceAllocationRequest<'a, 'b> {
     /// The instance id that this will be assigned within the store once the
     /// allocation has finished.
     pub id: InstanceId,
@@ -52,79 +48,11 @@ pub struct InstanceAllocationRequest<'a> {
     /// The imports to use for the instantiation.
     pub imports: Imports<'a>,
 
-    /// A pointer to the "store" for this instance to be allocated. The store
-    /// correlates with the `Store` in wasmtime itself, and lots of contextual
-    /// information about the execution of wasm can be learned through the
-    /// store.
-    ///
-    /// Note that this is a raw pointer and has a static lifetime, both of which
-    /// are a bit of a lie. This is done purely so a store can learn about
-    /// itself when it gets called as a host function, and additionally so this
-    /// runtime can access internals as necessary (such as the
-    /// VMExternRefActivationsTable or the resource limiter methods).
-    ///
-    /// Note that this ends up being a self-pointer to the instance when stored.
-    /// The reason is that the instance itself is then stored within the store.
-    /// We use a number of `PhantomPinned` declarations to indicate this to the
-    /// compiler. More info on this in `wasmtime/src/store.rs`
-    pub store: StorePtr,
+    /// The store that this instance is being allocated into.
+    pub store: &'a StoreOpaque,
 
-    /// Indicates '--wmemcheck' flag.
-    #[cfg(feature = "wmemcheck")]
-    pub wmemcheck: bool,
-
-    /// Request that the instance's memories be protected by a specific
-    /// protection key.
-    #[cfg_attr(
-        not(feature = "pooling-allocator"),
-        expect(
-            dead_code,
-            reason = "easier to keep this field than remove it, not perf-critical to remove"
-        )
-    )]
-    pub pkey: Option<ProtectionKey>,
-
-    /// Tunable configuration options the engine is using.
-    pub tunables: &'a Tunables,
-}
-
-/// A pointer to a Store. This Option<*mut dyn Store> is wrapped in a struct
-/// so that the function to create a &mut dyn Store is a method on a member of
-/// InstanceAllocationRequest, rather than on a &mut InstanceAllocationRequest
-/// itself, because several use-sites require a split mut borrow on the
-/// InstanceAllocationRequest.
-pub struct StorePtr(Option<NonNull<dyn VMStore>>);
-
-// We can't make `VMStore: Send + Sync` because that requires making all of
-// Wastime's internals generic over the `Store`'s `T`. So instead, we take care
-// in the whole VM layer to only use the `VMStore` in ways that are `Send`- and
-// `Sync`-safe and we have to have these unsafe impls.
-unsafe impl Send for StorePtr {}
-unsafe impl Sync for StorePtr {}
-
-impl StorePtr {
-    /// A pointer to no Store.
-    pub fn empty() -> Self {
-        Self(None)
-    }
-
-    /// A pointer to a Store.
-    pub fn new(ptr: NonNull<dyn VMStore>) -> Self {
-        Self(Some(ptr))
-    }
-
-    /// The raw contents of this struct
-    pub fn as_raw(&self) -> Option<NonNull<dyn VMStore>> {
-        self.0
-    }
-
-    /// Use the StorePtr as a mut ref to the Store.
-    ///
-    /// Safety: must not be used outside the original lifetime of the borrow.
-    pub(crate) unsafe fn get(&mut self) -> Option<&mut dyn VMStore> {
-        let ptr = unsafe { self.0?.as_mut() };
-        Some(ptr)
-    }
+    /// The store's resource limiter, if configured by the embedder.
+    pub limiter: Option<&'a mut StoreResourceLimiter<'b>>,
 }
 
 /// The index of a memory allocation within an `InstanceAllocator`.
@@ -197,11 +125,11 @@ impl GcHeapAllocationIndex {
 ///
 /// This trait is unsafe as it requires knowledge of Wasmtime's runtime
 /// internals to implement correctly.
-pub unsafe trait InstanceAllocatorImpl {
+pub unsafe trait InstanceAllocator: Send + Sync {
     /// Validate whether a component (including all of its contained core
     /// modules) is allocatable by this instance allocator.
     #[cfg(feature = "component-model")]
-    fn validate_component_impl<'a>(
+    fn validate_component<'a>(
         &self,
         component: &Component,
         offsets: &VMComponentOffsets<HostPtr>,
@@ -209,11 +137,11 @@ pub unsafe trait InstanceAllocatorImpl {
     ) -> Result<()>;
 
     /// Validate whether a module is allocatable by this instance allocator.
-    fn validate_module_impl(&self, module: &Module, offsets: &VMOffsets<HostPtr>) -> Result<()>;
+    fn validate_module(&self, module: &Module, offsets: &VMOffsets<HostPtr>) -> Result<()>;
 
     /// Validate whether a memory is allocatable by this instance allocator.
     #[cfg(feature = "gc")]
-    fn validate_memory_impl(&self, memory: &wasmtime_environ::Memory) -> Result<()>;
+    fn validate_memory(&self, memory: &wasmtime_environ::Memory) -> Result<()>;
 
     /// Increment the count of concurrent component instances that are currently
     /// allocated, if applicable.
@@ -230,7 +158,7 @@ pub unsafe trait InstanceAllocatorImpl {
     //    associated types are not object safe.
     //
     // 2. We would want a parameterized `Drop` implementation so that we could
-    //    pass in the `InstanceAllocatorImpl` on drop, but this doesn't exist in
+    //    pass in the `InstanceAllocator` on drop, but this doesn't exist in
     //    Rust. Therefore, we would be forced to add reference counting and
     //    stuff like that to keep a handle on the instance allocator from this
     //    theoretical type. That's a bummer.
@@ -253,13 +181,16 @@ pub unsafe trait InstanceAllocatorImpl {
     fn decrement_core_instance_count(&self);
 
     /// Allocate a memory for an instance.
-    fn allocate_memory(
-        &self,
-        request: &mut InstanceAllocationRequest,
-        ty: &wasmtime_environ::Memory,
-        tunables: &Tunables,
+    ///
+    /// Returns `Err(OutOfMemory)` if boxing the future fails. The inner
+    /// `Result` covers other allocation errors (e.g. resource limits).
+    fn allocate_memory<'a, 'b: 'a, 'c: 'a>(
+        &'a self,
+        request: &'a mut InstanceAllocationRequest<'b, 'c>,
+        ty: &'a wasmtime_environ::Memory,
         memory_index: Option<DefinedMemoryIndex>,
-    ) -> Result<(MemoryAllocationIndex, Memory)>;
+        memory_kind: MemoryKind,
+    ) -> Pin<Box<dyn Future<Output = Result<(MemoryAllocationIndex, Memory)>> + Send + 'a>>;
 
     /// Deallocate an instance's previously allocated memory.
     ///
@@ -276,13 +207,15 @@ pub unsafe trait InstanceAllocatorImpl {
     );
 
     /// Allocate a table for an instance.
-    fn allocate_table(
-        &self,
-        req: &mut InstanceAllocationRequest,
-        table: &wasmtime_environ::Table,
-        tunables: &Tunables,
+    ///
+    /// Returns `Err(OutOfMemory)` if boxing the future fails. The inner
+    /// `Result` covers other allocation errors (e.g. resource limits).
+    fn allocate_table<'a, 'b: 'a, 'c: 'a>(
+        &'a self,
+        req: &'a mut InstanceAllocationRequest<'b, 'c>,
+        table: &'a wasmtime_environ::Table,
         table_index: DefinedTableIndex,
-    ) -> Result<(TableAllocationIndex, Table)>;
+    ) -> Pin<Box<dyn Future<Output = Result<(TableAllocationIndex, Table)>> + Send + 'a>>;
 
     /// Deallocate an instance's previously allocated table.
     ///
@@ -319,7 +252,6 @@ pub unsafe trait InstanceAllocatorImpl {
         engine: &crate::Engine,
         gc_runtime: &dyn GcRuntime,
         memory_alloc_index: MemoryAllocationIndex,
-        memory: Memory,
     ) -> Result<(GcHeapAllocationIndex, Box<dyn GcHeap>)>;
 
     /// Deallocate a GC heap that was previously allocated with
@@ -331,7 +263,7 @@ pub unsafe trait InstanceAllocatorImpl {
         &self,
         allocation_index: GcHeapAllocationIndex,
         gc_heap: Box<dyn GcHeap>,
-    ) -> (MemoryAllocationIndex, Memory);
+    ) -> MemoryAllocationIndex;
 
     /// Purges all lingering resources related to `module` from within this
     /// allocator.
@@ -357,38 +289,15 @@ pub unsafe trait InstanceAllocatorImpl {
 
     /// Allow access to memory regions protected by any protection key.
     fn allow_all_pkeys(&self);
+
+    /// Returns `Some(&PoolingInstanceAllocator)` if this is one.
+    #[cfg(feature = "pooling-allocator")]
+    fn as_pooling(&self) -> Option<&PoolingInstanceAllocator> {
+        None
+    }
 }
 
-/// A thing that can allocate instances.
-///
-/// Don't implement this trait directly, instead implement
-/// `InstanceAllocatorImpl` and you'll get this trait for free via a blanket
-/// impl.
-pub trait InstanceAllocator: InstanceAllocatorImpl {
-    /// Validate whether a component (including all of its contained core
-    /// modules) is allocatable with this instance allocator.
-    #[cfg(feature = "component-model")]
-    fn validate_component<'a>(
-        &self,
-        component: &Component,
-        offsets: &VMComponentOffsets<HostPtr>,
-        get_module: &'a dyn Fn(StaticModuleIndex) -> &'a Module,
-    ) -> Result<()> {
-        InstanceAllocatorImpl::validate_component_impl(self, component, offsets, get_module)
-    }
-
-    /// Validate whether a core module is allocatable with this instance
-    /// allocator.
-    fn validate_module(&self, module: &Module, offsets: &VMOffsets<HostPtr>) -> Result<()> {
-        InstanceAllocatorImpl::validate_module_impl(self, module, offsets)
-    }
-
-    /// Validate whether a memory is allocatable with this instance allocator.
-    #[cfg(feature = "gc")]
-    fn validate_memory(&self, memory: &wasmtime_environ::Memory) -> Result<()> {
-        InstanceAllocatorImpl::validate_memory_impl(self, memory)
-    }
-
+impl dyn InstanceAllocator + '_ {
     /// Allocates a fresh `InstanceHandle` for the `req` given.
     ///
     /// This will allocate memories and tables internally from this allocator
@@ -402,41 +311,69 @@ pub trait InstanceAllocator: InstanceAllocatorImpl {
     ///
     /// The `request` provided must be valid, e.g. the imports within are
     /// correctly sized/typed for the instance being created.
-    unsafe fn allocate_module(
+    pub(crate) async unsafe fn allocate_module(
         &self,
-        mut request: InstanceAllocationRequest,
+        mut request: InstanceAllocationRequest<'_, '_>,
     ) -> Result<InstanceHandle> {
         let module = request.runtime_info.env_module();
 
-        #[cfg(debug_assertions)]
-        InstanceAllocatorImpl::validate_module_impl(self, module, request.runtime_info.offsets())
-            .expect("module should have already been validated before allocation");
-
-        self.increment_core_instance_count()?;
+        if cfg!(debug_assertions) {
+            InstanceAllocator::validate_module(self, module, request.runtime_info.offsets())
+                .expect("module should have already been validated before allocation");
+        }
 
         let num_defined_memories = module.num_defined_memories();
-        let mut memories = PrimaryMap::with_capacity(num_defined_memories);
-
         let num_defined_tables = module.num_defined_tables();
-        let mut tables = PrimaryMap::with_capacity(num_defined_tables);
 
-        match (|| {
-            self.allocate_memories(&mut request, &mut memories)?;
-            self.allocate_tables(&mut request, &mut tables)?;
-            Ok(())
-        })() {
-            // SAFETY: memories/tables were just allocated from the store within
-            // `request` and this function's own contract requires that the
-            // imports are valid.
-            Ok(_) => unsafe { Ok(Instance::new(request, memories, tables, &module.memories)) },
-            Err(e) => {
+        let memories = TryPrimaryMap::with_capacity(num_defined_memories)?;
+        let tables = TryPrimaryMap::with_capacity(num_defined_tables)?;
+
+        // Note that incrementing the instance count here must be done just
+        // before creation of `DeallocateOnDrop`. This is required to ensure
+        // that upon successful increment it'll get paired with a decrement
+        // below should anything fail.
+        self.increment_core_instance_count()?;
+        let mut guard = DeallocateOnDrop {
+            run_deallocate: true,
+            memories,
+            tables,
+            allocator: self,
+            // NB: do not add more initialization here if it can fail, move that
+            // above the increment above instead.
+        };
+
+        self.allocate_memories(&mut request, &mut guard.memories)
+            .await?;
+        self.allocate_tables(&mut request, &mut guard.tables)
+            .await?;
+
+        // SAFETY: memories/tables were just allocated from the store within
+        // `request` and this function's own contract requires that the
+        // imports are valid.
+        let handle = unsafe { Instance::new(request, &mut guard.memories, &mut guard.tables)? };
+        guard.run_deallocate = false;
+        return Ok(handle);
+
+        struct DeallocateOnDrop<'a> {
+            run_deallocate: bool,
+            memories: TryPrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
+            tables: TryPrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
+            allocator: &'a (dyn InstanceAllocator + 'a),
+        }
+
+        impl Drop for DeallocateOnDrop<'_> {
+            fn drop(&mut self) {
+                if !self.run_deallocate {
+                    debug_assert!(self.memories.is_empty());
+                    debug_assert!(self.tables.is_empty());
+                    return;
+                }
                 // SAFETY: these were previously allocated by this allocator
                 unsafe {
-                    self.deallocate_memories(&mut memories);
-                    self.deallocate_tables(&mut tables);
+                    self.allocator.deallocate_memories(&mut self.memories);
+                    self.allocator.deallocate_tables(&mut self.tables);
                 }
-                self.decrement_core_instance_count();
-                Err(e)
+                self.allocator.decrement_core_instance_count();
             }
         }
     }
@@ -449,7 +386,7 @@ pub trait InstanceAllocator: InstanceAllocatorImpl {
     /// # Unsafety
     ///
     /// The instance must have previously been allocated by `Self::allocate`.
-    unsafe fn deallocate_module(&self, handle: &mut InstanceHandle) {
+    pub(crate) unsafe fn deallocate_module(&self, handle: &mut InstanceHandle) {
         // SAFETY: the contract of `deallocate_*` is itself a contract of this
         // function, that the memories/tables were previously allocated from
         // here.
@@ -463,24 +400,27 @@ pub trait InstanceAllocator: InstanceAllocatorImpl {
 
     /// Allocate the memories for the given instance allocation request, pushing
     /// them into `memories`.
-    fn allocate_memories(
+    async fn allocate_memories(
         &self,
-        request: &mut InstanceAllocationRequest,
-        memories: &mut PrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
+        request: &mut InstanceAllocationRequest<'_, '_>,
+        memories: &mut TryPrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
     ) -> Result<()> {
         let module = request.runtime_info.env_module();
 
-        #[cfg(debug_assertions)]
-        InstanceAllocatorImpl::validate_module_impl(self, module, request.runtime_info.offsets())
-            .expect("module should have already been validated before allocation");
+        if cfg!(debug_assertions) {
+            InstanceAllocator::validate_module(self, module, request.runtime_info.offsets())
+                .expect("module should have already been validated before allocation");
+        }
 
         for (memory_index, ty) in module.memories.iter().skip(module.num_imported_memories) {
             let memory_index = module
                 .defined_memory_index(memory_index)
                 .expect("should be a defined memory since we skipped imported ones");
 
-            let memory = self.allocate_memory(request, ty, request.tunables, Some(memory_index))?;
-            memories.push(memory);
+            let memory = self
+                .allocate_memory(request, ty, Some(memory_index), MemoryKind::LinearMemory)
+                .await?;
+            memories.push(memory)?;
         }
 
         Ok(())
@@ -494,7 +434,7 @@ pub trait InstanceAllocator: InstanceAllocatorImpl {
     /// `Self::allocate_memories`.
     unsafe fn deallocate_memories(
         &self,
-        memories: &mut PrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
+        memories: &mut TryPrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
     ) {
         for (memory_index, (allocation_index, memory)) in mem::take(memories) {
             // Because deallocating memory is infallible, we don't need to worry
@@ -513,24 +453,25 @@ pub trait InstanceAllocator: InstanceAllocatorImpl {
 
     /// Allocate tables for the given instance allocation request, pushing them
     /// into `tables`.
-    fn allocate_tables(
+    async fn allocate_tables(
         &self,
-        request: &mut InstanceAllocationRequest,
-        tables: &mut PrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
+        request: &mut InstanceAllocationRequest<'_, '_>,
+        tables: &mut TryPrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
     ) -> Result<()> {
         let module = request.runtime_info.env_module();
 
-        #[cfg(debug_assertions)]
-        InstanceAllocatorImpl::validate_module_impl(self, module, request.runtime_info.offsets())
-            .expect("module should have already been validated before allocation");
+        if cfg!(debug_assertions) {
+            InstanceAllocator::validate_module(self, module, request.runtime_info.offsets())
+                .expect("module should have already been validated before allocation");
+        }
 
         for (index, table) in module.tables.iter().skip(module.num_imported_tables) {
             let def_index = module
                 .defined_table_index(index)
                 .expect("should be a defined table since we skipped imported ones");
 
-            let table = self.allocate_table(request, table, request.tunables, def_index)?;
-            tables.push(table);
+            let table = self.allocate_table(request, table, def_index).await?;
+            tables.push(table)?;
         }
 
         Ok(())
@@ -544,7 +485,7 @@ pub trait InstanceAllocator: InstanceAllocatorImpl {
     /// `Self::allocate_tables`.
     unsafe fn deallocate_tables(
         &self,
-        tables: &mut PrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
+        tables: &mut TryPrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
     ) {
         for (table_index, (allocation_index, table)) in mem::take(tables) {
             // SAFETY: the tables here were allocated from this allocator per
@@ -556,371 +497,12 @@ pub trait InstanceAllocator: InstanceAllocatorImpl {
     }
 }
 
-// Every `InstanceAllocatorImpl` is an `InstanceAllocator` when used
-// correctly. Also, no one is allowed to override this trait's methods, they
-// must use the defaults. This blanket impl provides both of those things.
-impl<T: InstanceAllocatorImpl> InstanceAllocator for T {}
-
-fn check_table_init_bounds(
-    store: &mut StoreOpaque,
-    instance: InstanceId,
-    module: &Module,
-) -> Result<()> {
-    let mut const_evaluator = ConstExprEvaluator::default();
-
-    for segment in module.table_initialization.segments.iter() {
-        let mut context = ConstEvalContext::new(instance);
-        let start = unsafe {
-            const_evaluator
-                .eval(store, &mut context, &segment.offset)
-                .expect("const expression should be valid")
-        };
-        let start = usize::try_from(start.get_u32()).unwrap();
-        let end = start.checked_add(usize::try_from(segment.elements.len()).unwrap());
-
-        let table = store.instance_mut(instance).get_table(segment.table_index);
-        match end {
-            Some(end) if end <= table.size() => {
-                // Initializer is in bounds
-            }
-            _ => {
-                bail!("table out of bounds: elements segment does not fit")
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn initialize_tables(
-    store: &mut StoreOpaque,
-    context: &mut ConstEvalContext,
-    const_evaluator: &mut ConstExprEvaluator,
-    module: &Module,
-) -> Result<()> {
-    for (table, init) in module.table_initialization.initial_values.iter() {
-        match init {
-            // Tables are always initially null-initialized at this time
-            TableInitialValue::Null { precomputed: _ } => {}
-
-            TableInitialValue::Expr(expr) => {
-                let raw = unsafe {
-                    const_evaluator
-                        .eval(store, context, expr)
-                        .expect("const expression should be valid")
-                };
-                let idx = module.table_index(table);
-                match module.tables[idx].ref_type.heap_type.top() {
-                    WasmHeapTopType::Extern => {
-                        store.gc_store_mut()?;
-                        let (gc_store, instance) =
-                            store.optional_gc_store_and_instance_mut(context.instance);
-                        let gc_store = gc_store.unwrap();
-                        let table = instance.get_defined_table(table);
-                        let gc_ref = VMGcRef::from_raw_u32(raw.get_externref());
-                        let items = (0..table.size())
-                            .map(|_| gc_ref.as_ref().map(|r| gc_store.clone_gc_ref(r)));
-                        table.init_gc_refs(0, items)?;
-                    }
-
-                    WasmHeapTopType::Any => {
-                        store.gc_store_mut()?;
-                        let (gc_store, instance) =
-                            store.optional_gc_store_and_instance_mut(context.instance);
-                        let gc_store = gc_store.unwrap();
-                        let table = instance.get_defined_table(table);
-                        let gc_ref = VMGcRef::from_raw_u32(raw.get_anyref());
-                        let items = (0..table.size())
-                            .map(|_| gc_ref.as_ref().map(|r| gc_store.clone_gc_ref(r)));
-                        table.init_gc_refs(0, items)?;
-                    }
-
-                    WasmHeapTopType::Exn => {
-                        store.gc_store_mut()?;
-                        let (gc_store, instance) =
-                            store.optional_gc_store_and_instance_mut(context.instance);
-                        let gc_store = gc_store.unwrap();
-                        let table = instance.get_defined_table(table);
-                        let gc_ref = VMGcRef::from_raw_u32(raw.get_exnref());
-                        let items = (0..table.size())
-                            .map(|_| gc_ref.as_ref().map(|r| gc_store.clone_gc_ref(r)));
-                        table.init_gc_refs(0, items)?;
-                    }
-
-                    WasmHeapTopType::Func => {
-                        let table = store
-                            .instance_mut(context.instance)
-                            .get_defined_table(table);
-                        let funcref = NonNull::new(raw.get_funcref().cast::<VMFuncRef>());
-                        let items = (0..table.size()).map(|_| funcref);
-                        table.init_func(0, items)?;
-                    }
-
-                    WasmHeapTopType::Cont => todo!(), // FIXME: #10248 stack switching support.
-                }
-            }
-        }
-    }
-
-    // Note: if the module's table initializer state is in
-    // FuncTable mode, we will lazily initialize tables based on
-    // any statically-precomputed image of FuncIndexes, but there
-    // may still be "leftover segments" that could not be
-    // incorporated. So we have a unified handler here that
-    // iterates over all segments (Segments mode) or leftover
-    // segments (FuncTable mode) to initialize.
-    for segment in module.table_initialization.segments.iter() {
-        let start = unsafe {
-            const_evaluator
-                .eval(store, context, &segment.offset)
-                .expect("const expression should be valid")
-        };
-        Instance::table_init_segment(
-            store,
-            context.instance,
-            const_evaluator,
-            segment.table_index,
-            &segment.elements,
-            start.get_u64(),
-            0,
-            segment.elements.len(),
-        )?;
-    }
-
-    Ok(())
-}
-
-fn get_memory_init_start(
-    store: &mut StoreOpaque,
-    init: &MemoryInitializer,
-    instance: InstanceId,
-) -> Result<u64> {
-    let mut context = ConstEvalContext::new(instance);
-    let mut const_evaluator = ConstExprEvaluator::default();
-    unsafe { const_evaluator.eval(store, &mut context, &init.offset) }.map(|v| {
-        match store.instance(instance).env_module().memories[init.memory_index].idx_type {
-            wasmtime_environ::IndexType::I32 => v.get_u32().into(),
-            wasmtime_environ::IndexType::I64 => v.get_u64(),
-        }
-    })
-}
-
-fn check_memory_init_bounds(
-    store: &mut StoreOpaque,
-    instance: InstanceId,
-    initializers: &[MemoryInitializer],
-) -> Result<()> {
-    for init in initializers {
-        let memory = store.instance_mut(instance).get_memory(init.memory_index);
-        let start = get_memory_init_start(store, init, instance)?;
-        let end = usize::try_from(start)
-            .ok()
-            .and_then(|start| start.checked_add(init.data.len()));
-
-        match end {
-            Some(end) if end <= memory.current_length() => {
-                // Initializer is in bounds
-            }
-            _ => {
-                bail!("memory out of bounds: data segment does not fit")
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn initialize_memories(
-    store: &mut StoreOpaque,
-    context: &mut ConstEvalContext,
-    const_evaluator: &mut ConstExprEvaluator,
-    module: &Module,
-) -> Result<()> {
-    // Delegates to the `init_memory` method which is sort of a duplicate of
-    // `instance.memory_init_segment` but is used at compile-time in other
-    // contexts so is shared here to have only one method of memory
-    // initialization.
-    //
-    // This call to `init_memory` notably implements all the bells and whistles
-    // so errors only happen if an out-of-bounds segment is found, in which case
-    // a trap is returned.
-
-    struct InitMemoryAtInstantiation<'a> {
-        module: &'a Module,
-        store: &'a mut StoreOpaque,
-        context: &'a mut ConstEvalContext,
-        const_evaluator: &'a mut ConstExprEvaluator,
-    }
-
-    impl InitMemory for InitMemoryAtInstantiation<'_> {
-        fn memory_size_in_bytes(
-            &mut self,
-            memory: wasmtime_environ::MemoryIndex,
-        ) -> Result<u64, SizeOverflow> {
-            let len = self
-                .store
-                .instance(self.context.instance)
-                .get_memory(memory)
-                .current_length();
-            let len = u64::try_from(len).unwrap();
-            Ok(len)
-        }
-
-        fn eval_offset(
-            &mut self,
-            memory: wasmtime_environ::MemoryIndex,
-            expr: &wasmtime_environ::ConstExpr,
-        ) -> Option<u64> {
-            let val = unsafe { self.const_evaluator.eval(self.store, self.context, expr) }
-                .expect("const expression should be valid");
-            Some(
-                match self
-                    .store
-                    .instance(self.context.instance)
-                    .env_module()
-                    .memories[memory]
-                    .idx_type
-                {
-                    wasmtime_environ::IndexType::I32 => val.get_u32().into(),
-                    wasmtime_environ::IndexType::I64 => val.get_u64(),
-                },
-            )
-        }
-
-        fn write(
-            &mut self,
-            memory_index: wasmtime_environ::MemoryIndex,
-            init: &wasmtime_environ::StaticMemoryInitializer,
-        ) -> bool {
-            // If this initializer applies to a defined memory but that memory
-            // doesn't need initialization, due to something like copy-on-write
-            // pre-initializing it via mmap magic, then this initializer can be
-            // skipped entirely.
-            let instance = self.store.instance_mut(self.context.instance);
-            if let Some(memory_index) = self.module.defined_memory_index(memory_index) {
-                if !instance.memories[memory_index].1.needs_init() {
-                    return true;
-                }
-            }
-            let memory = instance.get_memory(memory_index);
-
-            unsafe {
-                let src = instance.wasm_data(init.data.clone());
-                let offset = usize::try_from(init.offset).unwrap();
-                let dst = memory.base.as_ptr().add(offset);
-
-                assert!(offset + src.len() <= memory.current_length());
-
-                // FIXME audit whether this is safe in the presence of shared
-                // memory
-                // (https://github.com/bytecodealliance/wasmtime/issues/4203).
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len())
-            }
-            true
-        }
-    }
-
-    let ok = module
-        .memory_initialization
-        .init_memory(&mut InitMemoryAtInstantiation {
-            module,
-            store,
-            context,
-            const_evaluator,
-        });
-    if !ok {
-        return Err(Trap::MemoryOutOfBounds.into());
-    }
-
-    Ok(())
-}
-
-fn check_init_bounds(store: &mut StoreOpaque, instance: InstanceId, module: &Module) -> Result<()> {
-    check_table_init_bounds(store, instance, module)?;
-
-    match &module.memory_initialization {
-        MemoryInitialization::Segmented(initializers) => {
-            check_memory_init_bounds(store, instance, initializers)?;
-        }
-        // Statically validated already to have everything in-bounds.
-        MemoryInitialization::Static { .. } => {}
-    }
-
-    Ok(())
-}
-
-fn initialize_globals(
-    store: &mut StoreOpaque,
-    context: &mut ConstEvalContext,
-    const_evaluator: &mut ConstExprEvaluator,
-    module: &Module,
-) -> Result<()> {
-    assert!(core::ptr::eq(
-        &**store.instance(context.instance).env_module(),
-        module
-    ));
-
-    let mut store = AutoAssertNoGc::new(store);
-
-    for (index, init) in module.global_initializers.iter() {
-        let raw = unsafe {
-            const_evaluator
-                .eval(&mut store, context, init)
-                .expect("should be a valid const expr")
-        };
-
-        let instance = store.instance_mut(context.instance);
-        let to = instance.global_ptr(index);
-        let wasm_ty = module.globals[module.global_index(index)].wasm_ty;
-
-        #[cfg(feature = "wmemcheck")]
-        if index.as_u32() == 0 && wasm_ty == wasmtime_environ::WasmValType::I32 {
-            if let Some(wmemcheck) = instance.wmemcheck_state_mut() {
-                let size = usize::try_from(raw.get_i32()).unwrap();
-                wmemcheck.set_stack_size(size);
-            }
-        }
-
-        // This write is safe because we know we have the correct module for
-        // this instance and its vmctx due to the assert above.
-        unsafe {
-            to.write(VMGlobalDefinition::from_val_raw(&mut store, wasm_ty, raw)?);
-        };
-    }
-    Ok(())
-}
-
-pub fn initialize_instance(
-    store: &mut StoreOpaque,
-    instance: InstanceId,
-    module: &Module,
-    is_bulk_memory: bool,
-) -> Result<()> {
-    // If bulk memory is not enabled, bounds check the data and element segments before
-    // making any changes. With bulk memory enabled, initializers are processed
-    // in-order and side effects are observed up to the point of an out-of-bounds
-    // initializer, so the early checking is not desired.
-    if !is_bulk_memory {
-        check_init_bounds(store, instance, module)?;
-    }
-
-    let mut context = ConstEvalContext::new(instance);
-    let mut const_evaluator = ConstExprEvaluator::default();
-
-    initialize_globals(store, &mut context, &mut const_evaluator, module)?;
-    initialize_tables(store, &mut context, &mut const_evaluator, module)?;
-    initialize_memories(store, &mut context, &mut const_evaluator, &module)?;
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn allocator_traits_are_object_safe() {
-        fn _instance_allocator(_: &dyn InstanceAllocatorImpl) {}
-        fn _instance_allocator_ext(_: &dyn InstanceAllocator) {}
+        fn _instance_allocator(_: &dyn InstanceAllocator) {}
     }
 }

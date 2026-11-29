@@ -75,6 +75,11 @@ pub(crate) struct InstructionContent {
     pub other_side_effects: bool,
     /// Despite having other side effects, is this instruction okay to GVN?
     pub side_effects_idempotent: bool,
+    /// Should the `InstBuilder` get an additional `{name}_imm` convenience
+    /// method for this instruction? The generated method takes its trailing
+    /// value operand as an `Into<Imm64>` immediate, materializes it with an
+    /// `iconst`, and then builds this instruction.
+    pub inst_builder_imm_method: bool,
 }
 
 impl InstructionContent {
@@ -136,6 +141,7 @@ pub(crate) struct InstructionBuilder {
     can_trap: bool,
     other_side_effects: bool,
     side_effects_idempotent: bool,
+    inst_builder_imm_method: bool,
 }
 
 impl InstructionBuilder {
@@ -156,6 +162,7 @@ impl InstructionBuilder {
             can_trap: false,
             other_side_effects: false,
             side_effects_idempotent: false,
+            inst_builder_imm_method: false,
         }
     }
 
@@ -227,6 +234,14 @@ impl InstructionBuilder {
         self
     }
 
+    /// Request that the `InstBuilder` get an additional `{name}_imm`
+    /// convenience method for this instruction. See
+    /// [`InstructionContent::inst_builder_imm_method`].
+    pub fn inst_builder_imm_method(mut self, enabled: bool) -> Self {
+        self.inst_builder_imm_method = enabled;
+        self
+    }
+
     fn build(self) -> Instruction {
         let operands_in = self.operands_in.unwrap_or_default();
         let operands_out = self.operands_out.unwrap_or_default();
@@ -276,6 +291,7 @@ impl InstructionBuilder {
             can_trap: self.can_trap,
             other_side_effects: self.other_side_effects,
             side_effects_idempotent: self.side_effects_idempotent,
+            inst_builder_imm_method: self.inst_builder_imm_method,
         })
     }
 }
@@ -288,6 +304,7 @@ fn verify_format(inst_name: &str, operands_in: &[Operand], format: &InstructionF
     // - whether it has a value list or not.
     let mut num_values = 0;
     let mut num_blocks = 0;
+    let mut num_raw_blocks = 0;
     let mut num_immediates = 0;
 
     for operand in operands_in.iter() {
@@ -304,6 +321,8 @@ fn verify_format(inst_name: &str, operands_in: &[Operand], format: &InstructionF
         }
         if operand.kind.is_block() {
             num_blocks += 1;
+        } else if operand.kind.is_raw_block() {
+            num_raw_blocks += 1;
         } else if operand.is_immediate_or_entityref() {
             if let Some(format_field) = format.imm_fields.get(num_immediates) {
                 assert_eq!(
@@ -332,6 +351,13 @@ fn verify_format(inst_name: &str, operands_in: &[Operand], format: &InstructionF
         num_blocks, format.num_block_operands,
         "inst {} doesn't have as many block input operands as its format {} declares; you may need \
         to use a different format.",
+        inst_name, format.name,
+    );
+
+    assert_eq!(
+        num_raw_blocks, format.num_raw_block_operands,
+        "inst {} doesn't have as many raw-block input operands as its format {} declares; you may need \
+         to use a different format.",
         inst_name, format.name,
     );
 
