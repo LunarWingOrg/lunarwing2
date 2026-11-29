@@ -195,14 +195,17 @@ without importing directly, run `sync-knowledge-sources`.
   coordination wire prefix (`coord-*`) are never imported, so seeded notes
   cannot collide with coordination wire notes. Dotfiles, non-Markdown files,
   and invalid slugs are also skipped.
-- **Normalized path collisions (WI#942).** Bootstrap and additive refresh sort
-  eligible source paths before import. If normalization (including `_` → `-`
-  and lowercasing) gives multiple sources the same workspace path, the first
-  source path wins. Each additional source emits a warning naming the target,
-  kept source, and discarded source, and increments `notes_collided` in the
-  seed or refresh report. `notes_found` includes every discovered Markdown
-  candidate, including colliding losers and invalid slugs. Colliding losers
-  increment neither `notes_skipped_existing`/`notes_existing` nor `notes_failed`.
+- **Source-name normalization and path collisions (WI#942, WI#944).** Source
+  names are lowercased, `_` and `.` become `-`, and repeated dashes collapse.
+  This recovers legacy dotted notes such as `main.rs.md` and `profile.rs.md`
+  under the canonical `main-rs` and `profile-rs` topics. Bootstrap and additive
+  refresh sort eligible source paths before import. If normalization gives
+  multiple sources the same workspace path, the first source path wins. Each
+  additional source emits a warning naming the target, kept source, and
+  discarded source, and increments `notes_collided` in the seed or refresh
+  report. `notes_found` includes every discovered Markdown candidate, including
+  colliding losers and invalid slugs. Colliding losers increment neither
+  `notes_skipped_existing`/`notes_existing` nor `notes_failed`.
 - **Invalid source notes and operational failures.** Both passes log a reason
   for malformed metadata, invalid slugs or tags, empty or oversize bodies,
   non-UTF-8 input, and raw NUL bytes, increment `notes_skipped_invalid`, and
