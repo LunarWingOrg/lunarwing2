@@ -2424,7 +2424,8 @@ impl Workspace {
     ) -> Result<String, WorkspaceError> {
         let mut parts = Vec::new();
 
-        // Bootstrap ritual: inject FIRST when present (first-run only).
+        // Bootstrap ritual: inject FIRST in direct/main sessions when present
+        // (first-run only). Never inject onboarding into a room turn.
         // The agent must complete the ritual and then delete this file.
         //
         // Note: BOOTSTRAP.md is in SYSTEM_PROMPT_FILES, so writes are scanned
@@ -2442,7 +2443,9 @@ impl Workspace {
         // own copy is missing — the agent would present as the wrong person.
         // Memory files (MEMORY.md, daily logs) intentionally use multi-scope
         // read() since sharing memory across scopes is a feature.
-        let bootstrap_injected = if self.is_bootstrap_completed() {
+        let bootstrap_injected = if is_group_chat {
+            false
+        } else if self.is_bootstrap_completed() {
             if self
                 .read_primary(paths::BOOTSTRAP)
                 .await
@@ -2487,8 +2490,9 @@ impl Workspace {
 
         // Tool notes: environment-specific guidance the agent or user has written.
         // TOOLS.md does not control tool availability; it is guidance only.
-        // Uses read_primary() — tool config is per-user, not inherited.
-        if let Ok(doc) = self.read_primary(paths::TOOLS).await
+        // Uses read_primary() — tool config is per-user, so direct/main sessions only.
+        if !is_group_chat
+            && let Ok(doc) = self.read_primary(paths::TOOLS).await
             && !doc.content.is_empty()
         {
             parts.push(format!("## Tool Notes\n\n{}", doc.content));
@@ -3998,12 +4002,20 @@ mod runtime_index_tests {
     }
 
     #[tokio::test]
-    async fn group_chat_prompt_excludes_private_memory_and_daily_logs() {
+    async fn group_chat_prompt_excludes_private_context_and_onboarding() {
         let (workspace, _temp_dir) = create_test_workspace().await;
         workspace
             .write("AGENTS.md", "identity marker")
             .await
             .expect("write AGENTS.md");
+        workspace
+            .write("BOOTSTRAP.md", "bootstrap marker")
+            .await
+            .expect("write BOOTSTRAP.md");
+        workspace
+            .write("TOOLS.md", "tool notes marker")
+            .await
+            .expect("write TOOLS.md");
         workspace
             .write("MEMORY.md", "memory marker")
             .await
@@ -4019,6 +4031,10 @@ mod runtime_index_tests {
             .await
             .expect("direct prompt");
         assert!(direct.contains("identity marker"));
+        assert!(direct.contains("## First-Run Bootstrap"));
+        assert!(direct.contains("bootstrap marker"));
+        assert!(direct.contains("## Tool Notes"));
+        assert!(direct.contains("tool notes marker"));
         assert!(direct.contains("## Long-Term Memory"));
         assert!(direct.contains("daily marker"));
         assert!(direct.contains("## Today's Notes"));
@@ -4034,6 +4050,11 @@ mod runtime_index_tests {
                 .expect("group prompt with timezone"),
         ] {
             assert!(group.contains("identity marker"));
+            assert!(!group.contains("## First-Run Bootstrap"));
+            assert!(!group.contains("bootstrap marker"));
+            assert!(!group.contains("PROFILE ANALYSIS FRAMEWORK"));
+            assert!(!group.contains("## Tool Notes"));
+            assert!(!group.contains("tool notes marker"));
             assert!(!group.contains("## Long-Term Memory"));
             assert!(!group.contains("memory marker"));
             assert!(!group.contains("daily marker"));
