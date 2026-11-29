@@ -2144,15 +2144,16 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#954)
 
 The bridge reads the workspace prompt once during thread-manager initialization
 and supplies **two** variants: the direct-context composition via
 `set_identity_preamble()` and the group composition via
 `set_identity_preamble_group()`. `ThreadManager` picks per thread from the
 thread's host-stamped `ThreadConfig.shared_conversation`, so a room turn gets
-the group prompt (no `MEMORY.md`, profile or assistant directives) while a DM
-keeps the full one. A shared thread **never** falls back to the direct variant:
+the group prompt (no `MEMORY.md`, profile, assistant directives, `BOOTSTRAP.md`
+onboarding ritual, or per-user `TOOLS.md` notes) while a DM keeps the full one.
+A shared thread **never** falls back to the direct variant:
 when the group prompt is empty or cannot be loaded, the room receives no
 identity preamble and uses the generic persona instead. An empty group prompt
 alongside a non-empty direct prompt, or a group-prompt load failure, is logged
