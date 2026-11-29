@@ -1,1748 +1,668 @@
-use async_stream::stream;
-use futures::StreamExt;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tracing::{Level, enabled, info_span};
-use tracing_futures::Instrument;
+//! The Messages reply decoder, for a whole message and for the event stream
+//! alike. Each content block becomes one block, in wire order, whose
+//! provider item is the block as the provider states it complete, and only
+//! when the wire would take that item back.
+//!
+//! ```
+//! use rig_core::providers::anthropic::streaming::MessagesDecoder;
+//!
+//! let decoder = MessagesDecoder::new(false);
+//! # let _ = decoder;
+//! ```
 
-use super::completion::{
-    AnthropicCompatibleProvider, AnthropicCompletionRequest, AnthropicRequestParams, CacheTtl,
-    Content, GenericCompletionModel, Usage,
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value, json};
+
+use super::completion::object;
+use crate::completion::FinishReason;
+use crate::error::ProviderError;
+use crate::json_utils::Lenient;
+use crate::message::{CallId, DocumentRange, Source, SourceLocation, ToolName};
+use crate::observe::ObservedError;
+use crate::operation::{Block, CallFragment, Completion, Finish};
+use crate::providers::internal::wire;
+use crate::wire::{
+    AdapterEvent, AdapterUsage, AdapterVerdict, Decoder, Flow, ObservationSink, Out, WireCitation,
+    WireEvent, WireFrame,
 };
-use crate::completion::{CompletionError, CompletionRequest, GetTokenUsage};
-use crate::http_client::sse::{Event, GenericEventSource};
-use crate::http_client::{self, HttpClientExt};
-use crate::message::ReasoningContent;
-use crate::streaming::{
-    self, RawStreamingChoice, RawStreamingToolCall, StreamingResult, ToolCallDeltaContent,
-};
-use crate::telemetry::SpanCombinator;
-use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
-use std::collections::HashMap;
 
-/// Build the Anthropic streaming request body.
-///
-/// Derives it from the *same* typed [`AnthropicCompletionRequest`] the blocking
-/// path builds (in `completion.rs`), rather than re-assembling the body by hand.
-/// The previous hand-rolled `json!` body had drifted from the blocking one and
-/// silently dropped `output_schema` (structured-output config); reaching for the
-/// typed request fixes that and keeps the two in lockstep. The one intentional
-/// streaming-only difference — an explicit `tool_choice: auto` when tools are
-/// advertised but the caller left the choice unset — is re-applied below so the
-/// streaming request bytes stay stable.
-fn create_streaming_request_body(
-    request_model: String,
-    mut completion_request: CompletionRequest,
-    max_tokens: u64,
-    prompt_caching: bool,
-    automatic_caching: bool,
-    automatic_caching_ttl: Option<CacheTtl>,
-) -> Result<Value, CompletionError> {
-    // The typed request's `TryFrom` requires `max_tokens`; feed it the value the
-    // caller already resolved (the request's own value, else the model default).
-    completion_request.max_tokens = Some(max_tokens);
+/// Recognized Messages event tags; any other tag classifies as unknown.
+/// `message` is the whole message a unary reply is.
+const KNOWN_EVENT_TYPES: &[&str] = &[
+    "message",
+    "message_start",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+    "message_delta",
+    "message_stop",
+    "ping",
+    "error",
+];
 
-    let request = AnthropicCompletionRequest::try_from(AnthropicRequestParams {
-        model: &request_model,
-        request: completion_request,
-        prompt_caching,
-        automatic_caching,
-        automatic_caching_ttl,
-    })?;
+/// One Messages event, or the whole message a unary reply is, as the
+/// provider sent it. The decoder reads each field it needs on its own, so
+/// an invented field, or a known one of another type, never fails a reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessagesEvent {
+    /// The event as sent.
+    pub fields: Value,
+    /// The frame's text when it is an `error` event, whose envelope is
+    /// reported verbatim.
+    raw: Option<String>,
+}
 
-    let mut body = serde_json::to_value(&request)?;
-    if let Some(map) = body.as_object_mut() {
-        // `AnthropicCompletionRequest` has no `stream` field (the blocking path
-        // omits it, defaulting to non-streaming); set it for the streaming endpoint.
-        map.insert("stream".to_string(), Value::Bool(true));
+impl MessagesEvent {
+    fn kind(&self) -> &str {
+        self.fields.str("type").unwrap_or_default()
+    }
 
-        // Preserve the streaming path's long-standing `tool_choice` shape, which
-        // emitted `tool_choice` *iff* a non-empty tool set was advertised (Anthropic
-        // rejects `tool_choice` without `tools`). The blocking typed request instead
-        // serializes any caller-set `tool_choice` regardless of tools and omits it
-        // when unset, so reconcile here:
-        //   - tools present, choice unset -> add the explicit `auto` the streaming
-        //     wire has always carried (equivalent to Anthropic's default);
-        //   - tools absent -> drop a caller-set `tool_choice` that would otherwise
-        //     be sent without `tools` and rejected.
-        if map.contains_key("tools") {
-            map.entry("tool_choice")
-                .or_insert_with(|| json!({ "type": "auto" }));
-        } else {
-            map.remove("tool_choice");
+    /// The content block the event addresses.
+    fn index(&self) -> Result<usize, ProviderError> {
+        self.fields
+            .u64("index")
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| {
+                ProviderError::Response(format!("Anthropic `{}` names no block index", self.kind()))
+            })
+    }
+
+    /// The block or delta under `key`, which must name its `type`.
+    fn item(&self, key: &str) -> Result<Map<String, Value>, ProviderError> {
+        match self.fields.get(key) {
+            Some(Value::Object(item)) if item.get("type").is_some_and(Value::is_string) => {
+                Ok(item.clone())
+            }
+            _ => Err(ProviderError::Response(format!(
+                "Anthropic `{}` carries no `{key}` with a string `type`",
+                self.kind()
+            ))),
+        }
+    }
+}
+
+/// Anthropic's usage counters, read leniently.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Counts {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_creation: Option<u64>,
+    /// The per-TTL breakdown of `cache_creation`, as sent.
+    cache_creation_split: Option<Value>,
+    thinking: Option<u64>,
+}
+
+impl Counts {
+    fn of(usage: Option<&Value>) -> Self {
+        let count = |pointer: &str| usage?.at(pointer)?.as_u64_lenient();
+        Self {
+            input: count("/input_tokens"),
+            output: count("/output_tokens"),
+            cache_read: count("/cache_read_input_tokens"),
+            cache_creation: count("/cache_creation_input_tokens"),
+            cache_creation_split: usage
+                .and_then(|usage| usage.get("cache_creation"))
+                .filter(|split| split.is_object())
+                .cloned(),
+            thinking: count("/output_tokens_details/thinking_tokens"),
         }
     }
 
-    Ok(body)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum StreamingEvent {
-    MessageStart {
-        message: MessageStart,
-    },
-    ContentBlockStart {
-        index: usize,
-        content_block: Content,
-    },
-    ContentBlockDelta {
-        index: usize,
-        delta: ContentDelta,
-    },
-    ContentBlockStop {
-        index: usize,
-    },
-    MessageDelta {
-        delta: MessageDelta,
-        usage: PartialUsage,
-    },
-    MessageStop,
-    Ping,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct MessageStart {
-    pub id: String,
-    pub role: String,
-    pub content: Vec<Content>,
-    pub model: String,
-    pub stop_reason: Option<String>,
-    pub stop_sequence: Option<String>,
-    pub usage: Usage,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentDelta {
-    TextDelta {
-        text: String,
-    },
-    InputJsonDelta {
-        partial_json: String,
-    },
-    ThinkingDelta {
-        thinking: String,
-    },
-    SignatureDelta {
-        signature: String,
-    },
-    CitationsDelta {
-        citation: super::completion::Citation,
-    },
-    /// Forward-compatibility fallback. Any delta type Anthropic adds in the
-    /// future that this crate does not yet model deserializes here so the
-    /// surrounding [`StreamingEvent`] still parses.
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct MessageDelta {
-    pub stop_reason: Option<String>,
-    pub stop_sequence: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Clone, Serialize, Default)]
-pub struct PartialUsage {
-    pub output_tokens: usize,
-    #[serde(default)]
-    pub input_tokens: Option<usize>,
-    #[serde(default)]
-    pub cache_creation_input_tokens: Option<u64>,
-    #[serde(default)]
-    pub cache_read_input_tokens: Option<u64>,
-}
-
-impl GetTokenUsage for PartialUsage {
-    fn token_usage(&self) -> crate::completion::Usage {
-        let mut usage = crate::completion::Usage::new();
-
-        usage.input_tokens = self.input_tokens.unwrap_or_default() as u64;
-        usage.output_tokens = self.output_tokens as u64;
-        usage.cached_input_tokens = self.cache_read_input_tokens.unwrap_or(0);
-        usage.cache_creation_input_tokens = self.cache_creation_input_tokens.unwrap_or(0);
-        usage.total_tokens = usage.input_tokens
-            + usage.cached_input_tokens
-            + usage.cache_creation_input_tokens
-            + usage.output_tokens;
-        usage
+    /// Rig's usage: its input is `input_tokens` plus the cache reads and
+    /// writes counted beside it, its output `output_tokens` (thinking
+    /// included), and its total their sum when both are known.
+    fn usage(&self) -> crate::completion::Usage {
+        let input = self.input.map(|uncached| {
+            uncached + self.cache_read.unwrap_or(0) + self.cache_creation.unwrap_or(0)
+        });
+        crate::completion::Usage {
+            input_tokens: input,
+            output_tokens: self.output,
+            cached_input_tokens: self.cache_read,
+            cache_creation_input_tokens: self.cache_creation,
+            reasoning_tokens: self.thinking,
+            total_tokens: input.zip(self.output).map(|(input, output)| input + output),
+            tool_use_prompt_tokens: None,
+            cost: None,
+        }
     }
 }
 
-#[derive(Default)]
-struct ToolCallState {
-    name: String,
-    id: String,
-    internal_call_id: String,
-    input_json: String,
-}
-
-struct ServerToolUseState {
-    name: String,
-    id: String,
-    initial_input: Value,
-    input_json: String,
-}
-
-#[derive(Default)]
-struct ThinkingState {
-    thinking: String,
-    signature: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct StreamingCompletionResponse {
-    pub usage: PartialUsage,
-}
-
-impl GetTokenUsage for StreamingCompletionResponse {
-    fn token_usage(&self) -> crate::completion::Usage {
-        let mut usage = crate::completion::Usage::new();
-        usage.input_tokens = self.usage.input_tokens.unwrap_or(0) as u64;
-        usage.output_tokens = self.usage.output_tokens as u64;
-        usage.cached_input_tokens = self.usage.cache_read_input_tokens.unwrap_or(0);
-        usage.cache_creation_input_tokens = self.usage.cache_creation_input_tokens.unwrap_or(0);
-        usage.total_tokens = usage.input_tokens
-            + usage.cached_input_tokens
-            + usage.cache_creation_input_tokens
-            + usage.output_tokens;
-
-        usage
-    }
-}
-
-impl<Ext, T> GenericCompletionModel<Ext, T>
-where
-    T: HttpClientExt + Clone + Default + 'static,
-    Ext: AnthropicCompatibleProvider + Clone + WasmCompatSend + WasmCompatSync + 'static,
-{
-    pub(crate) async fn stream(
-        &self,
-        completion_request: CompletionRequest,
-    ) -> Result<streaming::StreamingCompletionResponse<StreamingCompletionResponse>, CompletionError>
-    {
-        let request_model = completion_request
-            .model
-            .clone()
-            .unwrap_or_else(|| self.model.clone());
-        let span = if tracing::Span::current().is_disabled() {
-            info_span!(
-                target: "rig::completions",
-                "chat_streaming",
-                gen_ai.operation.name = "chat_streaming",
-                gen_ai.provider.name = Ext::PROVIDER_NAME,
-                gen_ai.request.model = &request_model,
-                gen_ai.system_instructions = &completion_request.preamble,
-                gen_ai.response.id = tracing::field::Empty,
-                gen_ai.response.model = &request_model,
-                gen_ai.usage.output_tokens = tracing::field::Empty,
-                gen_ai.usage.input_tokens = tracing::field::Empty,
-                gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
-                gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
-                gen_ai.input.messages = tracing::field::Empty,
-                gen_ai.output.messages = tracing::field::Empty,
-            )
-        } else {
-            tracing::Span::current()
-        };
-        let max_tokens = if let Some(tokens) = completion_request.max_tokens {
-            tokens
-        } else if let Some(tokens) = self.default_max_tokens {
-            tokens
-        } else {
-            return Err(CompletionError::RequestError(
-                "`max_tokens` must be set for Anthropic".into(),
-            ));
-        };
-
-        let body = create_streaming_request_body(
-            request_model,
-            completion_request,
-            max_tokens,
-            self.prompt_caching,
-            self.automatic_caching,
-            self.automatic_caching_ttl.clone(),
-        )?;
-
-        if enabled!(Level::TRACE) {
-            tracing::trace!(
-                target: "rig::completions",
-                "Anthropic completion request: {}",
-                serde_json::to_string_pretty(&body)?
+/// How a Messages `stop_reason` ends the turn, and the error a refusal
+/// reports. A reason Anthropic does not document is
+/// [`FinishReason::Other`], which fails the turn.
+fn finish_of(reason: &str, details: Option<&Value>) -> (Option<FinishReason>, Option<String>) {
+    let reason = match reason {
+        // `pause_turn` is a server-tool loop that stopped at its limit: the
+        // turn is replayed as it is to resume it (pi's rule).
+        "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
+        "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
+        "tool_use" => FinishReason::ToolCalls,
+        // A refusal fails the turn with its explanation (pi's rule).
+        "refusal" => {
+            let explanation = details
+                .and_then(|details| details.str("explanation"))
+                .filter(|explanation| !explanation.is_empty())
+                .unwrap_or("The model refused to complete the request");
+            return (
+                Some(FinishReason::ContentFilter),
+                Some(explanation.to_owned()),
             );
         }
+        other => FinishReason::Other(other.to_owned()),
+    };
+    (Some(reason), None)
+}
 
-        let body: Vec<u8> = serde_json::to_vec(&body)?;
+/// One Messages citation as a whole-block [`WireCitation`]: Anthropic
+/// cites each text block as a whole. A location kind rig does not know, or
+/// one without the field that names its source, is `None` and stays only in
+/// the block's native item, as does `encrypted_index`. Document ranges end
+/// exclusive, pages count from 1, characters and blocks from 0.
+fn citation_of(citation: &Value) -> Option<WireCitation> {
+    let number = |key: &str| citation.u64(key).and_then(|n| u32::try_from(n).ok());
+    let range = |start: &str, end: &str| Some(number(start)?..number(end)?);
+    let location = match citation.str("type")? {
+        "char_location" => SourceLocation::Document {
+            index: number("document_index"),
+            id: citation.str("file_id").map(str::to_owned),
+            within: citation
+                .u64("start_char_index")
+                .zip(citation.u64("end_char_index"))
+                .map(|(start, end)| DocumentRange::Chars(start..end)),
+        },
+        "page_location" => SourceLocation::Document {
+            index: number("document_index"),
+            id: citation.str("file_id").map(str::to_owned),
+            within: range("start_page_number", "end_page_number").map(DocumentRange::Pages),
+        },
+        "content_block_location" => SourceLocation::Document {
+            index: number("document_index"),
+            id: citation.str("file_id").map(str::to_owned),
+            within: range("start_block_index", "end_block_index").map(DocumentRange::Blocks),
+        },
+        "search_result_location" => SourceLocation::SearchResult {
+            index: number("search_result_index")?,
+            source: citation.str("source")?.to_owned(),
+            blocks: range("start_block_index", "end_block_index"),
+        },
+        "web_search_result_location" => SourceLocation::Url {
+            url: citation.str("url")?.to_owned(),
+        },
+        _ => return None,
+    };
+    let mut source = Source::new(location);
+    if let Some(title) = citation
+        .str("document_title")
+        .or_else(|| citation.str("title"))
+    {
+        source = source.title(title);
+    }
+    if let Some(cited) = citation.str("cited_text") {
+        source = source.cited_text(cited);
+    }
+    Some(WireCitation::new(None, vec![source]))
+}
 
-        let req = self
-            .client
-            .post("/v1/messages")?
-            .body(body)
-            .map_err(http_client::Error::Protocol)?;
+/// What an open content block is, for the checks its end makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Thinking,
+    Redacted,
+    Call,
+    Opaque,
+}
 
-        let stream = GenericEventSource::new(self.client.clone(), req);
+/// Decodes Messages replies, a whole message or a stream of events.
+/// `content_block_stop` states a block complete; a stop reason states every
+/// block still open complete, but a call whose input is not yet JSON.
+#[derive(Debug, Default)]
+pub struct MessagesDecoder {
+    /// Each open block's kind and the input JSON streamed to it.
+    open: BTreeMap<usize, (Kind, String)>,
+    /// Every index a block opened at, closed or not.
+    started: BTreeSet<usize>,
+    /// Whether a block other than a leading `fallback` marker opened.
+    opened: bool,
+    /// Whether the dialect takes thinking back without a signature.
+    unsigned_thinking: bool,
+    /// The counters `message_start` reported, for a terminal `message_delta`
+    /// that does not repeat them.
+    start: Counts,
+    message_id: Option<String>,
+    response_model: Option<String>,
+    container: Option<Value>,
+}
 
-        // Use our SSE decoder to directly handle Server-Sent Events format
-        let stream: StreamingResult<StreamingCompletionResponse> = Box::pin(stream! {
-            let mut current_tool_call: Option<ToolCallState> = None;
-            let mut server_tool_uses: HashMap<usize, ServerToolUseState> = HashMap::new();
-            let mut current_thinking: Option<ThinkingState> = None;
-            let mut sse_stream = Box::pin(stream);
-            let mut input_tokens = 0;
-            let mut final_usage = None;
+impl MessagesDecoder {
+    /// A fresh decoder for one reply. `unsigned_thinking` is whether the
+    /// dialect takes thinking back without a signature.
+    pub fn new(unsigned_thinking: bool) -> Self {
+        Self {
+            unsigned_thinking,
+            ..Self::default()
+        }
+    }
 
-            let mut text_content = String::new();
+    /// Open the content block at `index` as the provider states it.
+    fn start(
+        &mut self,
+        index: usize,
+        block: Map<String, Value>,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
+        self.started.insert(index);
+        let block = Value::Object(block);
+        let kind = block.str("type").unwrap_or_default();
+        // A leading `fallback` names the model that took over; one after
+        // output began is a fallback rig cannot represent (pi's rule).
+        if kind == "fallback" {
+            if self.opened {
+                return Err(ProviderError::Response(
+                    "Anthropic performed an unsupported mid-output model fallback".to_owned(),
+                ));
+            }
+            self.open.insert(index, (Kind::Opaque, String::new()));
+            return out.open(index, Block::Opaque { replay: false }, block);
+        }
+        self.opened = true;
+        let (opened, kind, text) = match kind {
+            "text" => (Block::Text, Kind::Text, block.str("text")),
+            "thinking" => (
+                Block::Reasoning { redacted: false },
+                Kind::Thinking,
+                block.str("thinking"),
+            ),
+            "redacted_thinking" => (Block::Reasoning { redacted: true }, Kind::Redacted, None),
+            "tool_use" => {
+                self.open.insert(index, (Kind::Call, String::new()));
+                let id = block.str("id").unwrap_or_default().to_owned();
+                let input = block.get("input").cloned().unwrap_or_default();
+                match ToolName::new(block.str("name").unwrap_or_default()) {
+                    Ok(name) => {
+                        let id = CallId::from_wire(&id);
+                        out.open(index, Block::Call { id, name }, block)?;
+                    }
+                    // A nameless call: the writer drops it with a warning.
+                    Err(_) => out.fragment(
+                        Some(index),
+                        CallFragment {
+                            id: Some(&id),
+                            ..CallFragment::default()
+                        },
+                    )?,
+                }
+                // A whole reply states the input on the block; a stream
+                // streams it, and the fragments win.
+                return out.announce(index, input);
+            }
+            _ => (Block::Opaque { replay: true }, Kind::Opaque, None),
+        };
+        let text = text.unwrap_or_default().to_owned();
+        let citations: Vec<WireCitation> = match kind {
+            Kind::Text => block
+                .arr("citations")
+                .iter()
+                .filter_map(citation_of)
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.open.insert(index, (kind, String::new()));
+        out.open(index, opened, block)?;
+        for citation in citations {
+            out.cite(index, citation);
+        }
+        out.push(index, &text)
+    }
 
-            while let Some(sse_result) = sse_stream.next().await {
-                match sse_result {
-                    Ok(Event::Open) => {}
-                    Ok(Event::Message(sse)) => {
-                        // Parse the SSE data as a StreamingEvent
-                        match serde_json::from_str::<StreamingEvent>(&sse.data) {
-                            Ok(event) => {
-                                match &event {
-                                    StreamingEvent::MessageStart { message } => {
-                                        input_tokens = message.usage.input_tokens;
-
-                                        let span = tracing::Span::current();
-                                        span.record("gen_ai.response.id", &message.id);
-                                        span.record("gen_ai.response.model", &message.model);
-                                    },
-                                    StreamingEvent::MessageDelta { delta, usage } => {
-                                        if delta.stop_reason.is_some() {
-                                            // cache_creation_input_tokens and cache_read_input_tokens
-                                            // are cumulative totals on message_delta.usage per the
-                                            // Anthropic streaming API spec — use them directly.
-                                            let usage = PartialUsage {
-                                                 output_tokens: usage.output_tokens,
-                                                 input_tokens: usize::try_from(input_tokens).ok(),
-                                                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
-                                                 cache_read_input_tokens: usage.cache_read_input_tokens
-                                            };
-
-                                            let span = tracing::Span::current();
-                                            span.record_token_usage(&usage);
-                                            final_usage = Some(usage);
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-
-                                if let Some(result) = handle_event(
-                                    &event,
-                                    &mut current_tool_call,
-                                    &mut server_tool_uses,
-                                    &mut current_thinking,
-                                ) {
-                                    if let Ok(RawStreamingChoice::Message(ref text)) = result {
-                                        text_content += text;
-                                    }
-                                    yield result;
-                                }
-                            },
-                            Err(e) => {
-                                if !sse.data.trim().is_empty() {
-                                    yield Err(CompletionError::ResponseError(
-                                        format!("Failed to parse JSON: {} (Data: {})", e, sse.data)
-                                    ));
-                                }
+    /// Apply a delta to the open block at `index`: text and reasoning grow
+    /// both the block and its item, input JSON is assembled, a citation is
+    /// appended to the item and cited, and any other delta merges into the
+    /// item by key.
+    fn delta(
+        &mut self,
+        index: usize,
+        delta: Map<String, Value>,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
+        let kind = delta
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // The fragment a block is built from must be text.
+        let fragment = |key: &str| {
+            delta.get(key).and_then(Value::as_str).ok_or_else(|| {
+                ProviderError::Response(format!("Anthropic `{kind}` carries no string `{key}`"))
+            })
+        };
+        // A gateway that skips `content_block_start` still streams the
+        // block's text, so the first delta opens it.
+        if !self.started.contains(&index) {
+            let opened = match kind {
+                "text_delta" => Some(json!({"type": "text", "text": ""})),
+                "thinking_delta" => Some(json!({"type": "thinking", "thinking": ""})),
+                _ => None,
+            };
+            if let Some(Value::Object(block)) = opened {
+                self.start(index, block, out)?;
+            }
+        }
+        match kind {
+            "text_delta" => out.push(index, fragment("text")?)?,
+            "thinking_delta" => out.push(index, fragment("thinking")?)?,
+            "input_json_delta" => {
+                let fragment = fragment("partial_json")?;
+                let Some((kind @ (Kind::Call | Kind::Opaque), json)) = self.open.get_mut(&index)
+                else {
+                    return Err(ProviderError::Response(format!(
+                        "Anthropic streamed input to content block {index}, which takes none"
+                    )));
+                };
+                json.push_str(fragment);
+                if *kind == Kind::Call {
+                    out.push(index, fragment)?;
+                }
+                return Ok(());
+            }
+            "citations_delta" => {
+                let citation = delta.get("citation").cloned().unwrap_or_default();
+                let cited = citation_of(&citation);
+                out.edit(index, |item| {
+                    if let Some(item) = item.as_object_mut() {
+                        match item.get_mut("citations") {
+                            Some(Value::Array(citations)) => citations.push(citation),
+                            _ => {
+                                item.insert("citations".to_owned(), Value::Array(vec![citation]));
                             }
                         }
-                    },
-                    Err(e) => {
-                        yield Err(CompletionError::from_stream_transport(e));
-                        break;
                     }
+                })?;
+                if let Some(cited) = cited {
+                    out.cite(index, cited);
                 }
+                return Ok(());
             }
-
-            // Ensure event source is closed when stream ends
-            sse_stream.close();
-
-            yield Ok(RawStreamingChoice::FinalResponse(StreamingCompletionResponse {
-                usage: final_usage.unwrap_or_default()
-            }))
-        }.instrument(span));
-
-        Ok(streaming::StreamingCompletionResponse::stream(stream))
-    }
-}
-
-fn handle_event(
-    event: &StreamingEvent,
-    current_tool_call: &mut Option<ToolCallState>,
-    server_tool_uses: &mut HashMap<usize, ServerToolUseState>,
-    current_thinking: &mut Option<ThinkingState>,
-) -> Option<Result<RawStreamingChoice<StreamingCompletionResponse>, CompletionError>> {
-    match event {
-        StreamingEvent::ContentBlockDelta { index, delta } => match delta {
-            ContentDelta::TextDelta { text } => {
-                if current_tool_call.is_none() {
-                    return Some(Ok(RawStreamingChoice::Message(text.clone())));
-                }
-                None
-            }
-            ContentDelta::InputJsonDelta { partial_json } => {
-                if let Some(server_tool_use) = server_tool_uses.get_mut(index) {
-                    server_tool_use.input_json.push_str(partial_json);
-                    return None;
-                }
-
-                if let Some(tool_call) = current_tool_call {
-                    tool_call.input_json.push_str(partial_json);
-                    // Emit the delta so UI can show progress
-                    return Some(Ok(RawStreamingChoice::ToolCallDelta {
-                        id: tool_call.id.clone(),
-                        internal_call_id: tool_call.internal_call_id.clone(),
-                        content: ToolCallDeltaContent::Delta(partial_json.clone()),
-                    }));
-                }
-                None
-            }
-            ContentDelta::ThinkingDelta { thinking } => {
-                current_thinking
-                    .get_or_insert_with(ThinkingState::default)
-                    .thinking
-                    .push_str(thinking);
-
-                Some(Ok(RawStreamingChoice::ReasoningDelta {
-                    id: None,
-                    reasoning: thinking.clone(),
-                }))
-            }
-            ContentDelta::SignatureDelta { signature } => {
-                current_thinking
-                    .get_or_insert_with(ThinkingState::default)
-                    .signature
-                    .push_str(signature);
-
-                // Don't yield signature chunks, they will be included in the final Reasoning
-                None
-            }
-            ContentDelta::CitationsDelta { citation } => {
-                Some(Ok(RawStreamingChoice::TextAdditionalParams(json!({
-                    "citations": [citation]
-                }))))
-            }
-            ContentDelta::Unknown => None,
-        },
-        StreamingEvent::ContentBlockStart {
-            index,
-            content_block,
-        } => match content_block {
-            Content::Text { citations, .. } => {
-                let additional_params = (!citations.is_empty()).then(|| {
-                    json!({
-                        "citations": citations
-                    })
-                });
-                Some(Ok(RawStreamingChoice::TextStart { additional_params }))
-            }
-            Content::ServerToolUse { id, name, input } => {
-                server_tool_uses.insert(
-                    *index,
-                    ServerToolUseState {
-                        name: name.clone(),
-                        id: id.clone(),
-                        initial_input: input.clone(),
-                        input_json: String::new(),
-                    },
-                );
-                None
-            }
-            raw @ Content::WebSearchToolResult { .. } => Some(Ok(RawStreamingChoice::TextStart {
-                additional_params: Some(json!({
-                    super::completion::ANTHROPIC_RAW_CONTENT_KEY: raw
-                })),
-            })),
-            Content::ToolUse { id, name, .. } => {
-                let internal_call_id = crate::id::generate();
-                *current_tool_call = Some(ToolCallState {
-                    name: name.clone(),
-                    id: id.clone(),
-                    internal_call_id: internal_call_id.clone(),
-                    input_json: String::new(),
-                });
-                Some(Ok(RawStreamingChoice::ToolCallDelta {
-                    id: id.clone(),
-                    internal_call_id,
-                    content: ToolCallDeltaContent::Name(name.clone()),
-                }))
-            }
-            Content::Thinking { .. } => {
-                *current_thinking = Some(ThinkingState::default());
-                None
-            }
-            Content::RedactedThinking { data } => Some(Ok(RawStreamingChoice::Reasoning {
-                id: None,
-                content: ReasoningContent::Redacted { data: data.clone() },
-            })),
-            // Handle other content types - they don't need special handling
-            _ => None,
-        },
-        StreamingEvent::ContentBlockStop { index } => {
-            if let Some(thinking_state) = Option::take(current_thinking)
-                && !thinking_state.thinking.is_empty()
-            {
-                let signature = if thinking_state.signature.is_empty() {
-                    None
-                } else {
-                    Some(thinking_state.signature)
-                };
-
-                return Some(Ok(RawStreamingChoice::Reasoning {
-                    id: None,
-                    content: ReasoningContent::Text {
-                        text: thinking_state.thinking,
-                        signature,
-                    },
-                }));
-            }
-
-            if let Some(server_tool_use) = server_tool_uses.remove(index) {
-                let input = if server_tool_use.input_json.is_empty() {
-                    if server_tool_use.initial_input.is_null() {
-                        json!({})
-                    } else {
-                        server_tool_use.initial_input
-                    }
-                } else {
-                    match serde_json::from_str(&server_tool_use.input_json) {
-                        Ok(json_value) => json_value,
-                        Err(e) => return Some(Err(CompletionError::from(e))),
-                    }
-                };
-
-                return Some(Ok(RawStreamingChoice::TextStart {
-                    additional_params: Some(json!({
-                        super::completion::ANTHROPIC_RAW_CONTENT_KEY: Content::ServerToolUse {
-                            id: server_tool_use.id,
-                            name: server_tool_use.name,
-                            input,
-                        }
-                    })),
-                }));
-            }
-
-            if let Some(tool_call) = Option::take(current_tool_call) {
-                let json_str = if tool_call.input_json.is_empty() {
-                    "{}"
-                } else {
-                    &tool_call.input_json
-                };
-                match serde_json::from_str(json_str) {
-                    Ok(json_value) => {
-                        let raw_tool_call =
-                            RawStreamingToolCall::new(tool_call.id, tool_call.name, json_value)
-                                .with_internal_call_id(tool_call.internal_call_id);
-                        Some(Ok(RawStreamingChoice::ToolCall(raw_tool_call)))
-                    }
-                    Err(e) => Some(Err(CompletionError::from(e))),
-                }
-            } else {
-                None
-            }
+            _ => {}
         }
-        // Ignore other event types or handle as needed
-        StreamingEvent::MessageStart { .. }
-        | StreamingEvent::MessageDelta { .. }
-        | StreamingEvent::MessageStop
-        | StreamingEvent::Ping
-        | StreamingEvent::Unknown => None,
+        // Text and signatures concatenate; `compaction_delta` and kinds
+        // rig has never seen land in the item too.
+        out.edit(index, |item| {
+            crate::operation::completion::merge(item, &delta)
+        })
+    }
+
+    /// End the block at `index` as stated complete. Its item becomes the
+    /// block's native only when the wire takes it back: text that is not
+    /// blank, thinking with its signature (unless the dialect takes it
+    /// unsigned), redacted thinking with its data, and a call with an
+    /// object `input`, set from what streamed. A hosted item whose input is
+    /// not an object never completed.
+    fn stop(&mut self, index: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+        let Some((kind, json)) = self.open.remove(&index) else {
+            return out.finish(index);
+        };
+        let streamed = (!json.is_empty()).then(|| crate::json_utils::parse_tool_arguments(&json));
+        let unsigned = self.unsigned_thinking;
+        let mut complete = true;
+        out.edit(index, |item| {
+            let input = match streamed {
+                Some(Ok(parsed)) => Ok(Some(parsed)),
+                Some(Err(_)) => Err(()),
+                None => Ok(item.get("input").cloned()),
+            };
+            let kept = match (kind, input) {
+                (Kind::Text, _) => !item.str("text").unwrap_or_default().trim().is_empty(),
+                (Kind::Thinking, _) => {
+                    unsigned || item.str("signature").is_some_and(|s| !s.is_empty())
+                }
+                (Kind::Redacted, _) => item.str("data").is_some_and(|data| !data.is_empty()),
+                (Kind::Opaque, Ok(None)) => true,
+                (Kind::Call | Kind::Opaque, Ok(Some(input @ Value::Object(_)))) => {
+                    crate::operation::completion::merge(item, &object([("input", Some(input))]));
+                    true
+                }
+                (Kind::Call, Ok(None | Some(Value::Null))) => {
+                    crate::operation::completion::merge(
+                        item,
+                        &object([("input", Some(json!({})))]),
+                    );
+                    true
+                }
+                (Kind::Call, _) => false,
+                (Kind::Opaque, _) => {
+                    complete = false;
+                    true
+                }
+            };
+            if !kept {
+                *item = Value::Null;
+            }
+        })?;
+        if complete {
+            out.finish(index)
+        } else {
+            out.close(index)
+        }
+    }
+
+    /// Note the metadata a whole message or `message_start` states.
+    fn metadata(&mut self, message: &Value) {
+        self.start = Counts::of(message.get("usage"));
+        self.message_id = message.str("id").map(str::to_owned);
+        self.response_model = message.str("model").map(str::to_owned);
+        self.note_container(message.get("container"));
+    }
+
+    fn note_container(&mut self, container: Option<&Value>) {
+        self.container = container
+            .filter(|c| !c.is_null())
+            .or(self.container.as_ref())
+            .cloned();
+    }
+
+    /// End the reply with Anthropic's terminal record. Every block still
+    /// open is complete, but a call whose input is not JSON yet: the end of
+    /// the reply closes it unfinished. The container the reply ran in is a
+    /// last opaque block.
+    fn end(
+        &mut self,
+        usage: &Counts,
+        stop_reason: Option<&str>,
+        details: Option<&Value>,
+        mut out: Out<'_, Completion>,
+    ) -> Result<Flow, ProviderError> {
+        let open: Vec<usize> = self
+            .open
+            .iter()
+            .filter(|(_, (kind, json))| {
+                *kind != Kind::Call
+                    || json.is_empty()
+                    || crate::json_utils::parse_tool_arguments(json).is_ok_and(|v| v.is_object())
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        for index in open {
+            self.stop(index, &mut out)?;
+        }
+        if let Some(container) = &self.container {
+            let index = out.fresh_index();
+            let item = json!({ "type": "container", "container": container });
+            out.whole(index, Block::Opaque { replay: true }, item, "")?;
+        }
+        let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
+        Ok(out.end(Finish {
+            usage: usage.usage(),
+            reason,
+            response_id: self.message_id.clone(),
+            model: self.response_model.clone(),
+            error,
+        }))
+    }
+
+    /// A whole message, written block by block through the calls a stream
+    /// makes, then ended. Empty content is a turn like any other, as it is
+    /// streamed (pi's rule): the stop reason decides how it ends.
+    fn whole(
+        &mut self,
+        message: Value,
+        mut out: Out<'_, Completion>,
+    ) -> Result<Flow, ProviderError> {
+        self.metadata(&message);
+        for (index, block) in message.arr("content").iter().enumerate() {
+            let Some(block) = block
+                .as_object()
+                .filter(|block| block.get("type").is_some_and(Value::is_string))
+            else {
+                return Err(ProviderError::Response(format!(
+                    "Anthropic content block {index} has no string `type`"
+                )));
+            };
+            self.start(index, block.clone(), &mut out)?;
+            self.stop(index, &mut out)?;
+        }
+        let usage = self.start.clone();
+        self.end(
+            &usage,
+            message.str("stop_reason"),
+            message.get("stop_details"),
+            out,
+        )
+    }
+
+    /// The stream's terminal `message_delta` counters, falling back to
+    /// `message_start`'s for those it omits.
+    fn terminal(&self, usage: Option<&Value>) -> Counts {
+        let (terminal, start) = (Counts::of(usage), self.start.clone());
+        Counts {
+            // Zero-as-missing is a gateway heuristic for the input count
+            // only, not a rule for cache counts.
+            input: terminal.input.filter(|tokens| *tokens > 0).or(start.input),
+            cache_read: terminal.cache_read.or(start.cache_read),
+            cache_creation: terminal.cache_creation.or(start.cache_creation),
+            cache_creation_split: terminal.cache_creation_split.or(start.cache_creation_split),
+            ..terminal
+        }
     }
 }
+
+impl<'id> Decoder<'id, Completion> for MessagesDecoder {
+    type Event = MessagesEvent;
+
+    fn classify(&self, frame: WireFrame) -> WireEvent<MessagesEvent> {
+        let data = frame.as_str();
+        wire::classify_tagged_frame::<Value>(&data, "type", |tag| KNOWN_EVENT_TYPES.contains(&tag))
+            .map(|fields| {
+                // The one event whose payload leaves this crate as bytes rather
+                // than as decoded fields, so it is captured where the frame is
+                // still in hand.
+                let raw = (fields.str("type") == Some("error")).then(|| data.to_string());
+                MessagesEvent { fields, raw }
+            })
+    }
+
+    fn decode(
+        &mut self,
+        event: MessagesEvent,
+        mut out: Out<'id, Completion>,
+    ) -> Result<Flow, ProviderError> {
+        match event.kind() {
+            "message" => return self.whole(event.fields, out),
+            // A `message_start` without a message body (a Bedrock-compatible
+            // gateway sends one) is a no-op.
+            "message_start" => {
+                if let Some(message) = event.fields.get("message").filter(|m| m.is_object()) {
+                    self.metadata(message);
+                }
+            }
+            "content_block_start" => {
+                let block = event.item("content_block")?;
+                self.start(event.index()?, block, &mut out)?;
+            }
+            "content_block_delta" => {
+                let delta = event.item("delta")?;
+                self.delta(event.index()?, delta, &mut out)?;
+            }
+            "content_block_stop" => self.stop(event.index()?, &mut out)?,
+            "message_delta" => {
+                let delta = event.fields.get("delta");
+                self.note_container(delta.and_then(|delta| delta.get("container")));
+                // Only a `message_delta` carrying a stop reason is the
+                // provider's end; without one it is a no-op.
+                let Some(reason) = delta.and_then(|delta| delta.str("stop_reason")) else {
+                    return Ok(Flow::More);
+                };
+                let usage = self.terminal(event.fields.get("usage"));
+                let details = delta.and_then(|delta| delta.get("stop_details"));
+                return self.end(&usage, Some(reason), details, out);
+            }
+            // Preserve the complete error envelope rather than re-encode
+            // modeled fields.
+            "error" => {
+                return Err(ProviderError::from_provider_body(
+                    event.raw.unwrap_or_default(),
+                ));
+            }
+            // `message_stop`, `ping`, and nothing else: the classifier
+            // passes only the listed tags.
+            _ => {}
+        }
+        Ok(Flow::More)
+    }
+}
+
+impl MessagesDecoder {
+    /// Messages metadata projected before normalization can discard it: the
+    /// stop reason, the model, the message id, the usage and any error
+    /// envelope, on the unary reply and on the stream's `message_start`,
+    /// `message_delta` and `error` events.
+    pub(crate) fn project(payload: &[u8], sink: &mut ObservationSink<'_>) {
+        let Ok(payload) = serde_json::from_slice::<Value>(payload) else {
+            return;
+        };
+        let fields = payload
+            .get("message")
+            .filter(|m| m.is_object())
+            .unwrap_or(&payload);
+        // Anthropic reports the prompt on `message_start` and the answer's
+        // running total on each `message_delta`: each is a snapshot of what it
+        // knows, never a sum.
+        if let Some(usage) = payload.get("usage").or_else(|| fields.get("usage")) {
+            let counts = Counts::of(Some(usage));
+            sink.emit(AdapterEvent::Usage {
+                usage: AdapterUsage {
+                    input_tokens: counts.input,
+                    output_tokens: counts.output,
+                    total_tokens: None,
+                    cached_input_tokens: counts.cache_read,
+                    reasoning_tokens: counts.thinking,
+                    tool_input_tokens: None,
+                },
+            });
+        }
+        let stop_reason = fields
+            .str("stop_reason")
+            .or_else(|| payload.at("/delta/stop_reason").and_then(Value::as_str));
+        let verdict = AdapterVerdict {
+            finish_reason: stop_reason.map(|reason| sink.scrub(reason)),
+            block_reason: None,
+            detail: None,
+            model: fields.str("model").map(|model| sink.scrub(model)),
+        };
+        let response_id = fields.str("id").map(|id| sink.scrub(id));
+        sink.provider(verdict, response_id);
+        if let Some(error) = payload
+            .get("error")
+            .and_then(|error| serde::Deserialize::deserialize(error).ok())
+        {
+            ObservedError::emit(error, sink);
+        }
+    }
+}
+
+pub(crate) mod document;
 
 #[cfg(test)]
-mod tests {
-    use super::super::completion::{
-        CLAUDE_OPUS_4_8, CacheControl, CacheTtl, Message, SystemContent,
-        apply_prompt_cache_control, build_tool_definitions, resolve_top_level_cache_control,
-    };
-    use super::*;
-    use crate::OneOrMany;
-    use crate::completion::Message as RigMessage;
-    use crate::completion::request::Document as RigDocument;
-    use async_stream::stream;
-    use futures::StreamExt;
-
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32")))]
-    fn to_stream_result(
-        stream: impl futures::Stream<
-            Item = Result<RawStreamingChoice<StreamingCompletionResponse>, CompletionError>,
-        > + Send
-        + 'static,
-    ) -> crate::streaming::StreamingResult<StreamingCompletionResponse> {
-        Box::pin(stream)
-    }
-
-    #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
-    fn to_stream_result(
-        stream: impl futures::Stream<
-            Item = Result<RawStreamingChoice<StreamingCompletionResponse>, CompletionError>,
-        > + 'static,
-    ) -> crate::streaming::StreamingResult<StreamingCompletionResponse> {
-        Box::pin(stream)
-    }
-
-    #[test]
-    fn test_streaming_tool_build_marks_final_combined_tool() {
-        let mut additional_params = json!({
-            "tools": [{
-                "name": "provider_tool",
-                "description": "Provider tool",
-                "input_schema": {"type": "object"}
-            }]
-        });
-
-        let mut tools = build_tool_definitions(
-            vec![crate::completion::ToolDefinition {
-                name: "rig_tool".to_string(),
-                description: "Rig tool".to_string(),
-                parameters: json!({"type": "object", "properties": {}}),
-            }],
-            &mut additional_params,
-        )
-        .unwrap();
-        let mut system: Vec<SystemContent> = Vec::new();
-        let mut messages: Vec<Message> = Vec::new();
-        apply_prompt_cache_control(&mut system, &mut messages, &mut tools, true, None).unwrap();
-
-        assert_eq!(tools.len(), 2);
-        assert!(tools[0].get("cache_control").is_none());
-        assert_eq!(tools[1]["name"], "provider_tool");
-        assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
-    }
-
-    #[test]
-    fn streaming_request_keeps_documents_after_leading_system_messages() {
-        let request = CompletionRequest {
-            model: None,
-            preamble: None,
-            chat_history: OneOrMany::many(vec![
-                RigMessage::system("System prompt"),
-                RigMessage::assistant("Earlier assistant turn"),
-                RigMessage::system("Mid-conversation instruction"),
-                RigMessage::user("Prompt"),
-            ])
-            .unwrap(),
-            documents: vec![RigDocument {
-                id: "doc1".to_string(),
-                text: "Document text.".to_string(),
-                additional_props: Default::default(),
-            }],
-            tools: vec![],
-            temperature: None,
-            max_tokens: Some(64),
-            tool_choice: None,
-            additional_params: None,
-            output_schema: None,
-        };
-
-        let body = create_streaming_request_body(
-            CLAUDE_OPUS_4_8.to_string(),
-            request,
-            64,
-            false,
-            false,
-            None,
-        )
-        .expect("streaming request body should build");
-
-        assert_eq!(body["system"][0]["text"], "System prompt");
-        assert_eq!(body["system"][1]["text"], "Mid-conversation instruction");
-        let messages = body["messages"]
-            .as_array()
-            .expect("messages should be array");
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0]["role"], "user");
-        assert!(
-            messages[0].to_string().contains("<file id: doc1>"),
-            "document message should follow top-level system: {messages:?}"
-        );
-        assert_eq!(messages[1]["role"], "assistant");
-        assert_eq!(messages[2]["role"], "user");
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|message| message.to_string().contains("<file id: doc1>"))
-                .count(),
-            1,
-            "document message should appear exactly once: {messages:?}"
-        );
-    }
-
-    #[test]
-    fn streaming_body_is_blocking_body_plus_stream_flag_and_carries_output_schema() {
-        let schema: schemars::Schema = serde_json::from_value(json!({
-            "title": "WeatherResponse",
-            "type": "object",
-            "properties": { "city": { "type": "string" } }
-        }))
-        .expect("schema should deserialize");
-
-        let request = CompletionRequest {
-            model: None,
-            preamble: Some("You are helpful".to_string()),
-            chat_history: OneOrMany::one(RigMessage::user("What's the weather?")),
-            documents: vec![],
-            tools: vec![],
-            temperature: Some(0.5),
-            max_tokens: Some(64),
-            tool_choice: None,
-            additional_params: None,
-            output_schema: Some(schema),
-        };
-
-        let streaming_body = create_streaming_request_body(
-            CLAUDE_OPUS_4_8.to_string(),
-            request.clone(),
-            64,
-            false,
-            false,
-            None,
-        )
-        .expect("streaming request body should build");
-
-        // The streaming endpoint flag is set.
-        assert_eq!(streaming_body["stream"], serde_json::Value::Bool(true));
-
-        // Regression: `output_schema` now reaches the streaming wire as
-        // `output_config` (the hand-rolled body dropped it entirely, so this
-        // assertion would have failed before the typed-request unification).
-        assert_eq!(
-            streaming_body["output_config"]["format"]["type"],
-            "json_schema"
-        );
-        assert!(
-            streaming_body["output_config"]["format"]["schema"].is_object(),
-            "streaming body must carry the structured-output schema: {streaming_body}"
-        );
-
-        // Unification invariant: the streaming body is exactly the blocking body
-        // (built via the same typed request) plus `stream: true`. Pins the two
-        // wire formats together so a future edit can't reintroduce drift.
-        let blocking = AnthropicCompletionRequest::try_from(AnthropicRequestParams {
-            model: CLAUDE_OPUS_4_8,
-            request,
-            prompt_caching: false,
-            automatic_caching: false,
-            automatic_caching_ttl: None,
-        })
-        .expect("blocking request body should build");
-        let mut expected = serde_json::to_value(&blocking).expect("serialize blocking body");
-        expected
-            .as_object_mut()
-            .expect("body is an object")
-            .insert("stream".to_string(), serde_json::Value::Bool(true));
-
-        assert_eq!(streaming_body, expected);
-    }
-
-    #[test]
-    fn streaming_body_keeps_explicit_tool_choice_auto_when_tools_present_but_unset() {
-        let request = CompletionRequest {
-            model: None,
-            preamble: None,
-            chat_history: OneOrMany::one(RigMessage::user("Add 2 and 3")),
-            documents: vec![],
-            tools: vec![crate::completion::ToolDefinition {
-                name: "add".to_string(),
-                description: "Add x and y".to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": { "x": { "type": "integer" } }
-                }),
-            }],
-            temperature: None,
-            max_tokens: Some(64),
-            tool_choice: None,
-            additional_params: None,
-            output_schema: None,
-        };
-
-        let body = create_streaming_request_body(
-            CLAUDE_OPUS_4_8.to_string(),
-            request,
-            64,
-            false,
-            false,
-            None,
-        )
-        .expect("streaming request body should build");
-
-        // Tools advertised + `tool_choice` unset must still carry the explicit
-        // `auto` the streaming wire format has always sent (parity with recorded
-        // fixtures), even though the blocking typed request omits it.
-        assert_eq!(body["tool_choice"], json!({ "type": "auto" }));
-        assert!(body["tools"].is_array());
-    }
-
-    #[test]
-    fn streaming_body_drops_tool_choice_when_no_tools_are_advertised() {
-        // The typed request serializes a caller-set `tool_choice` regardless of
-        // whether tools are present, but the streaming path has always emitted
-        // `tool_choice` *only* alongside a non-empty tool set (Anthropic rejects it
-        // otherwise). A `tool_choice` set with no tools must not reach the wire.
-        let request = CompletionRequest {
-            model: None,
-            preamble: None,
-            chat_history: OneOrMany::one(RigMessage::user("Hi")),
-            documents: vec![],
-            tools: vec![],
-            temperature: None,
-            max_tokens: Some(64),
-            tool_choice: Some(crate::message::ToolChoice::Auto),
-            additional_params: None,
-            output_schema: None,
-        };
-
-        let body = create_streaming_request_body(
-            CLAUDE_OPUS_4_8.to_string(),
-            request,
-            64,
-            false,
-            false,
-            None,
-        )
-        .expect("streaming request body should build");
-
-        assert!(
-            body.get("tool_choice").is_none(),
-            "tool_choice must be omitted when no tools are advertised: {body}"
-        );
-        assert!(body.get("tools").is_none());
-    }
-
-    #[test]
-    fn test_streaming_prompt_cache_control_uses_raw_top_level_ttl() {
-        let mut additional_params = json!({
-            "cache_control": {"type": "ephemeral", "ttl": "1h"}
-        });
-        let top_level_cache_control =
-            resolve_top_level_cache_control(false, None, &mut additional_params).unwrap();
-        let mut tools = build_tool_definitions(
-            vec![crate::completion::ToolDefinition {
-                name: "rig_tool".to_string(),
-                description: "Rig tool".to_string(),
-                parameters: json!({"type": "object", "properties": {}}),
-            }],
-            &mut additional_params,
-        )
-        .unwrap();
-        let mut system = vec![SystemContent::Text {
-            text: "System prompt".to_string(),
-            cache_control: None,
-        }];
-        let mut messages: Vec<Message> = Vec::new();
-
-        apply_prompt_cache_control(
-            &mut system,
-            &mut messages,
-            &mut tools,
-            true,
-            top_level_cache_control.as_ref(),
-        )
-        .unwrap();
-
-        assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
-        assert_eq!(tools[0]["cache_control"]["ttl"], "1h");
-        match &system[0] {
-            SystemContent::Text {
-                cache_control: Some(CacheControl::Ephemeral { ttl }),
-                ..
-            } => assert_eq!(ttl.as_ref(), Some(&CacheTtl::OneHour)),
-            other => panic!("expected system cache_control, got {other:?}"),
-        }
-        assert!(additional_params.get("cache_control").is_none());
-    }
-
-    fn handle_event(
-        event: &StreamingEvent,
-        current_tool_call: &mut Option<ToolCallState>,
-        current_thinking: &mut Option<ThinkingState>,
-    ) -> Option<Result<RawStreamingChoice<StreamingCompletionResponse>, CompletionError>> {
-        let mut server_tool_uses = HashMap::new();
-        super::handle_event(
-            event,
-            current_tool_call,
-            &mut server_tool_uses,
-            current_thinking,
-        )
-    }
-
-    #[test]
-    fn test_thinking_delta_deserialization() {
-        let json = r#"{"type": "thinking_delta", "thinking": "Let me think about this..."}"#;
-        let delta: ContentDelta = serde_json::from_str(json).unwrap();
-
-        match delta {
-            ContentDelta::ThinkingDelta { thinking } => {
-                assert_eq!(thinking, "Let me think about this...");
-            }
-            _ => panic!("Expected ThinkingDelta variant"),
-        }
-    }
-
-    #[test]
-    fn test_signature_delta_deserialization() {
-        let json = r#"{"type": "signature_delta", "signature": "abc123def456"}"#;
-        let delta: ContentDelta = serde_json::from_str(json).unwrap();
-
-        match delta {
-            ContentDelta::SignatureDelta { signature } => {
-                assert_eq!(signature, "abc123def456");
-            }
-            _ => panic!("Expected SignatureDelta variant"),
-        }
-    }
-
-    #[test]
-    fn test_thinking_delta_streaming_event_deserialization() {
-        let json = r#"{
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "thinking_delta",
-                "thinking": "First, I need to understand the problem."
-            }
-        }"#;
-
-        let event: StreamingEvent = serde_json::from_str(json).unwrap();
-
-        match event {
-            StreamingEvent::ContentBlockDelta { index, delta } => {
-                assert_eq!(index, 0);
-                match delta {
-                    ContentDelta::ThinkingDelta { thinking } => {
-                        assert_eq!(thinking, "First, I need to understand the problem.");
-                    }
-                    _ => panic!("Expected ThinkingDelta"),
-                }
-            }
-            _ => panic!("Expected ContentBlockDelta event"),
-        }
-    }
-
-    #[test]
-    fn test_signature_delta_streaming_event_deserialization() {
-        let json = r#"{
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "signature_delta",
-                "signature": "ErUBCkYICBgCIkCaGbqC85F4"
-            }
-        }"#;
-
-        let event: StreamingEvent = serde_json::from_str(json).unwrap();
-
-        match event {
-            StreamingEvent::ContentBlockDelta { index, delta } => {
-                assert_eq!(index, 0);
-                match delta {
-                    ContentDelta::SignatureDelta { signature } => {
-                        assert_eq!(signature, "ErUBCkYICBgCIkCaGbqC85F4");
-                    }
-                    _ => panic!("Expected SignatureDelta"),
-                }
-            }
-            _ => panic!("Expected ContentBlockDelta event"),
-        }
-    }
-
-    #[test]
-    fn test_handle_thinking_delta_event() {
-        let event = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::ThinkingDelta {
-                thinking: "Analyzing the request...".to_string(),
-            },
-        };
-
-        let mut tool_call_state = None;
-        let mut thinking_state = None;
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        assert!(result.is_some());
-        let choice = result.unwrap().unwrap();
-
-        match choice {
-            RawStreamingChoice::ReasoningDelta { id, reasoning, .. } => {
-                assert_eq!(id, None);
-                assert_eq!(reasoning, "Analyzing the request...");
-            }
-            _ => panic!("Expected ReasoningDelta choice"),
-        }
-
-        // Verify thinking state was updated
-        assert!(thinking_state.is_some());
-        assert_eq!(thinking_state.unwrap().thinking, "Analyzing the request...");
-    }
-
-    #[test]
-    fn test_handle_signature_delta_event() {
-        let event = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::SignatureDelta {
-                signature: "test_signature".to_string(),
-            },
-        };
-
-        let mut tool_call_state = None;
-        let mut thinking_state = None;
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        // SignatureDelta should not yield anything (returns None)
-        assert!(result.is_none());
-
-        // But signature should be captured in thinking state
-        assert!(thinking_state.is_some());
-        assert_eq!(thinking_state.unwrap().signature, "test_signature");
-    }
-
-    #[test]
-    fn test_handle_redacted_thinking_content_block_start_event() {
-        let event = StreamingEvent::ContentBlockStart {
-            index: 0,
-            content_block: Content::RedactedThinking {
-                data: "redacted_blob".to_string(),
-            },
-        };
-        let mut tool_call_state = None;
-        let mut thinking_state = None;
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        assert!(result.is_some());
-        match result.unwrap().unwrap() {
-            RawStreamingChoice::Reasoning {
-                content: ReasoningContent::Redacted { data },
-                ..
-            } => {
-                assert_eq!(data, "redacted_blob");
-            }
-            _ => panic!("Expected Redacted reasoning chunk"),
-        }
-    }
-
-    #[test]
-    fn test_handle_text_delta_event() {
-        let event = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::TextDelta {
-                text: "Hello, world!".to_string(),
-            },
-        };
-
-        let mut tool_call_state = None;
-        let mut thinking_state = None;
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        assert!(result.is_some());
-        let choice = result.unwrap().unwrap();
-
-        match choice {
-            RawStreamingChoice::Message(text) => {
-                assert_eq!(text, "Hello, world!");
-            }
-            _ => panic!("Expected Message choice"),
-        }
-    }
-
-    #[test]
-    fn test_handle_text_block_start_event() {
-        let event = StreamingEvent::ContentBlockStart {
-            index: 0,
-            content_block: Content::Text {
-                text: String::new(),
-                citations: Vec::new(),
-                cache_control: None,
-            },
-        };
-
-        let mut tool_call_state = None;
-        let mut thinking_state = None;
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        assert!(result.is_some());
-        let choice = result.unwrap().unwrap();
-        assert!(matches!(
-            choice,
-            RawStreamingChoice::TextStart {
-                additional_params: None
-            }
-        ));
-    }
-
-    #[test]
-    fn test_thinking_delta_does_not_interfere_with_tool_calls() {
-        // Thinking deltas should still be processed even if a tool call is in progress
-        let event = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::ThinkingDelta {
-                thinking: "Thinking while tool is active...".to_string(),
-            },
-        };
-
-        let mut tool_call_state = Some(ToolCallState {
-            name: "test_tool".to_string(),
-            id: "tool_123".to_string(),
-            internal_call_id: crate::id::generate(),
-            input_json: String::new(),
-        });
-        let mut thinking_state = None;
-
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        assert!(result.is_some());
-        let choice = result.unwrap().unwrap();
-
-        match choice {
-            RawStreamingChoice::ReasoningDelta { reasoning, .. } => {
-                assert_eq!(reasoning, "Thinking while tool is active...");
-            }
-            _ => panic!("Expected ReasoningDelta choice"),
-        }
-
-        // Tool call state should remain unchanged
-        assert!(tool_call_state.is_some());
-    }
-
-    #[test]
-    fn test_handle_input_json_delta_event() {
-        let event = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::InputJsonDelta {
-                partial_json: "{\"arg\":\"value".to_string(),
-            },
-        };
-
-        let mut tool_call_state = Some(ToolCallState {
-            name: "test_tool".to_string(),
-            id: "tool_123".to_string(),
-            internal_call_id: crate::id::generate(),
-            input_json: String::new(),
-        });
-        let mut thinking_state = None;
-
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        // Should emit a ToolCallDelta
-        assert!(result.is_some());
-        let choice = result.unwrap().unwrap();
-
-        match choice {
-            RawStreamingChoice::ToolCallDelta {
-                id,
-                internal_call_id: _,
-                content,
-            } => {
-                assert_eq!(id, "tool_123");
-                match content {
-                    ToolCallDeltaContent::Delta(delta) => assert_eq!(delta, "{\"arg\":\"value"),
-                    _ => panic!("Expected Delta content"),
-                }
-            }
-            _ => panic!("Expected ToolCallDelta choice, got {:?}", choice),
-        }
-
-        // Verify the input_json was accumulated
-        assert!(tool_call_state.is_some());
-        let state = tool_call_state.unwrap();
-        assert_eq!(state.input_json, "{\"arg\":\"value");
-    }
-
-    #[test]
-    fn test_tool_call_accumulation_with_multiple_deltas() {
-        let mut tool_call_state = Some(ToolCallState {
-            name: "test_tool".to_string(),
-            id: "tool_123".to_string(),
-            internal_call_id: crate::id::generate(),
-            input_json: String::new(),
-        });
-        let mut thinking_state = None;
-
-        // First delta
-        let event1 = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::InputJsonDelta {
-                partial_json: "{\"location\":".to_string(),
-            },
-        };
-        let result1 = handle_event(&event1, &mut tool_call_state, &mut thinking_state);
-        assert!(result1.is_some());
-
-        // Second delta
-        let event2 = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::InputJsonDelta {
-                partial_json: "\"Paris\",".to_string(),
-            },
-        };
-        let result2 = handle_event(&event2, &mut tool_call_state, &mut thinking_state);
-        assert!(result2.is_some());
-
-        // Third delta
-        let event3 = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::InputJsonDelta {
-                partial_json: "\"temp\":\"20C\"}".to_string(),
-            },
-        };
-        let result3 = handle_event(&event3, &mut tool_call_state, &mut thinking_state);
-        assert!(result3.is_some());
-
-        // Verify accumulated JSON
-        assert!(tool_call_state.is_some());
-        let state = tool_call_state.as_ref().unwrap();
-        assert_eq!(
-            state.input_json,
-            "{\"location\":\"Paris\",\"temp\":\"20C\"}"
-        );
-
-        // Final ContentBlockStop should emit complete tool call
-        let stop_event = StreamingEvent::ContentBlockStop { index: 0 };
-        let final_result = handle_event(&stop_event, &mut tool_call_state, &mut thinking_state);
-        assert!(final_result.is_some());
-
-        match final_result.unwrap().unwrap() {
-            RawStreamingChoice::ToolCall(RawStreamingToolCall {
-                id,
-                name,
-                arguments,
-                ..
-            }) => {
-                assert_eq!(id, "tool_123");
-                assert_eq!(name, "test_tool");
-                assert_eq!(
-                    arguments.get("location").unwrap().as_str().unwrap(),
-                    "Paris"
-                );
-                assert_eq!(arguments.get("temp").unwrap().as_str().unwrap(), "20C");
-            }
-            other => panic!("Expected ToolCall, got {:?}", other),
-        }
-
-        // Tool call state should be taken
-        assert!(tool_call_state.is_none());
-    }
-
-    #[test]
-    fn test_citations_delta_streaming_event_deserialization() {
-        let json = r#"{
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "citations_delta",
-                "citation": {
-                    "type": "char_location",
-                    "cited_text": "The grass is green.",
-                    "document_index": 0,
-                    "document_title": "Example",
-                    "start_char_index": 0,
-                    "end_char_index": 20
-                }
-            }
-        }"#;
-
-        let event: StreamingEvent = serde_json::from_str(json).unwrap();
-        let StreamingEvent::ContentBlockDelta { index, delta } = event else {
-            panic!("expected ContentBlockDelta");
-        };
-        assert_eq!(index, 0);
-        let ContentDelta::CitationsDelta { citation } = delta else {
-            panic!("expected CitationsDelta");
-        };
-        let crate::providers::anthropic::completion::Citation::CharLocation {
-            start_char_index,
-            end_char_index,
-            ..
-        } = citation
-        else {
-            panic!("expected CharLocation");
-        };
-        assert_eq!(start_char_index, 0);
-        assert_eq!(end_char_index, 20);
-    }
-
-    #[test]
-    fn test_search_result_citations_delta_streaming_event_deserialization() {
-        let json = r#"{
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "citations_delta",
-                "citation": {
-                    "type": "search_result_location",
-                    "cited_text": "API requests require a key.",
-                    "source": "https://docs.example.com/api-reference",
-                    "title": "API Reference",
-                    "search_result_index": 0,
-                    "start_block_index": 0,
-                    "end_block_index": 1
-                }
-            }
-        }"#;
-
-        let event: StreamingEvent = serde_json::from_str(json).unwrap();
-        let StreamingEvent::ContentBlockDelta { delta, .. } = event else {
-            panic!("expected ContentBlockDelta");
-        };
-        let ContentDelta::CitationsDelta { citation } = delta else {
-            panic!("expected CitationsDelta");
-        };
-        assert!(matches!(
-            citation,
-            crate::providers::anthropic::completion::Citation::SearchResultLocation {
-                search_result_index: 0,
-                start_block_index: 0,
-                end_block_index: 1,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn test_web_search_result_citations_delta_streaming_event_deserialization() {
-        let json = r#"{
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "citations_delta",
-                "citation": {
-                    "type": "web_search_result_location",
-                    "cited_text": "Claude Shannon was a mathematician.",
-                    "url": "https://example.com/shannon",
-                    "title": "Claude Shannon",
-                    "encrypted_index": "encrypted-reference"
-                }
-            }
-        }"#;
-
-        let event: StreamingEvent = serde_json::from_str(json).unwrap();
-        let StreamingEvent::ContentBlockDelta { delta, .. } = event else {
-            panic!("expected ContentBlockDelta");
-        };
-        let ContentDelta::CitationsDelta { citation } = delta else {
-            panic!("expected CitationsDelta");
-        };
-        assert!(matches!(
-            citation,
-            crate::providers::anthropic::completion::Citation::WebSearchResultLocation {
-                ref url,
-                ref encrypted_index,
-                ..
-            } if url == "https://example.com/shannon"
-                && encrypted_index == "encrypted-reference"
-        ));
-    }
-
-    #[test]
-    fn test_web_search_result_citations_delta_allows_null_title() {
-        let json = r#"{
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "citations_delta",
-                "citation": {
-                    "type": "web_search_result_location",
-                    "cited_text": "Claude Shannon was a mathematician.",
-                    "url": "https://example.com/shannon",
-                    "title": null,
-                    "encrypted_index": "encrypted-reference"
-                }
-            }
-        }"#;
-
-        let event: StreamingEvent = serde_json::from_str(json).unwrap();
-        let StreamingEvent::ContentBlockDelta { delta, .. } = event else {
-            panic!("expected ContentBlockDelta");
-        };
-        let ContentDelta::CitationsDelta { citation } = delta else {
-            panic!("expected CitationsDelta");
-        };
-        assert!(matches!(
-            citation,
-            crate::providers::anthropic::completion::Citation::WebSearchResultLocation {
-                title: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn test_text_content_block_start_allows_null_citations() {
-        // The Anthropic Messages API emits an explicit `"citations": null` on the
-        // first text `content_block_start` event. `#[serde(default)]` alone covers
-        // a missing field but not an explicit null, so this must deserialize to an
-        // empty citation list rather than failing the whole stream (see #1971).
-        let json = r#"{
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {
-                "type": "text",
-                "text": "",
-                "citations": null
-            }
-        }"#;
-
-        let event: StreamingEvent = serde_json::from_str(json).unwrap();
-        let StreamingEvent::ContentBlockStart { content_block, .. } = event else {
-            panic!("expected ContentBlockStart");
-        };
-        let Content::Text {
-            text, citations, ..
-        } = content_block
-        else {
-            panic!("expected text content block");
-        };
-        assert_eq!(text, "");
-        assert!(citations.is_empty());
-    }
-
-    #[test]
-    fn test_web_search_content_block_start_events_deserialize() {
-        let server_tool_use = r#"{
-            "type": "content_block_start",
-            "index": 1,
-            "content_block": {
-                "type": "server_tool_use",
-                "id": "srvtoolu_01",
-                "name": "web_search",
-                "input": {
-                    "query": "claude shannon birth date"
-                }
-            }
-        }"#;
-        let event: StreamingEvent = serde_json::from_str(server_tool_use).unwrap();
-        assert!(matches!(
-            event,
-            StreamingEvent::ContentBlockStart {
-                content_block: Content::ServerToolUse {
-                    ref id,
-                    ref name,
-                    ref input
-                },
-                ..
-            } if id == "srvtoolu_01"
-                && name == "web_search"
-                && input["query"] == "claude shannon birth date"
-        ));
-
-        let web_search_tool_result = r#"{
-            "type": "content_block_start",
-            "index": 2,
-            "content_block": {
-                "type": "web_search_tool_result",
-                "tool_use_id": "srvtoolu_01",
-                "content": [{
-                    "type": "web_search_result",
-                    "url": "https://example.com/shannon",
-                    "title": "Claude Shannon",
-                    "encrypted_content": "encrypted-content"
-                }]
-            }
-        }"#;
-        let event: StreamingEvent = serde_json::from_str(web_search_tool_result).unwrap();
-        assert!(matches!(
-            event,
-            StreamingEvent::ContentBlockStart {
-                content_block: Content::WebSearchToolResult {
-                    ref tool_use_id,
-                    ref content
-                },
-                ..
-            } if tool_use_id == "srvtoolu_01"
-                && content[0]["encrypted_content"] == "encrypted-content"
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_streaming_web_search_blocks_are_preserved_on_final_choice() {
-        let raw_stream = stream! {
-            let mut tool_call_state = None;
-            let mut server_tool_uses = HashMap::new();
-            let mut thinking_state = None;
-
-            let server_tool_use_start = super::handle_event(
-                &StreamingEvent::ContentBlockStart {
-                    index: 0,
-                    content_block: Content::ServerToolUse {
-                        id: "srvtoolu_01".to_string(),
-                        name: "web_search".to_string(),
-                        input: serde_json::Value::Null,
-                    },
-                },
-                &mut tool_call_state,
-                &mut server_tool_uses,
-                &mut thinking_state,
-            );
-            assert!(
-                server_tool_use_start.is_none(),
-                "server_tool_use start should be accumulated until its input JSON is complete"
-            );
-
-            let server_tool_use_delta = super::handle_event(
-                &StreamingEvent::ContentBlockDelta {
-                    index: 0,
-                    delta: ContentDelta::InputJsonDelta {
-                        partial_json: r#"{"query":"claude shannon birth date"}"#.to_string(),
-                    },
-                },
-                &mut tool_call_state,
-                &mut server_tool_uses,
-                &mut thinking_state,
-            );
-            assert!(
-                server_tool_use_delta.is_none(),
-                "server_tool_use input JSON should not be emitted as a Rig tool-call delta"
-            );
-
-            yield super::handle_event(
-                &StreamingEvent::ContentBlockStop { index: 0 },
-                &mut tool_call_state,
-                &mut server_tool_uses,
-                &mut thinking_state,
-            )
-            .expect("server_tool_use stop should produce completed raw metadata");
-
-            yield super::handle_event(
-                &StreamingEvent::ContentBlockStart {
-                    index: 1,
-                    content_block: Content::WebSearchToolResult {
-                        tool_use_id: "srvtoolu_01".to_string(),
-                        content: serde_json::json!([{
-                            "type": "web_search_result",
-                            "url": "https://example.com/shannon",
-                            "title": "Claude Shannon",
-                            "encrypted_content": "encrypted-content"
-                        }]),
-                    },
-                },
-                &mut tool_call_state,
-                &mut server_tool_uses,
-                &mut thinking_state,
-            )
-            .expect("web_search_tool_result block should produce raw metadata");
-
-            yield super::handle_event(
-                &StreamingEvent::ContentBlockStart {
-                    index: 2,
-                    content_block: Content::Text {
-                        text: String::new(),
-                        citations: Vec::new(),
-                        cache_control: None,
-                    },
-                },
-                &mut tool_call_state,
-                &mut server_tool_uses,
-                &mut thinking_state,
-            )
-            .expect("text block start should produce a raw choice");
-
-            yield super::handle_event(
-                &StreamingEvent::ContentBlockDelta {
-                    index: 2,
-                    delta: ContentDelta::TextDelta {
-                        text: "Claude Shannon was born on April 30, 1916.".to_string(),
-                    },
-                },
-                &mut tool_call_state,
-                &mut server_tool_uses,
-                &mut thinking_state,
-            )
-            .expect("text delta should produce a raw choice");
-
-            yield super::handle_event(
-                &StreamingEvent::ContentBlockDelta {
-                    index: 2,
-                    delta: ContentDelta::CitationsDelta {
-                        citation: crate::providers::anthropic::completion::Citation::WebSearchResultLocation {
-                            cited_text: "Claude Shannon was born on April 30, 1916.".to_string(),
-                            url: "https://example.com/shannon".to_string(),
-                            title: Some("Claude Shannon".to_string()),
-                            encrypted_index: "encrypted-index".to_string(),
-                        },
-                    },
-                },
-                &mut tool_call_state,
-                &mut server_tool_uses,
-                &mut thinking_state,
-            )
-            .expect("citation delta should produce a raw choice");
-
-            yield Ok(RawStreamingChoice::FinalResponse(StreamingCompletionResponse {
-                usage: PartialUsage::default(),
-            }));
-        };
-
-        let mut stream =
-            crate::streaming::StreamingCompletionResponse::stream(to_stream_result(raw_stream));
-        while stream.next().await.is_some() {}
-
-        let choice_items: Vec<crate::message::AssistantContent> =
-            stream.choice.clone().into_iter().collect();
-        assert_eq!(choice_items.len(), 3);
-        assert!(
-            choice_items
-                .iter()
-                .all(|item| !matches!(item, crate::message::AssistantContent::ToolCall(_))),
-            "provider-owned web-search blocks must not become Rig client tool calls"
-        );
-
-        let Some(crate::message::AssistantContent::Text(server_tool_use)) = choice_items.first()
-        else {
-            panic!("expected raw server_tool_use metadata");
-        };
-        assert_eq!(
-            server_tool_use.additional_params.as_ref().unwrap()
-                [crate::providers::anthropic::completion::ANTHROPIC_RAW_CONTENT_KEY]["type"],
-            "server_tool_use"
-        );
-        assert_eq!(
-            server_tool_use.additional_params.as_ref().unwrap()
-                [crate::providers::anthropic::completion::ANTHROPIC_RAW_CONTENT_KEY]["input"]["query"],
-            "claude shannon birth date"
-        );
-
-        let Some(crate::message::AssistantContent::Text(web_search_result)) = choice_items.get(1)
-        else {
-            panic!("expected raw web_search_tool_result metadata");
-        };
-        assert_eq!(
-            web_search_result.additional_params.as_ref().unwrap()
-                [crate::providers::anthropic::completion::ANTHROPIC_RAW_CONTENT_KEY]["content"][0]
-                ["encrypted_content"],
-            "encrypted-content"
-        );
-
-        let Some(crate::message::AssistantContent::Text(answer)) = choice_items.get(2) else {
-            panic!("expected answer text");
-        };
-        assert_eq!(answer.text, "Claude Shannon was born on April 30, 1916.");
-        let citations = crate::providers::anthropic::completion::anthropic_citations(answer)
-            .expect("expected preserved citations");
-        assert!(matches!(
-            citations.first(),
-            Some(crate::providers::anthropic::completion::Citation::WebSearchResultLocation {
-                encrypted_index,
-                ..
-            }) if encrypted_index == "encrypted-index"
-        ));
-    }
-
-    #[test]
-    fn test_handle_citations_delta_event_preserves_metadata() {
-        let event = StreamingEvent::ContentBlockDelta {
-            index: 0,
-            delta: ContentDelta::CitationsDelta {
-                citation: crate::providers::anthropic::completion::Citation::CharLocation {
-                    cited_text: "The grass is green.".to_string(),
-                    document_index: 0,
-                    document_title: Some("Example".to_string()),
-                    start_char_index: 0,
-                    end_char_index: 20,
-                },
-            },
-        };
-
-        let mut tool_call_state = None;
-        let mut thinking_state = None;
-        let result = handle_event(&event, &mut tool_call_state, &mut thinking_state);
-
-        assert!(result.is_some());
-        let choice = result.unwrap().unwrap();
-        let RawStreamingChoice::TextAdditionalParams(additional_params) = choice else {
-            panic!("expected TextAdditionalParams choice");
-        };
-        assert_eq!(additional_params["citations"][0]["type"], "char_location");
-    }
-
-    #[tokio::test]
-    async fn test_streaming_citation_deltas_are_preserved_on_final_text() {
-        let citation = crate::providers::anthropic::completion::Citation::CharLocation {
-            cited_text: "The grass is green.".to_string(),
-            document_index: 0,
-            document_title: Some("Example".to_string()),
-            start_char_index: 0,
-            end_char_index: 20,
-        };
-
-        let raw_stream = stream! {
-            let mut tool_call_state = None;
-            let mut thinking_state = None;
-
-            yield handle_event(
-                &StreamingEvent::ContentBlockStart {
-                    index: 0,
-                    content_block: Content::Text {
-                        text: String::new(),
-                        citations: Vec::new(),
-                        cache_control: None,
-                    },
-                },
-                &mut tool_call_state,
-                &mut thinking_state,
-            )
-            .expect("text block start should produce a raw choice");
-
-            yield handle_event(
-                &StreamingEvent::ContentBlockDelta {
-                    index: 0,
-                    delta: ContentDelta::TextDelta {
-                        text: "the grass is green".to_string(),
-                    },
-                },
-                &mut tool_call_state,
-                &mut thinking_state,
-            )
-            .expect("text delta should produce a raw choice");
-
-            yield handle_event(
-                &StreamingEvent::ContentBlockDelta {
-                    index: 0,
-                    delta: ContentDelta::CitationsDelta {
-                        citation: crate::providers::anthropic::completion::Citation::CharLocation {
-                            cited_text: "The grass is green.".to_string(),
-                            document_index: 0,
-                            document_title: Some("Example".to_string()),
-                            start_char_index: 0,
-                            end_char_index: 20,
-                        },
-                    },
-                },
-                &mut tool_call_state,
-                &mut thinking_state,
-            )
-            .expect("citation delta should produce a raw choice");
-
-            yield Ok(RawStreamingChoice::FinalResponse(StreamingCompletionResponse {
-                usage: PartialUsage::default(),
-            }));
-        };
-
-        let mut stream =
-            crate::streaming::StreamingCompletionResponse::stream(to_stream_result(raw_stream));
-        while stream.next().await.is_some() {}
-
-        let choice_items: Vec<crate::message::AssistantContent> =
-            stream.choice.clone().into_iter().collect();
-        let Some(crate::message::AssistantContent::Text(text)) = choice_items.first() else {
-            panic!("expected accumulated text item");
-        };
-
-        assert_eq!(text.text, "the grass is green");
-        let citations = crate::providers::anthropic::completion::anthropic_citations(text).unwrap();
-        assert_eq!(citations, vec![citation]);
-    }
-
-    #[test]
-    fn test_unknown_content_delta_falls_back() {
-        let json = r#"{"type": "something_new_from_anthropic", "field": "x"}"#;
-        let delta: ContentDelta = serde_json::from_str(json).unwrap();
-        assert!(matches!(delta, ContentDelta::Unknown));
-    }
-}
+mod tests;

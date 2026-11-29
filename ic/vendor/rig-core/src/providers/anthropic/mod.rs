@@ -1,20 +1,37 @@
-//! Anthropic API client and Rig integration
+//! Anthropic provider configuration and Messages-format endpoint wires.
 //!
-//! # Example
 //! ```no_run
-//! use rig_core::{client::CompletionClient, providers::anthropic};
+//! use rig_core::providers::anthropic;
 //!
 //! # fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let client = anthropic::Client::new("YOUR_API_KEY")?;
+//! let provider = anthropic::Anthropic::from_env()?;
 //!
-//! let sonnet = client.completion_model(anthropic::completion::CLAUDE_SONNET_4_6);
+//! let sonnet = provider.completion(anthropic::completion::CLAUDE_SONNET_4_6);
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Pair a wire with a transport in a [`Model`](crate::Model) to send it.
 
-pub mod client;
 pub mod completion;
-pub mod model_listing;
+pub mod extension;
+pub mod modality;
+mod options;
 pub mod streaming;
+pub mod wire;
 
-pub use client::{Client, ClientBuilder};
+/// The provider name Anthropic's own Messages API reports and keys its
+/// typed options by.
+pub const PROVIDER_NAME: &str = "anthropic";
+
+pub use crate::client::anthropic::Anthropic;
+pub use completion::{
+    CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7,
+    CLAUDE_OPUS_4_8, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5,
+    CLAUDE_SONNET_5_5,
+};
+pub use modality::{Models, Verify};
+pub use wire::{
+    ANTHROPIC, AnthropicConfig, Dialect, MaxTokens, Messages, Quirks, ToolInputStreaming,
+    compatible,
+};

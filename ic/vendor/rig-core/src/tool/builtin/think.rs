@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::tool::Tool;
+use crate::tool::PortableTool;
 
 /// Arguments for the Think tool
 #[derive(Deserialize)]
@@ -10,26 +10,17 @@ pub struct ThinkArgs {
     pub thought: String,
 }
 
-/// Error type for the Think tool
+/// Error type for the Think tool.
 #[derive(Debug, thiserror::Error)]
 #[error("Think tool error: {0}")]
 pub struct ThinkError(String);
 
-/// The Think tool allows agents to stop and think in complex tool use situations.
-///
-/// This tool provides a dedicated space for structured thinking during complex tasks,
-/// particularly when processing external information (e.g., tool call results).
-/// It doesn't actually perform any actions or retrieve any information - it just
-/// provides a space for the model to reason through complex problems.
-///
-/// This tool is original derived from the
-///  [Think tool](https://anthropic.com/engineering/claude-think-tool) blog post from Anthropic.
+/// Returns the supplied thought unchanged, without I/O or state mutation.
 #[derive(Deserialize, Serialize)]
 pub struct ThinkTool;
 
-impl Tool for ThinkTool {
+impl PortableTool for ThinkTool {
     const NAME: &'static str = "think";
-
     type Error = ThinkError;
     type Args = ThinkArgs;
     type Output = String;
@@ -55,41 +46,9 @@ impl Tool for ThinkTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        // The think tool doesn't actually do anything except echo back the thought
-        // This is intentional - it's just a space for the model to reason through problems
         Ok(args.thought)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tool::tool_definition;
-
-    #[test]
-    fn test_think_tool_definition() {
-        let tool = ThinkTool;
-        let definition = tool_definition(&tool);
-
-        assert_eq!(definition.name, "think");
-        assert!(
-            definition
-                .description
-                .contains("Use the tool to think about something")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_think_tool_call() {
-        let tool = ThinkTool;
-        let args = ThinkArgs {
-            thought: "I need to verify the user's identity before proceeding".to_string(),
-        };
-
-        let result = tool.call(args).await.unwrap();
-        assert_eq!(
-            result,
-            "I need to verify the user's identity before proceeding"
-        );
-    }
-}
+mod tests;

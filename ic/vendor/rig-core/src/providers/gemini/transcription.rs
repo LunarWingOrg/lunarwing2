@@ -1,226 +1,181 @@
 use std::path::Path;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use mime_guess;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::{
-    http_client::HttpClientExt,
-    providers::gemini::completion::gemini_api_types::{
-        Blob, Content, GenerateContentRequest, GenerationConfig, Part, PartKind, Role,
-    },
-    transcription::{self, TranscriptionError},
-    wasm_compat::{WasmCompatSend, WasmCompatSync},
+use super::completion::usage_of;
+use crate::error::{EncodeError, ProviderError};
+use crate::json_utils::Lenient;
+use crate::operation::Transcription;
+use crate::providers::internal::wire::classify_marker_keyed_frame;
+use crate::transcription;
+use crate::wire::{
+    Body, Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Wire, WireEvent, WireFrame,
 };
-
-use super::{Client, completion::gemini_api_types::GenerateContentResponse};
 
 const TRANSCRIPTION_PREAMBLE: &str =
     "Translate the provided audio exactly. Do not add additional information.";
 
-#[derive(Clone)]
-pub struct TranscriptionModel<T = reqwest::Client> {
-    client: Client<T>,
-    /// Name of the model (e.g.: gemini-1.5-flash)
+/// Encode audio as inline base64 with a transcription system instruction.
+/// Reject invalid generation parameters or JSON serialization failures.
+fn transcription_body(
+    request: transcription::TranscriptionRequest,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut generation_config = match request.additional_params {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(config)) => config,
+        Some(other) => {
+            return Err(EncodeError::request(format!(
+                "Gemini transcription `additional_params` should be an object, got {other}"
+            )));
+        }
+    };
+    // A temperature named on the request outranks one carried inside
+    // `additional_params`.
+    if let Some(temp) = request.temperature {
+        generation_config.insert("temperature".to_owned(), Value::from(temp));
+    }
+    // The request supplies no explicit MIME type, so infer it from the filename.
+    let mime_type = mime_guess::from_path(Path::new(&request.filename))
+        .first()
+        .map_or_else(|| "audio/mpeg".to_string(), |mime| mime.to_string());
+    let data = BASE64_STANDARD.encode(request.data);
+    let body = json!({
+        "contents": [{
+            "parts": [{ "inlineData": { "mimeType": mime_type, "data": data }, "thought": false }],
+            "role": "user",
+        }],
+        "generationConfig": generation_config,
+        "safetySettings": null,
+        "toolConfig": null,
+        "systemInstruction": {
+            "parts": [{ "text": TRANSCRIPTION_PREAMBLE, "thought": false }],
+            "role": "model",
+        },
+    });
+    tracing::trace!(
+        target: "rig::transcription",
+        "Sending completion request to Gemini API {}",
+        serde_json::to_string_pretty(&body)?
+    );
+    Ok(serde_json::to_vec(&body)?)
+}
+
+/// The transcription wire: `POST /v1beta/models/{model}:generateContent`.
+///
+/// Both [`Mode`]s send inline audio in JSON and read a whole response.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Transcriptions {
+    /// The provider this wire speaks to.
+    pub provider: super::GeminiConfig,
+    /// The model transcribing, for example
+    /// [`GEMINI_2_0_FLASH`](super::completion::GEMINI_2_0_FLASH).
     pub model: String,
 }
 
-impl<T> TranscriptionModel<T> {
-    pub fn new(client: Client<T>, model: impl Into<String>) -> Self {
+impl Transcriptions {
+    /// The transcription wire for `model`.
+    pub fn new(provider: super::GeminiConfig, model: impl Into<String>) -> Self {
         Self {
-            client,
+            provider,
             model: model.into(),
         }
     }
 }
 
-impl<T> transcription::TranscriptionModel for TranscriptionModel<T>
-where
-    T: HttpClientExt + WasmCompatSend + WasmCompatSync + Clone + 'static,
-{
-    type Response = GenerateContentResponse;
-    type Client = Client<T>;
+impl Wire for Transcriptions {
+    type Op = Transcription;
+    type Payload = crate::wire::Encoded;
+    type Frame = crate::wire::WireFrame;
+    type Decoder<'id> = TranscriptionsDecoder;
+    type Reassembler = crate::wire::document::Unreassembled;
 
-    fn make(client: &Self::Client, model: impl Into<String>) -> Self {
-        TranscriptionModel::new(client.clone(), model)
+    fn describe(&self) -> Descriptor<'_> {
+        Descriptor::new(super::PROVIDER_NAME).model(self.model.as_str())
     }
 
-    async fn transcription(
+    fn encode(
         &self,
         request: transcription::TranscriptionRequest,
-    ) -> Result<
-        transcription::TranscriptionResponse<Self::Response>,
-        transcription::TranscriptionError,
-    > {
-        // Handle Gemini specific parameters
-        let additional_params = request
-            .additional_params
-            .unwrap_or_else(|| Value::Object(Map::new()));
-        let mut generation_config = serde_json::from_value::<GenerationConfig>(additional_params)?;
+        _mode: Mode,
+    ) -> Result<Encoded, EncodeError> {
+        let body = transcription_body(request)?;
+        let request = http::Request::post(format!(
+            "{}/v1beta/models/{}:generateContent?key={}",
+            self.provider.base_url,
+            self.model,
+            self.provider.api_key.expose()
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::Bytes(body))?;
+        // Gemini reports no transport request-id header.
+        Ok(Encoded::new(request, Framing::Whole))
+    }
 
-        // Set temperature from completion_request or additional_params
-        if let Some(temp) = request.temperature {
-            generation_config.temperature = Some(temp);
-        }
-
-        let system_instruction = Some(Content {
-            parts: vec![TRANSCRIPTION_PREAMBLE.into()],
-            role: Some(Role::Model),
-        });
-
-        let mime_type =
-            if let Some(mime) = mime_guess::from_path(Path::new(&request.filename)).first() {
-                mime.to_string()
-            } else {
-                "audio/mpeg".to_string()
-            };
-
-        let request = GenerateContentRequest {
-            contents: vec![Content {
-                parts: vec![Part {
-                    thought: Some(false),
-                    thought_signature: None,
-                    part: PartKind::InlineData(Blob {
-                        mime_type,
-                        data: BASE64_STANDARD.encode(request.data),
-                    }),
-                    additional_params: None,
-                }],
-                role: Some(Role::User),
-            }],
-            generation_config: Some(generation_config),
-            safety_settings: None,
-            tools: None,
-            tool_config: None,
-            system_instruction,
-            additional_params: None,
-        };
-
-        tracing::trace!(
-            target: "rig::transcription",
-            "Sending completion request to Gemini API {}",
-            serde_json::to_string_pretty(&request)?
-        );
-
-        let body = serde_json::to_vec(&request)?;
-        let req = self
-            .client
-            .post(format!("/v1beta/models/{}:generateContent", self.model))?
-            .body(body)
-            .map_err(|e| TranscriptionError::HttpError(e.into()))?;
-
-        let response = self.client.send::<_, Vec<u8>>(req).await?;
-
-        if response.status().is_success() {
-            let body: GenerateContentResponse =
-                serde_json::from_slice(&response.into_body().await?)?;
-
-            match body.usage_metadata {
-                Some(ref usage) => tracing::info!(target: "rig",
-                "Gemini completion token usage: {}",
-                usage
-                ),
-                None => tracing::info!(target: "rig",
-                    "Gemini completion token usage: n/a",
-                ),
-            }
-
-            tracing::debug!("Received response");
-
-            Ok(transcription::TranscriptionResponse::try_from(body)?)
-        } else {
-            let status = response.status();
-            let body = response.into_body().await?;
-            Err(TranscriptionError::from_http_response(
-                status,
-                String::from_utf8_lossy(&body),
-            ))
-        }
+    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+        TranscriptionsDecoder
     }
 }
 
-impl TryFrom<GenerateContentResponse>
-    for transcription::TranscriptionResponse<GenerateContentResponse>
-{
-    type Error = TranscriptionError;
+/// Decode visible text from the first `generateContent` candidate.
+/// Missing candidates or visible text produce response errors.
+#[derive(Default)]
+pub struct TranscriptionsDecoder;
 
-    fn try_from(response: GenerateContentResponse) -> Result<Self, Self::Error> {
-        let candidate = response.candidates.first().ok_or_else(|| {
-            TranscriptionError::ResponseError("No response candidates in response".into())
-        })?;
+impl<'id> Decoder<'id, Transcription> for TranscriptionsDecoder {
+    type Event = Value;
 
-        let part = candidate
-            .content
-            .as_ref()
-            .and_then(|content| content.parts.first());
+    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
+        classify_marker_keyed_frame(
+            &frame.as_str(),
+            &["candidates", "promptFeedback", "usageMetadata"],
+        )
+    }
 
-        let text = match part {
-            Some(Part {
-                part: PartKind::Text(text),
-                ..
-            }) => text,
-            None => {
-                return Err(TranscriptionError::ResponseError(
-                    "Response content contains no text".to_string(),
-                ));
-            }
-            _ => {
-                return Err(TranscriptionError::ResponseError(
-                    "Response content was not text".to_string(),
-                ));
-            }
-        };
+    fn decode(
+        &mut self,
+        event: Self::Event,
+        out: Out<'id, Transcription>,
+    ) -> Result<Flow, ProviderError> {
+        Ok(out.end(transcript_of(&event)?))
+    }
+}
 
-        Ok(transcription::TranscriptionResponse {
-            text: text.to_string(),
-            response,
-        })
+/// The first candidate's visible text parts, those not marked `thought`, as
+/// a transcript of `reply`. Errors when there is no candidate or no visible
+/// text part.
+pub fn transcript_of(reply: &Value) -> Result<transcription::TranscriptionResponse, ProviderError> {
+    let candidate = reply
+        .arr("candidates")
+        .first()
+        .ok_or_else(|| ProviderError::Response("No response candidates in response".into()))?;
+    let parts: Vec<&str> = candidate
+        .get("content")
+        .map(|content| content.arr("parts"))
+        .unwrap_or_default()
+        .iter()
+        .filter(|part| part.bool("thought") != Some(true))
+        .filter_map(|part| part.str("text"))
+        .collect();
+    if parts.is_empty() {
+        return Err(ProviderError::Response(
+            "Response content contains no text".to_string(),
+        ));
+    }
+    Ok(transcription::TranscriptionResponse {
+        model: reply.str("modelVersion").map(str::to_owned),
+        response_id: Some(reply.str("responseId").unwrap_or_default().to_owned()),
+        usage: reply.get("usageMetadata").map(usage_of).unwrap_or_default(),
+        ..transcription::TranscriptionResponse::new(parts.concat())
+    })
+}
+
+impl super::GeminiConfig {
+    /// The audio transcription wire.
+    pub(crate) fn transcription(&self, model: impl Into<String>) -> Transcriptions {
+        Transcriptions::new(self.clone(), model)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::client::transcription::TranscriptionClient;
-    use crate::providers::gemini::Client;
-    use crate::providers::gemini::completion::GEMINI_2_0_FLASH;
-    use crate::test_utils::RecordingHttpClient;
-    use crate::transcription::TranscriptionModel as _;
-
-    fn transcription_request() -> transcription::TranscriptionRequest {
-        transcription::TranscriptionRequest {
-            data: b"audio bytes".to_vec(),
-            filename: "audio.mp3".to_string(),
-            language: None,
-            prompt: None,
-            temperature: None,
-            additional_params: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn transcription_non_success_preserves_status_and_body() {
-        let body = r#"{"error":{"code":503,"message":"boom","status":"UNAVAILABLE"}}"#;
-        let http_client =
-            RecordingHttpClient::with_error_response(http::StatusCode::SERVICE_UNAVAILABLE, body);
-        let client = Client::builder()
-            .api_key("test-key")
-            .http_client(http_client)
-            .build()
-            .expect("build client");
-        let model = client.transcription_model(GEMINI_2_0_FLASH);
-
-        let error = model
-            .transcription(transcription_request())
-            .await
-            .err()
-            .expect("should fail with non-success status");
-
-        assert!(matches!(error, TranscriptionError::HttpError(_)));
-        assert_eq!(
-            error.provider_response_status(),
-            Some(http::StatusCode::SERVICE_UNAVAILABLE)
-        );
-        assert_eq!(error.provider_response_body(), Some(body));
-    }
-}
+mod tests;

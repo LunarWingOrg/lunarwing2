@@ -9,183 +9,110 @@
         clippy::unreachable
     )
 )]
-//! Rig is a Rust library for building LLM-powered applications that focuses on ergonomics and modularity.
+//! Provider-agnostic model, message, tool, memory, and vector-store contracts.
+//! Provider configurations build endpoint wires, and a [`Model`] binds a
+//! wire to a [`driver::Transport`]; a [`DynModel`] is a model erased to
+//! its operation, for consumers that store one. Companion crates supply
+//! transports, agent runtimes, and external storage integrations.
 //!
-//! # Table of contents
-//! - [High-level features](#high-level-features)
-//! - [Simple Example](#simple-example)
-//! - [Core Concepts](#core-concepts)
-//! - [Integrations](#integrations)
+//! ```no_run
+//! use rig_core::DynModel;
+//! use rig_core::completion::{CompletionRequest, CompletionResponse};
+//! use rig_core::error::ProviderError;
+//! use rig_core::operation::Completion;
 //!
-//! # High-level features
-//! - Full support for LLM completion and embedding workflows
-//! - Simple but powerful common abstractions over LLM providers (e.g. OpenAI, Cohere) and vector stores (e.g. MongoDB, in-memory)
-//! - Integrate LLMs in your app with minimal boilerplate
-//!
-//! # Simple example
-//! ```ignore
-//! use rig_core::{
-//!     client::{CompletionClient, ProviderClient},
-//!     completion::Prompt,
-//!     providers::openai,
-//! };
-//!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Create OpenAI client and agent.
-//!     // This requires the `OPENAI_API_KEY` environment variable to be set.
-//!     let openai_client = openai::Client::from_env()?;
-//!
-//!     let agent = openai_client.agent(openai::GPT_5_2).build();
-//!
-//!     // Prompt the model and print its response
-//!     let response = agent
-//!         .prompt("Who are you?")
-//!         .await?;
-//!
-//!     println!("{response}");
-//!
-//!     Ok(())
+//! async fn ask(model: &DynModel<Completion>) -> Result<CompletionResponse, ProviderError> {
+//!     let request = CompletionRequest::new("Who are you?");
+//!     model.call(request).await
 //! }
 //! ```
-//! Note: using `#[tokio::main]` requires you enable tokio's `macros` and `rt-multi-thread` features
-//! or just `full` to enable all features (`cargo add tokio --features macros,rt-multi-thread`).
-//!
-//! # Core concepts
-//! ## Completion and embedding models
-//! Rig provides a consistent API for working with LLMs and embeddings. Specifically,
-//! each provider (e.g. OpenAI, Cohere) has a `Client` struct that can be used to initialize completion
-//! and embedding models. These models implement the [CompletionModel](crate::completion::CompletionModel)
-//! and [EmbeddingModel](crate::embeddings::EmbeddingModel) traits respectively, which provide a common,
-//! low-level interface for creating completion and embedding requests and executing them.
-//!
-//! ## Agents
-//! Rig also provides high-level abstractions over LLMs in the form of the [Agent](crate::agent::Agent) type.
-//!
-//! The [Agent](crate::agent::Agent) type can be used to create anything from simple agents that use vanilla models to full blown
-//! RAG systems that can be used to answer questions using a knowledge base.
-//!
-//! ## Vector stores and indexes
-//! Rig provides a common interface for working with vector stores and indexes. Specifically, the library
-//! provides the [VectorStoreIndex](crate::vector_store::VectorStoreIndex)
-//! trait, which can be implemented to define vector stores and indices respectively.
-//! Those can then be used as the knowledge base for a RAG enabled [Agent](crate::agent::Agent), or
-//! as a source of context documents in a custom architecture that use multiple LLMs or agents.
-//!
-//! ## Conversation memory
-//! Rig can transparently load and persist per-conversation history through the
-//! [ConversationMemory](crate::memory::ConversationMemory) trait. Attach a backend
-//! with [`AgentBuilder::memory`](crate::agent::AgentBuilder::memory) and identify the
-//! conversation per-request via
-//! [`PromptRequest::conversation`](crate::agent::prompt_request::PromptRequest::conversation).
-//! The default in-process backend
-//! [InMemoryConversationMemory](crate::memory::InMemoryConversationMemory) is suitable
-//! for tests and single-process agents; reusable history-shaping policies (sliding
-//! window, token budget) live in the [`rig-memory`](https://crates.io/crates/rig-memory)
-//! companion crate. See [`examples/agent_with_memory.rs`](https://github.com/0xPlaygrounds/rig/blob/main/examples/agent_with_memory.rs)
-//! for a runnable end-to-end example.
-//!
-//! # Integrations
-//! ## Model Providers
-//! Rig natively supports the following completion and embedding model provider integrations:
-//! - Anthropic
-//! - Azure OpenAI
-//! - ChatGPT and GitHub Copilot auth-backed clients
-//! - Cohere
-//! - DeepSeek
-//! - Gemini
-//! - Groq
-//! - Hugging Face
-//! - Hyperbolic
-//! - Llamafile
-//! - MiniMax
-//! - Mira
-//! - Mistral
-//! - Moonshot
-//! - Ollama
-//! - OpenAI
-//! - OpenRouter
-//! - Perplexity
-//! - Together
-//! - Voyage AI
-//! - xAI
-//! - Xiaomi MiMo
-//! - Z.ai
-//!
-//! You can also implement your own model provider integration by defining types that
-//! implement the [CompletionModel](crate::completion::CompletionModel) and [EmbeddingModel](crate::embeddings::EmbeddingModel) traits.
-//!
-//! Vector stores are available as separate companion-crates:
-//!
-//! - MongoDB: [`rig-mongodb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-mongodb)
-//! - LanceDB: [`rig-lancedb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-lancedb)
-//! - Neo4j: [`rig-neo4j`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-neo4j)
-//! - Qdrant: [`rig-qdrant`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-qdrant)
-//! - SQLite: [`rig-sqlite`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-sqlite)
-//! - SurrealDB: [`rig-surrealdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-surrealdb)
-//! - Milvus: [`rig-milvus`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-milvus)
-//! - ScyllaDB: [`rig-scylladb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-scylladb)
-//! - AWS S3Vectors: [`rig-s3vectors`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-s3vectors)
-//! - HelixDB: [`rig-helixdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-helixdb)
-//! - Cloudflare Vectorize: [`rig-vectorize`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vectorize)
-//!
-//! You can also implement your own vector store integration by defining types that
-//! implement the [VectorStoreIndex](crate::vector_store::VectorStoreIndex) trait.
-//!
-//! The following providers are available as separate companion-crates:
-//!
-//! - AWS Bedrock: [`rig-bedrock`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-bedrock)
-//! - Fastembed: [`rig-fastembed`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-fastembed)
-//! - Google Gemini gRPC: [`rig-gemini-grpc`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-gemini-grpc)
-//! - Google Vertex AI: [`rig-vertexai`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vertexai)
-//!
 
 extern crate self as rig;
 
-pub mod agent;
 #[cfg(feature = "audio")]
 #[cfg_attr(docsrs, doc(cfg(feature = "audio")))]
 pub mod audio_generation;
+pub mod catalog;
 pub mod client;
 pub mod completion;
+pub mod driver;
+pub mod effect;
 pub mod embeddings;
-pub mod extractor;
-pub mod http_client;
+pub mod error;
+pub use rig_http::http_client;
 pub mod id;
 #[cfg(feature = "image")]
 #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
 pub mod image_generation;
-pub mod integrations;
-pub(crate) mod json_utils;
+/// Internal JSON helpers shared with sibling runtime crates (e.g. `rig-agent`).
+/// Not part of rig-core's stable public API.
+#[doc(hidden)]
+pub mod json_utils;
 pub mod loaders;
 pub mod markers;
 pub mod memory;
 pub mod model;
-pub mod one_or_many;
+pub mod observe;
+pub mod operation;
 pub mod prelude;
 pub(crate) mod provider_response;
 pub mod providers;
 pub mod rerank;
+pub mod serve;
 
 pub mod streaming;
+pub mod structured_output;
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-utils")))]
 pub mod test_utils;
 pub mod tool;
+pub mod transcript;
 pub mod transcription;
 pub mod vector_store;
-pub mod wasm_compat;
+pub use rig_http::wasm_compat;
+pub mod wire;
+#[cfg(feature = "websocket")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+pub use rig_http::ws_client;
 
-// Re-export commonly used types and traits
 pub use completion::message;
+pub use driver::{DynModel, Model};
 pub use embeddings::Embed;
-pub use extractor::ExtractionResponse;
-pub use one_or_many::{EmptyListError, OneOrMany};
+pub use error::{ErrorKind, ErrorReport, ProviderError};
 pub use provider_response::ProviderResponseError;
+// `schemars`, `serde`, and `serde_json` are re-exported so macro-generated
+// code (and downstream crates) can resolve them through Rig instead of
+// requiring a direct dependency on each.
 pub use schemars;
+pub use serde;
+pub use serde_json;
 
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
-pub use rig_derive::{Embed, rig_tool as tool_macro};
+pub use rig_derive::ContextValue;
+#[cfg(feature = "derive")]
+#[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+pub use rig_derive::Embed;
+
+#[cfg(feature = "derive")]
+#[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+pub use rig_derive::rig_tool;
 
 pub mod telemetry;
+
+// Native runtime values must retain their thread-safety bounds.
+#[cfg(not(target_family = "wasm"))]
+const _: fn() = || {
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+    fn assert_send_static<T: Send + 'static>() {}
+    assert_send_sync_static::<tool::ManagedToolToken>();
+    assert_send_sync_static::<streaming::StreamEvent>();
+    // The serializable identity a typed view is resolved from.
+    assert_send_sync_static::<completion::ModelRef>();
+    assert_send_sync_static::<tool::DynamicTool>();
+    // One erased transport, shared by every provider a host binds.
+    assert_send_sync_static::<http_client::DynHttpClient>();
+    // A live stream is owned by one poller: `Send` so it can move to a worker,
+    // not `Sync`.
+    assert_send_static::<streaming::CompletionStream>();
+};

@@ -1,12 +1,18 @@
-//! Types for constructing vector search queries.
+//! Vector-search requests and composable metadata filters.
 //!
-//! - [`VectorSearchRequest`]: Query parameters (text, result count, threshold, filters).
-//! - [`SearchFilter`]: Trait for backend-agnostic filter expressions.
-//! - [`Filter`]: Canonical, serializable filter representation.
+//! ```
+//! use rig_core::vector_store::request::{VectorSearchRequest, Filter, SearchFilter};
+//!
+//! let request: VectorSearchRequest = VectorSearchRequest::builder()
+//!     .query("guide").samples(5)
+//!     .filter(Filter::eq("category", serde_json::json!("manual"))).build();
+//! assert_eq!(request.samples(), 5);
+//! ```
+
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::VectorStoreError;
 use crate::markers::{Missing, Provided};
 
 /// A vector search request for querying a [`super::VectorStoreIndex`].
@@ -21,8 +27,6 @@ pub struct VectorSearchRequest<F = Filter<serde_json::Value>> {
     samples: u64,
     /// Minimum similarity score for results.
     threshold: Option<f64>,
-    /// Backend-specific parameters as a JSON object.
-    additional_params: Option<serde_json::Value>,
     /// Filter expression to narrow results by metadata.
     filter: Option<F>,
 }
@@ -49,8 +53,8 @@ impl<Filter> VectorSearchRequest<Filter> {
     }
 
     /// Returns a reference to the optional filter expression.
-    pub fn filter(&self) -> &Option<Filter> {
-        &self.filter
+    pub fn filter(&self) -> Option<&Filter> {
+        self.filter.as_ref()
     }
 
     /// Transforms the filter type using the provided function.
@@ -65,7 +69,6 @@ impl<Filter> VectorSearchRequest<Filter> {
             query: self.query,
             samples: self.samples,
             threshold: self.threshold,
-            additional_params: self.additional_params,
             filter: self.filter.map(f),
         }
     }
@@ -83,7 +86,6 @@ impl<Filter> VectorSearchRequest<Filter> {
             query: self.query,
             samples: self.samples,
             threshold: self.threshold,
-            additional_params: self.additional_params,
             filter,
         })
     }
@@ -124,6 +126,233 @@ pub trait SearchFilter {
     fn or(self, rhs: Self) -> Self;
 }
 
+/// A rendered SQL-style condition together with its positional bind parameters.
+///
+/// Parameters retain left-to-right placeholder order. Keys, operators, and
+/// placeholders are interpolated verbatim; callers must validate or quote them
+/// for the target backend. Only values are separated as bind parameters. The
+/// condition records where each placeholder token sits, so
+/// [`SqlCondition::render_placeholders`] rewrites placeholders without touching
+/// spliced text that happens to contain the same characters.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SqlCondition<P> {
+    condition: String,
+    params: Vec<P>,
+    #[serde(default)]
+    placeholders: Vec<Range<usize>>,
+}
+
+/// Hand-written so that `P` needs no [`Default`] of its own: a parameterless
+/// empty condition is meaningful for every parameter type.
+impl<P> Default for SqlCondition<P> {
+    fn default() -> Self {
+        Self::raw(String::new())
+    }
+}
+
+impl<P> SqlCondition<P> {
+    /// Renders `<key> <op> <placeholder>` bound to a single parameter, e.g.
+    /// `price >= $`.
+    pub fn binary(key: impl AsRef<str>, op: &str, placeholder: &str, value: P) -> Self {
+        let mut this = Self::raw(format!("{} {op} ", key.as_ref()));
+        this.push_placeholder(placeholder);
+        this.params.push(value);
+        this
+    }
+
+    /// Renders `<key> <op> (<placeholder>, ...)` with one placeholder per value,
+    /// e.g. `id IN (?, ?)`.
+    pub fn list(key: impl AsRef<str>, op: &str, placeholder: &str, values: Vec<P>) -> Self {
+        let mut this = Self::raw(format!("{} {op} (", key.as_ref()));
+        for i in 0..values.len() {
+            if i > 0 {
+                this.condition.push_str(", ");
+            }
+            this.push_placeholder(placeholder);
+        }
+        this.condition.push(')');
+        this.params = values;
+        this
+    }
+
+    /// Renders `<key> >= <placeholder> AND <key> <= <placeholder>` bound to
+    /// `lo` then `hi`, e.g. `price >= ? AND price <= ?`.
+    pub fn range(key: impl AsRef<str>, placeholder: &str, lo: P, hi: P) -> Self {
+        let key = key.as_ref();
+        let mut this = Self::raw(format!("{key} >= "));
+        this.push_placeholder(placeholder);
+        this.condition.push_str(&format!(" AND {key} <= "));
+        this.push_placeholder(placeholder);
+        this.params = vec![lo, hi];
+        this
+    }
+
+    /// Renders `<key> between <placeholder> and <placeholder>` bound to `lo`
+    /// then `hi`, e.g. `price between ? and ?`.
+    pub fn between(key: impl AsRef<str>, placeholder: &str, lo: P, hi: P) -> Self {
+        let mut this = Self::raw(format!("{} between ", key.as_ref()));
+        this.push_placeholder(placeholder);
+        this.condition.push_str(" and ");
+        this.push_placeholder(placeholder);
+        this.params = vec![lo, hi];
+        this
+    }
+
+    /// Wraps an already-rendered, parameterless condition such as `id is null`.
+    /// The text holds no placeholders, whatever characters it contains.
+    pub fn raw(condition: impl Into<String>) -> Self {
+        Self {
+            condition: condition.into(),
+            params: Vec::new(),
+            placeholders: Vec::new(),
+        }
+    }
+
+    /// Conjoins two conditions as `(lhs) AND (rhs)`, concatenating their parameters.
+    pub fn and(self, rhs: Self) -> Self {
+        self.combine("AND", rhs)
+    }
+
+    /// Disjoins two conditions as `(lhs) OR (rhs)`, concatenating their parameters.
+    pub fn or(self, rhs: Self) -> Self {
+        self.combine("OR", rhs)
+    }
+
+    /// Negates the condition as `NOT (condition)`, keeping its parameters.
+    pub fn not(self) -> Self {
+        let mut this = Self::raw("NOT (");
+        this.append(self);
+        this.condition.push(')');
+        this
+    }
+
+    fn combine(self, joiner: &str, rhs: Self) -> Self {
+        let mut this = Self::raw("(");
+        this.append(self);
+        this.condition.push_str(&format!(") {joiner} ("));
+        this.append(rhs);
+        this.condition.push(')');
+        this
+    }
+
+    fn push_placeholder(&mut self, placeholder: &str) {
+        let start = self.condition.len();
+        self.condition.push_str(placeholder);
+        self.placeholders.push(start..self.condition.len());
+    }
+
+    fn append(&mut self, other: Self) {
+        let offset = self.condition.len();
+        self.condition.push_str(&other.condition);
+        self.params.extend(other.params);
+        self.placeholders.extend(
+            other
+                .placeholders
+                .into_iter()
+                .map(|range| range.start + offset..range.end + offset),
+        );
+    }
+
+    /// The rendered condition, with placeholders as the caller supplied them.
+    pub fn condition(&self) -> &str {
+        &self.condition
+    }
+
+    /// The bind parameters, in placeholder order.
+    pub fn params(&self) -> &[P] {
+        &self.params
+    }
+
+    /// Returns the condition with the placeholder for parameter `i` (zero-based,
+    /// in [`SqlCondition::params`] order) replaced by `placeholder(i)`, e.g.
+    /// `|i| format!("${}", i + 1)` for Postgres. Only tokens emitted by the
+    /// constructors are replaced; keys and [`SqlCondition::raw`] text are
+    /// copied verbatim.
+    pub fn render_placeholders<D: std::fmt::Display>(
+        &self,
+        mut placeholder: impl FnMut(usize) -> D,
+    ) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(self.condition.len() + 2 * self.placeholders.len());
+        let mut copied = 0;
+        for (i, range) in self.placeholders.iter().enumerate() {
+            // Ranges only come from the constructors or deserialization; skip
+            // any that do not fit the text rather than panic.
+            let (Some(before), Some(_)) = (
+                self.condition.get(copied..range.start),
+                self.condition.get(range.clone()),
+            ) else {
+                continue;
+            };
+            out.push_str(before);
+            let _ = write!(out, "{}", placeholder(i));
+            copied = range.end;
+        }
+        out.push_str(self.condition.get(copied..).unwrap_or_default());
+        out
+    }
+
+    /// Consumes the condition, returning the rendered text and its parameters.
+    pub fn into_parts(self) -> (String, Vec<P>) {
+        (self.condition, self.params)
+    }
+}
+
+/// Converts the canonical JSON-valued [`Filter`] used by type-erased vector
+/// searches into a backend's native filter representation.
+///
+/// JSON-valued [`SearchFilter`] implementations receive this automatically.
+/// Backends with native value types implement the conversion once here rather
+/// than hand-writing both the bus's `RetrieveAdapter`
+/// methods.
+pub trait DynamicSearchFilter: SearchFilter + Sized {
+    /// Converts a canonical dynamic filter into this backend's filter type.
+    fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError>;
+
+    /// Normalizes a document returned through the type-erased search surface.
+    ///
+    /// The default retains documents unchanged. The JSON-valued blanket
+    /// implementation recursively removes arrays longer than 400 elements;
+    /// a removed root array becomes null.
+    fn normalize_dynamic_document(document: serde_json::Value) -> serde_json::Value {
+        document
+    }
+}
+
+impl<F> DynamicSearchFilter for F
+where
+    F: SearchFilter<Value = serde_json::Value>,
+{
+    fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
+        Ok(filter.interpret())
+    }
+
+    fn normalize_dynamic_document(document: serde_json::Value) -> serde_json::Value {
+        prune_document(document).unwrap_or_default()
+    }
+}
+
+fn prune_document(document: serde_json::Value) -> Option<serde_json::Value> {
+    match document {
+        serde_json::Value::Object(mut map) => {
+            let new_map = map
+                .iter_mut()
+                .filter_map(|(key, value)| {
+                    prune_document(value.take()).map(|value| (key.clone(), value))
+                })
+                .collect::<serde_json::Map<_, _>>();
+
+            Some(serde_json::Value::Object(new_map))
+        }
+        serde_json::Value::Array(vec) if vec.len() > 400 => None,
+        serde_json::Value::Array(vec) => Some(serde_json::Value::Array(
+            vec.into_iter().filter_map(prune_document).collect(),
+        )),
+        value => Some(value),
+    }
+}
+
 /// Canonical, serializable filter representation.
 ///
 /// Use for serialization, runtime inspection, or translating between backends via
@@ -143,7 +372,7 @@ where
 
 impl<V> SearchFilter for Filter<V>
 where
-    V: std::fmt::Debug + Clone + Serialize + for<'de> Deserialize<'de>,
+    V: std::fmt::Debug + Clone + Serialize + serde::de::DeserializeOwned,
 {
     type Value = V;
 
@@ -182,23 +411,44 @@ where
     where
         F: SearchFilter<Value = V>,
     {
-        match self {
-            Self::Eq(key, val) => F::eq(key, val),
-            Self::Gt(key, val) => F::gt(key, val),
-            Self::Lt(key, val) => F::lt(key, val),
-            Self::And(lhs, rhs) => F::and(lhs.interpret(), rhs.interpret()),
-            Self::Or(lhs, rhs) => F::or(lhs.interpret(), rhs.interpret()),
+        self.interpret_with(|v| v)
+    }
+
+    /// Converts this filter into a backend-specific filter type, converting
+    /// each leaf value with `conv`.
+    pub fn interpret_with<F, W>(self, conv: impl Fn(V) -> W + Copy) -> F
+    where
+        F: SearchFilter<Value = W>,
+    {
+        match self.try_interpret(|v| Ok::<W, std::convert::Infallible>(conv(v))) {
+            Ok(filter) => filter,
+            Err(never) => match never {},
         }
+    }
+
+    /// Converts this filter into a backend-specific filter type, converting
+    /// each leaf value with `conv`. Fails on the first value that fails to convert.
+    pub fn try_interpret<F, W, E>(self, conv: impl Fn(V) -> Result<W, E> + Copy) -> Result<F, E>
+    where
+        F: SearchFilter<Value = W>,
+    {
+        Ok(match self {
+            Self::Eq(key, val) => F::eq(key, conv(val)?),
+            Self::Gt(key, val) => F::gt(key, conv(val)?),
+            Self::Lt(key, val) => F::lt(key, conv(val)?),
+            Self::And(lhs, rhs) => F::and(lhs.try_interpret(conv)?, rhs.try_interpret(conv)?),
+            Self::Or(lhs, rhs) => F::or(lhs.try_interpret(conv)?, rhs.try_interpret(conv)?),
+        })
     }
 }
 
 impl Filter<serde_json::Value> {
     /// Tests whether a JSON document satisfies this filter.
     ///
-    /// Leaf filters (`Eq`/`Gt`/`Lt`) look their key up in `value` (expected to be
-    /// a JSON object) and compare the resulting field against the filter operand.
-    /// A missing field, or an operand that is not order-comparable with the field,
-    /// never satisfies the leaf. `And`/`Or` combine leaf results.
+    /// Looks up top-level object fields. Missing fields fail all leaves.
+    /// Equality accepts numeric comparison or structural JSON equality; ordering
+    /// compares only number, string, boolean, or null pairs of the same kind.
+    /// `And` and `Or` short-circuit.
     pub fn satisfies(&self, value: &serde_json::Value) -> bool {
         use Filter::*;
         use serde_json::{Value, Value::*};
@@ -206,9 +456,8 @@ impl Filter<serde_json::Value> {
 
         fn compare_pair(l: &Value, r: &Value) -> Option<Ordering> {
             match (l, r) {
-                // Compare integers exactly; fall back to f64 only for floats or
-                // mixed int/float operands. Trying `as_f64` first (as the old
-                // code did) would lose precision for integers beyond 2^53.
+                // Prefer shared integer representations to avoid losing precision
+                // beyond 2^53; other numeric pairs fall back to f64.
                 (Number(l), Number(r)) => {
                     if let (Some(l), Some(r)) = (l.as_i64(), r.as_i64()) {
                         Some(l.cmp(&r))
@@ -254,7 +503,6 @@ pub struct VectorSearchRequestBuilder<F = Filter<serde_json::Value>, Q = Missing
     query: Q,
     samples: S,
     threshold: Option<f64>,
-    additional_params: Option<serde_json::Value>,
     filter: Option<F>,
 }
 
@@ -264,7 +512,6 @@ impl<F> Default for VectorSearchRequestBuilder<F, Missing, Missing> {
             query: Missing,
             samples: Missing,
             threshold: None,
-            additional_params: None,
             filter: None,
         }
     }
@@ -283,7 +530,6 @@ where
             query: Provided(query.into()),
             samples: self.samples,
             threshold: self.threshold,
-            additional_params: self.additional_params,
             filter: self.filter,
         }
     }
@@ -294,7 +540,6 @@ where
             query: self.query,
             samples: Provided(samples),
             threshold: self.threshold,
-            additional_params: self.additional_params,
             filter: self.filter,
         }
     }
@@ -305,15 +550,6 @@ where
         self
     }
 
-    /// Sets backend-specific parameters.
-    pub fn additional_params(
-        mut self,
-        params: serde_json::Value,
-    ) -> Result<Self, VectorStoreError> {
-        self.additional_params = Some(params);
-        Ok(self)
-    }
-
     /// Sets a filter expression.
     pub fn filter(mut self, filter: F) -> Self {
         self.filter = Some(filter);
@@ -321,80 +557,17 @@ where
     }
 }
 
-/// Only implement `build()` when both `query` and `samples` have been provided.
 impl<F> VectorSearchRequestBuilder<F, Provided<String>, Provided<u64>> {
-    /// Builds the request
+    /// Builds without validating query emptiness, sample count, or threshold.
     pub fn build(self) -> VectorSearchRequest<F> {
         VectorSearchRequest {
             query: self.query.0,
             samples: self.samples.0,
             threshold: self.threshold,
-            additional_params: self.additional_params,
             filter: self.filter,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Filter, SearchFilter};
-    use serde_json::json;
-
-    type F = Filter<serde_json::Value>;
-
-    #[test]
-    fn eq_matches_field_within_multi_field_document() {
-        let doc = json!({ "category": "fruit", "text": "banana" });
-        assert!(F::eq("category", json!("fruit")).satisfies(&doc));
-        assert!(!F::eq("category", json!("veg")).satisfies(&doc));
-        // A field that does not exist never matches.
-        assert!(!F::eq("missing", json!("fruit")).satisfies(&doc));
-    }
-
-    #[test]
-    fn gt_and_lt_compare_the_named_field() {
-        let doc = json!({ "price": 10, "text": "banana" });
-        assert!(F::gt("price", json!(5)).satisfies(&doc));
-        assert!(!F::gt("price", json!(10)).satisfies(&doc));
-        assert!(F::lt("price", json!(20)).satisfies(&doc));
-        assert!(!F::lt("price", json!(10)).satisfies(&doc));
-        // Missing / non-comparable fields never satisfy an ordering filter.
-        assert!(!F::gt("missing", json!(1)).satisfies(&doc));
-        assert!(!F::gt("text", json!(1)).satisfies(&doc));
-    }
-
-    #[test]
-    fn eq_matches_integer_and_float_representations() {
-        // A field stored as a float still matches an integer operand and vice
-        // versa, consistent with Gt/Lt numeric coercion.
-        assert!(F::eq("score", json!(5)).satisfies(&json!({ "score": 5.0 })));
-        assert!(F::eq("score", json!(5.0)).satisfies(&json!({ "score": 5 })));
-        assert!(!F::eq("score", json!(6)).satisfies(&json!({ "score": 5.0 })));
-        // Non-numeric fields still use structural equality.
-        assert!(F::eq("tag", json!("a")).satisfies(&json!({ "tag": "a" })));
-        assert!(F::eq("tags", json!(["a", "b"])).satisfies(&json!({ "tags": ["a", "b"] })));
-        assert!(!F::eq("tags", json!(["a"])).satisfies(&json!({ "tags": ["a", "b"] })));
-    }
-
-    #[test]
-    fn ordering_compares_large_integers_exactly() {
-        // Integers beyond 2^53 must not collapse to the same f64.
-        let doc = json!({ "id": 9007199254740993_u64 }); // 2^53 + 1
-        assert!(F::gt("id", json!(9007199254740992_u64)).satisfies(&doc)); // > 2^53
-        assert!(!F::gt("id", json!(9007199254740993_u64)).satisfies(&doc));
-        assert!(F::lt("id", json!(9007199254740994_u64)).satisfies(&doc));
-    }
-
-    #[test]
-    fn and_or_combine_leaf_filters() {
-        let doc = json!({ "category": "fruit", "price": 10 });
-        let both = F::eq("category", json!("fruit")).and(F::gt("price", json!(5)));
-        assert!(both.satisfies(&doc));
-
-        let missing_branch = F::eq("category", json!("fruit")).and(F::gt("price", json!(50)));
-        assert!(!missing_branch.satisfies(&doc));
-
-        let either = F::eq("category", json!("veg")).or(F::lt("price", json!(50)));
-        assert!(either.satisfies(&doc));
-    }
-}
+mod tests;

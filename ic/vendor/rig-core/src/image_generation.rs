@@ -1,71 +1,76 @@
-//! Everything related to core image generation abstractions in Rig.
-//! Rig allows calling a number of different providers (that support image generation) using the [ImageGenerationModel] trait.
-use crate::markers::{Missing, Provided};
-use crate::{http_client, provider_response};
+//! Image-generation requests, normalized responses, and model interfaces.
+//!
+//! ```no_run
+//! use rig_core::DynModel;
+//! use rig_core::image_generation::ImageGenerationRequestBuilder;
+//! use rig_core::operation::ImageGeneration;
+//!
+//! # async fn example(model: DynModel<ImageGeneration>) -> Result<(), Box<dyn std::error::Error>> {
+//! let request = ImageGenerationRequestBuilder::new("A mountain lake")
+//!     .width(1024)
+//!     .height(1024)
+//!     .build();
+//! let response = model.call(request).await?;
+//! # let _ = response;
+//! # Ok(())
+//! # }
+//! ```
+use crate::completion::Usage;
+use crate::error::ProviderError;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thiserror::Error;
 
-/// Errors returned by image generation models.
-///
-/// Inspect provider failures with [`Self::provider_response_body`],
-/// [`Self::provider_response_json`], and [`Self::provider_response_status`].
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum ImageGenerationError {
-    /// Http error (e.g.: connection error, timeout, etc.)
-    #[error("HttpError: {0}")]
-    HttpError(#[from] http_client::Error),
-
-    /// Json error (e.g.: serialization, deserialization)
-    #[error("JsonError: {0}")]
-    JsonError(#[from] serde_json::Error),
-
-    /// Error building the image generation request
-    #[error("RequestError: {0}")]
-    RequestError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
-
-    /// Error parsing the image generation response
-    #[error("ResponseError: {0}")]
-    ResponseError(String),
-
-    /// Error returned by the image generation model provider
-    #[error("ProviderError: {0}")]
-    ProviderError(String),
-
-    /// Raw error response preserved from the image generation model provider
-    #[error("ProviderResponseError: {0}")]
-    ProviderResponse(provider_response::ProviderResponseError),
-}
-
-crate::provider_response::impl_provider_response_helpers!(ImageGenerationError);
-
-/// A unified response for a model image generation, returning both the image and the raw response.
-#[derive(Debug)]
-pub struct ImageGenerationResponse<T> {
+/// Generated image bytes and normalized provider metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenerationResponse {
+    /// The generated image, decoded to bytes.
     pub image: Vec<u8>,
-    pub response: T,
+    /// Usage as the provider reported it; every counter is `None` when the
+    /// provider reported none (see [`Usage`]).
+    #[serde(default)]
+    pub usage: Usage,
+    /// Stable descriptor name of the provider that produced this response,
+    /// for example `"openai"`. Always populated.
+    pub provider: String,
+    /// Provider-reported model identifier, when the wire response named one.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Provider-assigned response-scoped identifier, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+    /// Transport request ID from HTTP headers, or `None` when unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_request_id: Option<String>,
+    /// Provider response metadata. May be null for byte-only responses or
+    /// responses constructed without metadata; image bytes remain in [`Self::image`].
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub raw: serde_json::Value,
 }
 
-pub trait ImageGenerationModel: Clone + Send + Sync {
-    type Response: Send + Sync;
-
-    type Client;
-
-    fn make(client: &Self::Client, model: impl Into<String>) -> Self;
-
-    fn image_generation(
-        &self,
-        request: ImageGenerationRequest,
-    ) -> impl std::future::Future<
-        Output = Result<ImageGenerationResponse<Self::Response>, ImageGenerationError>,
-    > + Send;
-
-    fn image_generation_request(&self) -> ImageGenerationRequestBuilder<Self, Missing> {
-        ImageGenerationRequestBuilder::new(self.clone())
+impl ImageGenerationResponse {
+    /// A response carrying `image`. The driver writes the provider, the
+    /// transport request id and the reply document; decoders set what the
+    /// provider reported.
+    pub fn new(image: Vec<u8>) -> Self {
+        Self {
+            image,
+            usage: Usage::default(),
+            provider: String::new(),
+            model: None,
+            response_id: None,
+            provider_request_id: None,
+            raw: serde_json::Value::Null,
+        }
     }
 }
-/// An image generation request.
-#[non_exhaustive]
+
+/// Normalizes provider image payloads. The driver writes the provider, request
+/// id and `raw` afterwards.
+pub trait NormalizeImageGenerationResponse {
+    /// Normalize this payload.
+    fn normalize(self) -> Result<ImageGenerationResponse, ProviderError>;
+}
+
 pub struct ImageGenerationRequest {
     pub prompt: String,
     pub width: u32,
@@ -73,146 +78,52 @@ pub struct ImageGenerationRequest {
     pub additional_params: Option<Value>,
 }
 
-/// A builder for `ImageGenerationRequest`.
-/// Can be sent to a model provider.
-#[non_exhaustive]
-pub struct ImageGenerationRequestBuilder<M, P = Missing>
-where
-    M: ImageGenerationModel,
-{
-    model: M,
-    prompt: P,
-    width: u32,
-    height: u32,
-    additional_params: Option<Value>,
+/// Builds an image request for a prompt. Defaults to 256 by 256 pixels;
+/// supported dimensions depend on the provider.
+pub struct ImageGenerationRequestBuilder {
+    request: ImageGenerationRequest,
 }
 
-impl<M> ImageGenerationRequestBuilder<M, Missing>
-where
-    M: ImageGenerationModel,
-{
-    pub fn new(model: M) -> Self {
+impl ImageGenerationRequestBuilder {
+    /// A request for `prompt`.
+    pub fn new(prompt: impl Into<String>) -> Self {
         Self {
-            model,
-            prompt: Missing,
-            height: 256,
-            width: 256,
-            additional_params: None,
-        }
-    }
-}
-
-impl<M, P> ImageGenerationRequestBuilder<M, P>
-where
-    M: ImageGenerationModel,
-{
-    /// Sets the prompt for the image generation request
-    pub fn prompt(self, prompt: &str) -> ImageGenerationRequestBuilder<M, Provided<String>> {
-        ImageGenerationRequestBuilder {
-            model: self.model,
-            prompt: Provided(prompt.to_string()),
-            width: self.width,
-            height: self.height,
-            additional_params: self.additional_params,
+            request: ImageGenerationRequest {
+                prompt: prompt.into(),
+                width: 256,
+                height: 256,
+                additional_params: None,
+            },
         }
     }
 
-    /// The width of the generated image
+    /// The width of the generated image.
     pub fn width(mut self, width: u32) -> Self {
-        self.width = width;
+        self.request.width = width;
         self
     }
 
-    /// The height of the generated image
+    /// The height of the generated image.
     pub fn height(mut self, height: u32) -> Self {
-        self.height = height;
+        self.request.height = height;
         self
     }
 
-    /// Adds additional parameters to the image generation request.
-    pub fn additional_params(mut self, params: Value) -> Self {
-        self.additional_params = Some(params);
+    /// Merges provider-specific parameters over earlier ones, key by key for
+    /// JSON objects; `None` clears existing parameters.
+    pub fn additional_params(mut self, params: impl Into<Option<Value>>) -> Self {
+        self.request.additional_params =
+            crate::json_utils::merge_params(self.request.additional_params.take(), params.into());
         self
     }
-}
 
-impl<M> ImageGenerationRequestBuilder<M, Provided<String>>
-where
-    M: ImageGenerationModel,
-{
+    /// Builds the image generation request.
     pub fn build(self) -> ImageGenerationRequest {
-        ImageGenerationRequest {
-            prompt: self.prompt.0,
-            width: self.width,
-            height: self.height,
-            additional_params: self.additional_params,
-        }
-    }
-
-    pub async fn send(self) -> Result<ImageGenerationResponse<M::Response>, ImageGenerationError> {
-        let model = self.model.clone();
-
-        model.image_generation(self.build()).await
+        self.request
     }
 }
 
 #[cfg(test)]
-mod provider_response_tests {
-    use super::*;
-    use http::StatusCode;
-
-    #[test]
-    fn image_generation_error_provider_response_helpers_with_preserved_json_body() {
-        let body = r#"{"error":{"message":"content policy"}}"#;
-        let error =
-            ImageGenerationError::ProviderResponse(provider_response::ProviderResponseError {
-                status: None,
-                body: body.to_string(),
-            });
-
-        assert_eq!(error.provider_response_body(), Some(body));
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(
-            error.provider_response_json().expect("valid JSON"),
-            Some(serde_json::json!({ "error": { "message": "content policy" } }))
-        );
-    }
-
-    #[test]
-    fn image_generation_error_provider_response_helpers_with_http_non_success() {
-        let body = r#"{"error":{"message":"bad request"}}"#;
-        let error =
-            ImageGenerationError::HttpError(http_client::Error::InvalidStatusCodeWithMessage(
-                StatusCode::BAD_REQUEST,
-                body.to_string(),
-            ));
-
-        assert_eq!(error.provider_response_body(), Some(body));
-        assert_eq!(
-            error.provider_response_status(),
-            Some(StatusCode::BAD_REQUEST)
-        );
-        assert_eq!(
-            error.provider_response_json().expect("valid JSON"),
-            Some(serde_json::json!({ "error": { "message": "bad request" } }))
-        );
-    }
-
-    #[test]
-    fn image_generation_error_provider_error_is_not_a_provider_response() {
-        let error = ImageGenerationError::ProviderError("internal diagnostic".to_string());
-
-        assert_eq!(error.provider_response_body(), None);
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(error.provider_response_json().expect("no body"), None);
-    }
-
-    #[test]
-    fn image_generation_error_provider_response_helpers_with_unrelated_variant() {
-        let error = ImageGenerationError::ResponseError("parse failed".to_string());
-
-        assert_eq!(error.provider_response_body(), None);
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(error.provider_response_json().expect("no body"), None);
-    }
-}
+mod builder_tests;
+#[cfg(test)]
+mod provider_response_tests;

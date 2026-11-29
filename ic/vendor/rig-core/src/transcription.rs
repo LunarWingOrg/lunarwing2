@@ -1,84 +1,68 @@
-//! This module provides functionality for working with audio transcription models.
-//! It provides traits, structs, and enums for generating audio transcription requests,
-//! handling transcription responses, and defining transcription models.
-use crate::markers::{Missing, Provided};
-use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
-use crate::{http_client, json_utils, provider_response};
+//! Audio transcription requests, normalized responses, and model interfaces.
+//!
+//! ```no_run
+//! use rig_core::DynModel;
+//! use rig_core::operation::Transcription;
+//! use rig_core::transcription::TranscriptionRequestBuilder;
+//!
+//! # async fn example(model: DynModel<Transcription>) -> Result<(), Box<dyn std::error::Error>> {
+//! let request = TranscriptionRequestBuilder::from_file("audio.wav")?.build();
+//! let response = model.call(request).await?;
+//! # let _ = response;
+//! # Ok(())
+//! # }
+//! ```
+use crate::completion::Usage;
+use crate::json_utils;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::{fs, path::Path};
-use thiserror::Error;
 
-// Errors
-/// Errors returned by transcription models.
-///
-/// Inspect provider failures with [`Self::provider_response_body`],
-/// [`Self::provider_response_json`], and [`Self::provider_response_status`].
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum TranscriptionError {
-    /// Http error (e.g.: connection error, timeout, etc.)
-    #[error("HttpError: {0}")]
-    HttpError(#[from] http_client::Error),
-
-    /// Json error (e.g.: serialization, deserialization)
-    #[error("JsonError: {0}")]
-    JsonError(#[from] serde_json::Error),
-
-    #[cfg(not(target_family = "wasm"))]
-    /// Error building the transcription request
-    #[error("RequestError: {0}")]
-    RequestError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
-
-    #[cfg(target_family = "wasm")]
-    /// Error building the transcription request
-    #[error("RequestError: {0}")]
-    RequestError(#[from] Box<dyn std::error::Error + 'static>),
-
-    /// Error parsing the transcription response
-    #[error("ResponseError: {0}")]
-    ResponseError(String),
-
-    /// Error returned by the transcription model provider
-    #[error("ProviderError: {0}")]
-    ProviderError(String),
-
-    /// Raw error response preserved from the transcription model provider
-    #[error("ProviderResponseError: {0}")]
-    ProviderResponse(provider_response::ProviderResponseError),
-}
-
-crate::provider_response::impl_provider_response_helpers!(TranscriptionError);
-
-/// General transcription response struct that contains the transcription text
-/// and the raw response.
-pub struct TranscriptionResponse<T> {
+/// Transcript and normalized provider metadata, with provider-specific data
+/// available through [`Self::raw`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptionResponse {
+    /// The transcribed text.
     pub text: String,
-    pub response: T,
+    /// Provider-reported token usage. Unreported counters remain `None`;
+    /// this field does not contain audio duration.
+    #[serde(default)]
+    pub usage: Usage,
+    /// Stable descriptor name of the provider that produced this response,
+    /// for example `"openai"`. Always populated.
+    pub provider: String,
+    /// Provider-reported model identifier, when the wire response named one.
+    /// This is the model the provider says answered, not the model requested.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Provider-assigned response-scoped identifier, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+    /// Transport request ID from HTTP headers, or `None` when unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_request_id: Option<String>,
+    /// Provider response document. Defaults to null until populated.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub raw: serde_json::Value,
 }
 
-/// Trait defining a transcription model that can be used to generate transcription requests.
-/// This trait is meant to be implemented by the user to define a custom transcription model,
-/// either from a third-party provider (e.g: OpenAI) or a local model.
-pub trait TranscriptionModel: Clone + WasmCompatSend + WasmCompatSync {
-    /// The raw response type returned by the underlying model.
-    type Response: WasmCompatSend + WasmCompatSync;
-    type Client;
-
-    fn make(client: &Self::Client, model: impl Into<String>) -> Self;
-
-    /// Generates a completion response for the given transcription model
-    fn transcription(
-        &self,
-        request: TranscriptionRequest,
-    ) -> impl std::future::Future<
-        Output = Result<TranscriptionResponse<Self::Response>, TranscriptionError>,
-    > + WasmCompatSend;
-
-    /// Generates a transcription request builder for the given `file`
-    fn transcription_request(&self) -> TranscriptionRequestBuilder<Self, Missing> {
-        TranscriptionRequestBuilder::new(self.clone())
+impl TranscriptionResponse {
+    /// A response carrying `text`. The driver writes the provider, the
+    /// transport request id and the reply document; decoders set what the
+    /// provider reported.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            usage: Usage::default(),
+            provider: String::new(),
+            model: None,
+            response_id: None,
+            provider_request_id: None,
+            raw: serde_json::Value::Null,
+        }
     }
 }
+
 /// Struct representing a general transcription request that can be sent to a transcription model provider.
 pub struct TranscriptionRequest {
     /// The file data to be sent to the transcription model provider
@@ -95,265 +79,79 @@ pub struct TranscriptionRequest {
     pub additional_params: Option<serde_json::Value>,
 }
 
-/// Builder struct for a transcription request
-///
-/// Example usage:
-/// ```no_run
-/// use rig_core::{
-///     prelude::TranscriptionClient,
-///     providers::openai::{Client, self},
-///     transcription::{TranscriptionModel, TranscriptionRequestBuilder},
-/// };
-///
-/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-/// let openai = Client::new("your-openai-api-key")?;
-/// let model = openai.transcription_model(openai::WHISPER_1);
-///
-/// // Create the transcription request and execute it separately.
-/// let request = TranscriptionRequestBuilder::new(model.clone())
-///     .data(vec![0; 16])
-///     .filename(Some("audio.mp3".to_string()))
-///     .temperature(0.5)
-///     .build();
-///
-/// let response = model.transcription(request).await?;
-/// # Ok(())
-/// # }
-/// ```
-///
-/// Alternatively, you can execute the transcription request directly from the builder:
-/// ```no_run
-/// use rig_core::{
-///     prelude::TranscriptionClient,
-///     providers::openai::{Client, self},
-///     transcription::TranscriptionRequestBuilder,
-/// };
-///
-/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-/// let openai = Client::new("your-openai-api-key")?;
-/// let model = openai.transcription_model(openai::WHISPER_1);
-///
-/// // Create the transcription request and execute it directly.
-/// let response = TranscriptionRequestBuilder::new(model)
-///     .data(vec![0; 16])
-///     .filename(Some("audio.mp3".to_string()))
-///     .temperature(0.5)
-///     .send()
-///     .await?;
-/// # Ok(())
-/// # }
-/// ```
-///
-/// Note: It is usually unnecessary to create a completion request builder directly.
-/// Instead, use the [TranscriptionModel::transcription_request] method.
-pub struct TranscriptionRequestBuilder<M, D>
-where
-    M: TranscriptionModel,
-{
-    model: M,
-    data: D, // starts Missing, becomes Provided<Vec<u8>> after data is set or load_file is called
-    filename: Option<String>,
-    language: Option<String>,
-    prompt: Option<String>,
-    temperature: Option<f64>,
-    additional_params: Option<serde_json::Value>,
+/// The filename a request carries until the caller or its file names it.
+const DEFAULT_FILENAME: &str = "file";
+
+/// Builds a transcription request over the supplied audio. The audio is not
+/// validated for format or nonemptiness.
+pub struct TranscriptionRequestBuilder {
+    request: TranscriptionRequest,
 }
 
-impl<M> TranscriptionRequestBuilder<M, Missing>
-where
-    M: TranscriptionModel,
-{
-    pub fn new(model: M) -> Self {
-        TranscriptionRequestBuilder {
-            model,
-            data: Missing,
-            filename: None,
-            language: None,
-            prompt: None,
-            temperature: None,
-            additional_params: None,
-        }
-    }
-}
-
-impl<M, D> TranscriptionRequestBuilder<M, D>
-where
-    M: TranscriptionModel,
-{
-    pub fn filename(mut self, filename: Option<String>) -> Self {
-        self.filename = filename;
-        self
-    }
-
-    /// Sets the data for the request and transitions the builder to the next state where data is provided.
-    pub fn data(self, data: Vec<u8>) -> TranscriptionRequestBuilder<M, Provided<Vec<u8>>> {
-        TranscriptionRequestBuilder {
-            model: self.model,
-            data: Provided(data),
-            filename: self.filename,
-            language: self.language,
-            prompt: self.prompt,
-            temperature: self.temperature,
-            additional_params: self.additional_params,
+impl TranscriptionRequestBuilder {
+    /// A request over `data`, named `"file"` until [`Self::filename`] names it.
+    pub fn new(data: Vec<u8>) -> Self {
+        Self {
+            request: TranscriptionRequest {
+                data,
+                filename: DEFAULT_FILENAME.to_owned(),
+                language: None,
+                prompt: None,
+                temperature: None,
+                additional_params: None,
+            },
         }
     }
 
-    /// Load the specified file into data and transitions the builder to the next state where data is provided.
-    pub fn load_file<P>(
-        self,
-        path: P,
-    ) -> io::Result<TranscriptionRequestBuilder<M, Provided<Vec<u8>>>>
-    where
-        P: AsRef<Path>,
-    {
+    /// A request over the file at `path`, named after its base name. Reads the
+    /// file synchronously and returns I/O errors unchanged.
+    pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let data = fs::read(path)?;
-
-        let filename = path.file_name().map(|n| n.to_string_lossy().into_owned());
-
-        Ok(TranscriptionRequestBuilder {
-            model: self.model,
-            data: Provided(data),
-            filename: filename.or(self.filename),
-            language: self.language,
-            prompt: self.prompt,
-            temperature: self.temperature,
-            additional_params: self.additional_params,
-        })
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        Ok(Self::new(fs::read(path)?).filename(filename))
     }
 
-    /// Sets the output language for the transcription request
+    /// Names the audio file; `None` restores the default name.
+    pub fn filename(mut self, filename: impl Into<Option<String>>) -> Self {
+        self.request.filename = filename
+            .into()
+            .unwrap_or_else(|| DEFAULT_FILENAME.to_owned());
+        self
+    }
+
+    /// Sets the output language.
     pub fn language(mut self, language: String) -> Self {
-        self.language = Some(language);
+        self.request.language = Some(language);
         self
     }
 
-    /// Sets the prompt to be sent in the transcription request
+    /// Sets the prompt sent with the audio.
     pub fn prompt(mut self, prompt: String) -> Self {
-        self.prompt = Some(prompt);
+        self.request.prompt = Some(prompt);
         self
     }
 
-    /// Set the temperature to be sent in the transcription request
+    /// Sets the sampling temperature.
     pub fn temperature(mut self, temperature: f64) -> Self {
-        self.temperature = Some(temperature);
+        self.request.temperature = Some(temperature);
         self
     }
 
-    /// Adds additional parameters to the transcription request.
-    pub fn additional_params(mut self, additional_params: serde_json::Value) -> Self {
-        match self.additional_params {
-            Some(params) => {
-                self.additional_params = Some(json_utils::merge(params, additional_params));
-            }
-            None => {
-                self.additional_params = Some(additional_params);
-            }
-        }
+    /// Merges provider-specific parameters over earlier ones, key by key for
+    /// JSON objects; `None` clears existing parameters.
+    pub fn additional_params(mut self, params: impl Into<Option<serde_json::Value>>) -> Self {
+        self.request.additional_params =
+            json_utils::merge_params(self.request.additional_params.take(), params.into());
         self
     }
 
-    /// Sets the additional parameters for the transcription request.
-    pub fn additional_params_opt(mut self, additional_params: Option<serde_json::Value>) -> Self {
-        self.additional_params = additional_params;
-        self
-    }
-}
-
-/// The build and send methods are only available when data is provided, ensuring that the request cannot be sent without the required data.
-impl<M> TranscriptionRequestBuilder<M, Provided<Vec<u8>>>
-where
-    M: TranscriptionModel,
-{
-    /// Builds the transcription request
-    /// Panics if data is empty.
+    /// Builds the transcription request.
     pub fn build(self) -> TranscriptionRequest {
-        TranscriptionRequest {
-            data: self.data.0,
-            filename: self.filename.unwrap_or("file".to_string()),
-            language: self.language,
-            prompt: self.prompt,
-            temperature: self.temperature,
-            additional_params: self.additional_params,
-        }
-    }
-
-    /// Sends the transcription request to the transcription model provider and returns the transcription response
-    pub async fn send(self) -> Result<TranscriptionResponse<M::Response>, TranscriptionError> {
-        let model = self.model.clone();
-        model.transcription(self.build()).await
+        self.request
     }
 }
 
 #[cfg(test)]
-mod provider_response_tests {
-    use super::*;
-    use http::StatusCode;
-
-    #[test]
-    fn transcription_error_provider_response_helpers_with_preserved_json_body() {
-        let body = r#"{"error":{"message":"rate limited"}}"#;
-        let error =
-            TranscriptionError::ProviderResponse(provider_response::ProviderResponseError {
-                status: None,
-                body: body.to_string(),
-            });
-
-        assert_eq!(error.provider_response_body(), Some(body));
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(
-            error.provider_response_json().expect("valid JSON"),
-            Some(serde_json::json!({ "error": { "message": "rate limited" } }))
-        );
-    }
-
-    #[test]
-    fn transcription_error_provider_response_helpers_with_http_non_success() {
-        let body = r#"{"error":{"message":"bad request"}}"#;
-        let error =
-            TranscriptionError::HttpError(http_client::Error::InvalidStatusCodeWithMessage(
-                StatusCode::BAD_REQUEST,
-                body.to_string(),
-            ));
-
-        assert_eq!(error.provider_response_body(), Some(body));
-        assert_eq!(
-            error.provider_response_status(),
-            Some(StatusCode::BAD_REQUEST)
-        );
-        assert_eq!(
-            error.provider_response_json().expect("valid JSON"),
-            Some(serde_json::json!({ "error": { "message": "bad request" } }))
-        );
-    }
-
-    #[test]
-    fn transcription_error_provider_response_helpers_with_preserved_plain_text_body() {
-        let error =
-            TranscriptionError::ProviderResponse(provider_response::ProviderResponseError {
-                status: None,
-                body: "not json".to_string(),
-            });
-
-        assert_eq!(error.provider_response_body(), Some("not json"));
-        assert!(error.provider_response_json().is_err());
-    }
-
-    #[test]
-    fn transcription_error_provider_error_is_not_a_provider_response() {
-        let error = TranscriptionError::ProviderError("internal diagnostic".to_string());
-
-        assert_eq!(error.provider_response_body(), None);
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(error.provider_response_json().expect("no body"), None);
-    }
-
-    #[test]
-    fn transcription_error_provider_response_helpers_with_unrelated_variant() {
-        let error = TranscriptionError::ResponseError("parse failed".to_string());
-
-        assert_eq!(error.provider_response_body(), None);
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(error.provider_response_json().expect("no body"), None);
-    }
-}
+mod builder_tests;

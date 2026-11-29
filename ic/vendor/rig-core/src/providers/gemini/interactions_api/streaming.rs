@@ -1,390 +1,576 @@
-use async_stream::stream;
-use futures::{Stream, StreamExt};
-use serde::{Deserialize, Serialize};
-use std::pin::Pin;
-use tracing::{Level, enabled, info_span};
-use tracing_futures::Instrument;
+//! The decoder of Interactions replies: a whole interaction resource, or a
+//! stream of `event_type`-tagged step events, read as JSON.
+//!
+//! ```
+//! use rig_core::providers::gemini::interactions_api::streaming::InteractionsDecoder;
+//!
+//! let decoder = InteractionsDecoder::default();
+//! # let _ = decoder;
+//! ```
 
-use super::InteractionsCompletionModel;
-use super::create_request_body;
-use super::interactions_api_types::{
-    Content, ContentDelta, FunctionCallContent, FunctionCallDelta, Interaction,
-    InteractionSseEvent, InteractionUsage, Step, TextDelta, ThoughtSummaryContent,
-    ThoughtSummaryDelta,
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::completion::{FinishReason, Usage};
+use crate::error::ProviderError;
+use crate::json_utils::Lenient;
+use crate::message::{
+    DocumentRange, DocumentSourceKind, Image, ImageMediaType, MimeType, Source, SourceLocation,
 };
-use crate::completion::{CompletionError, CompletionRequest, GetTokenUsage};
-use crate::http_client::HttpClientExt;
-use crate::http_client::Request;
-use crate::http_client::sse::{Event, GenericEventSource};
-use crate::streaming;
-use crate::telemetry::SpanCombinator;
-use serde_json::{Map, Value};
+use crate::operation::completion::merge;
+use crate::operation::{Block, CallFragment, Completion, Finish};
+use crate::providers::internal::wire;
+use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
 
-/// Final metadata yielded by an Interactions streaming response.
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct StreamingCompletionResponse {
-    pub usage: Option<InteractionUsage>,
-    pub interaction: Option<Interaction>,
-    /// Resolved model identifier (e.g. `gemini-2.5-pro-preview-05-06`), extracted from
-    /// `Interaction.model`. The Interactions API has no `FinishReason` field; use
-    /// `interaction.status` for lifecycle state.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_version: Option<String>,
+/// Recognized Interactions SSE tags; unlisted tags classify as unknown.
+const KNOWN_EVENT_TYPES: &[&str] = &[
+    "interaction.created",
+    "interaction.completed",
+    "interaction.status_update",
+    "step.start",
+    "step.delta",
+    "step.stop",
+    "error",
+];
+
+/// Top-level keys that mark an untagged frame as a whole interaction
+/// resource.
+const INTERACTION_MARKER_KEYS: &[&str] = &["steps", "status", "usage", "object", "id"];
+
+/// A decoded frame, verbatim: the decoder reads the fields it needs.
+pub enum InteractionsEvent {
+    /// One `event_type`-tagged streaming event.
+    Sse(SseEvent),
+    /// The whole interaction resource, as the unary reply delivers it.
+    Whole(Map<String, Value>),
 }
 
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32")))]
-pub type InteractionEventStream =
-    Pin<Box<dyn Stream<Item = Result<InteractionSseEvent, CompletionError>> + Send>>;
+/// A streaming event: its tag, and its other fields verbatim.
+#[derive(Debug, serde::Deserialize)]
+pub struct SseEvent {
+    /// The event's `event_type`.
+    pub event_type: String,
+    /// Every other field.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
 
-#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
-pub type InteractionEventStream =
-    Pin<Box<dyn Stream<Item = Result<InteractionSseEvent, CompletionError>>>>;
+/// The Gemini Interactions wire's decoder. Steps decode in step order: a
+/// thought, a call and any other step is one block, and a model output is
+/// one block per content item, whose provider item is the model output step
+/// holding that item alone. A step opens on `step.start`, grows with its
+/// `step.delta`s, and becomes its blocks' provider item on `step.stop`, where
+/// the API states it complete. A whole interaction states each step
+/// complete. A step still open when the reply ends keeps no provider item.
+/// A text item's annotations, stated with it or streamed after it, cite its
+/// block when the step stops.
+#[derive(Default)]
+pub struct InteractionsDecoder {
+    /// The open steps, by wire index.
+    steps: BTreeMap<usize, Open>,
+    /// The model `interaction.created` named, for a completion that does
+    /// not.
+    model: Option<String>,
+    /// The last status a stream reported.
+    status: Option<String>,
+}
 
-impl GetTokenUsage for StreamingCompletionResponse {
-    fn token_usage(&self) -> crate::completion::Usage {
-        self.usage
-            .as_ref()
-            .map(|usage| usage.token_usage())
-            .unwrap_or_default()
+/// What an open step decodes to.
+enum Open {
+    Thought,
+    /// A model output: the step's other fields, and each content item with
+    /// its block's writer index.
+    Output(Value, Vec<(usize, Value)>),
+    /// A function call, with the argument JSON streamed so far.
+    Call(String),
+    Opaque,
+}
+
+/// Rig's usage for an interaction's `usage`, read leniently: input is
+/// `total_input_tokens` plus the tool-use tokens, output
+/// `total_output_tokens` plus the thought tokens, and the total their sum;
+/// without a base count, that side and the total stay absent.
+pub fn usage_of(usage: &Value) -> Usage {
+    let tool_use = usage.u64("total_tool_use_tokens");
+    let thoughts = usage.u64("total_thought_tokens");
+    let add = |key: &str, more: Option<u64>| usage.u64(key).map(|count| count + more.unwrap_or(0));
+    let (input_tokens, output_tokens) = (
+        add("total_input_tokens", tool_use),
+        add("total_output_tokens", thoughts),
+    );
+    Usage {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens: usage.u64("total_cached_tokens"),
+        reasoning_tokens: thoughts,
+        tool_use_prompt_tokens: tool_use,
+        total_tokens: input_tokens
+            .zip(output_tokens)
+            .map(|(input, output)| input + output),
+        cache_creation_input_tokens: None,
+        cost: None,
     }
 }
 
-impl<T> InteractionsCompletionModel<T>
-where
-    T: HttpClientExt + Clone + Default + std::fmt::Debug + 'static,
-{
-    pub(crate) async fn stream(
-        &self,
-        completion_request: CompletionRequest,
-    ) -> Result<streaming::StreamingCompletionResponse<StreamingCompletionResponse>, CompletionError>
-    {
-        let span = if tracing::Span::current().is_disabled() {
-            info_span!(
-                target: "rig::completions",
-                "interactions_streaming",
-                gen_ai.operation.name = "interactions_streaming",
-                gen_ai.provider.name = "gcp.gemini",
-                gen_ai.request.model = self.model,
-                gen_ai.system_instructions = &completion_request.preamble,
-                gen_ai.response.id = tracing::field::Empty,
-                gen_ai.response.model = tracing::field::Empty,
-                gen_ai.usage.output_tokens = tracing::field::Empty,
-                gen_ai.usage.input_tokens = tracing::field::Empty,
-                gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
-                gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
-                gen_ai.usage.tool_use_prompt_tokens = tracing::field::Empty,
-                gen_ai.usage.reasoning_tokens = tracing::field::Empty,
-            )
-        } else {
-            tracing::Span::current()
-        };
-
-        let request = create_request_body(self.model.clone(), completion_request, Some(true))?;
-
-        if enabled!(Level::TRACE) {
-            tracing::trace!(
-                target: "rig::streaming",
-                "Gemini interactions streaming request: {}",
-                serde_json::to_string_pretty(&request)?
-            );
-        }
-
-        let body = serde_json::to_vec(&request)?;
-        let req = self
-            .client
-            .post_sse("/v1beta/interactions")?
-            .header("Content-Type", "application/json")
-            .body(body)
-            .map_err(|e| CompletionError::HttpError(e.into()))?;
-
-        let mut event_source = GenericEventSource::new(self.client.clone(), req);
-
-        let stream = stream! {
-            let mut final_interaction: Option<Interaction> = None;
-            let mut final_usage: Option<InteractionUsage> = None;
-
-            while let Some(event_result) = event_source.next().await {
-                match event_result {
-                    Ok(Event::Open) => {
-                        tracing::debug!("SSE connection opened");
-                        continue;
-                    }
-                    Ok(Event::Message(message)) => {
-                        if message.data.trim().is_empty() {
-                            continue;
-                        }
-
-                        let data = match serde_json::from_str::<InteractionSseEvent>(&message.data)
-                        {
-                            Ok(data) => data,
-                            Err(err) => {
-                                tracing::debug!(
-                                    "Failed to deserialize interactions SSE event: {err}"
-                                );
-                                continue;
-                            }
-                        };
-
-                        match data {
-                            InteractionSseEvent::StepDelta { delta, .. } => {
-                                if let Some(choice) = content_delta_to_choice(delta) {
-                                    yield Ok(choice);
-                                }
-                            }
-                            InteractionSseEvent::StepStart { step, .. } => {
-                                if let Some(choice) = step_start_to_choice(step) {
-                                    yield Ok(choice);
-                                }
-                            }
-                            InteractionSseEvent::InteractionCompleted { interaction, .. } => {
-                                let span = tracing::Span::current();
-                                span.record("gen_ai.response.id", &interaction.id);
-                                if let Some(model) = interaction.model.clone() {
-                                    span.record("gen_ai.response.model", model);
-                                }
-
-                                if let Some(usage) = interaction.usage.clone() {
-                                    span.record_token_usage(&usage);
-                                    final_usage = Some(usage);
-                                }
-                                final_interaction = Some(interaction);
-                            }
-                            InteractionSseEvent::Error { .. } => {
-                                // Preserve the full provider error payload (code +
-                                // message) by reusing the raw SSE event JSON, matching
-                                // the SSE path's `completion_error_from_body`. The error
-                                // arrives over an established stream, so there is no HTTP
-                                // status to attach (status: None).
-                                yield Err(crate::provider_response::completion_error_from_body(
-                                    message.data,
-                                ));
-                                break;
-                            }
-                            _ => continue,
-                        }
-                    }
-                    Err(crate::http_client::Error::StreamEnded) => {
-                        break;
-                    }
-                    Err(error) => {
-                        tracing::error!(?error, "SSE error");
-                        yield Err(CompletionError::from_stream_transport(error));
-                        break;
-                    }
-                }
-            }
-
-            event_source.close();
-
-            let model_version = final_interaction.as_ref().and_then(|i| i.model.clone());
-            yield Ok(streaming::RawStreamingChoice::FinalResponse(StreamingCompletionResponse {
-                usage: final_usage.or_else(|| final_interaction.as_ref().and_then(|i| i.usage.clone())),
-                interaction: final_interaction,
-                model_version,
-            }));
-        }
-        .instrument(span);
-
-        Ok(streaming::StreamingCompletionResponse::stream(Box::pin(
-            stream,
-        )))
-    }
-}
-
-pub(crate) fn stream_interaction_events<T>(
-    client: super::InteractionsClient<T>,
-    request: Request<Vec<u8>>,
-) -> InteractionEventStream
-where
-    T: HttpClientExt + Clone + Default + std::fmt::Debug + 'static,
-{
-    let mut event_source = GenericEventSource::new(client.clone(), request);
-
-    let stream = stream! {
-        while let Some(event_result) = event_source.next().await {
-            match event_result {
-                Ok(Event::Open) => continue,
-                Ok(Event::Message(message)) => {
-                    if message.data.trim().is_empty() {
-                        continue;
-                    }
-
-                    let data = serde_json::from_str::<InteractionSseEvent>(&message.data);
-                    let Ok(data) = data else {
-                        let Err(err) = data else {
-                            continue;
-                        };
-                        tracing::debug!("Failed to deserialize interactions SSE event: {err}");
-                        continue;
-                    };
-
-                    yield Ok(data);
-                }
-                Err(crate::http_client::Error::StreamEnded) => break,
-                Err(error) => {
-                    tracing::error!(?error, "SSE error");
-                    yield Err(CompletionError::from_stream_transport(error));
-                    break;
-                }
-            }
-        }
-
-        event_source.close();
+/// The image a content item states, when it has data or a URI.
+fn image_of(content: &Value) -> Option<Image> {
+    let data = match (content.str("data"), content.str("uri")) {
+        (Some(data), _) => DocumentSourceKind::Base64(data.to_owned()),
+        (None, Some(uri)) => DocumentSourceKind::Url(uri.to_owned()),
+        (None, None) => return None,
     };
-
-    Box::pin(stream)
+    Some(Image {
+        data,
+        media_type: content
+            .str("mime_type")
+            .and_then(ImageMediaType::from_mime_type),
+        detail: None,
+        native: None,
+    })
 }
 
-fn step_start_to_choice(
-    step: Step,
-) -> Option<streaming::RawStreamingChoice<StreamingCompletionResponse>> {
-    match step {
-        Step::ModelOutput { content } => content.into_iter().find_map(content_to_choice),
-        Step::FunctionCall(FunctionCallContent {
-            name,
-            arguments,
-            id,
-        }) => {
-            let name = name?;
-            let call_id = id.unwrap_or_else(|| name.clone());
-            Some(streaming::RawStreamingChoice::ToolCall(
-                streaming::RawStreamingToolCall::new(
-                    name.clone(),
-                    name,
-                    arguments.unwrap_or(Value::Object(Map::new())),
-                )
-                .with_call_id(call_id),
-            ))
-        }
-        _ => None,
+/// Open the block for `content`, a model output's newest content item.
+fn open_content(
+    content: Value,
+    out: &mut Out<'_, Completion>,
+) -> Result<(usize, Value), ProviderError> {
+    let index = out.fresh_index();
+    let block = match content.str("type") {
+        Some("text") => Block::Text,
+        Some("image") => image_of(&content).map_or(Block::Opaque { replay: true }, Block::Image),
+        _ => Block::Opaque { replay: true },
+    };
+    let text = matches!(block, Block::Text);
+    out.open(index, block, Value::Null)?;
+    if let Some(fragment) = content.str("text").filter(|_| text) {
+        out.push(index, fragment)?;
     }
+    Ok((index, content))
 }
 
-fn content_to_choice(
-    content: Content,
-) -> Option<streaming::RawStreamingChoice<StreamingCompletionResponse>> {
-    match content {
-        Content::Text(text) if !text.text.is_empty() => {
-            Some(streaming::RawStreamingChoice::Message(text.text))
-        }
-        Content::FunctionCall(content) => step_start_to_choice(Step::FunctionCall(content)),
-        _ => None,
+impl InteractionsDecoder {
+    /// Open the step at `index` as it starts, writing the content it
+    /// already states.
+    fn start(
+        &mut self,
+        index: usize,
+        step: Value,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
+        let open = match step.str("type") {
+            Some("thought") => {
+                let summary: Vec<String> = step
+                    .arr("summary")
+                    .iter()
+                    .filter(|summary| summary.str("type") == Some("text"))
+                    .filter_map(|summary| summary.str("text").map(str::to_owned))
+                    .collect();
+                out.open(index, Block::Reasoning { redacted: false }, step)?;
+                for text in summary {
+                    out.push(index, &text)?;
+                }
+                Open::Thought
+            }
+            Some("model_output") => {
+                let items = step.arr("content").iter();
+                let items = items.map(|content| open_content(content.clone(), out));
+                let items = items.collect::<Result<_, _>>()?;
+                let mut step = step;
+                if let Some(step) = step.as_object_mut() {
+                    step.insert("content".to_owned(), json!([]));
+                }
+                Open::Output(step, items)
+            }
+            Some("function_call") => {
+                call_fields(index, &step, out)?;
+                out.edit(index, |slot| *slot = step)?;
+                Open::Call(String::new())
+            }
+            // Input a reply restates is kept and never sent back; a
+            // hosted-tool step, or one rig does not know, replays.
+            kind => {
+                let replay = !matches!(kind, Some("user_input" | "function_result"));
+                out.open(index, Block::Opaque { replay }, step)?;
+                Open::Opaque
+            }
+        };
+        self.steps.insert(index, open);
+        Ok(())
     }
-}
 
-fn content_delta_to_choice(
-    delta: ContentDelta,
-) -> Option<streaming::RawStreamingChoice<StreamingCompletionResponse>> {
-    match delta {
-        ContentDelta::Text(TextDelta {
-            text: Some(text), ..
-        }) => Some(streaming::RawStreamingChoice::Message(text)),
-        ContentDelta::FunctionCall(FunctionCallDelta {
-            name,
-            arguments,
-            id,
-        }) => {
-            let name = name?;
-            let call_id = id.unwrap_or_else(|| name.clone());
-            Some(streaming::RawStreamingChoice::ToolCall(
-                streaming::RawStreamingToolCall::new(
-                    name.clone(),
-                    name,
-                    arguments.unwrap_or(Value::Object(Map::new())),
-                )
-                .with_call_id(call_id),
-            ))
-        }
-        ContentDelta::ThoughtSummary(ThoughtSummaryDelta { content }) => {
-            let text = match content {
-                ThoughtSummaryContent::Text(text) => text.text,
-                _ => return None,
+    /// Apply one delta to the step at `index`. A delta for a step that
+    /// never started opens the step it implies: a resumed stream can join
+    /// a step after its start.
+    fn delta(
+        &mut self,
+        index: usize,
+        delta: Map<String, Value>,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
+        let kind = delta
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !self.steps.contains_key(&index) {
+            let step = match kind.as_str() {
+                "text" | "text_annotation_delta" | "image" | "audio" | "document" | "video" => {
+                    "model_output"
+                }
+                "thought_summary" | "thought_signature" => "thought",
+                "arguments_delta" => "function_call",
+                other => other,
             };
-            Some(streaming::RawStreamingChoice::ReasoningDelta {
-                id: None,
-                reasoning: text,
-            })
+            self.start(index, json!({ "type": step }), out)?;
         }
-        _ => None,
+        let Some(open) = self.steps.get_mut(&index) else {
+            return Ok(());
+        };
+        match (open, kind.as_str()) {
+            // Text and its annotations extend the last text item and its
+            // block; any other delta is a content item of its own.
+            (Open::Output(_, items), _) => match items.last_mut() {
+                Some((block, item))
+                    if matches!(kind.as_str(), "text" | "text_annotation_delta")
+                        && item.str("type") == Some("text") =>
+                {
+                    if let Some(fragment) = delta.get("text").and_then(Value::as_str)
+                        && kind == "text"
+                    {
+                        out.push(*block, fragment)?;
+                    }
+                    let mut delta = delta;
+                    delta.shift_remove("type");
+                    merge(item, &delta);
+                    Ok(())
+                }
+                _ => {
+                    items.push(open_content(Value::Object(delta), out)?);
+                    Ok(())
+                }
+            },
+            (Open::Thought, "thought_summary") => {
+                let content = delta.get("content").cloned().unwrap_or_default();
+                if let Some(text) = content
+                    .str("text")
+                    .filter(|_| content.str("type") == Some("text"))
+                {
+                    out.push(index, text)?;
+                }
+                out.edit(index, |item| {
+                    merge(
+                        item,
+                        &Map::from_iter([("summary".to_owned(), json!([content]))]),
+                    )
+                })
+            }
+            (Open::Call(arguments), "arguments_delta") => {
+                let fragment = match delta.get("arguments") {
+                    Some(Value::String(fragment)) => fragment.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => other.to_string(),
+                };
+                arguments.push_str(&fragment);
+                let fragment = CallFragment {
+                    arguments: Some(&fragment),
+                    ..CallFragment::default()
+                };
+                out.fragment(Some(index), fragment)
+            }
+            (open, _) => {
+                if matches!(open, Open::Call(_)) && kind == "function_call" {
+                    call_fields(index, &Value::Object(delta.clone()), out)?;
+                }
+                // A delta that restates its step (it carries the step's own
+                // `type`) replaces the fields it names; any other merges.
+                out.edit(index, |item| {
+                    if item.get("type") != delta.get("type") {
+                        merge(item, &delta);
+                    } else if let Some(item) = item.as_object_mut() {
+                        item.extend(delta);
+                    }
+                })
+            }
+        }
+    }
+
+    /// Finish the step at `index`: the API states it complete.
+    fn stop(&mut self, index: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
+        match self.steps.remove(&index) {
+            None => Ok(()),
+            Some(Open::Call(arguments)) => {
+                // Streamed fragments supersede the arguments the start
+                // announced.
+                if !arguments.is_empty()
+                    && let Ok(arguments) = crate::json_utils::parse_tool_arguments(&arguments)
+                {
+                    out.edit(index, |item| {
+                        if let Some(item) = item.as_object_mut() {
+                            item.insert("arguments".to_owned(), arguments);
+                        }
+                    })?;
+                }
+                out.finish(index)
+            }
+            // An output with no content is one empty text block holding it.
+            Some(Open::Output(step, items)) if items.is_empty() => {
+                let block = out.fresh_index();
+                out.open(block, Block::Text, step)?;
+                out.finish(block)
+            }
+            Some(Open::Output(step, items)) => {
+                for (block, item) in items {
+                    for annotation in item.arr("annotations") {
+                        if let Some(citation) = annotation_citation(annotation) {
+                            out.cite(block, citation);
+                        }
+                    }
+                    let mut step = step.clone();
+                    if let Some(step) = step.as_object_mut() {
+                        step.insert("content".to_owned(), json!([item]));
+                    }
+                    out.edit(block, |slot| *slot = step)?;
+                    out.finish(block)?;
+                }
+                Ok(())
+            }
+            Some(Open::Thought | Open::Opaque) => out.finish(index),
+        }
+    }
+
+    /// End the reply with the interaction resource it completed with.
+    fn complete(&mut self, interaction: Map<String, Value>, out: Out<'_, Completion>) -> Flow {
+        let interaction = Value::Object(interaction);
+        let field = |key: &str| interaction.str(key).map(str::to_owned);
+        // An agent interaction names its agent in place of a model.
+        let model = field("model")
+            .or_else(|| field("agent"))
+            .or_else(|| self.model.take());
+        let status = field("status").or_else(|| self.status.take());
+        let (reason, error) = ending(status.as_deref(), interaction.arr("errors"));
+        let usage = interaction.get("usage").cloned().unwrap_or(Value::Null);
+        let finish = Finish {
+            usage: usage_of(&usage),
+            reason,
+            response_id: field("id"),
+            model,
+            error,
+        };
+        out.end(finish)
     }
 }
+
+/// The finish an interaction's `status` states, and the failure it reports.
+/// `completed` and `requires_action` (calls wait for results) are
+/// successes; `incomplete` is the token or execution budget running out,
+/// and `budget_exceeded` its deprecated spelling. `failed` and `cancelled`
+/// are failures carrying the interaction's `errors`; `in_progress` and
+/// `queued` are an interaction read before it ended. An unknown status, or
+/// none, is a failure.
+fn ending(status: Option<&str>, errors: &[Value]) -> (Option<FinishReason>, Option<String>) {
+    let messages: Vec<&str> = errors
+        .iter()
+        .filter_map(|error| error.str("message"))
+        .collect();
+    let detail = (!messages.is_empty()).then(|| format!(": {}", messages.join("; ")));
+    let detail = detail.unwrap_or_default();
+    let other = |status: &str| Some(FinishReason::Other(status.to_owned()));
+    match status {
+        Some("completed") => (Some(FinishReason::Stop), None),
+        Some("requires_action") => (Some(FinishReason::ToolCalls), None),
+        Some("incomplete" | "budget_exceeded") => (Some(FinishReason::Length), None),
+        Some(status @ ("failed" | "cancelled")) => (
+            other(status),
+            Some(format!("The interaction {status}{detail}")),
+        ),
+        Some(status @ ("in_progress" | "queued")) => (
+            other(status),
+            Some(format!("The interaction was read while {status}")),
+        ),
+        Some(status) => (other(status), None),
+        None => (None, Some("The interaction states no status".to_owned())),
+    }
+}
+
+/// The citation a text item's annotation states: a `url_citation` cites a
+/// web page, a `file_citation` a document and its page, a `place_citation`
+/// a place by its URL or id. Offsets count bytes of the item's text.
+/// Other annotations cite nothing.
+fn annotation_citation(annotation: &Value) -> Option<WireCitation> {
+    let field = |key: &str| annotation.str(key).map(str::to_owned);
+    let (location, title) = match annotation.str("type")? {
+        "url_citation" => (SourceLocation::Url { url: field("url")? }, field("title")),
+        "file_citation" => {
+            let page = annotation
+                .u64("page_number")
+                .and_then(|page| u32::try_from(page).ok());
+            let within = page.map(|page| DocumentRange::Pages(page..page.saturating_add(1)));
+            let id = field("document_uri");
+            (
+                SourceLocation::Document {
+                    index: None,
+                    id,
+                    within,
+                },
+                field("file_name"),
+            )
+        }
+        "place_citation" => {
+            let location = match (field("url"), field("place_id")) {
+                (Some(url), _) => SourceLocation::Url { url },
+                (None, Some(id)) => SourceLocation::Document {
+                    index: None,
+                    id: Some(id),
+                    within: None,
+                },
+                (None, None) => return None,
+            };
+            (location, field("name"))
+        }
+        _ => return None,
+    };
+    let mut source = Source::new(location);
+    if let Some(title) = title {
+        source = source.title(title);
+    }
+    // Proto3 JSON leaves out a zero start.
+    let span = annotation.u64("end_index").map(|end| {
+        WireSpan::new(
+            annotation.u64("start_index").unwrap_or(0),
+            end,
+            SpanUnit::Bytes,
+        )
+    });
+    Some(WireCitation::new(span, vec![source]))
+}
+
+/// Write the id, name and announced arguments a call step states.
+fn call_fields(
+    index: usize,
+    step: &Value,
+    out: &mut Out<'_, Completion>,
+) -> Result<(), ProviderError> {
+    let (id, name) = (step.str("id"), step.str("name"));
+    out.fragment(
+        Some(index),
+        CallFragment {
+            id,
+            name,
+            arguments: None,
+        },
+    )?;
+    step.get("arguments")
+        .map_or(Ok(()), |arguments| out.announce(index, arguments.clone()))
+}
+
+/// EOF without `interaction.completed` is truncation, not successful
+/// completion, so the decoder has nothing to add at the end of the reply.
+impl<'id> Decoder<'id, Completion> for InteractionsDecoder {
+    type Event = InteractionsEvent;
+
+    /// Classify a frame by its `event_type` tag, or as a whole resource by
+    /// its marker keys when it carries no tag. A tagged frame never passes
+    /// for a whole resource.
+    fn classify(&self, frame: WireFrame) -> WireEvent<InteractionsEvent> {
+        wire::classify_or_untagged(
+            &frame.as_str(),
+            "event_type",
+            |data| {
+                wire::classify_tagged_frame(data, "event_type", |tag| {
+                    KNOWN_EVENT_TYPES.contains(&tag)
+                })
+                .map(InteractionsEvent::Sse)
+            },
+            |data| {
+                wire::classify_marker_keyed_frame(data, INTERACTION_MARKER_KEYS)
+                    .map(InteractionsEvent::Whole)
+            },
+        )
+    }
+
+    fn decode(
+        &mut self,
+        event: InteractionsEvent,
+        mut out: Out<'id, Completion>,
+    ) -> Result<Flow, ProviderError> {
+        let SseEvent {
+            event_type,
+            fields: event,
+        } = match event {
+            InteractionsEvent::Sse(event) => event,
+            InteractionsEvent::Whole(interaction) => {
+                let steps = Value::Object(interaction.clone());
+                for (index, step) in steps.arr("steps").iter().enumerate() {
+                    self.start(index, step.clone(), &mut out)?;
+                    self.stop(index, &mut out)?;
+                }
+                return Ok(self.complete(interaction, out));
+            }
+        };
+        let event = Value::Object(event);
+        let index = || {
+            event
+                .u64("index")
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| {
+                    ProviderError::Response(format!(
+                        "an Interactions `{event_type}` event names no step index"
+                    ))
+                })
+        };
+        let malformed = |field: &str| {
+            ProviderError::Response(format!(
+                "an Interactions `{event_type}` event carries no `{field}` object"
+            ))
+        };
+        match event_type.as_str() {
+            "step.start" => match event.get("step") {
+                // A start that states no step leaves its deltas to open it.
+                None => {}
+                Some(step @ Value::Object(_)) => self.start(index()?, step.clone(), &mut out)?,
+                Some(_) => return Err(malformed("step")),
+            },
+            "step.delta" => match event.get("delta") {
+                Some(Value::Object(delta)) => self.delta(index()?, delta.clone(), &mut out)?,
+                _ => return Err(malformed("delta")),
+            },
+            "step.stop" => self.stop(index()?, &mut out)?,
+            "interaction.created" => {
+                let field = |key: &str| {
+                    event
+                        .at(&format!("/interaction/{key}"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                self.model = field("model").or_else(|| field("agent"));
+                self.status = field("status");
+            }
+            "interaction.status_update" => {
+                if let Some(status) = event.str("status") {
+                    self.status = Some(status.to_owned());
+                }
+            }
+            "interaction.completed" => {
+                let interaction = event.obj("interaction").cloned().unwrap_or_default();
+                return Ok(self.complete(interaction, out));
+            }
+            "error" => {
+                let Value::Object(mut body) = event else {
+                    return Err(ProviderError::from_provider_body(event_type));
+                };
+                body.insert("event_type".to_owned(), Value::from(event_type));
+                return Err(ProviderError::from_provider_body(
+                    Value::Object(body).to_string(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(Flow::More)
+    }
+}
+
+pub mod document;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn test_streaming_completion_response_has_model_version() {
-        let response = StreamingCompletionResponse {
-            usage: None,
-            interaction: None,
-            model_version: Some("gemini-2.5-pro-preview-05-06".to_string()),
-        };
-
-        assert_eq!(
-            response.model_version.as_deref(),
-            Some("gemini-2.5-pro-preview-05-06")
-        );
-
-        let json = serde_json::to_string(&response).unwrap();
-        let deserialized: StreamingCompletionResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            deserialized.model_version.as_deref(),
-            Some("gemini-2.5-pro-preview-05-06")
-        );
-    }
-
-    #[test]
-    fn test_content_delta_text_event() {
-        let event_json = json!({
-            "event_type": "step.delta",
-            "index": 0,
-            "delta": {
-                "type": "text",
-                "text": "Hello"
-            }
-        });
-
-        let event: InteractionSseEvent = serde_json::from_value(event_json).unwrap();
-        let InteractionSseEvent::StepDelta { delta, .. } = event else {
-            panic!("expected step delta");
-        };
-
-        let choice = content_delta_to_choice(delta).expect("choice should exist");
-        match choice {
-            crate::streaming::RawStreamingChoice::Message(text) => {
-                assert_eq!(text, "Hello");
-            }
-            other => panic!("unexpected choice: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_content_delta_function_call_event() {
-        let event_json = json!({
-            "event_type": "step.delta",
-            "index": 0,
-            "delta": {
-                "type": "function_call",
-                "name": "get_weather",
-                "arguments": {"location": "Paris"},
-                "id": "call-1"
-            }
-        });
-
-        let event: InteractionSseEvent = serde_json::from_value(event_json).unwrap();
-        let InteractionSseEvent::StepDelta { delta, .. } = event else {
-            panic!("expected step delta");
-        };
-
-        let choice = content_delta_to_choice(delta).expect("choice should exist");
-        match choice {
-            crate::streaming::RawStreamingChoice::ToolCall(call) => {
-                assert_eq!(call.name, "get_weather");
-                assert_eq!(call.call_id.as_deref(), Some("call-1"));
-            }
-            other => panic!("unexpected choice: {other:?}"),
-        }
-    }
-}
+mod tests;

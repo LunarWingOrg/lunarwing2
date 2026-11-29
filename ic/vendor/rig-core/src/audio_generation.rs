@@ -1,76 +1,65 @@
-//! Everything related to audio generation (ie, Text To Speech).
-//! Rig abstracts over a number of different providers using the [AudioGenerationModel] trait.
-use crate::markers::{Missing, Provided};
-use crate::{
-    http_client, provider_response,
-    wasm_compat::{WasmCompatSend, WasmCompatSync},
-};
+//! Text-to-speech requests and normalized audio responses.
+//!
+//! ```no_run
+//! use rig_core::DynModel;
+//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::operation::AudioGeneration;
+//!
+//! # async fn example(model: DynModel<AudioGeneration>, voice: &str) -> Result<(), Box<dyn std::error::Error>> {
+//! let request = AudioGenerationRequestBuilder::new("Hello", voice).build();
+//! let response = model.call(request).await?;
+//! # let _ = response;
+//! # Ok(())
+//! # }
+//! ```
+use crate::completion::Usage;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thiserror::Error;
 
-/// Errors returned by audio generation models.
-///
-/// Inspect provider failures with [`Self::provider_response_body`],
-/// [`Self::provider_response_json`], and [`Self::provider_response_status`].
-///
-/// HTTP audio failures preserve the provider's status and body: a non-success
-/// response surfaces as [`Self::HttpError`], and a provider error envelope
-/// returned with a 2xx status surfaces as [`Self::ProviderResponse`] (for
-/// example the Hyperbolic audio path). Both are read by the helpers.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum AudioGenerationError {
-    /// Http error (e.g.: connection error, timeout, etc.)
-    #[error("HttpError: {0}")]
-    HttpError(#[from] http_client::Error),
-
-    /// Json error (e.g.: serialization, deserialization)
-    #[error("JsonError: {0}")]
-    JsonError(#[from] serde_json::Error),
-
-    /// Error building the audio generation request
-    #[error("RequestError: {0}")]
-    RequestError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
-
-    /// Error parsing the audio generation response
-    #[error("ResponseError: {0}")]
-    ResponseError(String),
-
-    /// Error returned by the audio generation model provider
-    #[error("ProviderError: {0}")]
-    ProviderError(String),
-
-    /// Raw error response preserved from the audio generation model provider
-    #[error("ProviderResponseError: {0}")]
-    ProviderResponse(provider_response::ProviderResponseError),
-}
-
-crate::provider_response::impl_provider_response_helpers!(AudioGenerationError);
-
-pub struct AudioGenerationResponse<T> {
+/// Generated audio and normalized provider metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioGenerationResponse {
+    /// The generated audio bytes.
     pub audio: Vec<u8>,
-    pub response: T,
+    /// Usage as the provider reported it; every counter is `None` when the
+    /// provider reported none (see [`Usage`]).
+    #[serde(default)]
+    pub usage: Usage,
+    /// Stable descriptor name of the provider that produced this response,
+    /// for example `"openai"`. Always populated.
+    pub provider: String,
+    /// Provider-reported model identifier, when the wire response named one.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Provider-assigned response-scoped identifier, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+    /// Transport request ID from HTTP headers, or `None` when unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_request_id: Option<String>,
+    /// Provider response metadata. May be null for byte-only responses or
+    /// responses constructed without metadata; audio bytes remain in [`Self::audio`].
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub raw: serde_json::Value,
 }
 
-pub trait AudioGenerationModel: Sized + Clone + WasmCompatSend + WasmCompatSync {
-    type Response: Send + Sync;
-
-    type Client;
-
-    fn make(client: &Self::Client, model: impl Into<String>) -> Self;
-
-    fn audio_generation(
-        &self,
-        request: AudioGenerationRequest,
-    ) -> impl std::future::Future<
-        Output = Result<AudioGenerationResponse<Self::Response>, AudioGenerationError>,
-    > + Send;
-
-    fn audio_generation_request(&self) -> AudioGenerationRequestBuilder<Self, Missing, Missing> {
-        AudioGenerationRequestBuilder::new(self.clone())
+impl AudioGenerationResponse {
+    /// A response carrying `audio`. The driver writes the provider, the
+    /// transport request id and the reply document; decoders set what the
+    /// provider reported.
+    pub fn new(audio: Vec<u8>) -> Self {
+        Self {
+            audio,
+            usage: Usage::default(),
+            provider: String::new(),
+            model: None,
+            response_id: None,
+            provider_request_id: None,
+            raw: serde_json::Value::Null,
+        }
     }
 }
-#[non_exhaustive]
+
 pub struct AudioGenerationRequest {
     pub text: String,
     pub voice: String,
@@ -78,149 +67,45 @@ pub struct AudioGenerationRequest {
     pub additional_params: Option<Value>,
 }
 
-#[non_exhaustive]
-pub struct AudioGenerationRequestBuilder<M, T = Missing, V = Missing>
-where
-    M: AudioGenerationModel,
-{
-    model: M,
-    text: T,
-    voice: V,
-    speed: f32,
-    additional_params: Option<Value>,
+/// Builds a speech request for a text and voice. The speed defaults to 1.0.
+pub struct AudioGenerationRequestBuilder {
+    request: AudioGenerationRequest,
 }
 
-impl<M> AudioGenerationRequestBuilder<M, Missing, Missing>
-where
-    M: AudioGenerationModel,
-{
-    pub fn new(model: M) -> Self {
+impl AudioGenerationRequestBuilder {
+    /// A request to speak `text` in `voice`.
+    pub fn new(text: impl Into<String>, voice: impl Into<String>) -> Self {
         Self {
-            model,
-            text: Missing,
-            voice: Missing,
-            speed: 1.0,
-            additional_params: None,
-        }
-    }
-}
-
-impl<M, T, V> AudioGenerationRequestBuilder<M, T, V>
-where
-    M: AudioGenerationModel,
-{
-    /// Sets the text for the audio generation request
-    pub fn text(self, text: &str) -> AudioGenerationRequestBuilder<M, Provided<String>, V> {
-        AudioGenerationRequestBuilder {
-            model: self.model,
-            text: Provided(text.to_string()),
-            voice: self.voice,
-            speed: self.speed,
-            additional_params: self.additional_params,
+            request: AudioGenerationRequest {
+                text: text.into(),
+                voice: voice.into(),
+                speed: 1.0,
+                additional_params: None,
+            },
         }
     }
 
-    /// The voice of the generated audio
-    pub fn voice(self, voice: &str) -> AudioGenerationRequestBuilder<M, T, Provided<String>> {
-        AudioGenerationRequestBuilder {
-            model: self.model,
-            text: self.text,
-            voice: Provided(voice.to_string()),
-            speed: self.speed,
-            additional_params: self.additional_params,
-        }
-    }
-
-    /// The speed of the generated audio
+    /// The speed of the generated audio.
     pub fn speed(mut self, speed: f32) -> Self {
-        self.speed = speed;
+        self.request.speed = speed;
         self
     }
 
-    /// Adds additional parameters to the audio generation request.
-    pub fn additional_params(mut self, params: Value) -> Self {
-        self.additional_params = Some(params);
+    /// Merges provider-specific parameters over earlier ones, key by key for
+    /// JSON objects; `None` clears existing parameters.
+    pub fn additional_params(mut self, params: impl Into<Option<Value>>) -> Self {
+        self.request.additional_params =
+            crate::json_utils::merge_params(self.request.additional_params.take(), params.into());
         self
     }
-}
 
-impl<M> AudioGenerationRequestBuilder<M, Provided<String>, Provided<String>>
-where
-    M: AudioGenerationModel,
-{
+    /// Builds the audio generation request.
     pub fn build(self) -> AudioGenerationRequest {
-        AudioGenerationRequest {
-            text: self.text.0,
-            voice: self.voice.0,
-            speed: self.speed,
-            additional_params: self.additional_params,
-        }
-    }
-
-    pub async fn send(self) -> Result<AudioGenerationResponse<M::Response>, AudioGenerationError> {
-        let model = self.model.clone();
-
-        model.audio_generation(self.build()).await
+        self.request
     }
 }
 
 #[cfg(test)]
-mod provider_response_tests {
-    use super::*;
-    use http::StatusCode;
-
-    #[test]
-    fn audio_generation_error_provider_response_helpers_with_preserved_json_body() {
-        let body = r#"{"error":{"message":"invalid voice"}}"#;
-        let error =
-            AudioGenerationError::ProviderResponse(provider_response::ProviderResponseError {
-                status: None,
-                body: body.to_string(),
-            });
-
-        assert_eq!(error.provider_response_body(), Some(body));
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(
-            error.provider_response_json().expect("valid JSON"),
-            Some(serde_json::json!({ "error": { "message": "invalid voice" } }))
-        );
-    }
-
-    #[test]
-    fn audio_generation_error_provider_response_helpers_with_http_non_success() {
-        let body = r#"{"error":{"message":"bad request"}}"#;
-        let error =
-            AudioGenerationError::HttpError(http_client::Error::InvalidStatusCodeWithMessage(
-                StatusCode::BAD_REQUEST,
-                body.to_string(),
-            ));
-
-        assert_eq!(error.provider_response_body(), Some(body));
-        assert_eq!(
-            error.provider_response_status(),
-            Some(StatusCode::BAD_REQUEST)
-        );
-        assert_eq!(
-            error.provider_response_json().expect("valid JSON"),
-            Some(serde_json::json!({ "error": { "message": "bad request" } }))
-        );
-    }
-
-    #[test]
-    fn audio_generation_error_provider_error_is_not_a_provider_response() {
-        let error = AudioGenerationError::ProviderError("internal diagnostic".to_string());
-
-        assert_eq!(error.provider_response_body(), None);
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(error.provider_response_json().expect("no body"), None);
-    }
-
-    #[test]
-    fn audio_generation_error_provider_response_helpers_with_unrelated_variant() {
-        let error = AudioGenerationError::ResponseError("parse failed".to_string());
-
-        assert_eq!(error.provider_response_body(), None);
-        assert_eq!(error.provider_response_status(), None);
-        assert_eq!(error.provider_response_json().expect("no body"), None);
-    }
-}
+mod builder_tests;
+#[cfg(test)]
+mod provider_response_tests;
