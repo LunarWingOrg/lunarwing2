@@ -189,8 +189,8 @@ without importing directly, run `sync-knowledge-sources`.
   that exactly matches the rendered seed note gets a metadata-only repair. A
   whitespace-only body is filled with the seed note and given metadata, including
   an empty row created by an operator. Other bodies are left alone. A failed
-  workspace lookup is treated as a missing row. If a subsequent write succeeds,
-  it can replace an existing note (WI#932).
+  workspace lookup is an operational per-note failure, never a missing row, and
+  no write is attempted (WI#932).
 - **Wire namespace stays reserved.** Checkout directories under the
   coordination wire prefix (`coord-*`) are never imported, so seeded notes
   cannot collide with coordination wire notes. Dotfiles, non-Markdown files,
@@ -200,12 +200,18 @@ without importing directly, run `sync-knowledge-sources`.
   and lowercasing) gives multiple sources the same workspace path, the first
   source path wins. Each additional source emits a warning naming the target,
   kept source, and discarded source, and increments `notes_collided` in the
-  seed or refresh report. `notes_found` includes every eligible source file;
-  colliding losers increment neither `notes_skipped_existing`/`notes_existing`
-  nor `notes_failed`.
-- **Per-note failures.** Bootstrapping logs unreadable files and rejected
-  bodies, records their count, and continues. Invalid slugs are skipped
-  during enumeration.
+  seed or refresh report. `notes_found` includes every discovered Markdown
+  candidate, including colliding losers and invalid slugs. Colliding losers
+  increment neither `notes_skipped_existing`/`notes_existing` nor `notes_failed`.
+- **Invalid source notes and operational failures.** Both passes log a reason
+  for malformed metadata, invalid slugs or tags, empty or oversize bodies,
+  non-UTF-8 input, and raw NUL bytes, increment `notes_skipped_invalid`, and
+  continue. Invalid slugs are counted during enumeration, and NUL input is
+  rejected before any workspace write. These deterministic rejections do not
+  fail an additive refresh revision. Source read and workspace lookup/write
+  failures instead increment `notes_failed`: bootstrap records them and
+  continues, while additive refresh retains the prior completed revision and
+  retries with backoff.
 - **Interrupted bootstrap.** After the pass, the daemon syncs a temporary
   marker and atomically renames it into place. If the daemon stops before that,
   or the marker is invalid or unreadable, the next enabled startup scans again
