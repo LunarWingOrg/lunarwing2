@@ -446,13 +446,14 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   tenant's private scope, preserving the canonical metadata (status,
   confidence, studied timestamp, source commit, tags, staleness thresholds).
   The daemon atomically publishes `knowledge_seed_state.json` under the base
-  directory after the pass, recording seeded/skipped/failed counts. Only a
-  valid completion marker suppresses bootstrap on later startups; complete
-  markers from before schema versioning still count. Without a valid marker,
-  the next enabled startup retries the import and skips already-imported notes.
-  Per-note failures are logged and recorded without blocking the
-  marker, so unimportable upstream notes cannot turn the one-shot seed into a
-  per-boot rescan. The env flag is written only on the add-tenant path — never
+  directory after a pass with no per-note failures, recording
+  seeded/skipped/failed counts. Only a valid completion marker suppresses
+  bootstrap on later startups; complete markers from before schema versioning
+  still count. Without a valid marker, the next enabled startup retries the
+  import and skips already-imported notes. Any per-note failure is logged and
+  counted, and prevents marker publication so the next enabled startup retries
+  instead of permanently stranding the failed notes. The env flag is written
+  only on the add-tenant path — never
   by `configure-study-mcp` or `upgrade-tenant` — so existing tenants upgraded
   to a seed-capable binary are never seeded.
 - **Normalized path collisions (WI#942)** — bootstrap and additive refresh sort
