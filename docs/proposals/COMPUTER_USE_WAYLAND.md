@@ -1,8 +1,8 @@
 # Computer use on GNU/Linux Wayland
 
-Status: **implemented on branch `cua22301`, awaiting live desktop
-acceptance.** Roadmap row: "Wayland Desktop Computer Use Capability with
-upgraded multimodal capable MCP server" (`docs/ops/ROADMAP_2026.md`).
+Status: **implemented on `master`; live desktop acceptance is tracked in
+#927.** Roadmap row: "Wayland Desktop Computer Use Capability with upgraded
+multimodal capable MCP server" (`docs/ops/ROADMAP_2026.md`).
 
 The agent sees the user's desktop through screenshots and acts on it with
 pointer and keyboard input. Two pieces make that work:
@@ -28,7 +28,7 @@ portal code and adds a wlroots-protocol backend.
 |---|---|---|
 | How images reach the model | A user-role message placed right after the tool results of the step that produced them | The daemon reaches models through OpenAI Chat Completions (including TensorZero) and Ollama. Chat Completions accepts only text in tool messages, TensorZero stringifies them, and vendored rig-core rejects or replaces tool-result images on both providers. A user message after the tool results is valid everywhere. |
 | Where images live | Next to the text (`ToolOutput.images`, `#[serde(skip)]`), never inside it | The text safety pipeline, previews, transcripts, `conversation_messages`, `job_actions`, Engine V2 documents and events all read text only, so they cannot store or leak image bytes. |
-| Validation | Magic-byte sniffing (PNG/JPEG/GIF/WebP) plus a structural check (PNG IHDR/IEND, JPEG end marker, GIF trailer, WebP RIFF size); at most 4 images, 5 MiB each, 7 MiB per result | Same sniffing as gateway uploads (`channels/image_mime.rs`); the declared MIME type is never trusted. The structural check stops one truncated image from failing every later request that resends it. |
+| Validation | Daemon-side checks for arbitrary MCP servers: magic-byte sniffing (PNG/JPEG/GIF/WebP) plus a structural check (PNG IHDR/IEND, JPEG end marker, GIF trailer, WebP RIFF size); at most 4 images, 5 MiB each, 7 MiB per result | Same sniffing as gateway uploads (`channels/image_mime.rs`); the declared MIME type is never trusted. The structural check stops one truncated image from failing every later request that resends it. |
 | Context growth | A step shows at most 8 images and 8 MiB; only the newest 3 image-bearing steps, within 8 MiB, are resent within a turn (v1) or run (Engine V2) | A computer-use turn takes a screenshot after almost every action. Same limits on both engines. |
 | Shared conversations | Images are never shown in group chats or rooms (a note replaces them); tools of `--interactive-only` servers are refused there | The model's description of the owner's screen would reach everyone in the room. |
 | Lifetime | Turn-scoped (v1) and run-scoped (Engine V2), memory only | Same rule as inbound image attachments: descriptions persist, bytes do not. |
@@ -37,6 +37,14 @@ portal code and adds a wlroots-protocol backend.
 | Forcing approval | `--require-approval <tool>` exposes the existing `always_require_approval` list on the CLI; a pinned tool also never runs autonomously (`McpToolWrapper::allows_autonomous_execution`) | Lets an operator require a prompt for every keystroke tool even under session auto-approval. The v1 autonomous allow-list ignores the approval tier, so without the opt-out a routine or job would run a pinned tool with no prompt; Engine V2 background threads and worker MCP activation already refused it. |
 | Connector transport | stdio MCP, run as the desktop user, locally or over SSH | No listener (WI#357 spirit). Tenant daemons run as service users without a graphical session; SSH to the desktop user is the cross-user path. A WASM tool cannot reach D-Bus, the portals or the Wayland socket, so it would still need this helper. |
 | Wayland backends | RemoteDesktop/ScreenCast portal (GNOME, KDE, COSMIC) and wlroots protocols (Hyprland, Sway, labwc, river, Wayfire, niri) | Hyprland and the wlroots portal do not implement RemoteDesktop, and the main development desktop runs Hyprland. |
+
+The daemon's image-count and byte limits apply to arbitrary MCP servers. The
+bundled connector returns at most one image per tool result and enforces its
+own tighter transport budget, so its results do not exercise the daemon's
+count or aggregate budgets; those budgets are for third-party MCP servers.
+For the connector, `--max-edge` caps the initial screenshot resolution, then
+the format, quality and downscale ladder keeps the response below the stdio
+line cap.
 
 ## Daemon changes
 
