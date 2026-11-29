@@ -69,8 +69,25 @@ pub use timing::{
 
 use std::sync::Arc;
 
-use rig_core::client::CompletionClient;
+use rig_core::http_client::middleware::HttpMiddleware;
 use secrecy::ExposeSecret;
+
+/// OpenAI-compatible Chat Completions policies used by LunarWing. Some gateways
+/// omit `finish_reason`; their explicit `[DONE]` still terminates the stream,
+/// while the adapter preserves the missing reason as `unknown`.
+pub const LUNARWING_OPENAI_DIALECT: rig_core::providers::openai::wire::Dialect =
+    rig_core::providers::openai::wire::Dialect {
+        base_url_env: Some("OPENAI_BASE_URL"),
+        request_id_header: Some("x-request-id"),
+        ..rig_core::providers::openai::wire::Dialect::gateway(
+            "openai-compatible",
+            "https://api.openai.com/v1",
+            "OPENAI_API_KEY",
+        )
+        .with_quirks(
+            rig_core::providers::openai::wire::Quirks::openai().done_without_finish_reason(),
+        )
+    };
 
 // LlmConfig, LunarWingCloudConfig, RegistryProviderConfig, and LlmError are
 // re-exported via `pub use` above from config and error submodules.
@@ -144,6 +161,24 @@ fn create_registry_provider(
     }
 }
 
+#[derive(Clone)]
+struct ExtraRequestHeaders(http::HeaderMap);
+
+impl HttpMiddleware for ExtraRequestHeaders {
+    fn before_request_headers<'a>(
+        &'a self,
+        _method: &'a http::Method,
+        _uri: &'a http::Uri,
+        headers: &'a mut http::HeaderMap,
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, rig_core::http_client::Result<()>> {
+        let extra = self.0.clone();
+        Box::pin(async move {
+            headers.extend(extra);
+            Ok(())
+        })
+    }
+}
+
 fn create_openai_compat_from_registry(
     config: &RegistryProviderConfig,
     request_timeout_secs: u64,
@@ -183,31 +218,26 @@ fn create_openai_compat_from_registry(
             "no-key".to_string()
         });
 
-    let http_client = rig_core::http_client::ReqwestClient::builder()
+    let http_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(request_timeout_secs))
         .build()
         .map_err(|e| LlmError::RequestFailed {
             provider: config.provider_id.clone(),
             reason: format!("Failed to create HTTP client: {e}"),
         })?;
+    let http_client =
+        rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(http_client));
+    let http_client = if extra_headers.is_empty() {
+        http_client
+    } else {
+        http_client.with_middleware(ExtraRequestHeaders(extra_headers))
+    };
 
-    let mut builder = openai::Client::builder()
-        .api_key(&api_key)
-        .http_client(http_client);
+    let mut provider = openai::OpenAIConfig::new(api_key).with_dialect(&LUNARWING_OPENAI_DIALECT);
     if !config.base_url.is_empty() {
-        builder = builder.base_url(&config.base_url);
+        provider = provider.with_base_url(&config.base_url);
     }
-    if !extra_headers.is_empty() {
-        builder = builder.http_headers(extra_headers);
-    }
-
-    let client = builder.build().map_err(|e| LlmError::RequestFailed {
-        provider: config.provider_id.clone(),
-        reason: format!("Failed to create OpenAI-compatible client: {e}"),
-    })?;
-
-    let client = client.completions_api();
-    let model = client.completion_model(&config.model);
+    let model = provider.connect(http_client).chat(&config.model);
 
     tracing::debug!(
         provider = %config.provider_id,
@@ -227,10 +257,9 @@ fn create_ollama_from_registry(
     config: &RegistryProviderConfig,
     request_timeout_secs: u64,
 ) -> Result<Arc<dyn LlmProvider>, LlmError> {
-    use rig_core::client::Nothing;
     use rig_core::providers::ollama;
 
-    let http_client = rig_core::http_client::ReqwestClient::builder()
+    let http_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(request_timeout_secs))
         .build()
         .map_err(|e| LlmError::RequestFailed {
@@ -238,17 +267,10 @@ fn create_ollama_from_registry(
             reason: format!("Failed to create HTTP client: {e}"),
         })?;
 
-    let client = ollama::Client::builder()
-        .base_url(&config.base_url)
-        .api_key(Nothing)
-        .http_client(http_client)
-        .build()
-        .map_err(|e| LlmError::RequestFailed {
-            provider: config.provider_id.clone(),
-            reason: format!("Failed to create Ollama client: {e}"),
-        })?;
-
-    let model = client.completion_model(&config.model);
+    let model = ollama::OllamaConfig::new()
+        .with_base_url(&config.base_url)
+        .connect(rig_reqwest::ReqwestClient::from(http_client))
+        .completion(&config.model);
 
     tracing::debug!(
         provider = %config.provider_id,

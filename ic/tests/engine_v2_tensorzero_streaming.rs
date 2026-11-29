@@ -11,8 +11,6 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::post;
 use axum::{Json, Router};
 use futures::StreamExt;
-use rig_core::client::CompletionClient;
-use rig_core::http_client::ReqwestClient;
 use rig_core::providers::openai;
 use serde_json::{Value as JsonValue, json};
 use uuid::Uuid;
@@ -95,18 +93,15 @@ impl TensorZeroFixture {
     }
 
     fn provider(&self) -> Arc<dyn LlmProvider> {
-        let http_client = ReqwestClient::builder()
+        let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .expect("TensorZero fixture HTTP client should build");
-        let client = openai::Client::builder()
-            .api_key("test-key")
-            .base_url(&self.base_url)
-            .http_client(http_client)
-            .build()
-            .expect("TensorZero fixture Rig client should build")
-            .completions_api();
-        let model = client.completion_model(MODEL);
+        let client = openai::OpenAIConfig::new("test-key")
+            .with_dialect(&lunarwing::llm::LUNARWING_OPENAI_DIALECT)
+            .with_base_url(&self.base_url)
+            .connect(rig_reqwest::ReqwestClient::from(http_client));
+        let model = client.chat(MODEL);
         Arc::new(RigAdapter::new(model, MODEL))
     }
 

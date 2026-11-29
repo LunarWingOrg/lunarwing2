@@ -1,4 +1,4 @@
-//! Generic adapter that bridges rig-core's `CompletionModel` trait to LunarWing's `LlmProvider`.
+//! Generic adapter that bridges rig-core's normalized completion models to LunarWing.
 //!
 //! This lets us use any rig-core provider (OpenAI, Anthropic, Ollama, etc.) as an
 //! `Arc<dyn LlmProvider>` without changing any of the agent, reasoning, or tool code.
@@ -6,31 +6,26 @@
 use crate::llm::config::CacheRetention;
 use async_trait::async_trait;
 use futures::StreamExt;
-use rig_core::OneOrMany;
-#[cfg(test)]
-use rig_core::completion::Usage as RigUsage;
 use rig_core::completion::{
-    AssistantContent, CompletionModel, CompletionRequest as RigRequest, GetTokenUsage,
-    ToolDefinition as RigToolDefinition,
+    AssistantContent, CompletionRequest as RigRequest, CompletionResponse as RigResponse,
+    FinishReason as RigFinishReason, ToolDefinition as RigToolDefinition, Usage as RigUsage,
 };
 use rig_core::message::{
-    DocumentSourceKind, Image, ImageMediaType, Message as RigMessage, MimeType, ReasoningContent,
-    ToolChoice as RigToolChoice, ToolFunction, ToolResult as RigToolResult, ToolResultContent,
-    UserContent,
+    AssistantMessage, CallId, DocumentSourceKind, Image, ImageMediaType, Message as RigMessage,
+    MimeType, Reasoning, ToolChoice as RigToolChoice, ToolFunction, ToolName,
+    ToolResult as RigToolResult, ToolResultContent, UserContent,
 };
-use rig_core::streaming::{
-    StreamedAssistantContent, StreamingCompletionResponse as RigStreamingCompletionResponse,
-    ToolCallDeltaContent,
-};
+use rig_core::operation::Completion;
+use rig_core::streaming::{CompletionStream, Item, PartKind, StreamEvent};
+use rig_core::{DynModel, ProviderError};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 #[cfg(test)]
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::llm::costs;
 use crate::llm::error::LlmError;
@@ -41,9 +36,26 @@ use crate::llm::provider::{
     strip_unsupported_completion_params, strip_unsupported_tool_params,
 };
 
-/// Adapter that wraps a rig-core `CompletionModel` and implements `LlmProvider`.
-pub struct RigAdapter<M: CompletionModel> {
-    model: M,
+#[async_trait]
+trait ErasedRigModel: Send + Sync {
+    async fn complete(&self, request: RigRequest) -> Result<RigResponse, ProviderError>;
+    fn open_stream(&self, request: RigRequest) -> Result<CompletionStream, ProviderError>;
+}
+
+#[async_trait]
+impl ErasedRigModel for DynModel<Completion> {
+    async fn complete(&self, request: RigRequest) -> Result<RigResponse, ProviderError> {
+        self.call(request).await
+    }
+
+    fn open_stream(&self, request: RigRequest) -> Result<CompletionStream, ProviderError> {
+        self.stream(request)
+    }
+}
+
+/// Adapter that wraps a rig-core completion model and implements `LlmProvider`.
+pub struct RigAdapter {
+    model: Arc<dyn ErasedRigModel>,
     model_name: String,
     timing_provider_id: Option<String>,
     input_cost: Decimal,
@@ -58,14 +70,24 @@ pub struct RigAdapter<M: CompletionModel> {
     unsupported_params: HashSet<String>,
 }
 
-impl<M: CompletionModel> RigAdapter<M> {
+impl RigAdapter {
     /// Create a new adapter wrapping the given rig-core model.
-    pub fn new(model: M, model_name: impl Into<String>) -> Self {
+    pub fn new<M>(model: M, model_name: impl Into<String>) -> Self
+    where
+        M: Into<DynModel<Completion>>,
+    {
+        Self::from_erased_model(model.into(), model_name)
+    }
+
+    fn from_erased_model<M>(model: M, model_name: impl Into<String>) -> Self
+    where
+        M: ErasedRigModel + 'static,
+    {
         let name = model_name.into();
         let (input_cost, output_cost) =
             costs::model_cost(&name).unwrap_or_else(costs::default_cost);
         Self {
-            model,
+            model: Arc::new(model),
             model_name: name,
             timing_provider_id: None,
             input_cost,
@@ -149,7 +171,7 @@ impl<M: CompletionModel> RigAdapter<M> {
 
         let mut messages = request.messages;
         crate::llm::provider::sanitize_tool_messages(&mut messages);
-        let (preamble, history) = convert_messages(&messages);
+        let (preamble, history) = convert_messages(&messages)?;
         build_rig_request(
             preamble,
             history,
@@ -171,8 +193,8 @@ impl<M: CompletionModel> RigAdapter<M> {
         let known_tool_names = request.tools.iter().map(|tool| tool.name.clone()).collect();
         let mut messages = request.messages;
         crate::llm::provider::sanitize_tool_messages(&mut messages);
-        let (preamble, history) = convert_messages(&messages);
-        let tools = convert_tools(&request.tools);
+        let (preamble, history) = convert_messages(&messages)?;
+        let tools = convert_tools(&request.tools)?;
         let tool_choice = convert_tool_choice(request.tool_choice.as_deref());
         let rig_request = build_rig_request(
             preamble,
@@ -199,11 +221,20 @@ fn round_f32_to_f64(val: f32) -> f64 {
     ((val as f64) * 1_000_000.0).round() / 1_000_000.0
 }
 
+fn rig_tool_name(name: &str) -> Result<ToolName, LlmError> {
+    ToolName::new(name).map_err(|error| LlmError::RequestFailed {
+        provider: "rig".to_string(),
+        reason: format!("Invalid tool name {name:?}: {error}"),
+    })
+}
+
 /// Convert LunarWing messages to rig-core format.
 ///
 /// Returns `(preamble, chat_history)` where preamble is extracted from
 /// any System message and chat_history contains the rest.
-fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage>) {
+fn convert_messages(
+    messages: &[ChatMessage],
+) -> Result<(Option<String>, Vec<RigMessage>), LlmError> {
     let mut preamble: Option<String> = None;
     let mut history = Vec::new();
 
@@ -248,24 +279,20 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage
                                     data: DocumentSourceKind::base64(b64),
                                     media_type: ImageMediaType::from_mime_type(mime),
                                     detail: None,
-                                    additional_params: None,
+                                    native: None,
                                 }
                             } else {
                                 Image {
                                     data: DocumentSourceKind::url(&image_url.url),
                                     media_type: None,
                                     detail: None,
-                                    additional_params: None,
+                                    native: None,
                                 }
                             };
                             contents.push(UserContent::Image(image));
                         }
                     }
-                    if let Ok(many) = OneOrMany::many(contents) {
-                        history.push(RigMessage::User { content: many });
-                    } else {
-                        history.push(RigMessage::user(&msg.content));
-                    }
+                    history.push(RigMessage::User { content: contents });
                 }
             }
             crate::llm::Role::Assistant => {
@@ -279,21 +306,16 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage
                         let tool_call_id =
                             normalized_tool_call_id(Some(tc.id.as_str()), history.len() + idx);
                         contents.push(AssistantContent::ToolCall(
-                            rig_core::message::ToolCall::new(
-                                tool_call_id.clone(),
-                                ToolFunction::new(tc.name.clone(), tc.arguments.clone()),
-                            )
-                            .with_call_id(tool_call_id),
+                            rig_core::message::ToolCall::from_wire(
+                                tool_call_id,
+                                ToolFunction::new(rig_tool_name(&tc.name)?, tc.arguments.clone()),
+                            ),
                         ));
                     }
-                    if let Ok(many) = OneOrMany::many(contents) {
-                        history.push(RigMessage::Assistant {
-                            id: None,
-                            content: many,
-                        });
-                    } else {
-                        // Shouldn't happen but fall back to text
+                    if contents.is_empty() {
                         history.push(RigMessage::assistant(&msg.content));
+                    } else {
+                        history.push(RigMessage::Assistant(AssistantMessage::new(contents)));
                     }
                 } else {
                     history.push(RigMessage::assistant(&msg.content));
@@ -306,9 +328,10 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage
                 // multiple consecutive User messages (which Anthropic rejects).
                 let tool_id = normalized_tool_call_id(msg.tool_call_id.as_deref(), history.len());
                 let tool_result = UserContent::ToolResult(RigToolResult {
-                    id: tool_id.clone(),
-                    call_id: Some(tool_id),
-                    content: OneOrMany::one(ToolResultContent::text(&msg.content)),
+                    call: CallId::from_wire(tool_id),
+                    name: rig_tool_name(msg.name.as_deref().unwrap_or("unknown"))?,
+                    content: vec![ToolResultContent::text(&msg.content)],
+                    is_error: false,
                 });
 
                 let should_merge = matches!(
@@ -322,14 +345,14 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage
                     }
                 } else {
                     history.push(RigMessage::User {
-                        content: OneOrMany::one(tool_result),
+                        content: vec![tool_result],
                     });
                 }
             }
         }
     }
 
-    (preamble, history)
+    Ok((preamble, history))
 }
 
 /// Responses-style providers require a non-empty tool call ID.
@@ -381,13 +404,15 @@ fn normalized_tool_call_id(raw: Option<&str>, seed: usize) -> String {
 ///
 /// Preserve source schema semantics here. Provider models own strict-mode
 /// normalization and must pair it with the corresponding wire-level flag.
-fn convert_tools(tools: &[IronToolDefinition]) -> Vec<RigToolDefinition> {
+fn convert_tools(tools: &[IronToolDefinition]) -> Result<Vec<RigToolDefinition>, LlmError> {
     tools
         .iter()
-        .map(|t| RigToolDefinition {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            parameters: t.parameters.clone(),
+        .map(|tool| {
+            Ok(RigToolDefinition::new(
+                rig_tool_name(&tool.name)?,
+                tool.description.clone(),
+                tool.parameters.clone(),
+            ))
         })
         .collect()
 }
@@ -402,42 +427,44 @@ fn convert_tool_choice(choice: Option<&str>) -> Option<RigToolChoice> {
     }
 }
 
-/// Extract the provider-reported finish reason from a raw provider response.
-///
-/// OpenAI-compatible providers carry it at `choices[0].finish_reason`;
-/// Anthropic-shaped raw responses carry a top-level `stop_reason`. Both are
-/// mapped through [`FinishReason::from_stream_reason`]. Returns `None` when
-/// the provider reported nothing — callers must surface
-/// [`FinishReason::Unknown`] rather than guessing from content shape (WI#292).
-fn extract_finish_reason<T: Serialize>(raw: &T) -> Option<FinishReason> {
-    let value = serde_json::to_value(raw).ok()?;
-    if let Some(reason) = value
-        .pointer("/choices/0/finish_reason")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(FinishReason::from_stream_reason(reason));
+fn reported_finish_reason(response: &RigResponse) -> Option<FinishReason> {
+    let raw = &response.raw;
+    if raw.get("choices").is_some() {
+        return raw
+            .pointer("/choices/0/finish_reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|reason| !reason.is_empty())
+            .map(FinishReason::from_stream_reason);
     }
-    value
-        .get("stop_reason")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(FinishReason::from_stream_reason)
+    if raw.get("stop_reason").is_some() {
+        return raw
+            .get("stop_reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|reason| !reason.is_empty())
+            .map(FinishReason::from_stream_reason);
+    }
+    map_finish_reason(response.finish_reason())
 }
 
-fn displayable_reasoning(reasoning: &rig_core::message::Reasoning) -> String {
-    reasoning
-        .content
-        .iter()
-        .filter_map(|content| match content {
-            ReasoningContent::Text { text, .. } => Some(text.as_str()),
-            ReasoningContent::Summary(summary) => Some(summary.as_str()),
-            ReasoningContent::Encrypted(_) | ReasoningContent::Redacted { .. } => None,
-            _ => None,
-        })
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Map rig's reported finish reason without invoking its `stop()` classification.
+/// Provider-specific reasons remain distinct from an explicit natural stop.
+fn map_finish_reason(reason: Option<RigFinishReason>) -> Option<FinishReason> {
+    reason.map(|reason| match reason {
+        RigFinishReason::Stop => FinishReason::Stop,
+        RigFinishReason::Length => FinishReason::Length,
+        RigFinishReason::ToolCalls => FinishReason::ToolUse,
+        RigFinishReason::ContentFilter => FinishReason::ContentFilter,
+        RigFinishReason::Other(_) => FinishReason::Unknown,
+        _ => FinishReason::Unknown,
+    })
+}
+
+fn displayable_reasoning(reasoning: &Reasoning) -> String {
+    if reasoning.redacted {
+        String::new()
+    } else {
+        reasoning.text.clone()
+    }
 }
 
 struct ExtractedResponse {
@@ -450,7 +477,7 @@ struct ExtractedResponse {
 /// Extract text, displayable reasoning and tool calls from a rig-core response.
 /// Encrypted and redacted reasoning payloads remain opaque and are not displayed.
 fn extract_response(
-    choice: &OneOrMany<AssistantContent>,
+    choice: &[AssistantContent],
     raw_finish: Option<FinishReason>,
 ) -> ExtractedResponse {
     let mut text_parts = Vec::new();
@@ -470,9 +497,9 @@ fn extract_response(
             }
             AssistantContent::ToolCall(call) => {
                 tool_calls.push(IronToolCall {
-                    id: call.id.clone(),
-                    name: call.function.name.clone(),
-                    arguments: call.function.arguments.clone(),
+                    id: call.id.to_string(),
+                    name: call.function.name.as_str().to_string(),
+                    arguments: serde_json::Value::Object(call.function.arguments.clone()),
                     reasoning: None,
                 });
             }
@@ -524,11 +551,11 @@ fn supports_prompt_cache(name: &str) -> bool {
 /// Rig-core's unified `Usage` does not surface this field, but Anthropic's raw
 /// response includes it at `usage.cache_creation_input_tokens`. We serialize the
 /// raw response to JSON and attempt to read the value.
-fn extract_cache_creation<T: Serialize>(raw: &T) -> u32 {
-    serde_json::to_value(raw)
-        .ok()
-        .and_then(|v| v.get("usage")?.get("cache_creation_input_tokens")?.as_u64())
-        .map(|n| n.min(u32::MAX as u64) as u32)
+fn extract_cache_creation(raw: &serde_json::Value) -> u32 {
+    raw.get("usage")
+        .and_then(|usage| usage.get("cache_creation_input_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .map(saturate_u32)
         .unwrap_or(0)
 }
 
@@ -550,17 +577,16 @@ fn build_rig_request(
     max_tokens: Option<u32>,
     cache_retention: CacheRetention,
 ) -> Result<RigRequest, LlmError> {
-    // rig-core requires at least one message in chat_history
     if history.is_empty() {
         history.push(RigMessage::user("Hello"));
     }
+    let Some(prompt) = history.pop() else {
+        return Err(LlmError::RequestFailed {
+            provider: "rig".to_string(),
+            reason: "Failed to build a non-empty chat history".to_string(),
+        });
+    };
 
-    let chat_history = OneOrMany::many(history).map_err(|e| LlmError::RequestFailed {
-        provider: "rig".to_string(),
-        reason: format!("Failed to build chat history: {}", e),
-    })?;
-
-    // Inject top-level cache_control for Anthropic automatic prompt caching.
     let additional_params = match cache_retention {
         CacheRetention::None => None,
         CacheRetention::Short => Some(serde_json::json!({
@@ -571,128 +597,144 @@ fn build_rig_request(
         })),
     };
 
-    Ok(RigRequest {
-        model: None,
-        preamble,
-        chat_history,
-        documents: Vec::new(),
-        tools,
-        temperature: temperature.map(round_f32_to_f64),
-        max_tokens: max_tokens.map(|t| t as u64),
-        tool_choice,
-        additional_params,
-        output_schema: None,
-    })
+    let mut request = RigRequest::new(prompt)
+        .messages(history)
+        .tools(tools)
+        .temperature(temperature.map(round_f32_to_f64))
+        .max_tokens(max_tokens.map(u64::from))
+        .additional_params(additional_params);
+    if let Some(preamble) = preamble {
+        request = request.preamble(preamble);
+    }
+    if let Some(tool_choice) = tool_choice {
+        request = request.tool_choice(tool_choice);
+    }
+    Ok(request)
 }
 
-struct RigStreamState<R>
-where
-    R: Clone + Unpin + GetTokenUsage,
-{
-    upstream: RigStreamingCompletionResponse<R>,
+fn token_usage(usage: RigUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: saturate_u32(usage.input_tokens.unwrap_or(0)),
+        output_tokens: saturate_u32(usage.output_tokens.unwrap_or(0)),
+        reasoning_tokens: saturate_u32(usage.reasoning_tokens.unwrap_or(0)),
+        cache_read_input_tokens: saturate_u32(usage.cached_input_tokens.unwrap_or(0)),
+        cache_creation_input_tokens: saturate_u32(usage.cache_creation_input_tokens.unwrap_or(0)),
+    }
+}
+
+struct RigStreamState {
+    upstream: Option<CompletionStream>,
     provider: String,
-    indexes: HashMap<String, usize>,
-    seen_argument_deltas: HashSet<String>,
+    indexes: HashMap<usize, usize>,
+    seen_argument_deltas: HashSet<usize>,
+    seen_reasoning_deltas: HashSet<usize>,
     next_index: usize,
     saw_tool: bool,
     terminal: bool,
 }
 
-impl<R> RigStreamState<R>
-where
-    R: Clone + Unpin + GetTokenUsage,
-{
-    fn new(upstream: RigStreamingCompletionResponse<R>, provider: String) -> Self {
+impl RigStreamState {
+    fn new(upstream: CompletionStream, provider: String) -> Self {
         Self {
-            upstream,
+            upstream: Some(upstream),
             provider,
             indexes: HashMap::new(),
             seen_argument_deltas: HashSet::new(),
+            seen_reasoning_deltas: HashSet::new(),
             next_index: 0,
             saw_tool: false,
             terminal: false,
         }
     }
 
-    fn index_for(&mut self, internal_call_id: &str) -> usize {
-        if let Some(index) = self.indexes.get(internal_call_id) {
+    fn index_for(&mut self, part: usize) -> usize {
+        if let Some(index) = self.indexes.get(&part) {
             return *index;
         }
         let index = self.next_index;
         self.next_index += 1;
-        self.indexes.insert(internal_call_id.to_string(), index);
+        self.indexes.insert(part, index);
         index
     }
 
-    fn tool_delta(
-        &mut self,
-        id: String,
-        internal_call_id: String,
-        content: ToolCallDeltaContent,
-    ) -> LlmStreamChunk {
-        let index = self.index_for(&internal_call_id);
+    fn start_tool(&mut self, part: usize, name: ToolName) -> LlmStreamChunk {
         self.saw_tool = true;
-        let (name, args_delta) = match content {
-            ToolCallDeltaContent::Name(name) => (Some(name), String::new()),
-            ToolCallDeltaContent::Delta(delta) => {
-                if !delta.is_empty() {
-                    self.seen_argument_deltas.insert(internal_call_id);
-                }
-                (None, delta)
-            }
-        };
         LlmStreamChunk::ToolCallDelta {
-            index,
-            id: (!id.is_empty()).then_some(id),
-            name,
-            args_delta,
+            index: self.index_for(part),
+            id: None,
+            name: Some(name.as_str().to_string()),
+            args_delta: String::new(),
+        }
+    }
+
+    fn argument_delta(&mut self, part: usize, json: String) -> LlmStreamChunk {
+        self.saw_tool = true;
+        if !json.is_empty() {
+            self.seen_argument_deltas.insert(part);
+        }
+        LlmStreamChunk::ToolCallDelta {
+            index: self.index_for(part),
+            id: None,
+            name: None,
+            args_delta: json,
         }
     }
 
     fn full_tool_call(
         &mut self,
+        part: usize,
         tool_call: rig_core::message::ToolCall,
-        internal_call_id: String,
     ) -> LlmStreamChunk {
         self.saw_tool = true;
-        let index = self.index_for(&internal_call_id);
-        if self.seen_argument_deltas.contains(&internal_call_id) {
-            return LlmStreamChunk::ToolCallDelta {
-                index,
-                id: (!tool_call.id.is_empty()).then_some(tool_call.id),
-                name: Some(tool_call.function.name),
-                args_delta: String::new(),
-            };
-        }
+        let args_delta = if self.seen_argument_deltas.contains(&part) {
+            String::new()
+        } else {
+            tool_call
+                .function
+                .invalid_arguments
+                .clone()
+                .unwrap_or_else(|| {
+                    serde_json::Value::Object(tool_call.function.arguments.clone()).to_string()
+                })
+        };
         LlmStreamChunk::ToolCallDelta {
-            index,
-            id: (!tool_call.id.is_empty()).then_some(tool_call.id),
-            name: Some(tool_call.function.name),
-            args_delta: tool_call.function.arguments.to_string(),
+            index: self.index_for(part),
+            id: Some(tool_call.id.to_string()),
+            name: Some(tool_call.function.name.as_str().to_string()),
+            args_delta,
         }
     }
 
-    fn done(&mut self, raw: R) -> LlmStreamChunk {
-        self.terminal = true;
-        let raw_usage = raw.token_usage();
-        let usage = raw_usage.has_values().then(|| TokenUsage {
-            input_tokens: saturate_u32(raw_usage.input_tokens),
-            output_tokens: saturate_u32(raw_usage.output_tokens),
-            reasoning_tokens: saturate_u32(raw_usage.reasoning_tokens),
-            cache_read_input_tokens: saturate_u32(raw_usage.cached_input_tokens),
-            cache_creation_input_tokens: saturate_u32(raw_usage.cache_creation_input_tokens),
-        });
-        // WI#292: carry the provider-reported finish reason when one exists.
-        // When the provider stayed silent, streamed tool calls are
-        // content-shape ground truth, but a tool-less silent stream is
-        // honestly "unknown" — never a fabricated "stop".
-        let finish_reason = raw.finish_reason().map(str::to_owned).unwrap_or_else(|| {
-            if self.saw_tool {
-                "tool_calls".to_string()
-            } else {
-                "unknown".to_string()
-            }
-        });
+    fn reasoning_delta(&mut self, part: usize, text: String) -> Option<LlmStreamChunk> {
+        if text.is_empty() {
+            return None;
+        }
+        self.seen_reasoning_deltas.insert(part);
+        Some(LlmStreamChunk::ReasoningDelta(text))
+    }
+
+    fn completed_reasoning(&mut self, part: usize, reasoning: Reasoning) -> Option<LlmStreamChunk> {
+        if self.seen_reasoning_deltas.contains(&part) {
+            return None;
+        }
+        let text = displayable_reasoning(&reasoning);
+        (!text.is_empty()).then_some(LlmStreamChunk::ReasoningDelta(text))
+    }
+
+    fn done(&self, response: RigResponse) -> LlmStreamChunk {
+        let usage = response
+            .usage
+            .is_reported()
+            .then(|| token_usage(response.usage));
+        let finish_reason = reported_finish_reason(&response)
+            .map(|reason| reason.as_str().to_string())
+            .unwrap_or_else(|| {
+                if self.saw_tool {
+                    "tool_calls".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            });
         LlmStreamChunk::Done {
             usage,
             finish_reason,
@@ -700,71 +742,88 @@ where
     }
 }
 
-async fn next_rig_stream_item<R>(
-    mut state: RigStreamState<R>,
-) -> Option<(Result<LlmStreamChunk, LlmError>, RigStreamState<R>)>
-where
-    R: Clone + Unpin + GetTokenUsage,
-{
+fn map_stream_event(state: &mut RigStreamState, event: StreamEvent) -> Option<LlmStreamChunk> {
+    match event {
+        StreamEvent::Start {
+            part,
+            kind: PartKind::ToolCall,
+            name: Some(name),
+        } => Some(state.start_tool(part.index(), name)),
+        StreamEvent::Text { text, .. } if !text.is_empty() => Some(LlmStreamChunk::TextDelta(text)),
+        StreamEvent::Reasoning { part, text } => state.reasoning_delta(part.index(), text),
+        StreamEvent::Arguments { part, json } => Some(state.argument_delta(part.index(), json)),
+        StreamEvent::End {
+            part,
+            content: AssistantContent::ToolCall(tool_call),
+        } => Some(state.full_tool_call(part.index(), tool_call)),
+        StreamEvent::End {
+            part,
+            content: AssistantContent::Reasoning(reasoning),
+        } => state.completed_reasoning(part.index(), reasoning),
+        _ => None,
+    }
+}
+
+fn stream_error(provider: &str, error: &ProviderError) -> LlmError {
+    if matches!(error, ProviderError::Truncated) {
+        LlmError::InvalidResponse {
+            provider: provider.to_string(),
+            reason: "stream ended before Rig emitted a final response".to_string(),
+        }
+    } else {
+        LlmError::RequestFailed {
+            provider: provider.to_string(),
+            reason: error.to_string(),
+        }
+    }
+}
+
+async fn finish_rig_stream(
+    mut state: RigStreamState,
+) -> (Result<LlmStreamChunk, LlmError>, RigStreamState) {
+    state.terminal = true;
+    let result = match state.upstream.take() {
+        Some(upstream) => match upstream.finish().await {
+            Ok(response) => Ok(state.done(response)),
+            Err(error) => Err(stream_error(&state.provider, &error)),
+        },
+        None => Err(LlmError::InvalidResponse {
+            provider: state.provider.clone(),
+            reason: "stream ended before Rig emitted a final response".to_string(),
+        }),
+    };
+    (result, state)
+}
+
+async fn next_rig_stream_item(
+    mut state: RigStreamState,
+) -> Option<(Result<LlmStreamChunk, LlmError>, RigStreamState)> {
     loop {
         if state.terminal {
             return None;
         }
-        let item = match state.upstream.next().await {
-            Some(Ok(StreamedAssistantContent::Text(text))) if !text.text.is_empty() => {
-                Ok(LlmStreamChunk::TextDelta(text.text))
-            }
-            Some(Ok(StreamedAssistantContent::Reasoning(reasoning))) => {
-                let text = displayable_reasoning(&reasoning);
-                if text.is_empty() {
-                    continue;
+        let next = match state.upstream.as_mut() {
+            Some(upstream) => upstream.next().await,
+            None => None,
+        };
+        match next {
+            Some(Ok(Item::Event(event))) => {
+                if let Some(chunk) = map_stream_event(&mut state, event) {
+                    return Some((Ok(chunk), state));
                 }
-                Ok(LlmStreamChunk::ReasoningDelta(text))
             }
-            Some(Ok(StreamedAssistantContent::ReasoningDelta { reasoning, .. }))
-                if !reasoning.is_empty() =>
-            {
-                Ok(LlmStreamChunk::ReasoningDelta(reasoning))
-            }
-            Some(Ok(StreamedAssistantContent::Text(_)))
-            | Some(Ok(StreamedAssistantContent::ReasoningDelta { .. }))
-            | Some(Ok(StreamedAssistantContent::Unknown(_))) => continue,
-            Some(Ok(StreamedAssistantContent::ToolCallDelta {
-                id,
-                internal_call_id,
-                content,
-            })) => Ok(state.tool_delta(id, internal_call_id, content)),
-            Some(Ok(StreamedAssistantContent::ToolCall {
-                tool_call,
-                internal_call_id,
-            })) => Ok(state.full_tool_call(tool_call, internal_call_id)),
-            Some(Ok(StreamedAssistantContent::Final(raw))) => Ok(state.done(raw)),
+            Some(Ok(Item::Unknown(_))) => {}
             Some(Err(error)) => {
                 state.terminal = true;
-                Err(LlmError::RequestFailed {
-                    provider: state.provider.clone(),
-                    reason: error.to_string(),
-                })
+                let error = stream_error(&state.provider, &error);
+                return Some((Err(error), state));
             }
-            None => {
-                state.terminal = true;
-                Err(LlmError::InvalidResponse {
-                    provider: state.provider.clone(),
-                    reason: "stream ended before Rig emitted a final response".to_string(),
-                })
-            }
-        };
-        return Some((item, state));
+            None => return Some(finish_rig_stream(state).await),
+        }
     }
 }
 
-fn map_rig_stream<R>(
-    upstream: RigStreamingCompletionResponse<R>,
-    provider: String,
-) -> LlmStream<'static>
-where
-    R: Clone + Unpin + GetTokenUsage + Send + 'static,
-{
+fn map_rig_stream(upstream: CompletionStream, provider: String) -> LlmStream<'static> {
     futures::stream::unfold(
         RigStreamState::new(upstream, provider),
         next_rig_stream_item,
@@ -773,12 +832,7 @@ where
 }
 
 #[async_trait]
-impl<M> LlmProvider for RigAdapter<M>
-where
-    M: CompletionModel + Send + Sync + 'static,
-    M::Response: Send + Sync + Serialize + DeserializeOwned,
-    M::StreamingResponse: Send + 'static,
-{
+impl LlmProvider for RigAdapter {
     fn model_name(&self) -> &str {
         &self.model_name
     }
@@ -807,29 +861,26 @@ where
         let rig_req = self.build_plain_request(request)?;
         self.record_dispatch();
 
-        let response =
-            self.model
-                .completion(rig_req)
-                .await
-                .map_err(|e| LlmError::RequestFailed {
-                    provider: self.model_name.clone(),
-                    reason: e.to_string(),
-                })?;
+        let response = self
+            .model
+            .complete(rig_req)
+            .await
+            .map_err(|e| LlmError::RequestFailed {
+                provider: self.model_name.clone(),
+                reason: e.to_string(),
+            })?;
 
-        let extracted = extract_response(
-            &response.choice,
-            extract_finish_reason(&response.raw_response),
-        );
+        let extracted = extract_response(&response.choice, reported_finish_reason(&response));
 
         let resp = CompletionResponse {
             content: extracted.text.unwrap_or_default(),
             reasoning: extracted.reasoning,
-            input_tokens: saturate_u32(response.usage.input_tokens),
-            output_tokens: saturate_u32(response.usage.output_tokens),
-            reasoning_tokens: saturate_u32(response.usage.reasoning_tokens),
+            input_tokens: saturate_u32(response.usage.input_tokens.unwrap_or(0)),
+            output_tokens: saturate_u32(response.usage.output_tokens.unwrap_or(0)),
+            reasoning_tokens: saturate_u32(response.usage.reasoning_tokens.unwrap_or(0)),
             finish_reason: extracted.finish,
-            cache_read_input_tokens: saturate_u32(response.usage.cached_input_tokens),
-            cache_creation_input_tokens: extract_cache_creation(&response.raw_response),
+            cache_read_input_tokens: saturate_u32(response.usage.cached_input_tokens.unwrap_or(0)),
+            cache_creation_input_tokens: extract_cache_creation(&response.raw),
         };
 
         if resp.cache_read_input_tokens > 0 {
@@ -850,8 +901,7 @@ where
         self.record_dispatch();
         let upstream =
             self.model
-                .stream(rig_request)
-                .await
+                .open_stream(rig_request)
                 .map_err(|error| LlmError::RequestFailed {
                     provider: self.model_name.clone(),
                     reason: error.to_string(),
@@ -866,24 +916,21 @@ where
         let (rig_req, known_tool_names) = self.build_tool_request(request)?;
         self.record_dispatch();
 
-        let response =
-            self.model
-                .completion(rig_req)
-                .await
-                .map_err(|e| LlmError::RequestFailed {
-                    provider: self.model_name.clone(),
-                    reason: e.to_string(),
-                })?;
+        let response = self
+            .model
+            .complete(rig_req)
+            .await
+            .map_err(|e| LlmError::RequestFailed {
+                provider: self.model_name.clone(),
+                reason: e.to_string(),
+            })?;
 
         let ExtractedResponse {
             text,
             reasoning,
             mut tool_calls,
             finish,
-        } = extract_response(
-            &response.choice,
-            extract_finish_reason(&response.raw_response),
-        );
+        } = extract_response(&response.choice, reported_finish_reason(&response));
 
         // Normalize tool call names: some proxies prepend "proxy_" prefixes.
         for tc in &mut tool_calls {
@@ -902,12 +949,12 @@ where
             content: text,
             tool_calls,
             reasoning,
-            input_tokens: saturate_u32(response.usage.input_tokens),
-            output_tokens: saturate_u32(response.usage.output_tokens),
-            reasoning_tokens: saturate_u32(response.usage.reasoning_tokens),
+            input_tokens: saturate_u32(response.usage.input_tokens.unwrap_or(0)),
+            output_tokens: saturate_u32(response.usage.output_tokens.unwrap_or(0)),
+            reasoning_tokens: saturate_u32(response.usage.reasoning_tokens.unwrap_or(0)),
             finish_reason: finish,
-            cache_read_input_tokens: saturate_u32(response.usage.cached_input_tokens),
-            cache_creation_input_tokens: extract_cache_creation(&response.raw_response),
+            cache_read_input_tokens: saturate_u32(response.usage.cached_input_tokens.unwrap_or(0)),
+            cache_creation_input_tokens: extract_cache_creation(&response.raw),
         };
 
         if resp.cache_read_input_tokens > 0 {
@@ -931,8 +978,7 @@ where
         self.record_dispatch();
         let upstream =
             self.model
-                .stream(rig_request)
-                .await
+                .open_stream(rig_request)
                 .map_err(|error| LlmError::RequestFailed {
                     provider: self.model_name.clone(),
                     reason: error.to_string(),
@@ -991,15 +1037,12 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use futures::StreamExt;
-    use rig_core::client::CompletionClient;
-    use rig_core::completion::{CompletionError, GetTokenUsage};
+    use rig_core::error::ErrorReport;
+    use rig_core::message::Origin;
     use rig_core::providers::openai;
-    use rig_core::streaming::{
-        RawStreamingChoice, RawStreamingToolCall,
-        StreamingCompletionResponse as RigStreamingCompletionResponse, ToolCallDeltaContent,
-    };
+    use rig_core::streaming::{Part, Relayed};
 
-    #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+    #[derive(Clone, Debug)]
     struct TestStreamingResponse {
         usage: RigUsage,
     }
@@ -1007,28 +1050,238 @@ mod tests {
     impl TestStreamingResponse {
         fn new(input_tokens: u64, output_tokens: u64, cached_input_tokens: u64) -> Self {
             Self {
-                usage: RigUsage {
-                    input_tokens,
-                    output_tokens,
-                    total_tokens: input_tokens.saturating_add(output_tokens),
-                    cached_input_tokens,
-                    cache_creation_input_tokens: 0,
-                    tool_use_prompt_tokens: 0,
-                    reasoning_tokens: 0,
-                },
+                usage: RigUsage::new()
+                    .input_tokens(input_tokens)
+                    .output_tokens(output_tokens)
+                    .total_tokens(input_tokens.saturating_add(output_tokens))
+                    .cached_input_tokens(cached_input_tokens),
             }
         }
-    }
 
-    impl GetTokenUsage for TestStreamingResponse {
-        fn token_usage(&self) -> RigUsage {
-            self.usage
+        fn into_response(self) -> RigResponse {
+            RigResponse::new(
+                Vec::new(),
+                self.usage,
+                Origin::new("test.api", "test", "test-model"),
+                JsonValue::Null,
+            )
         }
     }
 
-    type ScriptedStreamItem = Result<RawStreamingChoice<TestStreamingResponse>, CompletionError>;
+    #[derive(Clone, Debug)]
+    enum ReasoningContent {
+        Summary(String),
+        Redacted { data: String },
+    }
 
-    type BlockingFixture = rig_core::completion::CompletionResponse<JsonValue>;
+    #[derive(Clone, Debug)]
+    enum ToolCallDeltaContent {
+        Name(String),
+        Delta(String),
+    }
+
+    #[derive(Clone, Debug)]
+    struct RawStreamingToolCall {
+        id: String,
+        name: String,
+        arguments: JsonValue,
+        internal_call_id: String,
+    }
+
+    impl RawStreamingToolCall {
+        fn new(id: String, name: String, arguments: JsonValue) -> Self {
+            Self {
+                id,
+                name,
+                arguments,
+                internal_call_id: String::new(),
+            }
+        }
+
+        fn with_internal_call_id(mut self, internal_call_id: String) -> Self {
+            self.internal_call_id = internal_call_id;
+            self
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum RawStreamingChoice {
+        Message(String),
+        ReasoningDelta {
+            id: Option<String>,
+            reasoning: String,
+        },
+        Reasoning {
+            id: Option<String>,
+            content: ReasoningContent,
+        },
+        ToolCallDelta {
+            id: String,
+            internal_call_id: String,
+            content: ToolCallDeltaContent,
+        },
+        ToolCall(RawStreamingToolCall),
+        FinalResponse(TestStreamingResponse),
+    }
+
+    type ScriptedStreamItem = Result<RawStreamingChoice, ProviderError>;
+    type BlockingFixture = RigResponse;
+
+    fn stream_part(index: u32) -> Part {
+        serde_json::from_value(JsonValue::from(index)).expect("stream part should deserialize")
+    }
+
+    struct ScriptConverter {
+        events: Vec<Result<Relayed, ErrorReport>>,
+        next_part: u32,
+        text_part: Option<Part>,
+        reasoning_part: Option<Part>,
+        tool_parts: HashMap<String, Part>,
+        started_tools: HashSet<Part>,
+    }
+
+    impl ScriptConverter {
+        fn new() -> Self {
+            Self {
+                events: Vec::new(),
+                next_part: 0,
+                text_part: None,
+                reasoning_part: None,
+                tool_parts: HashMap::new(),
+                started_tools: HashSet::new(),
+            }
+        }
+
+        fn allocate_part(&mut self) -> Part {
+            let part = stream_part(self.next_part);
+            self.next_part += 1;
+            part
+        }
+
+        fn emit(&mut self, event: StreamEvent) {
+            self.events.push(Ok(Relayed::Item(Item::Event(event))));
+        }
+
+        fn start(&mut self, part: Part, kind: PartKind, name: Option<ToolName>) {
+            self.emit(StreamEvent::Start { part, kind, name });
+        }
+
+        fn text(&mut self, text: String) {
+            let part = match self.text_part {
+                Some(part) => part,
+                None => {
+                    let part = self.allocate_part();
+                    self.text_part = Some(part);
+                    self.start(part, PartKind::Text, None);
+                    part
+                }
+            };
+            self.emit(StreamEvent::Text { part, text });
+        }
+
+        fn reasoning_delta(&mut self, text: String) {
+            let part = match self.reasoning_part {
+                Some(part) => part,
+                None => {
+                    let part = self.allocate_part();
+                    self.reasoning_part = Some(part);
+                    self.start(part, PartKind::Reasoning, None);
+                    part
+                }
+            };
+            self.emit(StreamEvent::Reasoning { part, text });
+        }
+
+        fn reasoning(&mut self, content: ReasoningContent) {
+            let part = self.allocate_part();
+            self.start(part, PartKind::Reasoning, None);
+            let reasoning = match content {
+                ReasoningContent::Summary(text) => Reasoning::new(text),
+                ReasoningContent::Redacted { data } => Reasoning {
+                    text: data,
+                    redacted: true,
+                    native: None,
+                },
+            };
+            self.emit(StreamEvent::End {
+                part,
+                content: AssistantContent::Reasoning(reasoning),
+            });
+        }
+
+        fn tool_part(&mut self, internal_call_id: &str) -> Part {
+            if let Some(part) = self.tool_parts.get(internal_call_id) {
+                return *part;
+            }
+            let part = self.allocate_part();
+            self.tool_parts.insert(internal_call_id.to_string(), part);
+            part
+        }
+
+        fn start_tool_if_needed(&mut self, part: Part, name: Option<ToolName>) {
+            if self.started_tools.insert(part) {
+                self.start(part, PartKind::ToolCall, name);
+            }
+        }
+
+        fn tool_delta(&mut self, internal_call_id: String, content: ToolCallDeltaContent) {
+            let part = self.tool_part(&internal_call_id);
+            match content {
+                ToolCallDeltaContent::Name(name) => {
+                    let name = ToolName::new(name).expect("scripted tool name should be valid");
+                    self.start_tool_if_needed(part, Some(name));
+                }
+                ToolCallDeltaContent::Delta(json) => {
+                    self.start_tool_if_needed(part, None);
+                    self.emit(StreamEvent::Arguments { part, json });
+                }
+            }
+        }
+
+        fn tool_call(&mut self, call: RawStreamingToolCall) {
+            let part = self.tool_part(&call.internal_call_id);
+            let name = ToolName::new(call.name).expect("scripted tool name should be valid");
+            let tool_call = rig_core::message::ToolCall::from_wire(
+                call.id,
+                ToolFunction::new(name, call.arguments),
+            );
+            self.emit(StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(tool_call),
+            });
+        }
+
+        fn convert(mut self, items: Vec<ScriptedStreamItem>) -> CompletionStream {
+            for item in items {
+                match item {
+                    Ok(RawStreamingChoice::Message(text)) => self.text(text),
+                    Ok(RawStreamingChoice::ReasoningDelta { id, reasoning }) => {
+                        let _ = id;
+                        self.reasoning_delta(reasoning);
+                    }
+                    Ok(RawStreamingChoice::Reasoning { id, content }) => {
+                        let _ = id;
+                        self.reasoning(content);
+                    }
+                    Ok(RawStreamingChoice::ToolCallDelta {
+                        id,
+                        internal_call_id,
+                        content,
+                    }) => {
+                        let _ = id;
+                        self.tool_delta(internal_call_id, content);
+                    }
+                    Ok(RawStreamingChoice::ToolCall(call)) => self.tool_call(call),
+                    Ok(RawStreamingChoice::FinalResponse(response)) => {
+                        self.events
+                            .push(Ok(Relayed::Done(Box::new(response.into_response()))));
+                    }
+                    Err(error) => self.events.push(Err(ErrorReport::from(&error))),
+                }
+            }
+            CompletionStream::relay("test-model", Box::pin(futures::stream::iter(self.events)))
+        }
+    }
 
     #[derive(Clone)]
     struct ScriptedCompletionModel {
@@ -1052,53 +1305,26 @@ mod tests {
         }
     }
 
-    impl CompletionModel for ScriptedCompletionModel {
-        type Response = serde_json::Value;
-        type StreamingResponse = TestStreamingResponse;
-        type Client = ();
-
-        fn make(_client: &Self::Client, _model: impl Into<String>) -> Self {
-            Self::new(Vec::new())
-        }
-
-        async fn completion(
-            &self,
-            _request: RigRequest,
-        ) -> Result<rig_core::completion::CompletionResponse<Self::Response>, CompletionError>
-        {
-            let response = self
-                .blocking_response
+    #[async_trait]
+    impl ErasedRigModel for ScriptedCompletionModel {
+        async fn complete(&self, _request: RigRequest) -> Result<RigResponse, ProviderError> {
+            self.blocking_response
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .take();
-            match response {
-                Some(response) => Ok(response),
-                None => Err(CompletionError::ProviderError(
-                    "blocking completion is not configured".to_string(),
-                )),
-            }
+                .take()
+                .ok_or_else(|| {
+                    ProviderError::Response("blocking completion is not configured".to_string())
+                })
         }
 
-        fn stream(
-            &self,
-            _request: RigRequest,
-        ) -> impl std::future::Future<
-            Output = Result<
-                RigStreamingCompletionResponse<Self::StreamingResponse>,
-                CompletionError,
-            >,
-        > + Send {
+        fn open_stream(&self, _request: RigRequest) -> Result<CompletionStream, ProviderError> {
             let items = self
                 .stream_items
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .take()
                 .unwrap_or_default();
-            async move {
-                Ok(RigStreamingCompletionResponse::stream(Box::pin(
-                    futures::stream::iter(items),
-                )))
-            }
+            Ok(ScriptConverter::new().convert(items))
         }
     }
 
@@ -1143,14 +1369,15 @@ mod tests {
         }
 
         fn provider(&self) -> Arc<dyn LlmProvider> {
-            let client = openai::Client::builder()
-                .api_key("test-key")
-                .base_url(&self.base_url)
+            let http_client = reqwest::Client::builder()
                 .build()
-                .expect("TensorZero fixture client should build")
-                .completions_api();
+                .expect("TensorZero fixture HTTP client should build");
+            let client = openai::OpenAIConfig::new("test-key")
+                .with_dialect(&crate::llm::LUNARWING_OPENAI_DIALECT)
+                .with_base_url(&self.base_url)
+                .connect(rig_reqwest::ReqwestClient::from(http_client));
             Arc::new(RigAdapter::new(
-                client.completion_model("tensorzero::function_name::lunarwing"),
+                client.chat("tensorzero::function_name::lunarwing"),
                 "tensorzero::function_name::lunarwing",
             ))
         }
@@ -1207,7 +1434,7 @@ mod tests {
                 TestStreamingResponse::new(7, 3, 2),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_stream(CompletionRequest::new(vec![ChatMessage::user("hi")]))
@@ -1242,7 +1469,7 @@ mod tests {
     #[tokio::test]
     async fn complete_stream_emits_reasoning_and_its_token_usage() {
         let mut final_response = TestStreamingResponse::new(7, 5, 0);
-        final_response.usage.reasoning_tokens = 3;
+        final_response.usage.reasoning_tokens = Some(3);
         let model = ScriptedCompletionModel::new(vec![
             Ok(RawStreamingChoice::ReasoningDelta {
                 id: None,
@@ -1261,7 +1488,7 @@ mod tests {
             Ok(RawStreamingChoice::Message("answer".to_string())),
             Ok(RawStreamingChoice::FinalResponse(final_response)),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_stream(CompletionRequest::new(vec![ChatMessage::user("hi")]))
@@ -1309,7 +1536,7 @@ mod tests {
                 TestStreamingResponse::new(8, 4, 0),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_with_tools_stream(tool_stream_request())
@@ -1330,7 +1557,7 @@ mod tests {
         let model = ScriptedCompletionModel::new(vec![Ok(RawStreamingChoice::Message(
             "partial".to_string(),
         ))]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_stream(CompletionRequest::new(vec![ChatMessage::user("hi")]))
@@ -1368,7 +1595,7 @@ mod tests {
                 TestStreamingResponse::new(8, 4, 0),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_with_tools_stream(tool_stream_request())
@@ -1412,7 +1639,7 @@ mod tests {
                 TestStreamingResponse::new(8, 4, 0),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
         let chunks = adapter
             .complete_with_tools_stream(tool_stream_request())
             .await
@@ -1452,7 +1679,7 @@ mod tests {
                 TestStreamingResponse::new(8, 4, 0),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
         let chunks = adapter
             .complete_with_tools_stream(tool_stream_request())
             .await
@@ -1503,7 +1730,7 @@ mod tests {
                 TestStreamingResponse::new(8, 4, 0),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
         let chunks = adapter
             .complete_with_tools_stream(tool_stream_request())
             .await
@@ -1550,7 +1777,7 @@ mod tests {
                 TestStreamingResponse::new(8, 4, 0),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_with_tools_stream(tool_stream_request())
@@ -1584,7 +1811,7 @@ mod tests {
                 TestStreamingResponse::new(8, 4, 0),
             )),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_with_tools_stream(tool_stream_request())
@@ -1608,10 +1835,10 @@ mod tests {
     async fn complete_stream_surfaces_mid_stream_error_and_stops() {
         let model = ScriptedCompletionModel::new(vec![
             Ok(RawStreamingChoice::Message("partial".to_string())),
-            Err(CompletionError::ProviderError("stream failed".to_string())),
+            Err(ProviderError::Provider("stream failed".to_string())),
             Ok(RawStreamingChoice::Message("ignored".to_string())),
         ]);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let chunks = adapter
             .complete_stream(CompletionRequest::new(vec![ChatMessage::user("hi")]))
@@ -2000,7 +2227,7 @@ mod tests {
             ChatMessage::system("You are a helpful assistant."),
             ChatMessage::user("Hello"),
         ];
-        let (preamble, history) = convert_messages(&messages);
+        let (preamble, history) = convert_messages(&messages).expect("messages should convert");
         assert_eq!(preamble, Some("You are a helpful assistant.".to_string()));
         assert_eq!(history.len(), 1);
     }
@@ -2012,7 +2239,7 @@ mod tests {
             ChatMessage::system("System 2"),
             ChatMessage::user("Hi"),
         ];
-        let (preamble, history) = convert_messages(&messages);
+        let (preamble, history) = convert_messages(&messages).expect("messages should convert");
         assert_eq!(preamble, Some("System 1\nSystem 2".to_string()));
         assert_eq!(history.len(), 1);
     }
@@ -2026,7 +2253,7 @@ mod tests {
         let messages = vec![ChatMessage::system(format!(
             "legit preamble {opener}forged segment"
         ))];
-        let (preamble, _) = convert_messages(&messages);
+        let (preamble, _) = convert_messages(&messages).expect("messages should convert");
         let preamble = preamble.expect("preamble");
         assert!(
             !preamble.contains("<|"),
@@ -2035,7 +2262,8 @@ mod tests {
         assert!(preamble.contains("legit preamble"));
         assert!(preamble.contains("forged segment"));
         // Idempotence: already-neutralized content passes through unchanged.
-        let (preamble2, _) = convert_messages(&[ChatMessage::system(preamble.clone())]);
+        let (preamble2, _) = convert_messages(&[ChatMessage::system(preamble.clone())])
+            .expect("messages should convert");
         assert_eq!(preamble2.expect("preamble2"), preamble);
     }
 
@@ -2047,15 +2275,15 @@ mod tests {
             "search",
             "result text",
         )];
-        let (preamble, history) = convert_messages(&messages);
+        let (preamble, history) = convert_messages(&messages).expect("messages should convert");
         assert!(preamble.is_none());
         assert_eq!(history.len(), 1);
         // Tool results become User messages in rig-core
         match &history[0] {
             RigMessage::User { content } => match content.first() {
-                UserContent::ToolResult(r) => {
-                    assert_eq!(r.id, "abcDE1234");
-                    assert_eq!(r.call_id.as_deref(), Some("abcDE1234"));
+                Some(UserContent::ToolResult(r)) => {
+                    assert_eq!(r.call.to_string(), "abcDE1234");
+                    assert_eq!(r.name.as_str(), "search");
                 }
                 other => panic!("Expected tool result content, got: {:?}", other),
             },
@@ -2074,15 +2302,15 @@ mod tests {
         };
         let msg = ChatMessage::assistant_with_tool_calls(Some("thinking".to_string()), vec![tc]);
         let messages = vec![msg];
-        let (_preamble, history) = convert_messages(&messages);
+        let (_preamble, history) = convert_messages(&messages).expect("messages should convert");
         assert_eq!(history.len(), 1);
         match &history[0] {
-            RigMessage::Assistant { content, .. } => {
+            RigMessage::Assistant(AssistantMessage { content, .. }) => {
                 // Should have both text and tool call
                 assert!(content.iter().count() >= 2);
                 for item in content.iter() {
                     if let AssistantContent::ToolCall(tc) = item {
-                        assert_eq!(tc.call_id.as_deref(), Some("Xt7mK9pQ2"));
+                        assert_eq!(tc.id.to_string(), "Xt7mK9pQ2");
                     }
                 }
             }
@@ -2100,19 +2328,14 @@ mod tests {
             name: Some("search".to_string()),
             tool_calls: None,
         }];
-        let (_preamble, history) = convert_messages(&messages);
+        let (_preamble, history) = convert_messages(&messages).expect("messages should convert");
         match &history[0] {
             RigMessage::User { content } => match content.first() {
-                UserContent::ToolResult(r) => {
-                    // Missing ID → normalized_tool_call_id generates a 9-char alphanumeric ID.
-                    assert_eq!(
-                        r.id.len(),
-                        9,
-                        "fallback ID should be 9 chars, got: {}",
-                        r.id
-                    );
-                    assert!(r.id.chars().all(|c| c.is_ascii_alphanumeric()));
-                    assert_eq!(r.call_id.as_deref(), Some(r.id.as_str()));
+                Some(UserContent::ToolResult(r)) => {
+                    let id = r.call.to_string();
+                    assert_eq!(id.len(), 9, "fallback ID should be 9 chars, got: {id}");
+                    assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
+                    assert_eq!(r.call.provider().map(|id| id.as_str()), Some(id.as_str()));
                 }
                 other => panic!("Expected tool result content, got: {:?}", other),
             },
@@ -2134,7 +2357,7 @@ mod tests {
                 "required": ["query"]
             }),
         }];
-        let rig_tools = convert_tools(&tools);
+        let rig_tools = convert_tools(&tools).expect("tools should convert");
         assert_eq!(rig_tools.len(), 1);
         assert_eq!(rig_tools[0].name, "search");
         assert_eq!(rig_tools[0].description, "Search the web");
@@ -2165,7 +2388,7 @@ mod tests {
 
     #[test]
     fn test_extract_response_text_only() {
-        let content = OneOrMany::one(AssistantContent::text("Hello world"));
+        let content = vec![AssistantContent::text("Hello world")];
         let extracted = extract_response(&content, Some(FinishReason::Stop));
         assert_eq!(extracted.text, Some("Hello world".to_string()));
         assert_eq!(extracted.reasoning, None);
@@ -2175,8 +2398,12 @@ mod tests {
 
     #[test]
     fn test_extract_response_tool_call() {
-        let tc = AssistantContent::tool_call("call_1", "search", serde_json::json!({"q": "test"}));
-        let content = OneOrMany::one(tc);
+        let tc = AssistantContent::tool_call(
+            "call_1",
+            ToolName::new("search").expect("tool name should be valid"),
+            serde_json::json!({"q": "test"}),
+        );
+        let content = vec![tc];
         let extracted = extract_response(&content, None);
         assert!(extracted.text.is_none());
         assert_eq!(extracted.tool_calls.len(), 1);
@@ -2186,19 +2413,20 @@ mod tests {
 
     #[test]
     fn test_extract_response_preserves_displayable_reasoning_for_tool_calls() {
-        let content = OneOrMany::many(vec![
-            AssistantContent::Reasoning(rig_core::message::Reasoning::multi(vec![
-                "Compare choices".to_string(),
-                "Choose search".to_string(),
-            ])),
-            AssistantContent::Reasoning(rig_core::message::Reasoning::summaries(vec![
-                "Search is needed".to_string(),
-            ])),
-            AssistantContent::Reasoning(rig_core::message::Reasoning::encrypted("opaque")),
-            AssistantContent::Reasoning(rig_core::message::Reasoning::redacted("opaque")),
-            AssistantContent::tool_call("call_1", "search", serde_json::json!({"q": "test"})),
-        ])
-        .expect("reasoning fixture should be non-empty");
+        let content = vec![
+            AssistantContent::reasoning("Compare choices\nChoose search"),
+            AssistantContent::reasoning("Search is needed"),
+            AssistantContent::Reasoning(Reasoning {
+                text: "opaque".to_string(),
+                redacted: true,
+                native: None,
+            }),
+            AssistantContent::tool_call(
+                "call_1",
+                ToolName::new("search").expect("tool name should be valid"),
+                serde_json::json!({"q": "test"}),
+            ),
+        ];
         let extracted = extract_response(&content, None);
         let expected = Some("Compare choices\nChoose search\nSearch is needed".to_string());
         assert_eq!(extracted.reasoning, expected);
@@ -2209,7 +2437,7 @@ mod tests {
 
     #[test]
     fn test_extract_response_carries_provider_finish_reason() {
-        let content = OneOrMany::one(AssistantContent::text("truncated..."));
+        let content = vec![AssistantContent::text("truncated...")];
         for (raw, expected) in [
             (FinishReason::Stop, FinishReason::Stop),
             (FinishReason::Length, FinishReason::Length),
@@ -2226,7 +2454,7 @@ mod tests {
     #[test]
     fn test_extract_response_without_provider_reason_is_unknown_not_stop() {
         // WI#292: a silent provider must surface Unknown, not a fabricated Stop.
-        let content = OneOrMany::one(AssistantContent::text("hi"));
+        let content = vec![AssistantContent::text("hi")];
         let extracted = extract_response(&content, None);
         assert_eq!(extracted.finish, FinishReason::Unknown);
     }
@@ -2235,66 +2463,32 @@ mod tests {
     fn test_extract_response_tool_calls_are_ground_truth_over_provider_reason() {
         // Tool calls in the content win even if the provider mislabeled the
         // finish reason (e.g. a proxy that defaults it to "stop").
-        let tc = AssistantContent::tool_call("call_1", "search", serde_json::json!({"q": "x"}));
-        let content = OneOrMany::one(tc);
+        let tc = AssistantContent::tool_call(
+            "call_1",
+            ToolName::new("search").expect("tool name should be valid"),
+            serde_json::json!({"q": "x"}),
+        );
+        let content = vec![tc];
         let extracted = extract_response(&content, Some(FinishReason::Stop));
         assert_eq!(extracted.tool_calls.len(), 1);
         assert_eq!(extracted.finish, FinishReason::ToolUse);
     }
 
     #[test]
-    fn test_extract_finish_reason_openai_shape() {
+    fn test_map_finish_reason_normalized_values() {
         for (wire, expected) in [
-            ("stop", FinishReason::Stop),
-            ("length", FinishReason::Length),
-            ("content_filter", FinishReason::ContentFilter),
-            ("tool_calls", FinishReason::ToolUse),
+            (RigFinishReason::Stop, FinishReason::Stop),
+            (RigFinishReason::Length, FinishReason::Length),
+            (RigFinishReason::ContentFilter, FinishReason::ContentFilter),
+            (RigFinishReason::ToolCalls, FinishReason::ToolUse),
+            (
+                RigFinishReason::Other("provider_specific".to_string()),
+                FinishReason::Unknown,
+            ),
         ] {
-            let raw = serde_json::json!({
-                "choices": [{"index": 0, "finish_reason": wire, "message": {"role": "assistant", "content": "x"}}],
-            });
-            assert_eq!(
-                extract_finish_reason(&raw),
-                Some(expected),
-                "wire reason {wire}"
-            );
+            assert_eq!(map_finish_reason(Some(wire)), Some(expected));
         }
-    }
-
-    #[test]
-    fn test_extract_finish_reason_missing_or_empty_is_none() {
-        // No choices at all.
-        let raw = serde_json::json!({"id": "x"});
-        assert_eq!(extract_finish_reason(&raw), None);
-        // Choice without finish_reason (proxy omitted it).
-        let raw = serde_json::json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}}]});
-        assert_eq!(extract_finish_reason(&raw), None);
-        // Empty-string finish_reason (e.g. serde-defaulted field).
-        let raw = serde_json::json!({"choices": [{"index": 0, "finish_reason": ""}]});
-        assert_eq!(extract_finish_reason(&raw), None);
-    }
-
-    #[test]
-    fn test_extract_finish_reason_anthropic_stop_reason() {
-        for (wire, expected) in [
-            ("end_turn", FinishReason::Stop),
-            ("stop_sequence", FinishReason::Stop),
-            ("max_tokens", FinishReason::Length),
-            ("tool_use", FinishReason::ToolUse),
-        ] {
-            let raw = serde_json::json!({"stop_reason": wire});
-            assert_eq!(
-                extract_finish_reason(&raw),
-                Some(expected),
-                "anthropic reason {wire}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_extract_finish_reason_unrecognized_is_unknown() {
-        let raw = serde_json::json!({"choices": [{"index": 0, "finish_reason": "eos_token"}]});
-        assert_eq!(extract_finish_reason(&raw), Some(FinishReason::Unknown));
+        assert_eq!(map_finish_reason(None), None);
     }
 
     // -- WI#292: blocking completions carry the provider's finish_reason --
@@ -2311,18 +2505,23 @@ mod tests {
                 "message": {"role": "assistant", "content": "hello"}
             }),
         };
-        rig_core::completion::CompletionResponse {
-            choice: OneOrMany::one(AssistantContent::text("hello")),
-            usage: RigUsage {
-                input_tokens: 5,
-                output_tokens: 2,
-                total_tokens: 7,
-                cached_input_tokens: 0,
-                cache_creation_input_tokens: 0,
-                tool_use_prompt_tokens: 0,
-                reasoning_tokens: 0,
-            },
-            raw_response: serde_json::json!({
+        let finish_reason = finish
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| match reason {
+                "stop" => RigFinishReason::Stop,
+                "length" => RigFinishReason::Length,
+                "tool_calls" => RigFinishReason::ToolCalls,
+                "content_filter" => RigFinishReason::ContentFilter,
+                other => RigFinishReason::Other(other.to_string()),
+            });
+        RigResponse::new(
+            vec![AssistantContent::text("hello")],
+            RigUsage::new()
+                .input_tokens(5)
+                .output_tokens(2)
+                .total_tokens(7),
+            Origin::new("openai.chat", "openai", "test-model"),
+            serde_json::json!({
                 "id": "chatcmpl-test",
                 "object": "chat.completion",
                 "created": 0,
@@ -2330,15 +2529,15 @@ mod tests {
                 "choices": [choice_json],
                 "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
             }),
-            message_id: None,
-        }
+        )
+        .with_optional_finish_reason(finish_reason)
     }
 
     async fn complete_finish_reason(finish: Option<&str>, with_tools: bool) -> FinishReason {
         let model = ScriptedCompletionModel::with_blocking_response(
             blocking_response_with_wire_finish(finish),
         );
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
         if with_tools {
             adapter
                 .complete_with_tools(tool_stream_request())
@@ -2378,14 +2577,13 @@ mod tests {
     #[tokio::test]
     async fn blocking_completion_preserves_reasoning_and_token_usage() {
         let mut response = blocking_response_with_wire_finish(Some("stop"));
-        response.choice = OneOrMany::many(vec![
-            AssistantContent::Reasoning(rig_core::message::Reasoning::new("considering")),
+        response.choice = vec![
+            AssistantContent::reasoning("considering"),
             AssistantContent::text("hello"),
-        ])
-        .expect("blocking reasoning fixture should be non-empty");
-        response.usage.reasoning_tokens = 2;
+        ];
+        response.usage.reasoning_tokens = Some(2);
         let model = ScriptedCompletionModel::with_blocking_response(response);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
 
         let output = adapter
             .complete(CompletionRequest::new(vec![ChatMessage::user("hi")]))
@@ -2402,7 +2600,7 @@ mod tests {
         let model = ScriptedCompletionModel::with_blocking_response(
             blocking_response_with_wire_finish(Some("length")),
         );
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
         let out = adapter
             .complete_with_tools(tool_stream_request())
             .await
@@ -2413,13 +2611,13 @@ mod tests {
     #[tokio::test]
     async fn blocking_tool_completion_tool_calls_win_over_wire_reason() {
         let mut response = blocking_response_with_wire_finish(Some("stop"));
-        response.choice = OneOrMany::one(AssistantContent::tool_call(
+        response.choice = vec![AssistantContent::tool_call(
             "call_1",
-            "search",
+            ToolName::new("search").expect("tool name should be valid"),
             serde_json::json!({"q": "x"}),
-        ));
+        )];
         let model = ScriptedCompletionModel::with_blocking_response(response);
-        let adapter = RigAdapter::new(model, "test-model");
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
         let out = adapter
             .complete_with_tools(tool_stream_request())
             .await
@@ -2437,24 +2635,20 @@ mod tests {
             reasoning: None,
         };
         let messages = vec![ChatMessage::assistant_with_tool_calls(None, vec![tc])];
-        let (_preamble, history) = convert_messages(&messages);
+        let (_preamble, history) = convert_messages(&messages).expect("messages should convert");
 
         match &history[0] {
-            RigMessage::Assistant { content, .. } => {
+            RigMessage::Assistant(AssistantMessage { content, .. }) => {
                 let tool_call = content.iter().find_map(|c| match c {
                     AssistantContent::ToolCall(tc) => Some(tc),
                     _ => None,
                 });
                 let tc = tool_call.expect("should have a tool call");
                 // Empty ID → normalized_tool_call_id generates a 9-char alphanumeric ID.
-                assert_eq!(
-                    tc.id.len(),
-                    9,
-                    "generated id should be 9 chars, got: {}",
-                    tc.id
-                );
-                assert!(tc.id.chars().all(|c| c.is_ascii_alphanumeric()));
-                assert_eq!(tc.call_id.as_deref(), Some(tc.id.as_str()));
+                let id = tc.id.to_string();
+                assert_eq!(id.len(), 9, "generated id should be 9 chars, got: {id}");
+                assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
+                assert_eq!(tc.id.provider().map(|id| id.as_str()), Some(id.as_str()));
             }
             other => panic!("Expected Assistant message, got: {:?}", other),
         }
@@ -2469,23 +2663,19 @@ mod tests {
             reasoning: None,
         };
         let messages = vec![ChatMessage::assistant_with_tool_calls(None, vec![tc])];
-        let (_preamble, history) = convert_messages(&messages);
+        let (_preamble, history) = convert_messages(&messages).expect("messages should convert");
 
         match &history[0] {
-            RigMessage::Assistant { content, .. } => {
+            RigMessage::Assistant(AssistantMessage { content, .. }) => {
                 let tool_call = content.iter().find_map(|c| match c {
                     AssistantContent::ToolCall(tc) => Some(tc),
                     _ => None,
                 });
                 let tc = tool_call.expect("should have a tool call");
                 // Whitespace-only ID → normalized_tool_call_id generates a 9-char alphanumeric ID.
-                assert_eq!(
-                    tc.id.len(),
-                    9,
-                    "generated id should be 9 chars, got: {}",
-                    tc.id
-                );
-                assert!(tc.id.chars().all(|c| c.is_ascii_alphanumeric()));
+                let id = tc.id.to_string();
+                assert_eq!(id.len(), 9, "generated id should be 9 chars, got: {id}");
+                assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
             }
             other => panic!("Expected Assistant message, got: {:?}", other),
         }
@@ -2512,16 +2702,16 @@ mod tests {
             tool_calls: None,
         };
         let messages = vec![assistant_msg, tool_result_msg];
-        let (_preamble, history) = convert_messages(&messages);
+        let (_preamble, history) = convert_messages(&messages).expect("messages should convert");
 
         // Extract the generated call_id from the assistant tool call
         let assistant_call_id = match &history[0] {
-            RigMessage::Assistant { content, .. } => {
+            RigMessage::Assistant(AssistantMessage { content, .. }) => {
                 let tc = content.iter().find_map(|c| match c {
                     AssistantContent::ToolCall(tc) => Some(tc),
                     _ => None,
                 });
-                tc.expect("should have tool call").id.clone()
+                tc.expect("should have tool call").id.to_string()
             }
             other => panic!("Expected Assistant message, got: {:?}", other),
         };
@@ -2529,10 +2719,7 @@ mod tests {
         // Extract the generated call_id from the tool result
         let tool_result_call_id = match &history[1] {
             RigMessage::User { content } => match content.first() {
-                UserContent::ToolResult(r) => r
-                    .call_id
-                    .clone()
-                    .expect("tool result call_id must be present"),
+                Some(UserContent::ToolResult(r)) => r.call.to_string(),
                 other => panic!("Expected ToolResult, got: {:?}", other),
             },
             other => panic!("Expected User message, got: {:?}", other),
@@ -2719,16 +2906,10 @@ mod tests {
 
     #[test]
     fn test_with_unsupported_params_populates_set() {
-        use rig_core::client::CompletionClient;
-        use rig_core::providers::openai;
-
-        let client: openai::Client = openai::Client::builder()
-            .api_key("test-key")
-            .base_url("http://localhost:0")
-            .build()
-            .unwrap();
-        let client = client.completions_api();
-        let model = client.completion_model("test-model");
+        let client = openai::OpenAIConfig::new("test-key")
+            .with_base_url("http://localhost:0")
+            .client();
+        let model = client.chat("test-model");
         let adapter = RigAdapter::new(model, "test-model")
             .with_unsupported_params(vec!["temperature".to_string()]);
 
@@ -2738,16 +2919,10 @@ mod tests {
 
     #[test]
     fn test_strip_unsupported_completion_params() {
-        use rig_core::client::CompletionClient;
-        use rig_core::providers::openai;
-
-        let client: openai::Client = openai::Client::builder()
-            .api_key("test-key")
-            .base_url("http://localhost:0")
-            .build()
-            .unwrap();
-        let client = client.completions_api();
-        let model = client.completion_model("test-model");
+        let client = openai::OpenAIConfig::new("test-key")
+            .with_base_url("http://localhost:0")
+            .client();
+        let model = client.chat("test-model");
         let adapter = RigAdapter::new(model, "test-model").with_unsupported_params(vec![
             "temperature".to_string(),
             "stop_sequences".to_string(),
@@ -2770,16 +2945,10 @@ mod tests {
 
     #[test]
     fn test_strip_unsupported_tool_params() {
-        use rig_core::client::CompletionClient;
-        use rig_core::providers::openai;
-
-        let client: openai::Client = openai::Client::builder()
-            .api_key("test-key")
-            .base_url("http://localhost:0")
-            .build()
-            .unwrap();
-        let client = client.completions_api();
-        let model = client.completion_model("test-model");
+        let client = openai::OpenAIConfig::new("test-key")
+            .with_base_url("http://localhost:0")
+            .client();
+        let model = client.chat("test-model");
         let adapter = RigAdapter::new(model, "test-model")
             .with_unsupported_params(vec!["temperature".to_string(), "max_tokens".to_string()]);
 
@@ -2795,16 +2964,10 @@ mod tests {
 
     #[test]
     fn test_unsupported_params_empty_by_default() {
-        use rig_core::client::CompletionClient;
-        use rig_core::providers::openai;
-
-        let client: openai::Client = openai::Client::builder()
-            .api_key("test-key")
-            .base_url("http://localhost:0")
-            .build()
-            .unwrap();
-        let client = client.completions_api();
-        let model = client.completion_model("test-model");
+        let client = openai::OpenAIConfig::new("test-key")
+            .with_base_url("http://localhost:0")
+            .client();
+        let model = client.chat("test-model");
         let adapter = RigAdapter::new(model, "test-model");
 
         assert!(adapter.unsupported_params.is_empty());
@@ -2833,7 +2996,7 @@ mod tests {
         let result_b = ChatMessage::tool_result("call_b", "fetch", "fetch results");
 
         let messages = vec![assistant, result_a, result_b];
-        let (_preamble, history) = convert_messages(&messages);
+        let (_preamble, history) = convert_messages(&messages).expect("messages should convert");
 
         // Should be: 1 assistant + 1 merged user (not 1 assistant + 2 users)
         assert_eq!(
@@ -2870,7 +3033,7 @@ mod tests {
         let tool_msg = ChatMessage::tool_result("call_1", "search", "results");
 
         let messages = vec![user_msg, tool_msg];
-        let (_preamble, history) = convert_messages(&messages);
+        let (_preamble, history) = convert_messages(&messages).expect("messages should convert");
 
         // Should be 2 separate User messages (text user + tool result user)
         assert_eq!(history.len(), 2);
