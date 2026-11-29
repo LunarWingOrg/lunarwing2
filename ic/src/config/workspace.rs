@@ -254,46 +254,44 @@ mod tests {
 
     #[test]
     fn read_scope_validation_counts_characters_without_utf8_slicing() {
-        with_env("MEMORY_LAYERS", None, || {
-            for (length, expected) in [(100, "invalid characters"), (129, "exceeds 128 characters")]
-            {
-                let scope = "é".repeat(length);
-                with_env("WORKSPACE_READ_SCOPES", Some(&scope), || {
-                    let error = WorkspaceConfig::resolve("alice")
-                        .expect_err("non-ASCII or overlong scope should fail")
-                        .to_string();
-                    assert!(
-                        error.contains(expected),
-                        "expected '{expected}' for {length} characters: {error}"
-                    );
-                });
-            }
-        });
+        let _guard = lock_env();
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe { std::env::remove_var("MEMORY_LAYERS") };
+        for (length, expected) in [(100, "invalid characters"), (129, "exceeds 128 characters")] {
+            let scope = "é".repeat(length);
+            // SAFETY: the environment guard serializes access and restores the snapshot.
+            unsafe { std::env::set_var("WORKSPACE_READ_SCOPES", &scope) };
+            let error = WorkspaceConfig::resolve("alice")
+                .expect_err("non-ASCII or overlong scope should fail")
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "expected '{expected}' for {length} characters: {error}"
+            );
+        }
     }
 
     #[test]
     fn channels_do_not_resolve_workspace_environment() {
-        with_env("GATEWAY_ENABLED", Some("true"), || {
-            with_env("WORKSPACE_READ_SCOPES", None, || {
-                with_env("MEMORY_LAYERS", Some("not json"), || {
-                    crate::config::ChannelsConfig::resolve(
-                        &crate::settings::Settings::default(),
-                        "owner",
-                    )
-                    .expect("channels should leave MEMORY_LAYERS to WorkspaceConfig");
-                });
-            });
-            with_env("MEMORY_LAYERS", None, || {
-                let long_scope = "a".repeat(129);
-                with_env("WORKSPACE_READ_SCOPES", Some(&long_scope), || {
-                    crate::config::ChannelsConfig::resolve(
-                        &crate::settings::Settings::default(),
-                        "owner",
-                    )
-                    .expect("channels should leave WORKSPACE_READ_SCOPES to WorkspaceConfig");
-                });
-            });
-        });
+        let _guard = lock_env();
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::set_var("GATEWAY_ENABLED", "true");
+            std::env::remove_var("GATEWAY_USER_TOKENS");
+            std::env::remove_var("WORKSPACE_READ_SCOPES");
+            std::env::set_var("MEMORY_LAYERS", "not json");
+        }
+        crate::config::ChannelsConfig::resolve(&crate::settings::Settings::default(), "owner")
+            .expect("channels should leave MEMORY_LAYERS to WorkspaceConfig");
+
+        let long_scope = "a".repeat(129);
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::remove_var("MEMORY_LAYERS");
+            std::env::set_var("WORKSPACE_READ_SCOPES", &long_scope);
+        }
+        crate::config::ChannelsConfig::resolve(&crate::settings::Settings::default(), "owner")
+            .expect("channels should leave WORKSPACE_READ_SCOPES to WorkspaceConfig");
     }
 
     #[test]
