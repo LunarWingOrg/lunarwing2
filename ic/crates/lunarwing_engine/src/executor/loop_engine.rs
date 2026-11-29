@@ -31,6 +31,12 @@ pub(crate) const INITIAL_PERSISTED_STATE_METADATA_KEY: &str = "initial_persisted
 /// sanitized on this revision.
 pub(crate) const SANITIZED_AT_METADATA_KEY: &str = "sanitized_at";
 
+/// Metadata key recording which identity-preamble variant composed this
+/// thread's System message (`"shared"` or `"direct"`). Shared threads consult
+/// it to repair a System message built before the group split (WI#940); a
+/// direct thread never needs the stamp.
+pub(crate) const SYSTEM_PROMPT_SCOPE_METADATA_KEY: &str = "system_prompt_scope";
+
 /// Cached tool-output keys purged unconditionally before execution
 /// (work item #109 scope B, Tier 1). These are write-only caches: the
 /// orchestrator stores tool outputs under the action name and step-return
@@ -363,6 +369,34 @@ impl ExecutionLoop {
             Vec::new()
         };
 
+        // WI#940: a System message is composed once and retained for the
+        // thread's lifetime, so a room thread created before the group split
+        // would keep the direct preamble (MEMORY.md/profile) and keep leaking
+        // for as long as it is reused. Fail closed: when a shared thread's
+        // System message was not composed from the shared variant, drop it and
+        // let this run rebuild the prompt — history (user/assistant/tool
+        // turns) is untouched.
+        if self.thread.config.shared_conversation {
+            let composed_shared = self
+                .thread
+                .metadata
+                .get(SYSTEM_PROMPT_SCOPE_METADATA_KEY)
+                .and_then(serde_json::Value::as_str)
+                == Some("shared");
+            if !composed_shared {
+                let before = self.thread.messages.len();
+                self.thread
+                    .messages
+                    .retain(|m| m.role != crate::types::message::MessageRole::System);
+                if self.thread.messages.len() != before {
+                    debug!(
+                        thread_id = %self.thread.id,
+                        "rebuilt shared-conversation system prompt with the group preamble (WI#940)"
+                    );
+                }
+            }
+        }
+
         // Inject CodeAct/RLM system prompt if none exists
         if !self
             .thread
@@ -439,6 +473,21 @@ impl ExecutionLoop {
             self.thread
                 .messages
                 .insert(0, ThreadMessage::system(system_prompt));
+
+            // WI#940: record which preamble variant composed this System
+            // message so a later run on a shared thread can tell whether it is
+            // safe to reuse (see the repair pass above).
+            let scope = if self.thread.config.shared_conversation {
+                "shared"
+            } else {
+                "direct"
+            };
+            if let Some(metadata) = self.thread.metadata.as_object_mut() {
+                metadata.insert(
+                    SYSTEM_PROMPT_SCOPE_METADATA_KEY.into(),
+                    serde_json::json!(scope),
+                );
+            }
         }
         self.persist_runtime_state(None, &mut persisted_event_count)
             .await?;
@@ -1033,6 +1082,76 @@ mod tests {
             .find(|m| m.role == crate::types::message::MessageRole::System)
             .expect("system message must exist");
         assert!(!system.content.contains("## Channel Constraints"));
+    }
+
+    #[tokio::test]
+    async fn shared_thread_rebuilds_a_system_prompt_composed_before_the_group_split() {
+        // WI#940: a room thread persisted before the split carries a System
+        // message built from the direct preamble. It must be dropped and
+        // recomposed from the group preamble, while conversation history stays.
+        let config = ThreadConfig {
+            shared_conversation: true,
+            ..ThreadConfig::default()
+        };
+        let (exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
+        let mut exec = exec.with_identity_preamble("GROUP PREAMBLE ONLY".to_string());
+        exec.thread
+            .messages
+            .insert(0, ThreadMessage::system("LEAKED_MEMORY_MARKER".to_string()));
+        exec.thread
+            .messages
+            .push(ThreadMessage::user("hello".to_string()));
+        exec.thread.goal = "ok".to_string();
+
+        exec.run().await.expect("run should complete");
+
+        let system = exec
+            .thread
+            .messages
+            .iter()
+            .find(|m| m.role == crate::types::message::MessageRole::System)
+            .expect("system message must exist");
+        assert!(system.content.contains("GROUP PREAMBLE ONLY"));
+        assert!(!system.content.contains("LEAKED_MEMORY_MARKER"));
+        assert!(
+            exec.thread
+                .messages
+                .iter()
+                .any(|m| m.role == crate::types::message::MessageRole::User
+                    && m.content == "hello"),
+            "conversation history must survive the prompt rebuild"
+        );
+        assert_eq!(
+            exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
+            "shared"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_thread_keeps_its_existing_system_prompt() {
+        let (exec, _tx) = make_loop(
+            vec![text_response("ok")],
+            Vec::new(),
+            ThreadConfig::default(),
+        )
+        .await;
+        let mut exec = exec.with_identity_preamble("DIRECT PREAMBLE".to_string());
+        exec.thread.messages.insert(
+            0,
+            ThreadMessage::system("EXISTING_DIRECT_PROMPT".to_string()),
+        );
+        exec.thread.goal = "ok".to_string();
+
+        exec.run().await.expect("run should complete");
+
+        let system = exec
+            .thread
+            .messages
+            .iter()
+            .find(|m| m.role == crate::types::message::MessageRole::System)
+            .expect("system message must exist");
+        assert!(system.content.contains("EXISTING_DIRECT_PROMPT"));
+        assert!(!system.content.contains("DIRECT PREAMBLE"));
     }
 
     #[tokio::test]
