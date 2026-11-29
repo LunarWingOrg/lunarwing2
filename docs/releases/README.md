@@ -1,7 +1,7 @@
 # Release Notes
 
-The v2.2.3.0 release-notes draft is pending. Drafts live at the repository
-root until the maintainer moves them here when tagging the release.
+The [v2.2.3.0 release-notes draft](../../RELEASE-v2.2.3.0.md) lives at the
+repository root until the maintainer moves it here when tagging the release.
 
 ## Released versions
 
