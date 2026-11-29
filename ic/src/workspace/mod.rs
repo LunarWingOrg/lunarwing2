@@ -2390,7 +2390,9 @@ impl Workspace {
 
     /// Build the system prompt with timezone-aware daily log dates.
     ///
-    /// Uses the given timezone to determine "today" and "yesterday" for daily log injection.
+    /// Uses the given timezone to determine "today" and "yesterday" for daily
+    /// log injection. Daily logs are injected only when `is_group_chat` is
+    /// false, matching MEMORY.md (WI#941).
     pub async fn system_prompt_for_context_tz(
         &self,
         is_group_chat: bool,
@@ -2402,8 +2404,9 @@ impl Workspace {
 
     /// Build the system prompt, optionally excluding personal memory.
     ///
-    /// When `is_group_chat` is true, MEMORY.md is excluded to prevent
-    /// leaking personal context into group conversations.
+    /// When `is_group_chat` is true, MEMORY.md and the last two daily logs are
+    /// excluded, along with profile/onboarding data, to prevent leaking
+    /// personal context into group conversations.
     pub async fn system_prompt_for_context(
         &self,
         is_group_chat: bool,
@@ -2493,23 +2496,29 @@ impl Workspace {
             parts.push(format!("## Long-Term Memory\n\n{}", doc.content));
         }
 
-        // Add today's memory context (last 2 days of daily logs)
-        let today = match tz {
-            Some(t) => crate::timezone::today_in_tz(t),
-            None => Utc::now().date_naive(),
-        };
-        let yesterday = today.pred_opt().unwrap_or(today);
+        // Add today's memory context (last 2 days of daily logs). Dailies are
+        // LLM-appended private notes and a prompt-write surface (see
+        // `is_daily_log_file`), so they follow MEMORY.md: direct/main sessions
+        // only, never group chats. Gating here also avoids creating empty day
+        // files in the owner's scope on every room turn (WI#941).
+        if !is_group_chat {
+            let today = match tz {
+                Some(t) => crate::timezone::today_in_tz(t),
+                None => Utc::now().date_naive(),
+            };
+            let yesterday = today.pred_opt().unwrap_or(today);
 
-        for date in [today, yesterday] {
-            if let Ok(doc) = self.daily_log(date).await
-                && !doc.content.is_empty()
-            {
-                let header = if date == today {
-                    "## Today's Notes"
-                } else {
-                    "## Yesterday's Notes"
-                };
-                parts.push(format!("{}\n\n{}", header, doc.content));
+            for date in [today, yesterday] {
+                if let Ok(doc) = self.daily_log(date).await
+                    && !doc.content.is_empty()
+                {
+                    let header = if date == today {
+                        "## Today's Notes"
+                    } else {
+                        "## Yesterday's Notes"
+                    };
+                    parts.push(format!("{}\n\n{}", header, doc.content));
+                }
             }
         }
 
@@ -3956,6 +3965,51 @@ mod runtime_index_tests {
     async fn create_test_workspace() -> (Workspace, tempfile::TempDir) {
         let (db, temp_dir) = create_test_database().await;
         (Workspace::new_with_db("runtime_index_test", db), temp_dir)
+    }
+
+    #[tokio::test]
+    async fn group_chat_prompt_excludes_private_memory_and_daily_logs() {
+        let (workspace, _temp_dir) = create_test_workspace().await;
+        workspace
+            .write("AGENTS.md", "identity marker")
+            .await
+            .expect("write AGENTS.md");
+        workspace
+            .write("MEMORY.md", "memory marker")
+            .await
+            .expect("write MEMORY.md");
+        let today = Utc::now().date_naive();
+        workspace
+            .write(&format!("daily/{today}.md"), "daily marker")
+            .await
+            .expect("write daily log");
+
+        let direct = workspace
+            .system_prompt_for_context(false)
+            .await
+            .expect("direct prompt");
+        assert!(direct.contains("identity marker"));
+        assert!(direct.contains("## Long-Term Memory"));
+        assert!(direct.contains("daily marker"));
+        assert!(direct.contains("## Today's Notes"));
+
+        for group in [
+            workspace
+                .system_prompt_for_context(true)
+                .await
+                .expect("group prompt"),
+            workspace
+                .system_prompt_for_context_tz(true, chrono_tz::UTC)
+                .await
+                .expect("group prompt with timezone"),
+        ] {
+            assert!(group.contains("identity marker"));
+            assert!(!group.contains("## Long-Term Memory"));
+            assert!(!group.contains("memory marker"));
+            assert!(!group.contains("daily marker"));
+            assert!(!group.contains("## Today's Notes"));
+            assert!(!group.contains("## Yesterday's Notes"));
+        }
     }
 
     #[tokio::test]

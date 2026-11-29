@@ -1917,9 +1917,11 @@ mod prompt_handlers {
                 assert!(!prompt.contains("## Interaction Style"));
                 assert!(!prompt.contains("## Personalization"));
                 assert!(
-                    prompt.contains(&format!("Notes for {local_today}")),
-                    "dailies still participate in group composition"
+                    !prompt.contains(&format!("Notes for {local_today}")),
+                    "daily logs must not reach group composition (WI#941)"
                 );
+                assert!(!prompt.contains("## Today's Notes"));
+                assert!(!prompt.contains("## Yesterday's Notes"));
             }
         }
 
