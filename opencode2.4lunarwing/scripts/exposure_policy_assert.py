@@ -14,9 +14,9 @@ Assertions (opencode2 lane):
   2. config/opencode2.json pins "update": "disable".
   3. config/opencode2.json carries the shell deny rules for the
      self-exposure subcommands (control 2, config layer), and sets neither
-     experimental.all_flags nor any of the three pinned-off flags —
-     console_watches, mcp_events, artifacts (WI#609, !2398 AAV-1; WI#785
-     AGN-2: every pinned surface stays off).
+     experimental.all_flags nor any pinned-off v2.4.2 registry flag. Every
+     negative in the wrapper pin must name a reviewed registry key (WI#947):
+     a removed flag fails instead of passing as a silent no-op.
   4. entrypoint.sh starts the server with a password and a loopback default
      hostname, never invokes service mode, never passes --service, defaults
      OPENCODE_BIN to the exposure-guard wrapper (not the real binary), and
@@ -26,10 +26,10 @@ Assertions (opencode2 lane):
      service/pair subcommands, the --service flag, every --hostname
      occurrence, and `auth login` with an http(s) target (the well-known
      remote-config registration, WI#750) (control 2, wrapper layer). It also forces
-     OPENCODE_FLAGS=-console_watches,-mcp_events,-artifacts right before it
-     execs the real binary (WI#609, !2398 AAV-1; WI#785 AGN-2): those two
-     statements must be the last two code lines, and no other code line may
-     launch the binary or touch the variable.
+     the reviewed six-negative OPENCODE_FLAGS pin right before it execs the real
+     binary (WI#609, !2398 AAV-1; WI#785 AGN-2; WI#947): those two statements
+     must be the last two code lines, and no other code line may launch the
+     binary or touch the variable.
   6. --binary PATH: the built opencode binary contains no OpenTunnel client
      markers (controls 5 + 8).
   7. --image-filesystem: the installed boot files, scripts and config are
@@ -49,11 +49,12 @@ Assertions (opencode2 lane):
      --image-env-file from the actual image config. Host ownership and the CI
      job's own environment are never treated as image facts; the CI driver
      separately pins the complete runtime config, including PATH order.
-  8. WI#665/WI#745: config/managed/opencode.json carries the exact reviewed
-     policy set — the `integration.use` deny that withholds the OpenCode
-     Console Library, and managed wildcard allows for every action upstream
-     enforces — and nothing else (a managed document outranks every other
-     config layer, so any other key there would shadow the lane's own); its
+  8. WI#665/WI#745/WI#947: config/managed/opencode.json carries the exact
+     reviewed policy set — the `integration.use` deny that withholds the
+     OpenCode Console Library, and managed wildcard allows for every action
+     upstream enforces — plus the sole ordinary setting `automations: false`.
+     No other setting is allowed: a managed document outranks every other
+     config layer, so any other key there would shadow the lane's own. The
      resource pattern covers both forms upstream builds (the bare integration
      ID for an environment credential and `<integration>#<account>` for a
      saved login); the installed /etc/opencode/opencode.json is root-owned,
@@ -90,17 +91,37 @@ OPENTUNNEL_MARKERS = (b"opentunnel.xyz", b"@opentunnel/client", b"@opentunnel/pr
 # sync with sessionPermissions() in scripts/opencode_task_executor.ts.
 REQUIRED_SHELL_DENIES = tuple(f"*opencode {sub} *" for sub in ("service", "pair", "serve"))
 
-# WI#609, !2398 AAV-1 / WI#785 AGN-2: opencode v2.2.7 shipped Console event
-# watches, a remote steering channel through OpenCode Console, behind the
-# feature flag `console_watches`; v2.3.2 adds two surfaces of the same kind,
-# `mcp_events` (MCP push-event wake-ups) and `artifacts` (a publisher that
-# uploads to OpenCode Console). The lane keeps all three off in two places. The
-# lane config must not turn one on (`experimental.all_flags` turns every flag
-# on). And the wrapper forces each off in OPENCODE_FLAGS, which upstream
-# resolves before every config document, a project's own opencode.json
-# included. Pinning the two new flags off applies the v2.2.7 decision ("record
-# the surface, pin it off") rather than the weaker "off by default".
-PINNED_OFF_FLAGS = ("console_watches", "mcp_events", "artifacts")
+# WI#947: the complete v2.4.2 registry. compile_out_remote_tunnel.py parses
+# the real registry and its test asserts that both copies stay identical.
+REVIEWED_FLAGS = (
+    "artifacts",
+    "compaction_jobs",
+    "console_watches",
+    "full_codemode",
+    "home_memory",
+    "machines",
+    "mcp_skills",
+    "media_blob",
+    "model_speeds",
+    "opencode_api",
+    "project_overlay",
+    "recommended_api",
+    "sqlite_fts",
+    "todo",
+)
+# Explicit negatives outrank every workspace config document. Keep the two
+# existing Console surfaces off and close the four new instruction/machine/
+# persistence paths that experimental.all_flags could otherwise open.
+# mcp_events and automations are deliberately absent: neither is a registry
+# key at v2.4.2; their controls are the compile-out and managed setting.
+PINNED_OFF_FLAGS = (
+    "console_watches",
+    "artifacts",
+    "mcp_skills",
+    "machines",
+    "home_memory",
+    "project_overlay",
+)
 FORBIDDEN_EXPERIMENTAL_FLAGS = ("all_flags", *PINNED_OFF_FLAGS)
 WRAPPER_FLAG_PIN = 'export OPENCODE_FLAGS="' + ",".join("-" + flag for flag in PINNED_OFF_FLAGS) + '"'
 WRAPPER_EXEC = 'exec "$REAL_OPENCODE" "$@"'
@@ -108,7 +129,7 @@ REAL_BINARY_PATH = "/usr/local/lib/opencode2/opencode"
 # SHA-256 over the wrapper's code lines (comments and blank lines stripped),
 # so ANY code edit — including one the shape checks below do not name — needs
 # a review of this checker in the same commit (WI#609 ABH-2).
-WRAPPER_CODE_DIGEST = "ada4eb7505ca9867e5e86bfd1fcd0fad8a293c72dcdc5752ad1d262c005b68ca"
+WRAPPER_CODE_DIGEST = "9f0032a9687407aedde77674f366e5c711fe15207af20cb8aaf97f6e4e76a71e"
 # Shell features that can make the wrapper's tail unreachable or change what
 # its last two lines mean. The wrapper needs none of them. Dot-sourcing is
 # refused wherever it appears, not only at a line start.
@@ -143,9 +164,11 @@ MANAGED_POLICY_ALLOW_ACTIONS = (
     "plugin.use",
 )
 # A managed config document outranks every other layer for ordinary settings,
-# so the shipped file may carry `policies` and nothing else: an `experimental`
-# or `model` key there would shadow the lane's own values.
-MANAGED_POLICY_ONLY_KEYS = frozenset({"policies"})
+# so only the policies and the single WI#947 off switch are allowed. In
+# particular an `experimental` or `model` key would shadow the lane's values.
+# automations=false belongs here, not only in OPENCODE_CONFIG: managed settings
+# are the sole layer that outranks a task-writable project document.
+MANAGED_POLICY_ONLY_KEYS = frozenset({"policies", "automations"})
 # The complete reviewed statement set. A managed allow outranks every lower
 # layer's deny for its action, so it must be present deliberately, once, with
 # the wildcard resource, and nothing else may be added.
@@ -192,6 +215,10 @@ def check_managed_policy(lane: pathlib.Path) -> None:
              f"document outranks every other config layer, so {extra} there would shadow "
              "the lane's own settings (WI#665)")
         return
+    if document.get("automations") is not False:
+        fail(f"{source} must pin \"automations\": false in the managed layer — "
+             "a project or task config must not enable the scheduler (WI#947)")
+        return
     statements = document.get("policies")
     if not isinstance(statements, list) or not statements:
         fail(f"{source} must carry a non-empty \"policies\" array (WI#665)")
@@ -224,8 +251,9 @@ def check_managed_policy(lane: pathlib.Path) -> None:
         fail(f"{source} integration.use deny must cover {MANAGED_POLICY_RESOURCE!r} "
              "for both the bare and the account-qualified resource (WI#665)")
         return
-    check(f"{source} denies the {MANAGED_POLICY_INTEGRATION} integration and "
-          "allows the eight upstream policy actions in the managed layer")
+    check(f"{source} denies the {MANAGED_POLICY_INTEGRATION} integration, "
+          "allows the eight upstream policy actions and pins automations=false "
+          "in the managed layer")
 
 
 def _managed_directory_extras(
@@ -345,6 +373,20 @@ def fail(message: str) -> None:
 
 def check(message: str) -> None:
     print(f"ok: {message}")
+
+
+def check_flag_registry() -> None:
+    """Reject a wrapper negative that v2.4.2 would silently ignore."""
+    if len(set(REVIEWED_FLAGS)) != len(REVIEWED_FLAGS):
+        fail("the reviewed v2.4.2 flag registry contains a duplicate key")
+        return
+    unknown = sorted(set(PINNED_OFF_FLAGS) - set(REVIEWED_FLAGS))
+    if unknown:
+        fail(f"wrapper pin contains a negative for non-existent flag(s) {unknown} — "
+             "upstream ignores unknown OPENCODE_FLAGS entries; re-read the registry "
+             "and replace the control before bumping (WI#947)")
+        return
+    check(f"wrapper pin names only reviewed v2.4.2 registry keys: {list(PINNED_OFF_FLAGS)}")
 
 
 def check_config(lane: pathlib.Path, config_name: str, is_v2: bool) -> None:
@@ -584,8 +626,8 @@ def check_wrapper(lane: pathlib.Path) -> None:
         problems.append("the line before the pin ends in a shell operator that continues into it")
     if problems:
         fail(f"{wrapper} must end with exactly {WRAPPER_FLAG_PIN!r} then {WRAPPER_EXEC!r} and "
-             f"launch the real binary nowhere else: {problems} — all three pinned flags "
-             "stay off (WI#609 AAV-1, WI#785 AGN-2)")
+             f"launch the real binary nowhere else: {problems} — all six pinned flags "
+             "stay off (WI#609 AAV-1, WI#785 AGN-2, WI#947)")
         return
     digest = hashlib.sha256("\n".join(code).encode()).hexdigest()
     if digest != WRAPPER_CODE_DIGEST:
@@ -593,7 +635,7 @@ def check_wrapper(lane: pathlib.Path) -> None:
              "wrapper code edit must be reviewed and WRAPPER_CODE_DIGEST updated in the same "
              "commit (WI#609 ABH-2)")
         return
-    check("wrapper forces OPENCODE_FLAGS=-console_watches,-mcp_events,-artifacts before the real binary starts")
+    check(f"wrapper forces {WRAPPER_FLAG_PIN.removeprefix('export ')} before the real binary starts")
 
 
 def check_binary(binary: pathlib.Path) -> None:
@@ -1012,6 +1054,8 @@ def main() -> int:
         return 1
 
     config_name = args.config or ("opencode2.json" if is_v2 else "opencode.json")
+    if is_v2:
+        check_flag_registry()
     check_config(lane, config_name, is_v2)
     check_entrypoint(lane, is_v2)
     if is_v2:
