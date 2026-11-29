@@ -254,6 +254,13 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
             "the wrapper's OPENCODE_FLAGS pin is unverified, update this anchor before bumping"
         )
 
+    registry_text = files[FLAG_REGISTRY].read_text(encoding="utf-8")
+    if REGISTRY_ALIAS_RE.search(registry_text) or any(
+        "ConfigFlag.aliases" in files[path].read_text(encoding="utf-8")
+        for path in (FLAG_FACADE, FLAG_RESOLVER)
+    ):
+        raise fail("v2.4.2 must not reintroduce the removed flag aliases export or resolver fallback")
+
     for relative, expected in FLAG_FILE_DIGESTS.items():
         actual = hashlib.sha256((root / relative).read_bytes()).hexdigest()
         if actual != expected:
@@ -264,7 +271,6 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
                 f"{_registry_diagnosis(files[FLAG_REGISTRY])}"
             )
 
-    registry_text = files[FLAG_REGISTRY].read_text(encoding="utf-8")
     registry_block = REGISTRY_BLOCK_RE.search(registry_text)
     if registry_block is None:
         raise fail(f"{FLAG_REGISTRY} no longer declares the reviewed registry block")
@@ -274,12 +280,6 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
             f"parsed v2.4.2 registry {list(registry)} differs from REVIEWED_FLAGS "
             f"{list(REVIEWED_FLAGS)} — update both policy checkers only after review"
         )
-    if REGISTRY_ALIAS_RE.search(registry_text) or any(
-        "ConfigFlag.aliases" in files[path].read_text(encoding="utf-8")
-        for path in (FLAG_FACADE, FLAG_RESOLVER)
-    ):
-        raise fail("v2.4.2 must not reintroduce the removed flag aliases export or resolver fallback")
-
     plugin_lines = [
         line.strip()
         for line in files[CONSOLE_PLUGIN].read_text(encoding="utf-8").splitlines()
