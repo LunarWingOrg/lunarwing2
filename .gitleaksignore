@@ -18,7 +18,7 @@ ic/src/context/fallback.rs:generic-api-key:233
 ic/src/channels/wasm/router.rs:generic-api-key:907
 ic/src/channels/wasm/router.rs:generic-api-key:932
 ic/src/channels/wasm/router.rs:generic-api-key:981
-ic/tests/e2e/conftest.py:generic-api-key:515
+ic/tests/e2e/conftest.py:generic-api-key:513
 ic/tests/config_round_trip.rs:generic-api-key:146
 lunarwing_mt_onboard/secrets_tests.py:generic-api-key:116
 ic/tests/test-pages/yahoo/source.html:generic-api-key:1835
