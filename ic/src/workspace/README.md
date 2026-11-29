@@ -536,10 +536,12 @@ When a workspace has additional read scopes (via `with_additional_read_scopes`),
 the prompt for a shared conversation. Because other participants read the agent's
 output, group prompts exclude the owner's private notes: `MEMORY.md`, the last
 two `daily/*.md` logs (today and yesterday), `context/profile.json` (both
-tiers), profile onboarding, and `context/assistant-directives.md`. Identity and
-configuration files (`AGENTS.md`, `SOUL.md`, `USER.md`, `IDENTITY.md`,
-`TOOLS.md`) are still injected. Daily logs were previously injected into every
-prompt regardless of `is_group_chat`; they follow `MEMORY.md` now.
+tiers), profile onboarding, and `context/assistant-directives.md`. They also strip
+USER.md's generated `profile-sync` sections (WI#960), which would otherwise mirror
+the same psychographic profile. Hand-written USER.md sections and the other
+identity and configuration files (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`, `TOOLS.md`)
+remain injected. Daily logs were previously injected into every prompt regardless
+of `is_group_chat`; they follow `MEMORY.md` now.
 
 ### Lorebooks
 
