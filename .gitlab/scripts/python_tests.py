@@ -117,6 +117,11 @@ def main() -> int:
         load_file_suite(ROOT / ".gitlab" / "tests" / "test_deny_toml_guards.py"),
         records,
     )
+    vendor_ok, vendor_total, vendor_skipped = run_loaded_suite(
+        "vendored git-source guards",
+        load_file_suite(ROOT / ".gitlab" / "tests" / "test_vendor_git_sources.py"),
+        records,
+    )
     scan_ok, scan_total, scan_skipped = run_loaded_suite(
         "two-pass secret scanning",
         load_file_suite(ROOT / ".gitlab" / "tests" / "test_scan_secrets.py"),
@@ -134,11 +139,20 @@ def main() -> int:
     )
 
     junit.write(REPORT_PATH, records)
-    total += adapter_total + computer_total + guard_total + scan_total + edge_total + bounded_total
+    total += (
+        adapter_total
+        + computer_total
+        + guard_total
+        + vendor_total
+        + scan_total
+        + edge_total
+        + bounded_total
+    )
     skipped += (
         adapter_skipped
         + computer_skipped
         + guard_skipped
+        + vendor_skipped
         + scan_skipped
         + edge_skipped
         + bounded_skipped
@@ -151,6 +165,7 @@ def main() -> int:
         or not adapter_ok
         or not computer_ok
         or not guard_ok
+        or not vendor_ok
         or not scan_ok
         or not edge_ok
         or not bounded_ok
