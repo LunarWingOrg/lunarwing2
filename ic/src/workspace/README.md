@@ -450,9 +450,10 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   valid completion marker suppresses bootstrap on later startups; complete
   markers from before schema versioning still count. Without a valid marker,
   the next enabled startup retries the import and skips already-imported notes.
-  Per-note failures are logged and recorded without blocking the
-  marker, so unimportable upstream notes cannot turn the one-shot seed into a
-  per-boot rescan. The env flag is written only on the add-tenant path — never
+  Per-note operational failures and deterministic source rejections are logged
+  and recorded without blocking the marker, so unimportable upstream notes
+  cannot turn the one-shot seed into a per-boot rescan. The env flag is written
+  only on the add-tenant path — never
   by `configure-study-mcp` or `upgrade-tenant` — so existing tenants upgraded
   to a seed-capable binary are never seeded.
 - **Normalized path collisions (WI#942)** — bootstrap and additive refresh sort
@@ -478,6 +479,12 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   cross-process single-flight lock, durable revision/failure state, and bounded
   exponential failure backoff. Each pass imports at most 500 missing notes and
   10 MiB by default. Existing paths are never changed or deleted.
+- **Invalid sources are not sync failures** — malformed metadata, invalid
+  slugs or tags, empty or oversize bodies, non-UTF-8 input, and raw NUL bytes
+  increment `notes_skipped_invalid` and emit a reasoned warning. They do not
+  prevent a fully scanned revision from completing. Per-note file read and
+  workspace lookup/write failures increment `notes_failed`, retain the prior
+  completed revision, and use failure backoff.
 - `add-tenant --with-study-mcp` is the opt-in path for new tenants and enables
   both the one-shot bootstrap and additive refresh. Existing tenants opt in with
   `configure-study-mcp <tenant> --enable-knowledge-sync`, then restart once.

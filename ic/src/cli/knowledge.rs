@@ -48,12 +48,13 @@ pub async fn run_knowledge_refresh_command(
         );
     } else {
         println!(
-            "Knowledge refresh (mode={} revision={}): added={}, existing={}, deferred={}, failed={}, collided={}, bytes={}",
+            "Knowledge refresh (mode={} revision={}): added={}, existing={}, deferred={}, invalid={}, failed={}, collided={}, bytes={}",
             report.mode,
             report.source_revision.as_deref().unwrap_or("unknown"),
             report.notes_added,
             report.notes_existing,
             report.notes_deferred,
+            report.notes_skipped_invalid,
             report.notes_failed,
             report.notes_collided,
             report.bytes_added,
