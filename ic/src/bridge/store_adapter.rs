@@ -107,6 +107,9 @@ pub struct HybridStore {
     /// Test-only paths whose workspace reads fail, to pin boot read warnings.
     #[cfg(test)]
     fail_workspace_reads: Mutex<HashSet<String>>,
+    /// Test-only paths whose primary workspace listings fail.
+    #[cfg(test)]
+    fail_workspace_lists: Mutex<HashSet<String>>,
 }
 
 impl HybridStore {
@@ -139,6 +142,8 @@ impl HybridStore {
             fail_next_doc_save: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_workspace_reads: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            fail_workspace_lists: Mutex::new(HashSet::new()),
         }
     }
 
@@ -204,7 +209,7 @@ impl HybridStore {
         })
         .await;
         // Missions live under each project: engine/projects/{slug}/missions/{slug}/mission.json
-        let missions_unparseable = self.load_missions_from_projects(ws).await?;
+        let missions_dropped = self.load_missions_from_projects(ws).await?;
 
         // Backfill archived threads referenced by missions but missing from the
         // active threads map (threads archived before the fix that preserves
@@ -228,7 +233,7 @@ impl HybridStore {
             events,
             leases,
             missions,
-            missions_unparseable,
+            missions_dropped,
             docs,
             "loaded engine state from workspace"
         );
@@ -684,6 +689,20 @@ impl HybridStore {
             });
         }
         ws.read_primary(path).await
+    }
+
+    async fn list_workspace_primary(
+        &self,
+        ws: &Workspace,
+        directory: &str,
+    ) -> Result<Vec<WorkspaceEntry>, crate::error::WorkspaceError> {
+        #[cfg(test)]
+        if self.fail_workspace_lists.lock().await.contains(directory) {
+            return Err(crate::error::WorkspaceError::IoError {
+                reason: "injected workspace listing failure".to_owned(),
+            });
+        }
+        ws.list_primary(directory).await
     }
 
     /// Load every persisted record under `directory` into the in-memory maps.
@@ -1149,24 +1168,40 @@ impl HybridStore {
     /// Load missions from within each project directory.
     ///
     /// Scans `engine/projects/*/missions/*/mission.json`. Returns the number
-    /// of records dropped for an unparseable document so the caller can
-    /// surface a boot-level alert (WI#930).
+    /// of mission records or listings dropped for a read or parse failure so
+    /// the caller can surface a boot-level alert (WI#930, WI#963).
     async fn load_missions_from_projects(&self, ws: &Workspace) -> Result<usize, EngineError> {
-        let project_dirs = match ws.list_primary(PROJECTS_PREFIX).await {
+        let mut dropped = 0usize;
+        let project_dirs = match self.list_workspace_primary(ws, PROJECTS_PREFIX).await {
             Ok(entries) => entries,
-            Err(_) => return Ok(0),
+            Err(e) => {
+                dropped += 1;
+                warn!(
+                    path = ?PROJECTS_PREFIX,
+                    "dropping missions: failed to list project directories"
+                );
+                debug!(path = ?PROJECTS_PREFIX, "dropping missions: project listing error: {e}");
+                Vec::new()
+            }
         };
 
-        let mut unparseable = 0usize;
         let mut candidates = Vec::new();
         for proj_entry in project_dirs {
             if !proj_entry.is_directory {
                 continue;
             }
             let missions_dir = format!("{}/missions", proj_entry.path);
-            let mission_dirs = match ws.list_primary(&missions_dir).await {
+            let mission_dirs = match self.list_workspace_primary(ws, &missions_dir).await {
                 Ok(entries) => entries,
-                Err(_) => continue,
+                Err(e) => {
+                    dropped += 1;
+                    warn!(
+                        path = ?missions_dir,
+                        "dropping missions: failed to list mission directories"
+                    );
+                    debug!(path = ?missions_dir, "dropping missions: mission listing error: {e}");
+                    continue;
+                }
             };
             for mission_entry in mission_dirs {
                 if !mission_entry.is_directory {
@@ -1176,6 +1211,7 @@ impl HybridStore {
                 let doc = match self.read_workspace_primary(ws, &mission_file).await {
                     Ok(doc) => doc,
                     Err(e) => {
+                        dropped += 1;
                         warn!(
                             path = ?mission_file,
                             record_id = "unknown",
@@ -1198,7 +1234,7 @@ impl HybridStore {
                             // project and mission names (OA-8). Validate the
                             // stored id too: corrupt ids can contain arbitrary
                             // text or newlines (OF-1).
-                            unparseable += 1;
+                            dropped += 1;
                             let mission_id = record_uuid_field(&raw, "id")
                                 .unwrap_or_else(|| "unknown".to_owned());
                             let quarantine = self
@@ -1224,7 +1260,7 @@ impl HybridStore {
                         }
                     },
                     Err(e) => {
-                        unparseable += 1;
+                        dropped += 1;
                         let quarantine = self
                             .quarantine_unparseable_mission(ws, &mission_file, &doc.content)
                             .await;
@@ -1305,17 +1341,17 @@ impl HybridStore {
             }
             missions.insert(mission.id, mission);
         }
-        if unparseable > 0 {
-            // WI#930: a quarantined mission keeps no schedule, so its work
+        if dropped > 0 {
+            // WI#930/WI#963: a dropped mission keeps no schedule, so its work
             // silently stops. One boot-level alert names the loss explicitly
             // instead of leaving it to per-file warns that scroll away.
             warn!(
-                mission_records = unparseable,
-                "engine boot: unparseable mission records were dropped; \
+                mission_records = dropped,
+                "engine boot: mission records were dropped; \
                  their scheduled work will not run until the stored files are repaired"
             );
         }
-        Ok(unparseable)
+        Ok(dropped)
     }
 
     /// Backfill threads referenced by missions but not yet in the in-memory map.
@@ -3263,7 +3299,7 @@ mod tests {
                 lines,
                 "WARN",
                 &[
-                    "engine boot: unparseable mission records",
+                    "engine boot: mission records were dropped",
                     "mission_records=1",
                 ],
             )?;
@@ -3719,6 +3755,122 @@ mod tests {
                     "dropping mission: failed to read mission.json",
                     &mission_file,
                     "record_id=\"unknown\"",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: mission records were dropped",
+                    "mission_records=1",
+                ],
+            )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn project_listing_failure_warns_and_counts_missions_dropped_at_boot() {
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("project-list-failure", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        store
+            .fail_workspace_lists
+            .lock()
+            .await
+            .insert(PROJECTS_PREFIX.to_owned());
+
+        store
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+        assert!(store.missions.read().await.is_empty());
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "dropping missions: failed to list project directories",
+                    PROJECTS_PREFIX,
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: mission records were dropped",
+                    "mission_records=1",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "DEBUG",
+                &[
+                    "loaded engine state from workspace",
+                    "missions=0",
+                    "missions_dropped=1",
+                ],
+            )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn mission_listing_failure_warns_and_counts_missions_dropped_at_boot() {
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-list-failure", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "list project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "list-failure-mission",
+            "should warn",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+        let missions_dir = format!("{}/missions", project_dir(&project.name, project.id));
+
+        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+        reloaded
+            .fail_workspace_lists
+            .lock()
+            .await
+            .insert(missions_dir.clone());
+        reloaded
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+        assert!(reloaded.missions.read().await.is_empty());
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "dropping missions: failed to list mission directories",
+                    &missions_dir,
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: mission records were dropped",
+                    "mission_records=1",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "DEBUG",
+                &[
+                    "loaded engine state from workspace",
+                    "missions=0",
+                    "missions_dropped=1",
                 ],
             )
         });

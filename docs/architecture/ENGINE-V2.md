@@ -890,9 +890,12 @@ re-injecting one stored field at a time into a known-good baseline document; it
 is `unknown` when nothing can be located, and every name it can print comes from
 the schema. Unknown variants, invalid values, and full parse errors are confined
 to DEBUG so user-authored goal text cannot leak into ordinary logs (WI#576).
-When at least one record is dropped, one boot-level WARN reports the count
-(`mission_records`) and states that the dropped missions' scheduled work will
-not run until the files are repaired (WI#930).
+When at least one record or listing is dropped, one boot-level WARN reports the
+count (`mission_records`) and states that the dropped missions' scheduled work
+will not run until the files are repaired (WI#930). The count covers unreadable
+and unparseable mission documents plus failed project/mission directory
+listings; both listing failures also emit a WARN, and the boot DEBUG line
+exposes the total as `missions_dropped` (WI#963).
 
 The daily thread budget (`max_threads_per_day`,
 default 30 via `DEFAULT_MAX_THREADS_PER_DAY` since work item #189, 0 =
