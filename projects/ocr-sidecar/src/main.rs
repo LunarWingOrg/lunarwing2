@@ -2181,4 +2181,74 @@ mod tests {
         assert!(looks_like_path("~/Pictures/shot.png"));
         assert!(looks_like_path("C:\\Users\\me\\shot.PNG"));
     }
+
+    #[test]
+    fn cache_keys_match_after_normalizing_surrounding_whitespace() {
+        let image_b64 = "iVBORw0KGgo=";
+        let prompt = None;
+        let expected = generate_cache_key(image_b64, &prompt, "auto", "medium");
+
+        for image in [
+            format!(" {image_b64}"),
+            format!("{image_b64}\n"),
+            format!("\t{image_b64}\r\n"),
+        ] {
+            let (_, normalized_image) =
+                decode_and_normalize_image(&image).expect("decode surrounding whitespace");
+            let actual = generate_cache_key(&normalized_image, &prompt, "auto", "medium");
+            assert_eq!(actual, expected, "cache key differed for {image:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_request_uses_normalized_image_without_trailing_newline() {
+        let image_b64 = "iVBORw0KGgo=";
+        let (_, normalized_image) =
+            decode_and_normalize_image(&format!("{image_b64}\n")).expect("decode image");
+        let received_body = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let request_body = Arc::clone(&received_body);
+        let route = warp::post()
+            .and(warp::body::json())
+            .map(move |body: serde_json::Value| {
+                *request_body.lock().expect("lock request body") = Some(body);
+                warp::reply::json(&serde_json::json!({
+                    "choices": [{"message": {"content": "normalized"}}],
+                    "usage": {"total_tokens": 7}
+                }))
+            });
+        let (address, server) = warp::serve(route).bind_ephemeral(([127, 0, 0, 1], 0));
+        let server_task = tokio::spawn(server);
+        let config = Config {
+            auth_token: None,
+            port: 0,
+            health_port: 0,
+            vl_url: Some(format!("http://{address}/v1/chat/completions")),
+            vl_api_key: None,
+            vl_model: "test-vl".to_string(),
+            vl_timeout_secs: 5,
+            enable_paddleocr: false,
+            enable_cache: true,
+            enable_prometheus: false,
+            cache_persist: false,
+            cache_dir: None,
+            rate_limit_per_second: 10,
+        };
+
+        let (vision, tokens) = run_vl(&normalized_image, "image/png", "Describe", &config, 32)
+            .await
+            .expect("call stub vision backend");
+        server_task.abort();
+
+        assert_eq!(vision.description, "normalized");
+        assert_eq!(tokens, Some(7));
+        let body = received_body
+            .lock()
+            .expect("lock received body")
+            .take()
+            .expect("capture vision request body");
+        let sent_url = body["messages"][0]["content"][0]["image_url"]["url"]
+            .as_str()
+            .expect("vision image URL");
+        assert_eq!(sent_url, format!("data:image/png;base64,{image_b64}"));
+    }
 }
