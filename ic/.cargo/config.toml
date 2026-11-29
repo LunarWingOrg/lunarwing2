@@ -1,9 +1,14 @@
-# Offline builds: all crates.io dependencies are vendored into ic/vendor/.
-# After this replacement, cargo resolves crates.io exclusively from the local
-# vendor directory — `cargo update`/`cargo build`/`cargo check` no longer
-# touch crates.io for the ic workspace (or any satellite manifest under ic/).
+# Offline builds: all registry and git dependencies in the tracked lockfiles
+# under ic/ are vendored into ic/vendor/. Cargo resolves both source families
+# exclusively from that directory for the ic workspace and its satellites.
 # Regenerate the vendor dir with ic/scripts/refresh-vendor.sh.
 [source.crates-io]
+replace-with = "vendored-sources"
+
+# Git source IDs include their revision query. Keep this set identical to the
+# git sources in the tracked Cargo.lock files under ic/ (excluding vendor/);
+# scripts/check-vendor-git-sources.py enforces that coverage and staleness rule.
+[source."git+https://github.com/astral-sh/ruff.git?rev=6ded4bed1651e30b34dd04cdaa50c763036abb0d"]
 replace-with = "vendored-sources"
 
 [source.vendored-sources]
