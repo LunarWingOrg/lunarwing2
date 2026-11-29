@@ -100,9 +100,19 @@ configuration is never overwritten.
      `poll_buffer` also pre-filters the same tags. See §5.
    - parse `irc.<net>.<target>` → `network_allowed` (allowlist; empty/`all`/`*` = all) →
      exclude-networks → non-empty text → **DM vs group** (`is_dm` = target not starting with
-     `#`/`&`/`!`) → `dm_policy`/`group_policy` + `allow_from` / pairing store.
+     an RFC 2811 channel prefix: `#`, `&`, `!`, or `+`) → `dm_policy`/`group_policy` +
+     `allow_from` / pairing store. The relay uses this fixed prefix list and has no
+     per-network `CHANTYPES` data.
 5. Survivors are emitted via `channel_host::emit_message`; the host (`wrapper.rs`) dispatches
    them to the agent. `on_poll completed … emitted_count=N` is logged.
+
+   The emitted `metadata_json` carries the routing fields (`buffer`/`network`/`target`/`nick`),
+   `is_dm`, the sender identity fields, and — since WI#933 — `chat_type` (`"group"` for IRC
+   channels, `"private"` for query buffers), derived from the same `is_dm` value used to key the
+   `weechat:dm:v2:*` / `weechat:group:*` thread id. The host's
+   `IncomingMessage::is_shared_conversation()` reads `chat_type`, so private-only tools,
+   approval-required tools, and tool-result images are all gated in IRC rooms. Legacy metadata
+   without `chat_type` still deserializes (the field defaults to empty).
 
 ### Outbound (agent → IRC)
 

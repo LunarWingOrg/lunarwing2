@@ -9934,6 +9934,21 @@ pub(crate) mod tests {
                 auth_url: None,
             }
         ));
+
+        // WI#933: the WeeChat guest's `chat_type` stamp must reach the Engine V2
+        // gate path, which is seeded from the same predicate.
+        let weechat_room = IncomingMessage::new("weechat", "nick:libera:alice", "run ssh")
+            .with_metadata(serde_json::json!({"is_dm": false, "chat_type": "group"}));
+        assert!(shared_channel_blocks_gate(
+            &weechat_room,
+            &lunarwing_engine::ResumeKind::Approval { allow_always: true }
+        ));
+        let weechat_dm = IncomingMessage::new("weechat", "nick:libera:alice", "run ssh")
+            .with_metadata(serde_json::json!({"is_dm": true, "chat_type": "private"}));
+        assert!(!shared_channel_blocks_gate(
+            &weechat_dm,
+            &lunarwing_engine::ResumeKind::Approval { allow_always: true }
+        ));
     }
 
     #[tokio::test]

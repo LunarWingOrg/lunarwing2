@@ -782,12 +782,29 @@ mod tests {
             .with_metadata(serde_json::json!({"event_type": "direct_message"}));
         let xmpp_dm = IncomingMessage::new("xmpp", "alice@example", "hello")
             .with_metadata(serde_json::json!({"chat_type": "private", "xmpp_type": "chat"}));
+        // WI#933: the WeeChat channel used to stamp no chat_type at all, so
+        // every IRC room read as private. Its guest now emits the same stamp
+        // shape as Signal, and the channel name ("weechat") must not matter.
+        let weechat_room = IncomingMessage::new("weechat", "nick:libera:alice", "hello")
+            .with_metadata(serde_json::json!({
+                "buffer": "irc.libera.#lunarwing",
+                "is_dm": false,
+                "chat_type": "group",
+            }));
+        let weechat_dm = IncomingMessage::new("weechat", "nick:libera:alice", "hello")
+            .with_metadata(serde_json::json!({
+                "buffer": "irc.libera.alice",
+                "is_dm": true,
+                "chat_type": "private",
+            }));
 
         assert!(xmpp_room.is_shared_conversation());
         assert!(signal_group.is_shared_conversation());
         assert!(relay_room.is_shared_conversation());
+        assert!(weechat_room.is_shared_conversation());
         assert!(!relay_dm.is_shared_conversation());
         assert!(!xmpp_dm.is_shared_conversation());
+        assert!(!weechat_dm.is_shared_conversation());
     }
 
     #[test]
