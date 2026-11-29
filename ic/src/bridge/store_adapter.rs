@@ -107,7 +107,8 @@ pub struct HybridStore {
     /// Test-only paths whose workspace reads fail, to pin boot read warnings.
     #[cfg(test)]
     fail_workspace_reads: Mutex<HashSet<String>>,
-    /// Test-only paths whose primary workspace listings fail.
+    /// Test-only directories whose workspace listings fail (primary-scope and
+    /// multi-scope listings alike), to pin boot list warnings.
     #[cfg(test)]
     fail_workspace_lists: Mutex<HashSet<String>>,
 }
@@ -705,15 +706,30 @@ impl HybridStore {
         ws.list_primary(directory).await
     }
 
+    async fn list_workspace(
+        &self,
+        ws: &Workspace,
+        directory: &str,
+    ) -> Result<Vec<WorkspaceEntry>, crate::error::WorkspaceError> {
+        #[cfg(test)]
+        if self.fail_workspace_lists.lock().await.contains(directory) {
+            return Err(crate::error::WorkspaceError::SearchFailed {
+                reason: "injected workspace listing failure".to_owned(),
+            });
+        }
+        ws.list(directory).await
+    }
+
     /// Load every persisted record under `directory` into the in-memory maps.
     ///
     /// A record whose file cannot be read or parsed is dropped from the map, so
-    /// the warning below is the only trace that it ever existed (WI#321): at
+    /// the warnings below are the only trace that it ever existed (WI#321): at
     /// debug it was invisible under the default log filter and the record then
     /// also vanished from every listing and schedule. `kind` names the record
-    /// family so the warning reads without a stack of surrounding context.
+    /// family so the warning reads without a stack of surrounding context. One
+    /// aggregate warning per kind reports the total dropped (WI#964).
     ///
-    /// The warning carries UUID-validated identifiers, the operator-facing path
+    /// The per-file warning carries UUID-validated identifiers, the operator-facing path
     /// and a static error class. Directory slugs in that path can derive from
     /// user-authored names. The raw serde error quotes the stored value it choked
     /// on — message text or tool output for thread, step and event records — so
@@ -729,11 +745,13 @@ impl HybridStore {
         F: Fn(T) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        let mut dropped_records = 0usize;
         for entry in self.file_entries(ws, directory, &[".json"]).await {
             match self.read_workspace(ws, &entry.path).await {
                 Ok(doc) => match serde_json::from_str::<T>(&doc.content) {
                     Ok(value) => on_value(value).await,
                     Err(e) => {
+                        dropped_records += 1;
                         let record_id = record_id_hint(&doc.content).describe();
                         warn!(
                             kind = %kind,
@@ -753,6 +771,7 @@ impl HybridStore {
                     }
                 },
                 Err(e) => {
+                    dropped_records += 1;
                     warn!(
                         kind = %kind,
                         path = ?entry.path,
@@ -763,28 +782,42 @@ impl HybridStore {
                 }
             }
         }
+        if dropped_records > 0 {
+            warn!(
+                kind = %kind,
+                dropped_records,
+                "engine boot: dropped {kind} records after read or parse failures; \
+                 repair the stored files to restore them"
+            );
+        }
     }
 
     /// List files under a directory, recursing one level into subdirectories.
+    /// Listing failures warn with a static error class; full backend errors stay
+    /// at debug. A failed listing cannot contribute a reliable dropped-record count.
     async fn file_entries(
         &self,
         ws: &Workspace,
         directory: &str,
         extensions: &[&str],
     ) -> Vec<WorkspaceEntry> {
-        let top = match ws.list(directory).await {
+        let top = match self.list_workspace(ws, directory).await {
             Ok(entries) => entries,
-            Err(_) => return Vec::new(),
+            Err(error) => {
+                warn_workspace_listing_failure(directory, &error);
+                return Vec::new();
+            }
         };
 
         let mut files = Vec::new();
         for entry in top {
             if entry.is_directory {
-                if let Ok(children) = ws.list(&entry.path).await {
-                    files.extend(children.into_iter().filter(|child| {
+                match self.list_workspace(ws, &entry.path).await {
+                    Ok(children) => files.extend(children.into_iter().filter(|child| {
                         !child.is_directory
                             && extensions.iter().any(|ext| child.path.ends_with(ext))
-                    }));
+                    })),
+                    Err(error) => warn_workspace_listing_failure(&entry.path, &error),
                 }
             } else if extensions.iter().any(|ext| entry.path.ends_with(ext)) {
                 files.push(entry);
@@ -1647,6 +1680,28 @@ fn record_uuid_field(record: &serde_json::Value, field: &str) -> Option<String> 
             Some("invalid".to_owned())
         }
     }
+}
+
+fn warn_workspace_listing_failure(directory: &str, error: &crate::error::WorkspaceError) {
+    use crate::error::WorkspaceError;
+
+    let error_kind = match error {
+        WorkspaceError::DocumentNotFound { .. } => "document_not_found",
+        WorkspaceError::SearchFailed { .. } => "search",
+        WorkspaceError::InvalidPath { .. } => "invalid_path",
+        WorkspaceError::NotInitialized { .. } => "not_initialized",
+        WorkspaceError::IoError { .. } => "io",
+        _ => "other",
+    };
+    warn!(
+        directory = ?directory,
+        error_kind,
+        "engine boot: failed to list workspace directory; affected records will not be loaded"
+    );
+    debug!(
+        directory = ?directory,
+        "engine boot: workspace directory listing error: {error}"
+    );
 }
 
 /// Static class of a JSON parse failure, safe to log at `warn!` (WI#321 NY-18).
@@ -3709,6 +3764,7 @@ mod tests {
         let workspace = Arc::new(Workspace::new_with_db("read-failure-warn", db));
         let store = HybridStore::new(Some(Arc::clone(&workspace)));
         let project = Project::new("test-user", "read project", "test");
+        let second_project = Project::new("test-user", "second read project", "test");
         let mission = Mission::new(
             project.id,
             "test-user",
@@ -3717,8 +3773,13 @@ mod tests {
             lunarwing_engine::MissionCadence::Manual,
         );
         store.save_project(&project).await.expect("save project");
+        store
+            .save_project(&second_project)
+            .await
+            .expect("save second project");
         store.save_mission(&mission).await.expect("save mission");
         let project_file = project_path(&project.name, project.id);
+        let second_project_file = project_path(&second_project.name, second_project.id);
         let mission_file = mission_path(
             &store.project_slug(project.id).await,
             &mission.name,
@@ -3729,6 +3790,7 @@ mod tests {
         {
             let mut failures = reloaded.fail_workspace_reads.lock().await;
             failures.insert(project_file.clone());
+            failures.insert(second_project_file.clone());
             failures.insert(mission_file.clone());
         }
         reloaded
@@ -3746,6 +3808,14 @@ mod tests {
                     "dropping project record: failed to read",
                     &project_file,
                     "record_id=\"unknown\"",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: dropped project records after read or parse failures",
+                    "dropped_records=2",
                 ],
             )?;
             assert_logged_at(
@@ -3873,6 +3943,70 @@ mod tests {
                     "missions_dropped=1",
                 ],
             )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn directory_listing_failures_warn_with_directory_and_error_kind() {
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("list-failure-warn", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "listed project", "test");
+        store.save_project(&project).await.expect("save project");
+        let nested_directory = project_dir(&project.name, project.id);
+
+        store
+            .fail_workspace_lists
+            .lock()
+            .await
+            .insert(PROJECTS_PREFIX.to_owned());
+        assert!(
+            store
+                .file_entries(&workspace, PROJECTS_PREFIX, &[".json"])
+                .await
+                .is_empty()
+        );
+        store
+            .fail_workspace_lists
+            .lock()
+            .await
+            .remove(PROJECTS_PREFIX);
+        store
+            .fail_workspace_lists
+            .lock()
+            .await
+            .insert(nested_directory.clone());
+        assert!(
+            store
+                .file_entries(&workspace, PROJECTS_PREFIX, &[".json"])
+                .await
+                .is_empty()
+        );
+
+        let top_field = format!("directory={PROJECTS_PREFIX:?}");
+        let nested_field = format!("directory={nested_directory:?}");
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: failed to list workspace directory",
+                    &top_field,
+                    "error_kind=search",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: failed to list workspace directory",
+                    &nested_field,
+                    "error_kind=search",
+                ],
+            )?;
+            assert_no_log_carries_at_or_above(lines, "injected workspace listing failure", "WARN")
         });
     }
 
@@ -4148,6 +4282,14 @@ mod tests {
                     "dropping project record: failed to parse",
                     &path,
                     "error_kind=syntax",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: dropped project records after read or parse failures",
+                    "dropped_records=1",
                 ],
             )?;
             assert_no_log_carries_at_or_above(lines, "this is not json", "WARN")
