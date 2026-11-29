@@ -195,6 +195,14 @@ without importing directly, run `sync-knowledge-sources`.
   coordination wire prefix (`coord-*`) are never imported, so seeded notes
   cannot collide with coordination wire notes. Dotfiles, non-Markdown files,
   and invalid slugs are also skipped.
+- **Normalized path collisions (WI#942).** Bootstrap and additive refresh sort
+  eligible source paths before import. If normalization (including `_` → `-`
+  and lowercasing) gives multiple sources the same workspace path, the first
+  source path wins. Each additional source emits a warning naming the target,
+  kept source, and discarded source, and increments `notes_collided` in the
+  seed or refresh report. `notes_found` includes every eligible source file;
+  colliding losers increment neither `notes_skipped_existing`/`notes_existing`
+  nor `notes_failed`.
 - **Per-note failures.** Bootstrapping logs unreadable files and rejected
   bodies, records their count, and continues. Invalid slugs are skipped
   during enumeration.
