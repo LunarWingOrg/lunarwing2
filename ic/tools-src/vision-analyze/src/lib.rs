@@ -16,6 +16,7 @@ wit_bindgen::generate!({
     path: "../../wit/tool.wit",
 });
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -31,7 +32,7 @@ const LOCAL_HTTP_HOSTS: &[&str] = &["127.0.0.1", "localhost", "host.containers.i
 
 #[derive(Debug, Deserialize)]
 struct VisionRequest {
-    /// Base64-encoded image, or a workspace file path.
+    /// Base64-encoded image; filesystem paths are rejected with guidance.
     image: Option<String>,
     /// Workspace file path to read image from.
     file_path: Option<String>,
@@ -303,7 +304,11 @@ fn get_image_data(req: &VisionRequest) -> Result<String, String> {
             if b64.is_empty() {
                 return Err("'image' field is empty".to_string());
             }
-            if looks_like_path(b64) {
+            if base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .is_err()
+                && looks_like_path(b64)
+            {
                 return Err(format!(
                     "'image' looks like a file path ('{b64}'), not base64-encoded image bytes. \
                      This tool cannot read binary image files through the workspace API; read \
@@ -330,9 +335,9 @@ fn get_image_data(req: &VisionRequest) -> Result<String, String> {
 
 /// Heuristic for "this is a filesystem path, not a base64 payload".
 ///
-/// Standard base64 contains none of `.`, `~`, `\`, or whitespace, so a value
-/// carrying them cannot decode. Only used to replace the sidecar's opaque
-/// "Invalid symbol 46" with an actionable message.
+/// Only consulted after base64 decoding fails, so valid payloads such as JPEGs
+/// beginning `/9j/` can never be misclassified. This replaces the sidecar's
+/// opaque "Invalid symbol 46" with an actionable message for path inputs.
 fn looks_like_path(value: &str) -> bool {
     if value.len() > 4096 || value.chars().any(char::is_whitespace) {
         return false;
@@ -419,6 +424,15 @@ mod tests {
         let payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         assert_eq!(
             get_image_data(&request(Some(payload), None)).expect("base64 payload"),
+            payload
+        );
+    }
+
+    #[test]
+    fn accepts_small_base64_jpeg_with_leading_slash() {
+        let payload = "/9j/";
+        assert_eq!(
+            get_image_data(&request(Some(payload), None)).expect("base64 JPEG header"),
             payload
         );
     }
