@@ -251,6 +251,9 @@ cargo-metadata:
   stage: validate
   needs: []
   script:
+    # WI#946: every git-sourced lock root under ic/ must resolve from vendor
+    # with a cold Cargo home; the helper also rejects config/lock source drift.
+    - python3 ic/scripts/check-vendor-git-sources.py --offline
     - bash .gitlab/scripts/cargo-ci.sh metadata --locked --no-deps --format-version 1
 
 release-version:
