@@ -13,7 +13,7 @@ use outcome::{await_thread_outcome, turn_history_metadata_key};
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::RwLock;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use lunarwing_engine::{
     Capability, CapabilityRegistry, ConversationManager, LeaseManager, MissionManager,
@@ -1919,10 +1919,14 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
     // Two variants are loaded because the prompt is per-thread, not per-tenant
     // (WI#940): shared (room) threads get the group prompt, which omits
     // MEMORY.md, the profile and assistant directives, while direct threads get
-    // the full one. The workspace stays the single owner of prompt composition.
+    // the full one. Without a group prompt, rooms use the generic persona and
+    // never fall back to the direct variant (WI#951). The workspace stays the
+    // single owner of prompt composition.
     if let Some(ws) = agent.workspace() {
+        let mut direct_identity_preamble_loaded = false;
         match ws.system_prompt_for_context(false).await {
             Ok(prompt) if !prompt.trim().is_empty() => {
+                direct_identity_preamble_loaded = true;
                 thread_manager_inner.set_identity_preamble(Some(prompt));
                 debug!("engine v2: loaded workspace identity/persona into thread manager");
             }
@@ -1934,8 +1938,21 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
                 thread_manager_inner.set_identity_preamble_group(Some(prompt));
                 debug!("engine v2: loaded group-aware workspace prompt into thread manager");
             }
-            Ok(_) => debug!("engine v2: group workspace prompt empty; shared threads fall back"),
-            Err(e) => debug!("engine v2: could not load group workspace prompt: {e}"),
+            Ok(_) if direct_identity_preamble_loaded => {
+                warn!(
+                    "engine v2: group workspace prompt empty while direct prompt is loaded; shared threads use the generic persona"
+                );
+            }
+            Ok(_) => {
+                debug!(
+                    "engine v2: group workspace prompt empty; shared threads use generic persona"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "engine v2: could not load group workspace prompt: {e}; shared threads use the generic persona"
+                );
+            }
         }
     }
 

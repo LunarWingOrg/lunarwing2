@@ -219,15 +219,15 @@ pub struct ThreadManager {
     resolving: Arc<RwLock<HashMap<ThreadId, CancellationToken>>>,
     /// Broadcast channel for thread events (for live status updates).
     event_tx: tokio::sync::broadcast::Sender<crate::types::event::ThreadEvent>,
-    /// Tenant identity/persona preamble (from workspace IDENTITY.md/SOUL.md/
-    /// AGENTS.md + MEMORY.md), supplied by the host and prepended to each
-    /// thread's system prompt so the agent keeps its own voice and memory.
+    /// Direct-context identity/persona preamble (from workspace
+    /// IDENTITY.md/SOUL.md/AGENTS.md + MEMORY.md), supplied by the host and
+    /// prepended only to direct threads' system prompts.
     identity_preamble: Option<String>,
     /// Group-aware variant of [`Self::identity_preamble`]: the workspace's
     /// prompt for shared conversations, which omits MEMORY.md, the profile and
-    /// assistant directives. Room threads must use this one; using the direct
-    /// preamble in a room leaks the owner's private context to every actor
-    /// (WI#940).
+    /// assistant directives. Room threads use this one when present and no
+    /// identity preamble otherwise; the direct variant would leak the owner's
+    /// private context to every actor (WI#940, WI#951).
     identity_preamble_group: Option<String>,
     /// Whether terminal skill feedback is active. Captured at construction
     /// so the background task does not re-read the environment mid-flight.
@@ -264,7 +264,7 @@ impl ThreadManager {
         }
     }
 
-    /// Set the tenant identity/persona preamble applied to spawned threads.
+    /// Set the direct-context identity/persona preamble for direct threads.
     /// Host-supplied (the engine crate has no workspace/filesystem access).
     pub fn set_identity_preamble(&mut self, identity: Option<String>) {
         self.identity_preamble = identity.filter(|s| !s.trim().is_empty());
@@ -283,17 +283,13 @@ impl ThreadManager {
     /// Preamble for a thread, selected by its host-stamped shared flag.
     ///
     /// Returns the text plus whether it is the group variant. A shared thread
-    /// prefers the group variant; if the host supplied none it falls back to the
-    /// direct preamble (older hosts), never the reverse.
+    /// uses only the group variant; without one it gets no identity preamble
+    /// rather than the direct variant's private context (WI#951).
     fn preamble_for(&self, shared_conversation: bool) -> Option<(&str, bool)> {
         if shared_conversation {
-            match self.identity_preamble_group.as_deref() {
-                Some(group) => Some((group, true)),
-                None => self
-                    .identity_preamble
-                    .as_deref()
-                    .map(|direct| (direct, false)),
-            }
+            self.identity_preamble_group
+                .as_deref()
+                .map(|group| (group, true))
         } else {
             self.identity_preamble
                 .as_deref()
@@ -2259,14 +2255,13 @@ mod tests {
     }
 
     #[test]
-    fn shared_preamble_falls_back_to_direct_when_host_omits_group_variant() {
-        // A host that has not been updated yet still composes a prompt; the
-        // fallback direction is deliberate and asserted so it cannot silently
-        // invert into "direct threads get the group prompt".
+    fn shared_preamble_does_not_fall_back_to_direct_when_host_omits_group_variant() {
+        // WI#951: the engine and host ship together, so there is no older-host
+        // compatibility reason to expose the direct preamble in a room.
         let mut mgr = make_manager(MockLlm::text("unused"));
         mgr.set_identity_preamble(Some("DIRECT".into()));
 
-        assert_eq!(mgr.preamble_for(true), Some(("DIRECT", false)));
+        assert_eq!(mgr.preamble_for(true), None);
         assert_eq!(mgr.preamble_for(false), Some(("DIRECT", false)));
 
         mgr.set_identity_preamble_group(Some("GROUP".into()));
