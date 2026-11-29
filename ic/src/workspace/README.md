@@ -482,7 +482,7 @@ Scopes: reads span the caller's private scope plus the shared herd scope
 - **Invalid sources are not sync failures** — malformed metadata, invalid
   slugs or tags, empty or oversize bodies, non-UTF-8 input, and raw NUL bytes
   increment `notes_skipped_invalid` and emit a reasoned warning. They do not
-  prevent a fully scanned revision from completing. Source read failures and
+  prevent a fully scanned revision from completing. Per-note file read and
   workspace lookup/write failures increment `notes_failed`, retain the prior
   completed revision, and use failure backoff.
 - `add-tenant --with-study-mcp` is the opt-in path for new tenants and enables
