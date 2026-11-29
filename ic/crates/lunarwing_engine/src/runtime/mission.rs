@@ -5361,6 +5361,19 @@ mod tests {
     use crate::types::project::{Project, ProjectId};
     use crate::types::step::{ActionResult, LlmResponse, Step, TokenUsage};
 
+    #[test]
+    fn self_improvement_goal_requires_advertised_and_authorized_tools() {
+        assert!(SELF_IMPROVEMENT_GOAL.contains("current thread's `Available tools` section"));
+        assert!(SELF_IMPROVEMENT_GOAL.contains("runtime-advertised list is authoritative"));
+        assert!(SELF_IMPROVEMENT_GOAL.contains("Use `web_search_tool` when advertised"));
+        assert!(SELF_IMPROVEMENT_GOAL.contains("`memory_read`/`memory_write`"));
+        assert!(SELF_IMPROVEMENT_GOAL.contains("authorized writable git checkout"));
+        assert!(
+            SELF_IMPROVEMENT_GOAL.contains("Never use shell writes, wrappers, or guessed aliases")
+        );
+        assert!(!SELF_IMPROVEMENT_GOAL.contains("All tools: shell"));
+    }
+
     // ── TestStore — in-memory Store that persists missions ───
 
     /// One save attempt against [`TestStore`], recorded in call order
