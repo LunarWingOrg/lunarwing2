@@ -1901,6 +1901,88 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn wi937_stream_finish_reason_parity_matrix() {
+        for (wire, expected) in [
+            (Some("stop"), "stop"),
+            (Some("length"), "length"),
+            (Some("tool_calls"), "tool_calls"),
+            (Some("content_filter"), "content_filter"),
+            (None, "unknown"),
+            (Some(""), "unknown"),
+            (Some("provider_specific"), "unknown"),
+        ] {
+            let chunks = finish_reason_stream_chunks(wire).await;
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(Ok(LlmStreamChunk::Done {
+                        usage: Some(crate::llm::TokenUsage {
+                            input_tokens: 7,
+                            output_tokens: 3,
+                            ..
+                        }),
+                        finish_reason,
+                    })) if finish_reason == expected
+                ),
+                "stream finish reason {wire:?} should map to {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wi937_usage_only_frame_after_finish_preserves_reason_and_usage() {
+        let fixture = TensorZeroSseFixture::start(vec![
+            serde_json::json!({
+                "id": "inference-1",
+                "model": "tensorzero::function_name::lunarwing::variant_name::test",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": null,
+                    "delta": {"role": "assistant", "content": "hello"}
+                }],
+                "usage": null
+            })
+            .to_string(),
+            serde_json::json!({
+                "id": "inference-1",
+                "model": "tensorzero::function_name::lunarwing::variant_name::test",
+                "choices": [{"index": 0, "finish_reason": "stop", "delta": {}}],
+                "usage": null
+            })
+            .to_string(),
+            serde_json::json!({
+                "id": "inference-1",
+                "model": "tensorzero::function_name::lunarwing::variant_name::test",
+                "choices": [],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+            })
+            .to_string(),
+            "[DONE]".to_string(),
+        ])
+        .await;
+
+        let chunks = fixture
+            .provider()
+            .complete_stream(CompletionRequest::new(vec![ChatMessage::user("hi")]))
+            .await
+            .expect("TensorZero stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert!(matches!(
+            chunks.last(),
+            Some(Ok(LlmStreamChunk::Done {
+                usage: Some(crate::llm::TokenUsage {
+                    input_tokens: 7,
+                    output_tokens: 3,
+                    ..
+                }),
+                finish_reason,
+            })) if finish_reason == "stop"
+        ));
+    }
+
     #[test]
     fn test_round_f32_to_f64_no_precision_artifacts() {
         // Direct f32->f64 cast produces 0.699999988079071 instead of 0.7
@@ -2252,38 +2334,45 @@ mod tests {
         }
     }
 
-    async fn complete_finish_reason(finish: Option<&str>) -> FinishReason {
+    async fn complete_finish_reason(finish: Option<&str>, with_tools: bool) -> FinishReason {
         let model = ScriptedCompletionModel::with_blocking_response(
             blocking_response_with_wire_finish(finish),
         );
         let adapter = RigAdapter::new(model, "test-model");
-        adapter
-            .complete(CompletionRequest::new(vec![ChatMessage::user("hi")]))
-            .await
-            .expect("blocking completion should succeed")
-            .finish_reason
+        if with_tools {
+            adapter
+                .complete_with_tools(tool_stream_request())
+                .await
+                .expect("blocking tool completion should succeed")
+                .finish_reason
+        } else {
+            adapter
+                .complete(CompletionRequest::new(vec![ChatMessage::user("hi")]))
+                .await
+                .expect("blocking completion should succeed")
+                .finish_reason
+        }
     }
 
     #[tokio::test]
-    async fn blocking_completion_carries_provider_finish_reason() {
-        assert_eq!(
-            complete_finish_reason(Some("stop")).await,
-            FinishReason::Stop
-        );
-        assert_eq!(
-            complete_finish_reason(Some("length")).await,
-            FinishReason::Length
-        );
-        assert_eq!(
-            complete_finish_reason(Some("content_filter")).await,
-            FinishReason::ContentFilter
-        );
-        assert_eq!(
-            complete_finish_reason(Some("vendor_custom")).await,
-            FinishReason::Unknown
-        );
-        // Provider stayed silent: unknown, not a fabricated stop.
-        assert_eq!(complete_finish_reason(None).await, FinishReason::Unknown);
+    async fn wi937_blocking_finish_reason_parity_matrix() {
+        for with_tools in [false, true] {
+            for (wire, expected) in [
+                (Some("stop"), FinishReason::Stop),
+                (Some("length"), FinishReason::Length),
+                (Some("tool_calls"), FinishReason::ToolUse),
+                (Some("content_filter"), FinishReason::ContentFilter),
+                (None, FinishReason::Unknown),
+                (Some(""), FinishReason::Unknown),
+                (Some("provider_specific"), FinishReason::Unknown),
+            ] {
+                assert_eq!(
+                    complete_finish_reason(wire, with_tools).await,
+                    expected,
+                    "blocking finish reason {wire:?}, with_tools={with_tools}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
