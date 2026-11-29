@@ -372,7 +372,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "web_search error", 5, ConversationScope::Direct)
+            .retrieve_context(
+                project,
+                "test-user",
+                "web_search error",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert!(!docs.is_empty());
@@ -404,14 +410,26 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs_a = engine
-            .retrieve_context(project_a, "test-user", "lesson", 5, ConversationScope::Direct)
+            .retrieve_context(
+                project_a,
+                "test-user",
+                "lesson",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs_a.len(), 1);
         assert!(docs_a[0].title.contains("project A"));
 
         let docs_b = engine
-            .retrieve_context(project_b, "test-user", "lesson", 5, ConversationScope::Direct)
+            .retrieve_context(
+                project_b,
+                "test-user",
+                "lesson",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs_b.len(), 1);
@@ -540,7 +558,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "scheduler dispatch", 5, ConversationScope::Direct)
+            .retrieve_context(
+                project,
+                "test-user",
+                "scheduler dispatch",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
 
@@ -591,7 +615,13 @@ mod tests {
         }
         // A genuine partial match remains useful even with extra query terms.
         let docs = engine
-            .retrieve_context(project, "test-user", "review zebra unicorn", 5, ConversationScope::Direct)
+            .retrieve_context(
+                project,
+                "test-user",
+                "review zebra unicorn",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs.len(), 1);
@@ -641,7 +671,13 @@ mod tests {
         let store = make_store(fixtures);
         let engine = RetrievalEngine::new(store.clone());
         let docs = engine
-            .retrieve_context(project, "test-user", "repair", 50, ConversationScope::Direct)
+            .retrieve_context(
+                project,
+                "test-user",
+                "repair",
+                50,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs.len(), 2);
@@ -672,7 +708,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "anything", 5, ConversationScope::Direct)
+            .retrieve_context(
+                project,
+                "test-user",
+                "anything",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert!(docs.is_empty());
@@ -700,7 +742,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "selection proof", 5, ConversationScope::Direct)
+            .retrieve_context(
+                project,
+                "test-user",
+                "selection proof",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
 
@@ -763,13 +811,25 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let direct = engine
-            .retrieve_context(project, "test-user", "repair", 50, ConversationScope::Direct)
+            .retrieve_context(
+                project,
+                "test-user",
+                "repair",
+                50,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(direct.len(), 2);
 
         let shared = engine
-            .retrieve_context(project, "test-user", "repair", 50, ConversationScope::Shared)
+            .retrieve_context(
+                project,
+                "test-user",
+                "repair",
+                50,
+                ConversationScope::Shared,
+            )
             .await
             .unwrap();
         assert_eq!(shared.len(), 1);

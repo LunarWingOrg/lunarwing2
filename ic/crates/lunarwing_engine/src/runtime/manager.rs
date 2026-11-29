@@ -284,13 +284,13 @@ impl ThreadManager {
     ///
     /// A shared thread prefers the group variant; if the host supplied none it
     /// falls back to the direct preamble (older hosts), never the reverse.
-    fn preamble_for(&self, shared_conversation: bool) -> Option<&String> {
+    fn preamble_for(&self, shared_conversation: bool) -> Option<&str> {
         if shared_conversation {
             self.identity_preamble_group
-                .as_ref()
-                .or(self.identity_preamble.as_ref())
+                .as_deref()
+                .or(self.identity_preamble.as_deref())
         } else {
-            self.identity_preamble.as_ref()
+            self.identity_preamble.as_deref()
         }
     }
 
@@ -876,7 +876,7 @@ impl ThreadManager {
         // The thread's own host-stamped shared flag picks the preamble; room
         // turns must never receive the direct (MEMORY/profile) variant.
         if let Some(identity) = self.preamble_for(shared_conversation) {
-            exec_loop = exec_loop.with_identity_preamble(identity.clone());
+            exec_loop = exec_loop.with_identity_preamble(identity.to_string());
         }
 
         // Spawn background task
@@ -2240,14 +2240,8 @@ mod tests {
         mgr.set_identity_preamble(Some("DIRECT MEMORY PROFILE".into()));
         mgr.set_identity_preamble_group(Some("GROUP IDENTITY ONLY".into()));
 
-        assert_eq!(
-            mgr.preamble_for(true).map(String::as_str),
-            Some("GROUP IDENTITY ONLY")
-        );
-        assert_eq!(
-            mgr.preamble_for(false).map(String::as_str),
-            Some("DIRECT MEMORY PROFILE")
-        );
+        assert_eq!(mgr.preamble_for(true), Some("GROUP IDENTITY ONLY"));
+        assert_eq!(mgr.preamble_for(false), Some("DIRECT MEMORY PROFILE"));
     }
 
     #[test]
@@ -2258,12 +2252,12 @@ mod tests {
         let mut mgr = make_manager(MockLlm::text("unused"));
         mgr.set_identity_preamble(Some("DIRECT".into()));
 
-        assert_eq!(mgr.preamble_for(true).map(String::as_str), Some("DIRECT"));
-        assert_eq!(mgr.preamble_for(false).map(String::as_str), Some("DIRECT"));
+        assert_eq!(mgr.preamble_for(true), Some("DIRECT"));
+        assert_eq!(mgr.preamble_for(false), Some("DIRECT"));
 
         mgr.set_identity_preamble_group(Some("GROUP".into()));
-        assert_eq!(mgr.preamble_for(true).map(String::as_str), Some("GROUP"));
-        assert_eq!(mgr.preamble_for(false).map(String::as_str), Some("DIRECT"));
+        assert_eq!(mgr.preamble_for(true), Some("GROUP"));
+        assert_eq!(mgr.preamble_for(false), Some("DIRECT"));
     }
 
     #[tokio::test]
