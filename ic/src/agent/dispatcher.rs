@@ -70,12 +70,8 @@ impl Agent {
         thread_id: Uuid,
         initial_messages: Vec<ChatMessage>,
     ) -> Result<AgenticLoopResult, Error> {
-        // Detect group chat from channel metadata (needed before loading system prompt)
-        let is_group_chat = message
-            .metadata
-            .get("chat_type")
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t == "group" || t == "channel" || t == "supergroup");
+        // Keep prompt, lorebook, tool, and image gates on one group predicate.
+        let is_group_chat = message.is_shared_conversation();
 
         // Load workspace system prompt (identity files: AGENTS.md, SOUL.md, etc.)
         // In group chats, MEMORY.md is excluded to prevent leaking personal context.
@@ -3016,34 +3012,40 @@ mod tests {
         assert_eq!(image.path.as_deref(), Some("image.png"));
     }
 
-    /// Test the relay channel auto-deny decision logic:
-    /// approval-requiring tools in non-DM relay channels must be rejected.
+    /// Approval-requiring tools in shared conversations must be rejected.
     #[test]
-    fn test_relay_non_dm_auto_deny_decision() {
+    fn test_shared_conversation_auto_deny_decision() {
         use crate::channels::IncomingMessage;
 
-        // Case 1: relay channel + non-DM → should auto-deny
-        let msg = IncomingMessage::new("xmpp-relay", "u1", "hello")
-            .with_metadata(serde_json::json!({ "event_type": "message" }));
+        let weechat_room =
+            IncomingMessage::new("weechat", "u1", "hello").with_metadata(serde_json::json!({
+                "buffer": "irc.libera.#lunarwing",
+                "target": "#lunarwing",
+                "is_dm": false,
+                "chat_type": "group",
+            }));
         assert!(
-            msg.is_shared_conversation(),
-            "Should auto-deny in relay non-DM"
+            weechat_room.is_shared_conversation(),
+            "WeeChat rooms must auto-deny"
         );
 
-        // Case 2: relay channel + DM → should NOT auto-deny
-        let msg_dm = IncomingMessage::new("xmpp-relay", "u1", "hello")
-            .with_metadata(serde_json::json!({ "event_type": "direct_message" }));
+        let weechat_dm =
+            IncomingMessage::new("weechat", "u1", "hello").with_metadata(serde_json::json!({
+                "buffer": "irc.libera.alice",
+                "target": "alice",
+                "is_dm": true,
+                "chat_type": "private",
+            }));
         assert!(
-            !msg_dm.is_shared_conversation(),
-            "Should NOT auto-deny in relay DM"
+            !weechat_dm.is_shared_conversation(),
+            "WeeChat DMs must not auto-deny"
         );
 
-        // Case 3: non-relay channel → should NOT auto-deny
-        let msg_web = IncomingMessage::new("web", "u1", "hello")
+        let unstamped_relay = IncomingMessage::new("darkirc-relay", "u1", "hello")
             .with_metadata(serde_json::json!({ "event_type": "message" }));
         assert!(
-            !msg_web.is_shared_conversation(),
-            "Non-relay channel should not trigger auto-deny"
+            !unstamped_relay.is_shared_conversation(),
+            "A channel name suffix must not imply a group conversation"
         );
 
         let xmpp_room = IncomingMessage::new("xmpp", "room@example", "hello")
