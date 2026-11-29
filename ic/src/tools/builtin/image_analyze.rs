@@ -122,10 +122,7 @@ impl Tool for ImageAnalyzeTool {
         let data_url = format!("data:{media_type};base64,{b64}");
 
         // Call vision model via chat completions API
-        let url = format!(
-            "{}/v1/chat/completions",
-            self.api_base_url.trim_end_matches('/')
-        );
+        let url = super::versioned_api_url(&self.api_base_url, "chat/completions");
 
         let request_body = serde_json::json!({
             "model": &self.model,
