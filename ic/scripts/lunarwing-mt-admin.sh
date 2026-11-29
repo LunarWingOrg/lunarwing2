@@ -1316,7 +1316,7 @@ main() {
       require_root
       [[ $# -eq 1 ]] || die "usage: resolve-upgrade-target <ref>"
       _resolve_operator_upgrade_target "$1" \
-        || die "target ref '$1' not found in operator checkout $LUNARWING_ROOT"
+        || die "$OPERATOR_UPGRADE_TARGET_ERROR"
       printf '%s\n' "$OPERATOR_UPGRADE_TARGET_COMMIT"
       ;;
 
