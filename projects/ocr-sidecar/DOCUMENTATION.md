@@ -174,7 +174,7 @@ Add Qwen3-VL backend for image understanding and reasoning, with a unified endpo
 
 ```json
 {
-  "mode_used": "text | describe | hybrid",
+  "mode_used": "text",
   "ocr": {
     "full_text": "extracted text...",
     "blocks": [
@@ -186,17 +186,23 @@ Add Qwen3-VL backend for image understanding and reasoning, with a unified endpo
     ],
     "avg_confidence": 0.94
   },
-  "vision": {
-    "description": "A white pegasus with orange-highlighted mane...",
-    "prompt_answer": "The left image has warmer orange tones."
-  },
+  "vision": null,
   "meta": {
-    "backends_used": ["tesseract", "qwen3vl"],
+    "backends_used": ["tesseract"],
     "latency_ms": 512,
-    "tokens_used": 128
+    "tokens_used": null,
+    "degradation": "vision backend not configured (VL_URL unset); answered with OCR only"
   }
 }
 ```
+
+`meta.degradation` is omitted when the requested mode was fully honoured. When it
+is present, a `describe` (or vision-routed `auto`) request was answered by OCR
+only — no vision backend configured, or the vision call failed.
+
+The `image` field must be base64-encoded image bytes. A filesystem path
+(`./shot.png`) is rejected with an explicit error; the sidecar cannot read the
+caller's filesystem, so read the file and base64-encode it before calling.
 
 #### Smart Routing Logic (`mode=auto`)
 
@@ -331,7 +337,7 @@ Provide native LunarWing integration via a sandboxed WebAssembly component.
 
 #### Features
 
-- Accepts base64 images or workspace file paths
+- Accepts base64-encoded image bytes in `image`; rejects filesystem paths in that field with an actionable error
 - Supports all three modes: `text`, `describe`, `auto`
 - Custom prompt support
 - Configurable OCR language
@@ -352,16 +358,16 @@ lunarwing tool install target/wasm32-wasip1/release/vision_analyze_tool.wasm
 #### Usage from LunarWing
 
 ```
-@vision_analyze image="./screenshot.png" mode="auto"
+@vision_analyze image="<base64-data>" mode="auto"
 @vision_analyze image="<base64-data>" mode="describe" prompt="What colors are in this image?"
-@vision_analyze image="./document.jpg" mode="text" ocr_lang="eng"
+@vision_analyze image="<base64-data>" mode="text" ocr_lang="eng"
 ```
 
 #### Tool Parameters
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `image` | string | yes | Base64-encoded image or workspace file path |
+| `image` | string | yes | Base64-encoded image bytes. A workspace path is rejected with an explanatory error — base64-encode the file first. |
 | `mode` | string | no | `text`, `describe`, or `auto` (default: auto) |
 | `prompt` | string | no | Custom question for vision analysis |
 | `ocr_lang` | string | no | OCR language code (default: eng) |

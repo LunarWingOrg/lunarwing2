@@ -399,7 +399,17 @@ python3 -I -m unittest discover -s tests -v
 ```
 
 The suite needs no display, D-Bus, network or PyGObject and skips nothing. CI
-runs it from `.gitlab/scripts/python_tests.py` in the `python-unit` job.
+runs it from `.gitlab/scripts/python_tests.py` in the `python-unit` job. **This
+headless suite is the required pre-tag gate**: it is the only connector check
+that runs in a tenant or CI container.
+
+Live acceptance (the checklist below) is separate and needs a host-side desktop
+session under the compositor being tested. A headless tenant container cannot
+run it — `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and `DISPLAY` are unset, there is
+no `/dev/dri`, and `grim`/`slurp`/`wlr-randr` are not installed. To confirm a
+deployment has a reachable connector without a desktop, register the MCP server
+and call `desktop_status`; it reports the backend, connection state and probe
+results without touching the screen.
 
 ## Live acceptance checklist
 

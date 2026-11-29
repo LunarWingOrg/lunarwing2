@@ -16,6 +16,7 @@ wit_bindgen::generate!({
     path: "../../wit/tool.wit",
 });
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -31,7 +32,7 @@ const LOCAL_HTTP_HOSTS: &[&str] = &["127.0.0.1", "localhost", "host.containers.i
 
 #[derive(Debug, Deserialize)]
 struct VisionRequest {
-    /// Base64-encoded image, or a workspace file path.
+    /// Base64-encoded image; filesystem paths are rejected with guidance.
     image: Option<String>,
     /// Workspace file path to read image from.
     file_path: Option<String>,
@@ -116,7 +117,8 @@ impl exports::lunarwing::agent::tool::Guest for VisionAnalyzeTool {
     fn description() -> String {
         "Analyze images using OCR and vision-language models. Extract text, describe scenes, \
          or answer questions about image content. Supports smart auto-routing between OCR and \
-         vision backends. Accepts base64 images or workspace file paths."
+         vision backends. Accepts a base64-encoded image in 'image' (a workspace file path is \
+         rejected — encode the file first)."
             .to_string()
     }
 }
@@ -302,6 +304,17 @@ fn get_image_data(req: &VisionRequest) -> Result<String, String> {
             if b64.is_empty() {
                 return Err("'image' field is empty".to_string());
             }
+            if base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .is_err()
+                && looks_like_path(b64)
+            {
+                return Err(format!(
+                    "'image' looks like a file path ('{b64}'), not base64-encoded image bytes. \
+                     This tool cannot read binary image files through the workspace API; read \
+                     the file and base64-encode it, then pass the encoded bytes in 'image'."
+                ));
+            }
             Ok(b64.clone())
         }
         (None, Some(path)) => {
@@ -320,6 +333,35 @@ fn get_image_data(req: &VisionRequest) -> Result<String, String> {
     }
 }
 
+/// Heuristic for "this is a filesystem path, not a base64 payload".
+///
+/// Only consulted after base64 decoding fails, so valid payloads such as JPEGs
+/// beginning `/9j/` can never be misclassified. This replaces the sidecar's
+/// opaque "Invalid symbol 46" with an actionable message for path inputs.
+fn looks_like_path(value: &str) -> bool {
+    if value.len() > 4096 || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let last_segment = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    if last_segment
+        .rsplit_once('.')
+        .map(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" | "gif"
+            )
+        })
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    value.contains('\\')
+        || value.starts_with('~')
+        || value.starts_with('/')
+        || value.starts_with("./")
+        || value.starts_with("../")
+}
+
 export!(VisionAnalyzeTool);
 const SCHEMA: &str = r#"{
   "$schema": "http://json-schema.org/draft-07/schema#",
@@ -330,7 +372,7 @@ const SCHEMA: &str = r#"{
   "properties": {
     "image": {
       "type": "string",
-      "description": "Base64-encoded image data or workspace file path (e.g., './screenshot.png' or '~/image.jpg')"
+      "description": "Base64-encoded image bytes. A filesystem path is rejected: read the file and base64-encode it first."
     },
     "mode": {
       "type": "string",
@@ -363,7 +405,69 @@ const SCHEMA: &str = r#"{
 
 #[cfg(test)]
 mod tests {
-    use super::validate_service_url;
+    use super::{VisionRequest, get_image_data, looks_like_path, validate_service_url};
+
+    fn request(image: Option<&str>, file_path: Option<&str>) -> VisionRequest {
+        VisionRequest {
+            image: image.map(str::to_string),
+            file_path: file_path.map(str::to_string),
+            mode: "auto".to_string(),
+            prompt: None,
+            ocr_lang: "eng".to_string(),
+            detail_level: "medium".to_string(),
+            service_url: "http://127.0.0.1:8088".to_string(),
+        }
+    }
+
+    #[test]
+    fn accepts_base64_image_payload() {
+        let payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        assert_eq!(
+            get_image_data(&request(Some(payload), None)).expect("base64 payload"),
+            payload
+        );
+    }
+
+    #[test]
+    fn accepts_small_base64_jpeg_with_leading_slash() {
+        let payload = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD3+iiigD//2Q==";
+        assert_eq!(
+            get_image_data(&request(Some(payload), None)).expect("base64 JPEG header"),
+            payload
+        );
+    }
+
+    #[test]
+    fn rejects_path_in_image_with_actionable_message() {
+        for path in ["./cua_test.png", "~/shot.jpg", "/workspace/shot.webp"] {
+            let err = get_image_data(&request(Some(path), None)).expect_err("path must fail");
+            assert!(
+                err.contains("looks like a file path"),
+                "unclear rejection for {path}: {err}"
+            );
+            assert!(
+                err.contains("base64-encode"),
+                "missing fix hint for {path}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_heuristic_ignores_base64_alphabet() {
+        assert!(!looks_like_path("ab/cd+ef=="));
+        assert!(!looks_like_path(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        ));
+        assert!(looks_like_path("shot.PNG"));
+        assert!(looks_like_path("C:\\shots\\shot.png"));
+    }
+
+    #[test]
+    fn rejects_empty_or_ambiguous_image_input() {
+        assert!(get_image_data(&request(Some(""), None)).is_err());
+        let both = request(Some("AAAA"), Some("shot.b64"));
+        assert!(get_image_data(&both).is_err());
+    }
 
     #[test]
     fn accepts_local_http_and_remote_https_origins() {
