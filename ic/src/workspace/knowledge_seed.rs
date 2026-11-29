@@ -495,6 +495,7 @@ fn deduplicate_notes(notes: Vec<NoteFile>) -> CollectedNotes {
     let mut collected = CollectedNotes {
         notes: Vec::with_capacity(notes.len()),
         collided: 0,
+        skipped_invalid: 0,
     };
     let mut winners: HashMap<String, PathBuf> = HashMap::new();
     for note in notes {
