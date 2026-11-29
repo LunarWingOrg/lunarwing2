@@ -4695,8 +4695,8 @@ mod tests {
             .route(
                 "/api/wait",
                 get(
-                    |State(requests): State<Arc<Mutex<Vec<Option<String>>>>>,
-                     headers: HeaderMap| async move {
+                    move |State(requests): State<Arc<Mutex<Vec<Option<String>>>>>,
+                          headers: HeaderMap| async move {
                         let authorization = headers
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|value| value.to_str().ok())
