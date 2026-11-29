@@ -13,8 +13,7 @@
 //! function body, the imported wasm function do not. The trampolines symbol
 //! names have format "_trampoline_N", where N is `SignatureIndex`.
 
-use crate::{CompiledFunction, RelocationTarget};
-use anyhow::Result;
+use crate::{CompiledFunction, Compiler};
 use cranelift_codegen::TextSectionBuilder;
 use cranelift_codegen::isa::unwind::{UnwindInfo, systemv};
 use cranelift_control::ControlPlane;
@@ -23,12 +22,12 @@ use gimli::write::{Address, EhFrame, EndianVec, FrameTable, Writer};
 use object::write::{Object, SectionId, StandardSegment, Symbol, SymbolId, SymbolSection};
 use object::{Architecture, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 use std::ops::Range;
-use wasmtime_environ::obj;
-use wasmtime_environ::{Compiler, TripleExt, Unsigned};
+use wasmtime_environ::error::Result;
+use wasmtime_environ::{Compiler as _, FuncKey, TripleExt, obj};
 
 const TEXT_SECTION_NAME: &[u8] = b".text";
 
-fn text_align(compiler: &dyn Compiler) -> u64 {
+fn text_align(compiler: &Compiler) -> u64 {
     // text pages will not be made executable with pulley, so the section
     // doesn't need to be padded out to page alignment boundaries.
     if compiler.triple().is_pulley() {
@@ -47,7 +46,7 @@ fn text_align(compiler: &dyn Compiler) -> u64 {
 pub struct ModuleTextBuilder<'a> {
     /// The target that we're compiling for, used to query target-specific
     /// information as necessary.
-    compiler: &'a dyn Compiler,
+    compiler: &'a Compiler,
 
     /// The object file that we're generating code into.
     obj: &'a mut Object<'static>,
@@ -73,7 +72,7 @@ impl<'a> ModuleTextBuilder<'a> {
     /// be called. The `finish` function will panic if this contract is not met.
     pub fn new(
         obj: &'a mut Object<'static>,
-        compiler: &'a dyn Compiler,
+        compiler: &'a Compiler,
         text: Box<dyn TextSectionBuilder>,
     ) -> Self {
         // Entire code (functions and trampolines) will be placed
@@ -120,8 +119,8 @@ impl<'a> ModuleTextBuilder<'a> {
         &mut self,
         name: &str,
         compiled_func: &'a CompiledFunction,
-        resolve_reloc_target: impl Fn(wasmtime_environ::RelocationTarget) -> usize,
-    ) -> (SymbolId, Range<u64>) {
+        resolve_reloc_target: impl Fn(wasmtime_environ::FuncKey) -> usize,
+    ) -> (Option<SymbolId>, Range<u64>) {
         let body = compiled_func.buffer.data();
         let alignment = compiled_func.alignment;
         let body_len = body.len() as u64;
@@ -129,16 +128,20 @@ impl<'a> ModuleTextBuilder<'a> {
             .text
             .append(true, &body, alignment, &mut self.ctrl_plane);
 
-        let symbol_id = self.obj.add_symbol(Symbol {
-            name: name.as_bytes().to_vec(),
-            value: off,
-            size: body_len,
-            kind: SymbolKind::Text,
-            scope: SymbolScope::Compilation,
-            weak: false,
-            section: SymbolSection::Section(self.text_section),
-            flags: SymbolFlags::None,
-        });
+        let symbol_id = if self.compiler.tunables().debug_symbols {
+            Some(self.obj.add_symbol(Symbol {
+                name: name.as_bytes().to_vec(),
+                value: off,
+                size: body_len,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(self.text_section),
+                flags: SymbolFlags::None,
+            }))
+        } else {
+            None
+        };
 
         if let Some(info) = compiled_func.unwind_info() {
             self.unwind_info.push(off, body_len, info);
@@ -146,65 +149,49 @@ impl<'a> ModuleTextBuilder<'a> {
 
         for r in compiled_func.relocations() {
             let reloc_offset = off + u64::from(r.offset);
-            match r.reloc_target {
-                // Relocations against user-defined functions means that this is
-                // a relocation against a module-local function, typically a
-                // call between functions. The `text` field is given priority to
-                // resolve this relocation before we actually emit an object
-                // file, but if it can't handle it then we pass through the
-                // relocation.
-                RelocationTarget::Wasm(_) | RelocationTarget::Builtin(_) => {
-                    let target = resolve_reloc_target(r.reloc_target);
-                    if self
-                        .text
-                        .resolve_reloc(reloc_offset, r.reloc, r.addend, target)
-                    {
-                        continue;
-                    }
 
-                    // At this time it's expected that all relocations are
-                    // handled by `text.resolve_reloc`, and anything that isn't
-                    // handled is a bug in `text.resolve_reloc` or something
-                    // transitively there. If truly necessary, though, then this
-                    // loop could also be updated to forward the relocation to
-                    // the final object file as well.
-                    panic!(
-                        "unresolved relocation could not be processed against \
-                         {:?}: {r:?}",
-                        r.reloc_target,
-                    );
+            // This relocation is used to fill in which hostcall id is
+            // desired within the `call_indirect_host` opcode of Pulley
+            // itself. The relocation target is the start of the instruction
+            // and the goal is to insert the static signature number, `n`,
+            // into the instruction.
+            //
+            // At this time the instruction looks like:
+            //
+            //      +------+------+------+------+
+            //      | OP   | OP_EXTENDED |  N   |
+            //      +------+------+------+------+
+            //
+            // This 4-byte encoding has `OP` indicating this is an "extended
+            // opcode" where `OP_EXTENDED` is a 16-bit extended opcode.
+            // The `N` byte is the index of the signature being called and
+            // is what's b eing filled in.
+            //
+            // See the `test_call_indirect_host_width` in
+            // `pulley/tests/all.rs` for this guarantee as well.
+            if let FuncKey::PulleyHostCall(host_call) = r.reloc_target {
+                #[cfg(feature = "pulley")]
+                {
+                    use pulley_interpreter::encode::Encode;
+                    assert_eq!(pulley_interpreter::CallIndirectHost::WIDTH, 4);
                 }
+                let n = host_call.index();
+                let byte = u8::try_from(n).unwrap();
+                self.text.write(reloc_offset + 3, &[byte]);
+                continue;
+            }
 
-                // This relocation is used to fill in which hostcall id is
-                // desired within the `call_indirect_host` opcode of Pulley
-                // itself. The relocation target is the start of the instruction
-                // and the goal is to insert the static signature number, `n`,
-                // into the instruction.
-                //
-                // At this time the instruction looks like:
-                //
-                //      +------+------+------+------+
-                //      | OP   | OP_EXTENDED |  N   |
-                //      +------+------+------+------+
-                //
-                // This 4-byte encoding has `OP` indicating this is an "extended
-                // opcode" where `OP_EXTENDED` is a 16-bit extended opcode.
-                // The `N` byte is the index of the signature being called and
-                // is what's b eing filled in.
-                //
-                // See the `test_call_indirect_host_width` in
-                // `pulley/tests/all.rs` for this guarantee as well.
-                RelocationTarget::PulleyHostcall(n) => {
-                    #[cfg(feature = "pulley")]
-                    {
-                        use pulley_interpreter::encode::Encode;
-                        assert_eq!(pulley_interpreter::CallIndirectHost::WIDTH, 4);
-                    }
-                    let byte = u8::try_from(n).unwrap();
-                    self.text.write(reloc_offset + 3, &[byte]);
-                }
-            };
+            let target = resolve_reloc_target(r.reloc_target);
+            if self
+                .text
+                .resolve_reloc(reloc_offset, r.reloc, r.addend, target)
+            {
+                continue;
+            }
+
+            panic!("failed to resolve relocation: {r:?} -> {target}");
         }
+
         (symbol_id, off..off + body_len)
     }
 
@@ -234,9 +221,12 @@ impl<'a> ModuleTextBuilder<'a> {
     ///
     /// Note that this will also write out the unwind information sections if
     /// necessary.
-    pub fn finish(mut self) {
+    pub fn finish(mut self, postprocess_text: impl FnOnce(&mut [u8])) {
         // Finish up the text section now that we're done adding functions.
-        let text = self.text.finish(&mut self.ctrl_plane);
+        let mut text = self.text.finish(&mut self.ctrl_plane);
+
+        postprocess_text(&mut text[..]);
+
         self.obj
             .section_mut(self.text_section)
             .set_data(text, text_align(self.compiler));
@@ -388,12 +378,7 @@ impl<'a> UnwindInfoBuilder<'a> {
     /// section immediately.
     ///
     /// The `text_section`'s section identifier is passed into this function.
-    fn append_section(
-        &self,
-        compiler: &dyn Compiler,
-        obj: &mut Object<'_>,
-        text_section: SectionId,
-    ) {
+    fn append_section(&self, compiler: &Compiler, obj: &mut Object<'_>, text_section: SectionId) {
         // This write will align the text section to a page boundary and then
         // return the offset at that point. This gives us the full size of the
         // text section at that point, after alignment.
@@ -526,7 +511,7 @@ impl<'a> UnwindInfoBuilder<'a> {
     /// bits.
     fn write_systemv_unwind_info(
         &self,
-        compiler: &dyn Compiler,
+        compiler: &Compiler,
         obj: &mut Object<'_>,
         section_id: SectionId,
         text_section_size: u64,
@@ -546,7 +531,7 @@ impl<'a> UnwindInfoBuilder<'a> {
             // unwinders just use this constant for a relative addition with the
             // address of the FDE, which means that the sign doesn't actually
             // matter.
-            let fde = unwind_info.to_fde(Address::Constant(actual_offset.unsigned()));
+            let fde = unwind_info.to_fde(Address::Constant(actual_offset.cast_unsigned()));
             table.add_fde(cie_id, fde);
         }
         let endian = match compiler.triple().endianness().unwrap() {

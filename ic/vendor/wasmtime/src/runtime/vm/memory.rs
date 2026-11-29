@@ -74,14 +74,16 @@
 //! FIXME: don't have both RuntimeMemoryCreator and wasmtime::MemoryCreator,
 //! they should be merged together.
 
+use crate::Engine;
 use crate::prelude::*;
+use crate::runtime::store::StoreResourceLimiter;
 use crate::runtime::vm::vmcontext::VMMemoryDefinition;
 #[cfg(has_virtual_memory)]
 use crate::runtime::vm::{HostAlignedByteCount, MmapOffset};
-use crate::runtime::vm::{MemoryImage, MemoryImageSlot, SendSyncPtr, VMStore};
+use crate::runtime::vm::{MemoryImage, MemoryImageSlot, SendSyncPtr};
 use alloc::sync::Arc;
 use core::{ops::Range, ptr::NonNull};
-use wasmtime_environ::Tunables;
+use wasmtime_environ::{MemoryKind, MemoryTunables};
 
 #[cfg(feature = "threads")]
 use wasmtime_environ::Trap;
@@ -115,7 +117,7 @@ pub trait RuntimeMemoryCreator: Send + Sync {
     fn new_memory(
         &self,
         ty: &wasmtime_environ::Memory,
-        tunables: &Tunables,
+        memory_tunables: &MemoryTunables<'_>,
         minimum: usize,
         maximum: Option<usize>,
     ) -> Result<Box<dyn RuntimeLinearMemory>>;
@@ -129,21 +131,27 @@ impl RuntimeMemoryCreator for DefaultMemoryCreator {
     fn new_memory(
         &self,
         ty: &wasmtime_environ::Memory,
-        tunables: &Tunables,
+        memory_tunables: &MemoryTunables<'_>,
         minimum: usize,
         maximum: Option<usize>,
     ) -> Result<Box<dyn RuntimeLinearMemory>> {
         #[cfg(has_virtual_memory)]
-        if tunables.signals_based_traps
-            || tunables.memory_guard_size > 0
-            || tunables.memory_reservation > 0
-            || tunables.memory_init_cow
+        if memory_tunables.tunables().signals_based_traps
+            || memory_tunables.guard_size() > 0
+            || memory_tunables.reservation() > 0
+            || memory_tunables.tunables().memory_init_cow
         {
-            return Ok(Box::new(MmapMemory::new(ty, tunables, minimum, maximum)?));
+            return Ok(
+                try_new::<Box<_>>(MmapMemory::new(ty, memory_tunables, minimum, maximum)?)?
+                    as Box<dyn RuntimeLinearMemory>,
+            );
         }
 
         let _ = maximum;
-        Ok(Box::new(MallocMemory::new(ty, tunables, minimum)?))
+        Ok(
+            try_new::<Box<_>>(MallocMemory::new(ty, memory_tunables, minimum)?)?
+                as Box<dyn RuntimeLinearMemory>,
+        )
     }
 }
 
@@ -230,19 +238,22 @@ pub enum Memory {
 
 impl Memory {
     /// Create a new dynamic (movable) memory instance for the specified plan.
-    pub fn new_dynamic(
+    pub async fn new_dynamic(
         ty: &wasmtime_environ::Memory,
-        tunables: &Tunables,
+        engine: &Engine,
         creator: &dyn RuntimeMemoryCreator,
-        store: &mut dyn VMStore,
         memory_image: Option<&Arc<MemoryImage>>,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
+        kind: MemoryKind,
     ) -> Result<Self> {
-        let (minimum, maximum) = Self::limit_new(ty, Some(store))?;
-        let allocation = creator.new_memory(ty, tunables, minimum, maximum)?;
+        let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
+        let tunables = engine.tunables();
+        let memory_tunables = MemoryTunables::new(tunables, kind);
+        let allocation = creator.new_memory(ty, &memory_tunables, minimum, maximum)?;
 
-        let memory = LocalMemory::new(ty, tunables, allocation, memory_image)?;
+        let memory = LocalMemory::new(ty, &memory_tunables, allocation, memory_image)?;
         Ok(if ty.shared {
-            Memory::Shared(SharedMemory::wrap(ty, memory)?)
+            Memory::Shared(SharedMemory::wrap(engine, ty, memory)?)
         } else {
             Memory::Local(memory)
         })
@@ -250,23 +261,23 @@ impl Memory {
 
     /// Create a new static (immovable) memory instance for the specified plan.
     #[cfg(feature = "pooling-allocator")]
-    pub fn new_static(
+    pub async fn new_static(
         ty: &wasmtime_environ::Memory,
-        tunables: &Tunables,
+        memory_tunables: &MemoryTunables<'_>,
         base: MemoryBase,
         base_capacity: usize,
         memory_image: MemoryImageSlot,
-        store: &mut dyn VMStore,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
     ) -> Result<Self> {
-        let (minimum, maximum) = Self::limit_new(ty, Some(store))?;
+        let (minimum, maximum) = Self::limit_new(ty, limiter).await?;
         let pooled_memory = StaticMemory::new(base, base_capacity, minimum, maximum)?;
-        let allocation = Box::new(pooled_memory);
+        let allocation = try_new::<Box<_>>(pooled_memory)?;
 
         // Configure some defaults a bit differently for this memory within the
         // `LocalMemory` structure created, notably we already have
         // `memory_image` and regardless of configuration settings this memory
         // can't move its base pointer since it's a fixed allocation.
-        let mut memory = LocalMemory::new(ty, tunables, allocation, None)?;
+        let mut memory = LocalMemory::new(ty, memory_tunables, allocation, None)?;
         assert!(memory.memory_image.is_none());
         memory.memory_image = Some(memory_image);
         memory.memory_may_move = false;
@@ -285,9 +296,9 @@ impl Memory {
     ///
     /// Returns a tuple of the minimum size, optional maximum size, and log(page
     /// size) of the memory, all in bytes.
-    pub(crate) fn limit_new(
+    pub(crate) async fn limit_new(
         ty: &wasmtime_environ::Memory,
-        store: Option<&mut dyn VMStore>,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
     ) -> Result<(usize, Option<usize>)> {
         let page_size = usize::try_from(ty.page_size()).unwrap();
 
@@ -330,8 +341,11 @@ impl Memory {
         // `minimum` calculation overflowed. This means that the `minimum` we're
         // informing the limiter is lossy and may not be 100% accurate, but for
         // now the expected uses of limiter means that's ok.
-        if let Some(store) = store {
-            if !store.memory_growing(0, minimum.unwrap_or(absolute_max), maximum)? {
+        if let Some(limiter) = limiter {
+            if !limiter
+                .memory_growing(0, minimum.unwrap_or(absolute_max), maximum)
+                .await?
+            {
                 bail!(
                     "memory minimum size of {} pages exceeds memory limits",
                     ty.limits.min
@@ -348,15 +362,19 @@ impl Memory {
             )
         })?;
 
+        if !ty.allow_growth_to(minimum) {
+            bail!(
+                "memory minimum size of {} pages exceeds memory limits",
+                ty.limits.min
+            );
+        }
+
         Ok((minimum, maximum))
     }
 
     /// Returns this memory's page size, in bytes.
     pub fn page_size(&self) -> u64 {
-        match self {
-            Memory::Local(mem) => mem.page_size(),
-            Memory::Shared(mem) => mem.page_size(),
-        }
+        self.ty().page_size()
     }
 
     /// Returns the size of this memory, in bytes.
@@ -394,14 +412,14 @@ impl Memory {
     ///
     /// Ensure that the provided Store is not used to get access any Memory
     /// which lives inside it.
-    pub unsafe fn grow(
+    pub async unsafe fn grow(
         &mut self,
         delta_pages: u64,
-        store: Option<&mut dyn VMStore>,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
     ) -> Result<Option<usize>, Error> {
         let result = match self {
-            Memory::Local(mem) => mem.grow(delta_pages, store)?,
-            Memory::Shared(mem) => mem.grow(delta_pages, store)?,
+            Memory::Local(mem) => mem.grow(delta_pages, limiter).await?,
+            Memory::Shared(mem) => mem.grow(delta_pages)?,
         };
         match result {
             Some((old, _new)) => Ok(Some(old)),
@@ -501,6 +519,13 @@ impl Memory {
             Memory::Shared(mem) => mem.wasm_accessible(),
         }
     }
+
+    fn ty(&self) -> &wasmtime_environ::Memory {
+        match self {
+            Memory::Local(mem) => mem.ty(),
+            Memory::Shared(mem) => mem.ty(),
+        }
+    }
 }
 
 /// An owned allocation of a wasm linear memory.
@@ -523,7 +548,7 @@ pub struct LocalMemory {
 impl LocalMemory {
     pub fn new(
         ty: &wasmtime_environ::Memory,
-        tunables: &Tunables,
+        memory_tunables: &MemoryTunables<'_>,
         alloc: Box<dyn RuntimeLinearMemory>,
         memory_image: Option<&Arc<MemoryImage>>,
     ) -> Result<LocalMemory> {
@@ -545,9 +570,11 @@ impl LocalMemory {
                         }
                     };
 
+                    // Memories allocated on demand are never striped with MPK
+                    // protection keys, so this slot has no key to preserve.
                     let mut slot =
-                        MemoryImageSlot::create(mmap_base, byte_size, alloc.byte_capacity());
-                    slot.instantiate(alloc.byte_size(), Some(image), ty, tunables)?;
+                        MemoryImageSlot::create(mmap_base, byte_size, alloc.byte_capacity(), None);
+                    slot.instantiate(alloc.byte_size(), Some(image), ty, memory_tunables)?;
                     Some(slot)
                 } else {
                     None
@@ -560,15 +587,15 @@ impl LocalMemory {
         Ok(LocalMemory {
             ty: *ty,
             alloc,
-            memory_may_move: ty.memory_may_move(tunables),
+            memory_may_move: ty.memory_may_move(memory_tunables),
             memory_image,
-            memory_guard_size: tunables.memory_guard_size.try_into().unwrap(),
-            memory_reservation: tunables.memory_reservation.try_into().unwrap(),
+            memory_guard_size: memory_tunables.guard_size().try_into().unwrap(),
+            memory_reservation: memory_tunables.reservation().try_into().unwrap(),
         })
     }
 
-    pub fn page_size(&self) -> u64 {
-        self.ty.page_size()
+    pub fn ty(&self) -> &wasmtime_environ::Memory {
+        &self.ty
     }
 
     /// Grows a memory by `delta_pages`.
@@ -577,10 +604,10 @@ impl LocalMemory {
     /// the underlying `grow_to` implementation.
     ///
     /// The `store` is used only for error reporting.
-    pub fn grow(
+    pub async fn grow(
         &mut self,
         delta_pages: u64,
-        mut store: Option<&mut dyn VMStore>,
+        mut limiter: Option<&mut StoreResourceLimiter<'_>>,
     ) -> Result<Option<(usize, usize)>, Error> {
         let old_byte_size = self.alloc.byte_size();
 
@@ -589,7 +616,7 @@ impl LocalMemory {
             return Ok(Some((old_byte_size, old_byte_size)));
         }
 
-        let page_size = usize::try_from(self.page_size()).unwrap();
+        let page_size = usize::try_from(self.ty().page_size()).unwrap();
 
         // The largest wasm-page-aligned region of memory is possible to
         // represent in a `usize`. This will be impossible for the system to
@@ -610,9 +637,23 @@ impl LocalMemory {
             .ok()
             .and_then(|n| usize::try_from(n).ok());
 
+        // Disallow growth to a value which this linear memory's type
+        // cannot represent. For example 1-byte-page memories cannot be
+        // 4GiB in size.
+        if !self.ty().allow_growth_to(new_byte_size) {
+            if let Some(limiter) = limiter {
+                let err = crate::format_err!("memory growth exceeds memory type's limits");
+                limiter.memory_grow_failed(err)?;
+            }
+            return Ok(None);
+        }
+
         // Store limiter gets first chance to reject memory_growing.
-        if let Some(store) = &mut store {
-            if !store.memory_growing(old_byte_size, new_byte_size, maximum)? {
+        if let Some(limiter) = &mut limiter {
+            if !limiter
+                .memory_growing(old_byte_size, new_byte_size, maximum)
+                .await?
+            {
                 return Ok(None);
             }
         }
@@ -630,10 +671,32 @@ impl LocalMemory {
                 }
             }
 
-            // If memory isn't allowed to move then don't let growth happen
-            // beyond the initial capacity
-            if !self.memory_may_move && new_byte_size > self.alloc.byte_capacity() {
-                bail!("Memory maximum size exceeded");
+            // If memory isn't allowed to move then check to see that it's valid
+            // to grow within the current capacity.
+            //
+            // Note though that the capacity tested here may either be
+            // `self.alloc.byte_capacity()` or `self.memory_reservation`.
+            // Compiled code assumes if a memory's initial allocation fits
+            // within the `memory_reservation` tunable then all addresses
+            // outside of `memory_reservation` will trap (assuming
+            // `!self.memory_may_move`). In this situation the byte capacity
+            // might actually be a rounded up version of the memory-reservation
+            // value. If this were to test `byte_capacity` then it would be
+            // possible to grow memory beyond `self.memory_reservation` which
+            // would violate this invariant of compiled code. Hence in this
+            // situation, when the initial size of memory fits within the memory
+            // reservation tunable, the capacity is capped at
+            // `self.memory_reservation` which might be not-page-aligned and
+            // smaller than the byte capacity.
+            if !self.memory_may_move {
+                let mut capacity = self.alloc.byte_capacity();
+                let min = self.ty.minimum_byte_size().unwrap_or(u64::MAX);
+                if min <= u64::try_from(self.memory_reservation).unwrap() {
+                    capacity = capacity.min(self.memory_reservation);
+                }
+                if new_byte_size > capacity {
+                    bail!("Memory maximum size exceeded");
+                }
             }
 
             // If we have a CoW image overlay then let it manage accessible
@@ -678,8 +741,8 @@ impl LocalMemory {
                 // report the growth failure to but the error should not be
                 // dropped
                 // (https://github.com/bytecodealliance/wasmtime/issues/4240).
-                if let Some(store) = store {
-                    store.memory_grow_failed(e)?;
+                if let Some(limiter) = limiter {
+                    limiter.memory_grow_failed(e)?;
                 }
                 Ok(None)
             }
@@ -740,7 +803,7 @@ pub fn validate_atomic_addr(
     }
 
     let length = u64::try_from(def.current_length()).unwrap();
-    if !(addr.saturating_add(access_size) < length) {
+    if !(addr.saturating_add(access_size) <= length) {
         return Err(Trap::MemoryOutOfBounds);
     }
 

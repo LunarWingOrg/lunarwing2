@@ -1,7 +1,7 @@
 [package]
 authors = ["The Cranelift Project Developers"]
 name = "cranelift-codegen"
-version = "0.123.23"
+version = "0.135.10"
 description = "Low-level code generator library"
 license = "Apache-2.0 WITH LLVM-exception"
 documentation = "https://docs.rs/cranelift-codegen"
@@ -22,28 +22,29 @@ features = ["all-arch"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true, features = ['std'] }
-bumpalo = "3"
+bumpalo = { workspace = true }
 capstone = { workspace = true, optional = true }
 cranelift-assembler-x64 = { workspace = true }
-cranelift-codegen-shared = { path = "./shared", version = "0.123.23" }
+cranelift-codegen-shared = { path = "./shared", version = "0.135.10" }
 cranelift-entity = { workspace = true }
 cranelift-bforest = { workspace = true }
 cranelift-bitset = { workspace = true }
 cranelift-control = { workspace = true }
-hashbrown = { workspace = true }
+hashbrown = { workspace = true, features = ["default-hasher"] }
 target-lexicon = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_derive = { workspace = true, optional = true }
 pulley-interpreter = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
-gimli = { workspace = true, features = ["write", "std"], optional = true }
+gimli = { workspace = true, features = ["write"], optional = true }
 smallvec = { workspace = true }
 regalloc2 = { workspace = true, features = ["checker"] }
 souper-ir = { version = "2.1.0", optional = true }
-sha2 = { version = "0.10.2", optional = true }
+sha2 = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
-wasmtime-math = { workspace = true }
+wasmtime-core = { workspace = true }
+libm = { workspace = true }
 # It is a goal of the cranelift-codegen crate to have minimal external dependencies.
 # Please don't add any unless they are essential to the task of creating binary
 # machine code. Integration tests that need external dependencies can be
@@ -51,26 +52,23 @@ wasmtime-math = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-similar = "2.1.0"
+similar = { workspace = true }
 env_logger = { workspace = true }
 proptest = { workspace = true }
+mutatis = { workspace = true }
 
 [build-dependencies]
-cranelift-codegen-meta = { path = "meta", version = "0.123.23" }
-cranelift-isle = { path = "../isle/isle", version = "=0.123.23" }
+cranelift-codegen-meta = { path = "meta", version = "0.135.10" }
+cranelift-isle = { path = "../isle/isle", version = "=0.135.10" }
 
 [features]
 default = ["std", "unwind", "host-arch", "timing"]
 
-# The "std" feature enables use of libstd. The "core" feature enables use
-# of some minimal std-like replacement libraries. At least one of these two
-# features need to be enabled.
-std = ["serde?/std"]
+# The "std" feature enables use of libstd.
+std = ["serde?/std", "rustc-hash/std", "gimli/std", "cranelift-control/fuzz"]
 
-# The "core" feature used to enable a hashmap workaround, but is now
-# deprecated (we (i) always use hashbrown, and (ii) don't support a
-# no_std build anymore). The feature remains for backward
-# compatibility as a no-op.
+# The "core" feature used to enable a hashmap workaround, but is now deprecated
+# (now we always use hashbrown). The feature remains for backward compatibility.
 core = []
 
 # Enable the `to_capstone` method on TargetIsa, for constructing a Capstone
@@ -79,6 +77,14 @@ disas = ["anyhow", "capstone"]
 
 # Enables detailed logging which can be somewhat expensive.
 trace-log = ["regalloc2/trace-log"]
+
+# By default, an ISLE term is compiled into a single Rust function, but it can be
+# significantly inefficient for large terms (e.g. `simplify` with hundreds of rules).
+# This is because the generated Rust code for such terms is large, and `rustc` takes quadratically longer to compile huge functions.
+# This feature splits large match arms in such ISLE terms into closures, for compiling ISLE terms more efficiently.
+# However, this can degrade Cranelift compilation times, introducing ABI boundaries between the closures.
+# Therefore, we recommend enabling this feature only for debugging/development purposes.
+isle-split-match = []
 
 # This enables unwind info generation functionality.
 unwind = ["gimli"]
@@ -112,6 +118,7 @@ enable-serde = [
     "cranelift-entity/enable-serde",
     "cranelift-bitset/enable-serde",
     "regalloc2/enable-serde",
+    "hashbrown/serde",
     "smallvec/serde",
 ]
 

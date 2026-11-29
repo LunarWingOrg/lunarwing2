@@ -71,10 +71,12 @@
 //! otherwise there's no way to run a `wasi_snapshot_preview1` module within the
 //! component model.
 
-use crate::metadata::{self, Bindgen, ModuleMetadata};
-use crate::validation::{Export, ExportMap, Import, ImportInstance, ImportMap, PayloadInfo};
 use crate::StringEncoding;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::metadata::{self, Bindgen, ModuleMetadata};
+use crate::validation::{
+    Export, ExportMap, Import, ImportInstance, ImportMap, PayloadInfo, PayloadType,
+};
+use anyhow::{Context, Result, anyhow, bail};
 use indexmap::{IndexMap, IndexSet};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -83,9 +85,9 @@ use std::mem;
 use wasm_encoder::*;
 use wasmparser::{Validator, WasmFeatures};
 use wit_parser::{
+    Function, FunctionKind, InterfaceId, LiveTypes, Param, Resolve, Stability, Type, TypeDefKind,
+    TypeId, TypeOwner, WorldItem, WorldKey,
     abi::{AbiVariant, WasmSignature, WasmType},
-    Function, FunctionKind, InterfaceId, LiveTypes, Resolve, Stability, Type, TypeDefKind, TypeId,
-    TypeOwner, WorldItem, WorldKey,
 };
 
 const INDIRECT_TABLE_NAME: &str = "$imports";
@@ -94,9 +96,13 @@ mod wit;
 pub use wit::{encode, encode_world};
 
 mod types;
-use types::{InstanceTypeEncoder, RootTypeEncoder, ValtypeEncoder};
+use types::{InstanceTypeEncoder, RootTypeEncoder, TypeEncodingMaps, ValtypeEncoder};
 mod world;
 use world::{ComponentWorld, ImportedInterface, Lowering};
+
+mod dedupe;
+pub(crate) use dedupe::ModuleImportMap;
+use wasm_metadata::AddMetadataField;
 
 fn to_val_type(ty: &WasmType) -> ValType {
     match ty {
@@ -107,6 +113,32 @@ fn to_val_type(ty: &WasmType) -> ValType {
         WasmType::Pointer => ValType::I32,
         WasmType::PointerOrI64 => ValType::I64,
         WasmType::Length => ValType::I32,
+    }
+}
+
+fn import_func_name(f: &Function) -> String {
+    match f.kind {
+        FunctionKind::Freestanding | FunctionKind::AsyncFreestanding => {
+            format!("import-func-{}", f.item_name())
+        }
+
+        // transform `[method]foo.bar` into `import-method-foo-bar` to
+        // have it be a valid kebab-name which can't conflict with
+        // anything else.
+        //
+        // There's probably a better and more "formal" way to do this
+        // but quick-and-dirty string manipulation should work well
+        // enough for now hopefully.
+        FunctionKind::Method(_)
+        | FunctionKind::AsyncMethod(_)
+        | FunctionKind::Static(_)
+        | FunctionKind::AsyncStatic(_)
+        | FunctionKind::Constructor(_) => {
+            format!(
+                "import-{}",
+                f.name.replace('[', "").replace([']', '.', ' '], "-")
+            )
+        }
     }
 }
 
@@ -135,7 +167,7 @@ impl RequiredOptions {
         // Lift the params and lower the results for imports
         ret.add_lift(TypeContents::for_types(
             resolve,
-            func.params.iter().map(|(_, t)| t),
+            func.params.iter().map(|p| &p.ty),
         ));
         ret.add_lower(TypeContents::for_types(resolve, &func.result));
 
@@ -156,7 +188,7 @@ impl RequiredOptions {
         // Lower the params and lift the results for exports
         ret.add_lower(TypeContents::for_types(
             resolve,
-            func.params.iter().map(|(_, t)| t),
+            func.params.iter().map(|p| &p.ty),
         ));
         ret.add_lift(TypeContents::for_types(resolve, &func.result));
 
@@ -171,6 +203,7 @@ impl RequiredOptions {
         }
         if let AbiVariant::GuestExportAsync | AbiVariant::GuestExportAsyncStackful = abi {
             ret |= RequiredOptions::ASYNC;
+            ret |= task_return_options_and_type(resolve, func).0;
         }
         ret
     }
@@ -179,7 +212,7 @@ impl RequiredOptions {
         // If lists/strings are lowered into wasm then memory is required as
         // usual but `realloc` is also required to allow the external caller to
         // allocate space in the destination for the list/string.
-        if types.contains(TypeContents::LIST) {
+        if types.contains(TypeContents::NEEDS_MEMORY) {
             *self |= RequiredOptions::MEMORY | RequiredOptions::REALLOC;
         }
         if types.contains(TypeContents::STRING) {
@@ -193,7 +226,7 @@ impl RequiredOptions {
         // Unlike for `lower` when lifting a string/list all that's needed is
         // memory, since the string/list already resides in memory `realloc`
         // isn't needed.
-        if types.contains(TypeContents::LIST) {
+        if types.contains(TypeContents::NEEDS_MEMORY) {
             *self |= RequiredOptions::MEMORY;
         }
         if types.contains(TypeContents::STRING) {
@@ -272,7 +305,7 @@ bitflags::bitflags! {
     /// structure of a type.
     struct TypeContents: u8 {
         const STRING = 1 << 0;
-        const LIST = 1 << 1;
+        const NEEDS_MEMORY = 1 << 1;
     }
 }
 
@@ -319,7 +352,11 @@ impl TypeContents {
                     Self::for_optional_types(resolve, v.cases.iter().map(|c| c.ty.as_ref()))
                 }
                 TypeDefKind::Enum(_) => Self::empty(),
-                TypeDefKind::List(t) => Self::for_type(resolve, t) | Self::LIST,
+                TypeDefKind::List(t) => Self::for_type(resolve, t) | Self::NEEDS_MEMORY,
+                TypeDefKind::Map(k, v) => {
+                    Self::for_type(resolve, k) | Self::for_type(resolve, v) | Self::NEEDS_MEMORY
+                }
+                TypeDefKind::FixedLengthList(t, _elements) => Self::for_type(resolve, t),
                 TypeDefKind::Type(t) => Self::for_type(resolve, t),
                 TypeDefKind::Future(_) => Self::empty(),
                 TypeDefKind::Stream(_) => Self::empty(),
@@ -362,19 +399,15 @@ pub struct EncodingState<'a> {
     /// A map of adapter module instances and the index of their instance.
     adapter_instances: IndexMap<&'a str, u32>,
 
-    /// Imported instances and what index they were imported as.
-    imported_instances: IndexMap<InterfaceId, u32>,
+    /// Imported/exported instances and what index they were imported as.
+    instances: IndexMap<InterfaceId, u32>,
     imported_funcs: IndexMap<String, u32>,
-    exported_instances: IndexMap<InterfaceId, u32>,
 
     /// Maps used when translating types to the component model binary format.
     /// Note that imports and exports are stored in separate maps since they
     /// need fresh hierarchies of types in case the same interface is both
     /// imported and exported.
-    import_type_map: HashMap<TypeId, u32>,
-    import_func_type_map: HashMap<types::FunctionKey<'a>, u32>,
-    export_type_map: HashMap<TypeId, u32>,
-    export_func_type_map: HashMap<types::FunctionKey<'a>, u32>,
+    type_encoding_maps: TypeEncodingMaps<'a>,
 
     /// Cache of items that have been aliased from core instances.
     ///
@@ -385,27 +418,37 @@ pub struct EncodingState<'a> {
 
     /// Metadata about the world inferred from the input to `ComponentEncoder`.
     info: &'a ComponentWorld<'a>,
+
+    /// Maps from original export name to task initialization wrapper function index.
+    /// Used to wrap exports with __wasm_init_(async_)task calls.
+    export_task_initialization_wrappers: HashMap<String, u32>,
 }
 
 impl<'a> EncodingState<'a> {
     fn encode_core_modules(&mut self) {
         assert!(self.module_index.is_none());
-        let idx = self.component.core_module_raw(&self.info.encoder.module);
+        let idx = self
+            .component
+            .core_module_raw(Some("main"), &self.info.encoder.module);
         self.module_index = Some(idx);
 
         for (name, adapter) in self.info.adapters.iter() {
-            let add_meta = wasm_metadata::AddMetadata {
-                name: Some(if adapter.library_info.is_some() {
-                    name.to_string()
-                } else {
-                    format!("wit-component:adapter:{name}")
-                }),
-                ..Default::default()
+            let debug_name = if adapter.library_info.is_some() {
+                name.to_string()
+            } else {
+                format!("wit-component:adapter:{name}")
             };
-            let wasm = add_meta
-                .to_wasm(&adapter.wasm)
-                .expect("core wasm can get name added");
-            let idx = self.component.core_module_raw(&wasm);
+            let idx = if self.info.encoder.debug_names {
+                let mut add_meta = wasm_metadata::AddMetadata::default();
+                add_meta.name = AddMetadataField::Set(debug_name.clone());
+                let wasm = add_meta
+                    .to_wasm(&adapter.wasm)
+                    .expect("core wasm can get name added");
+                self.component.core_module_raw(Some(&debug_name), &wasm)
+            } else {
+                self.component
+                    .core_module_raw(Some(&debug_name), &adapter.wasm)
+            };
             let prev = self.adapter_modules.insert(name, idx);
             assert!(prev.is_none());
         }
@@ -437,8 +480,7 @@ impl<'a> EncodingState<'a> {
         InstanceTypeEncoder {
             state: self,
             interface,
-            type_map: Default::default(),
-            func_type_map: Default::default(),
+            type_encoding_maps: Default::default(),
             ty: Default::default(),
         }
     }
@@ -456,10 +498,13 @@ impl<'a> EncodingState<'a> {
 
         let resolve = &self.info.encoder.metadata.resolve;
         let world = &resolve.worlds[self.info.encoder.metadata.world];
+
+        // FIXME: ideally this would use the liveness analysis from
+        // world-building to only encode live types, not all type in a world.
         for (_name, item) in world.imports.iter() {
-            if let WorldItem::Type(ty) = item {
+            if let WorldItem::Type { id, .. } = item {
                 self.root_import_type_encoder(None)
-                    .encode_valtype(resolve, &Type::Id(*ty))?;
+                    .encode_valtype(resolve, &Type::Id(*id))?;
             }
         }
 
@@ -475,7 +520,7 @@ impl<'a> EncodingState<'a> {
         let interface_id = info.interface.as_ref().unwrap();
         let interface_id = *interface_id;
         let interface = &resolve.interfaces[interface_id];
-        log::trace!("encoding imports for `{name}` as {:?}", interface_id);
+        log::trace!("encoding imports for `{name}` as {interface_id:?}");
         let mut encoder = self.instance_type_encoder(interface_id);
 
         // First encode all type information
@@ -504,7 +549,10 @@ impl<'a> EncodingState<'a> {
             log::trace!("encoding function type for `{}`", func.name);
             let idx = encoder.encode_func_type(resolve, func)?;
 
-            encoder.ty.export(&func.name, ComponentTypeRef::Func(idx));
+            encoder.ty.export(
+                crate::encoding::types::extern_name(&func.name, func.external_id.as_deref()),
+                ComponentTypeRef::Func(idx),
+            );
         }
 
         let ty = encoder.ty;
@@ -513,11 +561,19 @@ impl<'a> EncodingState<'a> {
         if ty.is_empty() {
             return Ok(());
         }
-        let instance_type_idx = self.component.type_instance(&ty);
-        let instance_idx = self
+        let instance_type_idx = self
             .component
-            .import(name, ComponentTypeRef::Instance(instance_type_idx));
-        let prev = self.imported_instances.insert(interface_id, instance_idx);
+            .type_instance(Some(&format!("ty-{name}")), &ty);
+        let instance_idx = self.component.import(
+            wasm_encoder::ComponentExternName {
+                name: name.into(),
+                implements: info.implements.as_deref().map(|s| s.into()),
+                external_id: info.external_id.as_deref().map(|s| s.into()),
+                version_suffix: None,
+            },
+            ComponentTypeRef::Instance(instance_type_idx),
+        );
+        let prev = self.instances.insert(interface_id, instance_idx);
         assert!(prev.is_none());
         Ok(())
     }
@@ -528,7 +584,7 @@ impl<'a> EncodingState<'a> {
         for (name, item) in resolve.worlds[world].imports.iter() {
             let func = match item {
                 WorldItem::Function(f) => f,
-                WorldItem::Interface { .. } | WorldItem::Type(_) => continue,
+                WorldItem::Interface { .. } | WorldItem::Type { .. } => continue,
             };
             let name = resolve.name_world_key(name);
             if !(info
@@ -544,25 +600,20 @@ impl<'a> EncodingState<'a> {
             let idx = self
                 .root_import_type_encoder(None)
                 .encode_func_type(resolve, func)?;
-            let func_idx = self.component.import(&name, ComponentTypeRef::Func(idx));
+            let func_idx = self.component.import(
+                crate::encoding::types::extern_name(name.as_str(), func.external_id.as_deref()),
+                ComponentTypeRef::Func(idx),
+            );
             let prev = self.imported_funcs.insert(name, func_idx);
             assert!(prev.is_none());
         }
         Ok(())
     }
 
-    fn alias_imported_type(&mut self, interface: InterfaceId, id: TypeId) -> u32 {
+    fn alias_instance_type_export(&mut self, interface: InterfaceId, id: TypeId) -> u32 {
         let ty = &self.info.encoder.metadata.resolve.types[id];
         let name = ty.name.as_ref().expect("type must have a name");
-        let instance = self.imported_instances[&interface];
-        self.component
-            .alias_export(instance, name, ComponentExportKind::Type)
-    }
-
-    fn alias_exported_type(&mut self, interface: InterfaceId, id: TypeId) -> u32 {
-        let ty = &self.info.encoder.metadata.resolve.types[id];
-        let name = ty.name.as_ref().expect("type must have a name");
-        let instance = self.exported_instances[&interface];
+        let instance = self.instances[&interface];
         self.component
             .alias_export(instance, name, ComponentExportKind::Type)
     }
@@ -571,15 +622,19 @@ impl<'a> EncodingState<'a> {
         // Encode a shim instantiation if needed
         let shims = self.encode_shim_instantiation()?;
 
-        // Next declare all exported resource types. This populates
-        // `export_type_map` and will additionally be used for imports to
-        // modules instantiated below.
-        self.declare_exported_resources(&shims);
+        // Next declare any types needed for imported intrinsics. This
+        // populates `export_type_map` and will additionally be used for
+        // imports to modules instantiated below.
+        self.declare_types_for_imported_intrinsics(&shims)?;
 
         // Next instantiate the main module. This provides the linear memory to
         // use for all future adapters and enables creating indirect lowerings
         // at the end.
         self.instantiate_main_module(&shims)?;
+
+        // Create any wrappers needed for initializing tasks if task initialization
+        // exports are present in the main module.
+        self.create_export_task_initialization_wrappers()?;
 
         // Separate the adapters according which should be instantiated before
         // and after indirect lowerings are encoded.
@@ -621,9 +676,9 @@ impl<'a> EncodingState<'a> {
             // If this resource is owned by a world then it's a top-level
             // resource which means it must have already been translated so
             // it's available for lookup in `import_type_map`.
-            TypeOwner::World(_) => self.import_type_map[&id],
+            TypeOwner::World(_) => self.type_encoding_maps.id_to_index[&id],
             TypeOwner::Interface(i) => {
-                let instance = self.imported_instances[&i];
+                let instance = self.instances[&i];
                 let name = ty.name.as_ref().expect("resources must be named");
                 self.component
                     .alias_export(instance, name, ComponentExportKind::Type)
@@ -651,9 +706,9 @@ impl<'a> EncodingState<'a> {
                     let prev = world_func_core_names.insert(name, core_name);
                     assert!(prev.is_none());
                 }
-                Export::InterfaceFunc(_, id, name, _) => {
+                Export::InterfaceFunc(key, _, name, _) => {
                     let prev = interface_func_core_names
-                        .entry(id)
+                        .entry(key)
                         .or_insert(IndexMap::new())
                         .insert(name.as_str(), core_name);
                     assert!(prev.is_none());
@@ -668,7 +723,10 @@ impl<'a> EncodingState<'a> {
                 | Export::GeneralPurposeExportRealloc
                 | Export::GeneralPurposeImportRealloc
                 | Export::Initialize
-                | Export::ReallocForAdapter => continue,
+                | Export::ReallocForAdapter
+                | Export::IndirectFunctionTable
+                | Export::WasmInitTask
+                | Export::WasmInitAsyncTask => continue,
             }
         }
 
@@ -683,20 +741,28 @@ impl<'a> EncodingState<'a> {
                         .encode_func_type(resolve, func)?;
                     let core_name = world_func_core_names[&func.name];
                     let idx = self.encode_lift(module, &core_name, export_name, func, ty)?;
-                    self.component
-                        .export(&export_string, ComponentExportKind::Func, idx, None);
+                    self.component.export(
+                        crate::encoding::types::extern_name(
+                            &export_string,
+                            func.external_id.as_deref(),
+                        ),
+                        ComponentExportKind::Func,
+                        idx,
+                        None,
+                    );
                 }
-                WorldItem::Interface { id, .. } => {
-                    let core_names = interface_func_core_names.get(id);
+                item @ WorldItem::Interface { id, .. } => {
+                    let core_names = interface_func_core_names.get(export_name);
                     self.encode_interface_export(
                         &export_string,
                         module,
                         export_name,
+                        item,
                         *id,
                         core_names,
                     )?;
                 }
-                WorldItem::Type(_) => unreachable!(),
+                WorldItem::Type { .. } => unreachable!(),
             }
         }
 
@@ -708,6 +774,7 @@ impl<'a> EncodingState<'a> {
         export_name: &str,
         module: CustomModule<'_>,
         key: &WorldKey,
+        item: &WorldItem,
         export: InterfaceId,
         interface_func_core_names: Option<&IndexMap<&str, &str>>,
     ) -> Result<()> {
@@ -738,8 +805,7 @@ impl<'a> EncodingState<'a> {
         // functions through type ascription on each `func` item.
         let mut nested = NestedComponentTypeEncoder {
             component: ComponentBuilder::default(),
-            type_map: Default::default(),
-            func_type_map: Default::default(),
+            type_encoding_maps: Default::default(),
             export_types: false,
             interface: export,
             state: self,
@@ -787,7 +853,7 @@ impl<'a> EncodingState<'a> {
         // Record the map of types imported to their index at where they were
         // imported. This is used after imports are encoded as exported types
         // will refer to these.
-        let imported_types = nested.type_map.clone();
+        let imported_type_maps = nested.type_encoding_maps.clone();
 
         // Handle resource types for this instance specially, namely importing
         // them into the nested component. This models how the resource is
@@ -823,23 +889,15 @@ impl<'a> EncodingState<'a> {
         // the inner component is translated to a `TypeId` via `reverse_map`
         // which is then translated back to our own index space via `type_map`.
         let reverse_map = nested
-            .type_map
+            .type_encoding_maps
+            .id_to_index
             .drain()
             .map(|p| (p.1, p.0))
             .collect::<HashMap<_, _>>();
+        nested.type_encoding_maps.def_to_index.clear();
         for (name, idx) in nested.imports.drain(..) {
             let id = reverse_map[&idx];
-            let owner = match resolve.types[id].owner {
-                TypeOwner::Interface(id) => id,
-                _ => unreachable!(),
-            };
-            let idx = if owner == export || exports_used.contains(&owner) {
-                log::trace!("consulting exports for {id:?}");
-                nested.state.export_type_map[&id]
-            } else {
-                log::trace!("consulting imports for {id:?}");
-                nested.state.import_type_map[&id]
-            };
+            let idx = nested.state.type_encoding_maps.id_to_index[&id];
             imports.push((name, ComponentExportKind::Type, idx))
         }
 
@@ -847,7 +905,7 @@ impl<'a> EncodingState<'a> {
         // from foreign interfaces. This will enable any encoded types below to
         // refer to imports which, after type substitution, will point to the
         // correct type in the outer component context.
-        nested.type_map = imported_types;
+        nested.type_encoding_maps = imported_type_maps;
 
         // Next the component reexports all of its imports, but notably uses the
         // type ascription feature to change the type of the function. Note that
@@ -856,7 +914,7 @@ impl<'a> EncodingState<'a> {
         // new type index space. Hence the `export_types = true` flag here which
         // flows through the type encoding and when types are emitted.
         nested.export_types = true;
-        nested.func_type_map.clear();
+        nested.type_encoding_maps.func_type_map.clear();
 
         // To start off all type information is encoded. This will be used by
         // functions below but notably this also has special handling for
@@ -868,12 +926,15 @@ impl<'a> EncodingState<'a> {
             match ty.kind {
                 TypeDefKind::Resource => {
                     let idx = nested.component.export(
-                        ty.name.as_ref().expect("resources must be named"),
+                        crate::encoding::types::extern_name(
+                            ty.name.as_ref().expect("resources must be named"),
+                            ty.external_id.as_deref(),
+                        ),
                         ComponentExportKind::Type,
                         resources[id],
                         None,
                     );
-                    nested.type_map.insert(*id, idx);
+                    nested.type_encoding_maps.id_to_index.insert(*id, idx);
                 }
                 _ => {
                     nested.encode_valtype(resolve, &Type::Id(*id))?;
@@ -884,7 +945,7 @@ impl<'a> EncodingState<'a> {
         for (i, (_, func)) in resolve.interfaces[export].functions.iter().enumerate() {
             let ty = nested.encode_func_type(resolve, func)?;
             nested.component.export(
-                &func.name,
+                crate::encoding::types::extern_name(&func.name, func.external_id.as_deref()),
                 ComponentExportKind::Func,
                 i as u32,
                 Some(ComponentTypeRef::Func(ty)),
@@ -895,15 +956,26 @@ impl<'a> EncodingState<'a> {
         // the lifted functions. That final instance is then exported under the
         // appropriate name as the final typed export of this component.
         let component = nested.component;
-        let component_index = self.component.component(component);
-        let instance_index = self.component.instantiate(component_index, imports);
+        let component_index = self
+            .component
+            .component(Some(&format!("{export_name}-shim-component")), component);
+        let instance_index = self.component.instantiate(
+            Some(&format!("{export_name}-shim-instance")),
+            component_index,
+            imports,
+        );
         let idx = self.component.export(
-            export_name,
+            wasm_encoder::ComponentExternName {
+                name: export_name.into(),
+                implements: resolve.implements_value(key, item).map(|s| s.into()),
+                external_id: resolve.external_id_value(key, item).map(|s| s.into()),
+                version_suffix: None,
+            },
             ComponentExportKind::Instance,
             instance_index,
             None,
         );
-        let prev = self.exported_instances.insert(export, idx);
+        let prev = self.instances.insert(export, idx);
         assert!(prev.is_none());
 
         // After everything is all said and done remove all the type information
@@ -914,15 +986,17 @@ impl<'a> EncodingState<'a> {
         // necessary via aliases from the exported instance which is the new
         // source of truth for all these types.
         for (_name, id) in resolve.interfaces[export].types.iter() {
-            self.export_type_map.remove(id);
+            self.type_encoding_maps.id_to_index.remove(id);
+            self.type_encoding_maps
+                .def_to_index
+                .remove(&resolve.types[*id].kind);
         }
 
         return Ok(());
 
         struct NestedComponentTypeEncoder<'state, 'a> {
             component: ComponentBuilder,
-            type_map: HashMap<TypeId, u32>,
-            func_type_map: HashMap<types::FunctionKey<'a>, u32>,
+            type_encoding_maps: TypeEncodingMaps<'a>,
             export_types: bool,
             interface: InterfaceId,
             state: &'state mut EncodingState<'a>,
@@ -931,19 +1005,23 @@ impl<'a> EncodingState<'a> {
 
         impl<'a> ValtypeEncoder<'a> for NestedComponentTypeEncoder<'_, 'a> {
             fn defined_type(&mut self) -> (u32, ComponentDefinedTypeEncoder<'_>) {
-                self.component.type_defined()
+                self.component.type_defined(None)
             }
             fn define_function_type(&mut self) -> (u32, ComponentFuncTypeEncoder<'_>) {
-                self.component.type_function()
+                self.component.type_function(None)
             }
-            fn export_type(&mut self, idx: u32, name: &'a str) -> Option<u32> {
+            fn export_type(
+                &mut self,
+                idx: u32,
+                name: wasm_encoder::ComponentExternName<'a>,
+            ) -> Option<u32> {
                 if self.export_types {
                     Some(
                         self.component
                             .export(name, ComponentExportKind::Type, idx, None),
                     )
                 } else {
-                    let name = self.unique_import_name(name);
+                    let name = self.unique_import_name(&name.name);
                     let ret = self
                         .component
                         .import(&name, ComponentTypeRef::Type(TypeBounds::Eq(idx)));
@@ -951,11 +1029,11 @@ impl<'a> EncodingState<'a> {
                     Some(ret)
                 }
             }
-            fn export_resource(&mut self, name: &'a str) -> u32 {
+            fn export_resource(&mut self, name: wasm_encoder::ComponentExternName<'a>) -> u32 {
                 if self.export_types {
                     panic!("resources should already be exported")
                 } else {
-                    let name = self.unique_import_name(name);
+                    let name = self.unique_import_name(&name.name);
                     let ret = self
                         .component
                         .import(&name, ComponentTypeRef::Type(TypeBounds::SubResource));
@@ -966,11 +1044,8 @@ impl<'a> EncodingState<'a> {
             fn import_type(&mut self, _: InterfaceId, _id: TypeId) -> u32 {
                 unreachable!()
             }
-            fn type_map(&mut self) -> &mut HashMap<TypeId, u32> {
-                &mut self.type_map
-            }
-            fn func_type_map(&mut self) -> &mut HashMap<types::FunctionKey<'a>, u32> {
-                &mut self.func_type_map
+            fn type_encoding_maps(&mut self) -> &mut TypeEncodingMaps<'a> {
+                &mut self.type_encoding_maps
             }
             fn interface(&self) -> Option<InterfaceId> {
                 Some(self.interface)
@@ -988,32 +1063,6 @@ impl<'a> EncodingState<'a> {
                 name
             }
         }
-
-        fn import_func_name(f: &Function) -> String {
-            match f.kind {
-                FunctionKind::Freestanding | FunctionKind::AsyncFreestanding => {
-                    format!("import-func-{}", f.item_name())
-                }
-
-                // transform `[method]foo.bar` into `import-method-foo-bar` to
-                // have it be a valid kebab-name which can't conflict with
-                // anything else.
-                //
-                // There's probably a better and more "formal" way to do this
-                // but quick-and-dirty string manipulation should work well
-                // enough for now hopefully.
-                FunctionKind::Method(_)
-                | FunctionKind::AsyncMethod(_)
-                | FunctionKind::Static(_)
-                | FunctionKind::AsyncStatic(_)
-                | FunctionKind::Constructor(_) => {
-                    format!(
-                        "import-{}",
-                        f.name.replace('[', "").replace([']', '.', ' '], "-")
-                    )
-                }
-            }
-        }
     }
 
     fn encode_lift(
@@ -1027,7 +1076,14 @@ impl<'a> EncodingState<'a> {
         let resolve = &self.info.encoder.metadata.resolve;
         let metadata = self.info.module_metadata_for(module);
         let instance_index = self.instance_for(module);
-        let core_func_index = self.core_alias_export(instance_index, core_name, ExportKind::Func);
+        // If we generated an init task wrapper for this export, use that,
+        // otherwise alias the original export.
+        let core_func_index =
+            if let Some(&wrapper_idx) = self.export_task_initialization_wrappers.get(core_name) {
+                wrapper_idx
+            } else {
+                self.core_alias_export(Some(core_name), instance_index, core_name, ExportKind::Func)
+            };
         let exports = self.info.exports_for(module);
 
         let options = RequiredOptions::for_export(
@@ -1045,20 +1101,28 @@ impl<'a> EncodingState<'a> {
         let exports = self.info.exports_for(module);
         let realloc_index = exports
             .export_realloc_for(key, &func.name)
-            .map(|name| self.core_alias_export(instance_index, name, ExportKind::Func));
+            .map(|name| self.core_alias_export(Some(name), instance_index, name, ExportKind::Func));
         let mut options = options
             .into_iter(encoding, self.memory_index, realloc_index)?
             .collect::<Vec<_>>();
 
         if let Some(post_return) = exports.post_return(key, func) {
-            let post_return = self.core_alias_export(instance_index, post_return, ExportKind::Func);
+            let post_return = self.core_alias_export(
+                Some(post_return),
+                instance_index,
+                post_return,
+                ExportKind::Func,
+            );
             options.push(CanonicalOption::PostReturn(post_return));
         }
         if let Some(callback) = exports.callback(key, func) {
-            let callback = self.core_alias_export(instance_index, callback, ExportKind::Func);
+            let callback =
+                self.core_alias_export(Some(callback), instance_index, callback, ExportKind::Func);
             options.push(CanonicalOption::Callback(callback));
         }
-        let func_index = self.component.lift_func(core_func_index, ty, options);
+        let func_index = self
+            .component
+            .lift_func(Some(&func.name), core_func_index, ty, options);
         Ok(func_index)
     }
 
@@ -1155,7 +1219,9 @@ impl<'a> EncodingState<'a> {
         shim.section(&RawCustomSection(
             &crate::base_producers().raw_custom_section(),
         ));
-        shim.section(&names);
+        if self.info.encoder.debug_names {
+            shim.section(&names);
+        }
 
         let mut fixups = Module::default();
         fixups.section(&types);
@@ -1165,13 +1231,25 @@ impl<'a> EncodingState<'a> {
             &crate::base_producers().raw_custom_section(),
         ));
 
-        let mut names = NameSection::new();
-        names.module("wit-component:fixups");
-        fixups.section(&names);
+        if self.info.encoder.debug_names {
+            let mut names = NameSection::new();
+            names.module("wit-component:fixups");
+            fixups.section(&names);
+        }
 
-        let shim_module_index = self.component.core_module(&shim);
-        self.fixups_module_index = Some(self.component.core_module(&fixups));
-        self.shim_instance_index = Some(self.component.core_instantiate(shim_module_index, []));
+        let shim_module_index = self
+            .component
+            .core_module(Some("wit-component-shim-module"), &shim);
+        let fixup_index = self
+            .component
+            .core_module(Some("wit-component-fixup"), &fixups);
+        self.fixups_module_index = Some(fixup_index);
+        let shim_instance = self.component.core_instantiate(
+            Some("wit-component-shim-instance"),
+            shim_module_index,
+            [],
+        );
+        self.shim_instance_index = Some(shim_instance);
 
         return Ok(ret);
     }
@@ -1201,8 +1279,12 @@ impl<'a> EncodingState<'a> {
             .shim_instance_index
             .expect("must have an instantiated shim");
 
-        let table_index =
-            self.core_alias_export(shim_instance_index, INDIRECT_TABLE_NAME, ExportKind::Table);
+        let table_index = self.core_alias_export(
+            Some("shim table"),
+            shim_instance_index,
+            INDIRECT_TABLE_NAME,
+            ExportKind::Table,
+        );
 
         let resolve = &self.info.encoder.metadata.resolve;
 
@@ -1227,7 +1309,7 @@ impl<'a> EncodingState<'a> {
                     let ((name, _), _) = interface.lowerings.get_index(*index).unwrap();
                     let func_index = match &interface.interface {
                         Some(interface_id) => {
-                            let instance_index = self.imported_instances[interface_id];
+                            let instance_index = self.instances[interface_id];
                             self.component.alias_export(
                                 instance_index,
                                 name,
@@ -1243,10 +1325,16 @@ impl<'a> EncodingState<'a> {
                         .import_realloc_for(interface.interface, name)
                         .map(|name| {
                             let instance = self.instance_for(*realloc);
-                            self.core_alias_export(instance, name, ExportKind::Func)
+                            self.core_alias_export(
+                                Some("realloc"),
+                                instance,
+                                name,
+                                ExportKind::Func,
+                            )
                         });
 
                     self.component.lower_func(
+                        Some(&shim.debug_name),
                         func_index,
                         shim.options
                             .into_iter(*encoding, self.memory_index, realloc)?,
@@ -1257,17 +1345,23 @@ impl<'a> EncodingState<'a> {
                 // instance, so use the specified name here and the previously
                 // created instances to get the core item that represents the
                 // shim.
-                ShimKind::Adapter { adapter, func } => {
-                    self.core_alias_export(self.adapter_instances[adapter], func, ExportKind::Func)
-                }
+                ShimKind::Adapter { adapter, func } => self.core_alias_export(
+                    Some(func),
+                    self.adapter_instances[adapter],
+                    func,
+                    ExportKind::Func,
+                ),
 
                 // Resources are required for a module to be instantiated
                 // meaning that any destructor for the resource must be called
                 // indirectly due to the otherwise circular dependency between
                 // the module and the resource itself.
-                ShimKind::ResourceDtor { module, export } => {
-                    self.core_alias_export(self.instance_for(*module), export, ExportKind::Func)
-                }
+                ShimKind::ResourceDtor { module, export } => self.core_alias_export(
+                    Some(export),
+                    self.instance_for(*module),
+                    export,
+                    ExportKind::Func,
+                ),
 
                 ShimKind::PayloadFunc {
                     for_module,
@@ -1277,24 +1371,31 @@ impl<'a> EncodingState<'a> {
                     let metadata = self.info.module_metadata_for(*for_module);
                     let exports = self.info.exports_for(*for_module);
                     let instance_index = self.instance_for(*for_module);
-                    let (encoding, realloc) = if info.imported {
-                        (
-                            metadata
-                                .import_encodings
-                                .get(resolve, &info.key, &info.function),
-                            exports.import_realloc_for(info.interface, &info.function),
-                        )
-                    } else {
-                        (
-                            metadata
-                                .export_encodings
-                                .get(resolve, &info.key, &info.function),
-                            exports.export_realloc_for(&info.key, &info.function),
-                        )
+                    let (encoding, realloc) = match &info.ty {
+                        PayloadType::Type { function, .. } => {
+                            if info.imported {
+                                (
+                                    metadata.import_encodings.get(resolve, &info.key, function),
+                                    exports.import_realloc_for(info.interface, function),
+                                )
+                            } else {
+                                (
+                                    metadata.export_encodings.get(resolve, &info.key, function),
+                                    exports.export_realloc_for(&info.key, function),
+                                )
+                            }
+                        }
+                        PayloadType::UnitFuture | PayloadType::UnitStream => (None, None),
                     };
                     let encoding = encoding.unwrap_or(StringEncoding::UTF8);
-                    let realloc_index = realloc
-                        .map(|name| self.core_alias_export(instance_index, name, ExportKind::Func));
+                    let realloc_index = realloc.map(|name| {
+                        self.core_alias_export(
+                            Some("realloc"),
+                            instance_index,
+                            name,
+                            ExportKind::Func,
+                        )
+                    });
                     let type_index = self.payload_type_index(info)?;
                     let options =
                         shim.options
@@ -1316,12 +1417,12 @@ impl<'a> EncodingState<'a> {
                     }
                 }
 
-                ShimKind::WaitableSetWait { async_ } => self
+                ShimKind::WaitableSetWait { cancellable } => self
                     .component
-                    .waitable_set_wait(*async_, self.memory_index.unwrap()),
-                ShimKind::WaitableSetPoll { async_ } => self
+                    .waitable_set_wait(*cancellable, self.memory_index.unwrap()),
+                ShimKind::WaitableSetPoll { cancellable } => self
                     .component
-                    .waitable_set_poll(*async_, self.memory_index.unwrap()),
+                    .waitable_set_poll(*cancellable, self.memory_index.unwrap()),
                 ShimKind::ErrorContextNew { encoding } => self.component.error_context_new(
                     shim.options.into_iter(*encoding, self.memory_index, None)?,
                 ),
@@ -1331,8 +1432,9 @@ impl<'a> EncodingState<'a> {
                 } => {
                     let instance_index = self.instance_for(*for_module);
                     let realloc = self.info.exports_for(*for_module).import_realloc_fallback();
-                    let realloc_index = realloc
-                        .map(|r| self.core_alias_export(instance_index, r, ExportKind::Func));
+                    let realloc_index = realloc.map(|r| {
+                        self.core_alias_export(Some("realloc"), instance_index, r, ExportKind::Func)
+                    });
 
                     self.component
                         .error_context_debug_message(shim.options.into_iter(
@@ -1364,20 +1466,51 @@ impl<'a> EncodingState<'a> {
                     let realloc = exports.import_realloc_for(*interface, func);
 
                     let instance_index = self.instance_for(*for_module);
-                    let realloc_index = realloc
-                        .map(|r| self.core_alias_export(instance_index, r, ExportKind::Func));
+                    let realloc_index = realloc.map(|r| {
+                        self.core_alias_export(Some("realloc"), instance_index, r, ExportKind::Func)
+                    });
                     let options =
                         shim.options
                             .into_iter(*encoding, self.memory_index, realloc_index)?;
                     self.component.task_return(result, options)
+                }
+                ShimKind::ThreadNewIndirect {
+                    for_module,
+                    func_ty,
+                } => {
+                    // Encode the function type for the thread start function so we can reference it in the `canon` call.
+                    let (func_ty_idx, f) = self.component.core_type(Some("thread-start"));
+                    f.core().func_type(func_ty);
+
+                    // In order for the funcref table referenced by `thread.new-indirect` to be used,
+                    // it must have been exported by the module.
+                    let exports = self.info.exports_for(*for_module);
+                    let instance_index = self.instance_for(*for_module);
+                    let table_idx = exports.indirect_function_table().map(|table| {
+                        self.core_alias_export(
+                            Some("indirect-function-table"),
+                            instance_index,
+                            table,
+                            ExportKind::Table,
+                        )
+                    }).ok_or_else(|| {
+                        anyhow!(
+                            "table __indirect_function_table must be an exported funcref table for thread.new-indirect"
+                        )
+                    })?;
+
+                    self.component.thread_new_indirect(func_ty_idx, table_idx)
                 }
             };
 
             exports.push((shim.name.as_str(), ExportKind::Func, core_func_index));
         }
 
-        let instance_index = self.component.core_instantiate_exports(exports);
+        let instance_index = self
+            .component
+            .core_instantiate_exports(Some("fixup-args"), exports);
         self.component.core_instantiate(
+            Some("fixup"),
             self.fixups_module_index.expect("must have fixup module"),
             [("", ModuleArg::Instance(instance_index))],
         );
@@ -1408,31 +1541,33 @@ impl<'a> EncodingState<'a> {
         // Finally though exports do use `info.interface`. Honestly I'm not
         // really entirely sure why. Fuzzing is happy though, and truly
         // everything must be ok if the fuzzers are happy, right?
-        let ComponentValType::Type(type_index) = if info.imported || info.interface.is_none() {
+        let mut encoder = if info.imported || info.interface.is_none() {
             self.root_import_type_encoder(None)
         } else {
             self.root_export_type_encoder(info.interface)
-        }
-        .encode_valtype(resolve, &Type::Id(info.ty))?
-        else {
-            unreachable!()
         };
-        Ok(type_index)
+        match info.ty {
+            PayloadType::Type { id, .. } => match encoder.encode_valtype(resolve, &Type::Id(id))? {
+                ComponentValType::Type(index) => Ok(index),
+                ComponentValType::Primitive(_) => unreachable!(),
+            },
+            PayloadType::UnitFuture => Ok(encoder.encode_unit_future()),
+            PayloadType::UnitStream => Ok(encoder.encode_unit_stream()),
+        }
     }
 
-    /// This is a helper function that will declare, in the component itself,
-    /// all exported resources.
+    /// This is a helper function that will declare any types necessary for
+    /// declaring intrinsics that are imported into the module or adapter.
     ///
-    /// These resources later on get packaged up into instances and such. The
-    /// main thing that this handles is that it registers the right destructor
-    /// from `shims`, if needed, for each resource.
-    fn declare_exported_resources(&mut self, shims: &Shims<'_>) {
+    /// For example resources must be declared to generate
+    /// destructors/constructors/etc. Additionally types must also be declared
+    /// for `task.return` with the component model async feature.
+    fn declare_types_for_imported_intrinsics(&mut self, shims: &Shims<'_>) -> Result<()> {
         let resolve = &self.info.encoder.metadata.resolve;
         let world = &resolve.worlds[self.info.encoder.metadata.world];
 
         // Iterate over the main module's exports and the exports of all
-        // adapters. Look for exported interfaces that themselves have
-        // resources.
+        // adapters. Look for exported interfaces.
         let main_module_keys = self.info.encoder.main_module_exports.iter();
         let main_module_keys = main_module_keys.map(|key| (CustomModule::Main, key));
         let adapter_keys = self.info.encoder.adapters.iter().flat_map(|(name, info)| {
@@ -1448,32 +1583,51 @@ impl<'a> EncodingState<'a> {
             };
 
             for ty in resolve.interfaces[id].types.values() {
-                match resolve.types[*ty].kind {
-                    TypeDefKind::Resource => {}
-                    _ => continue,
+                let def = &resolve.types[*ty];
+                match &def.kind {
+                    // Declare exported resources specially as they generally
+                    // need special treatment for later handling exports and
+                    // such.
+                    TypeDefKind::Resource => {
+                        // Load the destructor, previously detected in module
+                        // validation, if one is present.
+                        let exports = self.info.exports_for(for_module);
+                        let dtor = exports.resource_dtor(*ty).map(|name| {
+                            let shim = &shims.shims[&ShimKind::ResourceDtor {
+                                module: for_module,
+                                export: name,
+                            }];
+                            let index = self.shim_instance_index.unwrap();
+                            self.core_alias_export(
+                                Some(&shim.debug_name),
+                                index,
+                                &shim.name,
+                                ExportKind::Func,
+                            )
+                        });
+
+                        // Declare the resource with this destructor and register it in
+                        // our internal map. This should be the first and only time this
+                        // type is inserted into this map.
+                        let resource_idx = self.component.type_resource(
+                            Some(def.name.as_ref().unwrap()),
+                            ValType::I32,
+                            dtor,
+                        );
+                        let prev = self
+                            .type_encoding_maps
+                            .id_to_index
+                            .insert(*ty, resource_idx);
+                        assert!(prev.is_none());
+                    }
+                    _other => {
+                        self.root_export_type_encoder(Some(id))
+                            .encode_valtype(resolve, &Type::Id(*ty))?;
+                    }
                 }
-
-                // Load the destructor, previously detected in module
-                // validation, if one is present.
-                let exports = self.info.exports_for(for_module);
-                let dtor = exports.resource_dtor(*ty).map(|name| {
-                    let name = &shims.shims[&ShimKind::ResourceDtor {
-                        module: for_module,
-                        export: name,
-                    }]
-                        .name;
-                    let shim = self.shim_instance_index.unwrap();
-                    self.core_alias_export(shim, name, ExportKind::Func)
-                });
-
-                // Declare the resource with this destructor and register it in
-                // our internal map. This should be the first and only time this
-                // type is inserted into this map.
-                let resource_idx = self.component.type_resource(ValType::I32, dtor);
-                let prev = self.export_type_map.insert(*ty, resource_idx);
-                assert!(prev.is_none());
             }
         }
+        Ok(())
     }
 
     /// Helper to instantiate the main module and record various results of its
@@ -1484,8 +1638,12 @@ impl<'a> EncodingState<'a> {
         let instance_index = self.instantiate_core_module(shims, CustomModule::Main)?;
 
         if let Some(memory) = self.info.info.exports.memory() {
-            self.memory_index =
-                Some(self.core_alias_export(instance_index, memory, ExportKind::Memory));
+            self.memory_index = Some(self.core_alias_export(
+                Some("memory"),
+                instance_index,
+                memory,
+                ExportKind::Memory,
+            ));
         }
 
         self.instance_index = Some(instance_index);
@@ -1519,19 +1677,24 @@ impl<'a> EncodingState<'a> {
                 // For import modules that are a "bag of names" iterate over
                 // each name and materialize it into this component with the
                 // `materialize_import` helper. This is then all bottled up into
-                // a bag-of-exports instances which is then used for
+                // a bag-of-exports instance which is then used for
                 // instantiation.
                 ImportInstance::Names(names) => {
                     let mut exports = Vec::new();
                     for (name, import) in names {
+                        log::trace!(
+                            "attempting to materialize import of `{core_wasm_name}::{name}` for {for_module:?}"
+                        );
                         let (kind, index) = self
-                            .materialize_import(&shims, for_module, core_wasm_name, name, import)
+                            .materialize_import(&shims, for_module, import)
                             .with_context(|| {
                                 format!("failed to satisfy import `{core_wasm_name}::{name}`")
                             })?;
                         exports.push((name.as_str(), kind, index));
                     }
-                    let index = self.component.core_instantiate_exports(exports);
+                    let index = self
+                        .component
+                        .core_instantiate_exports(Some(core_wasm_name), exports);
                     args.push((core_wasm_name.as_str(), ModuleArg::Instance(index)));
                 }
 
@@ -1545,7 +1708,9 @@ impl<'a> EncodingState<'a> {
         }
 
         // And with all arguments prepared now, instantiate the module.
-        Ok(self.component.core_instantiate(module, args))
+        Ok(self
+            .component
+            .core_instantiate(Some(for_module.debug_name()), module, args))
     }
 
     /// Helper function to materialize an import into a core module within the
@@ -1558,27 +1723,22 @@ impl<'a> EncodingState<'a> {
         &mut self,
         shims: &Shims<'_>,
         for_module: CustomModule<'_>,
-        module: &str,
-        field: &str,
         import: &'a Import,
     ) -> Result<(ExportKind, u32)> {
-        log::trace!("attempting to materialize import of `{module}::{field}` for {for_module:?}");
         let resolve = &self.info.encoder.metadata.resolve;
         match import {
             // Main module dependencies on an adapter in use are done with an
             // indirection here, so load the shim function and use that.
-            Import::AdapterExport(_) => {
-                assert!(self.info.encoder.adapters.contains_key(module));
-                Ok(self.materialize_shim_import(
-                    shims,
-                    &ShimKind::Adapter {
-                        adapter: module,
-                        func: field,
-                    },
-                ))
+            Import::AdapterExport {
+                adapter,
+                func,
+                ty: _,
+            } => {
+                assert!(self.info.encoder.adapters.contains_key(adapter));
+                Ok(self.materialize_shim_import(shims, &ShimKind::Adapter { adapter, func }))
             }
 
-            // Adapters might uset he main module's memory, in which case it
+            // Adapters might use the main module's memory, in which case it
             // should have been previously instantiated.
             Import::MainModuleMemory => {
                 let index = self
@@ -1590,7 +1750,7 @@ impl<'a> EncodingState<'a> {
             // Grab-bag of "this adapter wants this thing from the main module".
             Import::MainModuleExport { name, kind } => {
                 let instance = self.instance_index.unwrap();
-                let index = self.core_alias_export(instance, name, *kind);
+                let index = self.core_alias_export(Some(name), instance, name, *kind);
                 Ok((*kind, index))
             }
 
@@ -1599,7 +1759,8 @@ impl<'a> EncodingState<'a> {
             // the future.
             Import::Item(item) => {
                 let instance = self.instance_for(item.which.to_custom_module());
-                let index = self.core_alias_export(instance, &item.name, item.kind);
+                let index =
+                    self.core_alias_export(Some(&item.name), instance, &item.name, item.kind);
                 Ok((item.kind, index))
             }
 
@@ -1607,17 +1768,23 @@ impl<'a> EncodingState<'a> {
             // an exported resource the component still provides necessary
             // intrinsics for manipulating resource state. These are all
             // handled here using the resource types created during
-            // `declare_exported_resources` above.
+            // `declare_types_for_imported_intrinsics` above.
             Import::ExportedResourceDrop(_key, id) => {
-                let index = self.component.resource_drop(self.export_type_map[id]);
+                let index = self
+                    .component
+                    .resource_drop(self.type_encoding_maps.id_to_index[id]);
                 Ok((ExportKind::Func, index))
             }
             Import::ExportedResourceRep(_key, id) => {
-                let index = self.component.resource_rep(self.export_type_map[id]);
+                let index = self
+                    .component
+                    .resource_rep(self.type_encoding_maps.id_to_index[id]);
                 Ok((ExportKind::Func, index))
             }
             Import::ExportedResourceNew(_key, id) => {
-                let index = self.component.resource_new(self.export_type_map[id]);
+                let index = self
+                    .component
+                    .resource_new(self.type_encoding_maps.id_to_index[id]);
                 Ok((ExportKind::Func, index))
             }
 
@@ -1637,8 +1804,9 @@ impl<'a> EncodingState<'a> {
                     AbiVariant::GuestImport,
                 )
             }
-            Import::ExportedTaskReturn(key, interface, func, result) => {
-                let (options, _sig) = task_return_options_and_type(resolve, *result);
+            Import::ExportedTaskReturn(key, interface, func) => {
+                let (options, _sig) = task_return_options_and_type(resolve, func);
+                let result_ty = func.result;
                 if options.is_empty() {
                     // Note that an "import type encoder" is used here despite
                     // this being for an exported function if the `interface`
@@ -1651,45 +1819,56 @@ impl<'a> EncodingState<'a> {
                         self.root_export_type_encoder(*interface)
                     };
 
-                    let result = match result {
+                    let result = match result_ty.as_ref() {
                         Some(ty) => Some(encoder.encode_valtype(resolve, ty)?),
                         None => None,
                     };
                     let index = self.component.task_return(result, []);
                     Ok((ExportKind::Func, index))
                 } else {
-                    let metadata = &self.info.encoder.metadata.metadata;
-                    let encoding = metadata.export_encodings.get(resolve, key, func).unwrap();
+                    let metadata = &self.info.module_metadata_for(for_module);
+                    let encoding = metadata
+                        .export_encodings
+                        .get(resolve, key, &func.name)
+                        .unwrap();
                     Ok(self.materialize_shim_import(
                         shims,
                         &ShimKind::TaskReturn {
                             for_module,
                             interface: *interface,
-                            func,
-                            result: *result,
+                            func: &func.name,
+                            result: result_ty,
                             encoding,
                         },
                     ))
                 }
             }
-            Import::BackpressureSet => {
-                let index = self.component.backpressure_set();
+            Import::BackpressureInc => {
+                let index = self.component.backpressure_inc();
                 Ok((ExportKind::Func, index))
             }
-            Import::WaitableSetWait { async_ } => {
-                Ok(self
-                    .materialize_shim_import(shims, &ShimKind::WaitableSetWait { async_: *async_ }))
-            }
-            Import::WaitableSetPoll { async_ } => {
-                Ok(self
-                    .materialize_shim_import(shims, &ShimKind::WaitableSetPoll { async_: *async_ }))
-            }
-            Import::Yield { async_ } => {
-                let index = self.component.yield_(*async_);
+            Import::BackpressureDec => {
+                let index = self.component.backpressure_dec();
                 Ok((ExportKind::Func, index))
             }
+            Import::WaitableSetWait { cancellable } => Ok(self.materialize_shim_import(
+                shims,
+                &ShimKind::WaitableSetWait {
+                    cancellable: *cancellable,
+                },
+            )),
+            Import::WaitableSetPoll { cancellable } => Ok(self.materialize_shim_import(
+                shims,
+                &ShimKind::WaitableSetPoll {
+                    cancellable: *cancellable,
+                },
+            )),
             Import::SubtaskDrop => {
                 let index = self.component.subtask_drop();
+                Ok((ExportKind::Func, index))
+            }
+            Import::SubtaskCancel { async_ } => {
+                let index = self.component.subtask_cancel(*async_);
                 Ok((ExportKind::Func, index))
             }
             Import::StreamNew(info) => {
@@ -1719,14 +1898,14 @@ impl<'a> EncodingState<'a> {
                 let index = self.component.stream_cancel_write(ty, *async_);
                 Ok((ExportKind::Func, index))
             }
-            Import::StreamCloseReadable(info) => {
+            Import::StreamDropReadable(info) => {
                 let type_index = self.payload_type_index(info)?;
-                let index = self.component.stream_close_readable(type_index);
+                let index = self.component.stream_drop_readable(type_index);
                 Ok((ExportKind::Func, index))
             }
-            Import::StreamCloseWritable(info) => {
+            Import::StreamDropWritable(info) => {
                 let type_index = self.payload_type_index(info)?;
-                let index = self.component.stream_close_writable(type_index);
+                let index = self.component.stream_drop_writable(type_index);
                 Ok((ExportKind::Func, index))
             }
             Import::FutureNew(info) => {
@@ -1756,14 +1935,14 @@ impl<'a> EncodingState<'a> {
                 let index = self.component.future_cancel_write(ty, *async_);
                 Ok((ExportKind::Func, index))
             }
-            Import::FutureCloseReadable(info) => {
+            Import::FutureDropReadable(info) => {
                 let type_index = self.payload_type_index(info)?;
-                let index = self.component.future_close_readable(type_index);
+                let index = self.component.future_drop_readable(type_index);
                 Ok((ExportKind::Func, index))
             }
-            Import::FutureCloseWritable(info) => {
+            Import::FutureDropWritable(info) => {
                 let type_index = self.payload_type_index(info)?;
-                let index = self.component.future_close_writable(type_index);
+                let index = self.component.future_drop_writable(type_index);
                 Ok((ExportKind::Func, index))
             }
             Import::ErrorContextNew { encoding } => Ok(self.materialize_shim_import(
@@ -1807,6 +1986,58 @@ impl<'a> EncodingState<'a> {
                 let index = self.component.waitable_join();
                 Ok((ExportKind::Func, index))
             }
+            Import::ContextGet { ty, slot } => {
+                let index = self.component.context_get((*ty).try_into()?, *slot);
+                Ok((ExportKind::Func, index))
+            }
+            Import::ContextSet { ty, slot } => {
+                let index = self.component.context_set((*ty).try_into()?, *slot);
+                Ok((ExportKind::Func, index))
+            }
+            Import::ExportedTaskCancel => {
+                let index = self.component.task_cancel();
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadIndex => {
+                let index = self.component.thread_index();
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadNewIndirect => Ok(self.materialize_shim_import(
+                shims,
+                &ShimKind::ThreadNewIndirect {
+                    for_module,
+                    // This is fixed for now
+                    func_ty: FuncType::new([ValType::I32], []),
+                },
+            )),
+            Import::ThreadResumeLater => {
+                let index = self.component.thread_resume_later();
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadSuspend { cancellable } => {
+                let index = self.component.thread_suspend(*cancellable);
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadYield { cancellable } => {
+                let index = self.component.thread_yield(*cancellable);
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadSuspendThenResume { cancellable } => {
+                let index = self.component.thread_suspend_then_resume(*cancellable);
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadYieldThenResume { cancellable } => {
+                let index = self.component.thread_yield_then_resume(*cancellable);
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadSuspendThenPromote { cancellable } => {
+                let index = self.component.thread_suspend_then_promote(*cancellable);
+                Ok((ExportKind::Func, index))
+            }
+            Import::ThreadYieldThenPromote { cancellable } => {
+                let index = self.component.thread_yield_then_promote(*cancellable);
+                Ok((ExportKind::Func, index))
+            }
         }
     }
 
@@ -1814,6 +2045,7 @@ impl<'a> EncodingState<'a> {
     /// are part of the "shim module" generated.
     fn materialize_shim_import(&mut self, shims: &Shims<'_>, kind: &ShimKind) -> (ExportKind, u32) {
         let index = self.core_alias_export(
+            Some(&shims.shims[kind].debug_name),
             self.shim_instance_index
                 .expect("shim should be instantiated"),
             &shims.shims[kind].name,
@@ -1863,13 +2095,14 @@ impl<'a> EncodingState<'a> {
             Lowering::Direct => {
                 let func_index = match &import.interface {
                     Some(interface) => {
-                        let instance_index = self.imported_instances[interface];
+                        let instance_index = self.instances[interface];
                         self.component
                             .alias_export(instance_index, name, ComponentExportKind::Func)
                     }
                     None => self.imported_funcs[name],
                 };
                 self.component.lower_func(
+                    Some(name),
                     func_index,
                     if let AbiVariant::GuestImportAsync = abi {
                         vec![CanonicalOption::Async]
@@ -1930,26 +2163,67 @@ impl<'a> EncodingState<'a> {
             // there's nothing to do here.
             None => return Ok(()),
         };
-        let initialize_index =
-            self.core_alias_export(self.instance_index.unwrap(), initialize, ExportKind::Func);
+        let init_task = self.info.info.exports.wasm_init_task();
+        let initialize_index = self.core_alias_export(
+            Some("start"),
+            self.instance_index.unwrap(),
+            initialize,
+            ExportKind::Func,
+        );
+        let init_task_index = init_task.map(|name| {
+            self.core_alias_export(
+                Some("init-task-for-start"),
+                self.instance_index.unwrap(),
+                name,
+                ExportKind::Func,
+            )
+        });
         let mut shim = Module::default();
         let mut section = TypeSection::new();
         section.ty().function([], []);
         shim.section(&section);
+
         let mut section = ImportSection::new();
         section.import("", "", EntityType::Function(0));
+        if init_task.is_some() {
+            section.import("", "init", EntityType::Function(0));
+        }
         shim.section(&section);
-        shim.section(&StartSection { function_index: 0 });
+
+        if init_task.is_some() {
+            let mut functions = FunctionSection::new();
+            functions.function(0);
+            shim.section(&functions);
+        }
+
+        shim.section(&StartSection {
+            function_index: if init_task.is_some() { 2 } else { 0 },
+        });
+
+        if init_task.is_some() {
+            let mut code = CodeSection::new();
+            let mut func = wasm_encoder::Function::new([]);
+            func.instructions().call(1);
+            func.instructions().call(0);
+            func.instructions().end();
+            code.function(&func);
+            shim.section(&code);
+        }
 
         // Declare the core module within the component, create a dummy core
         // instance with one export of our `_initialize` function, and then use
         // that to instantiate the module we emit to run the `start` function in
         // core wasm to run `_initialize`.
-        let shim_module_index = self.component.core_module(&shim);
-        let shim_args_instance_index =
-            self.component
-                .core_instantiate_exports([("", ExportKind::Func, initialize_index)]);
+        let shim_module_index = self.component.core_module(Some("start-shim-module"), &shim);
+        let mut shim_args = vec![("", ExportKind::Func, initialize_index)];
+        if let Some(i) = init_task_index {
+            shim_args.push(("init", ExportKind::Func, i));
+        }
+        let shim_args_instance_index = self
+            .component
+            .core_instantiate_exports(Some("start-shim-args"), shim_args);
         self.component.core_instantiate(
+            Some("start-shim-instance"),
             shim_module_index,
             [("", ModuleArg::Instance(shim_args_instance_index))],
         );
@@ -1976,11 +2250,213 @@ impl<'a> EncodingState<'a> {
 
     /// Convenience function which caches aliases created so repeated calls to
     /// this function will all return the same index.
-    fn core_alias_export(&mut self, instance: u32, name: &str, kind: ExportKind) -> u32 {
+    fn core_alias_export(
+        &mut self,
+        debug_name: Option<&str>,
+        instance: u32,
+        name: &str,
+        kind: ExportKind,
+    ) -> u32 {
         *self
             .aliased_core_items
             .entry((instance, name.to_string()))
-            .or_insert_with(|| self.component.core_alias_export(instance, name, kind))
+            .or_insert_with(|| {
+                self.component
+                    .core_alias_export(debug_name, instance, name, kind)
+            })
+    }
+
+    /// Modules may define `__wasm_init_(async_)task` functions that must be called
+    /// at the start of every exported function to set up the stack pointer and
+    /// thread-local storage. To achieve this, we create a wrapper module called
+    /// `task-init-wrappers` that imports the original exports and the
+    /// task initialization functions, and defines wrapper functions that call
+    /// the relevant task initialization function before delegating to the original export.
+    /// We then instantiate this wrapper module and use its exports as the final
+    /// exports of the component. If we don't find a `__wasm_init_task` export,
+    /// we elide the wrapper module entirely.
+    fn create_export_task_initialization_wrappers(&mut self) -> Result<()> {
+        let instance_index = self.instance_index.unwrap();
+        let resolve = &self.info.encoder.metadata.resolve;
+        let world = &resolve.worlds[self.info.encoder.metadata.world];
+        let exports = self.info.exports_for(CustomModule::Main);
+
+        let wasm_init_task_export = exports.wasm_init_task();
+        let wasm_init_async_task_export = exports.wasm_init_async_task();
+        if wasm_init_task_export.is_none() || wasm_init_async_task_export.is_none() {
+            // __wasm_init_(async_)task was not exported by the main module,
+            // so no wrappers are needed.
+            return Ok(());
+        }
+        let wasm_init_task = wasm_init_task_export.unwrap();
+        let wasm_init_async_task = wasm_init_async_task_export.unwrap();
+
+        // Collect the exports that we will need to wrap, alongside information
+        // that we'll need to build the wrappers.
+        let funcs_to_wrap: Vec<_> = exports
+            .iter()
+            .flat_map(|(core_name, export)| match export {
+                Export::WorldFunc(key, _, abi) => match &world.exports[key] {
+                    WorldItem::Function(f) => Some((core_name, f, abi)),
+                    _ => None,
+                },
+                Export::InterfaceFunc(_, id, func_name, abi) => {
+                    let func = &resolve.interfaces[*id].functions[func_name.as_str()];
+                    Some((core_name, func, abi))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if funcs_to_wrap.is_empty() {
+            // No exports, so no wrappers are needed.
+            return Ok(());
+        }
+
+        // Now we build the wrapper module
+        let mut types = TypeSection::new();
+        let mut imports = ImportSection::new();
+        let mut functions = FunctionSection::new();
+        let mut exports_section = ExportSection::new();
+        let mut code = CodeSection::new();
+
+        // Type for __wasm_init_(async_)task: () -> ()
+        types.ty().function([], []);
+        let wasm_init_task_type_idx = 0;
+
+        // Import __wasm_init_task and __wasm_init_async_task into the wrapper module
+        imports.import(
+            "",
+            wasm_init_task,
+            EntityType::Function(wasm_init_task_type_idx),
+        );
+        imports.import(
+            "",
+            wasm_init_async_task,
+            EntityType::Function(wasm_init_task_type_idx),
+        );
+        let wasm_init_task_func_idx = 0u32;
+        let wasm_init_async_task_func_idx = 1u32;
+
+        let mut type_indices = HashMap::new();
+        let mut next_type_idx = 1u32;
+        let mut next_func_idx = 2u32;
+
+        // First pass: create all types and import all original functions
+        struct FuncInfo<'a> {
+            name: &'a str,
+            type_idx: u32,
+            orig_func_idx: u32,
+            is_async: bool,
+            n_params: usize,
+        }
+        let mut func_info = Vec::new();
+        for &(name, func, abi) in funcs_to_wrap.iter() {
+            let sig = resolve.wasm_signature(*abi, func);
+            let type_idx = *type_indices.entry(sig.clone()).or_insert_with(|| {
+                let idx = next_type_idx;
+                types.ty().function(
+                    sig.params.iter().map(to_val_type),
+                    sig.results.iter().map(to_val_type),
+                );
+                next_type_idx += 1;
+                idx
+            });
+
+            imports.import("", &import_func_name(func), EntityType::Function(type_idx));
+            let orig_func_idx = next_func_idx;
+            next_func_idx += 1;
+
+            func_info.push(FuncInfo {
+                name,
+                type_idx,
+                orig_func_idx,
+                is_async: abi.is_async(),
+                n_params: sig.params.len(),
+            });
+        }
+
+        // Second pass: define wrapper functions
+        for info in func_info.iter() {
+            let wrapper_func_idx = next_func_idx;
+            functions.function(info.type_idx);
+
+            let mut func = wasm_encoder::Function::new([]);
+            if info.is_async {
+                func.instruction(&Instruction::Call(wasm_init_async_task_func_idx));
+            } else {
+                func.instruction(&Instruction::Call(wasm_init_task_func_idx));
+            }
+            for i in 0..info.n_params as u32 {
+                func.instruction(&Instruction::LocalGet(i));
+            }
+            func.instruction(&Instruction::Call(info.orig_func_idx));
+            func.instruction(&Instruction::End);
+            code.function(&func);
+
+            exports_section.export(info.name, ExportKind::Func, wrapper_func_idx);
+            next_func_idx += 1;
+        }
+
+        let mut wrapper_module = Module::new();
+        wrapper_module.section(&types);
+        wrapper_module.section(&imports);
+        wrapper_module.section(&functions);
+        wrapper_module.section(&exports_section);
+        wrapper_module.section(&code);
+
+        let wrapper_module_idx = self
+            .component
+            .core_module(Some("init-task-wrappers"), &wrapper_module);
+
+        // Prepare imports for instantiating the wrapper module
+        let mut wrapper_imports = Vec::new();
+        let init_idx = self.core_alias_export(
+            Some(wasm_init_task),
+            instance_index,
+            wasm_init_task,
+            ExportKind::Func,
+        );
+        let init_async_idx = self.core_alias_export(
+            Some(wasm_init_async_task),
+            instance_index,
+            wasm_init_async_task,
+            ExportKind::Func,
+        );
+        wrapper_imports.push((wasm_init_task.into(), ExportKind::Func, init_idx));
+        wrapper_imports.push((
+            wasm_init_async_task.into(),
+            ExportKind::Func,
+            init_async_idx,
+        ));
+
+        // Import all original exports to be wrapped
+        for (name, func, _) in &funcs_to_wrap {
+            let orig_idx =
+                self.core_alias_export(Some(name), instance_index, name, ExportKind::Func);
+            wrapper_imports.push((import_func_name(func), ExportKind::Func, orig_idx));
+        }
+
+        let wrapper_args_idx = self.component.core_instantiate_exports(
+            Some("init-task-wrappers-args"),
+            wrapper_imports.iter().map(|(n, k, i)| (n.as_str(), *k, *i)),
+        );
+
+        let wrapper_instance = self.component.core_instantiate(
+            Some("init-task-wrappers-instance"),
+            wrapper_module_idx,
+            [("", ModuleArg::Instance(wrapper_args_idx))],
+        );
+
+        // Map original names to wrapper indices
+        for (name, _, _) in funcs_to_wrap {
+            let wrapper_idx =
+                self.core_alias_export(Some(&name), wrapper_instance, &name, ExportKind::Func);
+            self.export_task_initialization_wrappers
+                .insert(name.into(), wrapper_idx);
+        }
+
+        Ok(())
     }
 }
 
@@ -2087,11 +2563,11 @@ enum ShimKind<'a> {
     /// A shim used for the `waitable-set.wait` built-in function, which must
     /// refer to the core module instance's memory to which results will be
     /// written.
-    WaitableSetWait { async_: bool },
+    WaitableSetWait { cancellable: bool },
     /// A shim used for the `waitable-set.poll` built-in function, which must
     /// refer to the core module instance's memory to which results will be
     /// written.
-    WaitableSetPoll { async_: bool },
+    WaitableSetPoll { cancellable: bool },
     /// Shim for `task.return` to handle a reference to a `memory` which may
     TaskReturn {
         /// The interface (optional) that owns `func` below. If `None` then it's
@@ -2123,6 +2599,14 @@ enum ShimKind<'a> {
         /// The string encoding to use when lowering the debug message.
         encoding: StringEncoding,
     },
+    /// A shim used for the `thread.new-indirect` built-in function, which
+    /// must refer to the core module instance's indirect function table.
+    ThreadNewIndirect {
+        /// Which instance to pull the function table from.
+        for_module: CustomModule<'a>,
+        /// The function type to use when creating the thread.
+        func_ty: FuncType,
+    },
 }
 
 /// Indicator for which module is being used for a lowering or where options
@@ -2142,6 +2626,15 @@ enum CustomModule<'a> {
     /// This is selecting an adapter module, identified by name here, where
     /// something is being lowered into.
     Adapter(&'a str),
+}
+
+impl<'a> CustomModule<'a> {
+    fn debug_name(&self) -> &'a str {
+        match self {
+            CustomModule::Main => "main",
+            CustomModule::Adapter(s) => s,
+        }
+    }
 }
 
 impl<'a> Shims<'a> {
@@ -2169,29 +2662,41 @@ impl<'a> Shims<'a> {
                 | Import::ExportedResourceDrop(..)
                 | Import::ExportedResourceRep(..)
                 | Import::ExportedResourceNew(..)
+                | Import::ExportedTaskCancel
                 | Import::ErrorContextDrop
-                | Import::BackpressureSet
-                | Import::Yield { .. }
+                | Import::BackpressureInc
+                | Import::BackpressureDec
                 | Import::SubtaskDrop
+                | Import::SubtaskCancel { .. }
                 | Import::FutureNew(..)
                 | Import::StreamNew(..)
                 | Import::FutureCancelRead { .. }
                 | Import::FutureCancelWrite { .. }
-                | Import::FutureCloseWritable { .. }
-                | Import::FutureCloseReadable { .. }
+                | Import::FutureDropWritable { .. }
+                | Import::FutureDropReadable { .. }
                 | Import::StreamCancelRead { .. }
                 | Import::StreamCancelWrite { .. }
-                | Import::StreamCloseWritable { .. }
-                | Import::StreamCloseReadable { .. }
+                | Import::StreamDropWritable { .. }
+                | Import::StreamDropReadable { .. }
                 | Import::WaitableSetNew
                 | Import::WaitableSetDrop
-                | Import::WaitableJoin => {}
+                | Import::WaitableJoin
+                | Import::ContextGet { .. }
+                | Import::ContextSet { .. }
+                | Import::ThreadIndex
+                | Import::ThreadResumeLater
+                | Import::ThreadSuspend { .. }
+                | Import::ThreadYield { .. }
+                | Import::ThreadSuspendThenResume { .. }
+                | Import::ThreadYieldThenResume { .. }
+                | Import::ThreadSuspendThenPromote { .. }
+                | Import::ThreadYieldThenPromote { .. } => {}
 
                 // If `task.return` needs to be indirect then generate a shim
                 // for it, otherwise skip the shim and let it get materialized
                 // naturally later.
-                Import::ExportedTaskReturn(key, interface, func, ty) => {
-                    let (options, sig) = task_return_options_and_type(resolve, *ty);
+                Import::ExportedTaskReturn(key, interface, func) => {
+                    let (options, sig) = task_return_options_and_type(resolve, func);
                     if options.is_empty() {
                         continue;
                     }
@@ -2199,7 +2704,7 @@ impl<'a> Shims<'a> {
                     let encoding = world
                         .module_metadata_for(for_module)
                         .export_encodings
-                        .get(resolve, key, func)
+                        .get(resolve, key, &func.name)
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "missing component metadata for export of \
@@ -2208,12 +2713,12 @@ impl<'a> Shims<'a> {
                         })?;
                     self.push(Shim {
                         name,
-                        debug_name: format!("task-return-{func}"),
+                        debug_name: format!("task-return-{}", func.name),
                         options,
                         kind: ShimKind::TaskReturn {
                             interface: *interface,
-                            func,
-                            result: *ty,
+                            func: &func.name,
+                            result: func.result,
                             for_module,
                             encoding,
                         },
@@ -2270,13 +2775,15 @@ impl<'a> Shims<'a> {
                     );
                 }
 
-                Import::WaitableSetWait { async_ } => {
+                Import::WaitableSetWait { cancellable } => {
                     let name = self.shims.len().to_string();
                     self.push(Shim {
                         name,
                         debug_name: "waitable-set.wait".to_string(),
                         options: RequiredOptions::empty(),
-                        kind: ShimKind::WaitableSetWait { async_: *async_ },
+                        kind: ShimKind::WaitableSetWait {
+                            cancellable: *cancellable,
+                        },
                         sig: WasmSignature {
                             params: vec![WasmType::I32; 2],
                             results: vec![WasmType::I32],
@@ -2286,13 +2793,15 @@ impl<'a> Shims<'a> {
                     });
                 }
 
-                Import::WaitableSetPoll { async_ } => {
+                Import::WaitableSetPoll { cancellable } => {
                     let name = self.shims.len().to_string();
                     self.push(Shim {
                         name,
                         debug_name: "waitable-set.poll".to_string(),
                         options: RequiredOptions::empty(),
-                        kind: ShimKind::WaitableSetPoll { async_: *async_ },
+                        kind: ShimKind::WaitableSetPoll {
+                            cancellable: *cancellable,
+                        },
                         sig: WasmSignature {
                             params: vec![WasmType::I32; 2],
                             results: vec![WasmType::I32],
@@ -2341,9 +2850,29 @@ impl<'a> Shims<'a> {
                     });
                 }
 
+                Import::ThreadNewIndirect => {
+                    let name = self.shims.len().to_string();
+                    self.push(Shim {
+                        name,
+                        debug_name: "thread.new-indirect".to_string(),
+                        options: RequiredOptions::empty(),
+                        kind: ShimKind::ThreadNewIndirect {
+                            for_module,
+                            // This is fixed for now
+                            func_ty: FuncType::new([ValType::I32], vec![]),
+                        },
+                        sig: WasmSignature {
+                            params: vec![WasmType::I32; 2],
+                            results: vec![WasmType::I32],
+                            indirect_params: false,
+                            retptr: false,
+                        },
+                    });
+                }
+
                 // Adapter imports into the main module must got through an
                 // indirection, so that's registered here.
-                Import::AdapterExport(ty) => {
+                Import::AdapterExport { adapter, func, ty } => {
                     let name = self.shims.len().to_string();
                     log::debug!("shim {name} is adapter `{module}::{field}`");
                     self.push(Shim {
@@ -2353,10 +2882,7 @@ impl<'a> Shims<'a> {
                         // memory in one form or another. While this isn't
                         // technically true it's true enough for WASI.
                         options: RequiredOptions::MEMORY,
-                        kind: ShimKind::Adapter {
-                            adapter: module,
-                            func: field,
-                        },
+                        kind: ShimKind::Adapter { adapter, func },
                         sig: WasmSignature {
                             params: ty.params().iter().map(to_wasm_type).collect(),
                             results: ty.results().iter().map(to_wasm_type).collect(),
@@ -2462,12 +2988,18 @@ impl<'a> Shims<'a> {
                         name: String::new(),
                         kind: FunctionKind::Freestanding,
                         params: match wit_param {
-                            Some(ty) => vec![("a".to_string(), ty)],
+                            Some(ty) => vec![Param {
+                                name: "a".to_string(),
+                                ty,
+                                span: Default::default(),
+                            }],
                             None => Vec::new(),
                         },
                         result: wit_result,
                         docs: Default::default(),
                         stability: Stability::Unknown,
+                        span: Default::default(),
+                        external_id: None,
                     },
                     if async_ {
                         AbiVariant::GuestImportAsync
@@ -2553,21 +3085,29 @@ impl<'a> Shims<'a> {
 
 fn task_return_options_and_type(
     resolve: &Resolve,
-    ty: Option<Type>,
+    func: &Function,
 ) -> (RequiredOptions, WasmSignature) {
     let func_tmp = Function {
         name: String::new(),
         kind: FunctionKind::Freestanding,
-        params: match ty {
-            Some(ty) => vec![("a".to_string(), ty)],
+        params: match &func.result {
+            Some(ty) => vec![Param {
+                name: "a".to_string(),
+                ty: *ty,
+                span: Default::default(),
+            }],
             None => Vec::new(),
         },
         result: None,
         docs: Default::default(),
         stability: Stability::Unknown,
+        span: Default::default(),
+        external_id: None,
     };
     let abi = AbiVariant::GuestImport;
-    let options = RequiredOptions::for_import(resolve, &func_tmp, abi);
+    let mut options = RequiredOptions::for_import(resolve, func, abi);
+    // `task.return` does not support a `realloc` canonical option.
+    options.remove(RequiredOptions::REALLOC);
     let sig = resolve.wasm_signature(abi, &func_tmp);
     (options, sig)
 }
@@ -2641,6 +3181,7 @@ pub(super) struct Adapter {
 #[derive(Default)]
 pub struct ComponentEncoder {
     module: Vec<u8>,
+    module_import_map: Option<ModuleImportMap>,
     pub(super) metadata: Bindgen,
     validate: bool,
     pub(super) main_module_exports: IndexSet<WorldKey>,
@@ -2649,16 +3190,18 @@ pub struct ComponentEncoder {
     realloc_via_memory_grow: bool,
     merge_imports_based_on_semver: Option<bool>,
     pub(super) reject_legacy_names: bool,
+    debug_names: bool,
 }
 
 impl ComponentEncoder {
     /// Set the core module to encode as a component.
     /// This method will also parse any component type information stored in custom sections
-    /// inside the module, and add them as the interface, imports, and exports.
+    /// inside the module and add them as the interface, imports, and exports.
     /// It will also add any producers information inside the component type information to the
     /// core module.
     pub fn module(mut self, module: &[u8]) -> Result<Self> {
-        let (wasm, metadata) = self.decode(module)?;
+        let (wasm, metadata) = self.decode(module.as_ref())?;
+        let (wasm, module_import_map) = ModuleImportMap::new(wasm)?;
         let exports = self
             .merge_metadata(metadata)
             .context("failed merge WIT metadata for module with previous metadata")?;
@@ -2668,6 +3211,7 @@ impl ComponentEncoder {
         } else {
             wasm.to_vec()
         };
+        self.module_import_map = module_import_map;
         Ok(self)
     }
 
@@ -2686,6 +3230,12 @@ impl ComponentEncoder {
     /// Sets whether or not the encoder will validate its output.
     pub fn validate(mut self, validate: bool) -> Self {
         self.validate = validate;
+        self
+    }
+
+    /// Sets whether or not to generate debug names in the output component.
+    pub fn debug_names(mut self, debug_names: bool) -> Self {
+        self.debug_names = debug_names;
         self
     }
 
@@ -2841,6 +3391,8 @@ impl ComponentEncoder {
                 .merge_world_imports_based_on_semver(self.metadata.world)?;
         }
 
+        self.finalize_resolve_with_nominal_ids();
+
         let world = ComponentWorld::new(self).context("failed to decode world from module")?;
         let mut state = EncodingState {
             component: ComponentBuilder::default(),
@@ -2851,15 +3403,12 @@ impl ComponentEncoder {
             fixups_module_index: None,
             adapter_modules: IndexMap::new(),
             adapter_instances: IndexMap::new(),
-            import_type_map: HashMap::new(),
-            import_func_type_map: HashMap::new(),
-            export_type_map: HashMap::new(),
-            export_func_type_map: HashMap::new(),
-            imported_instances: Default::default(),
+            type_encoding_maps: Default::default(),
+            instances: Default::default(),
             imported_funcs: Default::default(),
-            exported_instances: Default::default(),
             aliased_core_items: Default::default(),
             info: &world,
+            export_task_initialization_wrappers: HashMap::new(),
         };
         state.encode_imports(&self.import_name_map)?;
         state.encode_core_modules();
@@ -2868,6 +3417,7 @@ impl ComponentEncoder {
         for name in self.adapters.keys() {
             state.encode_exports(CustomModule::Adapter(name))?;
         }
+        state.component.append_names();
         state
             .component
             .raw_custom_section(&crate::base_producers().raw_custom_section());
@@ -2880,6 +3430,63 @@ impl ComponentEncoder {
         }
 
         Ok(bytes)
+    }
+
+    /// Call the `generate_nominal_type_ids` method on the `Resolve` that we're
+    /// using, adjusting any preexisting keys/pointers as necessary.
+    ///
+    /// This is the final step after merging all known `Resolve`s together
+    /// before a component is actually created. By creating a unique
+    /// `InterfaceId` for all interfaces it makes the generation process easier
+    /// since there's no need to fret about whether an `InterfaceId` is an
+    /// import or an export for example.
+    fn finalize_resolve_with_nominal_ids(&mut self) {
+        // Before calling `generate_nominal_type_ids` we need to handle the fact
+        // that the exports of the world are going to be rewritten. The only
+        // pointers we have into those are the exports of the main module and
+        // adapters. To handle this, before we generate nominal ids, indices of
+        // exports are saved here on the stack to get restored later on.
+        // Effectively we're clearing out the exports and rebuilding them later.
+        let world = &self.metadata.resolve.worlds[self.metadata.world];
+        let main_module_exports = self
+            .main_module_exports
+            .iter()
+            .map(|i| world.exports.get_index_of(i).unwrap())
+            .collect::<Vec<_>>();
+        let adapter_exports = self
+            .adapters
+            .values()
+            .map(|adapter| {
+                adapter
+                    .required_exports
+                    .iter()
+                    .map(|i| world.exports.get_index_of(i).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        // With everything saved this will modify `Resolve` to ensure there's a
+        // nominal identifier for all interfaces (e.g. not both simultaneously
+        // imported and exported).
+        self.metadata
+            .resolve
+            .generate_nominal_type_ids(self.metadata.world);
+
+        // Rebuild the sets of exports now that the world's exports have been
+        // clobbered.
+        self.main_module_exports.clear();
+        let world = &self.metadata.resolve.worlds[self.metadata.world];
+        for index in main_module_exports {
+            let (key, _) = world.exports.get_index(index).unwrap();
+            self.main_module_exports.insert(key.clone());
+        }
+        for (exports, adapter) in adapter_exports.into_iter().zip(self.adapters.values_mut()) {
+            adapter.required_exports.clear();
+            for index in exports {
+                let (key, _) = world.exports.get_index(index).unwrap();
+                adapter.required_exports.insert(key.clone());
+            }
+        }
     }
 }
 
@@ -2937,7 +3544,7 @@ world test {
 "#,
             )
             .unwrap();
-        let world = resolve.select_world(pkg, None).unwrap();
+        let world = resolve.select_world(&[pkg], None).unwrap();
 
         let mut module = dummy_module(&resolve, world, ManglingAndAbi::Standard32);
 

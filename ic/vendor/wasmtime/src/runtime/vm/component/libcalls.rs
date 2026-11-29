@@ -1,9 +1,11 @@
 //! Implementation of string transcoding required by the component model.
 
 use crate::component::Instance;
+#[cfg(feature = "component-model-async")]
+use crate::component::concurrent::WaitResult;
 use crate::prelude::*;
 #[cfg(feature = "component-model-async")]
-use crate::runtime::component::concurrent::ResourcePair;
+use crate::runtime::component::concurrent::{ResourcePair, SuspensionTarget};
 use crate::runtime::vm::component::{ComponentInstance, VMComponentContext};
 use crate::runtime::vm::{HostResultHasUnwindSentinel, VMStore, VmSafe};
 use core::cell::Cell;
@@ -91,6 +93,7 @@ mod trampolines {
             )*
         ) => (
             $(
+                #[allow(unused_variables, reason = "macro-generated")]
                 pub unsafe extern "C" fn $name(
                     vmctx: NonNull<VMComponentContext>
                     $(,$pname : signature!(@ty $param))*
@@ -99,11 +102,11 @@ mod trampolines {
                     {
                         $(shims!(@validate_param $pname $param);)*
 
-                        let ret = crate::runtime::vm::traphandlers::catch_unwind_and_record_trap(|| unsafe {
-                            ComponentInstance::from_vmctx(vmctx, |store, instance| {
+                        let ret = unsafe {
+                            ComponentInstance::enter_host_from_wasm(vmctx, |store, instance| {
                                 shims!(@invoke $name(store, instance,) $($pname)*)
                             })
-                        });
+                        };
                         shims!(@convert_ret ret $($pname: $param)*)
                     }
                     $(
@@ -167,9 +170,9 @@ fn assert_no_overlap<T, U>(a: &[T], b: &[U]) {
     let b_end = b_start + (b.len() * core::mem::size_of::<U>());
 
     if a_start < b_start {
-        assert!(a_end < b_start);
+        assert!(a_end <= b_start);
     } else {
-        assert!(b_end < a_start);
+        assert!(b_end <= a_start);
     }
 }
 
@@ -189,7 +192,7 @@ unsafe fn utf8_to_utf8(
     let dst = unsafe { slice::from_raw_parts_mut(dst, len) };
     assert_no_overlap(src, dst);
     log::trace!("utf8-to-utf8 {len}");
-    let src = core::str::from_utf8(src).map_err(|_| anyhow!("invalid utf8 encoding"))?;
+    let src = core::str::from_utf8(src).map_err(|_| format_err!("invalid utf8 encoding"))?;
     dst.copy_from_slice(src.as_bytes());
     Ok(())
 }
@@ -219,7 +222,7 @@ unsafe fn utf16_to_utf16(
 fn run_utf16_to_utf16(src: &[u16], mut dst: &mut [u16]) -> Result<bool> {
     let mut all_latin1 = true;
     for ch in core::char::decode_utf16(src.iter().map(|i| u16::from_le(*i))) {
-        let ch = ch.map_err(|_| anyhow!("invalid utf16 encoding"))?;
+        let ch = ch.map_err(|_| format_err!("invalid utf16 encoding"))?;
         all_latin1 = all_latin1 && u8::try_from(u32::from(ch)).is_ok();
         let result = ch.encode_utf16(dst);
         let size = result.len();
@@ -302,7 +305,7 @@ unsafe fn utf8_to_utf16(
 }
 
 fn run_utf8_to_utf16(src: &[u8], dst: &mut [u16]) -> Result<usize> {
-    let src = core::str::from_utf8(src).map_err(|_| anyhow!("invalid utf8 encoding"))?;
+    let src = core::str::from_utf8(src).map_err(|_| format_err!("invalid utf8 encoding"))?;
     let mut amt = 0;
     for (i, dst) in src.encode_utf16().zip(dst) {
         *dst = i.to_le();
@@ -337,6 +340,7 @@ unsafe fn utf16_to_utf8(
     src_len: usize,
     dst: *mut u8,
     dst_len: usize,
+    first_pass: u32,
 ) -> Result<SizePair> {
     let src = unsafe { slice::from_raw_parts(src, src_len) };
     let mut dst = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
@@ -355,7 +359,13 @@ unsafe fn utf16_to_utf8(
     let mut dst_written = 0;
 
     for ch in core::char::decode_utf16(src_iter) {
-        let ch = ch.map_err(|_| anyhow!("invalid utf16 encoding"))?;
+        let ch = ch.map_err(|_| format_err!("invalid utf16 encoding"))?;
+
+        // The spec mandates that the first pass of transcoding bails out on the
+        // first multibyte character.
+        if first_pass != 0 && u32::from(ch) >= 0x80 {
+            break;
+        }
 
         // If the destination doesn't have enough space for this character
         // then the loop is ended and this function will be called later with a
@@ -392,11 +402,19 @@ unsafe fn latin1_to_utf8(
     src_len: usize,
     dst: *mut u8,
     dst_len: usize,
+    first_pass: u32,
 ) -> Result<SizePair> {
     let src = unsafe { slice::from_raw_parts(src, src_len) };
     let dst = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
     assert_no_overlap(src, dst);
-    let (read, written) = encoding_rs::mem::convert_latin1_to_utf8_partial(src, dst);
+    // The spec mandates that this transcoding in the first pass halts when a
+    // multi-byte utf8 code point is encountered, so handle that here.
+    let stop = if first_pass != 0 {
+        src.iter().position(|i| *i >= 0x80).unwrap_or(src.len())
+    } else {
+        src.len()
+    };
+    let (read, written) = encoding_rs::mem::convert_latin1_to_utf8_partial(&src[..stop], dst);
     log::trace!("latin1-to-utf8 {src_len}/{dst_len} => ({read}, {written})");
     Ok(SizePair {
         src_read: read,
@@ -579,6 +597,7 @@ fn inflate_latin1_bytes(dst: &mut [u16], latin1_bytes_so_far: usize) -> &mut [u1
 fn resource_new32(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     resource: u32,
     rep: u32,
 ) -> Result<u32> {
@@ -589,6 +608,7 @@ fn resource_new32(
 fn resource_rep32(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     resource: u32,
     idx: u32,
 ) -> Result<u32> {
@@ -599,6 +619,7 @@ fn resource_rep32(
 fn resource_drop(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     resource: u32,
     idx: u32,
 ) -> Result<ResourceDropRet> {
@@ -645,28 +666,49 @@ fn resource_transfer_borrow(
     instance.resource_transfer_borrow(store, src_idx, src_table, dst_table)
 }
 
-fn resource_enter_call(store: &mut dyn VMStore, instance: Instance) {
-    instance.resource_enter_call(store)
+fn trap(_store: &mut dyn VMStore, _instance: Instance, code: u32) -> Result<()> {
+    Err(wasmtime_environ::Trap::from_u8(u8::try_from(code).unwrap())
+        .unwrap()
+        .into())
 }
 
-fn resource_exit_call(store: &mut dyn VMStore, instance: Instance) -> Result<()> {
-    instance.resource_exit_call(store)
-}
-
-fn trap(_store: &mut dyn VMStore, _instance: Instance, code: u8) -> Result<()> {
-    Err(wasmtime_environ::Trap::from_u8(code).unwrap().into())
-}
-
-#[cfg(feature = "component-model-async")]
-fn backpressure_set(
+fn enter_sync_call(
     store: &mut dyn VMStore,
     instance: Instance,
     caller_instance: u32,
-    enabled: u32,
+    callee_async: u32,
+    callee_instance: u32,
 ) -> Result<()> {
-    instance.concurrent_state_mut(store).backpressure_set(
-        RuntimeComponentInstanceIndex::from_u32(caller_instance),
-        enabled,
+    store.enter_guest_sync_call(
+        Some(instance.runtime_instance(RuntimeComponentInstanceIndex::from_u32(caller_instance))),
+        callee_async != 0,
+        instance.runtime_instance(RuntimeComponentInstanceIndex::from_u32(callee_instance)),
+    )
+}
+
+fn exit_sync_call(store: &mut dyn VMStore, instance: Instance) -> Result<()> {
+    store
+        .component_resource_tables(Some(instance))?
+        .validate_scope_exit()?;
+    store.exit_guest_sync_call()
+}
+
+#[cfg(feature = "component-model-async")]
+fn backpressure_modify(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller_instance: u32,
+    increment: u8,
+) -> Result<()> {
+    store.backpressure_modify(
+        instance.runtime_instance(RuntimeComponentInstanceIndex::from_u32(caller_instance)),
+        |old| {
+            if increment != 0 {
+                old.checked_add(1)
+            } else {
+                old.checked_sub(1)
+            }
+        },
     )
 }
 
@@ -674,6 +716,7 @@ fn backpressure_set(
 unsafe fn task_return(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     options: u32,
     storage: *mut u8,
@@ -688,11 +731,8 @@ unsafe fn task_return(
 }
 
 #[cfg(feature = "component-model-async")]
-fn task_cancel(store: &mut dyn VMStore, instance: Instance, caller_instance: u32) -> Result<()> {
-    instance.task_cancel(
-        store,
-        RuntimeComponentInstanceIndex::from_u32(caller_instance),
-    )
+fn task_cancel(store: &mut dyn VMStore, instance: Instance, _caller_instance: u32) -> Result<()> {
+    instance.task_cancel(store)
 }
 
 #[cfg(feature = "component-model-async")]
@@ -701,15 +741,17 @@ fn waitable_set_new(
     instance: Instance,
     caller_instance: u32,
 ) -> Result<u32> {
-    instance
-        .concurrent_state_mut(store)
-        .waitable_set_new(RuntimeComponentInstanceIndex::from_u32(caller_instance))
+    instance.waitable_set_new(
+        store,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
+    )
 }
 
 #[cfg(feature = "component-model-async")]
 fn waitable_set_wait(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller: u32,
     options: u32,
     set: u32,
     payload: u32,
@@ -721,6 +763,7 @@ fn waitable_set_wait(
 fn waitable_set_poll(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller: u32,
     options: u32,
     set: u32,
     payload: u32,
@@ -735,7 +778,8 @@ fn waitable_set_drop(
     caller_instance: u32,
     set: u32,
 ) -> Result<()> {
-    instance.concurrent_state_mut(store).waitable_set_drop(
+    instance.waitable_set_drop(
+        store,
         RuntimeComponentInstanceIndex::from_u32(caller_instance),
         set,
     )
@@ -749,16 +793,12 @@ fn waitable_join(
     waitable: u32,
     set: u32,
 ) -> Result<()> {
-    instance.concurrent_state_mut(store).waitable_join(
+    instance.waitable_join(
+        store,
         RuntimeComponentInstanceIndex::from_u32(caller_instance),
         waitable,
         set,
     )
-}
-
-#[cfg(feature = "component-model-async")]
-fn yield_(store: &mut dyn VMStore, instance: Instance, async_: u8) -> Result<bool> {
-    instance.yield_(store, async_ != 0)
 }
 
 #[cfg(feature = "component-model-async")]
@@ -768,7 +808,8 @@ fn subtask_drop(
     caller_instance: u32,
     task_id: u32,
 ) -> Result<()> {
-    instance.concurrent_state_mut(store).subtask_drop(
+    instance.subtask_drop(
+        store,
         RuntimeComponentInstanceIndex::from_u32(caller_instance),
         task_id,
     )
@@ -800,6 +841,7 @@ unsafe fn prepare_call(
     caller_instance: u32,
     callee_instance: u32,
     task_return_type: u32,
+    callee_async: u32,
     string_encoding: u32,
     result_count_or_max_if_async: u32,
     storage: *mut u8,
@@ -809,12 +851,15 @@ unsafe fn prepare_call(
         store.component_async_store().prepare_call(
             instance,
             memory.cast::<crate::vm::VMMemoryDefinition>(),
-            start.cast::<crate::vm::VMFuncRef>(),
-            return_.cast::<crate::vm::VMFuncRef>(),
+            NonNull::new(start).unwrap().cast::<crate::vm::VMFuncRef>(),
+            NonNull::new(return_)
+                .unwrap()
+                .cast::<crate::vm::VMFuncRef>(),
             RuntimeComponentInstanceIndex::from_u32(caller_instance),
             RuntimeComponentInstanceIndex::from_u32(callee_instance),
             TypeTupleIndex::from_u32(task_return_type),
-            u8::try_from(string_encoding).unwrap(),
+            callee_async != 0,
+            StringEncoding::from_u8(u8::try_from(string_encoding).unwrap()).unwrap(),
             result_count_or_max_if_async,
             storage.cast::<crate::ValRaw>(),
             storage_len,
@@ -836,9 +881,9 @@ unsafe fn sync_start(
         store.component_async_store().sync_start(
             instance,
             callback.cast::<crate::vm::VMFuncRef>(),
-            callee.cast::<crate::vm::VMFuncRef>(),
+            NonNull::new(callee).unwrap().cast::<crate::vm::VMFuncRef>(),
             param_count,
-            storage.cast::<std::mem::MaybeUninit<crate::ValRaw>>(),
+            storage.cast::<core::mem::MaybeUninit<crate::ValRaw>>(),
             storage_len,
         )
     }
@@ -860,7 +905,7 @@ unsafe fn async_start(
             instance,
             callback.cast::<crate::vm::VMFuncRef>(),
             post_return.cast::<crate::vm::VMFuncRef>(),
-            callee.cast::<crate::vm::VMFuncRef>(),
+            NonNull::new(callee).unwrap().cast::<crate::vm::VMFuncRef>(),
             param_count,
             result_count,
             flags,
@@ -876,7 +921,8 @@ fn future_transfer(
     src_table: u32,
     dst_table: u32,
 ) -> Result<u32> {
-    instance.concurrent_state_mut(store).future_transfer(
+    instance.future_transfer(
+        store,
         src_idx,
         TypeFutureTableIndex::from_u32(src_table),
         TypeFutureTableIndex::from_u32(dst_table),
@@ -891,7 +937,8 @@ fn stream_transfer(
     src_table: u32,
     dst_table: u32,
 ) -> Result<u32> {
-    instance.concurrent_state_mut(store).stream_transfer(
+    instance.stream_transfer(
+        store,
         src_idx,
         TypeStreamTableIndex::from_u32(src_table),
         TypeStreamTableIndex::from_u32(dst_table),
@@ -908,9 +955,7 @@ fn error_context_transfer(
 ) -> Result<u32> {
     let src_table = TypeComponentLocalErrorContextTableIndex::from_u32(src_table);
     let dst_table = TypeComponentLocalErrorContextTableIndex::from_u32(dst_table);
-    instance
-        .concurrent_state_mut(store)
-        .error_context_transfer(src_idx, src_table, dst_table)
+    instance.error_context_transfer(store, src_idx, src_table, dst_table)
 }
 
 #[cfg(feature = "component-model-async")]
@@ -925,16 +970,20 @@ unsafe impl HostResultHasUnwindSentinel for ResourcePair {
 }
 
 #[cfg(feature = "component-model-async")]
-fn future_new(store: &mut dyn VMStore, instance: Instance, ty: u32) -> Result<ResourcePair> {
-    instance
-        .concurrent_state_mut(store)
-        .future_new(TypeFutureTableIndex::from_u32(ty))
+fn future_new(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    ty: u32,
+) -> Result<ResourcePair> {
+    instance.future_new(store, TypeFutureTableIndex::from_u32(ty))
 }
 
 #[cfg(feature = "component-model-async")]
 fn future_write(
     store: &mut dyn VMStore,
     instance: Instance,
+    caller_instance: u32,
     ty: u32,
     options: u32,
     future: u32,
@@ -942,6 +991,7 @@ fn future_write(
 ) -> Result<u32> {
     store.component_async_store().future_write(
         instance,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
         TypeFutureTableIndex::from_u32(ty),
         OptionsIndex::from_u32(options),
         future,
@@ -953,6 +1003,7 @@ fn future_write(
 fn future_read(
     store: &mut dyn VMStore,
     instance: Instance,
+    caller_instance: u32,
     ty: u32,
     options: u32,
     future: u32,
@@ -960,6 +1011,7 @@ fn future_read(
 ) -> Result<u32> {
     store.component_async_store().future_read(
         instance,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
         TypeFutureTableIndex::from_u32(ty),
         OptionsIndex::from_u32(options),
         future,
@@ -971,11 +1023,13 @@ fn future_read(
 fn future_cancel_write(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     async_: u8,
     writer: u32,
 ) -> Result<u32> {
-    instance.concurrent_state_mut(store).future_cancel_write(
+    instance.future_cancel_write(
+        store,
         TypeFutureTableIndex::from_u32(ty),
         async_ != 0,
         writer,
@@ -986,11 +1040,13 @@ fn future_cancel_write(
 fn future_cancel_read(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     async_: u8,
     reader: u32,
 ) -> Result<u32> {
-    instance.concurrent_state_mut(store).future_cancel_read(
+    instance.future_cancel_read(
+        store,
         TypeFutureTableIndex::from_u32(ty),
         async_ != 0,
         reader,
@@ -1001,6 +1057,7 @@ fn future_cancel_read(
 fn future_drop_writable(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     writer: u32,
 ) -> Result<()> {
@@ -1015,6 +1072,7 @@ fn future_drop_writable(
 fn future_drop_readable(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     reader: u32,
 ) -> Result<()> {
@@ -1022,16 +1080,20 @@ fn future_drop_readable(
 }
 
 #[cfg(feature = "component-model-async")]
-fn stream_new(store: &mut dyn VMStore, instance: Instance, ty: u32) -> Result<ResourcePair> {
-    instance
-        .concurrent_state_mut(store)
-        .stream_new(TypeStreamTableIndex::from_u32(ty))
+fn stream_new(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    _caller_instance: u32,
+    ty: u32,
+) -> Result<ResourcePair> {
+    instance.stream_new(store, TypeStreamTableIndex::from_u32(ty))
 }
 
 #[cfg(feature = "component-model-async")]
 fn stream_write(
     store: &mut dyn VMStore,
     instance: Instance,
+    caller_instance: u32,
     ty: u32,
     options: u32,
     stream: u32,
@@ -1040,6 +1102,7 @@ fn stream_write(
 ) -> Result<u32> {
     store.component_async_store().stream_write(
         instance,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
         TypeStreamTableIndex::from_u32(ty),
         OptionsIndex::from_u32(options),
         stream,
@@ -1052,6 +1115,7 @@ fn stream_write(
 fn stream_read(
     store: &mut dyn VMStore,
     instance: Instance,
+    caller_instance: u32,
     ty: u32,
     options: u32,
     stream: u32,
@@ -1060,6 +1124,7 @@ fn stream_read(
 ) -> Result<u32> {
     store.component_async_store().stream_read(
         instance,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
         TypeStreamTableIndex::from_u32(ty),
         OptionsIndex::from_u32(options),
         stream,
@@ -1072,11 +1137,13 @@ fn stream_read(
 fn stream_cancel_write(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     async_: u8,
     writer: u32,
 ) -> Result<u32> {
-    instance.concurrent_state_mut(store).stream_cancel_write(
+    instance.stream_cancel_write(
+        store,
         TypeStreamTableIndex::from_u32(ty),
         async_ != 0,
         writer,
@@ -1087,11 +1154,13 @@ fn stream_cancel_write(
 fn stream_cancel_read(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     async_: u8,
     reader: u32,
 ) -> Result<u32> {
-    instance.concurrent_state_mut(store).stream_cancel_read(
+    instance.stream_cancel_read(
+        store,
         TypeStreamTableIndex::from_u32(ty),
         async_ != 0,
         reader,
@@ -1102,6 +1171,7 @@ fn stream_cancel_read(
 fn stream_drop_writable(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     writer: u32,
 ) -> Result<()> {
@@ -1116,6 +1186,7 @@ fn stream_drop_writable(
 fn stream_drop_readable(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     reader: u32,
 ) -> Result<()> {
@@ -1126,6 +1197,7 @@ fn stream_drop_readable(
 fn flat_stream_write(
     store: &mut dyn VMStore,
     instance: Instance,
+    caller_instance: u32,
     ty: u32,
     options: u32,
     payload_size: u32,
@@ -1136,6 +1208,7 @@ fn flat_stream_write(
 ) -> Result<u32> {
     store.component_async_store().flat_stream_write(
         instance,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
         TypeStreamTableIndex::from_u32(ty),
         OptionsIndex::from_u32(options),
         payload_size,
@@ -1150,6 +1223,7 @@ fn flat_stream_write(
 fn flat_stream_read(
     store: &mut dyn VMStore,
     instance: Instance,
+    caller_instance: u32,
     ty: u32,
     options: u32,
     payload_size: u32,
@@ -1160,6 +1234,7 @@ fn flat_stream_read(
 ) -> Result<u32> {
     store.component_async_store().flat_stream_read(
         instance,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
         TypeStreamTableIndex::from_u32(ty),
         OptionsIndex::from_u32(options),
         payload_size,
@@ -1174,6 +1249,7 @@ fn flat_stream_read(
 fn error_context_new(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     options: u32,
     debug_msg_address: u32,
@@ -1192,6 +1268,7 @@ fn error_context_new(
 fn error_context_debug_message(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     options: u32,
     err_ctx_handle: u32,
@@ -1210,21 +1287,166 @@ fn error_context_debug_message(
 fn error_context_drop(
     store: &mut dyn VMStore,
     instance: Instance,
+    _caller_instance: u32,
     ty: u32,
     err_ctx_handle: u32,
 ) -> Result<()> {
-    instance.concurrent_state_mut(store).error_context_drop(
+    instance.error_context_drop(
+        store,
         TypeComponentLocalErrorContextTableIndex::from_u32(ty),
         err_ctx_handle,
     )
 }
 
 #[cfg(feature = "component-model-async")]
-fn context_get(store: &mut dyn VMStore, instance: Instance, slot: u32) -> Result<u32> {
-    instance.concurrent_state_mut(store).context_get(slot)
+fn thread_index(store: &mut dyn VMStore, instance: Instance) -> Result<u32> {
+    instance.thread_index(store)
 }
 
 #[cfg(feature = "component-model-async")]
-fn context_set(store: &mut dyn VMStore, instance: Instance, slot: u32, val: u32) -> Result<()> {
-    instance.concurrent_state_mut(store).context_set(slot, val)
+fn thread_new_indirect(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller: u32,
+    func_ty_id: u32,
+    func_table_idx: u32,
+    func_idx: u32,
+    context: u32,
+) -> Result<u32> {
+    store.component_async_store().thread_new_indirect(
+        instance,
+        RuntimeComponentInstanceIndex::from_u32(caller),
+        TypeFuncIndex::from_u32(func_ty_id),
+        RuntimeTableIndex::from_u32(func_table_idx),
+        func_idx,
+        context as i32,
+    )
+}
+
+#[cfg(feature = "component-model-async")]
+fn thread_resume_later(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller_instance: u32,
+    thread_idx: u32,
+) -> Result<()> {
+    instance.resume_thread(
+        store,
+        RuntimeComponentInstanceIndex::from_u32(caller_instance),
+        thread_idx,
+        false,
+        false,
+    )
+}
+
+#[cfg(feature = "component-model-async")]
+fn thread_suspend(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller: u32,
+    cancellable: u8,
+) -> Result<bool> {
+    instance
+        .suspension_intrinsic(
+            store,
+            RuntimeComponentInstanceIndex::from_u32(caller),
+            cancellable != 0,
+            false,
+            SuspensionTarget::None,
+        )
+        .map(|r| r == WaitResult::Cancelled)
+}
+
+#[cfg(feature = "component-model-async")]
+fn thread_yield(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller_instance: u32,
+    cancellable: u8,
+) -> Result<bool> {
+    instance
+        .suspension_intrinsic(
+            store,
+            RuntimeComponentInstanceIndex::from_u32(caller_instance),
+            cancellable != 0,
+            true,
+            SuspensionTarget::None,
+        )
+        .map(|r| r == WaitResult::Cancelled)
+}
+
+#[cfg(feature = "component-model-async")]
+fn thread_suspend_then_resume(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller: u32,
+    cancellable: u8,
+    thread_idx: u32,
+) -> Result<bool> {
+    instance
+        .suspension_intrinsic(
+            store,
+            RuntimeComponentInstanceIndex::from_u32(caller),
+            cancellable != 0,
+            false,
+            SuspensionTarget::SomeSuspended(thread_idx),
+        )
+        .map(|r| r == WaitResult::Cancelled)
+}
+
+#[cfg(feature = "component-model-async")]
+fn thread_yield_then_resume(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller_instance: u32,
+    cancellable: u8,
+    thread_idx: u32,
+) -> Result<bool> {
+    instance
+        .suspension_intrinsic(
+            store,
+            RuntimeComponentInstanceIndex::from_u32(caller_instance),
+            cancellable != 0,
+            true,
+            SuspensionTarget::SomeSuspended(thread_idx),
+        )
+        .map(|r| r == WaitResult::Cancelled)
+}
+
+#[cfg(feature = "component-model-async")]
+fn thread_suspend_then_promote(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller: u32,
+    cancellable: u8,
+    thread_idx: u32,
+) -> Result<bool> {
+    instance
+        .suspension_intrinsic(
+            store,
+            RuntimeComponentInstanceIndex::from_u32(caller),
+            cancellable != 0,
+            false,
+            SuspensionTarget::Some(thread_idx),
+        )
+        .map(|r| r == WaitResult::Cancelled)
+}
+
+#[cfg(feature = "component-model-async")]
+fn thread_yield_then_promote(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    caller: u32,
+    cancellable: u8,
+    thread_idx: u32,
+) -> Result<bool> {
+    instance
+        .suspension_intrinsic(
+            store,
+            RuntimeComponentInstanceIndex::from_u32(caller),
+            cancellable != 0,
+            true,
+            SuspensionTarget::Some(thread_idx),
+        )
+        .map(|r| r == WaitResult::Cancelled)
 }

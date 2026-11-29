@@ -89,18 +89,17 @@ where
     ///
     /// # Panics
     ///
-    /// This function will panic if it is called when the underlying [`Func`] is
-    /// connected to an asynchronous store.
+    /// Panics if `store` does not contain this function.
     ///
     /// [`Trap`]: crate::Trap
+    ///
+    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
+    /// memory allocation fails. See the `OutOfMemory` type's documentation for
+    /// details on Wasmtime's out-of-memory handling.
     #[inline]
     pub fn call(&self, mut store: impl AsContextMut, params: Params) -> Result<Results> {
         let mut store = store.as_context_mut();
-        assert!(
-            !store.0.async_support(),
-            "must use `call_async` with async stores"
-        );
-
+        store.0.validate_sync_call()?;
         let func = self.func.vm_func_ref(store.0);
         unsafe { Self::call_raw(&mut store, &self.ty, func, params) }
     }
@@ -122,6 +121,10 @@ where
     /// connected to a synchronous store.
     ///
     /// [`Trap`]: crate::Trap
+    ///
+    /// This function will return an [`OutOfMemory`][crate::OutOfMemory] error when
+    /// memory allocation fails. See the `OutOfMemory` type's documentation for
+    /// details on Wasmtime's out-of-memory handling.
     #[cfg(feature = "async")]
     pub async fn call_async(
         &self,
@@ -133,10 +136,6 @@ where
         Results: Sync,
     {
         let mut store = store.as_context_mut();
-        assert!(
-            store.0.async_support(),
-            "must use `call` with non-async stores"
-        );
 
         store
             .on_fiber(|store| {
@@ -325,9 +324,11 @@ pub unsafe trait WasmTy: Send {
     // Dynamic checks that `self <: actual` for concrete type arguments. See the
     // comment above in `WasmTy::typecheck`.
     //
-    // Only ever called for concrete reference type arguments, so any type which
-    // is not in a type hierarchy with concrete reference types can implement
-    // this with `unreachable!()`.
+    // This is only ever called when `actual` is verified to be in the same type
+    // hierarchy as `Self::valtype()`. For example if `Self` is part of the
+    // `any` type hierarchy then `actual` will never be a concrete function
+    // reference. Additionally `actual` here is guaranteed to be a concrete
+    // heap type.
     #[doc(hidden)]
     fn dynamic_concrete_type_check(
         &self,

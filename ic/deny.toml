@@ -266,16 +266,16 @@ unused-allowed-license = "allow"
 multiple-versions = "allow"
 wildcards = "allow"
 deny = [
-    # WI#524 (2026-10-30): RUSTSEC-2026-0424 is fixed in Wasmtime 36.0.20.
-    # Ban downgrades within our supported 36.x line, not the patched versions.
-    # No advisory ignore: other Wasmtime release lines retain RustSec coverage.
-    { name = "wasmtime", version = ">=36.0.0, <36.0.20" },
-    # 2026-11-20: RUSTSEC-2026-0587 (WASI filesystem sandbox escape on Windows
-    # through a drive-prefixed path component) is fixed in wasmtime-wasi
-    # 36.0.22; the locks moved to 36.0.23. Same shape as the entry above: ban
-    # downgrades of the named crate within the 36.x line, and no advisory
-    # ignore.
-    { name = "wasmtime-wasi", version = ">=36.0.0, <36.0.22" },
+    # WI#936 (2026-11-29): the runtime moved to the 48 LTS line at 48.0.10.
+    # 48.0.10 is inside every patched range for that line:
+    # RUSTSEC-2026-0424 (>=48.0.8), RUSTSEC-2026-0567 and -0573 (>=48.0.9),
+    # and RUSTSEC-2026-0587 (>=48.0.10). Ban downgrades within the supported
+    # 48.x line, not the patched release; no advisory ignore is added.
+    { name = "wasmtime", version = ">=48.0.0, <48.0.10" },
+    # RUSTSEC-2026-0587 (WASI filesystem sandbox escape on Windows through a
+    # drive-prefixed path component) is fixed in wasmtime-wasi 48.0.10. Same
+    # shape as the entry above: ban downgrades within the 48.x line.
+    { name = "wasmtime-wasi", version = ">=48.0.0, <48.0.10" },
     # Version floors protecting the patched copies of advisory-pinned crates
     # against silent downgrade (MR !1371 review A3): the advisory ignores
     # above are keyed by ID, which would not fire if a future lockfile
@@ -321,16 +321,17 @@ deny = [
     { name = "heapless", version = "<0.9.4", wrappers = ["postcard"] },
     # WI#788: also restrict postcard's direct parents. Since WI#934 monty
     # takes postcard through ic/patches/monty with defaults off and only
-    # `alloc`; wasmtime, wasmtime-environ and wasmtime-internal-cache also
-    # take it with defaults off and `alloc`. This list checks parent names,
-    # not enabled features. Before allowing a new parent, check that it does
-    # not enable the old heapless edge, either through defaults or
-    # explicitly.
+    # `alloc`; wasmtime, wasmtime-environ, wasmtime-internal-cache and (since
+    # the WI#936 48 LTS move) cranelift-codegen also take it with defaults
+    # off and `alloc`. This list checks parent names, not enabled features.
+    # Before allowing a new parent, check that it does not enable the old
+    # heapless edge, either through defaults or explicitly.
     { name = "postcard", version = "<2.0.0", wrappers = [
         "monty",
         "wasmtime",
         "wasmtime-environ",
         "wasmtime-internal-cache",
+        "cranelift-codegen",
     ] },
 ]
 

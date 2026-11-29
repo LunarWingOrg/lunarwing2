@@ -5,7 +5,12 @@
 // all the other bits. Documentation tries to reference various bits here and
 // there but try to make sure to read over everything before tweaking things!
 
-use wasmtime_asm_macros::asm_func;
+use core::arch::naked_asm;
+
+#[inline(never)] // FIXME(rust-lang/rust#148307)
+pub fn wasmtime_continuation_start_address() -> *const () {
+    wasmtime_continuation_start as *const ()
+}
 
 // This is a pretty special function that has no real signature. Its use is to
 // be the "base" function of all fibers. This entrypoint is used in
@@ -30,9 +35,11 @@ use wasmtime_asm_macros::asm_func;
 //
 // RSP: TOS - 0x40 - (16 * `args_capacity`)
 // RBP: TOS - 0x10
-asm_func!(
-    "wasmtime_continuation_start",
-    "
+
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn wasmtime_continuation_start() {
+    naked_asm!(
+        "
         // TODO(frank-emrich): Restore DWARF information for this function. In
         // the meantime, debugging is possible using frame pointer walking.
 
@@ -56,6 +63,16 @@ asm_func!(
         // control context!
         call {fiber_start}
 
+        // A failed array call means that the continuation trapped. Preserve
+        // this information as the control effect sent to the parent stack.
+        test al, al
+        jz 2f
+        xor edi, edi
+        jmp 3f
+    2:
+        mov rdi, {trap_control_effect}
+    3:
+
         // Return to the parent continuation.
         // RBP is callee-saved (no matter if it's used as a frame pointe or
         // not), so its value is still TOS - 0x10.
@@ -65,19 +82,17 @@ asm_func!(
         mov rsp, -0x08[rbp]
         mov rbp,      [rbp]
 
-        // The stack_switch instruction uses register RDI for the payload.
-        // Here, the payload indicates that we are returning (value 0).
-        // See the test case below to keep this in sync with
-        // ControlEffect::return_()
-        mov rdi, 0
-
         jmp rsi
-    ",
-    fiber_start = sym super::fiber_start,
-);
+        ",
+        fiber_start = sym super::fiber_start,
+        trap_control_effect = const (
+            crate::vm::CONTROL_EFFECT_TRAP_ENCODING
+        ),
+    );
+}
 
 #[test]
-fn test_return_payload() {
-    // The following assumption is baked into `wasmtime_continuation_start`.
+fn test_control_effect_payloads() {
+    // These assumptions are baked into `wasmtime_continuation_start`.
     assert_eq!(wasmtime_environ::CONTROL_EFFECT_RETURN_DISCRIMINANT, 0);
 }

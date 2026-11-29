@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.86.0"
+rust-version = "1.95.0"
 name = "wasmtime-internal-component-macro"
-version = "36.0.23"
+version = "48.0.10"
 authors = ["The Wasmtime Project Developers"]
 build = "build.rs"
 autolib = false
@@ -60,35 +60,35 @@ name = "expanded"
 path = "tests/expanded.rs"
 
 [dependencies.anyhow]
-version = "1.0.93"
+version = "1.0.103"
 default-features = false
 
 [dependencies.proc-macro2]
-version = "1.0"
+version = "1.0.101"
 
 [dependencies.quote]
-version = "1.0"
+version = "1.0.41"
 
 [dependencies.syn]
-version = "2.0.25"
+version = "2.0.106"
 features = ["extra-traits"]
 
 [dependencies.wasmtime-component-util]
-version = "=36.0.23"
+version = "=48.0.10"
 package = "wasmtime-internal-component-util"
 
 [dependencies.wasmtime-wit-bindgen]
-version = "=36.0.23"
+version = "=48.0.10"
 package = "wasmtime-internal-wit-bindgen"
 
 [dependencies.wit-parser]
-version = "0.236.0"
+version = "0.254.1"
 
 [dev-dependencies.prettyplease]
 version = "0.2.31"
 
 [dev-dependencies.serde]
-version = "1.0.215"
+version = "1.0.228"
 features = [
     "alloc",
     "derive",
@@ -99,22 +99,29 @@ default-features = false
 version = "1.0.80"
 
 [dev-dependencies.similar]
-version = "2.1.0"
+version = "3.1.1"
 
 [dev-dependencies.tracing]
-version = "0.1.26"
+version = "0.1.41"
+default-features = false
 
 [dev-dependencies.wasmtime-wit-bindgen]
-version = "=36.0.23"
+version = "=48.0.10"
 features = ["component-model-async"]
 package = "wasmtime-internal-wit-bindgen"
+
+[dev-dependencies.wit-parser]
+version = "0.254.1"
+features = ["decoding"]
 
 [lints.clippy]
 allow_attributes_without_reason = "warn"
 clone_on_copy = "warn"
+extra_unused_type_parameters = "warn"
 from_over_into = "warn"
 manual_strip = "warn"
 map_clone = "warn"
+multiple_bound_locations = "warn"
 redundant_field_names = "warn"
 uninlined_format_args = "warn"
 unnecessary_cast = "warn"
@@ -130,10 +137,10 @@ priority = -1
 [lints.rust]
 trivial_numeric_casts = "warn"
 unstable_features = "warn"
-unused-lifetimes = "warn"
-unused-macro-rules = "warn"
 unused_extern_crates = "warn"
 unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
@@ -142,4 +149,7 @@ check-cfg = [
     "cfg(pulley_tail_calls)",
     "cfg(pulley_assume_llvm_makes_tail_calls)",
     "cfg(pulley_disable_interp_simd)",
+    "cfg(arc_try_new)",
+    "cfg(fuzzing)",
+    "cfg(gc_zeal)",
 ]

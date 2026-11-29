@@ -2,21 +2,23 @@
 //! wasm module (except its callstack and register state). An
 //! `InstanceHandle` is a reference-counting handle for an `Instance`.
 
+use crate::code::ModuleWithCode;
+use crate::module::ModuleRegistry;
 use crate::prelude::*;
-use crate::runtime::vm::const_expr::{ConstEvalContext, ConstExprEvaluator};
-use crate::runtime::vm::export::Export;
+use crate::runtime::vm::export::{Export, ExportMemory};
 use crate::runtime::vm::memory::{Memory, RuntimeMemoryCreator};
-use crate::runtime::vm::table::{Table, TableElement, TableElementType};
+use crate::runtime::vm::table::{Table, TableElementType};
 use crate::runtime::vm::vmcontext::{
     VMBuiltinFunctionsArray, VMContext, VMFuncRef, VMFunctionImport, VMGlobalDefinition,
     VMGlobalImport, VMMemoryDefinition, VMMemoryImport, VMOpaqueContext, VMStoreContext,
     VMTableDefinition, VMTableImport, VMTagDefinition, VMTagImport,
 };
 use crate::runtime::vm::{
-    GcStore, Imports, ModuleRuntimeInfo, SendSyncPtr, VMGcRef, VMGlobalKind, VMStore,
-    VMStoreRawPtr, VmPtr, VmSafe, WasmFault,
+    GcStore, HostResult, Imports, ModuleRuntimeInfo, SendSyncPtr, VMGcRef, VMGlobalKind, VMStore,
+    VMStoreRawPtr, VmPtr, VmSafe, WasmFault, catch_unwind_and_record_trap,
 };
-use crate::store::{InstanceId, StoreId, StoreInstanceId, StoreOpaque};
+use crate::store::{InstanceId, StoreId, StoreInstanceId, StoreOpaque, StoreResourceLimiter};
+use crate::vm::{VMWasmCallFunction, ValRaw};
 use alloc::sync::Arc;
 use core::alloc::Layout;
 use core::marker;
@@ -28,142 +30,19 @@ use core::sync::atomic::AtomicU64;
 use core::{mem, ptr};
 #[cfg(feature = "gc")]
 use wasmtime_environ::ModuleInternedTypeIndex;
+use wasmtime_environ::error::OutOfMemory;
 use wasmtime_environ::{
-    DataIndex, DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex, DefinedTagIndex,
-    ElemIndex, EntityIndex, EntityRef, EntitySet, FuncIndex, GlobalIndex, HostPtr, MemoryIndex,
-    Module, PrimaryMap, PtrSize, TableIndex, TableInitialValue, TableSegmentElements, TagIndex,
-    Trap, VMCONTEXT_MAGIC, VMOffsets, VMSharedTypeIndex, WasmHeapTopType,
-    packed_option::ReservedValue,
+    Abi, DefinedFuncIndex, DefinedGlobalIndex, DefinedMemoryIndex, DefinedTableIndex,
+    DefinedTagIndex, EntityIndex, EntityRef, FuncIndex, FuncKey, GlobalConstValue, GlobalIndex,
+    HostPtr, MemoryIndex, MemoryInitialization, ModuleStartup, PassiveElemIndex, PtrSize,
+    RuntimeDataIndex, TableIndex, TagIndex, VMCONTEXT_MAGIC, VMOffsets, VMSharedTypeIndex,
+    WasmRefType, packed_option::ReservedValue,
 };
 #[cfg(feature = "wmemcheck")]
 use wasmtime_wmemcheck::Wmemcheck;
 
 mod allocator;
 pub use allocator::*;
-
-/// The pair of an instance and a raw pointer its associated store.
-///
-/// ### Safety
-///
-/// > **Note**: it's known that the documentation below is documenting an
-/// > unsound pattern and we're in the process of fixing it, but it'll take
-/// > some time to refactor. Notably `unpack_mut` is not sound because the
-/// > returned store pointer can be used to accidentally alias the instance
-/// > pointer returned as well.
-///
-/// Getting a borrow of a vmctx's store is one of the fundamental bits of unsafe
-/// code in Wasmtime. No matter how we architect the runtime, some kind of
-/// unsafe conversion from a raw vmctx pointer that Wasm is using into a Rust
-/// struct must happen.
-///
-/// It is our responsibility to ensure that multiple (exclusive) borrows of the
-/// vmctx's store never exist at the same time. The distinction between the
-/// `Instance` type (which doesn't expose its underlying vmctx pointer or a way
-/// to get a borrow of its associated store) and this type (which does) is
-/// designed to help with that.
-///
-/// Going from a `*mut VMContext` to a `&mut StoreInner<T>` is naturally unsafe
-/// due to the raw pointer usage, but additionally the `T` type parameter needs
-/// to be the same `T` that was used to define the `dyn VMStore` trait object
-/// that was stuffed into the vmctx.
-///
-/// ### Usage
-///
-/// Usage generally looks like:
-///
-/// 1. You get a raw `*mut VMContext` from Wasm
-///
-/// 2. You call `InstanceAndStore::from_vmctx` on that raw pointer
-///
-/// 3. You then call `InstanceAndStore::unpack_mut` (or another helper) to get
-///    the underlying `Pin<&mut Instance>` and `&mut dyn VMStore` (or `&mut
-///    StoreInner<T>`).
-///
-/// 4. You then use whatever `Instance` methods you need to, each of which take
-///    a store argument as necessary.
-///
-/// In step (4) you no longer need to worry about double exclusive borrows of
-/// the store, so long as you don't do (1-2) again. Note also that the borrow
-/// checker prevents repeating step (3) if you never repeat (1-2). In general,
-/// steps (1-3) should be done in a single, common, internally-unsafe,
-/// plumbing-code bottleneck and the raw pointer should never be exposed to Rust
-/// code that does (4) after the `InstanceAndStore` is created. Follow this
-/// pattern, and everything using the resulting `Instance` and `Store` can be
-/// safe code (at least, with regards to accessing the store itself).
-///
-/// As an illustrative example, the common plumbing code for our various
-/// libcalls performs steps (1-3) before calling into each actual libcall
-/// implementation function that does (4). The plumbing code hides the raw vmctx
-/// pointer and never gives out access to it to the libcall implementation
-/// functions, nor does an `Instance` expose its internal vmctx pointer, which
-/// would allow unsafely repeating steps (1-2).
-#[repr(transparent)]
-pub struct InstanceAndStore {
-    instance: Instance,
-}
-
-impl InstanceAndStore {
-    /// Converts the provided `*mut VMContext` to an `InstanceAndStore`
-    /// reference and calls the provided closure with it.
-    ///
-    /// This method will move the `vmctx` pointer backwards to point to the
-    /// original `Instance` that precedes it. The closure is provided a
-    /// temporary reference to the `InstanceAndStore` with a constrained
-    /// lifetime to ensure that it doesn't accidentally escape.
-    ///
-    /// # Safety
-    ///
-    /// Callers must validate that the `vmctx` pointer is a valid allocation and
-    /// that it's valid to acquire `&mut InstanceAndStore` at this time. For
-    /// example this can't be called twice on the same `VMContext` to get two
-    /// active mutable borrows to the same `InstanceAndStore`.
-    ///
-    /// See also the safety discussion in this type's documentation.
-    #[inline]
-    pub(crate) unsafe fn from_vmctx<R>(
-        vmctx: NonNull<VMContext>,
-        f: impl for<'a> FnOnce(&'a mut Self) -> R,
-    ) -> R {
-        const _: () = assert!(mem::size_of::<InstanceAndStore>() == mem::size_of::<Instance>());
-        // SAFETY: The validity of this `byte_sub` relies on `vmctx` being a
-        // valid allocation which is itself a contract of this function.
-        let mut ptr = unsafe {
-            vmctx
-                .byte_sub(mem::size_of::<Instance>())
-                .cast::<InstanceAndStore>()
-        };
-
-        // SAFETY: the ability to interpret `vmctx` as a safe pointer and
-        // continue on is a contract of this function itself, so the safety here
-        // is effectively up to callers.
-        unsafe { f(ptr.as_mut()) }
-    }
-
-    /// Unpacks this `InstanceAndStore` into its underlying `Instance` and `dyn
-    /// VMStore`.
-    #[inline]
-    pub(crate) fn unpack_mut(&mut self) -> (Pin<&mut Instance>, &mut dyn VMStore) {
-        unsafe {
-            let store = &mut *self.store_ptr();
-            (Pin::new_unchecked(&mut self.instance), store)
-        }
-    }
-
-    /// Gets a pointer to this instance's `Store` which was originally
-    /// configured on creation.
-    ///
-    /// # Panics
-    ///
-    /// May panic if the originally configured store was `None`. That can happen
-    /// for host functions so host functions can't be queried what their
-    /// original `Store` was since it's just retained as null (since host
-    /// functions are shared amongst threads and don't all share the same
-    /// store).
-    #[inline]
-    fn store_ptr(&self) -> *mut dyn VMStore {
-        self.instance.store.unwrap().0.as_ptr()
-    }
-}
 
 /// A type that roughly corresponds to a WebAssembly instance, but is also used
 /// for host-defined objects.
@@ -218,6 +97,12 @@ pub struct Instance {
     /// lazy initialization. This provides access to the underlying
     /// Wasm module entities, the compiled JIT code, metadata about
     /// functions, lazy initialization state, etc.
+    //
+    // SAFETY: this field cannot be overwritten after an instance is created. It
+    // must contain this exact same value for the entire lifetime of this
+    // instance. This enables borrowing the info's `Module` and this instance at
+    // the same time (instance mutably, module not). Additionally it enables
+    // borrowing a store mutably at the same time as a contained instance.
     runtime_info: ModuleRuntimeInfo,
 
     /// WebAssembly linear memory data.
@@ -228,7 +113,7 @@ pub struct Instance {
     /// The `MemoryAllocationIndex` was given from our `InstanceAllocator` and
     /// must be given back to the instance allocator when deallocating each
     /// memory.
-    memories: PrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
+    memories: TryPrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
 
     /// WebAssembly table data.
     ///
@@ -238,15 +123,15 @@ pub struct Instance {
     /// The `TableAllocationIndex` was given from our `InstanceAllocator` and
     /// must be given back to the instance allocator when deallocating each
     /// table.
-    tables: PrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
+    tables: TryPrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
 
-    /// Stores the dropped passive element segments in this instantiation by index.
-    /// If the index is present in the set, the segment has been dropped.
-    dropped_elements: EntitySet<ElemIndex>,
-
-    /// Stores the dropped passive data segments in this instantiation by index.
-    /// If the index is present in the set, the segment has been dropped.
-    dropped_data: EntitySet<DataIndex>,
+    /// Evaluated passive element segments.
+    ///
+    /// If an entry is none, then it has been dropped.
+    //
+    // TODO(#12621): This should be a `TrySecondaryMap<PassiveElemIndex, _>`
+    // but that type is currently footgun-y / isn't actually OOM-safe yet.
+    passive_elements: TryVec<PassiveElementSegment>,
 
     // TODO: add support for multiple memories; `wmemcheck_state` corresponds to
     // memory 0.
@@ -266,10 +151,14 @@ pub struct Instance {
 }
 
 impl Instance {
-    /// Create an instance at the given memory address.
+    /// Creates a new owned instance handle from `req`.
     ///
-    /// It is assumed the memory was properly aligned and the
-    /// allocation was `alloc_size` in bytes.
+    /// The runtime memory/table data structures must have been previously
+    /// allocated and are present within `memories` and `tables`. These values
+    /// are `mem::take`n upon allocation success of an instance, and if the
+    /// instance allocation fails then these are otherwise left in place. This
+    /// enable the pooling allocator to run custom deallocation code for them,
+    /// for example.
     ///
     /// # Safety
     ///
@@ -278,54 +167,177 @@ impl Instance {
     /// and `tables` must have been allocated for `req.store`.
     unsafe fn new(
         req: InstanceAllocationRequest,
-        memories: PrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
-        tables: PrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
-        memory_tys: &PrimaryMap<MemoryIndex, wasmtime_environ::Memory>,
-    ) -> InstanceHandle {
+        memories: &mut TryPrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)>,
+        tables: &mut TryPrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
+    ) -> Result<InstanceHandle, OutOfMemory> {
         let module = req.runtime_info.env_module();
-        let dropped_elements = EntitySet::with_capacity(module.passive_elements.len());
-        let dropped_data = EntitySet::with_capacity(module.passive_data_map.len());
+        let memory_tys = &module.memories;
+        let mut passive_elements = TryVec::with_capacity(module.passive_elements.len())?;
 
+        #[cfg(feature = "wmemcheck")]
+        let wmemcheck_state = if req.store.engine().config().wmemcheck {
+            let size = memory_tys
+                .iter()
+                .next()
+                .map(|memory| memory.1.limits.min)
+                .unwrap_or(0)
+                * 64
+                * 1024;
+            Some(Wmemcheck::new(size.try_into().unwrap()))
+        } else {
+            None
+        };
         #[cfg(not(feature = "wmemcheck"))]
         let _ = memory_tys;
 
+        for (_, (ty, len)) in req.runtime_info.env_module().passive_elements.iter() {
+            let len = usize::try_from(*len).unwrap();
+            passive_elements.push(PassiveElementSegment::new(*ty, len)?)?;
+        }
+
+        // Allocate the instance and its `VMContext` with empty memory and table
+        // maps. This is the final fallible allocation in this function; only
+        // after it succeeds do we transfer ownership of the pool-allocated
+        // `memories`/`tables` into the instance (below), so that a failure here
+        // leaves them in the caller's deallocation guard to be freed.
         let mut ret = OwnedInstance::new(Instance {
             id: req.id,
             runtime_info: req.runtime_info.clone(),
-            memories,
-            tables,
-            dropped_elements,
-            dropped_data,
+            memories: TryPrimaryMap::default(),
+            tables: TryPrimaryMap::default(),
+            passive_elements,
             #[cfg(feature = "wmemcheck")]
-            wmemcheck_state: {
-                if req.wmemcheck {
-                    let size = memory_tys
-                        .iter()
-                        .next()
-                        .map(|memory| memory.1.limits.min)
-                        .unwrap_or(0)
-                        * 64
-                        * 1024;
-                    Some(Wmemcheck::new(size.try_into().unwrap()))
-                } else {
-                    None
-                }
-            },
+            wmemcheck_state,
             store: None,
             vmctx: OwnedVMContext::new(),
-        });
+        })?;
+
+        // Can't fail any more, so transfer ownership of `memories` and `tables`
+        // to this instance.
+        *ret.get_mut().memories_mut() = mem::take(memories);
+        *ret.get_mut().tables_mut() = mem::take(tables);
 
         // SAFETY: this vmctx was allocated with the same layout above, so it
         // should be safe to initialize with the same values here.
         unsafe {
-            ret.get_mut().initialize_vmctx(
-                module,
-                req.runtime_info.offsets(),
-                req.store,
-                req.imports,
-            );
+            ret.get_mut().initialize_vmctx(req.store, req.imports);
         }
-        ret
+
+        Ok(ret)
+    }
+
+    /// Trace element segment GC roots inside this `Instance`.
+    ///
+    /// # Safety
+    ///
+    /// This instance must live for the duration of the associated GC cycle.
+    #[cfg(feature = "gc")]
+    pub(crate) unsafe fn trace_element_segment_roots(
+        self: Pin<&mut Self>,
+        gc_roots: &mut crate::vm::GcRootsList,
+    ) {
+        for segment in self.passive_elements_mut().iter_mut() {
+            if segment.needs_gc_rooting {
+                for e in segment.elements_mut() {
+                    if e.get_vmgcref().is_none() {
+                        continue;
+                    }
+
+                    let root: SendSyncPtr<ValRaw> = e.into();
+
+                    // Safety: We know this is a type that needs GC rooting and
+                    // the lifetime is implied by our safety contract.
+                    unsafe {
+                        gc_roots.add_val_raw_root(root, "passive element segment");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Converts a raw `VMContext` pointer into a raw `Instance` pointer.
+    ///
+    /// # Safety
+    ///
+    /// Calling this function safely requires that `vmctx` is a valid allocation
+    /// of a `VMContext` which is derived from `Instance::new`. To safely
+    /// convert the returned raw pointer into a safe instance pointer callers
+    /// will also want to uphold guarantees such as:
+    ///
+    /// * The instance should not be in use elsewhere. For example you can't
+    ///   call this function twice, turn both raw pointers into safe pointers,
+    ///   and then use both safe pointers.
+    /// * There should be no other active mutable borrow to any other instance
+    ///   within the same store. Note that this is not restricted to just this
+    ///   instance pointer, but to all instances in a store. Instances can
+    ///   safely traverse to other instances "laterally" meaning that a mutable
+    ///   borrow on one is a mutable borrow on all.
+    /// * There should be no active mutable borrow on the store accessible at
+    ///   the same time the instance is turned. Instances are owned by a store
+    ///   and a store can be used to acquire a safe instance borrow at any time.
+    /// * The lifetime of the usage of the instance should not be unnecessarily
+    ///   long, for example it cannot be `'static`.
+    ///
+    /// Other entrypoints exist for converting from a raw `VMContext` to a safe
+    /// pointer such as:
+    ///
+    /// * `Instance::enter_host_from_wasm`
+    /// * `Instance::sibling_vmctx{,_mut}`
+    ///
+    /// These place further restrictions on the API signature to satisfy some of
+    /// the above points.
+    #[inline]
+    pub(crate) unsafe fn from_vmctx(vmctx: NonNull<VMContext>) -> NonNull<Instance> {
+        // SAFETY: The validity of `byte_sub` relies on `vmctx` being a valid
+        // allocation.
+        unsafe {
+            vmctx
+                .byte_sub(mem::size_of::<Instance>())
+                .cast::<Instance>()
+        }
+    }
+
+    /// Encapsulated entrypoint to the host from WebAssembly, converting a raw
+    /// `VMContext` pointer into a `VMStore` plus an `InstanceId`.
+    ///
+    /// This is an entrypoint for core wasm entering back into the host. This is
+    /// used for both host functions and libcalls for example. This will execute
+    /// the closure `f` with safer Internal types than a raw `VMContext`
+    /// pointer.
+    ///
+    /// The closure `f` will have its errors caught, handled, and translated to
+    /// an ABI-safe return value to give back to wasm. This includes both normal
+    /// errors such as traps as well as panics.
+    ///
+    /// # Safety
+    ///
+    /// Callers must ensure that `vmctx` is a valid allocation and is safe to
+    /// dereference at this time. That's generally only true when it's a
+    /// wasm-provided value and this is the first function called after entering
+    /// the host. Otherwise this could unsafely alias the store with a mutable
+    /// pointer, for example.
+    #[inline]
+    pub(crate) unsafe fn enter_host_from_wasm<R>(
+        vmctx: NonNull<VMContext>,
+        f: impl FnOnce(&mut dyn VMStore, InstanceId) -> R,
+    ) -> R::Abi
+    where
+        R: HostResult,
+    {
+        // SAFETY: It's a contract of this function that `vmctx` is a valid
+        // pointer with neither the store nor other instances actively in use
+        // when this is called, so it should be safe to acquire a mutable
+        // pointer to the store and read the instance pointer.
+        let (store, instance) = unsafe {
+            let instance = Instance::from_vmctx(vmctx);
+            let instance = instance.as_ref();
+            let store = &mut *instance.store.unwrap().0.as_ptr();
+            (store, instance.id)
+        };
+
+        // Thread the `store` and `instance` through panic/trap infrastructure
+        // back into `f`.
+        catch_unwind_and_record_trap(store, |store| f(store, instance))
     }
 
     /// Converts the provided `*mut VMContext` to an `Instance` pointer and
@@ -341,12 +353,8 @@ impl Instance {
     #[inline]
     unsafe fn sibling_vmctx<'a>(&'a self, vmctx: NonNull<VMContext>) -> &'a Instance {
         // SAFETY: it's a contract of this function itself that `vmctx` is a
-        // valid pointer such that this pointer arithmetic is valid.
-        let ptr = unsafe {
-            vmctx
-                .byte_sub(mem::size_of::<Instance>())
-                .cast::<Instance>()
-        };
+        // valid pointer. Additionally with `self` being a
+        let ptr = unsafe { Instance::from_vmctx(vmctx) };
         // SAFETY: it's a contract of this function itself that `vmctx` is a
         // valid pointer to dereference. Additionally the lifetime of the return
         // value is constrained to be the same as `self` to avoid granting a
@@ -375,11 +383,7 @@ impl Instance {
     ) -> Pin<&'a mut Instance> {
         // SAFETY: it's a contract of this function itself that `vmctx` is a
         // valid pointer such that this pointer arithmetic is valid.
-        let mut ptr = unsafe {
-            vmctx
-                .byte_sub(mem::size_of::<Instance>())
-                .cast::<Instance>()
-        };
+        let mut ptr = unsafe { Instance::from_vmctx(vmctx) };
 
         // SAFETY: it's a contract of this function itself that `vmctx` is a
         // valid pointer to dereference. Additionally the lifetime of the return
@@ -393,7 +397,6 @@ impl Instance {
         self.runtime_info.env_module()
     }
 
-    #[cfg(feature = "gc")]
     pub(crate) fn runtime_module(&self) -> Option<&crate::Module> {
         match &self.runtime_info {
             ModuleRuntimeInfo::Module(m) => Some(m),
@@ -462,6 +465,7 @@ impl Instance {
     }
 
     /// Get a locally defined or imported memory.
+    #[cfg(all(has_host_compiler_backend, feature = "debug-builtins"))]
     pub(crate) fn get_memory(&self, index: MemoryIndex) -> VMMemoryDefinition {
         if let Some(defined_index) = self.env_module().defined_memory_index(index) {
             self.memory(defined_index)
@@ -500,21 +504,6 @@ impl Instance {
     /// Return the indexed `VMGlobalDefinition`.
     pub fn global_ptr(&self, index: DefinedGlobalIndex) -> NonNull<VMGlobalDefinition> {
         unsafe { self.vmctx_plus_offset_raw(self.offsets().vmctx_vmglobal_definition(index)) }
-    }
-
-    /// Get a raw pointer to the global at the given index regardless whether it
-    /// is defined locally or imported from another module.
-    ///
-    /// Panics if the index is out of bound or is the reserved value.
-    pub(crate) fn defined_or_imported_global_ptr(
-        self: Pin<&mut Self>,
-        index: GlobalIndex,
-    ) -> NonNull<VMGlobalDefinition> {
-        if let Some(index) = self.env_module().defined_global_index(index) {
-            self.global_ptr(index)
-        } else {
-            self.imported_global(index).from.as_non_null()
-        }
     }
 
     /// Get all globals within this instance.
@@ -565,35 +554,22 @@ impl Instance {
         unsafe { self.vmctx_plus_offset_mut(offset) }
     }
 
-    pub(crate) unsafe fn set_store(mut self: Pin<&mut Self>, store: Option<NonNull<dyn VMStore>>) {
+    pub(crate) unsafe fn set_store(mut self: Pin<&mut Self>, store: &StoreOpaque) {
         // FIXME: should be more targeted ideally with the `unsafe` than just
         // throwing this entire function in a large `unsafe` block.
         unsafe {
-            *self.as_mut().store_mut() = store.map(VMStoreRawPtr);
-            if let Some(mut store) = store {
-                let store = store.as_mut();
-                self.vm_store_context()
-                    .write(Some(store.vm_store_context_ptr().into()));
-                #[cfg(target_has_atomic = "64")]
-                {
-                    *self.as_mut().epoch_ptr() =
-                        Some(NonNull::from(store.engine().epoch_counter()).into());
-                }
+            *self.as_mut().store_mut() = Some(VMStoreRawPtr(store.traitobj()));
+            self.vm_store_context()
+                .write(Some(store.vm_store_context_ptr().into()));
+            #[cfg(target_has_atomic = "64")]
+            {
+                *self.as_mut().epoch_ptr() =
+                    Some(NonNull::from(store.engine().epoch_counter()).into());
+            }
 
-                if self.env_module().needs_gc_heap {
-                    self.as_mut().set_gc_heap(Some(store.gc_store().expect(
-                        "if we need a GC heap, then `Instance::new_raw` should have already \
-                     allocated it for us",
-                    )));
-                } else {
-                    self.as_mut().set_gc_heap(None);
-                }
+            if self.env_module().needs_gc_heap {
+                self.as_mut().set_gc_heap(Some(store.unwrap_gc_store()));
             } else {
-                self.vm_store_context().write(None);
-                #[cfg(target_has_atomic = "64")]
-                {
-                    *self.as_mut().epoch_ptr() = None;
-                }
                 self.as_mut().set_gc_heap(None);
             }
         }
@@ -625,15 +601,36 @@ impl Instance {
     /// functions that this instance can reference.
     pub unsafe fn get_exported_func(
         self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
         store: StoreId,
         index: FuncIndex,
     ) -> crate::Func {
-        let func_ref = self.get_func_ref(index).unwrap();
+        let func_ref = self.get_func_ref(registry, index).unwrap();
 
         // SAFETY: the validity of `func_ref` is guaranteed by the validity of
         // `self`, and the contract that `store` must own `func_ref` is a
         // contract of this function itself.
         unsafe { crate::Func::from_vm_func_ref(store, func_ref) }
+    }
+
+    /// Returns a `Func` corresponding to the startup function for this
+    /// instance, if generated at compile time.
+    ///
+    /// # Safety
+    ///
+    /// The `store` parameter must be the store that owns this instance and the
+    /// functions that this instance can reference.
+    pub unsafe fn get_startup_func(
+        self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
+        store: StoreId,
+    ) -> Option<crate::Func> {
+        let func_ref = self.get_start_func_ref(registry)?;
+
+        // SAFETY: the validity of `func_ref` is guaranteed by the validity of
+        // `self`, and the contract that `store` must own `func_ref` is a
+        // contract of this function itself.
+        Some(unsafe { crate::Func::from_vm_func_ref(store, func_ref) })
     }
 
     /// Lookup a table by index.
@@ -661,22 +658,56 @@ impl Instance {
     /// # Panics
     ///
     /// Panics if `index` is out-of-bounds for this instance.
-    pub fn get_exported_memory(&self, store: StoreId, index: MemoryIndex) -> crate::Memory {
-        let (id, def_index) = if let Some(def_index) = self.env_module().defined_memory_index(index)
-        {
-            (self.id, def_index)
+    #[cfg_attr(
+        not(feature = "threads"),
+        expect(unused_variables, reason = "definitions cfg'd to dummy",)
+    )]
+    pub fn get_exported_memory(&self, store: StoreId, index: MemoryIndex) -> ExportMemory {
+        let module = self.env_module();
+        if module.memories[index].shared {
+            let (memory, import) =
+                if let Some(def_index) = self.env_module().defined_memory_index(index) {
+                    (
+                        self.get_defined_memory(def_index),
+                        self.get_defined_memory_vmimport(def_index),
+                    )
+                } else {
+                    let import = self.imported_memory(index);
+                    // SAFETY: validity of this `Instance` guarantees validity of
+                    // the `vmctx` pointer being read here to find the transitive
+                    // `InstanceId` that the import is associated with.
+                    let instance = unsafe { self.sibling_vmctx(import.vmctx.as_non_null()) };
+                    (instance.get_defined_memory(import.index), *import)
+                };
+
+            let vm = memory.as_shared_memory().unwrap().clone();
+            ExportMemory::Shared(vm, import)
         } else {
-            let import = self.imported_memory(index);
-            // SAFETY: validity of this `Instance` guarantees validity of the
-            // `vmctx` pointer being read here to find the transitive
-            // `InstanceId` that the import is associated with.
-            let id = unsafe { self.sibling_vmctx(import.vmctx.as_non_null()).id };
-            (id, import.index)
-        };
-        crate::Memory::from_raw(StoreInstanceId::new(store, id), def_index)
+            let (id, def_index) =
+                if let Some(def_index) = self.env_module().defined_memory_index(index) {
+                    (self.id, def_index)
+                } else {
+                    let import = self.imported_memory(index);
+                    // SAFETY: validity of this `Instance` guarantees validity of the
+                    // `vmctx` pointer being read here to find the transitive
+                    // `InstanceId` that the import is associated with.
+                    let id = unsafe { self.sibling_vmctx(import.vmctx.as_non_null()).id };
+                    (id, import.index)
+                };
+
+            // SAFETY: `from_raw` requires that the memory is not shared, which
+            // was tested above in this if/else.
+            let store_id = StoreInstanceId::new(store, id);
+            ExportMemory::Unshared(unsafe { crate::Memory::from_raw(store_id, def_index) })
+        }
     }
 
-    fn get_exported_global(&self, store: StoreId, index: GlobalIndex) -> crate::Global {
+    /// Lookup a global by index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is out-of-bounds for this instance.
+    pub(crate) fn get_exported_global(&self, store: StoreId, index: GlobalIndex) -> crate::Global {
         // If this global is defined within this instance, then that's easy to
         // calculate the `Global`.
         if let Some(def_index) = self.env_module().defined_global_index(index) {
@@ -713,6 +744,20 @@ impl Instance {
                     index,
                 )
             }
+            #[cfg(feature = "component-model")]
+            VMGlobalKind::TaskMayBlock => {
+                // SAFETY: validity of this `&Instance` means validity of its
+                // imports meaning we can read the id of the vmctx within.
+                let id = unsafe {
+                    let vmctx = super::component::VMComponentContext::from_opaque(
+                        import.vmctx.unwrap().as_non_null(),
+                    );
+                    super::component::ComponentInstance::vmctx_instance_id(vmctx)
+                };
+                crate::Global::from_task_may_block(
+                    crate::component::store::StoreComponentInstanceId::new(store, id),
+                )
+            }
         }
     }
 
@@ -735,29 +780,23 @@ impl Instance {
         crate::Tag::from_raw(StoreInstanceId::new(store, id), def_index)
     }
 
-    /// Return an iterator over the exports of this instance.
-    ///
-    /// Specifically, it provides access to the key-value pairs, where the keys
-    /// are export names, and the values are export declarations which can be
-    /// resolved `lookup_by_declaration`.
-    pub fn exports(&self) -> wasmparser::collections::index_map::Iter<'_, String, EntityIndex> {
-        self.env_module().exports.iter()
-    }
-
     /// Grow memory by the specified amount of pages.
     ///
     /// Returns `None` if memory can't be grown by the specified amount
     /// of pages. Returns `Some` with the old size in bytes if growth was
     /// successful.
-    pub(crate) fn memory_grow(
+    pub(crate) async fn memory_grow(
         mut self: Pin<&mut Self>,
-        store: &mut dyn VMStore,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
         idx: DefinedMemoryIndex,
         delta: u64,
     ) -> Result<Option<usize>, Error> {
         let memory = &mut self.as_mut().memories_mut()[idx].1;
 
-        let result = unsafe { memory.grow(delta, Some(store)) };
+        // SAFETY: this is the safe wrapper around `Memory::grow` because it
+        // automatically updates the `VMMemoryDefinition` in this instance after
+        // a growth operation below.
+        let result = unsafe { memory.grow(delta, limiter).await };
 
         // Update the state used by a non-shared Wasm memory in case the base
         // pointer and/or the length changed.
@@ -769,40 +808,28 @@ impl Instance {
         result
     }
 
-    pub(crate) fn table_element_type(
-        self: Pin<&mut Self>,
-        table_index: TableIndex,
-    ) -> TableElementType {
-        self.get_table(table_index).element_type()
-    }
-
-    /// Grow table by the specified amount of elements, filling them with
-    /// `init_value`.
+    /// Performs a grow operation on the `table_index` specified using `grow`.
     ///
-    /// Returns `None` if table can't be grown by the specified amount of
-    /// elements, or if `init_value` is the wrong type of table element.
-    pub(crate) fn defined_table_grow(
+    /// This will handle updating the VMTableDefinition internally as necessary.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the caller, on success, fills in the table
+    /// elements with an appropriately typed value.
+    pub(crate) async unsafe fn defined_table_grow(
         mut self: Pin<&mut Self>,
-        store: &mut dyn VMStore,
         table_index: DefinedTableIndex,
-        delta: u64,
-        init_value: TableElement,
-    ) -> Result<Option<usize>, Error> {
-        let table = &mut self
-            .as_mut()
-            .tables_mut()
-            .get_mut(table_index)
-            .unwrap_or_else(|| panic!("no table for index {}", table_index.index()))
-            .1;
-
-        let result = unsafe { table.grow(delta, init_value, store) };
-
-        // Keep the `VMContext` pointers used by compiled Wasm code up to
-        // date.
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
+        amt: u64,
+    ) -> Result<Option<usize>> {
+        let table = self.as_mut().get_defined_table(table_index);
+        // SAFETY: updating the `VMContext` table pointers and such is done
+        // below, and the responsibility of filling in the new table elements
+        // is forwarded to the caller.
+        let result = unsafe { table.grow(limiter, amt).await? };
         let element = table.vmtable();
         self.set_table(table_index, element);
-
-        result
+        Ok(result)
     }
 
     fn alloc_layout(offsets: &VMOffsets<HostPtr>) -> Layout {
@@ -817,53 +844,6 @@ impl Instance {
         unsafe { self.vmctx_plus_offset_raw(self.offsets().ptr.vmctx_type_ids_array()) }
     }
 
-    /// Construct a new VMFuncRef for the given function
-    /// (imported or defined in this module) and store into the given
-    /// location. Used during lazy initialization.
-    ///
-    /// Note that our current lazy-init scheme actually calls this every
-    /// time the funcref pointer is fetched; this turns out to be better
-    /// than tracking state related to whether it's been initialized
-    /// before, because resetting that state on (re)instantiation is
-    /// very expensive if there are many funcrefs.
-    ///
-    /// # Safety
-    ///
-    /// This functions requires that `into` is a valid pointer.
-    unsafe fn construct_func_ref(
-        self: Pin<&mut Self>,
-        index: FuncIndex,
-        type_index: VMSharedTypeIndex,
-        into: *mut VMFuncRef,
-    ) {
-        let func_ref = if let Some(def_index) = self.env_module().defined_func_index(index) {
-            VMFuncRef {
-                array_call: self
-                    .runtime_info
-                    .array_to_wasm_trampoline(def_index)
-                    .expect("should have array-to-Wasm trampoline for escaping function")
-                    .into(),
-                wasm_call: Some(self.runtime_info.function(def_index).into()),
-                vmctx: VMOpaqueContext::from_vmcontext(self.vmctx()).into(),
-                type_index,
-            }
-        } else {
-            let import = self.imported_function(index);
-            VMFuncRef {
-                array_call: import.array_call,
-                wasm_call: Some(import.wasm_call),
-                vmctx: import.vmctx,
-                type_index,
-            }
-        };
-
-        // SAFETY: the unsafe contract here is forwarded to callers of this
-        // function.
-        unsafe {
-            ptr::write(into, func_ref);
-        }
-    }
-
     /// Get a `&VMFuncRef` for the given `FuncIndex`.
     ///
     /// Returns `None` if the index is the reserved index value.
@@ -872,246 +852,176 @@ impl Instance {
     /// be passed into JIT code.
     pub(crate) fn get_func_ref(
         self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
         index: FuncIndex,
     ) -> Option<NonNull<VMFuncRef>> {
         if index == FuncIndex::reserved_value() {
             return None;
         }
 
-        // For now, we eagerly initialize an funcref struct in-place
-        // whenever asked for a reference to it. This is mostly
-        // fine, because in practice each funcref is unlikely to be
-        // requested more than a few times: once-ish for funcref
-        // tables used for call_indirect (the usual compilation
-        // strategy places each function in the table at most once),
-        // and once or a few times when fetching exports via API.
-        // Note that for any case driven by table accesses, the lazy
-        // table init behaves like a higher-level cache layer that
-        // protects this initialization from happening multiple
-        // times, via that particular table at least.
+        match self.env_module().defined_func_index(index) {
+            Some(index) => self.initialize_defined_funcref(registry, index),
+            None => {
+                debug_assert!(self.env_module().is_imported_function(index));
+                Some(self.imported_function(index).as_func_ref().into())
+            }
+        }
+    }
+
+    /// Initializes a defined function's `VMFuncRef` in-place and then returns a
+    /// pointer to that location.
+    fn initialize_defined_funcref(
+        self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
+        def_index: DefinedFuncIndex,
+    ) -> Option<NonNull<VMFuncRef>> {
+        let module = self.env_module();
+        let index = module.func_index(def_index);
+        let func = &module.functions[index];
+        let type_index = func.signature.unwrap_engine_type_index();
+        let vmctx_offset = self.offsets().vmctx_func_ref(func.func_ref);
+        let array_to_wasm_key = FuncKey::ArrayToWasmTrampoline(module.module_index, def_index);
+        let wasm_key = FuncKey::DefinedWasmFunction(module.module_index, def_index);
+        // SAFETY: the type/offset/keys here are all valid for the defined
+        // function at `def_index`.
+        unsafe {
+            self.initialize_and_return_funcref(
+                registry,
+                type_index,
+                vmctx_offset,
+                array_to_wasm_key,
+                wasm_key,
+            )
+        }
+    }
+
+    fn get_start_func_ref(
+        self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
+    ) -> Option<NonNull<VMFuncRef>> {
+        let module = self.env_module();
+        let type_index = match module.startup {
+            ModuleStartup::None => return None,
+            ModuleStartup::Always(t) | ModuleStartup::IfMemoriesNeedInit(t) => {
+                t.unwrap_engine_type_index()
+            }
+        };
+        let vmctx_offset = self.offsets().vmctx_startup_func_ref();
+        let array_to_wasm_key = FuncKey::ModuleStartup(Abi::Array, module.module_index);
+        let wasm_key = FuncKey::ModuleStartup(Abi::Wasm, module.module_index);
+        // SAFETY: the type/offset/keys here are all valid for the module
+        // startup function.
+        unsafe {
+            self.initialize_and_return_funcref(
+                registry,
+                type_index,
+                vmctx_offset,
+                array_to_wasm_key,
+                wasm_key,
+            )
+        }
+    }
+
+    /// Common implementation of initializing a `VMFuncRef` stored within this
+    /// instance's `VMContext`.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that `type_index` accurately describes this
+    /// function and `vmctx_offset` is indeed the correct offset for the
+    /// functions here. Effectively all the arguments here must be "logically
+    /// correct" for the `VMFuncRef` being initialized.
+    unsafe fn initialize_and_return_funcref(
+        self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
+        type_index: VMSharedTypeIndex,
+        vmctx_offset: u32,
+        array_to_wasm_key: FuncKey,
+        wasm_key: FuncKey,
+    ) -> Option<NonNull<VMFuncRef>> {
+        // For now, we eagerly initialize an funcref struct in-place whenever
+        // asked for a reference to it. This is mostly fine, because in practice
+        // each funcref is unlikely to be requested more than a few times:
+        // once-ish for funcref tables used for call_indirect (the usual
+        // compilation strategy places each function in the table at most once),
+        // and once or a few times when fetching exports via API.  Note that for
+        // any case driven by table accesses, the lazy table init behaves like a
+        // higher-level cache layer that protects this initialization from
+        // happening multiple times, via that particular table at least.
         //
-        // When `ref.func` becomes more commonly used or if we
-        // otherwise see a use-case where this becomes a hotpath,
-        // we can reconsider by using some state to track
-        // "uninitialized" explicitly, for example by zeroing the
-        // funcrefs (perhaps together with other
-        // zeroed-at-instantiate-time state) or using a separate
-        // is-initialized bitmap.
+        // When `ref.func` becomes more commonly used or if we otherwise see a
+        // use-case where this becomes a hotpath, we can reconsider by using
+        // some state to track "uninitialized" explicitly, for example by
+        // zeroing the funcrefs (perhaps together with other
+        // zeroed-at-instantiate-time state) or using a separate is-initialized
+        // bitmap.
         //
-        // We arrived at this design because zeroing memory is
-        // expensive, so it's better for instantiation performance
-        // if we don't have to track "is-initialized" state at
-        // all!
-        let func = &self.env_module().functions[index];
-        let sig = func.signature.unwrap_engine_type_index();
+        // We arrived at this design because zeroing memory is expensive, so
+        // it's better for instantiation performance if we don't have to track
+        // "is-initialized" state at all!
+
+        let module_with_code = ModuleWithCode::in_store(
+            registry,
+            self.runtime_module()
+                .expect("funcref impossible in fake module"),
+        )
+        .expect("module not in store");
+
+        let array_call =
+            VmPtr::from(NonNull::from(module_with_code.function(array_to_wasm_key)).cast());
+
+        let wasm_call = Some(VmPtr::from(
+            NonNull::new(
+                module_with_code
+                    .function(wasm_key)
+                    .as_ptr()
+                    .cast::<VMWasmCallFunction>()
+                    .cast_mut(),
+            )
+            .unwrap(),
+        ));
+
+        let vmctx = VMOpaqueContext::from_vmcontext(self.vmctx()).into();
 
         // SAFETY: the offset calculated here should be correct with
         // `self.offsets`
-        let func_ref = unsafe {
-            self.vmctx_plus_offset_raw::<VMFuncRef>(self.offsets().vmctx_func_ref(func.func_ref))
-        };
+        let func_ref_ptr = unsafe { self.vmctx_plus_offset_raw::<VMFuncRef>(vmctx_offset) };
 
-        // SAFETY: the `func_ref` ptr should be valid as it's within our
+        // SAFETY: the `func_ref_ptr` should be valid as it's within our
         // `VMContext` area.
         unsafe {
-            self.construct_func_ref(index, sig, func_ref.as_ptr());
+            func_ref_ptr.write(VMFuncRef {
+                array_call,
+                wasm_call,
+                vmctx,
+                type_index,
+            });
         }
 
-        Some(func_ref)
+        Some(func_ref_ptr)
     }
 
     /// Get the passive elements segment at the given index.
-    ///
-    /// Returns an empty segment if the index is out of bounds or if the segment
-    /// has been dropped.
-    ///
-    /// The `storage` parameter should always be `None`; it is a bit of a hack
-    /// to work around lifetime issues.
-    pub(crate) fn passive_element_segment<'a>(
-        &self,
-        storage: &'a mut Option<(Arc<wasmtime_environ::Module>, TableSegmentElements)>,
-        elem_index: ElemIndex,
-    ) -> &'a TableSegmentElements {
-        debug_assert!(storage.is_none());
-        *storage = Some((
-            // TODO: this `clone()` shouldn't be necessary but is used for now to
-            // inform `rustc` that the lifetime of the elements here are
-            // disconnected from the lifetime of `self`.
-            self.env_module().clone(),
-            // NB: fall back to an expressions-based list of elements which
-            // doesn't have static type information (as opposed to
-            // `TableSegmentElements::Functions`) since we don't know what type
-            // is needed in the caller's context. Let the type be inferred by
-            // how they use the segment.
-            TableSegmentElements::Expressions(Box::new([])),
-        ));
-        let (module, empty) = storage.as_ref().unwrap();
-
-        match module.passive_elements_map.get(&elem_index) {
-            Some(index) if !self.dropped_elements.contains(elem_index) => {
-                &module.passive_elements[*index]
-            }
-            _ => empty,
-        }
-    }
-
-    /// The `table.init` operation: initializes a portion of a table with a
-    /// passive element.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `Trap` error when the range within the table is out of bounds
-    /// or the range within the passive element is out of bounds.
-    pub(crate) fn table_init(
+    pub(crate) fn passive_element_segment(
         self: Pin<&mut Self>,
-        store: &mut StoreOpaque,
-        table_index: TableIndex,
-        elem_index: ElemIndex,
-        dst: u64,
-        src: u64,
-        len: u64,
-    ) -> Result<(), Trap> {
-        let mut storage = None;
-        let elements = self.passive_element_segment(&mut storage, elem_index);
-        let mut const_evaluator = ConstExprEvaluator::default();
-        Self::table_init_segment(
-            store,
-            self.id,
-            &mut const_evaluator,
-            table_index,
-            elements,
-            dst,
-            src,
-            len,
-        )
+        passive: PassiveElemIndex,
+    ) -> &mut [ValRaw] {
+        self.passive_elements_mut()[passive.index()].elements_mut()
     }
 
-    pub(crate) fn table_init_segment(
-        store: &mut StoreOpaque,
-        elements_instance_id: InstanceId,
-        const_evaluator: &mut ConstExprEvaluator,
-        table_index: TableIndex,
-        elements: &TableSegmentElements,
-        dst: u64,
-        src: u64,
-        len: u64,
-    ) -> Result<(), Trap> {
-        // https://webassembly.github.io/bulk-memory-operations/core/exec/instructions.html#exec-table-init
-
-        let elements_instance = store.instance_mut(elements_instance_id);
-        let elements_module = elements_instance.env_module();
-        let top = elements_module.tables[table_index].ref_type.heap_type.top();
-        let (defined_table_index, mut table_instance) =
-            elements_instance.defined_table_index_and_instance(table_index);
-        let table_instance_id = table_instance.id;
-
-        let src = usize::try_from(src).map_err(|_| Trap::TableOutOfBounds)?;
-        let len = usize::try_from(len).map_err(|_| Trap::TableOutOfBounds)?;
-
-        // In the initialization below we need to simultaneously have a mutable
-        // borrow on the `Table` that we're initializing and the `StoreOpaque`
-        // that it comes from. To solve this the tables are temporarily removed
-        // from the instance at `id` to be re-inserted at the end of this
-        // function via a `Drop` helper. The table and the store are then
-        // accessed through the drop helper below.
-        //
-        // This will cause a runtime panic if the table is actually accessed
-        // during the lifetime of the functions below, but that's a bug if that
-        // happens which needs to be fixed anyway.
-        let tables = mem::replace(table_instance.as_mut().tables_mut(), PrimaryMap::new());
-        let mut replace = ReplaceTables {
-            tables,
-            id: table_instance_id,
-            store,
-        };
-
-        struct ReplaceTables<'a> {
-            tables: PrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)>,
-            id: InstanceId,
-            store: &'a mut StoreOpaque,
-        }
-
-        impl Drop for ReplaceTables<'_> {
-            fn drop(&mut self) {
-                mem::swap(
-                    self.store.instance_mut(self.id).tables_mut(),
-                    &mut self.tables,
-                );
-                debug_assert!(self.tables.is_empty());
-            }
-        }
-
-        // Reborrow the table/store from `replace` for the below code.
-        let table = &mut replace.tables[defined_table_index].1;
-        let store = &mut *replace.store;
-
-        match elements {
-            TableSegmentElements::Functions(funcs) => {
-                let mut instance = store.instance_mut(elements_instance_id);
-                let elements = funcs
-                    .get(src..)
-                    .and_then(|s| s.get(..len))
-                    .ok_or(Trap::TableOutOfBounds)?;
-                table.init_func(
-                    dst,
-                    elements
-                        .iter()
-                        .map(|idx| instance.as_mut().get_func_ref(*idx)),
-                )?;
-            }
-            TableSegmentElements::Expressions(exprs) => {
-                let exprs = exprs
-                    .get(src..)
-                    .and_then(|s| s.get(..len))
-                    .ok_or(Trap::TableOutOfBounds)?;
-                let mut context = ConstEvalContext::new(elements_instance_id);
-                match top {
-                    WasmHeapTopType::Extern => table.init_gc_refs(
-                        dst,
-                        exprs.iter().map(|expr| unsafe {
-                            let raw = const_evaluator
-                                .eval(store, &mut context, expr)
-                                .expect("const expr should be valid");
-                            VMGcRef::from_raw_u32(raw.get_externref())
-                        }),
-                    )?,
-                    WasmHeapTopType::Any | WasmHeapTopType::Exn => table.init_gc_refs(
-                        dst,
-                        exprs.iter().map(|expr| unsafe {
-                            let raw = const_evaluator
-                                .eval(store, &mut context, expr)
-                                .expect("const expr should be valid");
-                            VMGcRef::from_raw_u32(raw.get_anyref())
-                        }),
-                    )?,
-                    WasmHeapTopType::Func => table.init_func(
-                        dst,
-                        exprs.iter().map(|expr| unsafe {
-                            NonNull::new(
-                                const_evaluator
-                                    .eval(store, &mut context, expr)
-                                    .expect("const expr should be valid")
-                                    .get_funcref()
-                                    .cast(),
-                            )
-                        }),
-                    )?,
-                    WasmHeapTopType::Cont => todo!(), // FIXME: #10248 stack switching support.
-                }
-            }
-        }
-
-        Ok(())
+    pub(crate) fn passive_elements_mut(self: Pin<&mut Self>) -> &mut TryVec<PassiveElementSegment> {
+        // SAFETY: Not moving data out of `self`.
+        &mut unsafe { self.get_unchecked_mut() }.passive_elements
     }
 
     /// Drop an element.
-    pub(crate) fn elem_drop(self: Pin<&mut Self>, elem_index: ElemIndex) {
-        // https://webassembly.github.io/reference-types/core/exec/instructions.html#exec-elem-drop
-
-        self.dropped_elements_mut().insert(elem_index);
-
-        // Note that we don't check that we actually removed a segment because
-        // dropping a non-passive segment is a no-op (not a trap).
+    pub(crate) fn passive_elem_drop(
+        self: Pin<&mut Self>,
+        gc_store: Option<&mut GcStore>,
+        passive_index: PassiveElemIndex,
+    ) -> Result<(), OutOfMemory> {
+        self.passive_elements_mut()[passive_index.index()].clear(gc_store);
+        Ok(())
     }
 
     /// Get a locally-defined memory.
@@ -1124,89 +1034,11 @@ impl Instance {
         &self.memories[index].1
     }
 
-    /// Do a `memory.copy`
-    ///
-    /// # Errors
-    ///
-    /// Returns a `Trap` error when the source or destination ranges are out of
-    /// bounds.
-    pub(crate) fn memory_copy(
-        self: Pin<&mut Self>,
-        dst_index: MemoryIndex,
-        dst: u64,
-        src_index: MemoryIndex,
-        src: u64,
-        len: u64,
-    ) -> Result<(), Trap> {
-        // https://webassembly.github.io/reference-types/core/exec/instructions.html#exec-memory-copy
-
-        let src_mem = self.get_memory(src_index);
-        let dst_mem = self.get_memory(dst_index);
-
-        let src = self.validate_inbounds(src_mem.current_length(), src, len)?;
-        let dst = self.validate_inbounds(dst_mem.current_length(), dst, len)?;
-        let len = usize::try_from(len).unwrap();
-
-        // Bounds and casts are checked above, by this point we know that
-        // everything is safe.
-        unsafe {
-            let dst = dst_mem.base.as_ptr().add(dst);
-            let src = src_mem.base.as_ptr().add(src);
-            // FIXME audit whether this is safe in the presence of shared memory
-            // (https://github.com/bytecodealliance/wasmtime/issues/4203).
-            ptr::copy(src, dst, len);
-        }
-
-        Ok(())
-    }
-
-    fn validate_inbounds(&self, max: usize, ptr: u64, len: u64) -> Result<usize, Trap> {
-        let oob = || Trap::MemoryOutOfBounds;
-        let end = ptr
-            .checked_add(len)
-            .and_then(|i| usize::try_from(i).ok())
-            .ok_or_else(oob)?;
-        if end > max {
-            Err(oob())
-        } else {
-            Ok(ptr.try_into().unwrap())
-        }
-    }
-
-    /// Perform the `memory.fill` operation on a locally defined memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `Trap` error if the memory range is out of bounds.
-    pub(crate) fn memory_fill(
-        self: Pin<&mut Self>,
-        memory_index: DefinedMemoryIndex,
-        dst: u64,
-        val: u8,
-        len: u64,
-    ) -> Result<(), Trap> {
-        let memory_index = self.env_module().memory_index(memory_index);
-        let memory = self.get_memory(memory_index);
-        let dst = self.validate_inbounds(memory.current_length(), dst, len)?;
-        let len = usize::try_from(len).unwrap();
-
-        // Bounds and casts are checked above, by this point we know that
-        // everything is safe.
-        unsafe {
-            let dst = memory.base.as_ptr().add(dst);
-            // FIXME audit whether this is safe in the presence of shared memory
-            // (https://github.com/bytecodealliance/wasmtime/issues/4203).
-            ptr::write_bytes(dst, val, len);
-        }
-
-        Ok(())
-    }
-
-    /// Get the internal storage range of a particular Wasm data segment.
-    pub(crate) fn wasm_data_range(&self, index: DataIndex) -> Range<u32> {
-        match self.env_module().passive_data_map.get(&index) {
-            Some(range) if !self.dropped_data.contains(index) => range.clone(),
-            _ => 0..0,
+    pub fn get_defined_memory_vmimport(&self, index: DefinedMemoryIndex) -> VMMemoryImport {
+        crate::runtime::vm::VMMemoryImport {
+            from: self.memory_ptr(index).into(),
+            vmctx: self.vmctx().into(),
+            index,
         }
     }
 
@@ -1218,58 +1050,17 @@ impl Instance {
         &self.runtime_info.wasm_data()[start..end]
     }
 
-    /// Performs the `memory.init` operation.
+    /// Returns the data for the runtime segment identified by `index`
     ///
-    /// # Errors
+    /// Does not take into account the dynamic size of the data pointed to by
+    /// `index`, always returns the raw data from the module itself.
     ///
-    /// Returns a `Trap` error if the destination range is out of this module's
-    /// memory's bounds or if the source range is outside the data segment's
-    /// bounds.
-    pub(crate) fn memory_init(
-        self: Pin<&mut Self>,
-        memory_index: MemoryIndex,
-        data_index: DataIndex,
-        dst: u64,
-        src: u32,
-        len: u32,
-    ) -> Result<(), Trap> {
-        let range = self.wasm_data_range(data_index);
-        self.memory_init_segment(memory_index, range, dst, src, len)
-    }
-
-    pub(crate) fn memory_init_segment(
-        self: Pin<&mut Self>,
-        memory_index: MemoryIndex,
-        range: Range<u32>,
-        dst: u64,
-        src: u32,
-        len: u32,
-    ) -> Result<(), Trap> {
-        // https://webassembly.github.io/bulk-memory-operations/core/exec/instructions.html#exec-memory-init
-
-        let memory = self.get_memory(memory_index);
-        let data = self.wasm_data(range);
-        let dst = self.validate_inbounds(memory.current_length(), dst, len.into())?;
-        let src = self.validate_inbounds(data.len(), src.into(), len.into())?;
-        let len = len as usize;
-
-        unsafe {
-            let src_start = data.as_ptr().add(src);
-            let dst_start = memory.base.as_ptr().add(dst);
-            // FIXME audit whether this is safe in the presence of shared memory
-            // (https://github.com/bytecodealliance/wasmtime/issues/4203).
-            ptr::copy_nonoverlapping(src_start, dst_start, len);
-        }
-
-        Ok(())
-    }
-
-    /// Drop the given data segment, truncating its length to zero.
-    pub(crate) fn data_drop(self: Pin<&mut Self>, data_index: DataIndex) {
-        self.dropped_data_mut().insert(data_index);
-
-        // Note that we don't check that we actually removed a segment because
-        // dropping a non-passive segment is a no-op (not a trap).
+    /// # Panics
+    ///
+    /// Panics if `index` is out-of-bounds.
+    fn runtime_data(&self, index: RuntimeDataIndex) -> &[u8] {
+        let range = self.env_module().runtime_data[index].clone();
+        self.wasm_data(range)
     }
 
     /// Get a table by index regardless of whether it is locally-defined
@@ -1285,11 +1076,12 @@ impl Instance {
     /// works correctly.
     pub(crate) fn get_table_with_lazy_init(
         self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
         table_index: TableIndex,
         range: impl Iterator<Item = u64>,
     ) -> &mut Table {
         let (idx, instance) = self.defined_table_index_and_instance(table_index);
-        instance.get_defined_table_with_lazy_init(idx, range)
+        instance.get_defined_table_with_lazy_init(registry, idx, range)
     }
 
     /// Gets the raw runtime table data structure owned by this instance
@@ -1298,26 +1090,24 @@ impl Instance {
     /// The `range` specified is eagerly initialized for funcref tables.
     pub fn get_defined_table_with_lazy_init(
         mut self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
         idx: DefinedTableIndex,
-        range: impl Iterator<Item = u64>,
+        range: impl IntoIterator<Item = u64>,
     ) -> &mut Table {
         let elt_ty = self.tables[idx].1.element_type();
 
         if elt_ty == TableElementType::Func {
             for i in range {
-                let value = match self.tables[idx].1.get(None, i) {
-                    Some(value) => value,
-                    None => {
-                        // Out-of-bounds; caller will handle by likely
-                        // throwing a trap. No work to do to lazy-init
-                        // beyond the end.
-                        break;
-                    }
+                match self.tables[idx].1.get_func_maybe_init(i) {
+                    // Uninitialized table element.
+                    Ok(None) => {}
+                    // Initialized table element, move on to the next.
+                    Ok(Some(_)) => continue,
+                    // Out-of-bounds; caller will handle by likely
+                    // throwing a trap. No work to do to lazy-init
+                    // beyond the end.
+                    Err(_) => break,
                 };
-
-                if !value.is_uninit() {
-                    continue;
-                }
 
                 // The table element `i` is uninitialized and is now being
                 // initialized. This must imply that a `precompiled` list of
@@ -1327,29 +1117,19 @@ impl Instance {
                 // that `i` may be outside the limits of the static
                 // initialization so it's a fallible `get` instead of an index.
                 let module = self.env_module();
-                let precomputed = match &module.table_initialization.initial_values[idx] {
-                    TableInitialValue::Null { precomputed } => precomputed,
-                    TableInitialValue::Expr(_) => unreachable!(),
-                };
+                let precomputed = &module.table_initialization[idx];
                 // Panicking here helps catch bugs rather than silently truncating by accident.
                 let func_index = precomputed.get(usize::try_from(i).unwrap()).cloned();
-                let func_ref =
-                    func_index.and_then(|func_index| self.as_mut().get_func_ref(func_index));
+                let func_ref = func_index
+                    .and_then(|func_index| self.as_mut().get_func_ref(registry, func_index));
                 self.as_mut().tables_mut()[idx]
                     .1
-                    .set(i, TableElement::FuncRef(func_ref))
+                    .set_func(i, func_ref)
                     .expect("Table type should match and index should be in-bounds");
             }
         }
 
         self.get_defined_table(idx)
-    }
-
-    /// Get a table by index regardless of whether it is locally-defined or an
-    /// imported, foreign table.
-    pub(crate) fn get_table(self: Pin<&mut Self>, table_index: TableIndex) -> &mut Table {
-        let (idx, instance) = self.defined_table_index_and_instance(table_index);
-        instance.get_defined_table(idx)
     }
 
     /// Get a locally-defined table.
@@ -1376,30 +1156,42 @@ impl Instance {
         }
     }
 
+    /// Same as `self.runtime_info.env_module()` but additionally returns the
+    /// `Pin<&mut Self>` with the same original lifetime.
+    pub fn module_and_self(self: Pin<&mut Self>) -> (&wasmtime_environ::Module, Pin<&mut Self>) {
+        // SAFETY: this function is projecting both `&Module` and the same
+        // pointer both connected to the same lifetime. This is safe because
+        // it's a contract of `Pin<&mut Self>` that the `runtime_info` field is
+        // never written, meaning it's effectively unsafe to have `&mut Module`
+        // projected from `Pin<&mut Self>`. Consequently it's safe to have a
+        // read-only view of the field while still retaining mutable access to
+        // all other fields.
+        let module = self.runtime_info.env_module();
+        let module = &raw const *module;
+        let module = unsafe { &*module };
+        (module, self)
+    }
+
     /// Initialize the VMContext data associated with this Instance.
     ///
     /// The `VMContext` memory is assumed to be uninitialized; any field
     /// that we need in a certain state will be explicitly written by this
     /// function.
-    unsafe fn initialize_vmctx(
-        mut self: Pin<&mut Self>,
-        module: &Module,
-        offsets: &VMOffsets<HostPtr>,
-        store: StorePtr,
-        imports: Imports,
-    ) {
-        assert!(ptr::eq(module, self.env_module().as_ref()));
+    unsafe fn initialize_vmctx(self: Pin<&mut Self>, store: &StoreOpaque, imports: Imports) {
+        let (module, mut instance) = self.module_and_self();
 
         // SAFETY: the type of the magic field is indeed `u32` and this function
         // is initializing its value.
         unsafe {
-            self.vmctx_plus_offset_raw::<u32>(offsets.ptr.vmctx_magic())
+            let offsets = instance.runtime_info.offsets();
+            instance
+                .vmctx_plus_offset_raw::<u32>(offsets.ptr.vmctx_magic())
                 .write(VMCONTEXT_MAGIC);
         }
 
         // SAFETY: it's up to the caller to provide a valid store pointer here.
         unsafe {
-            self.as_mut().set_store(store.as_raw());
+            instance.as_mut().set_store(store);
         }
 
         // Initialize shared types
@@ -1407,8 +1199,8 @@ impl Instance {
         // SAFETY: validity of the vmctx means it should be safe to write to it
         // here.
         unsafe {
-            let types = NonNull::from(self.runtime_info.type_ids());
-            self.type_ids_array().write(types.cast().into());
+            let types = NonNull::from(instance.runtime_info.type_ids());
+            instance.type_ids_array().write(types.cast().into());
         }
 
         // Initialize the built-in functions
@@ -1419,7 +1211,9 @@ impl Instance {
         unsafe {
             static BUILTINS: VMBuiltinFunctionsArray = VMBuiltinFunctionsArray::INIT;
             let ptr = BUILTINS.expose_provenance();
-            self.vmctx_plus_offset_raw(offsets.ptr.vmctx_builtin_functions())
+            let offsets = instance.runtime_info.offsets();
+            instance
+                .vmctx_plus_offset_raw(offsets.ptr.vmctx_builtin_functions())
                 .write(VmPtr::from(ptr));
         }
 
@@ -1429,37 +1223,43 @@ impl Instance {
         // validity of each item itself is a contract the caller must uphold.
         debug_assert_eq!(imports.functions.len(), module.num_imported_funcs);
         unsafe {
+            let offsets = instance.runtime_info.offsets();
             ptr::copy_nonoverlapping(
                 imports.functions.as_ptr(),
-                self.vmctx_plus_offset_raw(offsets.vmctx_imported_functions_begin())
+                instance
+                    .vmctx_plus_offset_raw(offsets.vmctx_imported_functions_begin())
                     .as_ptr(),
                 imports.functions.len(),
             );
             debug_assert_eq!(imports.tables.len(), module.num_imported_tables);
             ptr::copy_nonoverlapping(
                 imports.tables.as_ptr(),
-                self.vmctx_plus_offset_raw(offsets.vmctx_imported_tables_begin())
+                instance
+                    .vmctx_plus_offset_raw(offsets.vmctx_imported_tables_begin())
                     .as_ptr(),
                 imports.tables.len(),
             );
             debug_assert_eq!(imports.memories.len(), module.num_imported_memories);
             ptr::copy_nonoverlapping(
                 imports.memories.as_ptr(),
-                self.vmctx_plus_offset_raw(offsets.vmctx_imported_memories_begin())
+                instance
+                    .vmctx_plus_offset_raw(offsets.vmctx_imported_memories_begin())
                     .as_ptr(),
                 imports.memories.len(),
             );
             debug_assert_eq!(imports.globals.len(), module.num_imported_globals);
             ptr::copy_nonoverlapping(
                 imports.globals.as_ptr(),
-                self.vmctx_plus_offset_raw(offsets.vmctx_imported_globals_begin())
+                instance
+                    .vmctx_plus_offset_raw(offsets.vmctx_imported_globals_begin())
                     .as_ptr(),
                 imports.globals.len(),
             );
             debug_assert_eq!(imports.tags.len(), module.num_imported_tags);
             ptr::copy_nonoverlapping(
                 imports.tags.as_ptr(),
-                self.vmctx_plus_offset_raw(offsets.vmctx_imported_tags_begin())
+                instance
+                    .vmctx_plus_offset_raw(offsets.vmctx_imported_tags_begin())
                     .as_ptr(),
                 imports.tags.len(),
             );
@@ -1476,8 +1276,9 @@ impl Instance {
         // here and the various types of pointers and such here should all be
         // valid.
         unsafe {
-            let mut ptr = self.vmctx_plus_offset_raw(offsets.vmctx_tables_begin());
-            let tables = self.as_mut().tables_mut();
+            let offsets = instance.runtime_info.offsets();
+            let mut ptr = instance.vmctx_plus_offset_raw(offsets.vmctx_tables_begin());
+            let tables = instance.as_mut().tables_mut();
             for i in 0..module.num_defined_tables() {
                 ptr.write(tables[DefinedTableIndex::new(i)].1.vmtable());
                 ptr = ptr.add(1);
@@ -1494,9 +1295,11 @@ impl Instance {
         // here and the various types of pointers and such here should all be
         // valid.
         unsafe {
-            let mut ptr = self.vmctx_plus_offset_raw(offsets.vmctx_memories_begin());
-            let mut owned_ptr = self.vmctx_plus_offset_raw(offsets.vmctx_owned_memories_begin());
-            let memories = self.as_mut().memories_mut();
+            let offsets = instance.runtime_info.offsets();
+            let mut ptr = instance.vmctx_plus_offset_raw(offsets.vmctx_memories_begin());
+            let mut owned_ptr =
+                instance.vmctx_plus_offset_raw(offsets.vmctx_owned_memories_begin());
+            let memories = instance.as_mut().memories_mut();
             for i in 0..module.num_defined_memories() {
                 let defined_memory_index = DefinedMemoryIndex::new(i);
                 let memory_index = module.memory_index(defined_memory_index);
@@ -1528,8 +1331,20 @@ impl Instance {
         // after this, but if it's read then it'd hopefully crash faster than
         // leaving this undefined.
         unsafe {
-            for (index, _init) in module.global_initializers.iter() {
-                self.global_ptr(index).write(VMGlobalDefinition::new());
+            for i in 0..module.num_defined_globals() {
+                let index = DefinedGlobalIndex::new(i);
+                instance.global_ptr(index).write(VMGlobalDefinition::new());
+            }
+            for (index, val) in module.global_initializers.iter() {
+                let mut def = VMGlobalDefinition::new();
+                match val {
+                    GlobalConstValue::I32(i) => *def.as_i32_mut() = *i,
+                    GlobalConstValue::I64(i) => *def.as_i64_mut() = *i,
+                    GlobalConstValue::F32(i) => *def.as_f32_bits_mut() = *i,
+                    GlobalConstValue::F64(i) => *def.as_f64_bits_mut() = *i,
+                    GlobalConstValue::V128(i) => def.set_u128(*i),
+                }
+                instance.global_ptr(*index).write(def);
             }
         }
 
@@ -1539,7 +1354,8 @@ impl Instance {
         // here and the various types of pointers and such here should all be
         // valid.
         unsafe {
-            let mut ptr = self.vmctx_plus_offset_raw(offsets.vmctx_tags_begin());
+            let offsets = instance.runtime_info.offsets();
+            let mut ptr = instance.vmctx_plus_offset_raw(offsets.vmctx_tags_begin());
             for i in 0..module.num_defined_tags() {
                 let defined_index = DefinedTagIndex::new(i);
                 let tag_index = module.tag_index(defined_index);
@@ -1548,6 +1364,57 @@ impl Instance {
                     tag.signature.unwrap_engine_type_index(),
                 ));
                 ptr = ptr.add(1);
+            }
+        }
+
+        // Initialize the lengths of runtime data segments.
+        //
+        // SAFETY: it's safe to initialize these lengths during initialization
+        // here and the various types of pointers and such here should all be
+        // valid.
+        unsafe {
+            let offsets = instance.runtime_info.offsets();
+            let mut lengths =
+                instance.vmctx_plus_offset_raw(offsets.vmctx_runtime_data_lengths_begin());
+            let mut bases =
+                instance.vmctx_plus_offset_raw(offsets.vmctx_runtime_data_bases_begin());
+            for i in module.runtime_data.keys() {
+                let data = instance.runtime_data(i);
+                lengths.write(u32::try_from(data.len()).unwrap());
+                lengths = lengths.add(1);
+                bases.write(VmPtr::from(NonNull::from(data).cast::<u8>()));
+                bases = bases.add(1);
+            }
+        }
+
+        // This is the half of the strategy of implementing memory-init-cow data
+        // segments. Notably the compiled startup function, if present, will
+        // skip data segments that have a null pointer. Here each linear memory
+        // is tested to see if it needs initialization. If it does, then the
+        // data segment is left in-place (and the startup function will
+        // initialize linear memory). Otherwise the data segment is null'd out.
+        // If the startup function runs (e.g. something else in the module needs
+        // it), then the corresponding data segment's initialization will be
+        // skipped.
+        if let MemoryInitialization::Static { map } = &module.memory_initialization {
+            for (memory, init) in map {
+                let Some(memory) = module.defined_memory_index(memory) else {
+                    continue;
+                };
+                if instance.memories[memory].1.needs_init() {
+                    continue;
+                }
+                if let Some((_offset, data)) = init {
+                    let offsets = instance.runtime_info.offsets();
+                    unsafe {
+                        instance
+                            .vmctx_plus_offset_raw(offsets.vmctx_runtime_data_length(*data))
+                            .write(0u32);
+                        instance
+                            .vmctx_plus_offset_raw(offsets.vmctx_runtime_data_base(*data))
+                            .write(0usize);
+                    }
+                }
             }
         }
     }
@@ -1591,7 +1458,7 @@ impl Instance {
     pub fn all_memories(
         &self,
         store: StoreId,
-    ) -> impl ExactSizeIterator<Item = (MemoryIndex, crate::Memory)> + '_ {
+    ) -> impl ExactSizeIterator<Item = (MemoryIndex, ExportMemory)> + '_ {
         self.env_module()
             .memories
             .iter()
@@ -1602,7 +1469,7 @@ impl Instance {
     pub fn defined_memories<'a>(
         &'a self,
         store: StoreId,
-    ) -> impl ExactSizeIterator<Item = crate::Memory> + 'a {
+    ) -> impl ExactSizeIterator<Item = ExportMemory> + 'a {
         let num_imported = self.env_module().num_imported_memories;
         self.all_memories(store)
             .skip(num_imported)
@@ -1621,6 +1488,7 @@ impl Instance {
     /// instance.
     pub unsafe fn get_export_by_index_mut(
         self: Pin<&mut Self>,
+        registry: &ModuleRegistry,
         store: StoreId,
         export: EntityIndex,
     ) -> Export {
@@ -1628,13 +1496,13 @@ impl Instance {
             // SAFETY: the contract of `store` owning the this instance is a
             // safety requirement of this function itself.
             EntityIndex::Function(i) => {
-                Export::Function(unsafe { self.get_exported_func(store, i) })
+                Export::Function(unsafe { self.get_exported_func(registry, store, i) })
             }
             EntityIndex::Global(i) => Export::Global(self.get_exported_global(store, i)),
             EntityIndex::Table(i) => Export::Table(self.get_exported_table(store, i)),
-            EntityIndex::Memory(i) => Export::Memory {
-                memory: self.get_exported_memory(store, i),
-                shared: self.env_module().memories[i].shared,
+            EntityIndex::Memory(i) => match self.get_exported_memory(store, i) {
+                ExportMemory::Unshared(m) => Export::Memory(m),
+                ExportMemory::Shared(m, i) => Export::SharedMemory(m, i),
             },
             EntityIndex::Tag(i) => Export::Tag(self.get_exported_tag(store, i)),
         }
@@ -1647,26 +1515,16 @@ impl Instance {
         unsafe { &mut self.get_unchecked_mut().store }
     }
 
-    fn dropped_elements_mut(self: Pin<&mut Self>) -> &mut EntitySet<ElemIndex> {
-        // SAFETY: see `store_mut` above.
-        unsafe { &mut self.get_unchecked_mut().dropped_elements }
-    }
-
-    fn dropped_data_mut(self: Pin<&mut Self>) -> &mut EntitySet<DataIndex> {
-        // SAFETY: see `store_mut` above.
-        unsafe { &mut self.get_unchecked_mut().dropped_data }
-    }
-
     fn memories_mut(
         self: Pin<&mut Self>,
-    ) -> &mut PrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)> {
+    ) -> &mut TryPrimaryMap<DefinedMemoryIndex, (MemoryAllocationIndex, Memory)> {
         // SAFETY: see `store_mut` above.
         unsafe { &mut self.get_unchecked_mut().memories }
     }
 
     pub(crate) fn tables_mut(
         self: Pin<&mut Self>,
-    ) -> &mut PrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)> {
+    ) -> &mut TryPrimaryMap<DefinedTableIndex, (TableAllocationIndex, Table)> {
         // SAFETY: see `store_mut` above.
         unsafe { &mut self.get_unchecked_mut().tables }
     }
@@ -1675,6 +1533,17 @@ impl Instance {
     pub(super) fn wmemcheck_state_mut(self: Pin<&mut Self>) -> &mut Option<Wmemcheck> {
         // SAFETY: see `store_mut` above.
         unsafe { &mut self.get_unchecked_mut().wmemcheck_state }
+    }
+
+    pub(crate) fn needs_startup(&self) -> bool {
+        match self.env_module().startup {
+            ModuleStartup::None => false,
+            ModuleStartup::Always(_) => true,
+            ModuleStartup::IfMemoriesNeedInit(_) => self
+                .memories
+                .iter()
+                .any(|(_, (_, memory))| memory.needs_init()),
+        }
     }
 }
 
@@ -1735,7 +1604,7 @@ pub struct OwnedVMContext<T> {
     /// The long version of why this field exists is that the rules that MIRI
     /// uses to ensure pointers are used correctly have various conditions on
     /// them depend on how pointers are used. More specifically if `*mut T` is
-    /// derived from `&mut T`, then that invalidates all prior pointers drived
+    /// derived from `&mut T`, then that invalidates all prior pointers derived
     /// from the `&mut T`. This means that while we liberally want to re-acquire
     /// a `*mut VMContext` throughout the implementation of `Instance` the
     /// trivial way, a function `fn vmctx(Pin<&mut Instance>) -> *mut VMContext`
@@ -1914,7 +1783,7 @@ impl<T: InstanceLayout> OwnedInstance<T> {
     /// Allocates a new `OwnedInstance` and places `instance` inside of it.
     ///
     /// This will `instance`
-    pub(super) fn new(mut instance: T) -> OwnedInstance<T> {
+    pub(super) fn new(mut instance: T) -> Result<OwnedInstance<T>, OutOfMemory> {
         let layout = instance.layout();
         debug_assert!(layout.size() >= size_of_val(&instance));
         debug_assert!(layout.align() >= align_of_val(&instance));
@@ -1929,10 +1798,9 @@ impl<T: InstanceLayout> OwnedInstance<T> {
                 alloc::alloc::alloc(layout)
             }
         };
-        if ptr.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-        let instance_ptr = NonNull::new(ptr.cast::<T>()).unwrap();
+        let Some(instance_ptr) = NonNull::new(ptr.cast::<T>()) else {
+            return Err(OutOfMemory::new(layout.size()));
+        };
 
         // SAFETY: it's part of the unsafe contract of `InstanceLayout` that the
         // `add` here is appropriate for the layout allocated.
@@ -1961,7 +1829,7 @@ impl<T: InstanceLayout> OwnedInstance<T> {
         );
         debug_assert_eq!(vmctx_self_reference.addr(), ret.get().vmctx().addr());
 
-        ret
+        Ok(ret)
     }
 
     /// Gets the raw underlying `&Instance` from this handle.
@@ -1989,5 +1857,49 @@ impl<T: InstanceLayout> Drop for OwnedInstance<T> {
             ptr::drop_in_place(self.instance.as_ptr());
             alloc::alloc::dealloc(self.instance.as_ptr().cast(), layout);
         }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PassiveElementSegment {
+    needs_gc_rooting: bool,
+    elements: TryVec<ValRaw>,
+}
+
+impl PassiveElementSegment {
+    /// Create a new passive element segment with the given capacity.
+    pub(crate) fn new(ty: WasmRefType, capacity: usize) -> Result<Self, OutOfMemory> {
+        let mut elements = TryVec::with_capacity(capacity)?;
+        elements.resize_with(capacity, || ValRaw::null())?;
+        Ok(Self {
+            needs_gc_rooting: ty.is_vmgcref_type_and_not_i31(),
+            elements,
+        })
+    }
+
+    /// Clear this segment's elements.
+    pub(crate) fn clear(&mut self, mut gc_store: Option<&mut GcStore>) {
+        let elements = mem::take(&mut self.elements);
+        if !self.needs_gc_rooting {
+            return;
+        }
+        for val in elements {
+            // Like above, `anyref` accessors are used here even if this
+            // element segment has a different type because all of the vmgcref
+            // types are treated the same way.
+            let gc_ref = val.get_anyref();
+            debug_assert_eq!(gc_ref, val.get_exnref());
+            debug_assert_eq!(gc_ref, val.get_externref());
+            if let Some(gc_ref) = VMGcRef::from_raw_u32(gc_ref) {
+                if let Some(gc_store) = gc_store.as_deref_mut() {
+                    let _ = gc_store.drop_gc_ref(gc_ref);
+                }
+            }
+        }
+    }
+
+    /// The elements of this segment.
+    pub(crate) fn elements_mut(&mut self) -> &mut [ValRaw] {
+        &mut self.elements
     }
 }

@@ -32,15 +32,41 @@ use crate::runtime::vm::{
 use crate::vm::stack_switching::{VMContRef, VMStackState};
 use core::ops::ControlFlow;
 use wasmtime_unwinder::Frame;
+#[cfg(feature = "debug")]
+use wasmtime_unwinder::FrameCursor;
 
 /// A WebAssembly stack trace.
 #[derive(Debug)]
-pub struct Backtrace(Vec<Frame>);
+pub struct Backtrace(TryVec<Frame>);
+
+/// One activation: information sufficient to trace an activation on a
+/// frame as long as that frame remains alive.
+pub(crate) struct Activation {
+    exit_pc: usize,
+    exit_fp: usize,
+    entry_trampoline_fp: usize,
+}
+
+impl Activation {
+    /// Create a frame cursor starting at the exit frame of this activation.
+    ///
+    /// # Safety
+    ///
+    /// This activation must currently be valid (i.e., execution must
+    /// not have returned into the activation to unwind any frames,
+    /// and the stack must not have been freed).
+    #[cfg(feature = "debug")]
+    pub(crate) unsafe fn cursor(&self) -> FrameCursor {
+        // SAFETY: validity of this activation is ensured by our
+        // safety condition.
+        unsafe { FrameCursor::new(self.exit_pc, self.exit_fp, self.entry_trampoline_fp) }
+    }
+}
 
 impl Backtrace {
     /// Returns an empty backtrace
     pub fn empty() -> Backtrace {
-        Backtrace(Vec::new())
+        Backtrace(TryVec::new())
     }
 
     /// Capture the current Wasm stack in a backtrace.
@@ -51,7 +77,7 @@ impl Backtrace {
             Some(state) => unsafe {
                 Self::new_with_trap_state(vm_store_context, unwind, state, None)
             },
-            None => Backtrace(vec![]),
+            None => Backtrace(TryVec::new()),
         })
     }
 
@@ -66,24 +92,42 @@ impl Backtrace {
         state: &CallThreadState,
         trap_pc_and_fp: Option<(usize, usize)>,
     ) -> Backtrace {
-        let mut frames = vec![];
+        let mut frames = TryVec::new();
+        let f = |activation: Activation| unsafe {
+            wasmtime_unwinder::visit_frames(
+                unwind,
+                activation.exit_pc,
+                activation.exit_fp,
+                activation.entry_trampoline_fp,
+                |frame| match frames.push(frame) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(_) => ControlFlow::Break(()),
+                },
+            )
+        };
         unsafe {
-            Self::trace_with_trap_state(vm_store_context, unwind, state, trap_pc_and_fp, |frame| {
-                frames.push(frame);
-                ControlFlow::Continue(())
-            });
+            Self::trace_with_trap_state(vm_store_context, state, trap_pc_and_fp, f);
         }
         Backtrace(frames)
     }
 
     /// Walk the current Wasm stack, calling `f` for each frame we walk.
     #[cfg(feature = "gc")]
-    pub fn trace(store: &StoreOpaque, f: impl FnMut(Frame) -> ControlFlow<()>) {
+    pub fn trace(store: &StoreOpaque, mut f: impl FnMut(Frame) -> ControlFlow<()>) {
         let vm_store_context = store.vm_store_context();
         let unwind = store.unwinder();
         tls::with(|state| match state {
             Some(state) => unsafe {
-                Self::trace_with_trap_state(vm_store_context, unwind, state, None, f)
+                let f = |activation: Activation| {
+                    wasmtime_unwinder::visit_frames(
+                        unwind,
+                        activation.exit_pc,
+                        activation.exit_fp,
+                        activation.entry_trampoline_fp,
+                        &mut f,
+                    )
+                };
+                Self::trace_with_trap_state(vm_store_context, state, None, f)
             },
             None => {}
         });
@@ -95,7 +139,7 @@ impl Backtrace {
     pub fn trace_suspended_continuation(
         store: &StoreOpaque,
         continuation: &VMContRef,
-        f: impl FnMut(Frame) -> ControlFlow<()>,
+        mut f: impl FnMut(Frame) -> ControlFlow<()>,
     ) {
         log::trace!("====== Capturing Backtrace (suspended continuation) ======");
 
@@ -120,9 +164,21 @@ impl Backtrace {
             let stack_chain =
                 VMStackChain::Continuation(continuation as *const VMContRef as *mut VMContRef);
 
-            if let ControlFlow::Break(()) =
-                Self::trace_through_continuations(unwind, stack_chain, pc, fp, trampoline_fp, f)
-            {
+            if let ControlFlow::Break(()) = Self::trace_through_continuations(
+                stack_chain,
+                pc,
+                fp,
+                trampoline_fp,
+                |activation| {
+                    wasmtime_unwinder::visit_frames(
+                        unwind,
+                        activation.exit_pc,
+                        activation.exit_fp,
+                        activation.entry_trampoline_fp,
+                        &mut f,
+                    )
+                },
+            ) {
                 log::trace!("====== Done Capturing Backtrace (closure break) ======");
                 return;
             }
@@ -136,12 +192,24 @@ impl Backtrace {
     /// If Wasm hit a trap, and we calling this from the trap handler, then the
     /// Wasm exit trampoline didn't run, and we use the provided PC and FP
     /// instead of looking them up in `VMStoreContext`.
+    ///
+    /// We define "current Wasm stack" here as "all activations
+    /// associated with the given store". That is: if we have a stack like
+    ///
+    /// ```plain
+    ///     host --> (Wasm functions in store A) --> host --> (Wasm functions in store B) --> host
+    ///          --> (Wasm functions in store A) --> host --> call `trace_with_trap_state` with store A
+    /// ```
+    ///
+    /// then we will see the first and third Wasm activations (those
+    /// associated with store A), but not that with store B. In
+    /// essence, activations from another store might as well be some
+    /// other opaque host code; we don't know anything about it.
     pub(crate) unsafe fn trace_with_trap_state(
         vm_store_context: *const VMStoreContext,
-        unwind: &dyn Unwind,
         state: &CallThreadState,
         trap_pc_and_fp: Option<(usize, usize)>,
-        mut f: impl FnMut(Frame) -> ControlFlow<()>,
+        mut f: impl FnMut(Activation) -> ControlFlow<()>,
     ) {
         log::trace!("====== Capturing Backtrace ======");
 
@@ -152,7 +220,7 @@ impl Backtrace {
             Some((pc, fp)) => {
                 assert!(core::ptr::eq(
                     vm_store_context,
-                    state.vm_store_context.as_ptr()
+                    state.vm_store_context.get().as_ptr()
                 ));
                 (pc, fp)
             }
@@ -160,7 +228,7 @@ impl Backtrace {
             // through the Wasm-to-host trampoline.
             None => unsafe {
                 let pc = *(*vm_store_context).last_wasm_exit_pc.get();
-                let fp = *(*vm_store_context).last_wasm_exit_fp.get();
+                let fp = (*vm_store_context).last_wasm_exit_fp();
                 (pc, fp)
             },
         };
@@ -183,7 +251,7 @@ impl Backtrace {
                     .iter()
                     .flat_map(|state| state.iter())
                     .filter(|state| {
-                        core::ptr::eq(vm_store_context, state.vm_store_context.as_ptr())
+                        core::ptr::eq(vm_store_context, state.vm_store_context.get().as_ptr())
                     })
                     .map(|state| unsafe {
                         (
@@ -204,9 +272,16 @@ impl Backtrace {
                 *pc != 0
             });
 
-        for (chain, pc, fp, sp) in activations {
-            let res =
-                unsafe { Self::trace_through_continuations(unwind, chain, pc, fp, sp, &mut f) };
+        for (chain, exit_pc, exit_fp, entry_trampoline_fp) in activations {
+            let res = unsafe {
+                Self::trace_through_continuations(
+                    chain,
+                    exit_pc,
+                    exit_fp,
+                    entry_trampoline_fp,
+                    &mut f,
+                )
+            };
             if let ControlFlow::Break(()) = res {
                 log::trace!("====== Done Capturing Backtrace (closure break) ======");
                 return;
@@ -225,58 +300,49 @@ impl Backtrace {
     /// ends with the initial stack. We then trace through each of these stacks
     /// individually, up to (and including) the initial stack.
     unsafe fn trace_through_continuations(
-        unwind: &dyn Unwind,
         chain: VMStackChain,
-        pc: usize,
-        fp: usize,
-        trampoline_fp: usize,
-        mut f: impl FnMut(Frame) -> ControlFlow<()>,
+        exit_pc: usize,
+        exit_fp: usize,
+        entry_trampoline_fp: usize,
+        mut f: impl FnMut(Activation) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        use crate::runtime::vm::stack_switching::{VMContRef, VMStackLimits};
+        use crate::runtime::vm::stack_switching::VMStackLimits;
 
         // Handle the stack that is currently running (which may be a
         // continuation or the initial stack).
-        unsafe {
-            wasmtime_unwinder::visit_frames(unwind, pc, fp, trampoline_fp, &mut f)?;
-        }
+        f(Activation {
+            exit_pc,
+            exit_fp,
+            entry_trampoline_fp,
+        })?;
 
         // Note that the rest of this function has no effect if `chain` is
         // `Some(VMStackChain::InitialStack(_))` (i.e., there is only one stack to
         // trace through: the initial stack)
 
         assert_ne!(chain, VMStackChain::Absent);
-        let stack_limits_vec: Vec<*mut VMStackLimits> =
-            unsafe { chain.clone().into_stack_limits_iter().collect() };
-        let continuations_vec: Vec<*mut VMContRef> =
-            unsafe { chain.clone().into_continuation_iter().collect() };
 
-        // The VMStackLimits of the currently running stack (whether that's a
-        // continuation or the initial stack) contains undefined data, the
-        // information about that stack is saved in the Store's
-        // `VMStoreContext` and handled at the top of this function
-        // already. That's why we ignore `stack_limits_vec[0]`.
-        //
-        // Note that a continuation stack's control context stores
-        // information about how to resume execution *in its parent*. Thus,
-        // we combine the information from continuations_vec[i] with
-        // stack_limits_vec[i + 1] below to get information about a
-        // particular stack.
-        //
-        // There must be exactly one more `VMStackLimits` object than there
-        // are continuations, due to the initial stack having one, too.
-        assert_eq!(stack_limits_vec.len(), continuations_vec.len() + 1);
+        // Iterate through the continuation chain without collecting into Vecs,
+        // avoiding allocation. The stack_limits iterator starts one ahead of
+        // continuations (we skip the first entry, which belongs to the
+        // currently running stack already handled above). Each continuation's
+        // control context describes how to resume in its parent stack, so we
+        // pair continuations[i] with stack_limits[i + 1].
+        let mut stack_limits_iter = unsafe { chain.clone().into_stack_limits_iter() };
+        // Skip the first stack limits (current running stack, handled above).
+        let _current: Option<*mut VMStackLimits> = stack_limits_iter.next();
 
-        for i in 0..continuations_vec.len() {
-            // The continuation whose control context we want to
-            // access, to get information about how to continue
-            // execution in its parent.
-            let continuation = unsafe { &*continuations_vec[i] };
+        let mut continuations_iter = unsafe { chain.into_continuation_iter() }.peekable();
 
-            // The stack limits describing the parent of `continuation`.
-            let parent_limits = unsafe { &*stack_limits_vec[i + 1] };
+        while let Some(continuation_ptr) = continuations_iter.next() {
+            let parent_limits_ptr = stack_limits_iter
+                .next()
+                .expect("expected one more VMStackLimits than continuations");
+            let continuation = unsafe { &*continuation_ptr };
+            let parent_limits = unsafe { &*parent_limits_ptr };
 
-            // The parent of `continuation` if present not the last in the chain.
-            let parent_continuation = continuations_vec.get(i + 1).map(|&c| unsafe { &*c });
+            // The parent of `continuation` if present and not the last in the chain.
+            let parent_continuation = continuations_iter.peek().map(|&c| unsafe { &*c });
 
             let fiber_stack = continuation.fiber_stack();
             let resume_pc = fiber_stack.control_context_instruction_pointer();
@@ -292,17 +358,31 @@ impl Backtrace {
                 debug_assert!(parent_stack_range.contains(&parent_limits.stack_limit));
             });
 
-            unsafe {
-                wasmtime_unwinder::visit_frames(
-                    unwind,
-                    resume_pc,
-                    resume_fp,
-                    parent_limits.last_wasm_entry_fp,
-                    &mut f,
-                )?
-            }
+            f(Activation {
+                exit_pc: resume_pc,
+                exit_fp: resume_fp,
+                entry_trampoline_fp: parent_limits.last_wasm_entry_fp,
+            })?;
         }
         ControlFlow::Continue(())
+    }
+
+    /// Capture all Activations reachable from the current point
+    /// within a hostcall.
+    #[cfg(feature = "debug")]
+    pub(crate) fn activations(store: &StoreOpaque) -> Vec<Activation> {
+        let mut activations = vec![];
+        let vm_store_context = store.vm_store_context();
+        tls::with(|state| match state {
+            Some(state) => unsafe {
+                Self::trace_with_trap_state(vm_store_context, state, None, |act| {
+                    activations.push(act);
+                    ControlFlow::Continue(())
+                });
+            },
+            None => {}
+        });
+        activations
     }
 
     /// Iterate over the frames inside this backtrace.

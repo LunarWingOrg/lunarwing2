@@ -2,7 +2,8 @@ use crate::p2;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, empty};
-use wasmtime_wasi_io::streams::{InputStream, OutputStream};
+use wasmtime::component::{HasData, ResourceTable};
+use wasmtime_wasi_io::streams::{InputStream, OutputStream, StreamError};
 
 mod empty;
 mod file;
@@ -14,18 +15,94 @@ mod worker_thread_stdin;
 pub use self::file::{InputFile, OutputFile};
 pub use self::locked_async::{AsyncStdinStream, AsyncStdoutStream};
 
+/// Convert a host `io::Error` into a `StreamError`, matching the error-code
+/// recovery that wasip1 performs via `filesystem::ErrorCode::from`.
+///
+/// * `BrokenPipe` is mapped to `StreamError::Closed` so that downstream
+///   consumers (e.g. wasi-libc) can recover `EPIPE` rather than falling back
+///   to a generic `EIO`.
+///
+/// * All other errors (including `IsADirectory`, permission errors, etc.) are
+///   preserved as `LastOperationFailed` with the original `std::io::Error`
+///   intact. This allows guests to recover the specific error code via the
+///   `wasi:filesystem/types#filesystem-error-code` function, which downcasts
+///   the error back to `std::io::Error` and maps it through
+///   `ErrorCode::from`.
+fn stream_error_from(e: std::io::Error) -> StreamError {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        StreamError::Closed
+    } else {
+        StreamError::LastOperationFailed(e.into())
+    }
+}
+
 // Convenience reexport for stdio types so tokio doesn't have to be imported
 // itself.
 #[doc(no_inline)]
 pub use tokio::io::{Stderr, Stdin, Stdout, stderr, stdin, stdout};
 
+/// A helper struct which implements [`HasData`] for the `wasi:cli` APIs.
+///
+/// This can be useful when directly calling `add_to_linker` functions directly,
+/// such as [`wasmtime_wasi::p2::bindings::cli::environment::add_to_linker`] as
+/// the `D` type parameter. See [`HasData`] for more information about the type
+/// parameter's purpose.
+///
+/// When using this type you can skip the [`WasiCliView`] trait, for
+/// example.
+///
+/// [`wasmtime_wasi::p2::bindings::cli::environment::add_to_linker`]: crate::p2::bindings::cli::environment::add_to_linker
+///
+/// # Examples
+///
+/// ```
+/// use wasmtime::component::{Linker, ResourceTable};
+/// use wasmtime::{Engine, Result};
+/// use wasmtime_wasi::cli::*;
+///
+/// struct MyStoreState {
+///     table: ResourceTable,
+///     cli: WasiCliCtx,
+/// }
+///
+/// fn main() -> Result<()> {
+///     let engine = Engine::default();
+///     let mut linker = Linker::new(&engine);
+///
+///     wasmtime_wasi::p2::bindings::cli::environment::add_to_linker::<MyStoreState, WasiCli>(
+///         &mut linker,
+///         |state| WasiCliCtxView {
+///             table: &mut state.table,
+///             ctx: &mut state.cli,
+///         },
+///     )?;
+///     Ok(())
+/// }
+/// ```
+pub struct WasiCli;
+
+impl HasData for WasiCli {
+    type Data<'a> = WasiCliCtxView<'a>;
+}
+
+/// Provides a "view" of `wasi:cli`-related context used to implement host
+/// traits.
+pub trait WasiCliView: Send {
+    fn cli(&mut self) -> WasiCliCtxView<'_>;
+}
+
+pub struct WasiCliCtxView<'a> {
+    pub ctx: &'a mut WasiCliCtx,
+    pub table: &'a mut ResourceTable,
+}
+
 pub struct WasiCliCtx {
-    pub environment: Vec<(String, String)>,
-    pub arguments: Vec<String>,
-    pub initial_cwd: Option<String>,
-    pub stdin: Box<dyn StdinStream>,
-    pub stdout: Box<dyn StdoutStream>,
-    pub stderr: Box<dyn StdoutStream>,
+    pub(crate) environment: Vec<(String, String)>,
+    pub(crate) arguments: Vec<String>,
+    pub(crate) initial_cwd: Option<String>,
+    pub(crate) stdin: Box<dyn StdinStream>,
+    pub(crate) stdout: Box<dyn StdoutStream>,
+    pub(crate) stderr: Box<dyn StdoutStream>,
 }
 
 impl Default for WasiCliCtx {
@@ -210,9 +287,9 @@ impl<T: ?Sized + StdoutStream + Sync> StdoutStream for Arc<T> {
 mod test {
     use crate::cli::{AsyncStdoutStream, StdinStream, StdoutStream};
     use crate::p2::{self, OutputStream};
-    use anyhow::Result;
     use bytes::Bytes;
     use tokio::io::AsyncReadExt;
+    use wasmtime::Result;
 
     #[test]
     fn memory_stdin_stream() {
@@ -309,5 +386,67 @@ mod test {
         s.flush()?;
         s.write_ready().await?;
         Ok(())
+    }
+
+    // Verify that the stdio OutputStream implementation reports a usable
+    // write permit and can successfully write + flush (exercises the full
+    // trait impl including the error conversion path).
+    #[test]
+    fn stdio_output_stream_write_flush() {
+        let mut stream: Box<dyn wasmtime_wasi_io::streams::OutputStream> =
+            StdoutStream::p2_stream(&std::io::stderr());
+
+        let permit = stream.check_write().expect("check_write");
+        assert!(permit > 0, "permit should be nonzero");
+
+        // Writing empty bytes must succeed.
+        stream
+            .write(Bytes::new())
+            .expect("writing empty bytes should succeed");
+
+        // Flushing must succeed.
+        stream.flush().expect("flush should succeed");
+    }
+
+    #[test]
+    fn stream_error_from_broken_pipe_maps_to_closed() {
+        use std::io;
+        use wasmtime_wasi_io::streams::StreamError;
+
+        let err = super::stream_error_from(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert!(matches!(err, StreamError::Closed));
+    }
+
+    #[test]
+    fn stream_error_from_preserves_io_error() {
+        use std::io;
+        use wasmtime_wasi_io::streams::StreamError;
+
+        let err = super::stream_error_from(io::Error::from(io::ErrorKind::IsADirectory));
+        match err {
+            StreamError::LastOperationFailed(e) => {
+                let io_err = e.downcast::<io::Error>().expect("should downcast");
+                assert_eq!(io_err.kind(), io::ErrorKind::IsADirectory);
+            }
+            other => panic!("expected LastOperationFailed, got: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_error_from_raw_os_eisdir() {
+        use rustix::io::Errno;
+        use std::io;
+        use wasmtime_wasi_io::streams::StreamError;
+
+        let err =
+            super::stream_error_from(io::Error::from_raw_os_error(Errno::ISDIR.raw_os_error()));
+        match err {
+            StreamError::LastOperationFailed(e) => {
+                let io_err = e.downcast::<io::Error>().expect("should downcast");
+                assert_eq!(io_err.raw_os_error(), Some(Errno::ISDIR.raw_os_error()));
+            }
+            other => panic!("expected LastOperationFailed, got: {other:?}"),
+        }
     }
 }

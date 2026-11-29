@@ -54,25 +54,20 @@
 //! }
 //! ```
 
-#[cfg(feature = "stack-switching")]
-use super::stack_switching::VMContObj;
+use crate::bail_bug;
 use crate::prelude::*;
-use crate::runtime::store::StoreInstanceId;
+use crate::runtime::store::{Asyncness, InstanceId, StoreOpaque};
 #[cfg(feature = "gc")]
 use crate::runtime::vm::VMGcRef;
-use crate::runtime::vm::table::TableElementType;
-use crate::runtime::vm::vmcontext::VMFuncRef;
-use crate::runtime::vm::{
-    HostResultHasUnwindSentinel, Instance, TrapReason, VMStore, f32x4, f64x2, i8x16,
-};
+use crate::runtime::vm::{self, HostResultHasUnwindSentinel, VMStore, f32x4, f64x2, i8x16};
 use core::convert::Infallible;
-use core::pin::Pin;
 use core::ptr::NonNull;
 #[cfg(feature = "threads")]
 use core::time::Duration;
+use wasmtime_core::math::WasmFloat;
 use wasmtime_environ::{
-    DataIndex, DefinedMemoryIndex, DefinedTableIndex, ElemIndex, FuncIndex, MemoryIndex,
-    TableIndex, Trap,
+    CompiledTrap, DefinedMemoryIndex, DefinedTableIndex, FuncIndex, PassiveElemIndex, TableIndex,
+    Trap,
 };
 #[cfg(feature = "wmemcheck")]
 use wasmtime_wmemcheck::AccessError::{
@@ -97,7 +92,7 @@ use wasmtime_wmemcheck::AccessError::{
 /// For more information on converting from host-defined values to Cranelift ABI
 /// values see the `catch_unwind_and_record_trap` function.
 pub mod raw {
-    use crate::runtime::vm::{InstanceAndStore, VMContext, f32x4, f64x2, i8x16};
+    use crate::runtime::vm::{Instance, VMContext, f32x4, f64x2, i8x16};
     use core::ptr::NonNull;
 
     macro_rules! libcall {
@@ -115,17 +110,16 @@ pub mod raw {
                 // implementation and automatically perform `catch_unwind` along
                 // with conversion of the return value in the face of traps.
                 #[allow(improper_ctypes_definitions, reason = "__m128i known not FFI-safe")]
+                #[allow(unused_variables, reason = "macro-generated")]
+                #[allow(unreachable_code, reason = "some types uninhabited on some platforms")]
                 pub unsafe extern "C" fn $name(
                     vmctx: NonNull<VMContext>,
                     $( $pname : libcall!(@ty $param), )*
                 ) $(-> libcall!(@ty $result))? {
                     $(#[cfg($attr)])?
-                    {
-                        crate::runtime::vm::traphandlers::catch_unwind_and_record_trap(|| unsafe {
-                            InstanceAndStore::from_vmctx(vmctx, |pair| {
-                                let (instance, store) = pair.unpack_mut();
-                                super::$name(store, instance, $($pname),*)
-                            })
+                    unsafe {
+                        Instance::enter_host_from_wasm(vmctx, |store, instance| {
+                            super::$name(store, instance, $($pname),*)
                         })
                     }
                     $(
@@ -161,27 +155,112 @@ pub mod raw {
         (@ty f64x2) => (f64x2);
         (@ty bool) => (bool);
         (@ty pointer) => (*mut u8);
+        (@ty size) => (usize);
     }
 
     wasmtime_environ::foreach_builtin_function!(libcall);
 }
 
+/// Uses the `$store` provided to invoke the async closure `$f` and block on the
+/// result.
+///
+/// This will internally multiplex on `$store.with_blocking(...)` vs simply
+/// asserting the closure is ready depending on whether a store's
+/// `can_block` flag is set or not.
+///
+/// FIXME: ideally this would be a function, not a macro. If this is a function
+/// though it would require placing a bound on the async closure $f where the
+/// returned future is itself `Send`. That's not possible in Rust right now,
+/// unfortunately.
+///
+/// As a workaround this takes advantage of the fact that we can assume that the
+/// compiler can infer that the future returned by `$f` is indeed `Send` so long
+/// as we don't try to name the type or place it behind a generic. In the future
+/// when we can bound the return future of async functions with `Send` this
+/// macro should be replaced with an equivalent function.
+macro_rules! block_on {
+    ($store:expr, $f:expr) => {{
+        let store: &mut StoreOpaque = $store;
+        let closure = assert_async_fn_closure($f);
+
+        if store.can_block() {
+            // If the store can block then that means it's on a fiber. We can
+            // forward to `block_on` and everything should be fine and dandy.
+            #[cfg(feature = "async")]
+            {
+                store.with_blocking(|store, cx| cx.block_on(closure(store, Asyncness::Yes)))
+            }
+            #[cfg(not(feature = "async"))]
+            {
+                unreachable!()
+            }
+        } else {
+            // If the store cannot block it's not on a fiber. That means that we get
+            // at most one poll of `closure(store)` here. In the typical case
+            // what this means is that nothing async is configured in the store
+            // and one poll should be all we need. There are niche cases where
+            // one poll is not sufficient though, for example:
+            //
+            // * Store is created.
+            // * Wasm is called.
+            // * Wasm calls host.
+            // * Host configures an async resource limiter, returns back to
+            //   wasm.
+            // * Wasm grows memory.
+            // * Limiter wants to block asynchronously.
+            //
+            // Technically there's nothing wrong with this, but it means that
+            // we're in wasm and one poll is not enough here. Given the niche
+            // nature of this scenario and how it's not really expected to work
+            // this translates failures in `closure` to a trap. This trap is
+            // only expected to show up in niche-ish scenarios, not for actual
+            // blocking work, as that would otherwise be too surprising.
+            vm::one_poll(closure(store, Asyncness::No)).ok_or_else(|| {
+                crate::format_err!(
+                    "
+
+A synchronously called wasm function invoked an async-defined libcall which
+failed to complete synchronously and is thus raising a trap. It's expected
+that this indicates that the store was configured to do async things after the
+original synchronous entrypoint to wasm was called. That's generally not
+supported in Wasmtime and async entrypoint should be used instead. If you're
+seeing this message in error please file an issue on Wasmtime.
+
+"
+                )
+            })
+        }
+    }};
+}
+
+fn assert_async_fn_closure<F, R>(f: F) -> F
+where
+    F: AsyncFnOnce(&mut StoreOpaque, Asyncness) -> R,
+{
+    f
+}
+
 fn memory_grow(
     store: &mut dyn VMStore,
-    mut instance: Pin<&mut Instance>,
+    instance: InstanceId,
     delta: u64,
     memory_index: u32,
-) -> Result<Option<AllocationSize>, TrapReason> {
+) -> Result<Option<AllocationSize>> {
     let memory_index = DefinedMemoryIndex::from_u32(memory_index);
-    let module = instance.env_module();
-    let page_size_log2 = module.memories[module.memory_index(memory_index)].page_size_log2;
+    let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+    let limiter = limiter.as_mut();
+    block_on!(store, async |store, _| {
+        let instance = store.instance_mut(instance);
+        let module = instance.env_module();
+        let page_size_log2 = module.memories[module.memory_index(memory_index)].page_size_log2;
 
-    let result = instance
-        .as_mut()
-        .memory_grow(store, memory_index, delta)?
-        .map(|size_in_bytes| AllocationSize(size_in_bytes >> page_size_log2));
+        let result = instance
+            .memory_grow(limiter, memory_index, delta)
+            .await?
+            .map(|size_in_bytes| AllocationSize(size_in_bytes >> page_size_log2));
 
-    Ok(result)
+        Ok(result)
+    })?
 }
 
 /// A helper structure to represent the return value of a memory or table growth
@@ -221,295 +300,120 @@ unsafe impl HostResultHasUnwindSentinel for Option<AllocationSize> {
     }
 }
 
-/// Implementation of `table.grow` for `funcref` tables.
-unsafe fn table_grow_func_ref(
+/// Implementation of `table.grow`.
+unsafe fn table_grow(
     store: &mut dyn VMStore,
-    mut instance: Pin<&mut Instance>,
+    instance: InstanceId,
     defined_table_index: u32,
     delta: u64,
-    init_value: *mut u8,
 ) -> Result<Option<AllocationSize>> {
     let defined_table_index = DefinedTableIndex::from_u32(defined_table_index);
-    let table_index = instance.env_module().table_index(defined_table_index);
-    debug_assert!(matches!(
-        instance.as_mut().table_element_type(table_index),
-        TableElementType::Func,
-    ));
-    let element = NonNull::new(init_value.cast::<VMFuncRef>()).into();
-    let result = instance
-        .defined_table_grow(store, defined_table_index, delta, element)?
-        .map(AllocationSize);
-    Ok(result)
+    let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+    let limiter = limiter.as_mut();
+    block_on!(store, async |store, _| unsafe {
+        let result = store
+            .instance_mut(instance)
+            .defined_table_grow(defined_table_index, limiter, delta)
+            .await?
+            .map(AllocationSize);
+        Ok(result)
+    })?
 }
 
-/// Implementation of `table.grow` for GC-reference tables.
-#[cfg(feature = "gc")]
-unsafe fn table_grow_gc_ref(
+fn passive_elem_segment_len(
     store: &mut dyn VMStore,
-    mut instance: Pin<&mut Instance>,
-    defined_table_index: u32,
-    delta: u64,
-    init_value: u32,
-) -> Result<Option<AllocationSize>> {
-    let defined_table_index = DefinedTableIndex::from_u32(defined_table_index);
-    let table_index = instance.env_module().table_index(defined_table_index);
-    debug_assert!(matches!(
-        instance.as_mut().table_element_type(table_index),
-        TableElementType::GcRef,
-    ));
-
-    let element = VMGcRef::from_raw_u32(init_value)
-        .map(|r| {
-            store
-                .store_opaque_mut()
-                .unwrap_gc_store_mut()
-                .clone_gc_ref(&r)
-        })
-        .into();
-
-    let result = instance
-        .defined_table_grow(store, defined_table_index, delta, element)?
-        .map(AllocationSize);
-    Ok(result)
-}
-
-#[cfg(feature = "stack-switching")]
-unsafe fn table_grow_cont_obj(
-    store: &mut dyn VMStore,
-    mut instance: Pin<&mut Instance>,
-    defined_table_index: u32,
-    delta: u64,
-    // The following two values together form the initial Option<VMContObj>.
-    // A None value is indicated by the pointer being null.
-    init_value_contref: *mut u8,
-    init_value_revision: u64,
-) -> Result<Option<AllocationSize>> {
-    let defined_table_index = DefinedTableIndex::from_u32(defined_table_index);
-    let table_index = instance.env_module().table_index(defined_table_index);
-    debug_assert!(matches!(
-        instance.as_mut().table_element_type(table_index),
-        TableElementType::Cont,
-    ));
-    let element =
-        unsafe { VMContObj::from_raw_parts(init_value_contref, init_value_revision).into() };
-    let result = instance
-        .defined_table_grow(store, defined_table_index, delta, element)?
-        .map(AllocationSize);
-    Ok(result)
-}
-
-/// Implementation of `table.fill` for `funcref`s.
-unsafe fn table_fill_func_ref(
-    store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    table_index: u32,
-    dst: u64,
-    val: *mut u8,
-    len: u64,
-) -> Result<()> {
-    let table_index = DefinedTableIndex::from_u32(table_index);
-    let table = instance.get_defined_table(table_index);
-    match table.element_type() {
-        TableElementType::Func => {
-            let val = NonNull::new(val.cast::<VMFuncRef>());
-            table.fill(store.optional_gc_store_mut(), dst, val.into(), len)?;
-            Ok(())
-        }
-        TableElementType::GcRef => unreachable!(),
-        TableElementType::Cont => unreachable!(),
-    }
-}
-
-#[cfg(feature = "gc")]
-unsafe fn table_fill_gc_ref(
-    store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    table_index: u32,
-    dst: u64,
-    val: u32,
-    len: u64,
-) -> Result<()> {
-    let table_index = DefinedTableIndex::from_u32(table_index);
-    let table = instance.get_defined_table(table_index);
-    match table.element_type() {
-        TableElementType::Func => unreachable!(),
-        TableElementType::GcRef => {
-            let gc_store = store.store_opaque_mut().unwrap_gc_store_mut();
-            let gc_ref = VMGcRef::from_raw_u32(val);
-            let gc_ref = gc_ref.map(|r| gc_store.clone_gc_ref(&r));
-            table.fill(Some(gc_store), dst, gc_ref.into(), len)?;
-            Ok(())
-        }
-
-        TableElementType::Cont => unreachable!(),
-    }
-}
-
-#[cfg(feature = "stack-switching")]
-unsafe fn table_fill_cont_obj(
-    store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    table_index: u32,
-    dst: u64,
-    value_contref: *mut u8,
-    value_revision: u64,
-    len: u64,
-) -> Result<()> {
-    let table_index = DefinedTableIndex::from_u32(table_index);
-    let table = instance.get_defined_table(table_index);
-    match table.element_type() {
-        TableElementType::Cont => {
-            let contobj = unsafe { VMContObj::from_raw_parts(value_contref, value_revision) };
-            table.fill(store.optional_gc_store_mut(), dst, contobj.into(), len)?;
-            Ok(())
-        }
-        _ => panic!("Wrong table filling function"),
-    }
-}
-
-// Implementation of `table.copy`.
-fn table_copy(
-    store: &mut dyn VMStore,
-    mut instance: Pin<&mut Instance>,
-    dst_table_index: u32,
-    src_table_index: u32,
-    dst: u64,
-    src: u64,
-    len: u64,
-) -> Result<(), Trap> {
-    let dst_table_index = TableIndex::from_u32(dst_table_index);
-    let src_table_index = TableIndex::from_u32(src_table_index);
-    let store = store.store_opaque_mut();
-
-    // Convert the two table indices relative to `instance` into two
-    // defining instances and the defined table index within that instance.
-    let (dst_def_index, dst_instance) = instance
-        .as_mut()
-        .defined_table_index_and_instance(dst_table_index);
-    let dst_instance_id = dst_instance.id();
-    let (src_def_index, src_instance) = instance
-        .as_mut()
-        .defined_table_index_and_instance(src_table_index);
-    let src_instance_id = src_instance.id();
-
-    let src_table = crate::Table::from_raw(
-        StoreInstanceId::new(store.id(), src_instance_id),
-        src_def_index,
-    );
-    let dst_table = crate::Table::from_raw(
-        StoreInstanceId::new(store.id(), dst_instance_id),
-        dst_def_index,
-    );
-
-    // SAFETY: this is only safe if the two tables have the same type, and that
-    // was validated during wasm-validation time.
-    unsafe { crate::Table::copy_raw(store, &dst_table, dst, &src_table, src, len) }
-}
-
-// Implementation of `table.init`.
-fn table_init(
-    store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    table_index: u32,
+    instance: InstanceId,
     elem_index: u32,
-    dst: u64,
-    src: u64,
-    len: u64,
-) -> Result<(), Trap> {
-    let table_index = TableIndex::from_u32(table_index);
-    let elem_index = ElemIndex::from_u32(elem_index);
-    instance.table_init(
-        store.store_opaque_mut(),
-        table_index,
-        elem_index,
-        dst,
-        src,
-        len,
-    )
+) -> usize {
+    let elem_index = PassiveElemIndex::from_u32(elem_index);
+    store
+        .instance_mut(instance)
+        .passive_element_segment(elem_index)
+        .len()
+}
+
+fn passive_elem_segment_base(
+    store: &mut dyn VMStore,
+    instance: InstanceId,
+    elem_index: u32,
+) -> *mut u8 {
+    let elem_index = PassiveElemIndex::from_u32(elem_index);
+    store
+        .instance_mut(instance)
+        .passive_element_segment(elem_index)
+        .as_mut_ptr()
+        .cast()
 }
 
 // Implementation of `elem.drop`.
-fn elem_drop(_store: &mut dyn VMStore, instance: Pin<&mut Instance>, elem_index: u32) {
-    let elem_index = ElemIndex::from_u32(elem_index);
-    instance.elem_drop(elem_index)
+fn passive_elem_segment_drop(
+    store: &mut dyn VMStore,
+    instance: InstanceId,
+    elem_index: u32,
+) -> Result<()> {
+    let elem_index = PassiveElemIndex::from_u32(elem_index);
+    let (gc_store, instance) = store.optional_gc_store_and_instance_mut(instance);
+    instance.passive_elem_drop(gc_store, elem_index)?;
+    Ok(())
 }
 
 // Implementation of `memory.copy`.
-fn memory_copy(
+unsafe fn memory_copy(
     _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    dst_index: u32,
-    dst: u64,
-    src_index: u32,
-    src: u64,
-    len: u64,
-) -> Result<(), Trap> {
-    let src_index = MemoryIndex::from_u32(src_index);
-    let dst_index = MemoryIndex::from_u32(dst_index);
-    instance.memory_copy(dst_index, dst, src_index, src, len)
+    _instance: InstanceId,
+    dst: *mut u8,
+    src: *mut u8,
+    len: usize,
+) {
+    let src = src.cast_const();
+    // FIXME(#4203): this is known to not be sound in the presence of shared
+    // memories.
+    unsafe { src.copy_to(dst, len) }
 }
 
-// Implementation of `memory.fill` for locally defined memories.
-fn memory_fill(
+unsafe fn memory_fill(
     _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    memory_index: u32,
-    dst: u64,
+    _instance: InstanceId,
+    dst: *mut u8,
     val: u32,
-    len: u64,
-) -> Result<(), Trap> {
-    let memory_index = DefinedMemoryIndex::from_u32(memory_index);
-    #[expect(clippy::cast_possible_truncation, reason = "known to truncate here")]
-    instance.memory_fill(memory_index, dst, val as u8, len)
-}
-
-// Implementation of `memory.init`.
-fn memory_init(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    memory_index: u32,
-    data_index: u32,
-    dst: u64,
-    src: u32,
-    len: u32,
-) -> Result<(), Trap> {
-    let memory_index = MemoryIndex::from_u32(memory_index);
-    let data_index = DataIndex::from_u32(data_index);
-    instance.memory_init(memory_index, data_index, dst, src, len)
+    len: usize,
+) {
+    // FIXME(#4203): this is known to not be sound in the presence of shared
+    // memories.
+    unsafe {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the libcall intentionally takes the raw 32-bit value, \
+                      and semantically that's intentionally truncated"
+        )]
+        dst.write_bytes(val as u8, len);
+    }
 }
 
 // Implementation of `ref.func`.
-fn ref_func(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    func_index: u32,
-) -> NonNull<u8> {
+fn ref_func(store: &mut dyn VMStore, instance: InstanceId, func_index: u32) -> NonNull<u8> {
+    let (instance, registry) = store.instance_and_module_registry_mut(instance);
     instance
-        .get_func_ref(FuncIndex::from_u32(func_index))
+        .get_func_ref(registry, FuncIndex::from_u32(func_index))
         .expect("ref_func: funcref should always be available for given func index")
         .cast()
 }
 
-// Implementation of `data.drop`.
-fn data_drop(_store: &mut dyn VMStore, instance: Pin<&mut Instance>, data_index: u32) {
-    let data_index = DataIndex::from_u32(data_index);
-    instance.data_drop(data_index)
-}
-
 // Returns a table entry after lazily initializing it.
-unsafe fn table_get_lazy_init_func_ref(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+fn table_get_lazy_init_func_ref(
+    store: &mut dyn VMStore,
+    instance: InstanceId,
     table_index: u32,
     index: u64,
 ) -> *mut u8 {
     let table_index = TableIndex::from_u32(table_index);
-    let table = instance.get_table_with_lazy_init(table_index, core::iter::once(index));
-    let elem = (*table)
-        .get(None, index)
+    let (instance, registry) = store.instance_and_module_registry_mut(instance);
+    let table = instance.get_table_with_lazy_init(registry, table_index, core::iter::once(index));
+    let elem = table
+        .get_func(index)
         .expect("table access already bounds-checked");
 
-    match unsafe { elem.into_func_ref_asserting_initialized() } {
+    match elem {
         Some(ptr) => ptr.as_ptr().cast(),
         None => core::ptr::null_mut(),
     }
@@ -517,7 +421,7 @@ unsafe fn table_get_lazy_init_func_ref(
 
 /// Drop a GC reference.
 #[cfg(feature = "gc-drc")]
-unsafe fn drop_gc_ref(store: &mut dyn VMStore, _instance: Pin<&mut Instance>, gc_ref: u32) {
+fn drop_gc_ref(store: &mut dyn VMStore, _instance: InstanceId, gc_ref: u32) {
     log::trace!("libcalls::drop_gc_ref({gc_ref:#x})");
     let gc_ref = VMGcRef::from_raw_u32(gc_ref).expect("non-null VMGcRef");
     store
@@ -526,25 +430,48 @@ unsafe fn drop_gc_ref(store: &mut dyn VMStore, _instance: Pin<&mut Instance>, gc
         .drop_gc_ref(gc_ref);
 }
 
+/// Force a DRC GC cycle.
+#[cfg(feature = "gc-drc")]
+fn force_gc(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
+    let store = store.store_opaque_mut();
+    block_on!(store, async |store, asyncness| {
+        store.gc(None, None, None, asyncness).await?;
+        Ok::<(), Error>(())
+    })??;
+    Ok(())
+}
+
 /// Grow the GC heap.
 #[cfg(feature = "gc-null")]
-unsafe fn grow_gc_heap(
-    store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
-    bytes_needed: u64,
-) -> Result<()> {
-    let orig_len = u64::try_from(store.gc_store()?.gc_heap.vmmemory().current_length()).unwrap();
-
-    unsafe {
+fn grow_gc_heap(store: &mut dyn VMStore, _instance: InstanceId, bytes_needed: u64) -> Result<()> {
+    let orig_len = u64::try_from(
         store
-            .maybe_async_gc(None, Some(bytes_needed))
-            .context("failed to grow the GC heap")
-            .context(crate::Trap::AllocationTooLarge)?;
-    }
+            .require_gc_store()?
+            .gc_heap
+            .vmmemory()
+            .current_length(),
+    )
+    .unwrap();
+
+    let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+    block_on!(store, async |store, asyncness| {
+        // We error below if there's still not enough space; swallow
+        // any growth failures here.
+        let _ = store
+            .grow_gc_heap(limiter.as_mut(), bytes_needed, asyncness)
+            .await;
+    })?;
 
     // JIT code relies on the memory having grown by `bytes_needed` bytes if
     // this libcall returns successfully, so trap if we didn't grow that much.
-    let new_len = u64::try_from(store.gc_store()?.gc_heap.vmmemory().current_length()).unwrap();
+    let new_len = u64::try_from(
+        store
+            .require_gc_store()?
+            .gc_heap
+            .vmmemory()
+            .current_length(),
+    )
+    .unwrap();
     if orig_len
         .checked_add(bytes_needed)
         .is_none_or(|expected_len| new_len < expected_len)
@@ -558,32 +485,23 @@ unsafe fn grow_gc_heap(
 /// Allocate a raw, unininitialized GC object for Wasm code.
 ///
 /// The Wasm code is responsible for initializing the object.
-#[cfg(feature = "gc-drc")]
-unsafe fn gc_alloc_raw(
+#[cfg(any(feature = "gc-drc", feature = "gc-copying"))]
+fn gc_alloc_raw(
     store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    _instance: InstanceId,
     kind_and_reserved: u32,
-    module_interned_type_index: u32,
+    shared_type_index: u32,
     size: u32,
     align: u32,
 ) -> Result<core::num::NonZeroU32> {
     use crate::vm::VMGcHeader;
     use core::alloc::Layout;
-    use wasmtime_environ::{ModuleInternedTypeIndex, VMGcKind};
+    use wasmtime_environ::{VMGcKind, VMSharedTypeIndex};
 
     let kind = VMGcKind::from_high_bits_of_u32(kind_and_reserved);
     log::trace!("gc_alloc_raw(kind={kind:?}, size={size}, align={align})");
 
-    let module = instance
-        .runtime_module()
-        .expect("should never allocate GC types defined in a dummy module");
-
-    let module_interned_type_index = ModuleInternedTypeIndex::from_u32(module_interned_type_index);
-    let shared_type_index = module
-        .signatures()
-        .shared_type(module_interned_type_index)
-        .expect("should have engine type index for module type index");
-
+    let shared_type_index = VMSharedTypeIndex::from_u32(shared_type_index);
     let mut header = VMGcHeader::from_kind_and_index(kind, shared_type_index);
     header.set_reserved_u26(kind_and_reserved & VMGcKind::UNUSED_MASK);
 
@@ -595,18 +513,29 @@ unsafe fn gc_alloc_raw(
         err.context(e)
     })?;
 
-    let store = store.store_opaque_mut();
-    let gc_ref = unsafe {
-        store.retry_after_gc_maybe_async((), |store, ()| {
-            store
-                .unwrap_gc_store_mut()
-                .alloc_raw(header, layout)?
-                .map_err(|bytes_needed| crate::GcHeapOutOfMemory::new((), bytes_needed).into())
-        })?
-    };
+    // Fast path: when the GC store already exists, try to allocate directly to
+    // skip the async/fiber machinery.
+    let opaque = store.store_opaque_mut();
+    if let Some(gc_store) = opaque.try_gc_store_mut() {
+        if let Ok(gc_ref) = gc_store.alloc_raw(header, layout)? {
+            let raw = gc_store.expose_gc_ref_to_wasm(gc_ref)?;
+            return Ok(raw);
+        }
+    }
 
-    let raw = store.unwrap_gc_store_mut().expose_gc_ref_to_wasm(gc_ref);
-    Ok(raw)
+    let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+    block_on!(store, async |store, asyncness| {
+        let gc_ref = store
+            .retry_after_gc_async(limiter.as_mut(), (), asyncness, |store, ()| {
+                store
+                    .unwrap_gc_store_mut()
+                    .alloc_raw(header, layout)?
+                    .map_err(|bytes_needed| crate::GcHeapOutOfMemory::new((), bytes_needed).into())
+            })
+            .await?;
+
+        store.unwrap_gc_store_mut().expose_gc_ref_to_wasm(gc_ref)
+    })?
 }
 
 // Intern a `funcref` into the GC heap, returning its `FuncRefTableId`.
@@ -615,9 +544,10 @@ unsafe fn gc_alloc_raw(
 #[cfg(feature = "gc")]
 unsafe fn intern_func_ref_for_gc_heap(
     store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
+    _instance: InstanceId,
     func_ref: *mut u8,
 ) -> Result<u32> {
+    use crate::runtime::vm::vmcontext::VMFuncRef;
     use crate::{store::AutoAssertNoGc, vm::SendSyncPtr};
     use core::ptr::NonNull;
 
@@ -626,7 +556,12 @@ unsafe fn intern_func_ref_for_gc_heap(
     let func_ref = func_ref.cast::<VMFuncRef>();
     let func_ref = NonNull::new(func_ref).map(SendSyncPtr::new);
 
-    let func_ref_id = unsafe { store.gc_store_mut()?.func_ref_table.intern(func_ref) };
+    let func_ref_id = unsafe {
+        store
+            .require_gc_store_mut()?
+            .func_ref_table
+            .intern(func_ref)
+    };
     Ok(func_ref_id.into_raw())
 }
 
@@ -635,12 +570,12 @@ unsafe fn intern_func_ref_for_gc_heap(
 //
 // This libcall may not GC.
 #[cfg(feature = "gc")]
-unsafe fn get_interned_func_ref(
+fn get_interned_func_ref(
     store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    instance: InstanceId,
     func_ref_id: u32,
     module_interned_type_index: u32,
-) -> *mut u8 {
+) -> Result<*mut u8> {
     use super::FuncRefTableId;
     use crate::store::AutoAssertNoGc;
     use wasmtime_environ::{ModuleInternedTypeIndex, packed_option::ReservedValue};
@@ -654,412 +589,24 @@ unsafe fn get_interned_func_ref(
         store
             .unwrap_gc_store()
             .func_ref_table
-            .get_untyped(func_ref_id)
+            .get_untyped(func_ref_id)?
     } else {
         let types = store.engine().signatures();
-        let engine_ty = instance.engine_type_index(module_interned_type_index);
+        let engine_ty = store
+            .instance(instance)
+            .engine_type_index(module_interned_type_index);
         store
             .unwrap_gc_store()
             .func_ref_table
-            .get_typed(types, func_ref_id, engine_ty)
+            .get_typed(types, func_ref_id, engine_ty)?
     };
 
-    func_ref.map_or(core::ptr::null_mut(), |f| f.as_ptr().cast())
+    Ok(func_ref.map_or(core::ptr::null_mut(), |f| f.as_ptr().cast()))
 }
 
-/// Implementation of the `array.new_data` instruction.
-#[cfg(feature = "gc")]
-unsafe fn array_new_data(
+fn is_subtype(
     store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    array_type_index: u32,
-    data_index: u32,
-    src: u32,
-    len: u32,
-) -> Result<core::num::NonZeroU32> {
-    use crate::ArrayType;
-    use wasmtime_environ::ModuleInternedTypeIndex;
-
-    let store = store.store_opaque_mut();
-    let array_type_index = ModuleInternedTypeIndex::from_u32(array_type_index);
-    let data_index = DataIndex::from_u32(data_index);
-
-    // Calculate the byte-length of the data (as opposed to the element-length
-    // of the array).
-    let data_range = instance.wasm_data_range(data_index);
-    let shared_ty = instance.engine_type_index(array_type_index);
-    let array_ty = ArrayType::from_shared_type_index(store.engine(), shared_ty);
-    let one_elem_size = array_ty
-        .element_type()
-        .data_byte_size()
-        .expect("Wasm validation ensures that this type have a defined byte size");
-    let byte_len = len
-        .checked_mul(one_elem_size)
-        .and_then(|x| usize::try_from(x).ok())
-        .ok_or_else(|| Trap::MemoryOutOfBounds)?;
-
-    // Get the data from the segment, checking bounds.
-    let src = usize::try_from(src).map_err(|_| Trap::MemoryOutOfBounds)?;
-    let data = instance
-        .wasm_data(data_range)
-        .get(src..)
-        .and_then(|d| d.get(..byte_len))
-        .ok_or_else(|| Trap::MemoryOutOfBounds)?;
-
-    // Allocate the (uninitialized) array.
-    let gc_layout = store
-        .engine()
-        .signatures()
-        .layout(shared_ty)
-        .expect("array types have GC layouts");
-    let array_layout = gc_layout.unwrap_array();
-    let array_ref = unsafe {
-        store.retry_after_gc_maybe_async((), |store, ()| {
-            store
-                .unwrap_gc_store_mut()
-                .alloc_uninit_array(shared_ty, len, &array_layout)?
-                .map_err(|bytes_needed| crate::GcHeapOutOfMemory::new((), bytes_needed).into())
-        })?
-    };
-
-    // Copy the data into the array, initializing it.
-    store
-        .unwrap_gc_store_mut()
-        .gc_object_data(array_ref.as_gc_ref())
-        .copy_from_slice(array_layout.base_size, data);
-
-    // Return the array to Wasm!
-    let raw = store
-        .unwrap_gc_store_mut()
-        .expose_gc_ref_to_wasm(array_ref.into());
-    Ok(raw)
-}
-
-/// Implementation of the `array.init_data` instruction.
-#[cfg(feature = "gc")]
-unsafe fn array_init_data(
-    store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    array_type_index: u32,
-    array: u32,
-    dst: u32,
-    data_index: u32,
-    src: u32,
-    len: u32,
-) -> Result<()> {
-    use crate::ArrayType;
-    use wasmtime_environ::ModuleInternedTypeIndex;
-
-    let array_type_index = ModuleInternedTypeIndex::from_u32(array_type_index);
-    let data_index = DataIndex::from_u32(data_index);
-
-    log::trace!(
-        "array.init_data(array={array:#x}, dst={dst}, data_index={data_index:?}, src={src}, len={len})",
-    );
-
-    // Null check the array.
-    let gc_ref = VMGcRef::from_raw_u32(array).ok_or_else(|| Trap::NullReference)?;
-    let array = gc_ref
-        .into_arrayref(&*store.unwrap_gc_store().gc_heap)
-        .expect("gc ref should be an array");
-
-    let dst = usize::try_from(dst).map_err(|_| Trap::MemoryOutOfBounds)?;
-    let src = usize::try_from(src).map_err(|_| Trap::MemoryOutOfBounds)?;
-    let len = usize::try_from(len).map_err(|_| Trap::MemoryOutOfBounds)?;
-
-    // Bounds check the array.
-    let array_len = array.len(store.store_opaque());
-    let array_len = usize::try_from(array_len).map_err(|_| Trap::ArrayOutOfBounds)?;
-    if dst.checked_add(len).ok_or_else(|| Trap::ArrayOutOfBounds)? > array_len {
-        return Err(Trap::ArrayOutOfBounds.into());
-    }
-
-    // Calculate the byte length from the array length.
-    let shared_ty = instance.engine_type_index(array_type_index);
-    let array_ty = ArrayType::from_shared_type_index(store.engine(), shared_ty);
-    let one_elem_size = array_ty
-        .element_type()
-        .data_byte_size()
-        .expect("Wasm validation ensures that this type have a defined byte size");
-    let data_len = len
-        .checked_mul(usize::try_from(one_elem_size).unwrap())
-        .ok_or_else(|| Trap::MemoryOutOfBounds)?;
-
-    // Get the data from the segment, checking its bounds.
-    let data_range = instance.wasm_data_range(data_index);
-    let data = instance
-        .wasm_data(data_range)
-        .get(src..)
-        .and_then(|d| d.get(..data_len))
-        .ok_or_else(|| Trap::MemoryOutOfBounds)?;
-
-    // Copy the data into the array.
-
-    let dst_offset = u32::try_from(dst)
-        .unwrap()
-        .checked_mul(one_elem_size)
-        .unwrap();
-
-    let array_layout = store
-        .engine()
-        .signatures()
-        .layout(shared_ty)
-        .expect("array types have GC layouts");
-    let array_layout = array_layout.unwrap_array();
-
-    let obj_offset = array_layout.base_size.checked_add(dst_offset).unwrap();
-
-    store
-        .unwrap_gc_store_mut()
-        .gc_object_data(array.as_gc_ref())
-        .copy_from_slice(obj_offset, data);
-
-    Ok(())
-}
-
-#[cfg(feature = "gc")]
-unsafe fn array_new_elem(
-    store: &mut dyn VMStore,
-    mut instance: Pin<&mut Instance>,
-    array_type_index: u32,
-    elem_index: u32,
-    src: u32,
-    len: u32,
-) -> Result<core::num::NonZeroU32> {
-    use crate::{
-        ArrayRef, ArrayRefPre, ArrayType, Func, RootSet, RootedGcRefImpl, Val,
-        store::AutoAssertNoGc,
-        vm::const_expr::{ConstEvalContext, ConstExprEvaluator},
-    };
-    use wasmtime_environ::{ModuleInternedTypeIndex, TableSegmentElements};
-
-    // Convert indices to their typed forms.
-    let array_type_index = ModuleInternedTypeIndex::from_u32(array_type_index);
-    let elem_index = ElemIndex::from_u32(elem_index);
-
-    let mut storage = None;
-    let elements = instance.passive_element_segment(&mut storage, elem_index);
-
-    let src = usize::try_from(src).map_err(|_| Trap::TableOutOfBounds)?;
-    let len = usize::try_from(len).map_err(|_| Trap::TableOutOfBounds)?;
-
-    let shared_ty = instance.engine_type_index(array_type_index);
-    let array_ty = ArrayType::from_shared_type_index(store.engine(), shared_ty);
-    let elem_ty = array_ty.element_type();
-    let pre = ArrayRefPre::_new(store, array_ty);
-
-    RootSet::with_lifo_scope(store, |store| {
-        // Turn the elements into `Val`s.
-        let mut vals = Vec::with_capacity(usize::try_from(elements.len()).unwrap());
-        match elements {
-            TableSegmentElements::Functions(fs) => {
-                vals.extend(
-                    fs.get(src..)
-                        .and_then(|s| s.get(..len))
-                        .ok_or_else(|| Trap::TableOutOfBounds)?
-                        .iter()
-                        .map(|f| {
-                            let raw_func_ref = instance.as_mut().get_func_ref(*f);
-                            let func = unsafe {
-                                raw_func_ref.map(|p| Func::from_vm_func_ref(store.id(), p))
-                            };
-                            Val::FuncRef(func)
-                        }),
-                );
-            }
-            TableSegmentElements::Expressions(xs) => {
-                let xs = xs
-                    .get(src..)
-                    .and_then(|s| s.get(..len))
-                    .ok_or_else(|| Trap::TableOutOfBounds)?;
-
-                let mut const_context = ConstEvalContext::new(instance.id());
-                let mut const_evaluator = ConstExprEvaluator::default();
-
-                vals.extend(xs.iter().map(|x| unsafe {
-                    let raw = const_evaluator
-                        .eval(store, &mut const_context, x)
-                        .expect("const expr should be valid");
-                    let mut store = AutoAssertNoGc::new(store);
-                    Val::_from_raw(&mut store, raw, elem_ty.unwrap_val_type())
-                }));
-            }
-        }
-
-        let array = unsafe { ArrayRef::new_fixed_maybe_async(store, &pre, &vals)? };
-
-        let mut store = AutoAssertNoGc::new(store);
-        let gc_ref = array.try_clone_gc_ref(&mut store)?;
-        let raw = store.unwrap_gc_store_mut().expose_gc_ref_to_wasm(gc_ref);
-        Ok(raw)
-    })
-}
-
-#[cfg(feature = "gc")]
-unsafe fn array_init_elem(
-    store: &mut dyn VMStore,
-    mut instance: Pin<&mut Instance>,
-    array_type_index: u32,
-    array: u32,
-    dst: u32,
-    elem_index: u32,
-    src: u32,
-    len: u32,
-) -> Result<()> {
-    use crate::{
-        ArrayRef, Func, OpaqueRootScope, Val,
-        store::AutoAssertNoGc,
-        vm::const_expr::{ConstEvalContext, ConstExprEvaluator},
-    };
-    use wasmtime_environ::{ModuleInternedTypeIndex, TableSegmentElements};
-
-    let mut store = OpaqueRootScope::new(store.store_opaque_mut());
-
-    // Convert the indices into their typed forms.
-    let _array_type_index = ModuleInternedTypeIndex::from_u32(array_type_index);
-    let elem_index = ElemIndex::from_u32(elem_index);
-
-    log::trace!(
-        "array.init_elem(array={array:#x}, dst={dst}, elem_index={elem_index:?}, src={src}, len={len})",
-    );
-
-    // Convert the raw GC ref into a `Rooted<ArrayRef>`.
-    let array = VMGcRef::from_raw_u32(array).ok_or_else(|| Trap::NullReference)?;
-    let array = store.unwrap_gc_store_mut().clone_gc_ref(&array);
-    let array = {
-        let mut no_gc = AutoAssertNoGc::new(&mut store);
-        ArrayRef::from_cloned_gc_ref(&mut no_gc, array)
-    };
-
-    // Bounds check the destination within the array.
-    let array_len = array._len(&store)?;
-    log::trace!("array_len = {array_len}");
-    if dst.checked_add(len).ok_or_else(|| Trap::ArrayOutOfBounds)? > array_len {
-        return Err(Trap::ArrayOutOfBounds.into());
-    }
-
-    // Get the passive element segment.
-    let mut storage = None;
-    let elements = instance.passive_element_segment(&mut storage, elem_index);
-
-    // Convert array offsets into `usize`s.
-    let src = usize::try_from(src).map_err(|_| Trap::TableOutOfBounds)?;
-    let len = usize::try_from(len).map_err(|_| Trap::TableOutOfBounds)?;
-
-    // Turn the elements into `Val`s.
-    let vals = match elements {
-        TableSegmentElements::Functions(fs) => fs
-            .get(src..)
-            .and_then(|s| s.get(..len))
-            .ok_or_else(|| Trap::TableOutOfBounds)?
-            .iter()
-            .map(|f| {
-                let raw_func_ref = instance.as_mut().get_func_ref(*f);
-                let func = unsafe { raw_func_ref.map(|p| Func::from_vm_func_ref(store.id(), p)) };
-                Val::FuncRef(func)
-            })
-            .collect::<Vec<_>>(),
-        TableSegmentElements::Expressions(xs) => {
-            let elem_ty = array._ty(&store)?.element_type();
-            let elem_ty = elem_ty.unwrap_val_type();
-
-            let mut const_context = ConstEvalContext::new(instance.id());
-            let mut const_evaluator = ConstExprEvaluator::default();
-
-            xs.get(src..)
-                .and_then(|s| s.get(..len))
-                .ok_or_else(|| Trap::TableOutOfBounds)?
-                .iter()
-                .map(|x| unsafe {
-                    let raw = const_evaluator
-                        .eval(&mut store, &mut const_context, x)
-                        .expect("const expr should be valid");
-                    let mut store = AutoAssertNoGc::new(&mut store);
-                    Val::_from_raw(&mut store, raw, elem_ty)
-                })
-                .collect::<Vec<_>>()
-        }
-    };
-
-    // Copy the values into the array.
-    for (i, val) in vals.into_iter().enumerate() {
-        let i = u32::try_from(i).unwrap();
-        let j = dst.checked_add(i).unwrap();
-        array._set(&mut store, j, val)?;
-    }
-
-    Ok(())
-}
-
-// TODO: Specialize this libcall for only non-GC array elements, so we never
-// have to do GC barriers and their associated indirect calls through the `dyn
-// GcHeap`. Instead, implement those copies inline in Wasm code. Then, use bulk
-// `memcpy`-style APIs to do the actual copies here.
-#[cfg(feature = "gc")]
-unsafe fn array_copy(
-    store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
-    dst_array: u32,
-    dst: u32,
-    src_array: u32,
-    src: u32,
-    len: u32,
-) -> Result<()> {
-    use crate::{ArrayRef, OpaqueRootScope, store::AutoAssertNoGc};
-
-    log::trace!(
-        "array.copy(dst_array={dst_array:#x}, dst_index={dst}, src_array={src_array:#x}, src_index={src}, len={len})",
-    );
-
-    let mut store = OpaqueRootScope::new(store.store_opaque_mut());
-    let mut store = AutoAssertNoGc::new(&mut store);
-
-    // Convert the raw GC refs into `Rooted<ArrayRef>`s.
-    let dst_array = VMGcRef::from_raw_u32(dst_array).ok_or_else(|| Trap::NullReference)?;
-    let dst_array = store.unwrap_gc_store_mut().clone_gc_ref(&dst_array);
-    let dst_array = ArrayRef::from_cloned_gc_ref(&mut store, dst_array);
-    let src_array = VMGcRef::from_raw_u32(src_array).ok_or_else(|| Trap::NullReference)?;
-    let src_array = store.unwrap_gc_store_mut().clone_gc_ref(&src_array);
-    let src_array = ArrayRef::from_cloned_gc_ref(&mut store, src_array);
-
-    // Bounds check the destination array's elements.
-    let dst_array_len = dst_array._len(&store)?;
-    if dst.checked_add(len).ok_or_else(|| Trap::ArrayOutOfBounds)? > dst_array_len {
-        return Err(Trap::ArrayOutOfBounds.into());
-    }
-
-    // Bounds check the source array's elements.
-    let src_array_len = src_array._len(&store)?;
-    if src.checked_add(len).ok_or_else(|| Trap::ArrayOutOfBounds)? > src_array_len {
-        return Err(Trap::ArrayOutOfBounds.into());
-    }
-
-    let mut store = AutoAssertNoGc::new(&mut store);
-    // If `src_array` and `dst_array` are the same array, then we are
-    // potentially doing an overlapping copy, so make sure to copy elements in
-    // the order that doesn't clobber the source elements before they are
-    // copied. If they are different arrays, the order doesn't matter, but we
-    // simply don't bother checking.
-    if src > dst {
-        for i in 0..len {
-            let src_elem = src_array._get(&mut store, src + i)?;
-            let dst_i = dst + i;
-            dst_array._set(&mut store, dst_i, src_elem)?;
-        }
-    } else {
-        for i in (0..len).rev() {
-            let src_elem = src_array._get(&mut store, src + i)?;
-            let dst_i = dst + i;
-            dst_array._set(&mut store, dst_i, src_elem)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "gc")]
-unsafe fn is_subtype(
-    store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
+    _instance: InstanceId,
     actual_engine_type: u32,
     expected_engine_type: u32,
 ) -> u32 {
@@ -1067,24 +614,24 @@ unsafe fn is_subtype(
 
     let actual = VMSharedTypeIndex::from_u32(actual_engine_type);
     let expected = VMSharedTypeIndex::from_u32(expected_engine_type);
-
-    let is_subtype: bool = store.engine().signatures().is_subtype(actual, expected);
+    let is_subtype = store.is_subtype_cached(actual, expected);
 
     log::trace!("is_subtype(actual={actual:?}, expected={expected:?}) -> {is_subtype}",);
-    is_subtype as u32
+    u32::from(is_subtype)
 }
 
 // Implementation of `memory.atomic.notify` for locally defined memories.
 #[cfg(feature = "threads")]
 fn memory_atomic_notify(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    store: &mut dyn VMStore,
+    instance: InstanceId,
     memory_index: u32,
     addr_index: u64,
     count: u32,
 ) -> Result<u32, Trap> {
     let memory = DefinedMemoryIndex::from_u32(memory_index);
-    instance
+    store
+        .instance_mut(instance)
         .get_defined_memory_mut(memory)
         .atomic_notify(addr_index, count)
 }
@@ -1092,8 +639,8 @@ fn memory_atomic_notify(
 // Implementation of `memory.atomic.wait32` for locally defined memories.
 #[cfg(feature = "threads")]
 fn memory_atomic_wait32(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    store: &mut dyn VMStore,
+    instance: InstanceId,
     memory_index: u32,
     addr_index: u64,
     expected: u32,
@@ -1101,7 +648,8 @@ fn memory_atomic_wait32(
 ) -> Result<u32, Trap> {
     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
     let memory = DefinedMemoryIndex::from_u32(memory_index);
-    Ok(instance
+    Ok(store
+        .instance_mut(instance)
         .get_defined_memory_mut(memory)
         .atomic_wait32(addr_index, expected, timeout)? as u32)
 }
@@ -1109,8 +657,8 @@ fn memory_atomic_wait32(
 // Implementation of `memory.atomic.wait64` for locally defined memories.
 #[cfg(feature = "threads")]
 fn memory_atomic_wait64(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    store: &mut dyn VMStore,
+    instance: InstanceId,
     memory_index: u32,
     addr_index: u64,
     expected: u64,
@@ -1118,20 +666,77 @@ fn memory_atomic_wait64(
 ) -> Result<u32, Trap> {
     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
     let memory = DefinedMemoryIndex::from_u32(memory_index);
-    Ok(instance
+    Ok(store
+        .instance_mut(instance)
         .get_defined_memory_mut(memory)
         .atomic_wait64(addr_index, expected, timeout)? as u32)
 }
 
 // Hook for when an instance runs out of fuel.
-fn out_of_gas(store: &mut dyn VMStore, _instance: Pin<&mut Instance>) -> Result<()> {
-    store.out_of_gas()
+fn out_of_gas(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
+    block_on!(store, async |store, _| {
+        if !store.refuel() {
+            return Err(Trap::OutOfFuel.into());
+        }
+        #[cfg(feature = "async")]
+        if store.fuel_yield_interval.is_some() {
+            store.yield_now().await;
+        }
+        Ok(())
+    })?
 }
 
 // Hook for when an instance observes that the epoch has changed.
 #[cfg(target_has_atomic = "64")]
-fn new_epoch(store: &mut dyn VMStore, _instance: Pin<&mut Instance>) -> Result<NextEpoch> {
-    store.new_epoch().map(NextEpoch)
+fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch> {
+    use crate::UpdateDeadline;
+
+    #[cfg(feature = "debug")]
+    {
+        store.block_on_debug_handler(crate::DebugEvent::EpochYield)?;
+    }
+
+    let update_deadline = store.new_epoch_updated_deadline()?;
+    block_on!(store, async move |store, asyncness| {
+        #[cfg(not(feature = "async"))]
+        let _ = asyncness;
+
+        let delta = match update_deadline {
+            UpdateDeadline::Interrupt => return Err(Trap::Interrupt.into()),
+            UpdateDeadline::Continue(delta) => delta,
+
+            // Note that custom errors are used here to avoid tripping up on the
+            // `block_on!` message that otherwise assumes
+            // async-configuration-after-the-fact.
+            #[cfg(feature = "async")]
+            UpdateDeadline::Yield(delta) => {
+                if asyncness != Asyncness::Yes {
+                    bail!(
+                        "cannot use `UpdateDeadline::Yield` without using \
+                         an async wasm entrypoint",
+                    );
+                }
+                store.yield_now().await;
+                delta
+            }
+            #[cfg(feature = "async")]
+            UpdateDeadline::YieldCustom(delta, future) => {
+                if asyncness != Asyncness::Yes {
+                    bail!(
+                        "cannot use `UpdateDeadline::YieldCustom` without using \
+                         an async wasm entrypoint",
+                    );
+                }
+                future.await;
+                delta
+            }
+        };
+
+        // Set a new deadline and return the new epoch deadline so
+        // the Wasm code doesn't have to reload it.
+        store.set_epoch_deadline(delta);
+        Ok(NextEpoch(store.get_epoch_deadline()))
+    })?
 }
 
 struct NextEpoch(u64);
@@ -1146,12 +751,8 @@ unsafe impl HostResultHasUnwindSentinel for NextEpoch {
 
 // Hook for validating malloc using wmemcheck_state.
 #[cfg(feature = "wmemcheck")]
-unsafe fn check_malloc(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    addr: u32,
-    len: u32,
-) -> Result<()> {
+fn check_malloc(store: &mut dyn VMStore, instance: InstanceId, addr: u32, len: u32) -> Result<()> {
+    let instance = store.instance_mut(instance);
     if let Some(wmemcheck_state) = instance.wmemcheck_state_mut() {
         let result = wmemcheck_state.malloc(addr as usize, len as usize);
         wmemcheck_state.memcheck_on();
@@ -1173,11 +774,8 @@ unsafe fn check_malloc(
 
 // Hook for validating free using wmemcheck_state.
 #[cfg(feature = "wmemcheck")]
-unsafe fn check_free(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
-    addr: u32,
-) -> Result<()> {
+fn check_free(store: &mut dyn VMStore, instance: InstanceId, addr: u32) -> Result<()> {
+    let instance = store.instance_mut(instance);
     if let Some(wmemcheck_state) = instance.wmemcheck_state_mut() {
         let result = wmemcheck_state.free(addr as usize);
         wmemcheck_state.memcheck_on();
@@ -1197,12 +795,13 @@ unsafe fn check_free(
 // Hook for validating load using wmemcheck_state.
 #[cfg(feature = "wmemcheck")]
 fn check_load(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    store: &mut dyn VMStore,
+    instance: InstanceId,
     num_bytes: u32,
     addr: u32,
     offset: u32,
 ) -> Result<()> {
+    let instance = store.instance_mut(instance);
     if let Some(wmemcheck_state) = instance.wmemcheck_state_mut() {
         let result = wmemcheck_state.read(addr as usize + offset as usize, num_bytes as usize);
         match result {
@@ -1224,12 +823,13 @@ fn check_load(
 // Hook for validating store using wmemcheck_state.
 #[cfg(feature = "wmemcheck")]
 fn check_store(
-    _store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    store: &mut dyn VMStore,
+    instance: InstanceId,
     num_bytes: u32,
     addr: u32,
     offset: u32,
 ) -> Result<()> {
+    let instance = store.instance_mut(instance);
     if let Some(wmemcheck_state) = instance.wmemcheck_state_mut() {
         let result = wmemcheck_state.write(addr as usize + offset as usize, num_bytes as usize);
         match result {
@@ -1250,7 +850,8 @@ fn check_store(
 
 // Hook for turning wmemcheck load/store validation off when entering a malloc function.
 #[cfg(feature = "wmemcheck")]
-fn malloc_start(_store: &mut dyn VMStore, instance: Pin<&mut Instance>) {
+fn malloc_start(store: &mut dyn VMStore, instance: InstanceId) {
+    let instance = store.instance_mut(instance);
     if let Some(wmemcheck_state) = instance.wmemcheck_state_mut() {
         wmemcheck_state.memcheck_off();
     }
@@ -1258,7 +859,8 @@ fn malloc_start(_store: &mut dyn VMStore, instance: Pin<&mut Instance>) {
 
 // Hook for turning wmemcheck load/store validation off when entering a free function.
 #[cfg(feature = "wmemcheck")]
-fn free_start(_store: &mut dyn VMStore, instance: Pin<&mut Instance>) {
+fn free_start(store: &mut dyn VMStore, instance: InstanceId) {
+    let instance = store.instance_mut(instance);
     if let Some(wmemcheck_state) = instance.wmemcheck_state_mut() {
         wmemcheck_state.memcheck_off();
     }
@@ -1266,7 +868,7 @@ fn free_start(_store: &mut dyn VMStore, instance: Pin<&mut Instance>) {
 
 // Hook for tracking wasm stack updates using wmemcheck_state.
 #[cfg(feature = "wmemcheck")]
-fn update_stack_pointer(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, _value: u32) {
+fn update_stack_pointer(_store: &mut dyn VMStore, _instance: InstanceId, _value: u32) {
     // TODO: stack-tracing has yet to be finalized. All memory below
     // the address of the top of the stack is marked as valid for
     // loads and stores.
@@ -1277,7 +879,8 @@ fn update_stack_pointer(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>,
 
 // Hook updating wmemcheck_state memory state vector every time memory.grow is called.
 #[cfg(feature = "wmemcheck")]
-fn update_mem_size(_store: &mut dyn VMStore, instance: Pin<&mut Instance>, num_pages: u32) {
+fn update_mem_size(store: &mut dyn VMStore, instance: InstanceId, num_pages: u32) {
+    let instance = store.instance_mut(instance);
     if let Some(wmemcheck_state) = instance.wmemcheck_state_mut() {
         const KIB: usize = 1024;
         let num_bytes = num_pages as usize * 64 * KIB;
@@ -1285,47 +888,42 @@ fn update_mem_size(_store: &mut dyn VMStore, instance: Pin<&mut Instance>, num_p
     }
 }
 
-fn floor_f32(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f32) -> f32 {
-    wasmtime_math::WasmFloat::wasm_floor(val)
+fn floor_f32(_store: &mut dyn VMStore, _instance: InstanceId, val: f32) -> f32 {
+    val.wasm_floor()
 }
 
-fn floor_f64(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f64) -> f64 {
-    wasmtime_math::WasmFloat::wasm_floor(val)
+fn floor_f64(_store: &mut dyn VMStore, _instance: InstanceId, val: f64) -> f64 {
+    val.wasm_floor()
 }
 
-fn ceil_f32(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f32) -> f32 {
-    wasmtime_math::WasmFloat::wasm_ceil(val)
+fn ceil_f32(_store: &mut dyn VMStore, _instance: InstanceId, val: f32) -> f32 {
+    val.wasm_ceil()
 }
 
-fn ceil_f64(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f64) -> f64 {
-    wasmtime_math::WasmFloat::wasm_ceil(val)
+fn ceil_f64(_store: &mut dyn VMStore, _instance: InstanceId, val: f64) -> f64 {
+    val.wasm_ceil()
 }
 
-fn trunc_f32(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f32) -> f32 {
-    wasmtime_math::WasmFloat::wasm_trunc(val)
+fn trunc_f32(_store: &mut dyn VMStore, _instance: InstanceId, val: f32) -> f32 {
+    val.wasm_trunc()
 }
 
-fn trunc_f64(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f64) -> f64 {
-    wasmtime_math::WasmFloat::wasm_trunc(val)
+fn trunc_f64(_store: &mut dyn VMStore, _instance: InstanceId, val: f64) -> f64 {
+    val.wasm_trunc()
 }
 
-fn nearest_f32(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f32) -> f32 {
-    wasmtime_math::WasmFloat::wasm_nearest(val)
+fn nearest_f32(_store: &mut dyn VMStore, _instance: InstanceId, val: f32) -> f32 {
+    val.wasm_nearest()
 }
 
-fn nearest_f64(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>, val: f64) -> f64 {
-    wasmtime_math::WasmFloat::wasm_nearest(val)
+fn nearest_f64(_store: &mut dyn VMStore, _instance: InstanceId, val: f64) -> f64 {
+    val.wasm_nearest()
 }
 
 // This intrinsic is only used on x86_64 platforms as an implementation of
 // the `i8x16.swizzle` instruction when `pshufb` in SSSE3 is not available.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
-fn i8x16_swizzle(
-    _store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
-    a: i8x16,
-    b: i8x16,
-) -> i8x16 {
+fn i8x16_swizzle(_store: &mut dyn VMStore, _instance: InstanceId, a: i8x16, b: i8x16) -> i8x16 {
     union U {
         reg: i8x16,
         mem: [u8; 16],
@@ -1367,12 +965,7 @@ fn i8x16_swizzle(
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
-fn i8x16_swizzle(
-    _store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
-    _a: i8x16,
-    _b: i8x16,
-) -> i8x16 {
+fn i8x16_swizzle(_store: &mut dyn VMStore, _instance: InstanceId, _a: i8x16, _b: i8x16) -> i8x16 {
     unreachable!()
 }
 
@@ -1381,7 +974,7 @@ fn i8x16_swizzle(
 #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
 fn i8x16_shuffle(
     _store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
+    _instance: InstanceId,
     a: i8x16,
     b: i8x16,
     c: i8x16,
@@ -1435,7 +1028,7 @@ fn i8x16_shuffle(
 #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
 fn i8x16_shuffle(
     _store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
+    _instance: InstanceId,
     _a: i8x16,
     _b: i8x16,
     _c: i8x16,
@@ -1445,7 +1038,7 @@ fn i8x16_shuffle(
 
 fn fma_f32x4(
     _store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
+    _instance: InstanceId,
     x: f32x4,
     y: f32x4,
     z: f32x4,
@@ -1462,10 +1055,10 @@ fn fma_f32x4(
 
         U {
             mem: [
-                wasmtime_math::WasmFloat::wasm_mul_add(x[0], y[0], z[0]),
-                wasmtime_math::WasmFloat::wasm_mul_add(x[1], y[1], z[1]),
-                wasmtime_math::WasmFloat::wasm_mul_add(x[2], y[2], z[2]),
-                wasmtime_math::WasmFloat::wasm_mul_add(x[3], y[3], z[3]),
+                x[0].wasm_mul_add(y[0], z[0]),
+                x[1].wasm_mul_add(y[1], z[1]),
+                x[2].wasm_mul_add(y[2], z[2]),
+                x[3].wasm_mul_add(y[3], z[3]),
             ],
         }
         .reg
@@ -1474,7 +1067,7 @@ fn fma_f32x4(
 
 fn fma_f64x2(
     _store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
+    _instance: InstanceId,
     x: f64x2,
     y: f64x2,
     z: f64x2,
@@ -1490,10 +1083,7 @@ fn fma_f64x2(
         let z = U { reg: z }.mem;
 
         U {
-            mem: [
-                wasmtime_math::WasmFloat::wasm_mul_add(x[0], y[0], z[0]),
-                wasmtime_math::WasmFloat::wasm_mul_add(x[1], y[1], z[1]),
-            ],
+            mem: [x[0].wasm_mul_add(y[0], z[0]), x[1].wasm_mul_add(y[1], z[1])],
         }
         .reg
     }
@@ -1504,29 +1094,19 @@ fn fma_f64x2(
 /// The `Infallible` "ok" type here means that this never returns success, it
 /// only ever returns an error, and this hooks into the machinery to handle
 /// `Result` values to record such trap information.
-fn trap(
-    _store: &mut dyn VMStore,
-    _instance: Pin<&mut Instance>,
-    code: u8,
-) -> Result<Infallible, TrapReason> {
-    Err(TrapReason::Wasm(
-        wasmtime_environ::Trap::from_u8(code).unwrap(),
-    ))
+fn trap(_store: &mut dyn VMStore, _instance: InstanceId, code: u8) -> Result<Infallible> {
+    match CompiledTrap::from_u8(code).unwrap() {
+        CompiledTrap::Normal(trap) => Err(trap.into()),
+        CompiledTrap::InternalAssert => bail_bug!("internal assert hit in wasm"),
+        CompiledTrap::GcHeapCorrupt => bail_bug!("GC heap corruption detected"),
+    }
 }
 
-fn raise(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>) {
+fn raise(store: &mut dyn VMStore, _instance: InstanceId) {
     // SAFETY: this is only called from compiled wasm so we know that wasm has
     // already been entered. It's a dynamic safety precondition that the trap
     // information has already been arranged to be present.
-    #[cfg(has_host_compiler_backend)]
-    unsafe {
-        crate::runtime::vm::traphandlers::raise_preexisting_trap()
-    }
-
-    // When Cranelift isn't in use then this is an unused libcall for Pulley, so
-    // just insert a stub to catch bugs if it's accidentally called.
-    #[cfg(not(has_host_compiler_backend))]
-    unreachable!()
+    unsafe { crate::runtime::vm::traphandlers::raise_preexisting_trap(store) }
 }
 
 // Builtins for continuations. These are thin wrappers around the
@@ -1534,12 +1114,33 @@ fn raise(_store: &mut dyn VMStore, _instance: Pin<&mut Instance>) {
 #[cfg(feature = "stack-switching")]
 fn cont_new(
     store: &mut dyn VMStore,
-    instance: Pin<&mut Instance>,
+    instance: InstanceId,
     func: *mut u8,
     param_count: u32,
     result_count: u32,
-) -> Result<Option<AllocationSize>, TrapReason> {
+) -> Result<Option<AllocationSize>> {
     let ans =
         crate::vm::stack_switching::cont_new(store, instance, func, param_count, result_count)?;
     Ok(Some(AllocationSize(ans.cast::<u8>() as usize)))
+}
+
+#[cfg(feature = "gc")]
+fn get_instance_id(_store: &mut dyn VMStore, instance: InstanceId) -> u32 {
+    instance.as_u32()
+}
+
+#[cfg(feature = "gc")]
+fn throw_ref(store: &mut dyn VMStore, _instance: InstanceId, exnref: u32) -> Result<()> {
+    let exnref = VMGcRef::from_raw_u32(exnref).ok_or_else(|| Trap::NullReference)?;
+    Err(store.set_pending_exception(&exnref))
+}
+
+fn breakpoint(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
+    #[cfg(feature = "debug")]
+    {
+        store.block_on_debug_handler(crate::DebugEvent::Breakpoint)?;
+    }
+    // Avoid unused-argument warning in no-debugger builds.
+    let _ = store;
+    Ok(())
 }

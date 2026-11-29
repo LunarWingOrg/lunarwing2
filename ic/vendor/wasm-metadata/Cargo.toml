@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.76.0"
+edition = "2024"
+rust-version = "1.85.0"
 name = "wasm-metadata"
-version = "0.227.1"
+version = "0.254.2"
 build = false
 autolib = false
 autobins = false
@@ -24,6 +24,24 @@ description = "Read and manipulate WebAssembly metadata"
 readme = "README.md"
 license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
 repository = "https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasm-metadata"
+
+[features]
+default = [
+    "oci",
+    "serde",
+]
+oci = [
+    "dep:auditable-serde",
+    "dep:flate2",
+    "dep:url",
+    "dep:spdx",
+    "dep:serde_json",
+    "serde",
+]
+serde = [
+    "dep:serde_derive",
+    "dep:serde",
+]
 
 [lib]
 name = "wasm_metadata"
@@ -39,9 +57,11 @@ path = "tests/module.rs"
 
 [dependencies.anyhow]
 version = "1.0.58"
+default-features = false
 
 [dependencies.auditable-serde]
-version = "0.8.0"
+version = "0.9.0"
+optional = true
 
 [dependencies.clap]
 version = "4.0.0"
@@ -50,31 +70,40 @@ optional = true
 
 [dependencies.flate2]
 version = "1.1.0"
+optional = true
 
 [dependencies.indexmap]
-version = "2.7.0"
-features = ["serde"]
+version = "2.14.0"
+features = [
+    "std",
+    "serde",
+]
 default-features = false
 
 [dependencies.serde]
 version = "1.0.166"
 features = ["alloc"]
+optional = true
 default-features = false
 
 [dependencies.serde_derive]
 version = "1.0.166"
+optional = true
 
 [dependencies.serde_json]
 version = "1"
+optional = true
 
 [dependencies.spdx]
-version = "0.10.1"
+version = "0.13.4"
+optional = true
 
 [dependencies.url]
 version = "2.0.0"
+optional = true
 
 [dependencies.wasm-encoder]
-version = "0.227.1"
+version = "0.254.2"
 features = [
     "std",
     "component-model",
@@ -82,7 +111,7 @@ features = [
 default-features = false
 
 [dependencies.wasmparser]
-version = "0.227.1"
+version = "0.254.2"
 features = [
     "simd",
     "std",
@@ -95,6 +124,10 @@ default-features = false
 clone_on_copy = "warn"
 manual_strip = "warn"
 map_clone = "warn"
+uninlined_format_args = "warn"
+unnecessary_cast = "warn"
+unnecessary_fallible_conversions = "warn"
+unnecessary_mut_passed = "warn"
 unnecessary_to_owned = "warn"
 
 [lints.clippy.all]
@@ -102,4 +135,25 @@ level = "allow"
 priority = -1
 
 [lints.rust]
+deprecated-safe-2024 = "warn"
+keyword_idents_2024 = "warn"
+missing-unsafe-on-extern = "warn"
+rust-2024-guarded-string-incompatible-syntax = "warn"
+rust-2024-incompatible-pat = "warn"
+rust-2024-prelude-collisions = "warn"
+unsafe-attr-outside-unsafe = "warn"
+unsafe-op-in-unsafe-fn = "warn"
 unsafe_code = "deny"
+unstable_features = "warn"
+unused-lifetimes = "warn"
+unused-macro-rules = "warn"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = [
+    "cfg(fuzzing)",
+    "cfg(debug_check_try_op)",
+]

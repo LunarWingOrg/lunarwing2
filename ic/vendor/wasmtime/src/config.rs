@@ -1,12 +1,16 @@
+use crate::Engine;
 use crate::prelude::*;
 use alloc::sync::Arc;
 use bitflags::Flags;
 use core::fmt;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::str::FromStr;
-#[cfg(any(feature = "cache", feature = "cranelift", feature = "winch"))]
+#[cfg(any(feature = "cranelift", feature = "winch"))]
 use std::path::Path;
-use wasmparser::WasmFeatures;
-use wasmtime_environ::{ConfigTunables, TripleExt, Tunables};
+pub use wasmparser::WasmFeatures;
+#[cfg(any(feature = "cranelift", feature = "winch"))]
+use wasmtime_environ::FlagValue;
+use wasmtime_environ::{ConfigTunables, OperatorCost, OperatorCostStrategy, TripleExt, Tunables};
 
 #[cfg(feature = "runtime")]
 use crate::memory::MemoryCreator;
@@ -30,6 +34,9 @@ pub use crate::runtime::code_memory::CustomCodeMemory;
 pub use wasmtime_cache::{Cache, CacheConfig};
 #[cfg(all(feature = "incremental-cache", feature = "cranelift"))]
 pub use wasmtime_environ::CacheStore;
+pub use wasmtime_environ::Inlining;
+
+pub(crate) const DEFAULT_WASM_BACKTRACE_MAX_FRAMES: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 
 /// Represents the module instance allocation strategy to use.
 #[derive(Clone)]
@@ -47,6 +54,12 @@ pub enum InstanceAllocationStrategy {
     /// A pool of resources is created in advance and module instantiation reuses resources
     /// from the pool. Resources are returned to the pool when the `Store` referencing the instance
     /// is dropped.
+    ///
+    /// When GC is enabled, the pooling allocator requires that the GC heap
+    /// configuration matches the linear memory configuration (i.e.,
+    /// `gc_heap_reservation` must equal `memory_reservation`, etc.). By
+    /// default, if no `gc_heap_*` tunables are explicitly configured, they
+    /// automatically inherit the `memory_*` values.
     #[cfg(feature = "pooling-allocator")]
     Pooling(PoolingAllocationConfig),
 }
@@ -99,14 +112,39 @@ impl core::hash::Hash for ModuleVersionStrategy {
     }
 }
 
-/// Global configuration options used to create an [`Engine`](crate::Engine)
+impl ModuleVersionStrategy {
+    /// Get the string-encoding version of the module.
+    pub fn as_str(&self) -> &str {
+        match &self {
+            Self::WasmtimeVersion => env!("CARGO_PKG_VERSION_MAJOR"),
+            Self::Custom(c) => c,
+            Self::None => "",
+        }
+    }
+}
+
+/// Configuration for record/replay
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum RRConfig {
+    #[cfg(feature = "rr")]
+    /// Recording on store is enabled
+    Recording,
+    #[cfg(feature = "rr")]
+    /// Replaying on store is enabled
+    Replaying,
+    /// No record/replay is enabled
+    None,
+}
+
+/// Global configuration options used to create an [`Engine`]
 /// and customize its behavior.
 ///
 /// This structure exposed a builder-like interface and is primarily consumed by
-/// [`Engine::new()`](crate::Engine::new).
+/// [`Engine::new()`].
 ///
 /// The validation of `Config` is deferred until the engine is being built, thus
-/// a problematic config may cause `Engine::new` to fail.
+/// a problematic config may cause [`Engine::new`] to fail.
 ///
 /// # Defaults
 ///
@@ -120,7 +158,7 @@ impl core::hash::Hash for ModuleVersionStrategy {
 #[derive(Clone)]
 pub struct Config {
     #[cfg(any(feature = "cranelift", feature = "winch"))]
-    compiler_config: CompilerConfig,
+    compiler_config: Option<CompilerConfig>,
     target: Option<target_lexicon::Triple>,
     #[cfg(feature = "gc")]
     collector: Collector,
@@ -144,16 +182,13 @@ pub struct Config {
     pub(crate) enabled_features: WasmFeatures,
     /// Same as `enabled_features`, but for those that are explicitly disabled.
     pub(crate) disabled_features: WasmFeatures,
-    pub(crate) wasm_backtrace: bool,
     pub(crate) wasm_backtrace_details_env_used: bool,
+    pub(crate) wasm_backtrace_max_frames: Option<NonZeroUsize>,
     pub(crate) native_unwind_info: Option<bool>,
-    #[cfg(any(feature = "async", feature = "stack-switching"))]
     pub(crate) async_stack_size: usize,
-    #[cfg(feature = "async")]
     pub(crate) async_stack_zeroing: bool,
     #[cfg(feature = "async")]
     pub(crate) stack_creator: Option<Arc<dyn RuntimeFiberStackCreator>>,
-    pub(crate) async_support: bool,
     pub(crate) module_version: ModuleVersionStrategy,
     pub(crate) parallel_compilation: bool,
     pub(crate) memory_guaranteed_dense_image_size: u64,
@@ -163,6 +198,9 @@ pub struct Config {
     pub(crate) coredump_on_trap: bool,
     pub(crate) macos_use_mach_ports: bool,
     pub(crate) detect_host_feature: Option<fn(&str) -> Option<bool>>,
+    pub(crate) x86_float_abi_ok: Option<bool>,
+    pub(crate) shared_memory: bool,
+    pub(crate) rr_config: RRConfig,
 }
 
 /// User-provided configuration for the compiler.
@@ -170,12 +208,19 @@ pub struct Config {
 #[derive(Debug, Clone)]
 struct CompilerConfig {
     strategy: Option<Strategy>,
-    settings: crate::hash_map::HashMap<String, String>,
-    flags: crate::hash_set::HashSet<String>,
+    settings: crate::hash_map::HashMap<String, (String, UserSpecified)>,
+    flags: crate::hash_map::HashMap<String, UserSpecified>,
     #[cfg(all(feature = "incremental-cache", feature = "cranelift"))]
     cache_store: Option<Arc<dyn CacheStore>>,
     clif_dir: Option<std::path::PathBuf>,
     wmemcheck: bool,
+}
+
+#[cfg(any(feature = "cranelift", feature = "winch"))]
+#[derive(Debug, Clone)]
+enum UserSpecified {
+    Yes,
+    No,
 }
 
 #[cfg(any(feature = "cranelift", feature = "winch"))]
@@ -201,12 +246,13 @@ impl CompilerConfig {
     /// value, or false if the setting was explicitly set to something
     /// else previously.
     fn ensure_setting_unset_or_given(&mut self, k: &str, v: &str) -> bool {
-        if let Some(value) = self.settings.get(k) {
+        if let Some((value, _)) = self.settings.get(k) {
             if value != v {
                 return false;
             }
         } else {
-            self.settings.insert(k.to_string(), v.to_string());
+            self.settings
+                .insert(k.to_string(), (v.to_string(), UserSpecified::No));
         }
         true
     }
@@ -226,7 +272,7 @@ impl Config {
         let mut ret = Self {
             tunables: ConfigTunables::default(),
             #[cfg(any(feature = "cranelift", feature = "winch"))]
-            compiler_config: CompilerConfig::default(),
+            compiler_config: Some(CompilerConfig::default()),
             target: None,
             #[cfg(feature = "gc")]
             collector: Collector::default(),
@@ -247,18 +293,15 @@ impl Config {
             // 1` forces this), or at least it passed when this change was
             // committed.
             max_wasm_stack: 512 * 1024,
-            wasm_backtrace: true,
             wasm_backtrace_details_env_used: false,
+            wasm_backtrace_max_frames: Some(DEFAULT_WASM_BACKTRACE_MAX_FRAMES),
             native_unwind_info: None,
             enabled_features: WasmFeatures::empty(),
             disabled_features: WasmFeatures::empty(),
-            #[cfg(any(feature = "async", feature = "stack-switching"))]
             async_stack_size: 2 << 20,
-            #[cfg(feature = "async")]
             async_stack_zeroing: false,
             #[cfg(feature = "async")]
             stack_creator: None,
-            async_support: false,
             module_version: ModuleVersionStrategy::default(),
             parallel_compilation: !cfg!(miri),
             memory_guaranteed_dense_image_size: 16 << 20,
@@ -271,37 +314,82 @@ impl Config {
             detect_host_feature: Some(detect_host_feature),
             #[cfg(not(feature = "std"))]
             detect_host_feature: None,
+            x86_float_abi_ok: None,
+            shared_memory: false,
+            rr_config: RRConfig::None,
         };
-        #[cfg(any(feature = "cranelift", feature = "winch"))]
-        {
-            ret.cranelift_debug_verifier(false);
-            ret.cranelift_opt_level(OptLevel::Speed);
+        ret.wasm_backtrace_details(WasmBacktraceDetails::Environment);
+        ret
+    }
 
-            // When running under MIRI try to optimize for compile time of wasm
-            // code itself as much as possible. Disable optimizations by
-            // default.
-            if cfg!(miri) {
-                ret.cranelift_opt_level(OptLevel::None);
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub(crate) fn has_compiler(&self) -> bool {
+        self.compiler_config.is_some()
+    }
+
+    #[track_caller]
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    fn compiler_config_mut(&mut self) -> &mut CompilerConfig {
+        self.compiler_config.as_mut().expect(
+            "cannot configure compiler settings for `Config`s \
+             created by `Config::without_compiler`",
+        )
+    }
+
+    /// Configure whether Wasm compilation is enabled.
+    ///
+    /// Disabling Wasm compilation will allow you to load and run
+    /// [pre-compiled][Engine::precompile_module] Wasm programs, but not
+    /// to compile and run new Wasm programs that have not already been
+    /// pre-compiled.
+    ///
+    /// Many compilation-related configuration methods will panic if compilation
+    /// has been disabled.
+    ///
+    /// Note that there are two ways to disable Wasm compilation:
+    ///
+    /// 1. Statically, by disabling the `"cranelift"` and `"winch"` cargo
+    ///    features when building Wasmtime. These builds of Wasmtime will have
+    ///    smaller code size, since they do not include any of the code to
+    ///    compile Wasm.
+    ///
+    /// 2. Dynamically, by passing `false` to this method at run-time when
+    ///    configuring Wasmtime. The Wasmtime binary will still include the code
+    ///    for compiling Wasm, it just won't be executed, so code size is larger
+    ///    than with the first approach.
+    ///
+    /// The static approach is better in most cases, however dynamically calling
+    /// `enable_compiler(false)` is useful whenever you create multiple
+    /// [`Engine`]s in the same process, some of which must be able to compile
+    /// Wasm and some of which should never do so. Tests are a common example of
+    /// such a situation, especially when there are multiple Rust binaries in
+    /// the same cargo workspace, and cargo's feature resolution enables the
+    /// `"cranelift"` or `"winch"` features across the whole workspace.
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub fn enable_compiler(&mut self, enable: bool) -> &mut Self {
+        match (enable, &self.compiler_config) {
+            (true, Some(_)) | (false, None) => {}
+            (true, None) => {
+                self.compiler_config = Some(CompilerConfig::default());
+            }
+            (false, Some(_)) => {
+                self.compiler_config = None;
             }
         }
-
-        ret.wasm_backtrace_details(WasmBacktraceDetails::Environment);
-
-        ret
+        self
     }
 
     /// Configures the target platform of this [`Config`].
     ///
     /// This method is used to configure the output of compilation in an
-    /// [`Engine`](crate::Engine). This can be used, for example, to
+    /// [`Engine`]. This can be used, for example, to
     /// cross-compile from one platform to another. By default, the host target
     /// triple is used meaning compiled code is suitable to run on the host.
     ///
     /// Note that the [`Module`](crate::Module) type can only be created if the
     /// target configured here matches the host. Otherwise if a cross-compile is
     /// being performed where the host doesn't match the target then
-    /// [`Engine::precompile_module`](crate::Engine::precompile_module) must be
-    /// used instead.
+    /// [`Engine::precompile_module`] must be used instead.
     ///
     /// Target-specific flags (such as CPU features) will not be inferred by
     /// default for the target when one is provided here. This means that this
@@ -315,121 +403,36 @@ impl Config {
     /// This method will error if the given target triple is not supported.
     pub fn target(&mut self, target: &str) -> Result<&mut Self> {
         self.target =
-            Some(target_lexicon::Triple::from_str(target).map_err(|e| anyhow::anyhow!(e))?);
+            Some(target_lexicon::Triple::from_str(target).map_err(|e| crate::format_err!(e))?);
 
         Ok(self)
     }
 
     /// Enables the incremental compilation cache in Cranelift, using the provided `CacheStore`
     /// backend for storage.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(all(feature = "incremental-cache", feature = "cranelift"))]
     pub fn enable_incremental_compilation(
         &mut self,
         cache_store: Arc<dyn CacheStore>,
     ) -> Result<&mut Self> {
-        self.compiler_config.cache_store = Some(cache_store);
+        self.compiler_config_mut().cache_store = Some(cache_store);
         Ok(self)
     }
 
-    /// Whether or not to enable support for asynchronous functions in Wasmtime.
-    ///
-    /// When enabled, the config can optionally define host functions with `async`.
-    /// Instances created and functions called with this `Config` *must* be called
-    /// through their asynchronous APIs, however. For example using
-    /// [`Func::call`](crate::Func::call) will panic when used with this config.
-    ///
-    /// # Asynchronous Wasm
-    ///
-    /// WebAssembly does not currently have a way to specify at the bytecode
-    /// level what is and isn't async. Host-defined functions, however, may be
-    /// defined as `async`. WebAssembly imports always appear synchronous, which
-    /// gives rise to a bit of an impedance mismatch here. To solve this
-    /// Wasmtime supports "asynchronous configs" which enables calling these
-    /// asynchronous functions in a way that looks synchronous to the executing
-    /// WebAssembly code.
-    ///
-    /// An asynchronous config must always invoke wasm code asynchronously,
-    /// meaning we'll always represent its computation as a
-    /// [`Future`](std::future::Future). The `poll` method of the futures
-    /// returned by Wasmtime will perform the actual work of calling the
-    /// WebAssembly. Wasmtime won't manage its own thread pools or similar,
-    /// that's left up to the embedder.
-    ///
-    /// To implement futures in a way that WebAssembly sees asynchronous host
-    /// functions as synchronous, all async Wasmtime futures will execute on a
-    /// separately allocated native stack from the thread otherwise executing
-    /// Wasmtime. This separate native stack can then be switched to and from.
-    /// Using this whenever an `async` host function returns a future that
-    /// resolves to `Pending` we switch away from the temporary stack back to
-    /// the main stack and propagate the `Pending` status.
-    ///
-    /// In general it's encouraged that the integration with `async` and
-    /// wasmtime is designed early on in your embedding of Wasmtime to ensure
-    /// that it's planned that WebAssembly executes in the right context of your
-    /// application.
-    ///
-    /// # Execution in `poll`
-    ///
-    /// The [`Future::poll`](std::future::Future::poll) method is the main
-    /// driving force behind Rust's futures. That method's own documentation
-    /// states "an implementation of `poll` should strive to return quickly, and
-    /// should not block". This, however, can be at odds with executing
-    /// WebAssembly code as part of the `poll` method itself. If your
-    /// WebAssembly is untrusted then this could allow the `poll` method to take
-    /// arbitrarily long in the worst case, likely blocking all other
-    /// asynchronous tasks.
-    ///
-    /// To remedy this situation you have a few possible ways to solve this:
-    ///
-    /// * The most efficient solution is to enable
-    ///   [`Config::epoch_interruption`] in conjunction with
-    ///   [`crate::Store::epoch_deadline_async_yield_and_update`]. Coupled with
-    ///   periodic calls to [`crate::Engine::increment_epoch`] this will cause
-    ///   executing WebAssembly to periodically yield back according to the
-    ///   epoch configuration settings. This enables `Future::poll` to take at
-    ///   most a certain amount of time according to epoch configuration
-    ///   settings and when increments happen. The benefit of this approach is
-    ///   that the instrumentation in compiled code is quite lightweight, but a
-    ///   downside can be that the scheduling is somewhat nondeterministic since
-    ///   increments are usually timer-based which are not always deterministic.
-    ///
-    ///   Note that to prevent infinite execution of wasm it's recommended to
-    ///   place a timeout on the entire future representing executing wasm code
-    ///   and the periodic yields with epochs should ensure that when the
-    ///   timeout is reached it's appropriately recognized.
-    ///
-    /// * Alternatively you can enable the
-    ///   [`Config::consume_fuel`](crate::Config::consume_fuel) method as well
-    ///   as [`crate::Store::fuel_async_yield_interval`] When doing so this will
-    ///   configure Wasmtime futures to yield periodically while they're
-    ///   executing WebAssembly code. After consuming the specified amount of
-    ///   fuel wasm futures will return `Poll::Pending` from their `poll`
-    ///   method, and will get automatically re-polled later. This enables the
-    ///   `Future::poll` method to take roughly a fixed amount of time since
-    ///   fuel is guaranteed to get consumed while wasm is executing. Unlike
-    ///   epoch-based preemption this is deterministic since wasm always
-    ///   consumes a fixed amount of fuel per-operation. The downside of this
-    ///   approach, however, is that the compiled code instrumentation is
-    ///   significantly more expensive than epoch checks.
-    ///
-    ///   Note that to prevent infinite execution of wasm it's recommended to
-    ///   place a timeout on the entire future representing executing wasm code
-    ///   and the periodic yields with epochs should ensure that when the
-    ///   timeout is reached it's appropriately recognized.
-    ///
-    /// In all cases special care needs to be taken when integrating
-    /// asynchronous wasm into your application. You should carefully plan where
-    /// WebAssembly will execute and what compute resources will be allotted to
-    /// it. If Wasmtime doesn't support exactly what you'd like just yet, please
-    /// feel free to open an issue!
+    #[doc(hidden)]
+    #[deprecated(note = "no longer has any effect")]
     #[cfg(feature = "async")]
-    pub fn async_support(&mut self, enable: bool) -> &mut Self {
-        self.async_support = enable;
+    pub fn async_support(&mut self, _enable: bool) -> &mut Self {
         self
     }
 
-    /// Configures whether DWARF debug information will be emitted during
-    /// compilation.
+    /// Configures whether DWARF debug information will be emitted
+    /// during compilation for a native debugger on the Wasmtime
+    /// process to consume.
     ///
     /// Note that the `debug-builtins` compile-time Cargo feature must also be
     /// enabled for native debuggers such as GDB or LLDB to be able to debug
@@ -438,36 +441,95 @@ impl Config {
     /// By default this option is `false`.
     /// **Note** Enabling this option is not compatible with the Winch compiler.
     pub fn debug_info(&mut self, enable: bool) -> &mut Self {
-        self.tunables.generate_native_debuginfo = Some(enable);
+        self.tunables.debug_native = Some(enable);
+        self
+    }
+
+    /// Whether or not symbols are located in generated compiled module
+    /// artifacts.
+    ///
+    /// Wasmtime's currently representation of compiled artifacts is an ELF
+    /// file. ELF files have symbol tables and such and this option enables
+    /// whether symbols are emitted for wasm functions. This utility can be
+    /// useful when profiling wasm modules (many profilers work with
+    /// ELF-in-memory by default without futher configuration), introspection of
+    /// a `*.cwasm` (e.g. the symbol table is what `wasmtime objdump` reads), or
+    /// just general binary analysis of the result ELF file. Large wasm modules
+    /// can have large symbol tables, however, and the symbols serve no purpose
+    /// at runtime meaning that they are pure overhead for minimal module as
+    /// well. This option can be used to disable these symbols which will reduce
+    /// the debuggability of modules but will also reduce their size.
+    ///
+    /// Note that the ELF file representation is considered an implementation
+    /// detail of Wasmtime and embedders should not rely on this format.
+    /// Wasmtime may change the format of artifacts in the future.
+    ///
+    /// This option is `true` by default.
+    ///
+    /// This option is required if [`Config::debug_info`] is enabled.
+    pub fn debug_symbols(&mut self, enable: bool) -> &mut Self {
+        self.tunables.debug_symbols = Some(enable);
+        self
+    }
+
+    /// Configures whether compiled guest code will be instrumented to
+    /// provide debugging at the Wasm VM level.
+    ///
+    /// This is required in order to enable a guest-level debugging
+    /// API that can precisely examine Wasm VM state and (eventually,
+    /// once it is complete) set breakpoints and watchpoints and step
+    /// through code.
+    ///
+    /// Without this enabled, debugging can only be done via a native
+    /// debugger operating on the compiled guest code (see
+    /// [`Config::debug_info`] and is "best-effort": we may be able to
+    /// recover some Wasm locals or operand stack values, but it is
+    /// not guaranteed, even when optimizations are disabled.
+    ///
+    /// When this is enabled, additional instrumentation is inserted
+    /// that directly tracks the Wasm VM state at every step. This has
+    /// some performance impact, but allows perfect debugging
+    /// fidelity.
+    ///
+    /// Breakpoints, watchpoints, and stepping are not yet supported,
+    /// but will be added in a future version of Wasmtime.
+    ///
+    /// This enables use of the [`crate::FrameHandle`] API which is
+    /// provided by [`crate::Caller::debug_exit_frames`] or
+    /// [`crate::Store::debug_exit_frames`].
+    ///
+    /// ***Note*** Enabling this option is not compatible with the
+    /// Winch compiler.
+    #[cfg(feature = "debug")]
+    pub fn guest_debug(&mut self, enable: bool) -> &mut Self {
+        self.tunables.debug_guest = Some(enable);
         self
     }
 
     /// Configures whether [`WasmBacktrace`] will be present in the context of
     /// errors returned from Wasmtime.
     ///
-    /// A backtrace may be collected whenever an error is returned from a host
-    /// function call through to WebAssembly or when WebAssembly itself hits a
-    /// trap condition, such as an out-of-bounds memory access. This flag
-    /// indicates, in these conditions, whether the backtrace is collected or
-    /// not.
-    ///
-    /// Currently wasm backtraces are implemented through frame pointer walking.
-    /// This means that collecting a backtrace is expected to be a fast and
-    /// relatively cheap operation. Additionally backtrace collection is
-    /// suitable in concurrent environments since one thread capturing a
-    /// backtrace won't block other threads.
-    ///
-    /// Collected backtraces are attached via [`anyhow::Error::context`] to
-    /// errors returned from host functions. The [`WasmBacktrace`] type can be
-    /// acquired via [`anyhow::Error::downcast_ref`] to inspect the backtrace.
-    /// When this option is disabled then this context is never applied to
-    /// errors coming out of wasm.
-    ///
-    /// This option is `true` by default.
+    /// This method is deprecated in favor of
+    /// [`Config::wasm_backtrace_max_frames`]. Calling `wasm_backtrace(false)`
+    /// is equivalent to `wasm_backtrace_max_frames(None)`, and
+    /// `wasm_backtrace(true)` will leave `wasm_backtrace_max_frames` unchanged
+    /// if the value is `Some` and will otherwise restore the default `Some`
+    /// value.
     ///
     /// [`WasmBacktrace`]: crate::WasmBacktrace
+    #[deprecated = "use `wasm_backtrace_max_frames` instead"]
     pub fn wasm_backtrace(&mut self, enable: bool) -> &mut Self {
-        self.wasm_backtrace = enable;
+        match (enable, self.wasm_backtrace_max_frames) {
+            (false, _) => self.wasm_backtrace_max_frames = None,
+            // Wasm backtraces were disabled; enable them with the
+            // default maximum number of frames to capture.
+            (true, None) => {
+                self.wasm_backtrace_max_frames = Some(DEFAULT_WASM_BACKTRACE_MAX_FRAMES)
+            }
+            // Wasm backtraces are already enabled; keep the existing
+            // max-frames configuration.
+            (true, Some(_)) => {}
+        }
         self
     }
 
@@ -506,6 +568,36 @@ impl Config {
         self
     }
 
+    /// Configures the maximum number of WebAssembly frames to collect in
+    /// backtraces.
+    ///
+    /// A backtrace may be collected whenever an error is returned from a host
+    /// function call through to WebAssembly or when WebAssembly itself hits a
+    /// trap condition, such as an out-of-bounds memory access. This flag
+    /// indicates, in these conditions, whether the backtrace is collected or
+    /// not and how many frames should be collected.
+    ///
+    /// Currently wasm backtraces are implemented through frame pointer walking.
+    /// This means that collecting a backtrace is expected to be a fast and
+    /// relatively cheap operation. Additionally backtrace collection is
+    /// suitable in concurrent environments since one thread capturing a
+    /// backtrace won't block other threads.
+    ///
+    /// Collected backtraces are attached via
+    /// [`Error::context`](crate::Error::context) to errors returned from host
+    /// functions. The [`WasmBacktrace`] type can be acquired via
+    /// [`Error::downcast_ref`](crate::Error::downcast_ref) to inspect the
+    /// backtrace. When this option is set to `None` then this context is never
+    /// applied to errors coming out of wasm.
+    ///
+    /// The default value is 20.
+    ///
+    /// [`WasmBacktrace`]: crate::WasmBacktrace
+    pub fn wasm_backtrace_max_frames(&mut self, limit: Option<NonZeroUsize>) -> &mut Self {
+        self.wasm_backtrace_max_frames = limit;
+        self
+    }
+
     /// Configures whether to generate native unwind information
     /// (e.g. `.eh_frame` on Linux).
     ///
@@ -513,8 +605,8 @@ impl Config {
     /// capturing mechanisms, such as the system's unwinder or the `backtrace`
     /// crate, determine how to unwind through Wasm frames. It does not affect
     /// whether Wasmtime can capture Wasm backtraces or not. The presence of
-    /// [`WasmBacktrace`] is controlled by the [`Config::wasm_backtrace`]
-    /// option.
+    /// [`WasmBacktrace`] is controlled by the
+    /// [`Config::wasm_backtrace_max_frames`] option.
     ///
     /// Native unwind information is included:
     /// - When targeting Windows, since the Windows ABI requires it.
@@ -547,11 +639,21 @@ impl Config {
     ///
     /// By default this option is `false`.
     ///
-    /// **Note** Enabling this option is not compatible with the Winch compiler.
-    ///
     /// [`Store`]: crate::Store
     pub fn consume_fuel(&mut self, enable: bool) -> &mut Self {
         self.tunables.consume_fuel = Some(enable);
+        self
+    }
+
+    /// Configures the fuel cost of each WebAssembly operator.
+    ///
+    /// In addition to each operator's flat cost, [`OperatorCost::variable`]
+    /// configures per-byte, per-element, and per-page costs for operators whose
+    /// work depends on a runtime operand.
+    ///
+    /// This is only relevant when [`Config::consume_fuel`] is enabled.
+    pub fn operator_cost(&mut self, cost: OperatorCost) -> &mut Self {
+        self.tunables.operator_cost = Some(OperatorCostStrategy::table(cost));
         self
     }
 
@@ -573,8 +675,8 @@ impl Config {
     /// Epoch-based interruption is that mechanism. There is a global
     /// "epoch", which is a counter that divides time into arbitrary
     /// periods (or epochs). This counter lives on the
-    /// [`Engine`](crate::Engine) and can be incremented by calling
-    /// [`Engine::increment_epoch`](crate::Engine::increment_epoch).
+    /// [`Engine`] and can be incremented by calling
+    /// [`Engine::increment_epoch`].
     /// Epoch-based instrumentation works by setting a "deadline
     /// epoch". The compiled code knows the deadline, and at certain
     /// points, checks the current epoch against that deadline. It
@@ -587,10 +689,6 @@ impl Config {
     /// periodic way (say, every regular timer tick by a thread or
     /// signal handler), then we can ensure that all async code will
     /// yield to the executor within a bounded time.
-    ///
-    /// The deadline check cannot be avoided by malicious wasm code. It is safe
-    /// to use epoch deadlines to limit the execution time of untrusted
-    /// code.
     ///
     /// The [`Store`](crate::Store) tracks the deadline, and controls
     /// what happens when the deadline is reached during
@@ -624,19 +722,39 @@ impl Config {
     ///
     /// Epochs (and fuel) do not assist in handling WebAssembly code blocked in
     /// a call to the host. For example if the WebAssembly function calls
-    /// `wasi:io/poll/poll` to sleep epochs will not assist in waking this up or
+    /// `wasi:io/poll.poll` to sleep epochs will not assist in waking this up or
     /// timing it out. Epochs intentionally only affect running WebAssembly code
     /// itself and it's left to the embedder to determine how best to wake up
     /// indefinitely blocking code in the host.
     ///
-    /// The typical solution for this, however, is to use
-    /// [`Config::async_support(true)`](Config::async_support) and the `async`
-    /// variant of WASI host functions. This models computation as a Rust
-    /// `Future` which means that when blocking happens the future is only
-    /// suspended and control yields back to the main event loop. This gives the
-    /// embedder the opportunity to use `tokio::time::timeout` for example on a
-    /// wasm computation and have the desired effect of cancelling a blocking
+    /// The typical solution for this, however, is to use the `async` variant of
+    /// WASI host functions. This models computation as a Rust `Future` which
+    /// means that when blocking happens the future is only suspended and
+    /// control yields back to the main event loop. This gives the embedder the
+    /// opportunity to use `tokio::time::timeout` for example on a wasm
+    /// computation and have the desired effect of cancelling a blocking
     /// operation when a timeout expires.
+    ///
+    /// ## Limitations with malicious guests
+    ///
+    /// Epochs are designed to handle malicious WebAssembly guests -- the
+    /// deadline check cannot be avoided by WebAssembly code. It is safe to use
+    /// epoch deadlines to limit the execution time of untrusted code.
+    ///
+    /// Note, though, that a current limitation to this is that
+    /// bulk-data-transfer instructions, such as `memory.copy`, only check the
+    /// epoch once at the start of the operation. These operations can take a
+    /// variable amount of time to complete based on how many bytes are being
+    /// copied. This means that the maximal time slice a guest might take is
+    /// the maximum of the epoch interval and the largest
+    /// memory-copy-style-instruction executed. The size of a copy is bounded
+    /// on the size of linear memory or GC heap size. In the limit, however, a
+    /// guest using a 64-bit linear memory with a 128GiB size could issue a
+    /// 128GiB `memory.copy` which would have no preemption within the
+    /// instruction itself. Hosts which need strict time limits for guests right
+    /// now are recommended to ensure that the store's allocated heap size
+    /// (linear memory + GC heap) are bounded with a
+    /// [`ResourceLimiter`](crate::ResourceLimiter).
     ///
     /// ## When to use fuel vs. epochs
     ///
@@ -659,7 +777,6 @@ impl Config {
     ///
     /// # See Also
     ///
-    /// - [`Engine::increment_epoch`](crate::Engine::increment_epoch)
     /// - [`Store::set_epoch_deadline`](crate::Store::set_epoch_deadline)
     /// - [`Store::epoch_deadline_trap`](crate::Store::epoch_deadline_trap)
     /// - [`Store::epoch_deadline_callback`](crate::Store::epoch_deadline_callback)
@@ -667,6 +784,24 @@ impl Config {
     pub fn epoch_interruption(&mut self, enable: bool) -> &mut Self {
         self.tunables.epoch_interruption = Some(enable);
         self
+    }
+
+    /// XXX: For internal fuzzing and debugging use only!
+    #[doc(hidden)]
+    pub fn gc_zeal_alloc_counter(&mut self, counter: Option<NonZeroU32>) -> Result<&mut Self> {
+        #[cfg(not(gc_zeal))]
+        {
+            let _ = counter;
+            bail!(
+                "cannot set `gc_zeal_alloc_counter` because Wasmtime was not built with `cfg(gc_zeal)`"
+            );
+        }
+
+        #[cfg(gc_zeal)]
+        {
+            self.tunables.gc_zeal_alloc_counter = Some(counter);
+            Ok(self)
+        }
     }
 
     /// Configures the maximum amount of stack space available for
@@ -713,7 +848,7 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// The `Engine::new` method will fail if the `size` specified here is
+    /// The [`Engine::new`] method will fail if the `size` specified here is
     /// either 0 or larger than the [`Config::async_stack_size`] configuration.
     pub fn max_wasm_stack(&mut self, size: usize) -> &mut Self {
         self.max_wasm_stack = size;
@@ -734,9 +869,8 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// The `Engine::new` method will fail if the value for this option is
+    /// The [`Engine::new`] method will fail if the value for this option is
     /// smaller than the [`Config::max_wasm_stack`] option.
-    #[cfg(any(feature = "async", feature = "stack-switching"))]
     pub fn async_stack_size(&mut self, size: usize) -> &mut Self {
         self.async_stack_size = size;
         self
@@ -745,8 +879,7 @@ impl Config {
     /// Configures whether or not stacks used for async futures are zeroed
     /// before (re)use.
     ///
-    /// When the [`async_support`](Config::async_support) method is enabled for
-    /// Wasmtime and the [`call_async`] variant of calling WebAssembly is used
+    /// When the [`call_async`] variant of calling WebAssembly is used
     /// then Wasmtime will create a separate runtime execution stack for each
     /// future produced by [`call_async`]. By default upon allocation, depending
     /// on the platform, these stacks might be filled with uninitialized
@@ -770,13 +903,24 @@ impl Config {
     /// This option defaults to `false`.
     ///
     /// [`call_async`]: crate::TypedFunc::call_async
-    #[cfg(feature = "async")]
     pub fn async_stack_zeroing(&mut self, enable: bool) -> &mut Self {
         self.async_stack_zeroing = enable;
         self
     }
 
-    fn wasm_feature(&mut self, flag: WasmFeatures, enable: bool) -> &mut Self {
+    /// Explicitly enables (and un-disables) a given set of [`WasmFeatures`].
+    ///
+    /// Note: this is a low-level method that does not necessarily imply that
+    /// wasmtime _supports_ a feature. It should only be used to _disable_
+    /// features that callers want to be rejected by the parser or _enable_
+    /// features callers are certain that the current configuration of wasmtime
+    /// supports.
+    ///
+    /// Feature validation is deferred until an engine is being built, thus by
+    /// enabling features here a caller may cause
+    /// [`Engine::new`] to fail later, if the feature
+    /// configuration isn't supported.
+    pub fn wasm_features(&mut self, flag: WasmFeatures, enable: bool) -> &mut Self {
         self.enabled_features.set(flag, enable);
         self.disabled_features.set(flag, !enable);
         self
@@ -794,7 +938,21 @@ impl Config {
     ///
     /// [WebAssembly tail calls proposal]: https://github.com/WebAssembly/tail-call
     pub fn wasm_tail_call(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::TAIL_CALL, enable);
+        self.wasm_features(WasmFeatures::TAIL_CALL, enable);
+        self
+    }
+
+    /// Configures whether the WebAssembly [branch-hinting] proposal is enabled.
+    ///
+    /// When enabled, the `metadata.code.branch_hint` custom section is parsed
+    /// and used to lay out cold code paths during compilation. The hints are
+    /// advisory and never affect execution semantics.
+    ///
+    /// This is `false` by default until the proposal has been fuzzed.
+    ///
+    /// [branch-hinting]: https://github.com/WebAssembly/branch-hinting
+    pub fn wasm_branch_hinting(&mut self, enable: bool) -> &mut Self {
+        self.tunables.branch_hinting = Some(enable);
         self
     }
 
@@ -819,7 +977,7 @@ impl Config {
     ///
     /// [WebAssembly custom-page-sizes proposal]: https://github.com/WebAssembly/custom-page-sizes
     pub fn wasm_custom_page_sizes(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::CUSTOM_PAGE_SIZES, enable);
+        self.wasm_features(WasmFeatures::CUSTOM_PAGE_SIZES, enable);
         self
     }
 
@@ -844,7 +1002,7 @@ impl Config {
     /// [wasi-threads]: https://github.com/webassembly/wasi-threads
     #[cfg(feature = "threads")]
     pub fn wasm_threads(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::THREADS, enable);
+        self.wasm_features(WasmFeatures::THREADS, enable);
         self
     }
 
@@ -859,7 +1017,7 @@ impl Config {
     /// [shared-everything-threads]:
     ///     https://github.com/webassembly/shared-everything-threads
     pub fn wasm_shared_everything_threads(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::SHARED_EVERYTHING_THREADS, enable);
+        self.wasm_features(WasmFeatures::SHARED_EVERYTHING_THREADS, enable);
         self
     }
 
@@ -876,12 +1034,12 @@ impl Config {
     /// # Errors
     ///
     /// The validation of this feature are deferred until the engine is being built,
-    /// and thus may cause `Engine::new` fail if the `bulk_memory` feature is disabled.
+    /// and thus may cause [`Engine::new`] fail if the `bulk_memory` feature is disabled.
     ///
     /// [proposal]: https://github.com/webassembly/reference-types
     #[cfg(feature = "gc")]
     pub fn wasm_reference_types(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::REFERENCE_TYPES, enable);
+        self.wasm_features(WasmFeatures::REFERENCE_TYPES, enable);
         self
     }
 
@@ -895,12 +1053,12 @@ impl Config {
     /// Note that the function references proposal depends on the reference
     /// types proposal.
     ///
-    /// This feature is `false` by default.
+    /// This feature is `true` by default.
     ///
     /// [proposal]: https://github.com/WebAssembly/function-references
     #[cfg(feature = "gc")]
     pub fn wasm_function_references(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::FUNCTION_REFERENCES, enable);
+        self.wasm_features(WasmFeatures::FUNCTION_REFERENCES, enable);
         self
     }
 
@@ -911,7 +1069,7 @@ impl Config {
     ///
     /// [proposal]: https://github.com/WebAssembly/wide-arithmetic
     pub fn wasm_wide_arithmetic(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::WIDE_ARITHMETIC, enable);
+        self.wasm_features(WasmFeatures::WIDE_ARITHMETIC, enable);
         self
     }
 
@@ -924,15 +1082,11 @@ impl Config {
     /// Note that the function references proposal depends on the typed function
     /// references proposal.
     ///
-    /// This feature is `false` by default.
-    ///
-    /// **Warning: Wasmtime's implementation of the GC proposal is still in
-    /// progress and generally not ready for primetime.**
+    /// This feature is `true` by default.
     ///
     /// [proposal]: https://github.com/WebAssembly/gc
-    #[cfg(feature = "gc")]
     pub fn wasm_gc(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::GC, enable);
+        self.wasm_features(WasmFeatures::GC, enable);
         self
     }
 
@@ -953,7 +1107,7 @@ impl Config {
     /// [proposal]: https://github.com/webassembly/simd
     /// [relaxed simd proposal]: https://github.com/WebAssembly/relaxed-simd
     pub fn wasm_simd(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::SIMD, enable);
+        self.wasm_features(WasmFeatures::SIMD, enable);
         self
     }
 
@@ -980,7 +1134,7 @@ impl Config {
     ///
     /// [proposal]: https://github.com/webassembly/relaxed-simd
     pub fn wasm_relaxed_simd(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::RELAXED_SIMD, enable);
+        self.wasm_features(WasmFeatures::RELAXED_SIMD, enable);
         self
     }
 
@@ -1020,11 +1174,11 @@ impl Config {
     /// # Errors
     ///
     /// Disabling this feature without disabling `reference_types` will cause
-    /// `Engine::new` to fail.
+    /// [`Engine::new`] to fail.
     ///
     /// [proposal]: https://github.com/webassembly/bulk-memory-operations
     pub fn wasm_bulk_memory(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::BULK_MEMORY, enable);
+        self.wasm_features(WasmFeatures::BULK_MEMORY, enable);
         self
     }
 
@@ -1038,7 +1192,7 @@ impl Config {
     ///
     /// [proposal]: https://github.com/webassembly/multi-value
     pub fn wasm_multi_value(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::MULTI_VALUE, enable);
+        self.wasm_features(WasmFeatures::MULTI_VALUE, enable);
         self
     }
 
@@ -1052,7 +1206,7 @@ impl Config {
     ///
     /// [proposal]: https://github.com/webassembly/multi-memory
     pub fn wasm_multi_memory(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::MULTI_MEMORY, enable);
+        self.wasm_features(WasmFeatures::MULTI_MEMORY, enable);
         self
     }
 
@@ -1067,7 +1221,7 @@ impl Config {
     ///
     /// [proposal]: https://github.com/webassembly/memory64
     pub fn wasm_memory64(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::MEMORY64, enable);
+        self.wasm_features(WasmFeatures::MEMORY64, enable);
         self
     }
 
@@ -1078,7 +1232,7 @@ impl Config {
     ///
     /// [proposal]: https://github.com/webassembly/extended-const
     pub fn wasm_extended_const(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::EXTENDED_CONST, enable);
+        self.wasm_features(WasmFeatures::EXTENDED_CONST, enable);
         self
     }
 
@@ -1096,7 +1250,7 @@ impl Config {
     ///
     /// [proposal]: https://github.com/webassembly/stack-switching
     pub fn wasm_stack_switching(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::STACK_SWITCHING, enable);
+        self.wasm_features(WasmFeatures::STACK_SWITCHING, enable);
         self
     }
 
@@ -1115,7 +1269,7 @@ impl Config {
     /// [proposal]: https://github.com/webassembly/component-model
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::COMPONENT_MODEL, enable);
+        self.wasm_features(WasmFeatures::COMPONENT_MODEL, enable);
         self
     }
 
@@ -1127,10 +1281,10 @@ impl Config {
     /// incomplete.
     ///
     /// [proposal]:
-    ///     https://github.com/WebAssembly/component-model/blob/main/design/mvp/Async.md
+    ///     https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
     #[cfg(feature = "component-model-async")]
     pub fn wasm_component_model_async(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::CM_ASYNC, enable);
+        self.wasm_features(WasmFeatures::CM_ASYNC, enable);
         self
     }
 
@@ -1140,10 +1294,10 @@ impl Config {
     /// incomplete.
     ///
     /// [proposal]:
-    ///     https://github.com/WebAssembly/component-model/blob/main/design/mvp/Async.md
+    ///     https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
     #[cfg(feature = "component-model-async")]
-    pub fn wasm_component_model_async_builtins(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::CM_ASYNC_BUILTINS, enable);
+    pub fn wasm_component_model_more_async_builtins(&mut self, enable: bool) -> &mut Self {
+        self.wasm_features(WasmFeatures::CM_MORE_ASYNC_BUILTINS, enable);
         self
     }
 
@@ -1152,10 +1306,23 @@ impl Config {
     /// Please note that Wasmtime's support for this feature is _very_
     /// incomplete.
     ///
-    /// [proposal]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Async.md
+    /// [proposal]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
     #[cfg(feature = "component-model-async")]
     pub fn wasm_component_model_async_stackful(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::CM_ASYNC_STACKFUL, enable);
+        self.wasm_features(WasmFeatures::CM_ASYNC_STACKFUL, enable);
+        self
+    }
+
+    /// This corresponds to the 🧵 emoji in the component model specification.
+    ///
+    /// Please note that Wasmtime's support for this feature is _very_
+    /// incomplete.
+    ///
+    /// [proposal]:
+    ///     https://github.com/WebAssembly/component-model/pull/557
+    #[cfg(feature = "component-model-async")]
+    pub fn wasm_component_model_threading(&mut self, enable: bool) -> &mut Self {
+        self.wasm_features(WasmFeatures::CM_THREADING, enable);
         self
     }
 
@@ -1164,10 +1331,10 @@ impl Config {
     /// Please note that Wasmtime's support for this feature is _very_
     /// incomplete.
     ///
-    /// [proposal]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Async.md
+    /// [proposal]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_error_context(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::CM_ERROR_CONTEXT, enable);
+        self.wasm_features(WasmFeatures::CM_ERROR_CONTEXT, enable);
         self
     }
 
@@ -1182,13 +1349,60 @@ impl Config {
     /// [proposal]: https://github.com/WebAssembly/component-model/issues/525
     #[cfg(feature = "component-model")]
     pub fn wasm_component_model_gc(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::CM_GC, enable);
+        self.wasm_features(WasmFeatures::CM_GC, enable);
         self
     }
 
-    #[doc(hidden)] // FIXME(#3427) - if/when implemented then un-hide this
+    /// Configures whether the component model map type is enabled or not.
+    ///
+    /// This is part of the component model specification and enables the
+    /// `map<k, v>` type in WIT and the component binary format.
+    #[cfg(feature = "component-model")]
+    pub fn wasm_component_model_map(&mut self, enable: bool) -> &mut Self {
+        self.wasm_features(WasmFeatures::CM_MAP, enable);
+        self
+    }
+
+    /// Configures whether the component model memory64 support is enabled
+    ///
+    /// This corresponds to the 🐘 emoji in the component model specification.
+    ///
+    /// Please note that Wasmtime's support for this feature is _very_
+    /// incomplete.
+    #[cfg(feature = "component-model")]
+    pub fn wasm_component_model_memory64(&mut self, enable: bool) -> &mut Self {
+        self.wasm_features(WasmFeatures::CM64, enable);
+        self
+    }
+
+    /// This corresponds to the 🔧 emoji in the component model specification.
+    ///
+    /// Please note that Wasmtime's support for this feature is _very_
+    /// incomplete.
+    #[cfg(feature = "component-model")]
+    pub fn wasm_component_model_fixed_length_lists(&mut self, enable: bool) -> &mut Self {
+        self.wasm_features(WasmFeatures::CM_FIXED_LENGTH_LISTS, enable);
+        self
+    }
+
+    /// This corresponds to the 🏷️ emoji in the component model specification.
+    ///
+    /// Please note that Wasmtime's support for this feature is a work in
+    /// progress.
+    #[cfg(feature = "component-model")]
+    pub fn wasm_component_model_implements(&mut self, enable: bool) -> &mut Self {
+        self.wasm_features(WasmFeatures::CM_IMPLEMENTS, enable);
+        self
+    }
+
+    /// Configures whether the [Exception-handling proposal][proposal] is enabled or not.
+    ///
+    /// This is `true` by default.
+    ///
+    /// [proposal]: https://github.com/WebAssembly/exception-handling
+    #[cfg(feature = "gc")]
     pub fn wasm_exceptions(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::EXCEPTIONS, enable);
+        self.wasm_features(WasmFeatures::EXCEPTIONS, enable);
         self
     }
 
@@ -1197,7 +1411,7 @@ impl Config {
                     usage with the spec testsuite. It may be removed at \
                     any time and without warning. Do not rely on it!"]
     pub fn wasm_legacy_exceptions(&mut self, enable: bool) -> &mut Self {
-        self.wasm_feature(WasmFeatures::LEGACY_EXCEPTIONS, enable);
+        self.wasm_features(WasmFeatures::LEGACY_EXCEPTIONS, enable);
         self
     }
 
@@ -1208,9 +1422,13 @@ impl Config {
     /// and its documentation.
     ///
     /// The default value for this is `Strategy::Auto`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn strategy(&mut self, strategy: Strategy) -> &mut Self {
-        self.compiler_config.strategy = strategy.not_auto();
+        self.compiler_config_mut().strategy = strategy.not_auto();
         self
     }
 
@@ -1227,6 +1445,38 @@ impl Config {
         self
     }
 
+    /// Configures the initial size, in bytes, of each store's GC heap.
+    ///
+    /// By default all GC heaps start out at 0 bytes in size and must grow
+    /// upwards from there. Growth happens incrementally as GC pressure happens
+    /// and memory runs out. The amount being grown by is additionally a
+    /// heuristic of the size of the failed allocation. By providing an initial
+    /// size of a store's GC heap embedders can more tightly control initial
+    /// parameters to optimize workloads that might have a predictable pattern.
+    /// For example if workloads frequently have less than a certain threshold
+    /// of size then that could be configured as the initial size here to avoid
+    /// growths happening over time.
+    ///
+    /// Note that like WebAssembly linear memories the GC heap does not start
+    /// with committed memory equal to this size. Instead memory is reserved,
+    /// but then lazily allocated by the OS on access. In other words it should
+    /// be relatively cheap to increase this value to help amortize initial
+    /// startup cost of wasm modules.
+    ///
+    /// The `bytes` size is rounded up to the GC heap's page size.
+    ///
+    /// This only configures the initially-allocated size of the GC heap; the
+    /// heap can still grow beyond it on demand. It is separate from
+    /// [`Config::gc_heap_reservation`], which configures the size of the
+    /// virtual-memory reservation (and therefore how far the heap can grow
+    /// in place).
+    ///
+    /// The default value for this is 0.
+    pub fn gc_heap_initial_size(&mut self, bytes: u64) -> &mut Self {
+        self.tunables.gc_heap_initial_size = Some(bytes);
+        self
+    }
+
     /// Creates a default profiler based on the profiling strategy chosen.
     ///
     /// Profiler creation calls the type's default initializer where the purpose is
@@ -1239,7 +1489,7 @@ impl Config {
     /// # Errors
     ///
     /// The validation of this field is deferred until the engine is being built, and thus may
-    /// cause `Engine::new` fail if the required feature is disabled, or the platform is not
+    /// cause [`Engine::new`] fail if the required feature is disabled, or the platform is not
     /// supported.
     pub fn profiler(&mut self, profile: ProfilingStrategy) -> &mut Self {
         self.profiling_strategy = profile;
@@ -1254,13 +1504,31 @@ impl Config {
     /// developers of wasmtime itself.
     ///
     /// The default value for this is `false`
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn cranelift_debug_verifier(&mut self, enable: bool) -> &mut Self {
         let val = if enable { "true" } else { "false" };
-        self.compiler_config
-            .settings
-            .insert("enable_verifier".to_string(), val.to_string());
+        self.compiler_config_mut().settings.insert(
+            "enable_verifier".to_string(),
+            (val.to_string(), UserSpecified::No),
+        );
         self
+    }
+
+    /// Configures whether extra debug checks are inserted into
+    /// Wasmtime-generated code by Cranelift.
+    ///
+    /// The default value for this is `false`
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
+    #[cfg(any(feature = "cranelift", feature = "winch"))]
+    pub fn cranelift_wasmtime_debug_checks(&mut self, enable: bool) -> &mut Self {
+        unsafe { self.cranelift_flag_set("wasmtime_debug_checks", &enable.to_string()) }
     }
 
     /// Configures the Cranelift code generator optimization level.
@@ -1270,6 +1538,10 @@ impl Config {
     /// more information see the documentation of [`OptLevel`].
     ///
     /// The default value for this is `OptLevel::Speed`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn cranelift_opt_level(&mut self, level: OptLevel) -> &mut Self {
         let val = match level {
@@ -1277,9 +1549,10 @@ impl Config {
             OptLevel::Speed => "speed",
             OptLevel::SpeedAndSize => "speed_and_size",
         };
-        self.compiler_config
-            .settings
-            .insert("opt_level".to_string(), val.to_string());
+        self.compiler_config_mut().settings.insert(
+            "opt_level".to_string(),
+            (val.to_string(), UserSpecified::No),
+        );
         self
     }
 
@@ -1292,14 +1565,20 @@ impl Config {
     /// For more information see the documentation of [`RegallocAlgorithm`].
     ///
     /// The default value for this is `RegallocAlgorithm::Backtracking`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn cranelift_regalloc_algorithm(&mut self, algo: RegallocAlgorithm) -> &mut Self {
         let val = match algo {
             RegallocAlgorithm::Backtracking => "backtracking",
+            RegallocAlgorithm::SinglePass => "single_pass",
         };
-        self.compiler_config
-            .settings
-            .insert("regalloc_algorithm".to_string(), val.to_string());
+        self.compiler_config_mut().settings.insert(
+            "regalloc_algorithm".to_string(),
+            (val.to_string(), UserSpecified::No),
+        );
         self
     }
 
@@ -1316,34 +1595,17 @@ impl Config {
     /// them to normalize NaN values as needed.
     ///
     /// The default value for this is `false`
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn cranelift_nan_canonicalization(&mut self, enable: bool) -> &mut Self {
         let val = if enable { "true" } else { "false" };
-        self.compiler_config
-            .settings
-            .insert("enable_nan_canonicalization".to_string(), val.to_string());
-        self
-    }
-
-    /// Controls whether proof-carrying code (PCC) is used to validate
-    /// lowering of Wasm sandbox checks.
-    ///
-    /// Proof-carrying code carries "facts" about program values from
-    /// the IR all the way to machine code, and checks those facts
-    /// against known machine-instruction semantics. This guards
-    /// against bugs in instruction lowering that might create holes
-    /// in the Wasm sandbox.
-    ///
-    /// PCC is designed to be fast: it does not require complex
-    /// solvers or logic engines to verify, but only a linear pass
-    /// over a trail of "breadcrumbs" or facts at each intermediate
-    /// value. Thus, it is appropriate to enable in production.
-    #[cfg(any(feature = "cranelift", feature = "winch"))]
-    pub fn cranelift_pcc(&mut self, enable: bool) -> &mut Self {
-        let val = if enable { "true" } else { "false" };
-        self.compiler_config
-            .settings
-            .insert("enable_pcc".to_string(), val.to_string());
+        self.compiler_config_mut().settings.insert(
+            "enable_nan_canonicalization".to_string(),
+            (val.to_string(), UserSpecified::No),
+        );
         self
     }
 
@@ -1361,11 +1623,17 @@ impl Config {
     /// # Errors
     ///
     /// The validation of the flags are deferred until the engine is being built, and thus may
-    /// cause `Engine::new` fail if the flag's name does not exist, or the value is not appropriate
+    /// cause [`Engine::new`] fail if the flag's name does not exist, or the value is not appropriate
     /// for the flag type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub unsafe fn cranelift_flag_enable(&mut self, flag: &str) -> &mut Self {
-        self.compiler_config.flags.insert(flag.to_string());
+        self.compiler_config_mut()
+            .flags
+            .insert(flag.to_string(), UserSpecified::Yes);
         self
     }
 
@@ -1383,16 +1651,20 @@ impl Config {
     /// # Errors
     ///
     /// The validation of the flags are deferred until the engine is being built, and thus may
-    /// cause `Engine::new` fail if the flag's name does not exist, or incompatible with other
+    /// cause [`Engine::new`] fail if the flag's name does not exist, or incompatible with other
     /// settings.
     ///
     /// For example, feature `wasm_backtrace` will set `unwind_info` to `true`, but if it's
     /// manually set to false then it will fail.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub unsafe fn cranelift_flag_set(&mut self, name: &str, value: &str) -> &mut Self {
-        self.compiler_config
+        self.compiler_config_mut()
             .settings
-            .insert(name.to_string(), value.to_string());
+            .insert(name.to_string(), (value.to_string(), UserSpecified::Yes));
         self
     }
 
@@ -1803,6 +2075,75 @@ impl Config {
         self
     }
 
+    /// Configures the initial size, in bytes, to be allocated for GC heaps.
+    ///
+    /// This is similar to [`Config::memory_reservation`] but applies to the GC
+    /// heap rather than to linear memories. See that method for more details
+    /// on what "reservation" means and the implications of this setting.
+    ///
+    /// ## Default
+    ///
+    /// If none of the `gc_heap_*` tunables are explicitly configured, they
+    /// default to the same values as their `memory_*` counterparts. Otherwise,
+    /// the default value for this property depends on the host platform: for
+    /// 64-bit platforms this defaults to 4GiB, and for 32-bit platforms this
+    /// defaults to 10MiB.
+    pub fn gc_heap_reservation(&mut self, bytes: u64) -> &mut Self {
+        self.tunables.gc_heap_reservation = Some(bytes);
+        self
+    }
+
+    /// Configures the size, in bytes, of the guard page region for GC heaps.
+    ///
+    /// This is similar to [`Config::memory_guard_size`] but applies to the GC
+    /// heap rather than to linear memories. See that method for more details on
+    /// what guard pages are and the implications of this setting.
+    ///
+    /// ## Default
+    ///
+    /// If none of the `gc_heap_*` tunables are explicitly configured, they
+    /// default to the same values as their `memory_*` counterparts. Otherwise,
+    /// the default value for this property is 32MiB on 64-bit platforms and
+    /// 64KiB on 32-bit platforms.
+    pub fn gc_heap_guard_size(&mut self, bytes: u64) -> &mut Self {
+        self.tunables.gc_heap_guard_size = Some(bytes);
+        self
+    }
+
+    /// Configures the size, in bytes, of the extra virtual memory space
+    /// reserved after a GC heap is relocated.
+    ///
+    /// This is similar to [`Config::memory_reservation_for_growth`] but applies
+    /// to the GC heap rather than to linear memories. See that method for more
+    /// details.
+    ///
+    /// ## Default
+    ///
+    /// If none of the `gc_heap_*` tunables are explicitly configured, they
+    /// default to the same values as their `memory_*` counterparts. Otherwise,
+    /// for 64-bit platforms this defaults to 2GiB, and for 32-bit platforms
+    /// this defaults to 1MiB.
+    pub fn gc_heap_reservation_for_growth(&mut self, bytes: u64) -> &mut Self {
+        self.tunables.gc_heap_reservation_for_growth = Some(bytes);
+        self
+    }
+
+    /// Indicates whether GC heaps are allowed to be reallocated after initial
+    /// allocation at runtime.
+    ///
+    /// This is similar to [`Config::memory_may_move`] but applies to the GC
+    /// heap rather than to linear memories. See that method for more details.
+    ///
+    /// ## Default
+    ///
+    /// If none of the `gc_heap_*` tunables are explicitly configured, they
+    /// default to the same values as their `memory_*` counterparts. Otherwise,
+    /// the default value for this option is `true`.
+    pub fn gc_heap_may_move(&mut self, enable: bool) -> &mut Self {
+        self.tunables.gc_heap_may_move = Some(enable);
+        self
+    }
+
     /// Indicates whether a guard region is present before allocations of
     /// linear memory.
     ///
@@ -1852,7 +2193,7 @@ impl Config {
             // This case requires special precondition for assertion in SerializedModule::to_bytes
             ModuleVersionStrategy::Custom(ref v) => {
                 if v.as_bytes().len() > 255 {
-                    bail!("custom module version cannot be more than 255 bytes: {}", v);
+                    bail!("custom module version cannot be more than 255 bytes: {v}");
                 }
             }
             _ => {}
@@ -1968,7 +2309,7 @@ impl Config {
     }
 
     /// Configures whether or not a coredump should be generated and attached to
-    /// the anyhow::Error when a trap is raised.
+    /// the [`Error`](crate::Error) when a trap is raised.
     ///
     /// This option is disabled by default.
     #[cfg(feature = "coredump")]
@@ -1980,10 +2321,14 @@ impl Config {
     /// Enables memory error checking for wasm programs.
     ///
     /// This option is disabled by default.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this configuration's compiler was [disabled][Config::enable_compiler].
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn wmemcheck(&mut self, enable: bool) -> &mut Self {
         self.wmemcheck = enable;
-        self.compiler_config.wmemcheck = enable;
+        self.compiler_config_mut().wmemcheck = enable;
         self
     }
 
@@ -2039,9 +2384,8 @@ impl Config {
     /// when using a compilation strategy that does not support inlining, like
     /// Winch.
     ///
-    /// Note that inlining is still somewhat experimental at the moment (as of
-    /// the Wasmtime version 36).
-    pub fn compiler_inlining(&mut self, inlining: bool) -> &mut Self {
+    /// The default value for this is `Inlining::No`.
+    pub fn compiler_inlining(&mut self, inlining: Inlining) -> &mut Self {
         self.tunables.inlining = Some(inlining);
         self
     }
@@ -2057,7 +2401,7 @@ impl Config {
     /// first-level filter on incoming wasm modules/configuration to fail-fast
     /// instead of panicking later on.
     ///
-    /// Note that if a feature is not listed here it does not mean that the
+    /// Note that if a feature is not returned here it does not mean that the
     /// backend fully supports the proposal. Instead that means that the backend
     /// doesn't ever panic on the proposal, but errors during compilation may
     /// still be returned. This means that features listed here are definitely
@@ -2066,11 +2410,33 @@ impl Config {
     /// backend partially supports simd so it's not listed here. Winch doesn't
     /// fully support simd but unimplemented instructions just return errors.
     fn compiler_panicking_wasm_features(&self) -> WasmFeatures {
-        #[cfg(any(feature = "cranelift", feature = "winch"))]
-        match self.compiler_config.strategy {
-            None | Some(Strategy::Cranelift) => {
-                let mut unsupported = WasmFeatures::empty();
+        // First we compute the set of features that Wasmtime itself knows;
+        // this is a sort of "maximal set" that we invert to create a set
+        // of features we _definitely can't support_ because wasmtime
+        // has never heard of them.
+        let features_known_to_wasmtime = WasmFeatures::WASM3
+            | WasmFeatures::SHARED_EVERYTHING_THREADS
+            | WasmFeatures::COMPONENT_MODEL
+            | WasmFeatures::CUSTOM_PAGE_SIZES
+            | WasmFeatures::STACK_SWITCHING
+            | WasmFeatures::WIDE_ARITHMETIC
+            | WasmFeatures::CM_ASYNC
+            | WasmFeatures::CM_ASYNC_STACKFUL
+            | WasmFeatures::CM_MORE_ASYNC_BUILTINS
+            | WasmFeatures::CM_THREADING
+            | WasmFeatures::CM_ERROR_CONTEXT
+            | WasmFeatures::CM_GC
+            | WasmFeatures::CM_MAP
+            | WasmFeatures::CM64
+            | WasmFeatures::CM_FIXED_LENGTH_LISTS
+            | WasmFeatures::CM_IMPLEMENTS;
 
+        #[allow(unused_mut, reason = "easier to avoid #[cfg]")]
+        let mut unsupported = !features_known_to_wasmtime;
+
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        match self.compiler_config.as_ref().and_then(|c| c.strategy) {
+            None | Some(Strategy::Cranelift) => {
                 // Pulley at this time fundamentally doesn't support the
                 // `threads` proposal, notably shared memory, because Rust can't
                 // safely implement loads/stores in the face of shared memory.
@@ -2099,10 +2465,9 @@ impl Config {
                         unsupported |= WasmFeatures::STACK_SWITCHING;
                     }
                 }
-                unsupported
             }
             Some(Strategy::Winch) => {
-                let mut unsupported = WasmFeatures::GC
+                unsupported |= WasmFeatures::GC
                     | WasmFeatures::FUNCTION_REFERENCES
                     | WasmFeatures::RELAXED_SIMD
                     | WasmFeatures::TAIL_CALL
@@ -2113,7 +2478,6 @@ impl Config {
                 match self.compiler_target().architecture {
                     target_lexicon::Architecture::Aarch64(_) => {
                         unsupported |= WasmFeatures::THREADS;
-                        unsupported |= WasmFeatures::WIDE_ARITHMETIC;
                     }
 
                     // Winch doesn't support other non-x64 architectures at this
@@ -2121,58 +2485,91 @@ impl Config {
                     // them.
                     _ => {}
                 }
-                unsupported
             }
             Some(Strategy::Auto) => unreachable!(),
         }
-        #[cfg(not(any(feature = "cranelift", feature = "winch")))]
-        return WasmFeatures::empty();
+        unsupported
     }
 
     /// Calculates the set of features that are enabled for this `Config`.
     ///
-    /// This method internally will start with the an empty set of features to
+    /// This is a bit of a subtle function which takes into account inputs such
+    /// as the default set of features Wasmtime has enabled, the currently
+    /// enabled compiler, the currently enabled target, compile-time crate
+    /// features, and explicitly configured wasm proposals. This function does
+    /// not return a fixed set of all proposals in all cases as it's a bit more
+    /// nuanced than that.
+    ///
+    /// This method internally will start with an empty set of features to
     /// avoid being tied to wasmparser's defaults. Next Wasmtime's set of
     /// default features are added to this set, some of which are conditional
     /// depending on crate features. Finally explicitly requested features via
     /// `wasm_*` methods on `Config` are applied. Everything is then validated
     /// later in `Config::validate`.
+    ///
+    /// Note that the validation later on in `Config::validate` is a crucial
+    /// step here. The returned features here might include features unsupported
+    /// at compile time or unsupported by the selected compiler. In that case
+    /// `Config::validate` will present a first-class error message indicating
+    /// what's going on, and users should in theory be able to understand "ok
+    /// yeah that's why I can't enable that feature here".
     fn features(&self) -> WasmFeatures {
-        // Wasmtime by default supports all of the wasm 2.0 version of the
-        // specification.
-        let mut features = WasmFeatures::WASM2;
+        // Start with an empty set of wasm features. This notably decouples
+        // features in Wasmtime from features in wasmparser as the two are
+        // generally on different timelines.
+        let mut features = WasmFeatures::empty();
 
-        // On-by-default features that wasmtime has. Note that these are all
+        // Next add in all on-by-default features that Wasmtime has which are
         // subject to the criteria at
         // https://docs.wasmtime.dev/contributing-implementing-wasm-proposals.html
-        // and
-        // https://docs.wasmtime.dev/stability-wasm-proposals.html
-        features |= WasmFeatures::MULTI_MEMORY;
-        features |= WasmFeatures::RELAXED_SIMD;
-        features |= WasmFeatures::TAIL_CALL;
-        features |= WasmFeatures::EXTENDED_CONST;
-        features |= WasmFeatures::MEMORY64;
+        // and https://docs.wasmtime.dev/stability-wasm-proposals.html.
+        //
+        // Note that the first entry here, `WASM3`, is a fixed feature set that
+        // won't change over time in wasmparser which represents the union of
+        // all on-by-default features in Wasmtime. Also note that this is
+        // further refined in the conditional section below based on crate
+        // features.
+        features |= WasmFeatures::WASM3;
+
+        // features |= WasmFeatures::YOUR_WASM_FEATURE;
+        // ...
+
         // NB: if you add a feature above this line please double-check
         // https://docs.wasmtime.dev/stability-wasm-proposals.html
         // to ensure all requirements are met and/or update the documentation
         // there too.
 
-        // Set some features to their conditionally-enabled defaults depending
-        // on crate compile-time features.
+        // Next configure some features further based on compile-time features
+        // of the wasmtime crate itself. For example if "gc" is disabled then
+        // `GC_TYPES` are disabled (a wasmparser pseudo-feature) as well as
+        // exceptions, but reference-types is still available (e.g. new
+        // encodings/types/etc).
+        //
+        // These features are all "on by default" in effect but dependent on
+        // compile-time support being available.
         features.set(WasmFeatures::GC_TYPES, cfg!(feature = "gc"));
+        features.set(WasmFeatures::EXCEPTIONS, cfg!(feature = "gc"));
         features.set(WasmFeatures::THREADS, cfg!(feature = "threads"));
         features.set(
             WasmFeatures::COMPONENT_MODEL,
             cfg!(feature = "component-model"),
         );
+        features.set(
+            WasmFeatures::CM_ASYNC,
+            self.tunables
+                .concurrency_support
+                .unwrap_or(cfg!(feature = "component-model-async")),
+        );
 
-        // From the default set of proposals remove any that the current
-        // compiler backend may panic on if the module contains them.
+        // Next disable any features which the current compiler/target do not
+        // support. This handles cases where Winch, for example, doesn't
+        // implement a feature yet but Cranelift does. Or maybe Cranelift only
+        // supports one particular platform and not others. Things like that.
         features = features & !self.compiler_panicking_wasm_features();
 
-        // After wasmtime's defaults are configured then factor in user requests
-        // and disable/enable features. Note that the enable/disable sets should
-        // be disjoint.
+        // And, finally, process all explicitly enabled/disabled features on
+        // behalf of the embedder's frobbing `Config::wasm_*`. These have the
+        // highest priority since they were explicitly requested.
         debug_assert!((self.enabled_features & self.disabled_features).is_empty());
         features &= !self.disabled_features;
         features |= self.enabled_features;
@@ -2197,6 +2594,15 @@ impl Config {
         target_lexicon::Triple::host()
     }
 
+    /// Returns `true` if any of the `gc_heap_*` tunables have been explicitly
+    /// configured.
+    fn any_gc_heap_tunables_configured(&self) -> bool {
+        self.tunables.gc_heap_reservation.is_some()
+            || self.tunables.gc_heap_guard_size.is_some()
+            || self.tunables.gc_heap_reservation_for_growth.is_some()
+            || self.tunables.gc_heap_may_move.is_some()
+    }
+
     pub(crate) fn validate(&self) -> Result<(Tunables, WasmFeatures)> {
         let features = self.features();
 
@@ -2219,19 +2625,46 @@ impl Config {
             panic!("should have returned an error by now")
         }
 
-        #[cfg(any(feature = "async", feature = "stack-switching"))]
-        if self.async_support && self.max_wasm_stack > self.async_stack_size {
+        if self.max_wasm_stack > self.async_stack_size {
             bail!("max_wasm_stack size cannot exceed the async_stack_size");
         }
         if self.max_wasm_stack == 0 {
             bail!("max_wasm_stack size cannot be zero");
         }
-        #[cfg(not(feature = "wmemcheck"))]
-        if self.wmemcheck {
+        if !cfg!(feature = "wmemcheck") && self.wmemcheck {
             bail!("wmemcheck (memory checker) was requested but is not enabled in this build");
         }
 
+        if !cfg!(feature = "gc") && features.gc_types() {
+            bail!("support for GC was disabled at compile time")
+        }
+
+        if !cfg!(feature = "gc") && features.contains(WasmFeatures::EXCEPTIONS) {
+            bail!("exceptions support requires garbage collection (GC) to be enabled in the build");
+        }
+
+        if !cfg!(feature = "threads") && features.threads() {
+            bail!("support for threads was disabled at compile time")
+        }
+
+        match &self.rr_config {
+            #[cfg(feature = "rr")]
+            RRConfig::Recording | RRConfig::Replaying => {
+                self.validate_rr_determinism_conflicts()?;
+            }
+            RRConfig::None => {}
+        };
+
         let mut tunables = Tunables::default_for_target(&self.compiler_target())?;
+
+        // By default this is enabled with the Cargo feature, and if the feature
+        // is missing this is disabled.
+        tunables.concurrency_support = cfg!(feature = "component-model-async");
+
+        #[cfg(feature = "rr")]
+        {
+            tunables.recording = matches!(self.rr_config, RRConfig::Recording);
+        }
 
         // If no target is explicitly specified then further refine `tunables`
         // for the configuration of this host depending on what platform
@@ -2246,6 +2679,7 @@ impl Config {
             if !cfg!(has_native_signals) {
                 tunables.signals_based_traps = cfg!(has_native_signals);
                 tunables.memory_guard_size = 0;
+                tunables.gc_heap_guard_size = 0;
             }
 
             // When virtual memory is not available use slightly different
@@ -2255,15 +2689,50 @@ impl Config {
                 tunables.memory_reservation = 0;
                 tunables.memory_reservation_for_growth = 1 << 20; // 1MB
                 tunables.memory_init_cow = false;
+                tunables.gc_heap_reservation = 0;
+                tunables.gc_heap_reservation_for_growth = 1 << 20; // 1MB
             }
+        }
+
+        // If guest-debugging is enabled, we must disable
+        // signals-based traps. Do this before we process the user's
+        // provided tunables settings so we can detect a conflict with
+        // an explicit request to use signals-based traps.
+        #[cfg(feature = "debug")]
+        if self.tunables.debug_guest == Some(true) {
+            tunables.signals_based_traps = false;
+        }
+
+        // Inlining currently falls over with the `stack_switch` instruction.
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if features.contains(WasmFeatures::STACK_SWITCHING) {
+            if let Some(inlining) = self.tunables.inlining
+                && inlining != Inlining::No
+            {
+                bail!("cannot enable compiler inlining when stack switching is enabled");
+            }
+            tunables.inlining = Inlining::No;
         }
 
         self.tunables.configure(&mut tunables);
 
+        // If no GC heap tunables are explicitly configured, copy the memory
+        // tunables' configured values so that GC heaps default to the same
+        // configuration as linear memories.
+        if !self.any_gc_heap_tunables_configured() {
+            tunables.gc_heap_reservation = tunables.memory_reservation;
+            tunables.gc_heap_guard_size = tunables.memory_guard_size;
+            tunables.gc_heap_reservation_for_growth = tunables.memory_reservation_for_growth;
+            tunables.gc_heap_may_move = tunables.memory_may_move;
+        }
+
         // If we're going to compile with winch, we must use the winch calling convention.
         #[cfg(any(feature = "cranelift", feature = "winch"))]
         {
-            tunables.winch_callable = self.compiler_config.strategy == Some(Strategy::Winch);
+            tunables.winch_callable = self
+                .compiler_config
+                .as_ref()
+                .is_some_and(|c| c.strategy == Some(Strategy::Winch));
         }
 
         tunables.collector = if features.gc_types() {
@@ -2273,6 +2742,7 @@ impl Config {
                 Some(match self.collector.try_not_auto()? {
                     Collector::DeferredReferenceCounting => EnvCollector::DeferredReferenceCounting,
                     Collector::Null => EnvCollector::Null,
+                    Collector::Copying => EnvCollector::Copying,
                     Collector::Auto => unreachable!(),
                 })
             }
@@ -2282,6 +2752,84 @@ impl Config {
             None
         };
 
+        if tunables.debug_guest {
+            ensure!(
+                cfg!(feature = "debug"),
+                "debug instrumentation support was disabled at compile time"
+            );
+            ensure!(
+                !tunables.signals_based_traps,
+                "cannot use signals-based traps with guest debugging enabled"
+            );
+        }
+
+        // Concurrency support is required for some component model features.
+        let requires_concurrency = WasmFeatures::CM_ASYNC
+            | WasmFeatures::CM_MORE_ASYNC_BUILTINS
+            | WasmFeatures::CM_ASYNC_STACKFUL
+            | WasmFeatures::CM_THREADING
+            | WasmFeatures::CM_ERROR_CONTEXT;
+        if tunables.concurrency_support && !cfg!(feature = "component-model-async") {
+            bail!(
+                "concurrency support was requested but was not \
+                 compiled into this build of Wasmtime"
+            )
+        }
+        if !tunables.concurrency_support && features.intersects(requires_concurrency) {
+            bail!(
+                "concurrency support must be enabled to use the component \
+                 model async or threading features"
+            )
+        }
+
+        // If the pooling allocator is used and GC is enabled, check that
+        // memories and the GC heap are configured identically, since the
+        // pooling allocator can't support differently-configured heaps.
+        #[cfg(feature = "pooling-allocator")]
+        if matches!(
+            &self.allocation_strategy,
+            InstanceAllocationStrategy::Pooling(_)
+        ) && tunables.collector.is_some()
+        {
+            if tunables.memory_reservation != tunables.gc_heap_reservation {
+                bail!(
+                    "when using the pooling allocator with GC, `memory_reservation` ({}) \
+                     and `gc_heap_reservation` ({}) must be the same",
+                    tunables.memory_reservation,
+                    tunables.gc_heap_reservation,
+                );
+            }
+            if tunables.memory_guard_size != tunables.gc_heap_guard_size {
+                bail!(
+                    "when using the pooling allocator with GC, `memory_guard_size` ({}) \
+                     and `gc_heap_guard_size` ({}) must be the same",
+                    tunables.memory_guard_size,
+                    tunables.gc_heap_guard_size,
+                );
+            }
+            if tunables.memory_reservation_for_growth != tunables.gc_heap_reservation_for_growth {
+                bail!(
+                    "when using the pooling allocator with GC, \
+                     `memory_reservation_for_growth` ({}) and \
+                     `gc_heap_reservation_for_growth` ({}) must be the same",
+                    tunables.memory_reservation_for_growth,
+                    tunables.gc_heap_reservation_for_growth,
+                );
+            }
+            if tunables.memory_may_move != tunables.gc_heap_may_move {
+                bail!(
+                    "when using the pooling allocator with GC, `memory_may_move` ({}) \
+                     and `gc_heap_may_move` ({}) must be the same",
+                    tunables.memory_may_move,
+                    tunables.gc_heap_may_move,
+                );
+            }
+        }
+
+        if tunables.debug_native && !tunables.debug_symbols {
+            bail!("cannot enable native debug info while debug symbols are disabled");
+        }
+
         Ok((tunables, features))
     }
 
@@ -2290,35 +2838,34 @@ impl Config {
         &self,
         tunables: &Tunables,
     ) -> Result<Box<dyn InstanceAllocator + Send + Sync>> {
-        #[cfg(feature = "async")]
-        let (stack_size, stack_zeroing) = (self.async_stack_size, self.async_stack_zeroing);
-
-        #[cfg(not(feature = "async"))]
-        let (stack_size, stack_zeroing) = (0, false);
-
         let _ = tunables;
 
         match &self.allocation_strategy {
             InstanceAllocationStrategy::OnDemand => {
-                let mut _allocator = Box::new(OnDemandInstanceAllocator::new(
+                let mut _allocator = try_new::<Box<_>>(OnDemandInstanceAllocator::new(
                     self.mem_creator.clone(),
-                    stack_size,
-                    stack_zeroing,
-                ));
+                    self.async_stack_size,
+                    self.async_stack_zeroing,
+                ))?;
                 #[cfg(feature = "async")]
                 if let Some(stack_creator) = &self.stack_creator {
                     _allocator.set_stack_creator(stack_creator.clone());
                 }
-                Ok(_allocator)
+                Ok(_allocator as _)
             }
             #[cfg(feature = "pooling-allocator")]
             InstanceAllocationStrategy::Pooling(config) => {
-                let mut config = config.config;
-                config.stack_size = stack_size;
-                config.async_stack_zeroing = stack_zeroing;
-                Ok(Box::new(crate::runtime::vm::PoolingInstanceAllocator::new(
-                    &config, tunables,
-                )?))
+                let mut config = config.clone();
+                let _ = &mut config;
+                #[cfg(feature = "async")]
+                {
+                    config.stack_size = self.async_stack_size;
+                    config.async_stack_zeroing = self.async_stack_zeroing;
+                }
+                let allocator = try_new::<Box<_>>(
+                    crate::runtime::vm::PoolingInstanceAllocator::new(&config, tunables)?,
+                )?;
+                Ok(allocator as _)
             }
         }
     }
@@ -2334,24 +2881,31 @@ impl Config {
 
         #[cfg(feature = "gc")]
         #[cfg_attr(
-            not(any(feature = "gc-null", feature = "gc-drc")),
+            not(any(feature = "gc-null", feature = "gc-drc", feature = "gc-copying")),
             expect(unreachable_code, reason = "definitions known to be dummy")
         )]
         {
             Ok(Some(match self.collector.try_not_auto()? {
                 #[cfg(feature = "gc-drc")]
                 Collector::DeferredReferenceCounting => {
-                    Arc::new(crate::runtime::vm::DrcCollector::default()) as Arc<dyn GcRuntime>
+                    try_new::<Arc<_>>(crate::runtime::vm::DrcCollector::default())? as _
                 }
                 #[cfg(not(feature = "gc-drc"))]
                 Collector::DeferredReferenceCounting => unreachable!(),
 
                 #[cfg(feature = "gc-null")]
                 Collector::Null => {
-                    Arc::new(crate::runtime::vm::NullCollector::default()) as Arc<dyn GcRuntime>
+                    try_new::<Arc<_>>(crate::runtime::vm::NullCollector::default())? as _
                 }
                 #[cfg(not(feature = "gc-null"))]
                 Collector::Null => unreachable!(),
+
+                #[cfg(feature = "gc-copying")]
+                Collector::Copying => {
+                    try_new::<Arc<_>>(crate::runtime::vm::CopyingCollector::default())? as _
+                }
+                #[cfg(not(feature = "gc-copying"))]
+                Collector::Copying => unreachable!(),
 
                 Collector::Auto => unreachable!(),
             }))
@@ -2372,7 +2926,7 @@ impl Config {
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub(crate) fn build_compiler(
         mut self,
-        tunables: &Tunables,
+        tunables: &mut Tunables,
         features: WasmFeatures,
     ) -> Result<(Self, Box<dyn wasmtime_environ::Compiler>)> {
         let target = self.compiler_target();
@@ -2390,7 +2944,7 @@ impl Config {
                 Some(target.clone())
             };
 
-        let mut compiler = match self.compiler_config.strategy {
+        let mut compiler = match self.compiler_config_mut().strategy {
             #[cfg(feature = "cranelift")]
             Some(Strategy::Cranelift) => wasmtime_cranelift::builder(target_for_builder)?,
             #[cfg(not(feature = "cranelift"))]
@@ -2403,35 +2957,36 @@ impl Config {
             None | Some(Strategy::Auto) => unreachable!(),
         };
 
-        if let Some(path) = &self.compiler_config.clif_dir {
+        if let Some(path) = &self.compiler_config_mut().clif_dir {
             compiler.clif_dir(path)?;
         }
 
         // If probestack is enabled for a target, Wasmtime will always use the
         // inline strategy which doesn't require us to define a `__probestack`
         // function or similar.
-        self.compiler_config
-            .settings
-            .insert("probestack_strategy".into(), "inline".into());
+        self.compiler_config_mut().settings.insert(
+            "probestack_strategy".into(),
+            ("inline".into(), UserSpecified::No),
+        );
 
         // We enable stack probing by default on all targets.
         // This is required on Windows because of the way Windows
         // commits its stacks, but it's also a good idea on other
         // platforms to ensure guard pages are hit for large frame
         // sizes.
-        self.compiler_config
+        self.compiler_config_mut()
             .flags
-            .insert("enable_probestack".into());
+            .insert("enable_probestack".into(), UserSpecified::No);
 
         // The current wasm multivalue implementation depends on this.
         // FIXME(#9510) handle this in wasmtime-cranelift instead.
-        self.compiler_config
+        self.compiler_config_mut()
             .flags
-            .insert("enable_multi_ret_implicit_sret".into());
+            .insert("enable_multi_ret_implicit_sret".into(), UserSpecified::No);
 
         if let Some(unwind_requested) = self.native_unwind_info {
             if !self
-                .compiler_config
+                .compiler_config_mut()
                 .ensure_setting_unset_or_given("unwind_info", &unwind_requested.to_string())
             {
                 bail!(
@@ -2442,7 +2997,7 @@ impl Config {
 
         if target.operating_system == target_lexicon::OperatingSystem::Windows {
             if !self
-                .compiler_config
+                .compiler_config_mut()
                 .ensure_setting_unset_or_given("unwind_info", "true")
             {
                 bail!("`native_unwind_info` cannot be disabled on Windows");
@@ -2452,16 +3007,17 @@ impl Config {
         // We require frame pointers for correct stack walking, which is safety
         // critical in the presence of reference types, and otherwise it is just
         // really bad developer experience to get wrong.
-        self.compiler_config
-            .settings
-            .insert("preserve_frame_pointers".into(), "true".into());
+        self.compiler_config_mut().settings.insert(
+            "preserve_frame_pointers".into(),
+            ("true".into(), UserSpecified::No),
+        );
 
         if !tunables.signals_based_traps {
             let mut ok = self
-                .compiler_config
+                .compiler_config_mut()
                 .ensure_setting_unset_or_given("enable_table_access_spectre_mitigation", "false");
             ok = ok
-                && self.compiler_config.ensure_setting_unset_or_given(
+                && self.compiler_config_mut().ensure_setting_unset_or_given(
                     "enable_heap_access_spectre_mitigation",
                     "false",
                 );
@@ -2474,18 +3030,6 @@ impl Config {
                 bail!(
                     "when signals-based traps are disabled then spectre \
                      mitigations must also be disabled"
-                );
-            }
-        }
-
-        // check for incompatible compiler options and set required values
-        if features.contains(WasmFeatures::REFERENCE_TYPES) {
-            if !self
-                .compiler_config
-                .ensure_setting_unset_or_given("enable_safepoints", "true")
-            {
-                bail!(
-                    "compiler option 'enable_safepoints' must be enabled when 'reference types' is enabled"
                 );
             }
         }
@@ -2505,31 +3049,31 @@ impl Config {
             };
 
             if !self
-                .compiler_config
+                .compiler_config_mut()
                 .ensure_setting_unset_or_given("stack_switch_model", model)
             {
                 bail!(
-                    "compiler option 'stack_switch_model' must be set to '{}' on this platform",
-                    model
+                    "compiler option 'stack_switch_model' must be set to '{model}' on this platform"
                 );
             }
         }
 
         // Apply compiler settings and flags
         compiler.set_tunables(tunables.clone())?;
-        for (k, v) in self.compiler_config.settings.iter() {
+        for (k, (v, _)) in self.compiler_config_mut().settings.iter() {
             compiler.set(k, v)?;
         }
-        for flag in self.compiler_config.flags.iter() {
+        for (flag, _) in self.compiler_config_mut().flags.iter() {
             compiler.enable(flag)?;
         }
+        *tunables = compiler.tunables().cloned().unwrap();
 
         #[cfg(all(feature = "incremental-cache", feature = "cranelift"))]
-        if let Some(cache_store) = &self.compiler_config.cache_store {
+        if let Some(cache_store) = &self.compiler_config_mut().cache_store {
             compiler.enable_incremental_compilation(cache_store.clone())?;
         }
 
-        compiler.wmemcheck(self.compiler_config.wmemcheck);
+        compiler.wmemcheck(self.compiler_config_mut().wmemcheck);
 
         Ok((self, compiler.build()?))
     }
@@ -2546,7 +3090,7 @@ impl Config {
     /// Enables clif output when compiling a WebAssembly module.
     #[cfg(any(feature = "cranelift", feature = "winch"))]
     pub fn emit_clif(&mut self, path: &Path) -> &mut Self {
-        self.compiler_config.clif_dir = Some(path.to_path_buf());
+        self.compiler_config_mut().clif_dir = Some(path.to_path_buf());
         self
     }
 
@@ -2675,6 +3219,224 @@ impl Config {
         self.tunables.signals_based_traps = Some(enable);
         self
     }
+
+    /// Enable/disable GC support in Wasmtime entirely.
+    ///
+    /// This flag can be used to gate whether GC infrastructure is enabled or
+    /// initialized in Wasmtime at all. Wasmtime's GC implementation is required
+    /// for the [`Self::wasm_gc`] proposal, [`Self::wasm_function_references`],
+    /// and [`Self::wasm_exceptions`] at this time. None of those proposal can
+    /// be enabled without also having this option enabled.
+    ///
+    /// This option defaults to whether the crate `gc` feature is enabled or
+    /// not.
+    pub fn gc_support(&mut self, enable: bool) -> &mut Self {
+        self.wasm_features(WasmFeatures::GC_TYPES, enable)
+    }
+
+    /// Explicitly indicate or not whether the host is using a hardware float
+    /// ABI on x86 targets.
+    ///
+    /// This configuration option is only applicable on the
+    /// `x86_64-unknown-none` Rust target and has no effect on other host
+    /// targets. The `x86_64-unknown-none` Rust target does not support hardware
+    /// floats by default and uses a "soft float" implementation and ABI. This
+    /// means that `f32`, for example, is passed in a general-purpose register
+    /// between functions instead of a floating-point register. This does not
+    /// match Cranelift's ABI for `f32` where it's passed in floating-point
+    /// registers.  Cranelift does not have support for a "soft float"
+    /// implementation where all floating-point operations are lowered to
+    /// libcalls.
+    ///
+    /// This means that for the `x86_64-unknown-none` target the ABI between
+    /// Wasmtime's libcalls and the host is incompatible when floats are used.
+    /// This further means that, by default, Wasmtime is unable to load native
+    /// code when compiled to the `x86_64-unknown-none` target. The purpose of
+    /// this option is to explicitly allow loading code and bypass this check.
+    ///
+    /// Setting this configuration option to `true` indicates that either:
+    /// (a) the Rust target is compiled with the hard-float ABI manually via
+    /// `-Zbuild-std` and a custom target JSON configuration, or (b) sufficient
+    /// x86 features have been enabled in the compiler such that float libcalls
+    /// will not be used in Wasmtime. For (a) there is no way in Rust at this
+    /// time to detect whether a hard-float or soft-float ABI is in use on
+    /// stable Rust, so this manual opt-in is required. For (b) the only
+    /// instance where Wasmtime passes a floating-point value in a register
+    /// between the host and compiled wasm code is with libcalls.
+    ///
+    /// Float-based libcalls are only used when the compilation target for a
+    /// wasm module has insufficient target features enabled for native
+    /// support. For example SSE4.1 is required for the `f32.ceil` WebAssembly
+    /// instruction to be compiled to a native instruction. If SSE4.1 is not
+    /// enabled then `f32.ceil` is translated to a "libcall" which is
+    /// implemented on the host. Float-based libcalls can be avoided with
+    /// sufficient target features enabled, for example:
+    ///
+    /// * `self.cranelift_flag_enable("has_sse3")`
+    /// * `self.cranelift_flag_enable("has_ssse3")`
+    /// * `self.cranelift_flag_enable("has_sse41")`
+    /// * `self.cranelift_flag_enable("has_sse42")`
+    /// * `self.cranelift_flag_enable("has_fma")`
+    ///
+    /// Note that when these features are enabled Wasmtime will perform a
+    /// runtime check to determine that the host actually has the feature
+    /// present.
+    ///
+    /// For some more discussion see [#11506].
+    ///
+    /// [#11506]: https://github.com/bytecodealliance/wasmtime/issues/11506
+    ///
+    /// # Safety
+    ///
+    /// This method is not safe because it cannot be detected in Rust right now
+    /// whether the host is compiled with a soft or hard float ABI. Additionally
+    /// if the host is compiled with a soft float ABI disabling this check does
+    /// not ensure that the wasm module in question has zero usage of floats
+    /// in the boundary to the host.
+    ///
+    /// Safely using this method requires one of:
+    ///
+    /// * The host target is compiled to use hardware floats.
+    /// * Wasm modules loaded are compiled with enough x86 Cranelift features
+    ///   enabled to avoid float-related hostcalls.
+    pub unsafe fn x86_float_abi_ok(&mut self, enable: bool) -> &mut Self {
+        self.x86_float_abi_ok = Some(enable);
+        self
+    }
+
+    /// Enable or disable the ability to create a
+    /// [`SharedMemory`](crate::SharedMemory).
+    ///
+    /// The WebAssembly threads proposal, configured by [`Config::wasm_threads`]
+    /// is on-by-default but there are enough deficiencies in Wasmtime's
+    /// implementation and API integration that creation of a shared memory is
+    /// disabled by default. This configuration knob can be used to enable this.
+    ///
+    /// When enabling this method be aware that wasm threads are, at this time,
+    /// a [tier 2
+    /// feature](https://docs.wasmtime.dev/stability-tiers.html#tier-2) in
+    /// Wasmtime meaning that it will not receive security updates or fixes to
+    /// historical releases. Additionally security CVEs will not be issued for
+    /// bugs in the implementation.
+    ///
+    /// This option is `false` by default.
+    pub fn shared_memory(&mut self, enable: bool) -> &mut Self {
+        self.shared_memory = enable;
+        self
+    }
+
+    /// Specifies whether support for concurrent execution of WebAssembly is
+    /// supported within this store.
+    ///
+    /// This configuration option affects whether runtime data structures are
+    /// initialized within a `Store` on creation to support concurrent execution
+    /// of WebAssembly guests. This is primarily applicable to the
+    /// [`Config::wasm_component_model_async`] configuration which is the first
+    /// time Wasmtime has supported concurrent execution of guests. This
+    /// configuration option, for example, enables usage of
+    /// [`Store::run_concurrent`], [`Func::call_concurrent`], [`StreamReader`],
+    /// etc.
+    ///
+    /// This configuration option can be manually disabled to avoid initializing
+    /// data structures in the [`Store`] related to concurrent execution. When
+    /// this option is disabled then APIs related to concurrency will all fail
+    /// with a panic. For example [`Store::run_concurrent`] will panic, creating
+    /// a [`StreamReader`] will panic, etc.
+    ///
+    /// The value of this option additionally affects whether a [`Config`] is
+    /// valid and the default set of enabled WebAssembly features. If this
+    /// option is disabled then component-model features related to concurrency
+    /// will all be disabled. If this option is enabled, then the options will
+    /// retain their normal defaults. It is not valid to create a [`Config`]
+    /// with component-model-async explicitly enabled and this option explicitly
+    /// disabled, however.
+    ///
+    /// This option defaults to `true`.
+    ///
+    /// [`Store`]: crate::Store
+    /// [`Store::run_concurrent`]: crate::Store::run_concurrent
+    /// [`Func::call_concurrent`]: crate::component::Func::call_concurrent
+    /// [`StreamReader`]: crate::component::StreamReader
+    pub fn concurrency_support(&mut self, enable: bool) -> &mut Self {
+        self.tunables.concurrency_support = Some(enable);
+        self
+    }
+
+    /// Validate if the current configuration has conflicting overrides that prevent
+    /// execution determinism. Returns an error if a conflict exists.
+    ///
+    /// Note: Keep this in sync with [`Config::enforce_determinism`].
+    #[inline]
+    #[cfg(feature = "rr")]
+    pub(crate) fn validate_rr_determinism_conflicts(&self) -> Result<()> {
+        if let Some(v) = self.tunables.relaxed_simd_deterministic {
+            if v == false {
+                bail!("Relaxed deterministic SIMD cannot be disabled when determinism is enforced");
+            }
+        }
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some((v, _)) = self
+            .compiler_config
+            .as_ref()
+            .and_then(|c| c.settings.get("enable_nan_canonicalization"))
+        {
+            if v != "true" {
+                bail!("NaN canonicalization cannot be disabled when determinism is enforced");
+            }
+        }
+        Ok(())
+    }
+
+    /// Enable execution trace recording or replaying to the configuration.
+    ///
+    /// When either recording/replaying are enabled, validation fails if settings
+    /// that control determinism are not set appropriately. In particular, RR requires
+    /// doing the following:
+    /// * Enabling NaN canonicalization with [`Config::cranelift_nan_canonicalization`].
+    /// * Enabling deterministic relaxed SIMD with [`Config::relaxed_simd_deterministic`].
+    #[inline]
+    pub fn rr(&mut self, cfg: RRConfig) -> &mut Self {
+        self.rr_config = cfg;
+        self
+    }
+
+    /// Whether or not trap metadata is generated in compiled wasms for internal
+    /// asserts in the compiled code itself.
+    ///
+    /// Wasmtime inserts metadata within compiled artifacts which contain a
+    /// table of known trap codes for all instructions. If a trap via a signal
+    /// happens, and it's not listed in these tables, then that's considered a
+    /// fatal bug that crashes the process. This option controls whether trap
+    /// codes are inserted into metadata for internal asserts as part of
+    /// Wasmtime's translation process. These internal asserts should never be
+    /// triggered, but if they are then the process dies with a signal.
+    ///
+    /// Inserting trap metadata into compiled artifacts can take extra space in
+    /// the final artifact. The trap tables for the artifact will be larger as
+    /// they contain more trap codes to contain.
+    ///
+    /// This is intended as a debugging option and is set to `false` by
+    /// default.
+    pub fn metadata_for_internal_asserts(&mut self, enable: bool) -> &mut Self {
+        self.tunables.metadata_for_internal_asserts = Some(enable);
+        self
+    }
+
+    /// Whether or not trap metadata is generated in compiled wasms for
+    /// detection of corruption in the GC heap.
+    ///
+    /// For more information about what metadata is in this scenario, see
+    /// [`Config::metadata_for_internal_asserts`]. Note, though, that this
+    /// option is enabled by default unlike internal asserts. This is intended
+    /// as a defense-in-depth option for generated code in the face of GC heap
+    /// corruption. If the GC heap is corrupted and is detected then the
+    /// trapping instruction will be gracefully handled and delivered to the
+    /// embedder. Otherwise if this option were set to `false` then the process
+    /// would be aborted due to a signal.
+    pub fn metadata_for_gc_heap_corruption(&mut self, enable: bool) -> &mut Self {
+        self.tunables.metadata_for_gc_heap_corruption = Some(enable);
+        self
+    }
 }
 
 impl Default for Config {
@@ -2732,8 +3494,9 @@ pub enum Strategy {
     /// code generator which generates high quality machine code.
     Cranelift,
 
-    /// A baseline compiler for WebAssembly, currently under active development and not ready for
-    /// production applications.
+    /// A low-latency baseline compiler for WebAssembly.
+    /// For more details regarding ISA support and Wasm proposals support
+    /// see <https://docs.wasmtime.dev/stability-tiers.html#current-tier-status>
     Winch,
 }
 
@@ -2762,10 +3525,11 @@ impl Strategy {
 /// The properties of Wasmtime's available collectors are summarized in the
 /// following table:
 ///
-/// | Collector                   | Collects Garbage[^1] | Latency[^2] | Throughput[^3] | Allocation Speed[^4] | Heap Utilization[^5] |
-/// |-----------------------------|----------------------|-------------|----------------|----------------------|----------------------|
-/// | `DeferredReferenceCounting` | Yes, but not cycles  | 🙂         | 🙁             | 😐                   | 😐                  |
-/// | `Null`                      | No                   | 🙂         | 🙂             | 🙂                   | 🙂                  |
+/// | Collector                   | Collects Garbage[^1]  | Latency[^2] | Throughput[^3] | Allocation Speed[^4] | Heap Utilization[^5] |
+/// |-----------------------------|-----------------------|-------------|----------------|----------------------|----------------------|
+/// | `Copying`                   | Yes, including cycles | 🙁         | 🙂             | 🙂                   | 🙁                  |
+/// | `DeferredReferenceCounting` | Yes, but not cycles   | 🙂         | 🙁             | 😐                   | 😐                  |
+/// | `Null`                      | No                    | 🙂         | 🙂             | 🙂                   | 🙂                  |
 ///
 /// [^1]: Whether or not the collector is capable of collecting garbage and cyclic garbage.
 ///
@@ -2793,10 +3557,10 @@ pub enum Collector {
     ///
     /// This is generally what you want for most projects and indicates that the
     /// `wasmtime` crate itself should make the decision about what the best
-    /// collector for a wasm module is.
+    /// collector to use is.
     ///
-    /// Currently this always defaults to the deferred reference-counting
-    /// collector, but the default value may change over time.
+    /// Currently this always defaults to the copying collector, but the default
+    /// value may change over time.
     Auto,
 
     /// The deferred reference-counting collector.
@@ -2830,6 +3594,20 @@ pub enum Collector {
     /// collectors, as this collector imposes as close to zero throughput and
     /// latency overhead as possible.
     Null,
+
+    /// The copying collector.
+    ///
+    /// A tracing collector that splits the GC heap in half, bump-allocates
+    /// objects in one half until it fills up, and then does a GC and copies
+    /// live objects into the other half, and repeats the process. It has fast
+    /// allocation, collects cyclic garbage, and good collection throughput,
+    /// however it suffers from poor latency due to its stop-the-world
+    /// collections and poor heap utilization due to only using half the GC
+    /// heap's full capacity at any given time.
+    ///
+    /// Note that this collector is still under construction and is not yet
+    /// functional.
+    Copying,
 }
 
 impl Default for Collector {
@@ -2843,7 +3621,9 @@ impl Collector {
     fn not_auto(&self) -> Option<Collector> {
         match self {
             Collector::Auto => {
-                if cfg!(feature = "gc-drc") {
+                if cfg!(feature = "gc-copying") {
+                    Some(Collector::Copying)
+                } else if cfg!(feature = "gc-drc") {
                     Some(Collector::DeferredReferenceCounting)
                 } else if cfg!(feature = "gc-null") {
                     Some(Collector::Null)
@@ -2874,12 +3654,20 @@ impl Collector {
                  the `gc-null` feature was not enabled at compile time",
             ),
 
+            #[cfg(feature = "gc-copying")]
+            Some(c @ Collector::Copying) => Ok(c),
+            #[cfg(not(feature = "gc-copying"))]
+            Some(Collector::Copying) => bail!(
+                "cannot create an engine using the copying collector because \
+                 the `gc-copying` feature was not enabled at compile time",
+            ),
+
             Some(Collector::Auto) => unreachable!(),
 
             None => bail!(
                 "cannot create an engine with GC support when none of the \
                  collectors are available; enable one of the following \
-                 features: `gc-drc`, `gc-null`",
+                 features: `gc-drc`, `gc-null`, `gc-copying`",
             ),
         }
     }
@@ -2910,6 +3698,22 @@ pub enum RegallocAlgorithm {
     /// results in better register utilization, producing fewer spills
     /// and moves, but can cause super-linear compile runtime.
     Backtracking,
+    /// Generates acceptable code very quickly.
+    ///
+    /// This algorithm performs a single pass through the code,
+    /// guaranteed to work in linear time.  (Note that the rest of
+    /// Cranelift is not necessarily guaranteed to run in linear time,
+    /// however.) It cannot undo earlier decisions, however, and it
+    /// cannot foresee constraints or issues that may occur further
+    /// ahead in the code, so the code may have more spills and moves as
+    /// a result.
+    ///
+    /// > **Note**: This algorithm is not yet production-ready and has
+    /// > historically had known problems. It is not recommended to enable this
+    /// > algorithm for security-sensitive applications and the Wasmtime project
+    /// > does not consider this configuration option for issuing security
+    /// > advisories at this time.
+    SinglePass,
 }
 
 /// Select which profiling technique to support.
@@ -2950,16 +3754,17 @@ pub enum WasmBacktraceDetails {
     Environment,
 }
 
-/// Describe the tri-state configuration of memory protection keys (MPK).
+/// Describe the tri-state configuration of keys such as MPK or PAGEMAP_SCAN.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum MpkEnabled {
-    /// Use MPK if supported by the current system; fall back to guard regions
-    /// otherwise.
+pub enum Enabled {
+    /// Enable this feature if it's detected on the host system, otherwise leave
+    /// it disabled.
     Auto,
-    /// Use MPK or fail if not supported.
-    Enable,
-    /// Do not use MPK.
-    Disable,
+    /// Enable this feature and fail configuration if the feature is not
+    /// detected on the host system.
+    Yes,
+    /// Do not enable this feature, even if the host system supports it.
+    No,
 }
 
 /// Configuration options used with [`InstanceAllocationStrategy::Pooling`] to
@@ -3039,7 +3844,7 @@ pub enum MpkEnabled {
 /// Another disadvantage of the pooling allocator is that it may keep memory
 /// alive when nothing is using it. A previously used slot for an instance might
 /// have paged-in memory that will not get paged out until the
-/// [`Engine`](crate::Engine) owning the pooling allocator is dropped. While
+/// [`Engine`] owning the pooling allocator is dropped. While
 /// suitable for some applications this behavior may not be suitable for all
 /// applications.
 ///
@@ -3053,13 +3858,167 @@ pub enum MpkEnabled {
 /// [`mprotect`]: https://man7.org/linux/man-pages/man2/mprotect.2.html
 /// [`mmap`]: https://man7.org/linux/man-pages/man2/mmap.2.html
 /// [`munmap`]: https://man7.org/linux/man-pages/man2/munmap.2.html
-#[cfg(feature = "pooling-allocator")]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PoolingAllocationConfig {
-    config: crate::runtime::vm::PoolingInstanceAllocatorConfig,
+    /// See `PoolingAllocatorConfig::max_unused_warm_slots` in `wasmtime`
+    pub(crate) max_unused_warm_slots: u32,
+    /// The target number of decommits to do per batch. This is not precise, as
+    /// we can queue up decommits at times when we aren't prepared to
+    /// immediately flush them, and so we may go over this target size
+    /// occasionally.
+    pub(crate) decommit_batch_size: usize,
+    /// The size, in bytes, of async stacks to allocate (not including the guard
+    /// page).
+    #[cfg_attr(
+        not(all(feature = "async", feature = "pooling-allocator")),
+        expect(dead_code, reason = "easier to cfg")
+    )]
+    pub(crate) stack_size: usize,
+    /// The limits to apply to instances allocated within this allocator.
+    pub(crate) limits: InstanceLimits,
+    /// Whether or not async stacks are zeroed after use.
+    #[cfg_attr(
+        not(all(feature = "async", feature = "pooling-allocator")),
+        expect(dead_code, reason = "easier to cfg")
+    )]
+    pub(crate) async_stack_zeroing: bool,
+    /// If async stack zeroing is enabled and the host platform is Linux this is
+    /// how much memory to zero out with `memset`.
+    ///
+    /// The rest of memory will be zeroed out with `madvise`.
+    pub(crate) async_stack_keep_resident: usize,
+    /// How much linear memory, in bytes, to keep resident after resetting for
+    /// use with the next instance. This much memory will be `memset` to zero
+    /// when a linear memory is deallocated.
+    ///
+    /// Memory exceeding this amount in the wasm linear memory will be released
+    /// with `madvise` back to the kernel.
+    ///
+    /// Only applicable on Linux.
+    pub(crate) linear_memory_keep_resident: usize,
+    /// Same as `linear_memory_keep_resident` but for tables.
+    pub(crate) table_keep_resident: usize,
+    /// Whether to enable memory protection keys.
+    pub(crate) memory_protection_keys: Enabled,
+    /// How many memory protection keys to allocate.
+    pub(crate) max_memory_protection_keys: usize,
+    /// Whether to enable PAGEMAP_SCAN on Linux.
+    pub(crate) pagemap_scan: Enabled,
 }
 
-#[cfg(feature = "pooling-allocator")]
+impl Default for PoolingAllocationConfig {
+    fn default() -> Self {
+        Self {
+            max_unused_warm_slots: 100,
+            decommit_batch_size: 1,
+            stack_size: 2 << 20,
+            limits: InstanceLimits::default(),
+            async_stack_zeroing: false,
+            async_stack_keep_resident: 0,
+            linear_memory_keep_resident: 0,
+            table_keep_resident: 0,
+            memory_protection_keys: Enabled::No,
+            max_memory_protection_keys: 16,
+            pagemap_scan: Enabled::No,
+        }
+    }
+}
+
+/// Instance-related limit configuration for pooling.
+///
+/// More docs on this can be found at `wasmtime::PoolingAllocationConfig`.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct InstanceLimits {
+    /// The maximum number of component instances that may be allocated
+    /// concurrently.
+    pub(crate) total_component_instances: u32,
+
+    /// The maximum size of a component's `VMComponentContext`, including
+    /// the aggregate size of all its inner core modules' `VMContext` sizes.
+    pub(crate) component_instance_size: usize,
+
+    /// The maximum number of core module instances that may be allocated
+    /// concurrently.
+    pub(crate) total_core_instances: u32,
+
+    /// The maximum number of core module instances that a single component may
+    /// transitively contain.
+    pub(crate) max_core_instances_per_component: u32,
+
+    /// The maximum number of Wasm linear memories that a component may
+    /// transitively contain.
+    pub(crate) max_memories_per_component: u32,
+
+    /// The maximum number of tables that a component may transitively contain.
+    pub(crate) max_tables_per_component: u32,
+
+    /// The total number of linear memories in the pool, across all instances.
+    pub(crate) total_memories: u32,
+
+    /// The total number of tables in the pool, across all instances.
+    pub(crate) total_tables: u32,
+
+    /// The total number of async stacks in the pool, across all instances.
+    pub(crate) total_stacks: u32,
+
+    /// Maximum size of a core instance's `VMContext`.
+    pub(crate) core_instance_size: usize,
+
+    /// Maximum number of tables per instance.
+    pub(crate) max_tables_per_module: u32,
+
+    /// Maximum number of word-size elements per table.
+    ///
+    /// Note that tables for element types such as continuations
+    /// that use more than one word of storage may store fewer
+    /// elements.
+    pub(crate) table_elements: usize,
+
+    /// Maximum number of linear memories per instance.
+    pub(crate) max_memories_per_module: u32,
+
+    /// Maximum byte size of a linear memory, must be smaller than
+    /// `memory_reservation` in `Tunables`.
+    pub(crate) max_memory_size: usize,
+
+    /// The total number of GC heaps in the pool, across all instances.
+    pub(crate) total_gc_heaps: u32,
+}
+
+impl Default for InstanceLimits {
+    fn default() -> Self {
+        let total = if cfg!(target_pointer_width = "32") {
+            100
+        } else {
+            1000
+        };
+        // See doc comments for `wasmtime::PoolingAllocationConfig` for these
+        // default values
+        Self {
+            total_component_instances: total,
+            component_instance_size: 1 << 20, // 1 MiB
+            total_core_instances: total,
+            max_core_instances_per_component: u32::MAX,
+            max_memories_per_component: u32::MAX,
+            max_tables_per_component: u32::MAX,
+            total_memories: total,
+            total_tables: total,
+            total_stacks: total,
+            core_instance_size: 1 << 20, // 1 MiB
+            max_tables_per_module: 1,
+            // NB: in #8504 it was seen that a C# module in debug module can
+            // have 10k+ elements.
+            table_elements: 20_000,
+            max_memories_per_module: 1,
+            #[cfg(target_pointer_width = "64")]
+            max_memory_size: 1 << 32, // 4G,
+            #[cfg(target_pointer_width = "32")]
+            max_memory_size: 10 << 20, // 10 MiB
+            total_gc_heaps: total,
+        }
+    }
+}
+
 impl PoolingAllocationConfig {
     /// Returns a new configuration builder with all default settings
     /// configured.
@@ -3119,7 +4078,7 @@ impl PoolingAllocationConfig {
     ///
     /// The default value for this option is `100`.
     pub fn max_unused_warm_slots(&mut self, max: u32) -> &mut Self {
-        self.config.max_unused_warm_slots = max;
+        self.max_unused_warm_slots = max;
         self
     }
 
@@ -3129,28 +4088,33 @@ impl PoolingAllocationConfig {
     /// aren't prepared to immediately flush them, and so we may go over this
     /// target size occasionally.
     ///
+    /// Note additionally that the queue of not-yet-decommitted entities is
+    /// sharded to reduce lock contention: one shard per available CPU, capped
+    /// at 16. Each shard batches up to this many decommits independently,
+    /// meaning that up to `min(available_parallelism, 16) * (batch_size - 1)`
+    /// decommits may be queued and not yet flushed at any given time.
+    ///
     /// A batch size of one effectively disables batching.
     ///
     /// Defaults to `1`.
     pub fn decommit_batch_size(&mut self, batch_size: usize) -> &mut Self {
-        self.config.decommit_batch_size = batch_size;
+        self.decommit_batch_size = batch_size;
         self
     }
 
     /// How much memory, in bytes, to keep resident for async stacks allocated
     /// with the pooling allocator.
     ///
-    /// When [`PoolingAllocationConfig::async_stack_zeroing`] is enabled then
-    /// Wasmtime will reset the contents of async stacks back to zero upon
-    /// deallocation. This option can be used to perform the zeroing operation
-    /// with `memset` up to a certain threshold of bytes instead of using system
-    /// calls to reset the stack to zero.
+    /// When [`Config::async_stack_zeroing`] is enabled then Wasmtime will reset
+    /// the contents of async stacks back to zero upon deallocation. This option
+    /// can be used to perform the zeroing operation with `memset` up to a
+    /// certain threshold of bytes instead of using system calls to reset the
+    /// stack to zero.
     ///
     /// Note that when using this option the memory with async stacks will
     /// never be decommitted.
-    #[cfg(feature = "async")]
     pub fn async_stack_keep_resident(&mut self, size: usize) -> &mut Self {
-        self.config.async_stack_keep_resident = size;
+        self.async_stack_keep_resident = size;
         self
     }
 
@@ -3166,7 +4130,7 @@ impl PoolingAllocationConfig {
     /// which can, in some configurations, reduce the number of page faults
     /// taken when a slot is reused.
     pub fn linear_memory_keep_resident(&mut self, size: usize) -> &mut Self {
-        self.config.linear_memory_keep_resident = size;
+        self.linear_memory_keep_resident = size;
         self
     }
 
@@ -3180,7 +4144,7 @@ impl PoolingAllocationConfig {
     /// [`PoolingAllocationConfig::linear_memory_keep_resident`] except that it
     /// is applicable to tables instead.
     pub fn table_keep_resident(&mut self, size: usize) -> &mut Self {
-        self.config.table_keep_resident = size;
+        self.table_keep_resident = size;
         self
     }
 
@@ -3198,12 +4162,13 @@ impl PoolingAllocationConfig {
     /// where `max_component_instance_size` is rounded up to the size and alignment
     /// of the internal representation of the metadata.
     pub fn total_component_instances(&mut self, count: u32) -> &mut Self {
-        self.config.limits.total_component_instances = count;
+        self.limits.total_component_instances = count;
         self
     }
 
     /// The maximum size, in bytes, allocated for a component instance's
-    /// `VMComponentContext` metadata.
+    /// `VMComponentContext` metadata as well as the aggregate size of this
+    /// component's core instances `VMContext` metadata.
     ///
     /// The [`wasmtime::component::Instance`][crate::component::Instance] type
     /// has a static size but its internal `VMComponentContext` is dynamically
@@ -3220,10 +4185,17 @@ impl PoolingAllocationConfig {
     /// module will fail at runtime with an error indicating how many bytes were
     /// needed.
     ///
+    /// In addition to the memory in the runtime for the component itself,
+    /// components contain one or more core module instances. Each of these
+    /// require some memory in the runtime as described in
+    /// [`PoolingAllocationConfig::max_core_instance_size`]. The limit here
+    /// applies against the sum of all of these individual allocations.
+    ///
     /// The default value for this is 1MiB.
     ///
-    /// This provides an upper-bound on the total size of component
-    /// metadata-related allocations, along with
+    /// This provides an upper-bound on the total size of all component's
+    /// metadata-related allocations (for both the component and its embedded
+    /// core module instances), along with
     /// [`PoolingAllocationConfig::total_component_instances`]. The upper bound is
     ///
     /// ```text
@@ -3233,7 +4205,7 @@ impl PoolingAllocationConfig {
     /// where `max_component_instance_size` is rounded up to the size and alignment
     /// of the internal representation of the metadata.
     pub fn max_component_instance_size(&mut self, size: usize) -> &mut Self {
-        self.config.limits.component_instance_size = size;
+        self.limits.component_instance_size = size;
         self
     }
 
@@ -3249,7 +4221,7 @@ impl PoolingAllocationConfig {
     /// If a component will instantiate more core instances than `count`, then
     /// the component will fail to instantiate.
     pub fn max_core_instances_per_component(&mut self, count: u32) -> &mut Self {
-        self.config.limits.max_core_instances_per_component = count;
+        self.limits.max_core_instances_per_component = count;
         self
     }
 
@@ -3265,7 +4237,7 @@ impl PoolingAllocationConfig {
     /// If a component transitively contains more linear memories than `count`,
     /// then the component will fail to instantiate.
     pub fn max_memories_per_component(&mut self, count: u32) -> &mut Self {
-        self.config.limits.max_memories_per_component = count;
+        self.limits.max_memories_per_component = count;
         self
     }
 
@@ -3281,7 +4253,7 @@ impl PoolingAllocationConfig {
     /// If a component will transitively contains more tables than `count`, then
     /// the component will fail to instantiate.
     pub fn max_tables_per_component(&mut self, count: u32) -> &mut Self {
-        self.config.limits.max_tables_per_component = count;
+        self.limits.max_tables_per_component = count;
         self
     }
 
@@ -3304,7 +4276,7 @@ impl PoolingAllocationConfig {
     /// TiB. That might seem like a lot, but each linear memory will *reserve* 6
     /// GiB of space by default.
     pub fn total_memories(&mut self, count: u32) -> &mut Self {
-        self.config.limits.total_memories = count;
+        self.limits.total_memories = count;
         self
     }
 
@@ -3318,7 +4290,7 @@ impl PoolingAllocationConfig {
     /// supported by an instance (see `table_elements` to control the size of
     /// each table).
     pub fn total_tables(&mut self, count: u32) -> &mut Self {
-        self.config.limits.total_tables = count;
+        self.limits.total_tables = count;
         self
     }
 
@@ -3329,7 +4301,7 @@ impl PoolingAllocationConfig {
     /// pooling instance allocator.
     #[cfg(feature = "async")]
     pub fn total_stacks(&mut self, count: u32) -> &mut Self {
-        self.config.limits.total_stacks = count;
+        self.limits.total_stacks = count;
         self
     }
 
@@ -3347,7 +4319,7 @@ impl PoolingAllocationConfig {
     /// where `max_core_instance_size` is rounded up to the size and alignment of
     /// the internal representation of the metadata.
     pub fn total_core_instances(&mut self, count: u32) -> &mut Self {
-        self.config.limits.total_core_instances = count;
+        self.limits.total_core_instances = count;
         self
     }
 
@@ -3382,7 +4354,7 @@ impl PoolingAllocationConfig {
     /// where `max_core_instance_size` is rounded up to the size and alignment of
     /// the internal representation of the metadata.
     pub fn max_core_instance_size(&mut self, size: usize) -> &mut Self {
-        self.config.limits.core_instance_size = size;
+        self.limits.core_instance_size = size;
         self
     }
 
@@ -3395,7 +4367,7 @@ impl PoolingAllocationConfig {
     /// sizeof(VMTableDefinition)` for each instance regardless of how many
     /// tables are defined by an instance's module.
     pub fn max_tables_per_module(&mut self, tables: u32) -> &mut Self {
-        self.config.limits.max_tables_per_module = tables;
+        self.limits.max_tables_per_module = tables;
         self
     }
 
@@ -3414,7 +4386,7 @@ impl PoolingAllocationConfig {
     /// Therefore, the space reserved for each instance is `tables *
     /// table_elements * sizeof::<*const ()>`.
     pub fn table_elements(&mut self, elements: usize) -> &mut Self {
-        self.config.limits.table_elements = elements;
+        self.limits.table_elements = elements;
         self
     }
 
@@ -3428,7 +4400,7 @@ impl PoolingAllocationConfig {
     /// sizeof(VMMemoryDefinition)` for each core instance regardless of how
     /// many memories are defined by the core instance's module.
     pub fn max_memories_per_module(&mut self, memories: u32) -> &mut Self {
-        self.config.limits.max_memories_per_module = memories;
+        self.limits.max_memories_per_module = memories;
         self
     }
 
@@ -3456,7 +4428,7 @@ impl PoolingAllocationConfig {
     /// by the [`Config::memory_reservation`] setting and this method's
     /// configuration cannot exceed [`Config::memory_reservation`].
     pub fn max_memory_size(&mut self, bytes: usize) -> &mut Self {
-        self.config.limits.max_memory_size = bytes;
+        self.limits.max_memory_size = bytes;
         self
     }
 
@@ -3482,11 +4454,11 @@ impl PoolingAllocationConfig {
     ///
     /// - `auto`: if MPK support is available the guard regions are removed; if
     ///   not, the guard regions remain
-    /// - `enable`: use MPK to eliminate guard regions; fail if MPK is not
+    /// - `yes`: use MPK to eliminate guard regions; fail if MPK is not
     ///   supported
-    /// - `disable`: never use MPK
+    /// - `no`: never use MPK
     ///
-    /// By default this value is `disabled`, but may become `auto` in future
+    /// By default this value is `no`, but may become `auto` in future
     /// releases.
     ///
     /// __WARNING__: this configuration options is still experimental--use at
@@ -3494,8 +4466,8 @@ impl PoolingAllocationConfig {
     /// regions; you may observe segmentation faults if anything is
     /// misconfigured.
     #[cfg(feature = "memory-protection-keys")]
-    pub fn memory_protection_keys(&mut self, enable: MpkEnabled) -> &mut Self {
-        self.config.memory_protection_keys = enable;
+    pub fn memory_protection_keys(&mut self, enable: Enabled) -> &mut Self {
+        self.memory_protection_keys = enable;
         self
     }
 
@@ -3513,14 +4485,14 @@ impl PoolingAllocationConfig {
     /// other engines.
     #[cfg(feature = "memory-protection-keys")]
     pub fn max_memory_protection_keys(&mut self, max: usize) -> &mut Self {
-        self.config.max_memory_protection_keys = max;
+        self.max_memory_protection_keys = max;
         self
     }
 
     /// Check if memory protection keys (MPK) are available on the current host.
     ///
     /// This is a convenience method for determining MPK availability using the
-    /// same method that [`MpkEnabled::Auto`] does. See
+    /// same method that [`Enabled::Auto`] does. See
     /// [`PoolingAllocationConfig::memory_protection_keys`] for more
     /// information.
     #[cfg(feature = "memory-protection-keys")]
@@ -3538,8 +4510,186 @@ impl PoolingAllocationConfig {
     /// store.
     #[cfg(feature = "gc")]
     pub fn total_gc_heaps(&mut self, count: u32) -> &mut Self {
-        self.config.limits.total_gc_heaps = count;
+        self.limits.total_gc_heaps = count;
         self
+    }
+
+    /// Configures whether the Linux-specific [`PAGEMAP_SCAN` ioctl][ioctl] is
+    /// used to help reset linear memory.
+    ///
+    /// When [`Self::linear_memory_keep_resident`] or
+    /// [`Self::table_keep_resident`] options are configured to nonzero values
+    /// the default behavior is to `memset` the lowest addresses of a table or
+    /// memory back to their original contents. With the `PAGEMAP_SCAN` ioctl on
+    /// Linux this can be done to more intelligently scan for resident pages in
+    /// the region and only reset those pages back to their original contents
+    /// with `memset` rather than assuming the low addresses are all resident.
+    ///
+    /// This ioctl has the potential to provide a number of performance benefits
+    /// in high-reuse and high concurrency scenarios. Notably this enables
+    /// Wasmtime to scan the entire region of WebAssembly linear memory and
+    /// manually reset memory back to its original contents, up to
+    /// [`Self::linear_memory_keep_resident`] bytes, possibly skipping an
+    /// `madvise` entirely. This can be more efficient by avoiding removing
+    /// pages from the address space entirely and additionally ensuring that
+    /// future use of the linear memory doesn't incur page faults as the pages
+    /// remain resident.
+    ///
+    /// At this time this configuration option is still being evaluated as to
+    /// how appropriate it is for all use cases. It currently defaults to
+    /// `no` or disabled but may change to `auto`, enable if supported, in the
+    /// future. This option is only supported on Linux and requires a kernel
+    /// version of 6.7 or higher.
+    ///
+    /// [ioctl]: https://www.man7.org/linux/man-pages/man2/PAGEMAP_SCAN.2const.html
+    pub fn pagemap_scan(&mut self, enable: Enabled) -> &mut Self {
+        self.pagemap_scan = enable;
+        self
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::decommit_batch_size`], if enabled.
+    pub fn get_decommit_batch_size(&self) -> usize {
+        self.decommit_batch_size
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_unused_warm_slots`], if enabled.
+    pub fn get_max_unused_warm_slots(&self) -> u32 {
+        self.max_unused_warm_slots
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::linear_memory_keep_resident`], if
+    /// enabled.
+    pub fn get_memory_keep_resident(&self) -> usize {
+        self.linear_memory_keep_resident
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::table_keep_resident`], if enabled.
+    pub fn get_table_keep_resident(&self) -> usize {
+        self.table_keep_resident
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::async_stack_keep_resident`], if
+    /// enabled.
+    pub fn get_async_stack_keep_resident(&self) -> usize {
+        self.async_stack_keep_resident
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::memory_protection_keys`], if enabled.
+    pub fn get_memory_protection_keys(&self) -> Enabled {
+        self.memory_protection_keys
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_memory_protection_keys`], if
+    /// enabled.
+    pub fn get_max_memory_protection_keys(&self) -> usize {
+        self.max_memory_protection_keys
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::pagemap_scan`], if enabled.
+    pub fn get_pagemap_scan(&self) -> Enabled {
+        self.pagemap_scan
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::total_core_instances`], if enabled.
+    pub fn get_total_core_instances(&self) -> u32 {
+        self.limits.total_core_instances
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::total_component_instances`], if
+    /// enabled.
+    pub fn get_total_component_instances(&self) -> u32 {
+        self.limits.total_component_instances
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::total_memories`], if enabled.
+    pub fn get_total_memories(&self) -> u32 {
+        self.limits.total_memories
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::total_tables`], if enabled.
+    pub fn get_total_tables(&self) -> u32 {
+        self.limits.total_tables
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::total_stacks`], if enabled.
+    pub fn get_total_stacks(&self) -> u32 {
+        self.limits.total_stacks
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::total_gc_heaps`], if enabled.
+    pub fn get_total_gc_heaps(&self) -> u32 {
+        self.limits.total_gc_heaps
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_memory_size`], if enabled.
+    pub fn get_max_memory_size(&self) -> usize {
+        self.limits.max_memory_size
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::table_elements`], if enabled.
+    pub fn get_table_elements(&self) -> usize {
+        self.limits.table_elements
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_core_instance_size`], if enabled.
+    pub fn get_max_core_instance_size(&self) -> usize {
+        self.limits.core_instance_size
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_component_instance_size`], if
+    /// enabled.
+    pub fn get_max_component_instance_size(&self) -> usize {
+        self.limits.component_instance_size
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_core_instances_per_component`], if
+    /// enabled.
+    pub fn get_max_core_instances_per_component(&self) -> u32 {
+        self.limits.max_core_instances_per_component
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_memories_per_component`], if
+    /// enabled.
+    pub fn get_max_memories_per_component(&self) -> u32 {
+        self.limits.max_memories_per_component
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_tables_per_component`], if enabled.
+    pub fn get_max_tables_per_component(&self) -> u32 {
+        self.limits.max_tables_per_component
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_tables_per_module`], if enabled.
+    pub fn get_max_tables_per_module(&self) -> u32 {
+        self.limits.max_tables_per_module
+    }
+
+    /// Returns the configured
+    /// [`PoolingAllocationConfig::max_memories_per_module`], if enabled.
+    pub fn get_max_memories_per_module(&self) -> u32 {
+        self.limits.max_memories_per_module
     }
 }
 
@@ -3551,6 +4701,8 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
             "lse" => Some(std::arch::is_aarch64_feature_detected!("lse")),
             "paca" => Some(std::arch::is_aarch64_feature_detected!("paca")),
             "fp16" => Some(std::arch::is_aarch64_feature_detected!("fp16")),
+            "dotprod" => Some(std::arch::is_aarch64_feature_detected!("dotprod")),
+            "i8mm" => Some(std::arch::is_aarch64_feature_detected!("i8mm")),
 
             _ => None,
         };
@@ -3606,6 +4758,7 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
             "avx" => Some(std::is_x86_feature_detected!("avx")),
             "avx2" => Some(std::is_x86_feature_detected!("avx2")),
             "fma" => Some(std::is_x86_feature_detected!("fma")),
+            "avxvnni" => Some(std::is_x86_feature_detected!("avxvnni")),
             "bmi1" => Some(std::is_x86_feature_detected!("bmi1")),
             "bmi2" => Some(std::is_x86_feature_detected!("bmi2")),
             "avx512bitalg" => Some(std::is_x86_feature_detected!("avx512bitalg")),
@@ -3613,6 +4766,7 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
             "avx512f" => Some(std::is_x86_feature_detected!("avx512f")),
             "avx512vl" => Some(std::is_x86_feature_detected!("avx512vl")),
             "avx512vbmi" => Some(std::is_x86_feature_detected!("avx512vbmi")),
+            "avx512vnni" => Some(std::is_x86_feature_detected!("avx512vnni")),
             "lzcnt" => Some(std::is_x86_feature_detected!("lzcnt")),
 
             _ => None,
@@ -3626,5 +4780,353 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
     {
         let _ = feature;
         return None;
+    }
+}
+
+// What follows in this impl block is intended to be a somewhat-mechanical
+// mostly-complete set of getters for relevant configuration options on
+// `Config`. The `Config` type does not reflect a complete configuration so
+// default values cannot be directly read from it. An `Engine`, however,
+// represents a concrete and complete configuration with all default values
+// fully specified. The purpose of these getters are then to perform a dual
+// function of reflecting what was explicitly configured above as well as
+// defaults that Wasmtime sets.
+//
+// The current pattern is:
+//
+// * All methods are `get_<config_name>`
+// * Return values return `T` instead of `Option<T>` where possible unless the
+//   state for `T` is completely missing.
+//
+// This impl is primarily in service of
+// `wasmtime_cli_flags::CommonOptions::from_engine` at this time, and CLI flags
+// are not as comprehensive as `Config` options, but it's expected that the set
+// will settle/grow over time.
+impl Engine {
+    /// Returns the configured [`Config::memory_may_move`] value.
+    pub fn get_memory_may_move(&self) -> bool {
+        self.tunables().memory_may_move
+    }
+
+    /// Returns the configured [`Config::memory_reservation`] value.
+    pub fn get_memory_reservation(&self) -> u64 {
+        self.tunables().memory_reservation
+    }
+
+    /// Returns the configured [`Config::memory_reservation_for_growth`] value.
+    pub fn get_memory_reservation_for_growth(&self) -> u64 {
+        self.tunables().memory_reservation_for_growth
+    }
+
+    /// Returns the configured [`Config::memory_guard_size`] value.
+    pub fn get_memory_guard_size(&self) -> u64 {
+        self.tunables().memory_guard_size
+    }
+
+    /// Returns the configured [`Config::gc_heap_may_move`] value.
+    pub fn get_gc_heap_may_move(&self) -> bool {
+        self.tunables().gc_heap_may_move
+    }
+
+    /// Returns the configured [`Config::gc_heap_reservation`] value.
+    pub fn get_gc_heap_reservation(&self) -> u64 {
+        self.tunables().gc_heap_reservation
+    }
+
+    /// Returns the configured [`Config::gc_heap_initial_size`] value.
+    pub fn get_gc_heap_initial_size(&self) -> u64 {
+        self.tunables().gc_heap_initial_size
+    }
+
+    /// Returns the configured [`Config::gc_heap_reservation_for_growth`] value.
+    pub fn get_gc_heap_reservation_for_growth(&self) -> u64 {
+        self.tunables().gc_heap_reservation_for_growth
+    }
+
+    /// Returns the configured [`Config::gc_heap_guard_size`] value.
+    pub fn get_gc_heap_guard_size(&self) -> u64 {
+        self.tunables().gc_heap_guard_size
+    }
+
+    /// Returns the configured [`Config::guard_before_linear_memory`] value.
+    pub fn get_guard_before_linear_memory(&self) -> bool {
+        self.tunables().guard_before_linear_memory
+    }
+
+    /// Returns the configured [`Config::table_lazy_init`] value.
+    pub fn get_table_lazy_init(&self) -> bool {
+        self.tunables().table_lazy_init
+    }
+
+    /// Returns the configured [`Config::memory_init_cow`] value.
+    pub fn get_memory_init_cow(&self) -> bool {
+        self.tunables().memory_init_cow
+    }
+
+    /// Returns the configured [`Config::memory_guaranteed_dense_image_size`] value.
+    pub fn get_memory_guaranteed_dense_image_size(&self) -> u64 {
+        self.config().memory_guaranteed_dense_image_size
+    }
+
+    /// Returns the configured [`Config::signals_based_traps`] value.
+    pub fn get_signals_based_traps(&self) -> bool {
+        self.tunables().signals_based_traps
+    }
+
+    /// Returns the configured [`Config::gc_zeal_alloc_counter`] value.
+    pub fn get_gc_zeal_alloc_counter(&self) -> Option<core::num::NonZeroU32> {
+        self.tunables().gc_zeal_alloc_counter
+    }
+
+    /// Returns the configured [`Config::cranelift_opt_level`] value.
+    pub fn get_cranelift_opt_level(&self) -> Option<OptLevel> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(compiler) = self.compiler() {
+            let flags = compiler.flags();
+            let (_, FlagValue::Enum(opt)) = flags.iter().find(|(f, _)| *f == "opt_level")? else {
+                return None;
+            };
+            return match &opt[..] {
+                "none" => Some(OptLevel::None),
+                "speed" => Some(OptLevel::Speed),
+                "speed_and_size" => Some(OptLevel::SpeedAndSize),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Returns the configured [`Config::cranelift_regalloc_algorithm`] value.
+    pub fn get_cranelift_regalloc_algorithm(&self) -> Option<RegallocAlgorithm> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(compiler) = self.compiler() {
+            let flags = compiler.flags();
+            let (_, FlagValue::Enum(opt)) =
+                flags.iter().find(|(f, _)| *f == "regalloc_algorithm")?
+            else {
+                return None;
+            };
+            return match &opt[..] {
+                "backtracking" => Some(RegallocAlgorithm::Backtracking),
+                "single_pass" => Some(RegallocAlgorithm::SinglePass),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Returns the configured [`Config::strategy`] value.
+    pub fn get_strategy(&self) -> Option<Strategy> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        return self.config().compiler_config.as_ref()?.strategy;
+        #[cfg(not(any(feature = "cranelift", feature = "winch")))]
+        return None;
+    }
+
+    /// Returns the configured [`Config::collector`] value.
+    pub fn get_collector(&self) -> Option<Collector> {
+        #[cfg(feature = "gc")]
+        return Some(self.config().collector);
+        #[cfg(not(feature = "gc"))]
+        return None;
+    }
+
+    /// Returns the configured [`Config::cranelift_debug_verifier`] value.
+    pub fn get_cranelift_debug_verifier(&self) -> Option<bool> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(compiler) = self.compiler() {
+            let flags = compiler.flags();
+            let (_, FlagValue::Bool(b)) = flags.iter().find(|(f, _)| *f == "enable_verifier")?
+            else {
+                return None;
+            };
+            return Some(*b);
+        }
+        None
+    }
+
+    /// Returns the configured [`Config::compiler_inlining`] value.
+    pub fn get_compiler_inlining(&self) -> Inlining {
+        self.tunables().inlining
+    }
+
+    /// Returns the configured [`Config::native_unwind_info`] value.
+    pub fn get_native_unwind_info(&self) -> Option<bool> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(compiler) = self.compiler() {
+            let flags = compiler.flags();
+            let (_, FlagValue::Bool(b)) = flags.iter().find(|(f, _)| *f == "unwind_info")? else {
+                return None;
+            };
+            return Some(*b);
+        }
+        None
+    }
+
+    /// Returns the configured [`Config::parallel_compilation`] value.
+    pub fn get_parallel_compilation(&self) -> bool {
+        self.config().parallel_compilation
+    }
+
+    /// Returns the configured [`Config::metadata_for_internal_asserts`] value.
+    pub fn get_metadata_for_internal_asserts(&self) -> bool {
+        self.tunables().metadata_for_internal_asserts
+    }
+
+    /// Returns the configured [`Config::metadata_for_gc_heap_corruption`] value.
+    pub fn get_metadata_for_gc_heap_corruption(&self) -> bool {
+        self.tunables().metadata_for_gc_heap_corruption
+    }
+
+    /// Returns the runtime pooling allocator configuration, if the pooling
+    /// allocator is in use.
+    pub fn get_pooling_config(&self) -> Option<&PoolingAllocationConfig> {
+        #[cfg(feature = "pooling-allocator")]
+        {
+            Some(self.allocator().as_pooling()?.config())
+        }
+        #[cfg(not(feature = "pooling-allocator"))]
+        {
+            None
+        }
+    }
+
+    /// Returns the configured wasm proposals enabled in this engine.
+    pub fn get_wasm_features(&self) -> WasmFeatures {
+        self.features()
+    }
+
+    /// Returns the configured [`Config::async_stack_size`] value.
+    pub fn get_async_stack_size(&self) -> usize {
+        self.config().async_stack_size
+    }
+
+    /// Returns the configured [`Config::async_stack_zeroing`] value.
+    pub fn get_async_stack_zeroing(&self) -> bool {
+        self.config().async_stack_zeroing
+    }
+
+    /// Returns the configured [`Config::wasm_branch_hinting`] value.
+    pub fn get_wasm_branch_hinting(&self) -> bool {
+        self.tunables().branch_hinting
+    }
+
+    /// Returns the configured [`Config::concurrency_support`] value.
+    pub fn get_concurrency_support(&self) -> bool {
+        self.tunables().concurrency_support
+    }
+
+    /// Returns the configured [`Config::epoch_interruption`] value.
+    pub fn get_epoch_interruption(&self) -> bool {
+        self.tunables().epoch_interruption
+    }
+
+    /// Returns the configured [`Config::consume_fuel`] value.
+    pub fn get_consume_fuel(&self) -> bool {
+        self.tunables().consume_fuel
+    }
+
+    /// Returns the configured [`Config::max_wasm_stack`] value.
+    pub fn get_max_wasm_stack(&self) -> usize {
+        self.config().max_wasm_stack
+    }
+
+    /// Returns the configured [`Config::cranelift_nan_canonicalization`] value.
+    pub fn get_cranelift_nan_canonicalization(&self) -> Option<bool> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(compiler) = self.compiler() {
+            let flags = compiler.flags();
+            let (_, FlagValue::Bool(b)) = flags
+                .iter()
+                .find(|(f, _)| *f == "enable_nan_canonicalization")?
+            else {
+                return None;
+            };
+            return Some(*b);
+        }
+        None
+    }
+
+    /// Returns the configured [`Config::relaxed_simd_deterministic`] value.
+    pub fn get_relaxed_simd_deterministic(&self) -> bool {
+        self.tunables().relaxed_simd_deterministic
+    }
+
+    /// Returns the configured [`Config::shared_memory`] value.
+    pub fn get_shared_memory(&self) -> bool {
+        self.config().shared_memory
+    }
+
+    /// Returns the configured [`Config::generate_address_map`] value.
+    pub fn get_generate_address_map(&self) -> bool {
+        self.tunables().generate_address_map
+    }
+
+    /// Returns the configured [`Config::debug_info`] value.
+    pub fn get_debug_info(&self) -> bool {
+        self.tunables().debug_native
+    }
+
+    /// Returns the configured [`Config::guest_debug`] value.
+    pub fn get_guest_debug(&self) -> bool {
+        self.tunables().debug_guest
+    }
+
+    /// Returns the configured [`Config::debug_symbols`] value.
+    pub fn get_debug_symbols(&self) -> bool {
+        self.tunables().debug_symbols
+    }
+
+    /// Returns the configured [`Config::wasm_backtrace_max_frames`] value.
+    pub fn get_wasm_backtrace_max_frames(&self) -> usize {
+        self.config()
+            .wasm_backtrace_max_frames
+            .map(|f| f.get())
+            .unwrap_or(0)
+    }
+
+    /// Returns the configured [`Config::target`] value.
+    pub fn get_target(&self) -> Option<String> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(compiler) = self.compiler() {
+            return Some(compiler.triple().to_string());
+        }
+        None
+    }
+
+    /// Returns the enabled flags via [`Config::cranelift_flag_enable`].
+    pub fn get_cranelift_flags_enabled(&self) -> impl Iterator<Item = &str> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(config) = &self.config().compiler_config {
+            return config
+                .flags
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    UserSpecified::Yes => Some(k.as_str()),
+                    UserSpecified::No => None,
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
+
+        Vec::new().into_iter()
+    }
+
+    /// Returns the enabled flags via [`Config::cranelift_flag_set`].
+    pub fn get_cranelift_flags_set(&self) -> impl Iterator<Item = (&str, &str)> {
+        #[cfg(any(feature = "cranelift", feature = "winch"))]
+        if let Some(config) = &self.config().compiler_config {
+            return config
+                .settings
+                .iter()
+                .filter_map(|(k, (v, s))| match s {
+                    UserSpecified::Yes => Some((k.as_str(), v.as_str())),
+                    UserSpecified::No => None,
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
+
+        Vec::new().into_iter()
     }
 }
