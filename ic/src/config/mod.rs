@@ -543,6 +543,11 @@ mod tests {
         unsafe {
             std::env::set_var("GATEWAY_ENABLED", "true");
             std::env::set_var("DATABASE_BACKEND", "libsql");
+            std::env::set_var("LLM_BACKEND", "openai_compatible");
+            std::env::set_var("LLM_BASE_URL", "http://127.0.0.1/v1");
+            std::env::set_var("LLM_MODEL", "test-model");
+            std::env::remove_var("LUNARWING_CLOUD_AUTH_URL");
+            std::env::remove_var("LUNARWING_CLOUD_API_KEY");
             std::env::remove_var("GATEWAY_USER_TOKENS");
             std::env::remove_var("LIBSQL_URL");
             std::env::remove_var("LIBSQL_AUTH_TOKEN");
