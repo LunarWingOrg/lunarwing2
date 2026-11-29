@@ -445,6 +445,11 @@ struct MetaInfo {
     backends_used: Vec<String>,
     latency_ms: u64,
     tokens_used: Option<u32>,
+    /// Present when the requested analysis mode could not be fully honoured,
+    /// for example a `describe` request answered by OCR only because no
+    /// vision backend is configured or the vision backend failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degradation: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -660,6 +665,65 @@ fn validate_image_size(body: &[u8]) -> Result<(), AppError> {
     } else {
         Ok(())
     }
+}
+
+/// Decode the `image` field of a request.
+///
+/// The wire contract is base64-encoded image bytes. Callers occasionally pass
+/// a workspace path (`./shot.png`) instead; the raw base64 decoder reports
+/// that as an opaque "Invalid symbol 46, offset 0". Detect the path shape on a
+/// decode failure and explain the contract, since this service cannot read the
+/// caller's filesystem.
+fn decode_image_field(image: &str) -> Result<Vec<u8>, AppError> {
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest(
+            "'image' is empty; expected base64-encoded image bytes".to_string(),
+        ));
+    }
+
+    match base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            if looks_like_path(trimmed) {
+                Err(AppError::BadRequest(format!(
+                    "'image' looks like a file path ('{trimmed}'), not base64-encoded image bytes. \
+                     This service cannot read caller paths; read the file and send its raw bytes \
+                     base64-encoded."
+                )))
+            } else {
+                Err(AppError::BadRequest(format!(
+                    "Invalid base64 in 'image': {e}; expected base64-encoded image bytes"
+                )))
+            }
+        }
+    }
+}
+
+/// Heuristic for "this is a filesystem path, not a base64 payload".
+///
+/// Only consulted after base64 decoding fails, so a valid payload can never be
+/// misclassified. Paths have a leading anchor, a Windows separator, or an
+/// image extension in the last segment; standard base64 contains none of `.`,
+/// `~`, `\`, or `/`-as-directory separators.
+fn looks_like_path(value: &str) -> bool {
+    if value.contains(['\n', '\r']) || value.len() > 4096 {
+        return false;
+    }
+    let last_segment = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    let has_image_extension = last_segment
+        .rsplit_once('.')
+        .map(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" | "gif"
+            )
+        })
+        .unwrap_or(false);
+    if has_image_extension || value.contains('\\') || value.starts_with('~') {
+        return true;
+    }
+    value.starts_with('/') || value.starts_with("./") || value.starts_with("../")
 }
 
 async fn run_tesseract(image_bytes: &[u8], lang: &str) -> Result<OcrResult, AppError> {
@@ -1061,11 +1125,7 @@ async fn vision_analyze_handler(
     let req: VisionAnalyzeRequest = serde_json::from_slice(&body)
         .map_err(|e| warp::reject::custom(AppError::BadRequest(e.to_string())))?;
 
-    let image_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&req.image)
-        .map_err(|e| {
-            warp::reject::custom(AppError::BadRequest(format!("Invalid base64: {}", e)))
-        })?;
+    let image_bytes = decode_image_field(&req.image).map_err(warp::reject::custom)?;
 
     validate_image_size(&image_bytes).map_err(warp::reject::custom)?;
     let image_mime_type = image_mime_type(&image_bytes).map_err(warp::reject::custom)?;
@@ -1100,37 +1160,52 @@ async fn vision_analyze_handler(
             .await
             .map_err(warp::reject::custom)?;
 
-    let use_vl = should_use_vl(&ocr_result, &req.prompt, &req.mode);
+    let vision_requested = should_use_vl(&ocr_result, &req.prompt, &req.mode);
 
     let mut tokens_used: Option<u32> = None;
+    let mut degradation: Option<String> = None;
 
-    let vision_result = if use_vl {
-        let task = classify_task_type(&req.prompt, &req.mode);
-        let (vl_prompt, is_question) = build_vl_prompt(&req.prompt, &req.detail_level, task);
-        let max_tokens = task.max_tokens();
-        match run_vl(
-            &req.image,
-            image_mime_type,
-            &vl_prompt,
-            &state.config,
-            max_tokens,
-        )
-        .await
-        {
-            Ok((mut result, tokens)) => {
-                if is_question {
-                    result.prompt_answer = Some(result.description.clone());
+    let vision_result = if vision_requested {
+        if state.config.vl_url.is_none() {
+            tracing::warn!(
+                "Vision analysis requested but no vision backend is configured (VL_URL unset); \
+                 answering with OCR only"
+            );
+            degradation = Some(
+                "vision backend not configured (VL_URL unset); answered with OCR only".to_string(),
+            );
+            None
+        } else {
+            let task = classify_task_type(&req.prompt, &req.mode);
+            let (vl_prompt, is_question) = build_vl_prompt(&req.prompt, &req.detail_level, task);
+            let max_tokens = task.max_tokens();
+            match run_vl(
+                &req.image,
+                image_mime_type,
+                &vl_prompt,
+                &state.config,
+                max_tokens,
+            )
+            .await
+            {
+                Ok((mut result, tokens)) => {
+                    if is_question {
+                        result.prompt_answer = Some(result.description.clone());
+                    }
+                    tokens_used = tokens;
+                    Some(result)
                 }
-                tokens_used = tokens;
-                Some(result)
-            }
-            Err(e) => {
-                tracing::warn!("VL failed, falling back to OCR only: {}", e);
-                state
-                    .metrics
-                    .vl_fallback_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                None
+                Err(e) => {
+                    tracing::warn!("VL failed, falling back to OCR only: {}", e);
+                    state
+                        .metrics
+                        .vl_fallback_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    degradation = Some(format!(
+                        "vision backend call failed; answered with OCR only: {e}"
+                    ));
+                    None
+                }
             }
         }
     } else {
@@ -1165,6 +1240,7 @@ async fn vision_analyze_handler(
             backends_used: backends,
             latency_ms: elapsed,
             tokens_used,
+            degradation,
         },
     };
 
@@ -1215,11 +1291,7 @@ async fn ocr_handler(body: bytes::Bytes, state: AppState) -> Result<impl Reply, 
     let req: OcrRequest = serde_json::from_slice(&body)
         .map_err(|e| warp::reject::custom(AppError::BadRequest(e.to_string())))?;
 
-    let image_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&req.image)
-        .map_err(|e| {
-            warp::reject::custom(AppError::BadRequest(format!("Invalid base64: {}", e)))
-        })?;
+    let image_bytes = decode_image_field(&req.image).map_err(warp::reject::custom)?;
 
     validate_image_size(&image_bytes).map_err(warp::reject::custom)?;
     validate_image_format(&image_bytes).map_err(warp::reject::custom)?;
@@ -2060,5 +2132,45 @@ mod tests {
         let first = cache_file_path(&cache_dir, "first").expect("first cache path");
         let second = cache_file_path(&cache_dir, "second").expect("second cache path");
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn decode_image_field_accepts_base64_payloads() {
+        let decoded = decode_image_field("iVBORw0KGgo=").expect("valid base64");
+        assert_eq!(decoded, b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn decode_image_field_rejects_paths_with_a_clear_message() {
+        for path in ["./cua_test.png", "/workspace/shot.jpg", "cua_test.png"] {
+            let err = decode_image_field(path).expect_err("path must be rejected");
+            let message = err.to_string();
+            assert!(
+                message.contains("looks like a file path"),
+                "unclear rejection for {path}: {message}"
+            );
+            assert!(
+                message.contains("base64-encoded image bytes"),
+                "missing contract hint for {path}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_image_field_rejects_empty_input() {
+        let err = decode_image_field("   ").expect_err("empty input must be rejected");
+        assert!(err.to_string().contains("empty"));
+    }
+
+    #[test]
+    fn path_heuristic_does_not_flag_base64_alphabet() {
+        // Base64 can contain '/', '+', '='; those must not be treated as paths
+        // unless decoding actually failed.
+        assert!(!looks_like_path("ab/cd+ef=="));
+        assert!(!looks_like_path(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        ));
+        assert!(looks_like_path("~/Pictures/shot.png"));
+        assert!(looks_like_path("C:\\Users\\me\\shot.PNG"));
     }
 }
