@@ -1918,7 +1918,7 @@ upgrade_tenant_locked() {
     render_all_openrc_proxy_units || die "failed to neutralize OpenRC proxy units; tenant was not stopped"
   fi
 
-  local tgit=(sudo -u "$name" git -c safe.directory="$lw_root" -C "$lw_root")
+  local tgit=(sudo -u "$name" git -c safe.directory="$lw_root" -c safe.directory="$LUNARWING_ROOT" -C "$lw_root")
 
   if [[ -n "$source_repo" ]]; then
     [[ -d "$source_repo/.git" || -f "$source_repo/HEAD" ]] || die "--source-repo $source_repo is not a git repository"
@@ -1941,7 +1941,7 @@ upgrade_tenant_locked() {
 
   local checkout_ref target_commit operator_release_ref
   _resolve_operator_upgrade_target "$target" \
-    || die "target ref '$target' not found in operator checkout $LUNARWING_ROOT (tenant was not stopped)"
+    || die "$OPERATOR_UPGRADE_TARGET_ERROR (tenant was not stopped)"
   target_commit="$OPERATOR_UPGRADE_TARGET_COMMIT"
   operator_release_ref="$OPERATOR_UPGRADE_TARGET_REF"
   "${tgit[@]}" cat-file -e "${target_commit}^{commit}" 2>/dev/null \
