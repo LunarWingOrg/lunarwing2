@@ -15,11 +15,10 @@
 //!   add-tenant path; existing tenants upgraded to a seed-capable binary
 //!   never carry it and are never seeded.
 //! - **Runs once.** A valid JSON state file records a completed pass and
-//!   suppresses bootstrap on later startups. Per-note failures are logged
-//!   and recorded without blocking the marker, which is published atomically
-//!   after the pass. If no valid marker is present, the next enabled startup
-//!   retries the import. An operator can force a re-seed by deleting the
-//!   state file.
+//!   suppresses bootstrap on later startups. The marker is published
+//!   atomically only after a pass with no per-note failures. A failed pass
+//!   leaves no new marker, so the next enabled startup retries the import.
+//!   An operator can force a re-seed by deleting the state file.
 //! - **Never overwrites.** A note whose workspace path already exists is
 //!   skipped, so operator-authored notes survive even a forced re-seed. The
 //!   only writes to existing paths are repairs of a previous pass's own
@@ -168,7 +167,8 @@ enum SeedOutcome {
 /// Writes are plain workspace documents, so chunking/FTS/embedding behave
 /// exactly as for `knowledge_submit_note`. The pass is idempotent: existing
 /// notes are skipped. The state file is published once the pass has walked
-/// every discovered note, even if individual notes failed. Later startups
+/// every discovered note without failures. A failed pass leaves no new marker,
+/// so later startups retry until one pass completes cleanly. Later startups
 /// skip the pass only when that file contains a valid completion marker.
 pub async fn run_knowledge_seed_once(
     workspace: &Workspace,
@@ -210,17 +210,19 @@ pub async fn run_knowledge_seed_once(
         );
         return report;
     }
+    if report.notes_failed > 0 {
+        tracing::warn!(
+            path = %state_file.display(),
+            notes_failed = report.notes_failed,
+            "knowledge seed: note import failures; completion marker not written; bootstrap will retry on next startup"
+        );
+        return report;
+    }
     if let Err(error) = save_state(&state_file, config, &report) {
         tracing::warn!(
             path = %state_file.display(),
             %error,
             "knowledge seed: failed to persist completion marker"
-        );
-    } else if report.notes_failed > 0 {
-        tracing::warn!(
-            "knowledge seed: {} note(s) failed (recorded in {}); seed is complete and will not rerun",
-            report.notes_failed,
-            state_file.display()
         );
     }
     report
@@ -1053,6 +1055,68 @@ mod tests {
                     .expect("completion marker");
                 assert_eq!(state.notes_seeded, 1, "{topic}");
             }
+        }
+
+        #[tokio::test]
+        async fn failed_bootstrap_retries_and_publishes_marker_only_after_clean_pass() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Workspace::new_with_db("alice", db);
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            write_note(
+                &notes_dir,
+                "rarity",
+                "healthy.md",
+                "# Healthy\n\nfirst pass\n",
+            );
+            write_note(&notes_dir, "rarity", "transient.md", "# Heading only\n");
+            let config = KnowledgeSeedConfig {
+                enabled: true,
+                source_home: fixture.path().to_path_buf(),
+                state_dir: fixture.path().join("state"),
+            };
+            let state_file = config.state_dir.join(SEED_STATE_FILE);
+
+            let first = run_knowledge_seed_once(&workspace, &config).await;
+            assert_eq!(first.notes_found, 2);
+            assert_eq!(first.notes_seeded, 1);
+            assert_eq!(first.notes_failed, 1);
+            assert!(!state_file.exists());
+
+            write_note(
+                &notes_dir,
+                "rarity",
+                "transient.md",
+                "# Recovered\n\nretry succeeded\n",
+            );
+            let second = run_knowledge_seed_once(&workspace, &config).await;
+            assert_eq!(second.notes_seeded, 1);
+            assert_eq!(second.notes_skipped_existing, 1);
+            assert_eq!(second.notes_failed, 0);
+            let state = load_state(&state_file)
+                .expect("valid marker")
+                .expect("clean pass publishes marker");
+            assert_eq!(state.notes_failed, 0);
+            let recovered = workspace
+                .read_primary("study-notes/rarity/transient.md")
+                .await
+                .expect("failed note was retried");
+            assert!(recovered.content.contains("retry succeeded"));
+
+            write_note(
+                &notes_dir,
+                "rarity",
+                "late.md",
+                "# Late\n\nmust not import\n",
+            );
+            let third = run_knowledge_seed_once(&workspace, &config).await;
+            assert!(third.skipped);
+            assert!(
+                workspace
+                    .read_primary("study-notes/rarity/late.md")
+                    .await
+                    .is_err()
+            );
         }
 
         #[tokio::test]
