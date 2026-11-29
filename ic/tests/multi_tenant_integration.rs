@@ -772,7 +772,7 @@ async fn full_server_chat_send_accepted_for_alice() {
 }
 
 #[tokio::test]
-async fn full_server_chat_send_rewrites_sender_only_for_owner_scope_rebind() {
+async fn full_server_chat_send_preserves_owner_scope_sender() {
     let (addr, _state, mut agent_rx) = start_owner_scoped_sender_server().await;
 
     let client = reqwest::Client::new();
@@ -792,7 +792,7 @@ async fn full_server_chat_send_rewrites_sender_only_for_owner_scope_rebind() {
         .expect("Timed out waiting for owner message")
         .expect("Agent channel closed");
     assert_eq!(owner_msg.user_id, OWNER_SCOPE_ID);
-    assert_eq!(owner_msg.sender_id, GATEWAY_SENDER_ID);
+    assert_eq!(owner_msg.sender_id, OWNER_SCOPE_ID);
     assert_eq!(owner_msg.content, "hello from owner");
 
     let other_resp = client
