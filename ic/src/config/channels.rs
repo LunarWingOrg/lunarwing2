@@ -53,15 +53,6 @@ pub struct GatewayConfig {
     pub auth_token: Option<String>,
     /// Whether the web gateway loads the mascot widget and its assets.
     pub mascot_enabled: bool,
-    pub user_id: String,
-    /// Additional user scopes for workspace reads.
-    ///
-    /// When set, the workspace will be able to read (search, read, list) from
-    /// these additional user scopes while writes remain isolated to `user_id`.
-    /// Parsed from `WORKSPACE_READ_SCOPES` (comma-separated).
-    pub workspace_read_scopes: Vec<String>,
-    /// Memory layer definitions (JSON in env var, or from external config).
-    pub memory_layers: Vec<crate::workspace::layer::MemoryLayer>,
     /// WebSocket ping interval in seconds (default: 30).
     pub ws_ping_interval_secs: u64,
     /// WebSocket idle timeout in seconds (default: 120).
@@ -166,87 +157,6 @@ impl ChannelsConfig {
 
         let gateway_enabled = parse_bool_env("GATEWAY_ENABLED", cs.gateway_enabled)?;
         let gateway = if gateway_enabled {
-            let user_id = optional_env("GATEWAY_USER_ID")?
-                .or_else(|| cs.gateway_user_id.clone())
-                .unwrap_or_else(|| owner_id.to_string());
-
-            let memory_layers: Vec<crate::workspace::layer::MemoryLayer> =
-                match optional_env("MEMORY_LAYERS")? {
-                    Some(json_str) => {
-                        serde_json::from_str(&json_str).map_err(|e| ConfigError::InvalidValue {
-                            key: "MEMORY_LAYERS".to_string(),
-                            message: format!("must be valid JSON array of layer objects: {e}"),
-                        })?
-                    }
-                    None => crate::workspace::layer::MemoryLayer::default_for_user(&user_id),
-                };
-
-            // Validate layer names and scopes
-            for layer in &memory_layers {
-                if layer.name.trim().is_empty() {
-                    return Err(ConfigError::InvalidValue {
-                        key: "MEMORY_LAYERS".to_string(),
-                        message: "layer name must not be empty".to_string(),
-                    });
-                }
-                if layer.name.len() > 64 {
-                    return Err(ConfigError::InvalidValue {
-                        key: "MEMORY_LAYERS".to_string(),
-                        message: format!("layer name '{}' exceeds 64 characters", layer.name),
-                    });
-                }
-                if !layer
-                    .name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                {
-                    return Err(ConfigError::InvalidValue {
-                        key: "MEMORY_LAYERS".to_string(),
-                        message: format!(
-                            "layer name '{}' contains invalid characters \
-                             (allowed: a-z, A-Z, 0-9, _, -)",
-                            layer.name
-                        ),
-                    });
-                }
-                if layer.scope.trim().is_empty() {
-                    return Err(ConfigError::InvalidValue {
-                        key: "MEMORY_LAYERS".to_string(),
-                        message: format!("layer '{}' has an empty scope", layer.name),
-                    });
-                }
-            }
-
-            // Check for duplicate layer names
-            {
-                let mut seen = std::collections::HashSet::new();
-                for layer in &memory_layers {
-                    if !seen.insert(&layer.name) {
-                        return Err(ConfigError::InvalidValue {
-                            key: "MEMORY_LAYERS".to_string(),
-                            message: format!("duplicate layer name '{}'", layer.name),
-                        });
-                    }
-                }
-            }
-
-            let workspace_read_scopes: Vec<String> = optional_env("WORKSPACE_READ_SCOPES")?
-                .map(|s| {
-                    s.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            for scope in &workspace_read_scopes {
-                if scope.len() > 128 {
-                    return Err(ConfigError::InvalidValue {
-                        key: "WORKSPACE_READ_SCOPES".to_string(),
-                        message: format!("scope '{}...' exceeds 128 characters", &scope[..32]),
-                    });
-                }
-            }
             Some(GatewayConfig {
                 host: optional_env("GATEWAY_HOST")?
                     .or_else(|| cs.gateway_host.clone())
@@ -258,9 +168,6 @@ impl ChannelsConfig {
                 auth_token: optional_env("GATEWAY_AUTH_TOKEN")?
                     .or_else(|| cs.gateway_auth_token.clone()),
                 mascot_enabled: parse_bool_env("MASCOT_ENABLED", false)?,
-                user_id,
-                workspace_read_scopes,
-                memory_layers,
                 ws_ping_interval_secs: parse_optional_env(
                     "WS_PING_INTERVAL_SECS",
                     settings.agent.ws_ping_interval_secs,
@@ -503,9 +410,6 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 3000,
             auth_token: Some("tok-abc".to_string()),
-            user_id: "default".to_string(),
-            workspace_read_scopes: vec![],
-            memory_layers: vec![],
             mascot_enabled: false,
             ws_ping_interval_secs: 30,
             ws_idle_timeout_secs: 120,
@@ -514,7 +418,6 @@ mod tests {
         assert_eq!(cfg.port, 3000);
         assert_eq!(cfg.auth_token.as_deref(), Some("tok-abc"));
         assert!(!cfg.mascot_enabled);
-        assert_eq!(cfg.user_id, "default");
     }
 
     #[test]
@@ -523,9 +426,6 @@ mod tests {
             host: "0.0.0.0".to_string(),
             port: 3001,
             auth_token: None,
-            user_id: "anon".to_string(),
-            workspace_read_scopes: vec![],
-            memory_layers: vec![],
             mascot_enabled: false,
             ws_ping_interval_secs: 30,
             ws_idle_timeout_secs: 120,
@@ -720,7 +620,6 @@ mod tests {
         assert_eq!(gateway.host, "127.0.0.3");
         assert_eq!(gateway.port, 9191);
         assert_eq!(gateway.auth_token.as_deref(), Some("tok"));
-        assert_eq!(gateway.user_id, "owner-scope");
 
         let signal = cfg.signal.expect("signal config");
         assert_eq!(signal.account, "+15551234567");
