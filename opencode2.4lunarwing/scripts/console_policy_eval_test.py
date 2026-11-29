@@ -4,7 +4,7 @@
 import copy
 import unittest
 
-from console_policy_eval import _console_policy_verdict, _integration_policy_verdict
+from console_policy_eval import _automations_verdict, _console_policy_verdict, _integration_policy_verdict
 
 
 class IntegrationPolicyVerdictTests(unittest.TestCase):
@@ -80,6 +80,33 @@ class ToolPermissionVerdictTests(unittest.TestCase):
     def test_lifting_ask_fails(self):
         self.guarded["consoleToolAskEffect"] = "allow"
         self.assertEqual(self.verdict(), 1)
+
+
+class AutomationVerdictTests(unittest.TestCase):
+    def setUp(self):
+        self.run = {
+            "automationDocuments": [
+                {"path": "/eval/workdir/opencode2.json", "automations": False},
+                {"path": "/eval/workdir/opencode.json", "automations": True},
+                {"path": "/etc/opencode/opencode.json", "automations": False},
+            ],
+            "effectiveAutomations": False,
+        }
+
+    def test_managed_false_outranks_project_true(self):
+        self.assertEqual(_automations_verdict(self.run)[0], 0)
+
+    def test_project_reenable_fails(self):
+        self.run["effectiveAutomations"] = True
+        self.assertEqual(_automations_verdict(self.run)[0], 1)
+
+    def test_missing_managed_pin_fails_even_when_effective_false(self):
+        self.run["automationDocuments"].pop()
+        self.assertEqual(_automations_verdict(self.run)[0], 1)
+
+    def test_missing_project_probe_is_inconclusive(self):
+        del self.run["automationDocuments"][1]
+        self.assertEqual(_automations_verdict(self.run)[0], 2)
 
 
 if __name__ == "__main__":
