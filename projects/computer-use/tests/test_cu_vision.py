@@ -11,7 +11,7 @@ import cu_support  # noqa: F401
 from cu_support import Clock, FakeBackend, FakeSelector
 
 from lunarwing_computer.control import DesktopError
-from lunarwing_computer.tools import Desktop, Options
+from lunarwing_computer.tools import AFTER_INPUT, OBSERVE_SPEC, Desktop, Options
 from lunarwing_computer.vision import NoRedirect, Vision
 
 FRESH = {"mode_used": "describe", "ocr": {"full_text": "", "blocks": [], "avg_confidence": 0},
@@ -86,14 +86,23 @@ class ObserveToolTests(unittest.TestCase):
         clock = Clock()
         desktop = Desktop(FakeSelector(backend), Options(), vision=vision, clock=clock, sleep=clock.sleep)
         desktop.call("desktop_connect", {})
+        screenshot = desktop.call("desktop_screenshot", {})
+        previous_frame = json.loads(screenshot["content"][0]["text"])["frame_id"]
         result = desktop.call("desktop_observe", {"prompt": "Where is OK?"})
         self.assertFalse(result["isError"], result)
         self.assertEqual([b["type"] for b in result["content"]], ["text"])
         info = json.loads(result["content"][0]["text"])
         self.assertEqual(info["observation"], {"description": "button at (10, 10)"})
         self.assertEqual(vision.seen, (b"\x89PNG", 1280, 960, "Where is OK?"))
+        stale = desktop.call("desktop_click", {"frame_id": previous_frame, "x": 10, "y": 10})
+        self.assertTrue(stale["isError"])
+        self.assertIn("newer screenshot", stale["content"][0]["text"])
         clicked = desktop.call("desktop_click", {"frame_id": info["frame_id"], "x": 10, "y": 10})
         self.assertFalse(clicked["isError"])
+
+    def test_observe_description_explains_frame_retirement(self):
+        self.assertIn("retires the previous frame_id", OBSERVE_SPEC.description)
+        self.assertIn(AFTER_INPUT, OBSERVE_SPEC.description)
 
     def test_observe_is_unknown_without_config(self):
         from lunarwing_computer.tools import UnknownTool
