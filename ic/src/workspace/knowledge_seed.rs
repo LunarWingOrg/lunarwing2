@@ -244,10 +244,12 @@ pub async fn run_additive_knowledge_import(
         };
     }
 
-    let mut report = KnowledgeSeedReport::default();
     let collected = collect_note_files(&notes_dir);
-    report.notes_collided = collected.collided;
-    report.notes_found = report.notes_found.saturating_add(collected.collided);
+    let mut report = KnowledgeSeedReport {
+        notes_found: collected.collided,
+        notes_collided: collected.collided,
+        ..Default::default()
+    };
     for note in collected.notes {
         report.notes_found = report.notes_found.saturating_add(1);
         let remaining_bytes = limits.max_new_bytes.saturating_sub(report.bytes_seeded);
