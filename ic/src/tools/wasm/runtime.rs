@@ -181,6 +181,12 @@ impl WasmToolRuntime {
         // Disable threads (simplifies security model)
         wasmtime_config.wasm_threads(false);
 
+        // Preserve the existing guest sandbox surface instead of opting into Wasm 3.
+        wasmtime_config
+            .wasm_gc(false)
+            .wasm_function_references(false)
+            .wasm_exceptions(false);
+
         // Set optimization level
         wasmtime_config.cranelift_opt_level(config.optimization_level);
 
@@ -377,6 +383,13 @@ mod tests {
         assert!(runtime.config().fuel_config.enabled);
     }
 
+    #[test]
+    fn test_runtime_rejects_gc_modules() {
+        let runtime = WasmToolRuntime::new(WasmRuntimeConfig::for_testing()).unwrap();
+        let gc_module = r#"(module (type (struct (field i32))))"#;
+        assert!(wasmtime::Module::new(runtime.engine(), gc_module).is_err());
+    }
+
     #[tokio::test]
     async fn test_module_cache_operations() {
         let config = WasmRuntimeConfig::for_testing();
@@ -461,7 +474,6 @@ mod tests {
             let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
             let answer = instance.get_typed_func::<(), (u32,)>(&mut store, "answer")?;
             assert_eq!(answer.call(&mut store, ())?, (42,));
-            answer.post_return(&mut store)?;
             assert_eq!(cache.cache_hits(), usize::from(cached));
             assert_eq!(cache.cache_misses(), usize::from(!cached));
         }
