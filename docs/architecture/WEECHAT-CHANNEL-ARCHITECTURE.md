@@ -110,9 +110,12 @@ configuration is never overwritten.
    `is_dm`, the sender identity fields, and — since WI#933 — `chat_type` (`"group"` for IRC
    channels, `"private"` for query buffers), derived from the same `is_dm` value used to key the
    `weechat:dm:v2:*` / `weechat:group:*` thread id. The host's
-   `IncomingMessage::is_shared_conversation()` reads `chat_type`, so private-only tools,
-   approval-required tools, and tool-result images are all gated in IRC rooms. Legacy metadata
-   without `chat_type` still deserializes (the field defaults to empty).
+   `IncomingMessage::is_shared_conversation()` is also the v1 dispatcher's group predicate, so
+   WeeChat rooms receive the group prompt directive and exclude MEMORY.md, the profile, and daily
+   logs. Lorebook group opt-in, private-only tool denial, approval-required tools, and tool-result
+   images read the same classification. The predicate never infers a room from the channel name;
+   custom channels must stamp their metadata explicitly. Legacy metadata without `chat_type`
+   still deserializes (the field defaults to empty).
 
 ### Outbound (agent → IRC)
 
