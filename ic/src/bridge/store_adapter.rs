@@ -3771,6 +3771,114 @@ mod tests {
     #[cfg(feature = "libsql")]
     #[tokio::test]
     #[traced_test]
+    async fn project_listing_failure_warns_and_counts_missions_dropped_at_boot() {
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("project-list-failure", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        store
+            .fail_workspace_lists
+            .lock()
+            .await
+            .insert(PROJECTS_PREFIX.to_owned());
+
+        store
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+        assert!(store.missions.read().await.is_empty());
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "dropping missions: failed to list project directories",
+                    PROJECTS_PREFIX,
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: mission records were dropped",
+                    "mission_records=1",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "DEBUG",
+                &[
+                    "loaded engine state from workspace",
+                    "missions=0",
+                    "missions_dropped=1",
+                ],
+            )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn mission_listing_failure_warns_and_counts_missions_dropped_at_boot() {
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-list-failure", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "list project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "list-failure-mission",
+            "should warn",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+        let missions_dir = format!("{}/missions", project_dir(&project.name, project.id));
+
+        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+        reloaded
+            .fail_workspace_lists
+            .lock()
+            .await
+            .insert(missions_dir.clone());
+        reloaded
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+        assert!(reloaded.missions.read().await.is_empty());
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "dropping missions: failed to list mission directories",
+                    &missions_dir,
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: mission records were dropped",
+                    "mission_records=1",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "DEBUG",
+                &[
+                    "loaded engine state from workspace",
+                    "missions=0",
+                    "missions_dropped=1",
+                ],
+            )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
     async fn corrupt_step_batch_warns_with_the_batch_identity_and_no_content() {
         // NY-18/NY-21 class: step records carry user-visible content (tool
         // output in `action_results`). A type mismatch makes serde quote the
