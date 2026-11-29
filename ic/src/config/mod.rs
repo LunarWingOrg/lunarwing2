@@ -534,6 +534,8 @@ pub fn inject_single_var(key: &str, value: &str) {
 mod tests {
     use super::*;
 
+    // The lock serializes environment mutation across full async config resolution.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn build_uses_workspace_parser_for_gateway_workspace_environment() {
         let _guard = helpers::lock_env();
