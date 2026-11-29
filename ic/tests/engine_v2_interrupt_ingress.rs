@@ -485,7 +485,7 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
     assert!(
         responses[2..257]
             .iter()
-            .all(|response| response.content == "Thread cleared.")
+            .all(|response| response.content == "Conversation cleared.")
     );
     assert_eq!(responses[257].content, "response-1");
 
