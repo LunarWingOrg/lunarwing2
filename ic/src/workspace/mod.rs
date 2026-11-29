@@ -4054,8 +4054,10 @@ mod runtime_index_tests {
         let private_core_value = "OwnerPrivateCoreValue";
         let manual_context = "Hand-written user context remains available.";
 
-        let mut profile = crate::profile::PsychographicProfile::default();
-        profile.preferred_name = private_name.to_owned();
+        let mut profile = crate::profile::PsychographicProfile {
+            preferred_name: private_name.to_owned(),
+            ..Default::default()
+        };
         profile.context.profession = Some(private_profession.to_owned());
         profile.context.life_stage = Some(private_life_stage.to_owned());
         profile.context.interests = vec![private_interest.to_owned()];
