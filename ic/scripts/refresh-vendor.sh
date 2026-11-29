@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate the committed crates.io vendor dir (ic/vendor/), assert the
+# Regenerate the committed registry and git vendor dir (ic/vendor/), assert the
 # result still matches the committed lockfiles set-wise, and re-verify the
 # vendored set against the RustSec advisory database before merge.
 #
@@ -71,6 +71,10 @@ for manifest in "${SYNC_MANIFESTS[@]}"; do
   sync_args+=(--sync "$manifest")
   lockfiles+=("$lock")
 done
+
+# A new or changed locked git source needs an explicit source replacement
+# before cargo vendor is allowed to resolve or download it.
+python3 scripts/check-vendor-git-sources.py
 
 # --- WI#292 rig-core patch guard (pre-vendor) ---
 # vendor/rig-core carries a LOCAL PATCH (finish_reason pass-through) that
