@@ -2198,8 +2198,17 @@ WORKER_BUILD_ARCHIVE_ROOT=""
 WORKER_BUILD_PRIOR_EXIT_TRAP=""
 WORKER_BUILD_PRIOR_EXIT_ACTION=""
 
+OPERATOR_UPGRADE_TARGET_REF=""
+OPERATOR_UPGRADE_TARGET_COMMIT=""
+OPERATOR_UPGRADE_TARGET_ERROR=""
+
+_operator_upgrade_git() {
+  git -c safe.directory="$LUNARWING_ROOT" -C "$LUNARWING_ROOT" "$@"
+}
+
 _operator_worker_release_ref() {  # <branch, tag, remote ref, or commit>
-  local requested="$1" candidate
+  local requested="$1" candidate probe_output
+  local probe_rc=0
   if [[ "$requested" =~ ^[0-9a-f]{40}$ ]]; then
     printf '%s\n' "$requested"
     return 0
@@ -2208,24 +2217,52 @@ _operator_worker_release_ref() {  # <branch, tag, remote ref, or commit>
   case "$requested" in
     refs/*)   candidates=("$requested") ;;
     origin/*) candidates=("refs/remotes/$requested" "refs/heads/${requested#origin/}" "refs/tags/${requested#origin/}") ;;
-    *)        candidates=("refs/remotes/origin/$requested" "refs/heads/$requested" "refs/tags/$requested") ;;
+    *)        candidates=("refs/remotes/origin/$requested" "refs/heads/$requested" "refs/tags/${requested#origin/}") ;;
   esac
   for candidate in "${candidates[@]}"; do
     git check-ref-format "$candidate" >/dev/null 2>&1 || continue
-    if git -C "$LUNARWING_ROOT" rev-parse --verify --quiet "${candidate}^{commit}" >/dev/null 2>&1; then
+    probe_rc=0
+    probe_output="$(_operator_upgrade_git rev-parse --verify --quiet "${candidate}^{commit}" 2>&1)" \
+      || probe_rc=$?
+    if [[ "$probe_rc" -eq 0 ]]; then
       printf '%s\n' "$candidate"
       return 0
+    fi
+    if [[ "$probe_rc" -ne 1 || -n "$probe_output" ]]; then
+      [[ -z "$probe_output" ]] || printf '%s\n' "$probe_output" >&2
+      return "$probe_rc"
     fi
   done
   return 1
 }
 
-OPERATOR_UPGRADE_TARGET_REF=""
-OPERATOR_UPGRADE_TARGET_COMMIT=""
 _resolve_operator_upgrade_target() {  # <branch, tag, remote ref, or commit>
   local requested="$1" release_ref commit
-  release_ref="$(_operator_worker_release_ref "$requested")" || return 1
-  commit="$(git -C "$LUNARWING_ROOT" rev-parse --verify "${release_ref}^{commit}")" || return 1
+  local resolve_rc=0
+  OPERATOR_UPGRADE_TARGET_REF=""
+  OPERATOR_UPGRADE_TARGET_COMMIT=""
+  OPERATOR_UPGRADE_TARGET_ERROR=""
+  release_ref="$(_operator_worker_release_ref "$requested" 2>&1)" || resolve_rc=$?
+  if [[ "$resolve_rc" -ne 0 ]]; then
+    if [[ "$resolve_rc" -eq 1 && -z "$release_ref" ]]; then
+      OPERATOR_UPGRADE_TARGET_ERROR="target ref '$requested' not found in operator checkout $LUNARWING_ROOT"
+    else
+      OPERATOR_UPGRADE_TARGET_ERROR="cannot inspect target ref '$requested' in operator checkout $LUNARWING_ROOT"
+      [[ -z "$release_ref" ]] || OPERATOR_UPGRADE_TARGET_ERROR+=": $release_ref"
+    fi
+    return "$resolve_rc"
+  fi
+  commit="$(_operator_upgrade_git rev-parse --verify --quiet "${release_ref}^{commit}" 2>&1)" \
+    || resolve_rc=$?
+  if [[ "$resolve_rc" -ne 0 ]]; then
+    if [[ "$resolve_rc" -eq 1 && -z "$commit" ]]; then
+      OPERATOR_UPGRADE_TARGET_ERROR="target ref '$requested' not found in operator checkout $LUNARWING_ROOT"
+    else
+      OPERATOR_UPGRADE_TARGET_ERROR="cannot resolve target ref '$requested' ($release_ref) in operator checkout $LUNARWING_ROOT"
+      [[ -z "$commit" ]] || OPERATOR_UPGRADE_TARGET_ERROR+=": $commit"
+    fi
+    return "$resolve_rc"
+  fi
   OPERATOR_UPGRADE_TARGET_REF="$release_ref"
   OPERATOR_UPGRADE_TARGET_COMMIT="$commit"
 }
