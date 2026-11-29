@@ -2216,8 +2216,11 @@ mod tests {
                     "usage": {"total_tokens": 7}
                 }))
             });
-        let (address, server) = warp::serve(route).bind_ephemeral(([127, 0, 0, 1], 0));
-        let server_task = tokio::spawn(server);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind stub vision backend");
+        let address = listener.local_addr().expect("stub vision backend address");
+        let server_task = tokio::spawn(warp::serve(route).incoming(listener).run());
         let config = Config {
             auth_token: None,
             port: 0,
