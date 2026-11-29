@@ -114,7 +114,7 @@ impl RetrievalEngine {
             return Ok(Vec::new());
         }
 
-        // Include both user-owned and shared system docs for context retrieval.
+        // Direct conversations recall both user-owned and shared system docs.
         // A shared (room) conversation may only recall the tenant's shared
         // docs: personal docs are the owner's private context and must not
         // reach other actors in the room.
