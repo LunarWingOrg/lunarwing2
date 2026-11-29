@@ -71,7 +71,7 @@ Unified vision analysis endpoint with smart routing (Phase 2).
 **Response:**
 ```json
 {
-  "mode_used": "text | describe | hybrid",
+  "mode_used": "text",
   "ocr": {
     "full_text": "extracted text...",
     "blocks": [
@@ -79,14 +79,11 @@ Unified vision analysis endpoint with smart routing (Phase 2).
     ],
     "avg_confidence": 0.94
   },
-  "vision": {
-    "description": "A white pegasus with orange-highlighted mane...",
-    "prompt_answer": "The left image has warmer orange tones."
-  },
+  "vision": null,
   "meta": {
-    "backends_used": ["tesseract", "qwen3vl"],
+    "backends_used": ["tesseract"],
     "latency_ms": 512,
-    "tokens_used": 128,
+    "tokens_used": null,
     "degradation": "vision backend not configured (VL_URL unset); answered with OCR only"
   }
 }
