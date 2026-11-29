@@ -28,8 +28,11 @@ unsupported releases.
 **Landed (WI#936, 2026-11-29):** `wasmtime` and `wasmtime-wasi` are 48.0.10 in
 both lock roots, the cache patch is rebased to 48.0.10 with its `zstd = "0.14.3"`
 requirement, `ic/deny.toml` bans `>=48.0.0, <48.0.10` for both crates, and
-`WasmtimeSecurityFloorTests` asserts the new floors. Everything below was the
-pre-migration gate list and now describes the checks that were run for it.
+`WasmtimeSecurityFloorTests` asserts the new floors. Both engine configs disable
+GC, function references and exception handling so Wasmtime 48's `WASM3` defaults
+do not widen the tool, channel or MCP guest surface; focused tests reject a GC
+module. Everything below was the pre-migration gate list and now describes the
+checks that were run for it.
 
 - **Cache gate:** Move the two runtime crates together and rebase the
   [local cache patch](../../ic/patches/wasmtime-internal-cache/LUNARWING-PATCH.md)
