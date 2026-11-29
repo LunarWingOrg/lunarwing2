@@ -61,6 +61,10 @@ fn gen_common_isle(
     for ty in others.keys() {
         fmtln!(fmt, "(type {} (primitive {}))", ty, ty);
     }
+    // Also declare the MemFlagsData type, which is the resolved form of MemFlags.
+    // MemFlags is an entity index into the DFG's MemFlagsSet, while MemFlagsData
+    // contains the actual flag bits. Backend MachInst types use MemFlagsData.
+    fmt.line("(type MemFlagsData (primitive MemFlagsData))");
     fmt.empty_line();
 
     // Generate the `enum` immediates, expanding all of the available variants
@@ -142,6 +146,10 @@ fn gen_common_isle(
         fmt.empty_line();
     }
 
+    // Raw block entities.
+    fmtln!(fmt, "(type Block extern (enum))");
+    fmt.empty_line();
+
     // Generate the extern type declaration for `Opcode`.
     fmt.line(";;;; `Opcode` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;");
     fmt.empty_line();
@@ -184,6 +192,12 @@ fn gen_common_isle(
                     n => write!(&mut s, " (blocks BlockArray{n})").unwrap(),
                 }
 
+                match format.num_raw_block_operands {
+                    0 => (),
+                    1 => write!(&mut s, "(block Block)").unwrap(),
+                    _ => panic!("Too many raw block arguments"),
+                }
+
                 for field in &format.imm_fields {
                     write!(
                         &mut s,
@@ -220,6 +234,9 @@ fn gen_common_isle(
 
                 (IsleTarget::Opt, _, 1, false) => ("Value", true, "make_inst", "inst_data_value"),
                 (IsleTarget::Opt, _, _, _) => ("Inst", false, "make_skeleton_inst", "inst_data"),
+                (IsleTarget::Lower, false, r, _) if r >= 1 => {
+                    ("Inst", true, "make_inst", "inst_data_value")
+                }
                 (IsleTarget::Lower, _, _, _) => ("Inst", false, "make_inst", "inst_data_value"),
             };
 
@@ -258,7 +275,13 @@ fn gen_common_isle(
 
             let mut s = format!(
                 "({inst_data_etor} {}(InstructionData.{} (Opcode.{})",
-                if ty_in_decl { "ty " } else { "" },
+                if ty_in_decl {
+                    "ty "
+                } else if isle_target == IsleTarget::Lower {
+                    "_ "
+                } else {
+                    ""
+                },
                 inst.format.name,
                 inst.camel_name
             );
@@ -318,17 +341,6 @@ fn gen_common_isle(
                 .unwrap();
             }
 
-            // Immediates.
-            let imm_operands: Vec<_> = inst
-                .operands_in
-                .iter()
-                .filter(|o| !o.is_value() && !o.is_varargs() && !o.kind.is_block())
-                .collect();
-            assert_eq!(imm_operands.len(), inst.format.imm_fields.len(),);
-            for op in imm_operands {
-                write!(&mut s, " {}", op.name).unwrap();
-            }
-
             // Blocks.
             let block_operands: Vec<_> = inst
                 .operands_in
@@ -351,6 +363,28 @@ fn gen_common_isle(
                     )
                     .unwrap();
                 }
+            }
+
+            // Raw blocks.
+            match inst.format.num_raw_block_operands {
+                0 => {}
+                1 => {
+                    write!(&mut s, " block").unwrap();
+                }
+                _ => panic!("Too many raw block arguments"),
+            }
+
+            // Immediates.
+            let imm_operands: Vec<_> = inst
+                .operands_in
+                .iter()
+                .filter(|o| {
+                    !o.is_value() && !o.is_varargs() && !o.kind.is_block() && !o.kind.is_raw_block()
+                })
+                .collect();
+            assert_eq!(imm_operands.len(), inst.format.imm_fields.len(),);
+            for op in imm_operands {
+                write!(&mut s, " {}", op.name).unwrap();
             }
 
             s.push_str("))");
@@ -441,12 +475,18 @@ fn gen_common_isle(
                     }
                 }
 
+                match inst.format.num_raw_block_operands {
+                    0 => {}
+                    1 => {
+                        write!(&mut s, " block").unwrap();
+                    }
+                    _ => panic!("Too many raw block arguments"),
+                }
+
                 // Immediates (non-value args).
-                for o in inst
-                    .operands_in
-                    .iter()
-                    .filter(|o| !o.is_value() && !o.is_varargs() && !o.kind.is_block())
-                {
+                for o in inst.operands_in.iter().filter(|o| {
+                    !o.is_value() && !o.is_varargs() && !o.kind.is_block() && !o.kind.is_raw_block()
+                }) {
                     write!(&mut s, " {}", o.name).unwrap();
                 }
                 s.push_str("))");
@@ -756,6 +796,16 @@ impl NumericOp<'_> {
             NumericOp {
                 name: "shr",
                 body: r#"a.checked_shr(b).unwrap_or_else(|| panic!("shr overflow: {a} >> {b}"))"#,
+                ..shift.clone()
+            },
+            NumericOp {
+                name: "rotl",
+                body: "a.rotate_left(b)",
+                ..shift.clone()
+            },
+            NumericOp {
+                name: "rotr",
+                body: "a.rotate_right(b)",
                 ..shift.clone()
             },
             // Predicates.

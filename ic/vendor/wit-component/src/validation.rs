@@ -1,19 +1,20 @@
-use crate::encoding::{Instance, Item, LibraryInfo, MainOrAdapter};
+use crate::encoding::{Instance, Item, LibraryInfo, MainOrAdapter, ModuleImportMap};
 use crate::{ComponentEncoder, StringEncoding};
-use anyhow::{anyhow, bail, Context, Result};
-use indexmap::{map::Entry, IndexMap, IndexSet};
-use std::hash::{Hash, Hasher};
+use anyhow::{Context, Result, anyhow, bail};
+use indexmap::{IndexMap, IndexSet, map::Entry};
+use std::fmt;
+use std::hash::Hash;
 use std::mem;
 use wasm_encoder::ExportKind;
 use wasmparser::names::{ComponentName, ComponentNameKind};
 use wasmparser::{
-    types::TypesRef, Encoding, ExternalKind, FuncType, Parser, Payload, TypeRef, ValType,
-    ValidPayload, Validator,
+    Encoding, ExternalKind, FuncType, Parser, Payload, TypeRef, ValType, ValidPayload, Validator,
+    WasmFeatures, types::TypesRef,
 };
 use wit_parser::{
-    abi::{AbiVariant, WasmSignature, WasmType},
     Function, InterfaceId, PackageName, Resolve, Type, TypeDefKind, TypeId, World, WorldId,
     WorldItem, WorldKey,
+    abi::{AbiVariant, WasmSignature, WasmType},
 };
 
 fn wasm_sig_to_func_type(signature: WasmSignature) -> FuncType {
@@ -56,9 +57,10 @@ impl ValidatedModule {
         encoder: &ComponentEncoder,
         bytes: &[u8],
         exports: &IndexSet<WorldKey>,
+        import_map: Option<&ModuleImportMap>,
         info: Option<&LibraryInfo>,
     ) -> Result<ValidatedModule> {
-        let mut validator = Validator::new();
+        let mut validator = Validator::new_with_features(WasmFeatures::all());
         let mut ret = ValidatedModule::default();
 
         for payload in Parser::new(0).parse_all(bytes) {
@@ -74,9 +76,9 @@ impl ValidatedModule {
                     bail!("data is not a WebAssembly module");
                 }
                 Payload::ImportSection(s) => {
-                    for import in s {
+                    for import in s.into_imports() {
                         let import = import?;
-                        ret.imports.add(import, encoder, info, types)?;
+                        ret.imports.add(import, encoder, import_map, info, types)?;
                     }
                 }
                 Payload::ExportSection(s) => {
@@ -124,7 +126,7 @@ pub enum ImportInstance {
 /// `future` intrinsics as core module function imports refers to a specific
 /// `stream` or `future` type by naming an imported or exported component
 /// function which has that type as a parameter or return type (where the
-/// specific type is refered to using an ordinal numbering scheme).  Not only
+/// specific type is referred to using an ordinal numbering scheme).  Not only
 /// does this approach unambiguously indicate the type of interest, but it
 /// allows us to reuse the `realloc`, string encoding, memory, etc. used by that
 /// function when emitting intrinsic declarations.
@@ -133,16 +135,16 @@ pub enum ImportInstance {
 /// type appears, consider encoding them in the name mangling stream on an
 /// individual basis, similar to how we encode `error-context.*` built-in
 /// imports.
-#[derive(Debug, Eq, PartialEq, Clone)]
+#[derive(Debug, Eq, PartialEq, Clone, Hash)]
 pub struct PayloadInfo {
     /// The original, mangled import name used to import this built-in
     /// (currently used only for hashing and debugging).
     pub name: String,
     /// The resolved type id for the `stream` or `future` type of interest.
-    pub ty: TypeId,
-    /// The component-level function import or export where the type appeared as
-    /// a parameter or result type.
-    pub function: String,
+    ///
+    /// If `Unit{Future,Stream}` this means that it's a "unit" payload or has no associated
+    /// type being sent.
+    pub ty: PayloadType,
     /// The world key representing the import or export context of `function`.
     pub key: WorldKey,
     /// The interface that `function` was imported from or exported in, if any.
@@ -154,34 +156,43 @@ pub struct PayloadInfo {
     pub imported: bool,
 }
 
+/// The type of future/stream referenced by a `PayloadInfo`
+#[derive(Debug, Eq, PartialEq, Clone, Hash)]
+pub enum PayloadType {
+    /// This is a future or stream located in a `Resolve` where `id` points to
+    /// either of `TypeDefKind::{Future, Stream}`.
+    Type {
+        id: TypeId,
+        /// The component-level function import or export where the type
+        /// appeared as a parameter or result type.
+        function: String,
+    },
+    /// This is a `future` (no type)
+    UnitFuture,
+    /// This is a `stream` (no type)
+    UnitStream,
+}
+
 impl PayloadInfo {
     /// Returns the payload type that this future/stream type is using.
     pub fn payload(&self, resolve: &Resolve) -> Option<Type> {
-        match resolve.types[self.ty].kind {
+        let id = match self.ty {
+            PayloadType::Type { id, .. } => id,
+            PayloadType::UnitFuture | PayloadType::UnitStream => return None,
+        };
+        match resolve.types[id].kind {
             TypeDefKind::Future(payload) | TypeDefKind::Stream(payload) => payload,
             _ => unreachable!(),
         }
     }
 }
 
-impl Hash for PayloadInfo {
-    /// We derive `Hash` for this type by hand and exclude the `function` field
-    /// because (A) `Function` doesn't implement `Hash` and (B) the other fields
-    /// are sufficient to uniquely identify the type of interest, which function
-    /// it appeared in, and which parameter or return type we found it in.
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
-        self.ty.hash(state);
-        self.key.hash(state);
-        self.interface.hash(state);
-        self.imported.hash(state);
-    }
-}
-
 /// The different kinds of items that a module or an adapter can import.
 ///
 /// This is intended to be an exhaustive definition of what can be imported into
-/// core modules within a component that wit-component supports.
+/// core modules within a component that wit-component supports. This doesn't
+/// get down to the level of storing any idx numbers; at its most specific, it
+/// gives a name.
 #[derive(Debug, Clone)]
 pub enum Import {
     /// A top-level world function, with the name provided here, is imported
@@ -228,7 +239,11 @@ pub enum Import {
     /// This is used for when the main module imports an adapter function. The
     /// adapter name and function name match the module's own import, and the
     /// type must match that listed here.
-    AdapterExport(FuncType),
+    AdapterExport {
+        adapter: String,
+        func: String,
+        ty: FuncType,
+    },
 
     /// An adapter is importing the memory of the main module.
     ///
@@ -253,13 +268,33 @@ pub enum Import {
     /// As of this writing, only async-lifted exports use `task.return`, but the
     /// plan is to also support it for sync-lifted exports in the future as
     /// well.
-    ExportedTaskReturn(WorldKey, Option<InterfaceId>, String, Option<Type>),
+    ExportedTaskReturn(WorldKey, Option<InterfaceId>, Function),
 
-    /// A `canon backpressure.set` intrinsic.
+    /// A `canon task.cancel` intrinsic for an exported function.
     ///
-    /// This allows the guest to dynamically indicate whether it's ready for
-    /// additional concurrent calls.
-    BackpressureSet,
+    /// This allows an exported function to acknowledge a `CANCELLED` event.
+    ExportedTaskCancel,
+
+    /// The `context.get` intrinsic for the nth slot of storage.
+    ContextGet {
+        /// The type of the slot (`i32` or `i64`).
+        ty: ValType,
+        /// The index of the storage slot.
+        slot: u32,
+    },
+    /// The `context.set` intrinsic for the nth slot of storage.
+    ContextSet {
+        /// The type of the slot (`i32` or `i64`).
+        ty: ValType,
+        /// The index of the storage slot.
+        slot: u32,
+    },
+
+    /// A `canon backpressure.inc` intrinsic.
+    BackpressureInc,
+
+    /// A `canon backpressure.dec` intrinsic.
+    BackpressureDec,
 
     /// A `waitable-set.new` intrinsic.
     WaitableSetNew,
@@ -269,14 +304,14 @@ pub enum Import {
     /// This allows the guest to wait for any pending calls to async-lowered
     /// imports and/or `stream` and `future` operations to complete without
     /// unwinding the current Wasm stack.
-    WaitableSetWait { async_: bool },
+    WaitableSetWait { cancellable: bool },
 
     /// A `canon waitable.poll` intrinsic.
     ///
     /// This allows the guest to check whether any pending calls to
     /// async-lowered imports and/or `stream` and `future` operations have
     /// completed without unwinding the current Wasm stack and without blocking.
-    WaitableSetPoll { async_: bool },
+    WaitableSetPoll { cancellable: bool },
 
     /// A `waitable-set.drop` intrinsic.
     WaitableSetDrop,
@@ -284,16 +319,15 @@ pub enum Import {
     /// A `waitable.join` intrinsic.
     WaitableJoin,
 
-    /// A `canon yield` intrinsic.
-    ///
-    /// This allows the guest to yield (e.g. during an computationally-intensive
-    /// operation) and allow other subtasks to make progress.
-    Yield { async_: bool },
-
     /// A `canon subtask.drop` intrinsic.
     ///
-    /// This allows the guest to release its handle to an completed subtask.
+    /// This allows the guest to release its handle to a completed subtask.
     SubtaskDrop,
+
+    /// A `canon subtask.cancel` intrinsic.
+    ///
+    /// This allows the guest to cancel an in-progress subtask.
+    SubtaskCancel { async_: bool },
 
     /// A `canon stream.new` intrinsic.
     ///
@@ -302,13 +336,13 @@ pub enum Import {
 
     /// A `canon stream.read` intrinsic.
     ///
-    /// This allows the guest to read the next values (if any) from the specifed
+    /// This allows the guest to read the next values (if any) from the specified
     /// stream.
     StreamRead { async_: bool, info: PayloadInfo },
 
     /// A `canon stream.write` intrinsic.
     ///
-    /// This allows the guest to write one or more values to the specifed
+    /// This allows the guest to write one or more values to the specified
     /// stream.
     StreamWrite { async_: bool, info: PayloadInfo },
 
@@ -324,15 +358,15 @@ pub enum Import {
     /// (but which may have already partially or entirely completed).
     StreamCancelWrite { info: PayloadInfo, async_: bool },
 
-    /// A `canon stream.close-readable` intrinsic.
+    /// A `canon stream.drop-readable` intrinsic.
     ///
-    /// This allows the guest to close the readable end of a `stream`.
-    StreamCloseReadable(PayloadInfo),
+    /// This allows the guest to drop the readable end of a `stream`.
+    StreamDropReadable(PayloadInfo),
 
-    /// A `canon stream.close-writable` intrinsic.
+    /// A `canon stream.drop-writable` intrinsic.
     ///
-    /// This allows the guest to close the writable end of a `stream`.
-    StreamCloseWritable(PayloadInfo),
+    /// This allows the guest to drop the writable end of a `stream`.
+    StreamDropWritable(PayloadInfo),
 
     /// A `canon future.new` intrinsic.
     ///
@@ -341,13 +375,13 @@ pub enum Import {
 
     /// A `canon future.read` intrinsic.
     ///
-    /// This allows the guest to read the value (if any) from the specifed
+    /// This allows the guest to read the value (if any) from the specified
     /// future.
     FutureRead { async_: bool, info: PayloadInfo },
 
     /// A `canon future.write` intrinsic.
     ///
-    /// This allows the guest to write a value to the specifed future.
+    /// This allows the guest to write a value to the specified future.
     FutureWrite { async_: bool, info: PayloadInfo },
 
     /// A `canon future.cancel-read` intrinsic.
@@ -362,15 +396,15 @@ pub enum Import {
     /// (but which may have already completed).
     FutureCancelWrite { info: PayloadInfo, async_: bool },
 
-    /// A `canon future.close-readable` intrinsic.
+    /// A `canon future.drop-readable` intrinsic.
     ///
-    /// This allows the guest to close the readable end of a `future`.
-    FutureCloseReadable(PayloadInfo),
+    /// This allows the guest to drop the readable end of a `future`.
+    FutureDropReadable(PayloadInfo),
 
-    /// A `canon future.close-writable` intrinsic.
+    /// A `canon future.drop-writable` intrinsic.
     ///
-    /// This allows the guest to close the writable end of a `future`.
-    FutureCloseWritable(PayloadInfo),
+    /// This allows the guest to drop the writable end of a `future`.
+    FutureDropWritable(PayloadInfo),
 
     /// A `canon error-context.new` intrinsic.
     ///
@@ -390,33 +424,40 @@ pub enum Import {
     /// This allows the guest to release its handle to the specified
     /// `error-context` instance.
     ErrorContextDrop,
+
+    /// A `canon thread.index` intrinsic.
+    ///
+    /// This allows the guest to get the index of the current thread.
+    ThreadIndex,
+
+    /// A `canon thread.new-indirect` intrinsic.
+    ///
+    /// This allows the guest to create a new thread running a specified function.
+    ThreadNewIndirect,
+
+    /// A `canon thread.resume-later` intrinsic.
+    ThreadResumeLater,
+
+    /// A `canon thread.suspend` intrinsic.
+    ThreadSuspend { cancellable: bool },
+
+    /// A `canon thread.yield` intrinsic.
+    ThreadYield { cancellable: bool },
+
+    /// A `canon thread.suspend-then-resume` intrinsic.
+    ThreadSuspendThenResume { cancellable: bool },
+
+    /// A `canon thread.yield-then-resume` intrinsic.
+    ThreadYieldThenResume { cancellable: bool },
+
+    /// A `canon thread.suspend-then-promote` intrinsic.
+    ThreadSuspendThenPromote { cancellable: bool },
+
+    /// A `canon thread.yield-then-promote` intrinsic.
+    ThreadYieldThenPromote { cancellable: bool },
 }
 
 impl ImportMap {
-    /// Returns whether the top-level world function `func` is imported.
-    pub fn uses_toplevel_func(&self, func: &str) -> bool {
-        self.imports().any(|(_, _, item)| match item {
-            Import::WorldFunc(_, name, _) => func == name,
-            _ => false,
-        })
-    }
-
-    /// Returns whether the interface function specified is imported.
-    pub fn uses_interface_func(&self, interface: InterfaceId, func: &str) -> bool {
-        self.imports().any(|(_, _, import)| match import {
-            Import::InterfaceFunc(_, id, name, _) => *id == interface && name == func,
-            _ => false,
-        })
-    }
-
-    /// Returns whether the specified resource's drop method is needed to import.
-    pub fn uses_imported_resource_drop(&self, resource: TypeId) -> bool {
-        self.imports().any(|(_, _, import)| match import {
-            Import::ImportedResourceDrop(_, _, id) => resource == *id,
-            _ => false,
-        })
-    }
-
     /// Returns the list of items that the adapter named `name` must export.
     pub fn required_from_adapter(&self, name: &str) -> IndexMap<String, FuncType> {
         let names = match self.names.get(name) {
@@ -425,14 +466,12 @@ impl ImportMap {
         };
         names
             .iter()
-            .map(|(name, import)| {
-                (
-                    name.clone(),
-                    match import {
-                        Import::AdapterExport(ty) => ty.clone(),
-                        _ => unreachable!(),
-                    },
-                )
+            .map(|(_, import)| match import {
+                Import::AdapterExport { ty, func, adapter } => {
+                    assert_eq!(adapter, name);
+                    (func.clone(), ty.clone())
+                }
+                _ => unreachable!(),
             })
             .collect()
     }
@@ -458,26 +497,41 @@ impl ImportMap {
         &self.names
     }
 
-    /// Helper function used during validation to build up this `ImportMap`.
+    /// Classify an import and call `insert_import()` on it. Used during
+    /// validation to build up this `ImportMap`.
     fn add(
         &mut self,
         import: wasmparser::Import<'_>,
         encoder: &ComponentEncoder,
+        import_map: Option<&ModuleImportMap>,
         library_info: Option<&LibraryInfo>,
         types: TypesRef<'_>,
     ) -> Result<()> {
         if self.classify_import_with_library(import, library_info)? {
             return Ok(());
         }
-        let item = self.classify(import, encoder, types).with_context(|| {
-            format!(
-                "failed to resolve import `{}::{}`",
-                import.module, import.name,
-            )
-        })?;
+        let mut import_to_classify = import;
+        if let Some(map) = import_map {
+            if let Some(original_name) = map.original_name(&import) {
+                import_to_classify.name = original_name;
+            }
+        }
+        let item = self
+            .classify(import_to_classify, encoder, types)
+            .with_context(|| {
+                format!(
+                    "failed to resolve import `{}::{}`",
+                    import.module, import.name,
+                )
+            })?;
         self.insert_import(import, item)
     }
 
+    /// Determines what kind of thing is being imported: maps it from the
+    /// module/name/type triple in the raw wasm module to an enum.
+    ///
+    /// Handles a few special cases, then delegates to
+    /// `classify_component_model_import()`.
     fn classify(
         &self,
         import: wasmparser::Import<'_>,
@@ -500,6 +554,7 @@ impl ImportMap {
                     TypeRef::Memory(_) => ExportKind::Memory,
                     TypeRef::Global(_) => ExportKind::Global,
                     TypeRef::Tag(_) => ExportKind::Tag,
+                    TypeRef::FuncExact(_) => bail!("Unexpected func_exact export"),
                 },
             });
         }
@@ -513,7 +568,11 @@ impl ImportMap {
         // Handle main module imports that match known adapters and set it up as
         // an import of an adapter export.
         if encoder.adapters.contains_key(import.module) {
-            return Ok(Import::AdapterExport(ty.clone()));
+            return Ok(Import::AdapterExport {
+                adapter: import.module.to_string(),
+                func: import.name.to_string(),
+                ty: ty.clone(),
+            });
         }
 
         let (module, names) = match import.module.strip_prefix("cm32p2") {
@@ -538,110 +597,162 @@ impl ImportMap {
         let world_id = encoder.metadata.world;
         let world = &resolve.worlds[world_id];
 
-        let (async_, name) = if let Some(name) = names.async_lower_name(name) {
-            (true, name)
-        } else {
-            (false, name)
-        };
-        let abi = if async_ {
-            AbiVariant::GuestImportAsync
-        } else {
-            AbiVariant::GuestImport
-        };
-        let validate_not_async = || {
-            if async_ {
-                bail!("`{name}` cannot be marked `async`")
-            }
-            Ok(())
-        };
-
         if module == names.import_root() {
-            if Some(name) == names.error_context_drop() {
-                validate_not_async()?;
+            if names.error_context_drop(name) {
                 let expected = FuncType::new([ValType::I32], []);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::ErrorContextDrop);
             }
 
-            if Some(name) == names.backpressure_set() {
-                validate_not_async()?;
-                let expected = FuncType::new([ValType::I32], []);
+            if names.backpressure_inc(name) {
+                let expected = FuncType::new([], []);
                 validate_func_sig(name, &expected, ty)?;
-                return Ok(Import::BackpressureSet);
+                return Ok(Import::BackpressureInc);
             }
 
-            if Some(name) == names.waitable_set_new() {
-                validate_not_async()?;
+            if names.backpressure_dec(name) {
+                let expected = FuncType::new([], []);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::BackpressureDec);
+            }
+
+            if names.waitable_set_new(name) {
                 let expected = FuncType::new([], [ValType::I32]);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::WaitableSetNew);
             }
 
-            if Some(name) == names.waitable_set_wait() {
-                let expected = FuncType::new([ValType::I32; 2], [ValType::I32]);
+            if let Some((info, result_ty)) = names.waitable_set_wait(name) {
+                let expected = FuncType::new([ValType::I32, result_ty], [ValType::I32]);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::WaitableSetWait {
-                    async_: abi == AbiVariant::GuestImportAsync,
+                    cancellable: info.cancellable,
                 });
             }
 
-            if Some(name) == names.waitable_set_poll() {
-                let expected = FuncType::new([ValType::I32; 2], [ValType::I32]);
+            if let Some((info, result_ty)) = names.waitable_set_poll(name) {
+                let expected = FuncType::new([ValType::I32, result_ty], [ValType::I32]);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::WaitableSetPoll {
-                    async_: abi == AbiVariant::GuestImportAsync,
+                    cancellable: info.cancellable,
                 });
             }
 
-            if Some(name) == names.waitable_set_drop() {
-                validate_not_async()?;
+            if names.waitable_set_drop(name) {
                 let expected = FuncType::new([ValType::I32], []);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::WaitableSetDrop);
             }
 
-            if Some(name) == names.waitable_join() {
-                validate_not_async()?;
+            if names.waitable_join(name) {
                 let expected = FuncType::new([ValType::I32; 2], []);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::WaitableJoin);
             }
 
-            if Some(name) == names.yield_() {
-                let expected = FuncType::new([], []);
-                validate_func_sig(name, &expected, ty)?;
-                return Ok(Import::Yield { async_ });
-            }
-
-            if Some(name) == names.subtask_drop() {
-                validate_not_async()?;
+            if names.subtask_drop(name) {
                 let expected = FuncType::new([ValType::I32], []);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::SubtaskDrop);
             }
 
+            if let Some(info) = names.subtask_cancel(name) {
+                let expected = FuncType::new([ValType::I32], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::SubtaskCancel {
+                    async_: info.async_lowered,
+                });
+            }
+
             if let Some(encoding) = names.error_context_new(name) {
-                validate_not_async()?;
                 let expected = FuncType::new([ValType::I32; 2], [ValType::I32]);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::ErrorContextNew { encoding });
             }
 
             if let Some(encoding) = names.error_context_debug_message(name) {
-                validate_not_async()?;
                 let expected = FuncType::new([ValType::I32; 2], []);
                 validate_func_sig(name, &expected, ty)?;
                 return Ok(Import::ErrorContextDebugMessage { encoding });
             }
 
-            let key = WorldKey::Name(name.to_string());
+            if let Some((slot_ty, slot)) = names.context_get(name) {
+                let expected = FuncType::new([], [slot_ty]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ContextGet { ty: slot_ty, slot });
+            }
+            if let Some((slot_ty, slot)) = names.context_set(name) {
+                let expected = FuncType::new([slot_ty], []);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ContextSet { ty: slot_ty, slot });
+            }
+            if names.thread_index(name) {
+                let expected = FuncType::new([], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadIndex);
+            }
+            if names.thread_new_indirect(name) {
+                let expected = FuncType::new([ValType::I32; 2], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadNewIndirect);
+            }
+            if names.thread_resume_later(name) {
+                let expected = FuncType::new([ValType::I32], []);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadResumeLater);
+            }
+            if let Some(info) = names.thread_suspend(name) {
+                let expected = FuncType::new([], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadSuspend {
+                    cancellable: info.cancellable,
+                });
+            }
+            if let Some(info) = names.thread_yield(name) {
+                let expected = FuncType::new([], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadYield {
+                    cancellable: info.cancellable,
+                });
+            }
+            if let Some(info) = names.thread_suspend_then_resume(name) {
+                let expected = FuncType::new([ValType::I32], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadSuspendThenResume {
+                    cancellable: info.cancellable,
+                });
+            }
+            if let Some(info) = names.thread_yield_then_resume(name) {
+                let expected = FuncType::new([ValType::I32], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadYieldThenResume {
+                    cancellable: info.cancellable,
+                });
+            }
+            if let Some(info) = names.thread_suspend_then_promote(name) {
+                let expected = FuncType::new([ValType::I32], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadSuspendThenPromote {
+                    cancellable: info.cancellable,
+                });
+            }
+            if let Some(info) = names.thread_yield_then_promote(name) {
+                let expected = FuncType::new([ValType::I32], [ValType::I32]);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Import::ThreadYieldThenPromote {
+                    cancellable: info.cancellable,
+                });
+            }
+
+            let (key_name, abi) = names.world_key_name_and_abi(name);
+            let key = WorldKey::Name(key_name.to_string());
             if let Some(WorldItem::Function(func)) = world.imports.get(&key) {
                 validate_func(resolve, ty, func, abi)?;
                 return Ok(Import::WorldFunc(key, func.name.clone(), abi));
             }
 
             if let Some(import) =
-                self.maybe_classify_wit_intrinsic(name, None, encoder, ty, async_, true, names)?
+                self.maybe_classify_wit_intrinsic(name, None, encoder, ty, true, names)?
             {
                 return Ok(import);
             }
@@ -658,7 +769,7 @@ impl ImportMap {
             Some(module) if module == names.import_root()
         ) {
             if let Some(import) =
-                self.maybe_classify_wit_intrinsic(name, None, encoder, ty, async_, false, names)?
+                self.maybe_classify_wit_intrinsic(name, None, encoder, ty, false, names)?
             {
                 return Ok(import);
             }
@@ -672,15 +783,9 @@ impl ImportMap {
         if let Some(interface) = interface.strip_prefix(names.import_exported_intrinsic_prefix()) {
             let (key, id) = names.module_to_interface(interface, resolve, &world.exports)?;
 
-            if let Some(import) = self.maybe_classify_wit_intrinsic(
-                name,
-                Some((key, id)),
-                encoder,
-                ty,
-                async_,
-                false,
-                names,
-            )? {
+            if let Some(import) =
+                self.maybe_classify_wit_intrinsic(name, Some((key, id)), encoder, ty, false, names)?
+            {
                 return Ok(import);
             }
             bail!("unknown function `{name}`")
@@ -688,7 +793,8 @@ impl ImportMap {
 
         let (key, id) = names.module_to_interface(interface, resolve, &world.imports)?;
         let interface = &resolve.interfaces[id];
-        if let Some(f) = interface.functions.get(name) {
+        let (function_name, abi) = names.interface_function_name_and_abi(name);
+        if let Some(f) = interface.functions.get(function_name) {
             validate_func(resolve, ty, f, abi).with_context(|| {
                 let name = resolve.name_world_key(&key);
                 format!("failed to validate import interface `{name}`")
@@ -696,15 +802,9 @@ impl ImportMap {
             return Ok(Import::InterfaceFunc(key, id, f.name.clone(), abi));
         }
 
-        if let Some(import) = self.maybe_classify_wit_intrinsic(
-            name,
-            Some((key, id)),
-            encoder,
-            ty,
-            async_,
-            true,
-            names,
-        )? {
+        if let Some(import) =
+            self.maybe_classify_wit_intrinsic(name, Some((key, id)), encoder, ty, true, names)?
+        {
             return Ok(import);
         }
         bail!(
@@ -724,8 +824,8 @@ impl ImportMap {
     /// ## Parameters
     ///
     /// * `name` - the core module name which is being pattern-matched. This
-    ///   should be the "field" of the import. This should have the
-    ///   "[async-lift]" prefix stripped out already.
+    ///   should be the "field" of the import. This may include the "[async-lower]"
+    ///   or "[cancellable]" prefixes.
     /// * `key_and_id` - this is the inferred "container" for the function
     ///   being described which is inferred from the module portion of the core
     ///   wasm import field. This is `None` for root-level function/type
@@ -736,8 +836,6 @@ impl ImportMap {
     /// * `encoder` - this is the encoder state that contains
     ///   `Resolve`/metadata information.
     /// * `ty` - the core wasm type of this import.
-    /// * `async_` - whether or not this import had the `[async-lift]` import.
-    ///   Note that such prefix is not present in `name`.
     /// * `import` - whether or not this core wasm import is operating on a WIT
     ///   level import or export. An example of this being an export is when a
     ///   core module imports a destructor for an exported resource.
@@ -748,7 +846,6 @@ impl ImportMap {
         key_and_id: Option<(WorldKey, InterfaceId)>,
         encoder: &ComponentEncoder,
         ty: &FuncType,
-        async_: bool,
         import: bool,
         names: &dyn NameMangling,
     ) -> Result<Option<Import>> {
@@ -773,9 +870,6 @@ impl ImportMap {
 
         // Test whether this is a `resource.drop` intrinsic.
         if let Some(resource) = names.resource_drop_name(name) {
-            if async_ {
-                bail!("async `resource.drop` calls not supported");
-            }
             if let Some(resource_id) = resource_test(resource) {
                 let key = key.unwrap_or_else(|| WorldKey::Name(resource.to_string()));
                 let expected = FuncType::new([ValType::I32], []);
@@ -812,111 +906,92 @@ impl ImportMap {
                 let key = key.unwrap_or_else(|| WorldKey::Name(name.to_string()));
                 // TODO: should call `validate_func_sig` but would require
                 // calculating the expected signature based of `func.result`.
-                return Ok(Some(Import::ExportedTaskReturn(
-                    key,
-                    id,
-                    func.name.clone(),
-                    func.result,
-                )));
+                return Ok(Some(Import::ExportedTaskReturn(key, id, func.clone())));
+            }
+            if names.task_cancel(name) {
+                let expected = FuncType::new([], []);
+                validate_func_sig(name, &expected, ty)?;
+                return Ok(Some(Import::ExportedTaskCancel));
             }
         }
 
-        // Looks for `[$prefix-N]foo` within `name`. If found then `foo` is
-        // used to find a function within `id` and `world` above. Once found
-        // then `N` is used to index within that function to extract a
-        // future/stream type. If that's all found then a `PayloadInfo` is
-        // returned to get attached to an intrinsic.
-        let prefixed_payload = |prefix: &str| {
-            // parse the `prefix` into `func_name` and `type_index`, bailing out
-            // with `None` if anything doesn't match.
-            let suffix = name.strip_prefix(prefix)?;
-            let index = suffix.find(']')?;
-            let func_name = &suffix[index + 1..];
-            let type_index: usize = suffix[..index].parse().ok()?;
-
-            // Double-check that `func_name` is indeed a function name within
-            // this interface/world. Then additionally double-check that
-            // `type_index` is indeed a valid index for this function's type
-            // signature.
-            let function = get_function(resolve, world, func_name, id, import).ok()?;
-            let ty = *function.find_futures_and_streams(resolve).get(type_index)?;
-
-            // And if all that passes wrap up everything in a `PayloadInfo`.
-            Some(PayloadInfo {
-                name: name.to_string(),
-                ty,
-                function: function.name.clone(),
-                key: key
-                    .clone()
-                    .unwrap_or_else(|| WorldKey::Name(name.to_string())),
-                interface: id,
-                imported: import,
-            })
+        let lookup_context = PayloadLookupContext {
+            resolve,
+            world,
+            key,
+            id,
+            import,
         };
 
         // Test for a number of async-related intrinsics. All intrinsics are
         // prefixed with `[...-N]` where `...` is the name of the intrinsic and
         // the `N` is the indexed future/stream that is being referred to.
-        let import = if let Some(info) = prefixed_payload("[future-new-") {
-            if async_ {
-                bail!("async `future.new` calls not supported");
-            }
-            validate_func_sig(name, &FuncType::new([], [ValType::I32]), ty)?;
+        let import = if let Some(info) = names.future_new(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([], [ValType::I64]), ty)?;
             Import::FutureNew(info)
-        } else if let Some(info) = prefixed_payload("[future-write-") {
+        } else if let Some(info) = names.future_write(&lookup_context, name) {
             validate_func_sig(name, &FuncType::new([ValType::I32; 2], [ValType::I32]), ty)?;
-            Import::FutureWrite { async_, info }
-        } else if let Some(info) = prefixed_payload("[future-read-") {
+            Import::FutureWrite {
+                async_: info.async_lowered,
+                info: info.inner,
+            }
+        } else if let Some(info) = names.future_read(&lookup_context, name) {
             validate_func_sig(name, &FuncType::new([ValType::I32; 2], [ValType::I32]), ty)?;
-            Import::FutureRead { async_, info }
-        } else if let Some(info) = prefixed_payload("[future-cancel-write-") {
+            Import::FutureRead {
+                async_: info.async_lowered,
+                info: info.inner,
+            }
+        } else if let Some(info) = names.future_cancel_write(&lookup_context, name) {
             validate_func_sig(name, &FuncType::new([ValType::I32], [ValType::I32]), ty)?;
-            Import::FutureCancelWrite { async_, info }
-        } else if let Some(info) = prefixed_payload("[future-cancel-read-") {
+            Import::FutureCancelWrite {
+                async_: info.async_lowered,
+                info: info.inner,
+            }
+        } else if let Some(info) = names.future_cancel_read(&lookup_context, name) {
             validate_func_sig(name, &FuncType::new([ValType::I32], [ValType::I32]), ty)?;
-            Import::FutureCancelRead { async_, info }
-        } else if let Some(info) = prefixed_payload("[future-close-writable-") {
-            if async_ {
-                bail!("async `future.close-writable` calls not supported");
+            Import::FutureCancelRead {
+                async_: info.async_lowered,
+                info: info.inner,
             }
-            validate_func_sig(name, &FuncType::new([ValType::I32; 2], []), ty)?;
-            Import::FutureCloseWritable(info)
-        } else if let Some(info) = prefixed_payload("[future-close-readable-") {
-            if async_ {
-                bail!("async `future.close-readable` calls not supported");
-            }
-            validate_func_sig(name, &FuncType::new([ValType::I32; 2], []), ty)?;
-            Import::FutureCloseReadable(info)
-        } else if let Some(info) = prefixed_payload("[stream-new-") {
-            if async_ {
-                bail!("async `stream.new` calls not supported");
-            }
-            validate_func_sig(name, &FuncType::new([], [ValType::I32]), ty)?;
+        } else if let Some(info) = names.future_drop_writable(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([ValType::I32], []), ty)?;
+            Import::FutureDropWritable(info)
+        } else if let Some(info) = names.future_drop_readable(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([ValType::I32], []), ty)?;
+            Import::FutureDropReadable(info)
+        } else if let Some(info) = names.stream_new(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([], [ValType::I64]), ty)?;
             Import::StreamNew(info)
-        } else if let Some(info) = prefixed_payload("[stream-write-") {
+        } else if let Some(info) = names.stream_write(&lookup_context, name) {
             validate_func_sig(name, &FuncType::new([ValType::I32; 3], [ValType::I32]), ty)?;
-            Import::StreamWrite { async_, info }
-        } else if let Some(info) = prefixed_payload("[stream-read-") {
+            Import::StreamWrite {
+                async_: info.async_lowered,
+                info: info.inner,
+            }
+        } else if let Some(info) = names.stream_read(&lookup_context, name) {
             validate_func_sig(name, &FuncType::new([ValType::I32; 3], [ValType::I32]), ty)?;
-            Import::StreamRead { async_, info }
-        } else if let Some(info) = prefixed_payload("[stream-cancel-write-") {
-            validate_func_sig(name, &FuncType::new([ValType::I32], [ValType::I32]), ty)?;
-            Import::StreamCancelWrite { async_, info }
-        } else if let Some(info) = prefixed_payload("[stream-cancel-read-") {
-            validate_func_sig(name, &FuncType::new([ValType::I32], [ValType::I32]), ty)?;
-            Import::StreamCancelRead { async_, info }
-        } else if let Some(info) = prefixed_payload("[stream-close-writable-") {
-            if async_ {
-                bail!("async `stream.close-writable` calls not supported");
+            Import::StreamRead {
+                async_: info.async_lowered,
+                info: info.inner,
             }
-            validate_func_sig(name, &FuncType::new([ValType::I32; 2], []), ty)?;
-            Import::StreamCloseWritable(info)
-        } else if let Some(info) = prefixed_payload("[stream-close-readable-") {
-            if async_ {
-                bail!("async `stream.close-readable` calls not supported");
+        } else if let Some(info) = names.stream_cancel_write(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([ValType::I32], [ValType::I32]), ty)?;
+            Import::StreamCancelWrite {
+                async_: info.async_lowered,
+                info: info.inner,
             }
-            validate_func_sig(name, &FuncType::new([ValType::I32; 2], []), ty)?;
-            Import::StreamCloseReadable(info)
+        } else if let Some(info) = names.stream_cancel_read(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([ValType::I32], [ValType::I32]), ty)?;
+            Import::StreamCancelRead {
+                async_: info.async_lowered,
+                info: info.inner,
+            }
+        } else if let Some(info) = names.stream_drop_writable(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([ValType::I32], []), ty)?;
+            Import::StreamDropWritable(info)
+        } else if let Some(info) = names.stream_drop_readable(&lookup_context, name) {
+            validate_func_sig(name, &FuncType::new([ValType::I32], []), ty)?;
+            Import::StreamDropReadable(info)
         } else {
             return Ok(None);
         };
@@ -964,6 +1039,9 @@ impl ImportMap {
         Ok(true)
     }
 
+    /// Map an imported item, by module and field name in `self.names`, to the
+    /// kind of `Import` it is: for example, a certain-typed function from an
+    /// adapter.
     fn insert_import(&mut self, import: wasmparser::Import<'_>, item: Import) -> Result<()> {
         let entry = self
             .names
@@ -1042,6 +1120,15 @@ pub enum Export {
     WorldFuncCallback(WorldKey),
 
     InterfaceFuncCallback(WorldKey, String),
+
+    /// __indirect_function_table, used for `thread.new-indirect`
+    IndirectFunctionTable,
+
+    /// __wasm_init_task, used for initializing export tasks
+    WasmInitTask,
+
+    /// __wasm_init_async_task, used for initializing export tasks for async-lifted exports
+    WasmInitAsyncTask,
 }
 
 impl ExportMap {
@@ -1121,6 +1208,12 @@ impl ExportMap {
                 }
                 return Ok(None);
             }
+            ExternalKind::Table => {
+                if Some(name) == names.export_indirect_function_table() {
+                    return Ok(Some(Export::IndirectFunctionTable));
+                }
+                return Ok(None);
+            }
             _ => return Ok(None),
         }
         let ty = types[types.core_function_at(export.index)].unwrap_func();
@@ -1134,6 +1227,14 @@ impl ExportMap {
             let expected = FuncType::new([], []);
             validate_func_sig(name, &expected, ty)?;
             return Ok(Some(Export::Initialize));
+        } else if Some(name) == names.export_wasm_init_task() {
+            let expected = FuncType::new([], []);
+            validate_func_sig(name, &expected, ty)?;
+            return Ok(Some(Export::WasmInitTask));
+        } else if Some(name) == names.export_wasm_init_async_task() {
+            let expected = FuncType::new([], []);
+            validate_func_sig(name, &expected, ty)?;
+            return Ok(Some(Export::WasmInitAsyncTask));
         }
 
         let full_name = name;
@@ -1191,7 +1292,7 @@ impl ExportMap {
             if let Some((key, id, f)) = names.match_wit_export(suffix, resolve, world, exports) {
                 validate_func_sig(
                     full_name,
-                    &FuncType::new([ValType::I32; 4], [ValType::I32]),
+                    &FuncType::new([ValType::I32; 3], [ValType::I32]),
                     ty,
                 )?;
                 return Ok(Some(if id.is_some() {
@@ -1292,6 +1393,21 @@ impl ExportMap {
         self.find(|m| matches!(m, Export::Memory))
     }
 
+    /// Returns the indirect function table, if exported, for this module.
+    pub fn indirect_function_table(&self) -> Option<&str> {
+        self.find(|t| matches!(t, Export::IndirectFunctionTable))
+    }
+
+    /// Returns the `__wasm_init_task` function, if exported, for this module.
+    pub fn wasm_init_task(&self) -> Option<&str> {
+        self.find(|t| matches!(t, Export::WasmInitTask))
+    }
+
+    /// Returns the `__wasm_init_async_task` function, if exported, for this module.
+    pub fn wasm_init_async_task(&self) -> Option<&str> {
+        self.find(|t| matches!(t, Export::WasmInitAsyncTask))
+    }
+
     /// Returns the `_initialize` intrinsic, if exported, for this module.
     pub fn initialize(&self) -> Option<&str> {
         self.find(|m| matches!(m, Export::Initialize))
@@ -1332,6 +1448,29 @@ impl ExportMap {
             bail!("cannot componentize module that exports multiple memories")
         }
 
+        // Every async-with-callback-lifted export must have a callback.
+        for (name, export) in &self.names {
+            match export {
+                Export::WorldFunc(_, _, AbiVariant::GuestExportAsync) => {
+                    if !matches!(
+                        self.names.get(&format!("[callback]{name}")),
+                        Some(Export::WorldFuncCallback(_))
+                    ) {
+                        bail!("missing callback for `{name}`");
+                    }
+                }
+                Export::InterfaceFunc(_, _, _, AbiVariant::GuestExportAsync) => {
+                    if !matches!(
+                        self.names.get(&format!("[callback]{name}")),
+                        Some(Export::InterfaceFuncCallback(_, _))
+                    ) {
+                        bail!("missing callback for `{name}`");
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // All of `exports` must be exported and found within this module.
         for export in exports {
             let require_interface_func = |interface: InterfaceId, name: &str| -> Result<()> {
@@ -1366,12 +1505,35 @@ impl ExportMap {
                 WorldItem::Function(f) => {
                     require_world_func(&f.name)?;
                 }
-                WorldItem::Type(_) => unreachable!(),
+                WorldItem::Type { .. } => unreachable!(),
             }
         }
 
         Ok(())
     }
+}
+
+/// A builtin that may be declared as cancellable.
+struct MaybeCancellable<T> {
+    #[allow(unused)]
+    inner: T,
+    cancellable: bool,
+}
+
+/// A builtin that may be declared as async-lowered.
+struct MaybeAsyncLowered<T> {
+    inner: T,
+    async_lowered: bool,
+}
+
+/// Context passed to `NameMangling` implementations of stream and future functions
+/// to help with looking up payload information.
+struct PayloadLookupContext<'a> {
+    resolve: &'a Resolve,
+    world: &'a World,
+    id: Option<InterfaceId>,
+    import: bool,
+    key: Option<WorldKey>,
 }
 
 /// Trait dispatch and definition for parsing and interpreting "mangled names"
@@ -1402,32 +1564,109 @@ trait NameMangling {
     fn export_memory(&self) -> &str;
     fn export_initialize(&self) -> &str;
     fn export_realloc(&self) -> &str;
-    fn resource_drop_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn resource_new_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn resource_rep_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn task_return_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn backpressure_set(&self) -> Option<&str>;
-    fn waitable_set_new(&self) -> Option<&str>;
-    fn waitable_set_wait(&self) -> Option<&str>;
-    fn waitable_set_poll(&self) -> Option<&str>;
-    fn waitable_set_drop(&self) -> Option<&str>;
-    fn waitable_join(&self) -> Option<&str>;
-    fn yield_(&self) -> Option<&str>;
-    fn subtask_drop(&self) -> Option<&str>;
-    fn async_lift_callback_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn async_lower_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn async_lift_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn async_lift_stackful_name<'a>(&self, s: &'a str) -> Option<&'a str>;
-    fn error_context_new(&self, s: &str) -> Option<StringEncoding>;
-    fn error_context_debug_message(&self, s: &str) -> Option<StringEncoding>;
-    fn error_context_drop(&self) -> Option<&str>;
+    fn export_indirect_function_table(&self) -> Option<&str>;
+    fn export_wasm_init_task(&self) -> Option<&str>;
+    fn export_wasm_init_async_task(&self) -> Option<&str>;
+    fn resource_drop_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    fn resource_new_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    fn resource_rep_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    fn task_return_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    fn task_cancel(&self, name: &str) -> bool;
+    fn backpressure_inc(&self, name: &str) -> bool;
+    fn backpressure_dec(&self, name: &str) -> bool;
+    fn waitable_set_new(&self, name: &str) -> bool;
+    fn waitable_set_wait(&self, name: &str) -> Option<(MaybeCancellable<()>, ValType)>;
+    fn waitable_set_poll(&self, name: &str) -> Option<(MaybeCancellable<()>, ValType)>;
+    fn waitable_set_drop(&self, name: &str) -> bool;
+    fn waitable_join(&self, name: &str) -> bool;
+    fn subtask_drop(&self, name: &str) -> bool;
+    fn subtask_cancel(&self, name: &str) -> Option<MaybeAsyncLowered<()>>;
+    fn async_lift_callback_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    fn async_lift_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    fn async_lift_stackful_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    fn error_context_new(&self, name: &str) -> Option<StringEncoding>;
+    fn error_context_debug_message(&self, name: &str) -> Option<StringEncoding>;
+    fn error_context_drop(&self, name: &str) -> bool;
+    fn context_get(&self, name: &str) -> Option<(ValType, u32)>;
+    fn context_set(&self, name: &str) -> Option<(ValType, u32)>;
+    fn future_new(&self, lookup_context: &PayloadLookupContext, name: &str) -> Option<PayloadInfo>;
+    fn future_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn future_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn future_cancel_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn future_cancel_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn future_drop_writable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo>;
+    fn future_drop_readable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo>;
+    fn stream_new(&self, lookup_context: &PayloadLookupContext, name: &str) -> Option<PayloadInfo>;
+    fn stream_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn stream_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn stream_cancel_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn stream_cancel_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>>;
+    fn stream_drop_writable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo>;
+    fn stream_drop_readable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo>;
+    fn thread_index(&self, name: &str) -> bool;
+    fn thread_new_indirect(&self, name: &str) -> bool;
+    fn thread_resume_later(&self, name: &str) -> bool;
+    fn thread_suspend(&self, name: &str) -> Option<MaybeCancellable<()>>;
+    fn thread_yield(&self, name: &str) -> Option<MaybeCancellable<()>>;
+    fn thread_suspend_then_resume(&self, name: &str) -> Option<MaybeCancellable<()>>;
+    fn thread_yield_then_resume(&self, name: &str) -> Option<MaybeCancellable<()>>;
+    fn thread_suspend_then_promote(&self, name: &str) -> Option<MaybeCancellable<()>>;
+    fn thread_yield_then_promote(&self, name: &str) -> Option<MaybeCancellable<()>>;
     fn module_to_interface(
         &self,
         module: &str,
         resolve: &Resolve,
         items: &IndexMap<WorldKey, WorldItem>,
     ) -> Result<(WorldKey, InterfaceId)>;
-    fn strip_post_return<'a>(&self, s: &'a str) -> Option<&'a str>;
+    fn strip_post_return<'a>(&self, name: &'a str) -> Option<&'a str>;
     fn match_wit_export<'a>(
         &self,
         export_name: &str,
@@ -1442,6 +1681,8 @@ trait NameMangling {
         world: WorldId,
         exports: &'a IndexSet<WorldKey>,
     ) -> Option<TypeId>;
+    fn world_key_name_and_abi<'a>(&self, name: &'a str) -> (&'a str, AbiVariant);
+    fn interface_function_name_and_abi<'a>(&self, name: &'a str) -> (&'a str, AbiVariant);
 }
 
 /// Definition of the "standard" naming scheme which currently starts with
@@ -1469,66 +1710,204 @@ impl NameMangling for Standard {
     fn export_realloc(&self) -> &str {
         "_realloc"
     }
-    fn resource_drop_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_suffix("_drop")
-    }
-    fn resource_new_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_suffix("_new")
-    }
-    fn resource_rep_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_suffix("_rep")
-    }
-    fn task_return_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        _ = s;
+    fn export_indirect_function_table(&self) -> Option<&str> {
         None
     }
-    fn backpressure_set(&self) -> Option<&str> {
+    fn export_wasm_init_task(&self) -> Option<&str> {
         None
     }
-    fn waitable_set_new(&self) -> Option<&str> {
+    fn export_wasm_init_async_task(&self) -> Option<&str> {
         None
     }
-    fn waitable_set_wait(&self) -> Option<&str> {
+    fn resource_drop_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_suffix("_drop")
+    }
+    fn resource_new_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_suffix("_new")
+    }
+    fn resource_rep_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_suffix("_rep")
+    }
+    fn task_return_name<'a>(&self, _name: &'a str) -> Option<&'a str> {
         None
     }
-    fn waitable_set_poll(&self) -> Option<&str> {
+    fn task_cancel(&self, _name: &str) -> bool {
+        false
+    }
+    fn backpressure_inc(&self, _name: &str) -> bool {
+        false
+    }
+    fn backpressure_dec(&self, _name: &str) -> bool {
+        false
+    }
+    fn waitable_set_new(&self, _name: &str) -> bool {
+        false
+    }
+    fn waitable_set_wait(&self, _name: &str) -> Option<(MaybeCancellable<()>, ValType)> {
         None
     }
-    fn waitable_set_drop(&self) -> Option<&str> {
+    fn waitable_set_poll(&self, _name: &str) -> Option<(MaybeCancellable<()>, ValType)> {
         None
     }
-    fn waitable_join(&self) -> Option<&str> {
+    fn waitable_set_drop(&self, _name: &str) -> bool {
+        false
+    }
+    fn waitable_join(&self, _name: &str) -> bool {
+        false
+    }
+    fn subtask_drop(&self, _name: &str) -> bool {
+        false
+    }
+    fn subtask_cancel(&self, _name: &str) -> Option<MaybeAsyncLowered<()>> {
         None
     }
-    fn yield_(&self) -> Option<&str> {
+    fn async_lift_callback_name<'a>(&self, _name: &'a str) -> Option<&'a str> {
         None
     }
-    fn subtask_drop(&self) -> Option<&str> {
+    fn async_lift_name<'a>(&self, _name: &'a str) -> Option<&'a str> {
         None
     }
-    fn async_lift_callback_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        _ = s;
+    fn async_lift_stackful_name<'a>(&self, _name: &'a str) -> Option<&'a str> {
         None
     }
-    fn async_lower_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        _ = s;
+    fn error_context_new(&self, _name: &str) -> Option<StringEncoding> {
         None
     }
-    fn async_lift_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        _ = s;
+    fn error_context_debug_message(&self, _name: &str) -> Option<StringEncoding> {
         None
     }
-    fn async_lift_stackful_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        _ = s;
+    fn error_context_drop(&self, _name: &str) -> bool {
+        false
+    }
+    fn context_get(&self, _name: &str) -> Option<(ValType, u32)> {
         None
     }
-    fn error_context_new(&self, _: &str) -> Option<StringEncoding> {
+    fn context_set(&self, _name: &str) -> Option<(ValType, u32)> {
         None
     }
-    fn error_context_debug_message(&self, _: &str) -> Option<StringEncoding> {
+    fn thread_index(&self, _name: &str) -> bool {
+        false
+    }
+    fn thread_new_indirect(&self, _name: &str) -> bool {
+        false
+    }
+    fn thread_resume_later(&self, _name: &str) -> bool {
+        false
+    }
+    fn thread_suspend(&self, _name: &str) -> Option<MaybeCancellable<()>> {
         None
     }
-    fn error_context_drop(&self) -> Option<&str> {
+    fn thread_yield(&self, _name: &str) -> Option<MaybeCancellable<()>> {
+        None
+    }
+    fn thread_suspend_then_resume(&self, _name: &str) -> Option<MaybeCancellable<()>> {
+        None
+    }
+    fn thread_yield_then_resume(&self, _name: &str) -> Option<MaybeCancellable<()>> {
+        None
+    }
+    fn thread_suspend_then_promote(&self, _name: &str) -> Option<MaybeCancellable<()>> {
+        None
+    }
+    fn thread_yield_then_promote(&self, _name: &str) -> Option<MaybeCancellable<()>> {
+        None
+    }
+    fn future_new(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<PayloadInfo> {
+        None
+    }
+    fn future_write(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn future_read(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn future_cancel_write(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn future_cancel_read(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn future_drop_writable(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<PayloadInfo> {
+        None
+    }
+    fn future_drop_readable(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<PayloadInfo> {
+        None
+    }
+    fn stream_new(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<PayloadInfo> {
+        None
+    }
+    fn stream_write(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn stream_read(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn stream_cancel_write(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn stream_cancel_read(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        None
+    }
+    fn stream_drop_writable(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<PayloadInfo> {
+        None
+    }
+    fn stream_drop_readable(
+        &self,
+        _lookup_context: &PayloadLookupContext,
+        _name: &str,
+    ) -> Option<PayloadInfo> {
         None
     }
     fn module_to_interface(
@@ -1556,8 +1935,8 @@ impl NameMangling for Standard {
         }
         bail!("failed to find world item corresponding to interface `{interface}`")
     }
-    fn strip_post_return<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_suffix("_post")
+    fn strip_post_return<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_suffix("_post")
     }
     fn match_wit_export<'a>(
         &self,
@@ -1595,6 +1974,13 @@ impl NameMangling for Standard {
             _ => None,
         }
     }
+
+    fn world_key_name_and_abi<'a>(&self, name: &'a str) -> (&'a str, AbiVariant) {
+        (name, AbiVariant::GuestImport)
+    }
+    fn interface_function_name_and_abi<'a>(&self, name: &'a str) -> (&'a str, AbiVariant) {
+        (name, AbiVariant::GuestImport)
+    }
 }
 
 impl Standard {
@@ -1612,7 +1998,7 @@ impl Standard {
             let id = match &world.exports[export] {
                 WorldItem::Interface { id, .. } => *id,
                 WorldItem::Function(_) => continue,
-                WorldItem::Type(_) => unreachable!(),
+                WorldItem::Type { .. } => unreachable!(),
             };
             let remaining = match export {
                 WorldKey::Name(name) => export_name.strip_prefix(name),
@@ -1638,6 +2024,142 @@ struct Legacy;
 
 const LEGACY: &'static dyn NameMangling = &Legacy;
 
+impl Legacy {
+    // Looks for `[$prefix-N]foo` within `name`. If found then `foo` is
+    // used to find a function within `id` and `world` above. Once found
+    // then `N` is used to index within that function to extract a
+    // future/stream type. If that's all found then a `PayloadInfo` is
+    // returned to get attached to an intrinsic.
+    fn prefixed_payload(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+        prefix: &str,
+    ) -> Option<PayloadInfo> {
+        // parse the `prefix` into `func_name` and `type_index`, bailing out
+        // with `None` if anything doesn't match.
+        let (index_or_unit, func_name) = prefixed_intrinsic(name, prefix)?;
+        let ty = match index_or_unit {
+            "unit" => {
+                if name.starts_with("[future") {
+                    PayloadType::UnitFuture
+                } else if name.starts_with("[stream") {
+                    PayloadType::UnitStream
+                } else {
+                    unreachable!()
+                }
+            }
+            other => {
+                // Note that this is parsed as a `u32` to ensure that the
+                // integer parsing is the same across platforms regardless of
+                // the the width of `usize`.
+                let type_index = other.parse::<u32>().ok()? as usize;
+
+                // Double-check that `func_name` is indeed a function name within
+                // this interface/world. Then additionally double-check that
+                // `type_index` is indeed a valid index for this function's type
+                // signature.
+                let function = get_function(
+                    lookup_context.resolve,
+                    lookup_context.world,
+                    func_name,
+                    lookup_context.id,
+                    lookup_context.import,
+                )
+                .ok()?;
+                PayloadType::Type {
+                    id: *function
+                        .find_futures_and_streams(lookup_context.resolve)
+                        .get(type_index)?,
+                    function: function.name.clone(),
+                }
+            }
+        };
+
+        // And if all that passes wrap up everything in a `PayloadInfo`.
+        Some(PayloadInfo {
+            name: name.to_string(),
+            ty,
+            key: lookup_context
+                .key
+                .clone()
+                .unwrap_or_else(|| WorldKey::Name(name.to_string())),
+            interface: lookup_context.id,
+            imported: lookup_context.import,
+        })
+    }
+
+    fn maybe_async_lowered_payload(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+        prefix: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        let (async_lowered, clean_name) = self.strip_async_lowered_prefix(name);
+        let payload = self.prefixed_payload(lookup_context, clean_name, prefix)?;
+        Some(MaybeAsyncLowered {
+            inner: payload,
+            async_lowered,
+        })
+    }
+
+    fn strip_async_lowered_prefix<'a>(&self, name: &'a str) -> (bool, &'a str) {
+        name.strip_prefix("[async-lower]")
+            .map_or((false, name), |s| (true, s))
+    }
+    fn match_with_async_lowered_prefix(
+        &self,
+        name: &str,
+        expected: &str,
+    ) -> Option<MaybeAsyncLowered<()>> {
+        let (async_lowered, clean_name) = self.strip_async_lowered_prefix(name);
+        if clean_name == expected {
+            Some(MaybeAsyncLowered {
+                inner: (),
+                async_lowered,
+            })
+        } else {
+            None
+        }
+    }
+    fn strip_cancellable_prefix<'a>(&self, name: &'a str) -> (bool, &'a str) {
+        name.strip_prefix("[cancellable]")
+            .map_or((false, name), |s| (true, s))
+    }
+    fn match_with_cancellable_prefix(
+        &self,
+        name: &str,
+        expected: &str,
+    ) -> Option<MaybeCancellable<()>> {
+        let (cancellable, clean_name) = self.strip_cancellable_prefix(name);
+        if clean_name == expected {
+            Some(MaybeCancellable {
+                inner: (),
+                cancellable,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Matches a name with the given prefix and either no suffix (for backwards compat) or
+    /// "-i32" or "-i64".
+    /// Returns a `ValType` based on the suffix and defaults to `I32`.
+    fn match_with_optional_type_suffix(name: &str, match_prefix: &str) -> Option<ValType> {
+        let tail = name.strip_prefix(match_prefix)?.strip_suffix(']')?;
+        if tail.is_empty() {
+            Some(ValType::I32)
+        } else {
+            match tail.strip_prefix('-')? {
+                "i32" => Some(ValType::I32),
+                "i64" => Some(ValType::I64),
+                // Other suffixes
+                _ => None,
+            }
+        }
+    }
+}
+
 impl NameMangling for Legacy {
     fn import_root(&self) -> &str {
         "$root"
@@ -1657,53 +2179,77 @@ impl NameMangling for Legacy {
     fn export_realloc(&self) -> &str {
         "cabi_realloc"
     }
-    fn resource_drop_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[resource-drop]")
+    fn export_indirect_function_table(&self) -> Option<&str> {
+        Some("__indirect_function_table")
     }
-    fn resource_new_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[resource-new]")
+    fn export_wasm_init_task(&self) -> Option<&str> {
+        Some("__wasm_init_task")
     }
-    fn resource_rep_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[resource-rep]")
+    fn export_wasm_init_async_task(&self) -> Option<&str> {
+        Some("__wasm_init_async_task")
     }
-    fn task_return_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[task-return]")
+    fn resource_drop_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("[resource-drop]")
     }
-    fn backpressure_set(&self) -> Option<&str> {
-        Some("[backpressure-set]")
+    fn resource_new_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("[resource-new]")
     }
-    fn waitable_set_new(&self) -> Option<&str> {
-        Some("[waitable-set-new]")
+    fn resource_rep_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("[resource-rep]")
     }
-    fn waitable_set_wait(&self) -> Option<&str> {
-        Some("[waitable-set-wait]")
+    fn task_return_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("[task-return]")
     }
-    fn waitable_set_poll(&self) -> Option<&str> {
-        Some("[waitable-set-poll]")
+    fn task_cancel(&self, name: &str) -> bool {
+        name == "[task-cancel]"
     }
-    fn waitable_set_drop(&self) -> Option<&str> {
-        Some("[waitable-set-drop]")
+    fn backpressure_inc(&self, name: &str) -> bool {
+        name == "[backpressure-inc]"
     }
-    fn waitable_join(&self) -> Option<&str> {
-        Some("[waitable-join]")
+    fn backpressure_dec(&self, name: &str) -> bool {
+        name == "[backpressure-dec]"
     }
-    fn yield_(&self) -> Option<&str> {
-        Some("[yield]")
+    fn waitable_set_new(&self, name: &str) -> bool {
+        name == "[waitable-set-new]"
     }
-    fn subtask_drop(&self) -> Option<&str> {
-        Some("[subtask-drop]")
+    fn waitable_set_wait(&self, name: &str) -> Option<(MaybeCancellable<()>, ValType)> {
+        let (cancellable, clean_name) = self.strip_cancellable_prefix(name);
+        let mb_cancellable = MaybeCancellable {
+            inner: (),
+            cancellable,
+        };
+        let result_ty = Legacy::match_with_optional_type_suffix(clean_name, "[waitable-set-wait")?;
+        Some((mb_cancellable, result_ty))
     }
-    fn async_lift_callback_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[callback][async-lift]")
+    fn waitable_set_poll(&self, name: &str) -> Option<(MaybeCancellable<()>, ValType)> {
+        let (cancellable, clean_name) = self.strip_cancellable_prefix(name);
+        let mb_cancellable = MaybeCancellable {
+            inner: (),
+            cancellable,
+        };
+        let result_ty = Legacy::match_with_optional_type_suffix(clean_name, "[waitable-set-poll")?;
+        Some((mb_cancellable, result_ty))
     }
-    fn async_lower_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[async-lower]")
+    fn waitable_set_drop(&self, name: &str) -> bool {
+        name == "[waitable-set-drop]"
     }
-    fn async_lift_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[async-lift]")
+    fn waitable_join(&self, name: &str) -> bool {
+        name == "[waitable-join]"
     }
-    fn async_lift_stackful_name<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("[async-lift-stackful]")
+    fn subtask_drop(&self, name: &str) -> bool {
+        name == "[subtask-drop]"
+    }
+    fn subtask_cancel(&self, name: &str) -> Option<MaybeAsyncLowered<()>> {
+        self.match_with_async_lowered_prefix(name, "[subtask-cancel]")
+    }
+    fn async_lift_callback_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("[callback][async-lift]")
+    }
+    fn async_lift_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("[async-lift]")
+    }
+    fn async_lift_stackful_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("[async-lift-stackful]")
     }
     fn error_context_new(&self, name: &str) -> Option<StringEncoding> {
         match name {
@@ -1721,8 +2267,132 @@ impl NameMangling for Legacy {
             _ => None,
         }
     }
-    fn error_context_drop(&self) -> Option<&str> {
-        Some("[error-context-drop]")
+    fn error_context_drop(&self, name: &str) -> bool {
+        name == "[error-context-drop]"
+    }
+    fn context_get(&self, name: &str) -> Option<(ValType, u32)> {
+        parse_context_name(name, "[context-get-")
+    }
+    fn context_set(&self, name: &str) -> Option<(ValType, u32)> {
+        parse_context_name(name, "[context-set-")
+    }
+    fn thread_index(&self, name: &str) -> bool {
+        name == "[thread-index]"
+    }
+    fn thread_new_indirect(&self, name: &str) -> bool {
+        // For now, we'll fix the type of the start function and the table to extract it from
+        name == "[thread-new-indirect-v0]"
+    }
+    fn thread_resume_later(&self, name: &str) -> bool {
+        name == "[thread-resume-later]"
+    }
+    fn thread_suspend(&self, name: &str) -> Option<MaybeCancellable<()>> {
+        self.match_with_cancellable_prefix(name, "[thread-suspend]")
+    }
+    fn thread_yield(&self, name: &str) -> Option<MaybeCancellable<()>> {
+        self.match_with_cancellable_prefix(name, "[thread-yield]")
+    }
+    fn thread_suspend_then_resume(&self, name: &str) -> Option<MaybeCancellable<()>> {
+        self.match_with_cancellable_prefix(name, "[thread-suspend-then-resume]")
+    }
+    fn thread_yield_then_resume(&self, name: &str) -> Option<MaybeCancellable<()>> {
+        self.match_with_cancellable_prefix(name, "[thread-yield-then-resume]")
+    }
+    fn thread_suspend_then_promote(&self, name: &str) -> Option<MaybeCancellable<()>> {
+        self.match_with_cancellable_prefix(name, "[thread-suspend-then-promote]")
+    }
+    fn thread_yield_then_promote(&self, name: &str) -> Option<MaybeCancellable<()>> {
+        self.match_with_cancellable_prefix(name, "[thread-yield-then-promote]")
+    }
+    fn future_new(&self, lookup_context: &PayloadLookupContext, name: &str) -> Option<PayloadInfo> {
+        self.prefixed_payload(lookup_context, name, "[future-new-")
+    }
+    fn future_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[future-write-")
+    }
+    fn future_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[future-read-")
+    }
+    fn future_cancel_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[future-cancel-write-")
+    }
+    fn future_cancel_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[future-cancel-read-")
+    }
+    fn future_drop_writable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo> {
+        self.prefixed_payload(lookup_context, name, "[future-drop-writable-")
+    }
+    fn future_drop_readable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo> {
+        self.prefixed_payload(lookup_context, name, "[future-drop-readable-")
+    }
+    fn stream_new(&self, lookup_context: &PayloadLookupContext, name: &str) -> Option<PayloadInfo> {
+        self.prefixed_payload(lookup_context, name, "[stream-new-")
+    }
+    fn stream_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[stream-write-")
+    }
+    fn stream_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[stream-read-")
+    }
+    fn stream_cancel_write(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[stream-cancel-write-")
+    }
+    fn stream_cancel_read(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<MaybeAsyncLowered<PayloadInfo>> {
+        self.maybe_async_lowered_payload(lookup_context, name, "[stream-cancel-read-")
+    }
+    fn stream_drop_writable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo> {
+        self.prefixed_payload(lookup_context, name, "[stream-drop-writable-")
+    }
+    fn stream_drop_readable(
+        &self,
+        lookup_context: &PayloadLookupContext,
+        name: &str,
+    ) -> Option<PayloadInfo> {
+        self.prefixed_payload(lookup_context, name, "[stream-drop-readable-")
     }
     fn module_to_interface(
         &self,
@@ -1747,20 +2417,42 @@ impl NameMangling for Legacy {
             _ => bail!("module requires an import interface named `{module}`"),
         };
 
+        // FIXME: this prevents core wasm from importing from `@1` or
+        // `@0.1`, for example. More refactoring will be necessary to enable
+        // that.
+        let version = name.version(None)?;
+
         // Prioritize an exact match based on versions, so try that first.
         let pkgname = PackageName {
             namespace: name.namespace().to_string(),
             name: name.package().to_string(),
-            version: name.version(),
+            version: version.clone(),
         };
         if let Some(pkg) = resolve.package_names.get(&pkgname) {
             if let Some(id) = resolve.packages[*pkg]
                 .interfaces
                 .get(name.interface().as_str())
             {
+                // If the interface from the package is directly in `items` then
+                // return that.
                 let key = WorldKey::Interface(*id);
                 if items.contains_key(&key) {
                     return Ok((key, *id));
+                }
+
+                // .. otherwise see if any interface in `items` is a clone of
+                // the package's interface. This means it's created by
+                // `generate_nominal_type_ids` and is used to match up exports
+                // to their nominal clone since the original is no longer
+                // exported.
+                for k in items.keys() {
+                    let i = match *k {
+                        WorldKey::Interface(id) => id,
+                        WorldKey::Name(_) => continue,
+                    };
+                    if resolve.interfaces[i].clone_of == Some(*id) {
+                        return Ok((WorldKey::Interface(i), i));
+                    }
                 }
             }
         }
@@ -1786,7 +2478,7 @@ impl NameMangling for Legacy {
                 continue;
             }
 
-            let module_version = match name.version() {
+            let module_version = match &version {
                 Some(version) => version,
                 None => continue,
             };
@@ -1805,8 +2497,8 @@ impl NameMangling for Legacy {
 
         bail!("module requires an import interface named `{module}`")
     }
-    fn strip_post_return<'a>(&self, s: &'a str) -> Option<&'a str> {
-        s.strip_prefix("cabi_post_")
+    fn strip_post_return<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix("cabi_post_")
     }
     fn match_wit_export<'a>(
         &self,
@@ -1832,7 +2524,7 @@ impl NameMangling for Legacy {
                     }
                 }
 
-                WorldItem::Type(_) => unreachable!(),
+                WorldItem::Type { .. } => unreachable!(),
             }
         }
 
@@ -1851,7 +2543,7 @@ impl NameMangling for Legacy {
             let id = match &world.exports[name] {
                 WorldItem::Interface { id, .. } => *id,
                 WorldItem::Function(_) => continue,
-                WorldItem::Type(_) => unreachable!(),
+                WorldItem::Type { .. } => unreachable!(),
             };
             let name = resolve.name_world_key(name);
             let resource = match export_name
@@ -1873,6 +2565,29 @@ impl NameMangling for Legacy {
 
         None
     }
+
+    fn world_key_name_and_abi<'a>(&self, name: &'a str) -> (&'a str, AbiVariant) {
+        let (async_abi, name) = self.strip_async_lowered_prefix(name);
+        (
+            name,
+            if async_abi {
+                AbiVariant::GuestImportAsync
+            } else {
+                AbiVariant::GuestImport
+            },
+        )
+    }
+    fn interface_function_name_and_abi<'a>(&self, name: &'a str) -> (&'a str, AbiVariant) {
+        let (async_abi, name) = self.strip_async_lowered_prefix(name);
+        (
+            name,
+            if async_abi {
+                AbiVariant::GuestImportAsync
+            } else {
+                AbiVariant::GuestImport
+            },
+        )
+    }
 }
 
 /// This function validates the following:
@@ -1886,8 +2601,18 @@ impl NameMangling for Legacy {
 /// The `ValidatedModule` return value contains the metadata which describes the
 /// input module on success. This is then further used to generate a component
 /// for this module.
-pub fn validate_module(encoder: &ComponentEncoder, bytes: &[u8]) -> Result<ValidatedModule> {
-    ValidatedModule::new(encoder, bytes, &encoder.main_module_exports, None)
+pub fn validate_module(
+    encoder: &ComponentEncoder,
+    bytes: &[u8],
+    import_map: Option<&ModuleImportMap>,
+) -> Result<ValidatedModule> {
+    ValidatedModule::new(
+        encoder,
+        bytes,
+        &encoder.main_module_exports,
+        import_map,
+        None,
+    )
 }
 
 /// This function will validate the `bytes` provided as a wasm adapter module.
@@ -1914,18 +2639,35 @@ pub fn validate_adapter_module(
     exports: &IndexSet<WorldKey>,
     library_info: Option<&LibraryInfo>,
 ) -> Result<ValidatedModule> {
-    let ret = ValidatedModule::new(encoder, bytes, exports, library_info)?;
+    let ret = ValidatedModule::new(encoder, bytes, exports, None, library_info)?;
 
     for (name, required_ty) in required_by_import {
         let actual = match ret.exports.raw_exports.get(name) {
             Some(ty) => ty,
-            None => bail!("adapter module did not export `{name}`"),
+            None => return Err(AdapterModuleDidNotExport(name.clone()).into()),
         };
         validate_func_sig(name, required_ty, &actual)?;
     }
 
     Ok(ret)
 }
+
+/// An error that can be returned from adapting a core Wasm module into a
+/// component using an adapter module.
+///
+/// If the core Wasm module contained an import that it requires to be
+/// satisfied by the adapter, and the adapter does not contain an export
+/// with the same name, an instance of this error is returned.
+#[derive(Debug, Clone)]
+pub struct AdapterModuleDidNotExport(String);
+
+impl fmt::Display for AdapterModuleDidNotExport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "adapter module did not export `{}`", self.0)
+    }
+}
+
+impl std::error::Error for AdapterModuleDidNotExport {}
 
 fn resource_test_for_interface<'a>(
     resolve: &'a Resolve,
@@ -1951,9 +2693,9 @@ fn resource_test_for_world<'a>(
 ) -> impl Fn(&str) -> Option<TypeId> + 'a {
     let world = &resolve.worlds[id];
     move |name: &str| match world.imports.get(&WorldKey::Name(name.to_string()))? {
-        WorldItem::Type(r) => {
-            if matches!(resolve.types[*r].kind, TypeDefKind::Resource) {
-                Some(*r)
+        WorldItem::Type { id, .. } => {
+            if matches!(resolve.types[*id].kind, TypeDefKind::Resource) {
+                Some(*id)
             } else {
                 None
             }
@@ -2007,6 +2749,35 @@ fn validate_func_sig(name: &str, expected: &FuncType, ty: &wasmparser::FuncType)
     }
 
     Ok(())
+}
+
+/// Matches `name` as `[${prefix}S]...`, and if found returns `("S", "...")`
+fn prefixed_intrinsic<'a>(name: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    assert!(prefix.starts_with("["));
+    assert!(prefix.ends_with("-"));
+    let suffix = name.strip_prefix(prefix)?;
+    let index = suffix.find(']')?;
+    let rest = &suffix[index + 1..];
+    Some((&suffix[..index], rest))
+}
+
+/// Parses a `[context-get-<N>]` / `[context-set-<N>]` style name, optionally
+/// carrying a type width infix: `[context-get-i64-<N>]`.
+///
+/// Returns the value type together with the numeric slot. Additional type
+/// widths can be added here by extending the match below.
+fn parse_context_name(name: &str, prefix: &str) -> Option<(ValType, u32)> {
+    let (suffix, rest) = prefixed_intrinsic(name, prefix)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let (ty, slot) = match suffix.split_once('-') {
+        Some(("i64", slot)) => (ValType::I64, slot),
+        Some(("i32", slot)) => (ValType::I32, slot),
+        _ => (ValType::I32, suffix),
+    };
+    let slot = slot.parse().ok()?;
+    Some((ty, slot))
 }
 
 fn get_function<'a>(

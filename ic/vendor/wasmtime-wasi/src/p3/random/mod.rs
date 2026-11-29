@@ -1,6 +1,6 @@
 mod host;
 
-use crate::p3::bindings::random;
+use crate::p3::bindings::random::{insecure, insecure_seed, random};
 use crate::random::{WasiRandom, WasiRandomView};
 use wasmtime::component::Linker;
 
@@ -18,14 +18,12 @@ use wasmtime::component::Linker;
 /// # Example
 ///
 /// ```
-/// use wasmtime::{Engine, Result, Store, Config};
+/// use wasmtime::{Engine, Result, Store};
 /// use wasmtime::component::Linker;
 /// use wasmtime_wasi::random::{WasiRandomView, WasiRandomCtx};
 ///
 /// fn main() -> Result<()> {
-///     let mut config = Config::new();
-///     config.async_support(true);
-///     let engine = Engine::new(&config)?;
+///     let engine = Engine::default();
 ///
 ///     let mut linker = Linker::<MyState>::new(&engine);
 ///     wasmtime_wasi::p3::random::add_to_linker(&mut linker)?;
@@ -55,8 +53,8 @@ pub fn add_to_linker<T>(linker: &mut Linker<T>) -> wasmtime::Result<()>
 where
     T: WasiRandomView + 'static,
 {
-    random::random::add_to_linker::<_, WasiRandom>(linker, T::random)?;
-    random::insecure::add_to_linker::<_, WasiRandom>(linker, T::random)?;
-    random::insecure_seed::add_to_linker::<_, WasiRandom>(linker, T::random)?;
+    random::add_to_linker::<_, WasiRandom>(linker, T::random)?;
+    insecure::add_to_linker::<_, WasiRandom>(linker, T::random)?;
+    insecure_seed::add_to_linker::<_, WasiRandom>(linker, T::random)?;
     Ok(())
 }

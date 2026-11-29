@@ -2,20 +2,25 @@
 //! modules, and logic to support mapping these backing images into memory.
 
 use super::sys::DecommitBehavior;
+use crate::Engine;
 use crate::prelude::*;
-use crate::runtime::vm::sys::vm::{self, MemoryImageSource};
-use crate::runtime::vm::{HostAlignedByteCount, MmapOffset, MmapVec, host_page_size};
+use crate::runtime::vm::mpk::ProtectionKey;
+use crate::runtime::vm::sys::vm::{self, MemoryImageSource, PageMap, reset_with_pagemap};
+use crate::runtime::vm::{
+    HostAlignedByteCount, MmapOffset, ModuleMemoryImageSource, host_page_size,
+};
 use alloc::sync::Arc;
+use core::fmt;
 use core::ops::Range;
-use core::ptr;
-use wasmtime_environ::{DefinedMemoryIndex, MemoryInitialization, Module, PrimaryMap, Tunables};
+use wasmtime_environ::prelude::TryPrimaryMap;
+use wasmtime_environ::{DefinedMemoryIndex, MemoryInitialization, MemoryTunables, Module};
 
 /// Backing images for memories in a module.
 ///
 /// This is meant to be built once, when a module is first loaded/constructed,
 /// and then used many times for instantiation.
 pub struct ModuleMemoryImages {
-    memories: PrimaryMap<DefinedMemoryIndex, Option<Arc<MemoryImage>>>,
+    memories: TryPrimaryMap<DefinedMemoryIndex, Option<Arc<MemoryImage>>>,
 }
 
 impl ModuleMemoryImages {
@@ -26,7 +31,6 @@ impl ModuleMemoryImages {
 }
 
 /// One backing image for one memory.
-#[derive(Debug, PartialEq)]
 pub struct MemoryImage {
     /// The platform-specific source of this image.
     ///
@@ -60,20 +64,29 @@ pub struct MemoryImage {
     ///
     /// Must be a multiple of the system page size.
     linear_memory_offset: HostAlignedByteCount,
+
+    /// The original source of data that this image is derived from.
+    module_source: Arc<dyn ModuleMemoryImageSource>,
+
+    /// The offset, within `module_source.wasm_data()`, that this image starts
+    /// at.
+    module_source_offset: usize,
 }
 
 impl MemoryImage {
     fn new(
+        engine: &Engine,
         page_size: u32,
         linear_memory_offset: HostAlignedByteCount,
-        data: &[u8],
-        mmap: Option<&MmapVec>,
+        module_source: &Arc<impl ModuleMemoryImageSource>,
+        data_range: Range<usize>,
     ) -> Result<Option<MemoryImage>> {
         let assert_page_aligned = |val: usize| {
             assert_eq!(val % (page_size as usize), 0);
         };
         // Sanity-check that various parameters are page-aligned.
-        let len = HostAlignedByteCount::new(data.len()).expect("memory image data is page-aligned");
+        let len =
+            HostAlignedByteCount::new(data_range.len()).expect("memory image data is page-aligned");
 
         // If a backing `mmap` is present then `data` should be a sub-slice of
         // the `mmap`. The sanity-checks here double-check that. Additionally
@@ -89,25 +102,30 @@ impl MemoryImage {
         // files, but for now this is still a Linux-specific region of Wasmtime.
         // Some work will be needed to get this file compiling for macOS and
         // Windows.
-        if let Some(mmap) = mmap {
-            let start = mmap.as_ptr() as usize;
-            let end = start + mmap.len();
-            let data_start = data.as_ptr() as usize;
-            let data_end = data_start + data.len();
-            assert!(start <= data_start && data_end <= end);
-            assert_page_aligned(start);
-            assert_page_aligned(data_start);
-            assert_page_aligned(data_end);
+        let data = &module_source.wasm_data()[data_range.clone()];
+        if !engine.config().force_memory_init_memfd {
+            if let Some(mmap) = module_source.mmap() {
+                let start = mmap.as_ptr() as usize;
+                let end = start + mmap.len();
+                let data_start = data.as_ptr() as usize;
+                let data_end = data_start + data.len();
+                assert!(start <= data_start && data_end <= end);
+                assert_page_aligned(start);
+                assert_page_aligned(data_start);
+                assert_page_aligned(data_end);
 
-            #[cfg(feature = "std")]
-            if let Some(file) = mmap.original_file() {
-                if let Some(source) = MemoryImageSource::from_file(file) {
-                    return Ok(Some(MemoryImage {
-                        source,
-                        source_offset: u64::try_from(data_start - start).unwrap(),
-                        linear_memory_offset,
-                        len,
-                    }));
+                #[cfg(feature = "std")]
+                if let Some(file) = mmap.original_file() {
+                    if let Some(source) = MemoryImageSource::from_file(file) {
+                        return Ok(Some(MemoryImage {
+                            source,
+                            source_offset: u64::try_from(data_start - start).unwrap(),
+                            linear_memory_offset,
+                            len,
+                            module_source: module_source.clone(),
+                            module_source_offset: data_range.start,
+                        }));
+                    }
                 }
             }
         }
@@ -120,6 +138,8 @@ impl MemoryImage {
                 source_offset: 0,
                 linear_memory_offset,
                 len,
+                module_source: module_source.clone(),
+                module_source_offset: data_range.start,
             }));
         }
 
@@ -153,15 +173,15 @@ impl ModuleMemoryImages {
     /// passed in as part of a `InstanceAllocationRequest` to speed up
     /// instantiation and execution by using copy-on-write-backed memories.
     pub fn new(
+        engine: &Engine,
         module: &Module,
-        wasm_data: &[u8],
-        mmap: Option<&MmapVec>,
+        source: &Arc<impl ModuleMemoryImageSource>,
     ) -> Result<Option<ModuleMemoryImages>> {
         let map = match &module.memory_initialization {
             MemoryInitialization::Static { map } => map,
             _ => return Ok(None),
         };
-        let mut memories = PrimaryMap::with_capacity(map.len());
+        let mut memories = TryPrimaryMap::with_capacity(map.len())?;
         let page_size = crate::runtime::vm::host_page_size();
         let page_size = u32::try_from(page_size).unwrap();
         for (memory_index, init) in map {
@@ -175,23 +195,22 @@ impl ModuleMemoryImages {
 
             // If there's no initialization for this memory known then we don't
             // need an image for the memory so push `None` and move on.
-            let init = match init {
+            let (offset, runtime_index) = match init {
                 Some(init) => init,
                 None => {
-                    memories.push(None);
+                    memories.push(None)?;
                     continue;
                 }
             };
 
-            // Get the image for this wasm module  as a subslice of `wasm_data`,
-            // and then use that to try to create the `MemoryImage`. If this
-            // creation files then we fail creating `ModuleMemoryImages` since this
-            // memory couldn't be represented.
-            let data = &wasm_data[init.data.start as usize..init.data.end as usize];
+            let data_range = &module.runtime_data[*runtime_index];
+            let data_range = usize::try_from(data_range.start).unwrap()
+                ..usize::try_from(data_range.end).unwrap();
+
             if module.memories[memory_index]
                 .minimum_byte_size()
                 .map_or(false, |mem_initial_len| {
-                    init.offset + u64::try_from(data.len()).unwrap() > mem_initial_len
+                    *offset + u64::try_from(data_range.len()).unwrap() > mem_initial_len
                 })
             {
                 // The image is rounded up to multiples of the host OS page
@@ -205,18 +224,21 @@ impl ModuleMemoryImages {
                 return Ok(None);
             }
 
-            let offset_usize = match usize::try_from(init.offset) {
+            let offset_usize = match usize::try_from(*offset) {
                 Ok(offset) => offset,
                 Err(_) => return Ok(None),
             };
             let offset = HostAlignedByteCount::new(offset_usize)
                 .expect("memory init offset is a multiple of the host page size");
-            let image = match MemoryImage::new(page_size, offset, data, mmap)? {
+
+            // If this creation fails then we fail creating
+            // `ModuleMemoryImages` since this memory couldn't be represented.
+            let image = match MemoryImage::new(engine, page_size, offset, source, data_range)? {
                 Some(image) => image,
                 None => return Ok(None),
             };
 
-            let idx = memories.push(Some(Arc::new(image)));
+            let idx = memories.push(Some(try_new::<Arc<_>>(image)?))?;
             assert_eq!(idx, defined_memory);
         }
 
@@ -280,7 +302,6 @@ impl ModuleMemoryImages {
 /// original mappings, effectively resetting everything back to its initial
 /// state. Non-linux platforms will replace all memory below `self.accessible`
 /// with a fresh zero'd mmap, meaning that reuse is effectively not supported.
-#[derive(Debug)]
 pub struct MemoryImageSlot {
     /// The mmap and offset within it that contains the linear memory for this
     /// slot.
@@ -317,6 +338,25 @@ pub struct MemoryImageSlot {
     /// initial image content, as appropriate. Everything between
     /// `self.accessible` and `self.static_size` is inaccessible.
     dirty: bool,
+
+    /// The MPK protection key that this slot's stripe was colored with, if the
+    /// pooling allocator is striping memory with protection keys.
+    ///
+    /// This must be re-applied after every `mmap` performed on this slot, since
+    /// `mmap` resets the affected pages back to the default key 0 which is
+    /// accessible from every stripe.
+    pkey: Option<ProtectionKey>,
+}
+
+impl fmt::Debug for MemoryImageSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryImageSlot")
+            .field("base", &self.base)
+            .field("static_size", &self.static_size)
+            .field("accessible", &self.accessible)
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemoryImageSlot {
@@ -332,6 +372,7 @@ impl MemoryImageSlot {
         base: MmapOffset,
         accessible: HostAlignedByteCount,
         static_size: usize,
+        pkey: Option<ProtectionKey>,
     ) -> Self {
         MemoryImageSlot {
             base,
@@ -339,6 +380,7 @@ impl MemoryImageSlot {
             accessible,
             image: None,
             dirty: false,
+            pkey,
         }
     }
 
@@ -388,7 +430,7 @@ impl MemoryImageSlot {
         initial_size_bytes: usize,
         maybe_image: Option<&Arc<MemoryImage>>,
         ty: &wasmtime_environ::Memory,
-        tunables: &Tunables,
+        memory_tunables: &MemoryTunables<'_>,
     ) -> Result<()> {
         assert!(!self.dirty);
         assert!(
@@ -408,7 +450,12 @@ impl MemoryImageSlot {
         // Note that this intentionally a "small mmap" which only covers the
         // extent of the prior initialization image in order to preserve
         // resident memory that might come before or after the image.
-        if self.image.as_ref() != maybe_image {
+        let images_equal = match (self.image.as_ref(), maybe_image) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (None, None) => true,
+            _ => false,
+        };
+        if !images_equal {
             self.remove_image()?;
         }
 
@@ -427,8 +474,8 @@ impl MemoryImageSlot {
         // using dynamic memory without any guard pages.
         let host_page_size_log2 = u8::try_from(host_page_size().ilog2()).unwrap();
         if initial_size_bytes_page_aligned < self.accessible
-            && (tunables.memory_guard_size > 0
-                || ty.can_use_virtual_memory(tunables, host_page_size_log2))
+            && (memory_tunables.guard_size() > 0
+                || ty.can_use_virtual_memory(memory_tunables.tunables(), host_page_size_log2))
         {
             self.set_protection(initial_size_bytes_page_aligned..self.accessible, false)?;
             self.accessible = initial_size_bytes_page_aligned;
@@ -439,7 +486,7 @@ impl MemoryImageSlot {
         // skipped if `self.image` matches `maybe_image`.
         assert!(initial_size_bytes <= self.accessible.byte_count());
         assert!(initial_size_bytes_page_aligned <= self.accessible);
-        if self.image.as_ref() != maybe_image {
+        if !images_equal {
             if let Some(image) = maybe_image.as_ref() {
                 assert!(
                     image
@@ -453,6 +500,11 @@ impl MemoryImageSlot {
                     unsafe {
                         image.map_at(&self.base)?;
                     }
+                    // `map_at` above `mmap`'d over part of this slot, which
+                    // reset those pages to the default protection key. Restore
+                    // this slot's key so the image is not left accessible to
+                    // every other stripe.
+                    self.reapply_pkey(image.linear_memory_offset, image.len, true)?;
                 }
             }
             self.image = maybe_image.cloned();
@@ -470,6 +522,9 @@ impl MemoryImageSlot {
             unsafe {
                 image.remap_as_zeros_at(self.base.as_mut_ptr())?;
             }
+            // As in `instantiate`, the `mmap` above dropped this slot's
+            // protection key over the image's range, so restore it.
+            self.reapply_pkey(image.linear_memory_offset, image.len, true)?;
             self.image = None;
         }
         Ok(())
@@ -482,28 +537,32 @@ impl MemoryImageSlot {
     /// argument is the maximum amount of memory to keep resident in this
     /// process's memory on Linux. Up to that much memory will be `memset` to
     /// zero where the rest of it will be reset or released with `madvise`.
+    ///
+    /// Returns the number of bytes still resident in memory after this function
+    /// has returned.
     #[allow(dead_code, reason = "only used in some cfgs")]
     pub(crate) fn clear_and_remain_ready(
         &mut self,
+        pagemap: Option<&PageMap>,
         keep_resident: HostAlignedByteCount,
         decommit: impl FnMut(*mut u8, usize),
-    ) -> Result<()> {
+    ) -> Result<usize> {
         assert!(self.dirty);
 
-        unsafe {
-            self.reset_all_memory_contents(keep_resident, decommit)?;
-        }
+        let bytes_resident =
+            unsafe { self.reset_all_memory_contents(pagemap, keep_resident, decommit)? };
 
         self.dirty = false;
-        Ok(())
+        Ok(bytes_resident)
     }
 
     #[allow(dead_code, reason = "only used in some cfgs")]
     unsafe fn reset_all_memory_contents(
         &mut self,
+        pagemap: Option<&PageMap>,
         keep_resident: HostAlignedByteCount,
         decommit: impl FnMut(*mut u8, usize),
-    ) -> Result<()> {
+    ) -> Result<usize> {
         match vm::decommit_behavior() {
             DecommitBehavior::Zero => {
                 // If we're not on Linux then there's no generic platform way to
@@ -512,13 +571,13 @@ impl MemoryImageSlot {
                 //
                 // Additionally the previous image, if any, is dropped here
                 // since it's no longer applicable to this mapping.
-                self.reset_with_anon_memory()
+                self.reset_with_anon_memory()?;
+                Ok(0)
             }
             DecommitBehavior::RestoreOriginalMapping => {
-                unsafe {
-                    self.reset_with_original_mapping(keep_resident, decommit);
-                }
-                Ok(())
+                let bytes_resident =
+                    unsafe { self.reset_with_original_mapping(pagemap, keep_resident, decommit) };
+                Ok(bytes_resident)
             }
         }
     }
@@ -526,174 +585,95 @@ impl MemoryImageSlot {
     #[allow(dead_code, reason = "only used in some cfgs")]
     unsafe fn reset_with_original_mapping(
         &mut self,
+        pagemap: Option<&PageMap>,
         keep_resident: HostAlignedByteCount,
-        mut decommit: impl FnMut(*mut u8, usize),
-    ) {
-        match &self.image {
-            Some(image) => {
-                if image.linear_memory_offset < keep_resident {
-                    // If the image starts below the `keep_resident` then
-                    // memory looks something like this:
-                    //
-                    //               up to `keep_resident` bytes
-                    //                          |
-                    //          +--------------------------+  remaining_memset
-                    //          |                          | /
-                    //  <-------------->                <------->
-                    //
-                    //                              image_end
-                    // 0        linear_memory_offset   |             accessible
-                    // |                |              |                  |
-                    // +----------------+--------------+---------+--------+
-                    // |  dirty memory  |    image     |   dirty memory   |
-                    // +----------------+--------------+---------+--------+
-                    //
-                    //  <------+-------> <-----+----->  <---+---> <--+--->
-                    //         |               |            |        |
-                    //         |               |            |        |
-                    //   memset (1)            /            |   madvise (4)
-                    //                  mmadvise (2)       /
-                    //                                    /
-                    //                              memset (3)
-                    //
-                    //
-                    // In this situation there are two disjoint regions that are
-                    // `memset` manually to zero. Note that `memset (3)` may be
-                    // zero bytes large. Furthermore `madvise (4)` may also be
-                    // zero bytes large.
-
-                    let image_end = image
-                        .linear_memory_offset
-                        .checked_add(image.len)
-                        .expect("image is in bounds");
-                    let mem_after_image = self
-                        .accessible
-                        .checked_sub(image_end)
-                        .expect("image_end falls before self.accessible");
-                    let excess = keep_resident
-                        .checked_sub(image.linear_memory_offset)
-                        .expect(
-                            "if statement checks that keep_resident > image.linear_memory_offset",
-                        );
-                    let remaining_memset = excess.min(mem_after_image);
-
-                    // This is memset (1)
-                    unsafe {
-                        ptr::write_bytes(
-                            self.base.as_mut_ptr(),
-                            0u8,
-                            image.linear_memory_offset.byte_count(),
-                        );
-                    }
-
-                    // This is madvise (2)
-                    unsafe {
-                        self.restore_original_mapping(
-                            image.linear_memory_offset,
-                            image.len,
-                            &mut decommit,
-                        );
-                    }
-
-                    // This is memset (3)
-                    unsafe {
-                        ptr::write_bytes(
-                            self.base.as_mut_ptr().add(image_end.byte_count()),
-                            0u8,
-                            remaining_memset.byte_count(),
-                        );
-                    }
-
-                    // This is madvise (4)
-                    unsafe {
-                        self.restore_original_mapping(
-                            image_end
-                                .checked_add(remaining_memset)
-                                .expect("image_end + remaining_memset is in bounds"),
-                            mem_after_image
-                                .checked_sub(remaining_memset)
-                                .expect("remaining_memset defined to be <= mem_after_image"),
-                            &mut decommit,
-                        );
-                    }
-                } else {
-                    // If the image starts after the `keep_resident` threshold
-                    // then we memset the start of linear memory and then use
-                    // madvise below for the rest of it, including the image.
-                    //
-                    // 0             keep_resident                   accessible
-                    // |                |                                 |
-                    // +----------------+---+----------+------------------+
-                    // |  dirty memory      |  image   |   dirty memory   |
-                    // +----------------+---+----------+------------------+
-                    //
-                    //  <------+-------> <-------------+----------------->
-                    //         |                       |
-                    //         |                       |
-                    //   memset (1)                 madvise (2)
-                    //
-                    // Here only a single memset is necessary since the image
-                    // started after the threshold which we're keeping resident.
-                    // Note that the memset may be zero bytes here.
-
-                    // This is memset (1)
-                    unsafe {
-                        ptr::write_bytes(self.base.as_mut_ptr(), 0u8, keep_resident.byte_count());
-                    }
-
-                    // This is madvise (2)
-                    unsafe {
-                        self.restore_original_mapping(
-                            keep_resident,
-                            self.accessible
-                                .checked_sub(keep_resident)
-                                .expect("keep_resident is a subset of accessible memory"),
-                            decommit,
-                        );
-                    }
-                };
-            }
-
-            // If there's no memory image for this slot then memset the first
-            // bytes in the memory back to zero while using `madvise` to purge
-            // the rest.
-            None => {
-                let size_to_memset = keep_resident.min(self.accessible);
-                unsafe {
-                    ptr::write_bytes(self.base.as_mut_ptr(), 0u8, size_to_memset.byte_count());
-                    self.restore_original_mapping(
-                        size_to_memset,
-                        self.accessible
-                            .checked_sub(size_to_memset)
-                            .expect("size_to_memset is defined to be <= self.accessible"),
-                        decommit,
-                    );
-                }
-            }
-        }
-    }
-
-    #[allow(dead_code, reason = "only used in some cfgs")]
-    unsafe fn restore_original_mapping(
-        &self,
-        base: HostAlignedByteCount,
-        len: HostAlignedByteCount,
-        mut decommit: impl FnMut(*mut u8, usize),
-    ) {
-        assert!(base.checked_add(len).unwrap() <= self.accessible);
-        if len == 0 {
-            return;
-        }
-
+        decommit: impl FnMut(*mut u8, usize),
+    ) -> usize {
         assert_eq!(
             vm::decommit_behavior(),
             DecommitBehavior::RestoreOriginalMapping
         );
+
         unsafe {
-            decommit(
-                self.base.as_mut_ptr().add(base.byte_count()),
-                len.byte_count(),
-            );
+            return match &self.image {
+                // If there's a backing image then manually resetting a region
+                // is a bit trickier than without an image, so delegate to the
+                // helper function below.
+                Some(image) => reset_with_pagemap(
+                    pagemap,
+                    self.base.as_mut_ptr(),
+                    self.accessible,
+                    keep_resident,
+                    |region| manually_reset_region(self.base.as_mut_ptr().addr(), image, region),
+                    decommit,
+                ),
+
+                // If there's no memory image for this slot then pages are always
+                // manually reset back to zero or given to `decommit`.
+                None => reset_with_pagemap(
+                    pagemap,
+                    self.base.as_mut_ptr(),
+                    self.accessible,
+                    keep_resident,
+                    |region| region.fill(0),
+                    decommit,
+                ),
+            };
+        }
+
+        /// Manually resets `region` back to its original contents as specified
+        /// in `image`.
+        ///
+        /// This assumes that the original mmap starts at `base_addr` and
+        /// `region` is a subslice within the original mmap.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `base_addr` is not the right index due to the various
+        /// indexing calculations below.
+        fn manually_reset_region(base_addr: usize, image: &MemoryImage, mut region: &mut [u8]) {
+            let image_start = image.linear_memory_offset.byte_count();
+            let image_end = image_start + image.len.byte_count();
+            let mut region_start = region.as_ptr().addr() - base_addr;
+            let region_end = region_start + region.len();
+            let image_bytes = image.module_source.wasm_data();
+            let image_bytes = &image_bytes[image.module_source_offset..][..image.len.byte_count()];
+
+            // 1. Zero out the part before the image (if any).
+            if let Some(len_before_image) = image_start.checked_sub(region_start) {
+                let len = len_before_image.min(region.len());
+                let (a, b) = region.split_at_mut(len);
+                a.fill(0);
+                region = b;
+                region_start += len;
+
+                if region.is_empty() {
+                    return;
+                }
+            }
+
+            debug_assert_eq!(region_end - region_start, region.len());
+            debug_assert!(region_start >= image_start);
+
+            // 2. Copy the original bytes from the image for the part that
+            //    overlaps with the image.
+            if let Some(len_in_image) = image_end.checked_sub(region_start) {
+                let len = len_in_image.min(region.len());
+                let (a, b) = region.split_at_mut(len);
+                a.copy_from_slice(&image_bytes[region_start - image_start..][..len]);
+                region = b;
+                region_start += len;
+
+                if region.is_empty() {
+                    return;
+                }
+            }
+
+            debug_assert_eq!(region_end - region_start, region.len());
+            debug_assert!(region_start >= image_end);
+
+            // 3. Zero out the part after the image.
+            region.fill(0);
         }
     }
 
@@ -721,6 +701,43 @@ impl MemoryImageSlot {
         Ok(())
     }
 
+    /// Re-color `offset..offset + len` within this slot with this slot's MPK
+    /// protection key, if any.
+    ///
+    /// This is a no-op unless the pooling allocator is striping memory with
+    /// protection keys. It must be called after every `mmap` that lands inside
+    /// this slot: `mmap` associates the pages it replaces with the default key
+    /// 0, which is accessible regardless of which stripe is currently active,
+    /// so skipping this would let one instance read and write another
+    /// instance's memory.
+    ///
+    /// Note that `mprotect` preserves the existing key, so `set_protection`
+    /// does not need this treatment.
+    fn reapply_pkey(
+        &self,
+        offset: HostAlignedByteCount,
+        len: HostAlignedByteCount,
+        readwrite: bool,
+    ) -> Result<()> {
+        let Some(pkey) = self.pkey else {
+            return Ok(());
+        };
+        if len.is_zero() {
+            return Ok(());
+        }
+        // `mmap` rounds lengths up to a page boundary, so the restored range is
+        // allowed to extend to the end of the slot's final page.
+        debug_assert!(
+            offset.byte_count() + len.byte_count()
+                <= self.static_size.next_multiple_of(host_page_size())
+        );
+        unsafe {
+            let start = self.base.as_mut_ptr().add(offset.byte_count());
+            pkey.reprotect(start.addr(), len.byte_count(), readwrite)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_image(&self) -> bool {
         self.image.is_some()
     }
@@ -743,6 +760,11 @@ impl MemoryImageSlot {
             vm::erase_existing_mapping(self.base.as_mut_ptr(), self.static_size)?;
         }
 
+        // The `mmap` above covers the whole slot and left it inaccessible, so
+        // restore this slot's protection key across the same range.
+        let static_size = HostAlignedByteCount::new_rounded_up(self.static_size)?;
+        self.reapply_pkey(HostAlignedByteCount::ZERO, static_size, false)?;
+
         self.image = None;
         self.accessible = HostAlignedByteCount::ZERO;
 
@@ -754,10 +776,10 @@ impl MemoryImageSlot {
 mod test {
     use super::*;
     use crate::runtime::vm::mmap::{AlignedLength, Mmap};
-    use crate::runtime::vm::sys::vm::decommit_pages;
-    use crate::runtime::vm::{HostAlignedByteCount, host_page_size};
+    use crate::runtime::vm::sys::vm::{decommit_pages, iovec};
+    use crate::runtime::vm::{HostAlignedByteCount, MmapVec, host_page_size};
     use std::sync::Arc;
-    use wasmtime_environ::{IndexType, Limits, Memory};
+    use wasmtime_environ::{IndexType, Limits, Memory, MemoryKind, Tunables};
 
     fn create_memfd_with_data(offset: usize, data: &[u8]) -> Result<MemoryImage> {
         // offset must be a multiple of the page size.
@@ -766,12 +788,42 @@ mod test {
         // The image length is rounded up to the nearest page size
         let image_len = HostAlignedByteCount::new_rounded_up(data.len()).unwrap();
 
-        Ok(MemoryImage {
+        let mut source = TestDataSource {
+            data: vec![0; image_len.byte_count()],
+        };
+        source.data[..data.len()].copy_from_slice(data);
+
+        return Ok(MemoryImage {
             source: MemoryImageSource::from_data(data)?.unwrap(),
             len: image_len,
             source_offset: 0,
             linear_memory_offset,
-        })
+            module_source: Arc::new(source),
+            module_source_offset: 0,
+        });
+
+        struct TestDataSource {
+            data: Vec<u8>,
+        }
+
+        impl ModuleMemoryImageSource for TestDataSource {
+            fn wasm_data(&self) -> &[u8] {
+                &self.data
+            }
+            fn mmap(&self) -> Option<&MmapVec> {
+                None
+            }
+        }
+    }
+
+    fn decommit(base: *mut u8, len: usize) {
+        unsafe {
+            decommit_pages(&[iovec {
+                iov_base: base.cast(),
+                iov_len: len,
+            }])
+            .unwrap();
+        }
     }
 
     fn dummy_memory() -> Memory {
@@ -822,11 +874,22 @@ mod test {
         // 4 MiB mmap'd area, not accessible
         let mmap = mmap_4mib_inaccessible();
         // Create a MemoryImageSlot on top of it
-        let mut memfd =
-            MemoryImageSlot::create(mmap.zero_offset(), HostAlignedByteCount::ZERO, 4 << 20);
+        let mut memfd = MemoryImageSlot::create(
+            mmap.zero_offset(),
+            HostAlignedByteCount::ZERO,
+            4 << 20,
+            None,
+        );
         assert!(!memfd.is_dirty());
         // instantiate with 64 KiB initial size
-        memfd.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+        memfd
+            .instantiate(
+                64 << 10,
+                None,
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
+            .unwrap();
         assert!(memfd.is_dirty());
 
         // We should be able to access this 64 KiB (try both ends) and
@@ -848,12 +911,17 @@ mod test {
         // instantiate again; we should see zeroes, even as the
         // reuse-anon-mmap-opt kicks in
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
         assert!(!memfd.is_dirty());
-        memfd.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+        memfd
+            .instantiate(
+                64 << 10,
+                None,
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
+            .unwrap();
         let slice = unsafe { mmap.slice(0..65536) };
         assert_eq!(0, slice[1024]);
     }
@@ -869,13 +937,22 @@ mod test {
         // 4 MiB mmap'd area, not accessible
         let mmap = mmap_4mib_inaccessible();
         // Create a MemoryImageSlot on top of it
-        let mut memfd =
-            MemoryImageSlot::create(mmap.zero_offset(), HostAlignedByteCount::ZERO, 4 << 20);
+        let mut memfd = MemoryImageSlot::create(
+            mmap.zero_offset(),
+            HostAlignedByteCount::ZERO,
+            4 << 20,
+            None,
+        );
         // Create an image with some data.
         let image = Arc::new(create_memfd_with_data(page_size, &[1, 2, 3, 4]).unwrap());
         // Instantiate with this image
         memfd
-            .instantiate(64 << 10, Some(&image), &ty, &tunables)
+            .instantiate(
+                64 << 10,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         assert!(memfd.has_image());
 
@@ -888,35 +965,46 @@ mod test {
 
         // Clear and re-instantiate same image
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
         memfd
-            .instantiate(64 << 10, Some(&image), &ty, &tunables)
+            .instantiate(
+                64 << 10,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         let slice = unsafe { mmap.slice(0..65536) };
         assert_eq!(&[1, 2, 3, 4], &slice[page_size..][..4]);
 
         // Clear and re-instantiate no image
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
-        memfd.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+        memfd
+            .instantiate(
+                64 << 10,
+                None,
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
+            .unwrap();
         assert!(!memfd.has_image());
         let slice = unsafe { mmap.slice(0..65536) };
         assert_eq!(&[0, 0, 0, 0], &slice[page_size..][..4]);
 
         // Clear and re-instantiate image again
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
         memfd
-            .instantiate(64 << 10, Some(&image), &ty, &tunables)
+            .instantiate(
+                64 << 10,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         let slice = unsafe { mmap.slice(0..65536) };
         assert_eq!(&[1, 2, 3, 4], &slice[page_size..][..4]);
@@ -924,12 +1012,15 @@ mod test {
         // Create another image with different data.
         let image2 = Arc::new(create_memfd_with_data(page_size, &[10, 11, 12, 13]).unwrap());
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
         memfd
-            .instantiate(128 << 10, Some(&image2), &ty, &tunables)
+            .instantiate(
+                128 << 10,
+                Some(&image2),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         let slice = unsafe { mmap.slice(0..65536) };
         assert_eq!(&[10, 11, 12, 13], &slice[page_size..][..4]);
@@ -937,12 +1028,15 @@ mod test {
         // Instantiate the original image again; we should notice it's
         // a different image and not reuse the mappings.
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
         memfd
-            .instantiate(64 << 10, Some(&image), &ty, &tunables)
+            .instantiate(
+                64 << 10,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         let slice = unsafe { mmap.slice(0..65536) };
         assert_eq!(&[1, 2, 3, 4], &slice[page_size..][..4]);
@@ -958,8 +1052,12 @@ mod test {
             ..Tunables::default_miri()
         };
         let mmap = mmap_4mib_inaccessible();
-        let mut memfd =
-            MemoryImageSlot::create(mmap.zero_offset(), HostAlignedByteCount::ZERO, 4 << 20);
+        let mut memfd = MemoryImageSlot::create(
+            mmap.zero_offset(),
+            HostAlignedByteCount::ZERO,
+            4 << 20,
+            None,
+        );
 
         // Test basics with the image
         for image_off in [0, page_size, page_size * 2] {
@@ -967,7 +1065,12 @@ mod test {
             for amt_to_memset in [0, page_size, page_size * 10, 1 << 20, 10 << 20] {
                 let amt_to_memset = HostAlignedByteCount::new(amt_to_memset).unwrap();
                 memfd
-                    .instantiate(64 << 10, Some(&image), &ty, &tunables)
+                    .instantiate(
+                        64 << 10,
+                        Some(&image),
+                        &ty,
+                        &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+                    )
                     .unwrap();
                 assert!(memfd.has_image());
 
@@ -984,9 +1087,7 @@ mod test {
                 };
 
                 memfd
-                    .clear_and_remain_ready(amt_to_memset, |ptr, len| unsafe {
-                        decommit_pages(ptr, len).unwrap()
-                    })
+                    .clear_and_remain_ready(None, amt_to_memset, decommit)
                     .unwrap();
             }
         }
@@ -994,7 +1095,14 @@ mod test {
         // Test without an image
         for amt_to_memset in [0, page_size, page_size * 10, 1 << 20, 10 << 20] {
             let amt_to_memset = HostAlignedByteCount::new(amt_to_memset).unwrap();
-            memfd.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+            memfd
+                .instantiate(
+                    64 << 10,
+                    None,
+                    &ty,
+                    &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+                )
+                .unwrap();
 
             unsafe {
                 with_slice_mut(&mmap, 0..64 << 10, |slice| {
@@ -1005,9 +1113,7 @@ mod test {
                 });
             }
             memfd
-                .clear_and_remain_ready(amt_to_memset, |ptr, len| unsafe {
-                    decommit_pages(ptr, len).unwrap()
-                })
+                .clear_and_remain_ready(None, amt_to_memset, decommit)
                 .unwrap();
         }
     }
@@ -1024,15 +1130,24 @@ mod test {
         };
 
         let mmap = mmap_4mib_inaccessible();
-        let mut memfd =
-            MemoryImageSlot::create(mmap.zero_offset(), HostAlignedByteCount::ZERO, 4 << 20);
+        let mut memfd = MemoryImageSlot::create(
+            mmap.zero_offset(),
+            HostAlignedByteCount::ZERO,
+            4 << 20,
+            None,
+        );
         let image = Arc::new(create_memfd_with_data(page_size, &[1, 2, 3, 4]).unwrap());
         let initial = 64 << 10;
 
         // Instantiate the image and test that memory remains accessible after
         // it's cleared.
         memfd
-            .instantiate(initial, Some(&image), &ty, &tunables)
+            .instantiate(
+                initial,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         assert!(memfd.has_image());
 
@@ -1045,9 +1160,7 @@ mod test {
         }
 
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
         let slice = unsafe { mmap.slice(0..(64 << 10) + page_size) };
         assert_eq!(&[1, 2, 3, 4], &slice[page_size..][..4]);
@@ -1055,7 +1168,12 @@ mod test {
         // Re-instantiate make sure it preserves memory. Grow a bit and set data
         // beyond the initial size.
         memfd
-            .instantiate(initial, Some(&image), &ty, &tunables)
+            .instantiate(
+                initial,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         assert_eq!(&[1, 2, 3, 4], &slice[page_size..][..4]);
 
@@ -1070,9 +1188,7 @@ mod test {
         }
 
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
 
         // Test that memory is still accessible, but it's been reset
@@ -1081,7 +1197,12 @@ mod test {
         // Instantiate again, and again memory beyond the initial size should
         // still be accessible. Grow into it again and make sure it works.
         memfd
-            .instantiate(initial, Some(&image), &ty, &tunables)
+            .instantiate(
+                initial,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
             .unwrap();
         assert_eq!(&[0, 0], &slice[initial..initial + 2]);
         memfd.set_heap_limit(initial * 2).unwrap();
@@ -1095,15 +1216,160 @@ mod test {
         }
 
         memfd
-            .clear_and_remain_ready(HostAlignedByteCount::ZERO, |ptr, len| unsafe {
-                decommit_pages(ptr, len).unwrap()
-            })
+            .clear_and_remain_ready(None, HostAlignedByteCount::ZERO, decommit)
             .unwrap();
 
         // Reset the image to none and double-check everything is back to zero
-        memfd.instantiate(64 << 10, None, &ty, &tunables).unwrap();
+        memfd
+            .instantiate(
+                64 << 10,
+                None,
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
+            .unwrap();
         assert!(!memfd.has_image());
         assert_eq!(&[0, 0, 0, 0], &slice[page_size..][..4]);
         assert_eq!(&[0, 0], &slice[initial..initial + 2]);
+    }
+
+    #[test]
+    fn reset_with_pagemap() {
+        let page_size = host_page_size();
+        let ty = dummy_memory();
+        let tunables = Tunables {
+            memory_reservation: 100 << 16,
+            ..Tunables::default_miri()
+        };
+        let mmap = mmap_4mib_inaccessible();
+        let mmap_len = page_size * 9;
+        let mut memfd = MemoryImageSlot::create(
+            mmap.zero_offset(),
+            HostAlignedByteCount::ZERO,
+            mmap_len,
+            None,
+        );
+        let pagemap = PageMap::new();
+        let pagemap = pagemap.as_ref();
+
+        let mut data = vec![0; 3 * page_size];
+        for (i, chunk) in data.chunks_mut(page_size).enumerate() {
+            for slot in chunk {
+                *slot = u8::try_from(i + 1).unwrap();
+            }
+        }
+        let image = Arc::new(create_memfd_with_data(3 * page_size, &data).unwrap());
+
+        memfd
+            .instantiate(
+                mmap_len,
+                Some(&image),
+                &ty,
+                &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+            )
+            .unwrap();
+
+        let keep_resident = HostAlignedByteCount::new(mmap_len).unwrap();
+        let assert_pristine_after_reset = |memfd: &mut MemoryImageSlot| unsafe {
+            // Wipe the image, keeping some bytes resident.
+            memfd
+                .clear_and_remain_ready(pagemap, keep_resident, decommit)
+                .unwrap();
+
+            // Double check that the contents of memory are as expected after
+            // reset.
+            with_slice_mut(&mmap, 0..mmap_len, move |slice| {
+                for (i, chunk) in slice.chunks(page_size).enumerate() {
+                    let expected = match i {
+                        0..3 => 0,
+                        3..6 => u8::try_from(i).unwrap() - 2,
+                        6..9 => 0,
+                        _ => unreachable!(),
+                    };
+                    for slot in chunk {
+                        assert_eq!(*slot, expected);
+                    }
+                }
+            });
+
+            // Re-instantiate, but then wipe the image entirely by keeping
+            // nothing resident.
+            memfd
+                .instantiate(
+                    mmap_len,
+                    Some(&image),
+                    &ty,
+                    &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+                )
+                .unwrap();
+            memfd
+                .clear_and_remain_ready(pagemap, HostAlignedByteCount::ZERO, decommit)
+                .unwrap();
+
+            // Next re-instantiate a final time to get used for the next test.
+            memfd
+                .instantiate(
+                    mmap_len,
+                    Some(&image),
+                    &ty,
+                    &MemoryTunables::new(&tunables, MemoryKind::LinearMemory),
+                )
+                .unwrap();
+        };
+
+        let write_page = |_memfd: &mut MemoryImageSlot, page: usize| unsafe {
+            with_slice_mut(
+                &mmap,
+                page * page_size..(page + 1) * page_size,
+                move |slice| slice.fill(0xff),
+            );
+        };
+
+        // Test various combinations of dirty pages and regions. For example
+        // test a dirty region of memory entirely in the zero-initialized zone
+        // before/after the image and also test when the dirty region straddles
+        // just the start of the image, just the end of the image, both ends,
+        // and is entirely contained in just the image.
+        assert_pristine_after_reset(&mut memfd);
+
+        for i in 0..9 {
+            write_page(&mut memfd, i);
+            assert_pristine_after_reset(&mut memfd);
+        }
+        write_page(&mut memfd, 0);
+        write_page(&mut memfd, 1);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 1);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 2);
+        write_page(&mut memfd, 3);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 3);
+        write_page(&mut memfd, 4);
+        write_page(&mut memfd, 5);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 0);
+        write_page(&mut memfd, 1);
+        write_page(&mut memfd, 2);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 0);
+        write_page(&mut memfd, 3);
+        write_page(&mut memfd, 6);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 2);
+        write_page(&mut memfd, 3);
+        write_page(&mut memfd, 4);
+        write_page(&mut memfd, 5);
+        write_page(&mut memfd, 6);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 4);
+        write_page(&mut memfd, 5);
+        write_page(&mut memfd, 6);
+        write_page(&mut memfd, 7);
+        assert_pristine_after_reset(&mut memfd);
+        write_page(&mut memfd, 4);
+        write_page(&mut memfd, 5);
+        write_page(&mut memfd, 8);
+        assert_pristine_after_reset(&mut memfd);
     }
 }

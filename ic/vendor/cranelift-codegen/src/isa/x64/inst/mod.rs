@@ -5,18 +5,19 @@ pub use emit_state::EmitState;
 use crate::binemit::{Addend, CodeOffset, Reloc};
 use crate::ir::{ExternalName, LibCall, TrapCode, Type, types};
 use crate::isa::x64::abi::X64ABIMachineSpec;
-use crate::isa::x64::inst::regs::{pretty_print_reg, show_ireg_sized};
+use crate::isa::x64::inst::regs::pretty_print_reg;
 use crate::isa::x64::settings as x64_settings;
 use crate::isa::{CallConv, FunctionAlignment};
 use crate::{CodegenError, CodegenResult, settings};
 use crate::{machinst::*, trace};
 use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::{self, Write};
 use core::slice;
 use cranelift_assembler_x64 as asm;
-use cranelift_entity::{Signed, Unsigned};
 use smallvec::{SmallVec, smallvec};
-use std::fmt::{self, Write};
-use std::string::{String, ToString};
 
 pub mod args;
 mod emit;
@@ -59,18 +60,20 @@ pub struct ReturnCallInfo<T> {
 fn inst_size_test() {
     // This test will help with unintentionally growing the size
     // of the Inst enum.
-    assert_eq!(48, std::mem::size_of::<Inst>());
+    assert_eq!(48, core::mem::size_of::<Inst>());
 }
 
 impl Inst {
-    /// Retrieve a list of ISA feature sets in which the instruction is available. An empty list
-    /// indicates that the instruction is available in the baseline feature set (i.e. SSE2 and
-    /// below); more than one `InstructionSet` in the list indicates that the instruction is present
-    /// *any* of the included ISA feature sets.
-    fn available_in_any_isa(&self) -> SmallVec<[InstructionSet; 2]> {
+    /// Check if the instruction (or pseudo-instruction) can be emitted given
+    /// the current target architecture given by `emit_info`. For non-assembler
+    /// instructions, this assumes a baseline feature set (i.e., 64-bit AND SSE2
+    /// and below).
+    fn is_available(&self, emit_info: &EmitInfo) -> bool {
+        use asm::AvailableFeatures;
+
         match self {
-            // These instructions are part of SSE2, which is a basic requirement in Cranelift, and
-            // don't have to be checked.
+            // These instructions are part of SSE2, which is a basic requirement
+            // in Cranelift, and don't have to be checked.
             Inst::AtomicRmwSeq { .. }
             | Inst::CallKnown { .. }
             | Inst::CallUnknown { .. }
@@ -104,41 +107,13 @@ impl Inst {
             | Inst::MachOTlsGetAddr { .. }
             | Inst::CoffTlsGetAddr { .. }
             | Inst::Unwind { .. }
-            | Inst::DummyUse { .. } => smallvec![],
+            | Inst::DummyUse { .. }
+            | Inst::LabelAddress { .. }
+            | Inst::SequencePoint => true,
 
-            Inst::Atomic128RmwSeq { .. } | Inst::Atomic128XchgSeq { .. } => {
-                smallvec![InstructionSet::CMPXCHG16b]
-            }
+            Inst::Atomic128RmwSeq { .. } | Inst::Atomic128XchgSeq { .. } => emit_info.cmpxchg16b(),
 
-            Inst::External { inst } => {
-                use cranelift_assembler_x64::Feature::*;
-                let mut features = smallvec![];
-                for f in inst.features() {
-                    match f {
-                        _64b | compat => {}
-                        sse => features.push(InstructionSet::SSE),
-                        sse2 => features.push(InstructionSet::SSE2),
-                        sse3 => features.push(InstructionSet::SSE3),
-                        ssse3 => features.push(InstructionSet::SSSE3),
-                        sse41 => features.push(InstructionSet::SSE41),
-                        sse42 => features.push(InstructionSet::SSE42),
-                        bmi1 => features.push(InstructionSet::BMI1),
-                        bmi2 => features.push(InstructionSet::BMI2),
-                        lzcnt => features.push(InstructionSet::Lzcnt),
-                        popcnt => features.push(InstructionSet::Popcnt),
-                        avx => features.push(InstructionSet::AVX),
-                        avx2 => features.push(InstructionSet::AVX2),
-                        avx512f => features.push(InstructionSet::AVX512F),
-                        avx512vl => features.push(InstructionSet::AVX512VL),
-                        avx512dq => features.push(InstructionSet::AVX512DQ),
-                        avx512bitalg => features.push(InstructionSet::AVX512BITALG),
-                        avx512vbmi => features.push(InstructionSet::AVX512VBMI),
-                        cmpxchg16b => features.push(InstructionSet::CMPXCHG16b),
-                        fma => features.push(InstructionSet::FMA),
-                    }
-                }
-                features
-            }
+            Inst::External { inst } => inst.is_available(&emit_info),
         }
     }
 }
@@ -181,7 +156,7 @@ impl Inst {
         Inst::External { inst }
     }
 
-    /// Writes the `simm64` immedaite into `dst`.
+    /// Writes the `simm64` immediate into `dst`.
     ///
     /// Note that if `dst_size` is less than 64-bits then the upper bits of
     /// `simm64` will be converted to zero.
@@ -194,7 +169,7 @@ impl Inst {
                 // If `simm64` is zero-extended use `movl` which zeros the
                 // upper bits.
                 Ok(imm32) => asm::inst::movl_oi::new(dst, imm32).into(),
-                _ => match i32::try_from(simm64.signed()) {
+                _ => match i32::try_from(simm64.cast_signed()) {
                     // If `simm64` is sign-extended use `movq` which sign the
                     // upper bits.
                     Ok(simm32) => asm::inst::movq_mi_sxl::new(dst, simm32).into(),
@@ -263,7 +238,7 @@ impl Inst {
     /// Compares `src1` against `src2`
     pub(crate) fn cmp_mi_sxb(size: OperandSize, src1: Gpr, src2: i8) -> Inst {
         let inst = match size {
-            OperandSize::Size8 => asm::inst::cmpb_mi::new(src1, src2.unsigned()).into(),
+            OperandSize::Size8 => asm::inst::cmpb_mi::new(src1, src2.cast_unsigned()).into(),
             OperandSize::Size16 => asm::inst::cmpw_mi_sxb::new(src1, src2).into(),
             OperandSize::Size32 => asm::inst::cmpl_mi_sxb::new(src1, src2).into(),
             OperandSize::Size64 => asm::inst::cmpq_mi_sxb::new(src1, src2).into(),
@@ -551,7 +526,7 @@ impl PrettyPrint for Inst {
 
             Inst::MovFromPReg { src, dst } => {
                 let src: Reg = (*src).into();
-                let src = regs::show_ireg_sized(src, 8);
+                let src = pretty_print_reg(src, 8);
                 let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
                 let op = ljustify("movq".to_string());
                 format!("{op} {src}, {dst}")
@@ -560,7 +535,7 @@ impl PrettyPrint for Inst {
             Inst::MovToPReg { src, dst } => {
                 let src = pretty_print_reg(src.to_reg(), 8);
                 let dst: Reg = (*dst).into();
-                let dst = regs::show_ireg_sized(dst, 8);
+                let dst = pretty_print_reg(dst, 8);
                 let op = ljustify("movq".to_string());
                 format!("{op} {src}, {dst}")
             }
@@ -635,7 +610,7 @@ impl PrettyPrint for Inst {
                 let tmp = pretty_print_reg(tmp.to_reg().to_reg(), 8);
                 let mut s = format!("return_call_known {dest:?} ({new_stack_arg_size}) tmp={tmp}");
                 for ret in uses {
-                    let preg = regs::show_reg(ret.preg);
+                    let preg = pretty_print_reg(ret.preg, 8);
                     let vreg = pretty_print_reg(ret.vreg, 8);
                     write!(&mut s, " {vreg}={preg}").unwrap();
                 }
@@ -654,7 +629,7 @@ impl PrettyPrint for Inst {
                 let mut s =
                     format!("return_call_unknown {callee} ({new_stack_arg_size}) tmp={tmp}");
                 for ret in uses {
-                    let preg = regs::show_reg(ret.preg);
+                    let preg = pretty_print_reg(ret.preg, 8);
                     let vreg = pretty_print_reg(ret.vreg, 8);
                     write!(&mut s, " {vreg}={preg}").unwrap();
                 }
@@ -664,7 +639,7 @@ impl PrettyPrint for Inst {
             Inst::Args { args } => {
                 let mut s = "args".to_string();
                 for arg in args {
-                    let preg = regs::show_reg(arg.preg);
+                    let preg = pretty_print_reg(arg.preg, 8);
                     let def = pretty_print_reg(arg.vreg.to_reg(), 8);
                     write!(&mut s, " {def}={preg}").unwrap();
                 }
@@ -674,7 +649,7 @@ impl PrettyPrint for Inst {
             Inst::Rets { rets } => {
                 let mut s = "rets".to_string();
                 for ret in rets {
-                    let preg = regs::show_reg(ret.preg);
+                    let preg = pretty_print_reg(ret.preg, 8);
                     let vreg = pretty_print_reg(ret.vreg, 8);
                     write!(&mut s, " {vreg}={preg}").unwrap();
                 }
@@ -782,42 +757,48 @@ impl PrettyPrint for Inst {
                 )
             }
 
-            Inst::Atomic128RmwSeq {
-                op,
-                mem,
-                operand_low,
-                operand_high,
-                temp_low,
-                temp_high,
-                dst_old_low,
-                dst_old_high,
-            } => {
+            Inst::Atomic128RmwSeq { args } => {
+                let Atomic128RmwSeqArgs {
+                    op,
+                    mem_low,
+                    mem_high,
+                    operand_low,
+                    operand_high,
+                    temp_low,
+                    temp_high,
+                    dst_old_low,
+                    dst_old_high,
+                } = &**args;
                 let operand_low = pretty_print_reg(**operand_low, 8);
                 let operand_high = pretty_print_reg(**operand_high, 8);
                 let temp_low = pretty_print_reg(*temp_low.to_reg(), 8);
                 let temp_high = pretty_print_reg(*temp_high.to_reg(), 8);
                 let dst_old_low = pretty_print_reg(*dst_old_low.to_reg(), 8);
                 let dst_old_high = pretty_print_reg(*dst_old_high.to_reg(), 8);
-                let mem = mem.pretty_print(16);
+                let mem_low = mem_low.pretty_print(16);
+                let mem_high = mem_high.pretty_print(16);
                 format!(
-                    "atomically {{ {dst_old_high}:{dst_old_low} = {mem}; {temp_high}:{temp_low} = {dst_old_high}:{dst_old_low} {op:?} {operand_high}:{operand_low}; {mem} = {temp_high}:{temp_low} }}"
+                    "atomically {{ {dst_old_high}:{dst_old_low} = {mem_low}:{mem_high}; {temp_high}:{temp_low} = {dst_old_high}:{dst_old_low} {op:?} {operand_high}:{operand_low}; {mem_low}:{mem_high} = {temp_high}:{temp_low} }}"
                 )
             }
 
-            Inst::Atomic128XchgSeq {
-                mem,
-                operand_low,
-                operand_high,
-                dst_old_low,
-                dst_old_high,
-            } => {
+            Inst::Atomic128XchgSeq { args } => {
+                let Atomic128XchgSeqArgs {
+                    mem_low,
+                    mem_high,
+                    operand_low,
+                    operand_high,
+                    dst_old_low,
+                    dst_old_high,
+                } = &**args;
                 let operand_low = pretty_print_reg(**operand_low, 8);
                 let operand_high = pretty_print_reg(**operand_high, 8);
                 let dst_old_low = pretty_print_reg(*dst_old_low.to_reg(), 8);
                 let dst_old_high = pretty_print_reg(*dst_old_high.to_reg(), 8);
-                let mem = mem.pretty_print(16);
+                let mem_low = mem_low.pretty_print(16);
+                let mem_high = mem_high.pretty_print(16);
                 format!(
-                    "atomically {{ {dst_old_high}:{dst_old_low} = {mem}; {mem} = {operand_high}:{operand_low} }}"
+                    "atomically {{ {dst_old_high}:{dst_old_low} = {mem_low}:{mem_high}; {mem_low}:{mem_high} = {operand_high}:{operand_low} }}"
                 )
             }
 
@@ -837,7 +818,7 @@ impl PrettyPrint for Inst {
 
                 let mut s = format!("{dst} = coff_tls_get_addr {symbol:?}");
                 if tmp.is_virtual() {
-                    let tmp = show_ireg_sized(tmp, 8);
+                    let tmp = pretty_print_reg(tmp, 8);
                     write!(&mut s, ", {tmp}").unwrap();
                 };
 
@@ -849,6 +830,15 @@ impl PrettyPrint for Inst {
             Inst::DummyUse { reg } => {
                 let reg = pretty_print_reg(*reg, 8);
                 format!("dummy_use {reg}")
+            }
+
+            Inst::LabelAddress { dst, label } => {
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                format!("label_address {dst}, {label:?}")
+            }
+
+            Inst::SequencePoint {} => {
+                format!("sequence_point")
             }
 
             Inst::External { inst } => {
@@ -1121,16 +1111,18 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             mem.get_operands_late(collector)
         }
 
-        Inst::Atomic128RmwSeq {
-            operand_low,
-            operand_high,
-            temp_low,
-            temp_high,
-            dst_old_low,
-            dst_old_high,
-            mem,
-            ..
-        } => {
+        Inst::Atomic128RmwSeq { args } => {
+            let Atomic128RmwSeqArgs {
+                mem_low,
+                mem_high,
+                operand_low,
+                operand_high,
+                temp_low,
+                temp_high,
+                dst_old_low,
+                dst_old_high,
+                op: _,
+            } = &mut **args;
             // All registers are collected in the `Late` position so that they don't overlap.
             collector.reg_late_use(operand_low);
             collector.reg_late_use(operand_high);
@@ -1138,23 +1130,26 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_fixed_def(temp_high, regs::rcx());
             collector.reg_fixed_def(dst_old_low, regs::rax());
             collector.reg_fixed_def(dst_old_high, regs::rdx());
-            mem.get_operands_late(collector)
+            mem_low.get_operands_late(collector);
+            mem_high.get_operands_late(collector);
         }
 
-        Inst::Atomic128XchgSeq {
-            operand_low,
-            operand_high,
-            dst_old_low,
-            dst_old_high,
-            mem,
-            ..
-        } => {
+        Inst::Atomic128XchgSeq { args } => {
+            let Atomic128XchgSeqArgs {
+                mem_low,
+                mem_high,
+                operand_low,
+                operand_high,
+                dst_old_low,
+                dst_old_high,
+            } = &mut **args;
             // All registers are collected in the `Late` position so that they don't overlap.
             collector.reg_fixed_late_use(operand_low, regs::rbx());
             collector.reg_fixed_late_use(operand_high, regs::rcx());
             collector.reg_fixed_def(dst_old_low, regs::rax());
             collector.reg_fixed_def(dst_old_high, regs::rdx());
-            mem.get_operands_late(collector)
+            mem_low.get_operands_late(collector);
+            mem_high.get_operands_late(collector);
         }
 
         Inst::Args { args } => {
@@ -1191,7 +1186,7 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             // Windows) use different TLS strategies.
             let mut clobbers =
                 X64ABIMachineSpec::get_regs_clobbered_by_call(CallConv::SystemV, false);
-            clobbers.remove(regs::gpr_preg(regs::ENC_RAX));
+            clobbers.remove(regs::gpr_preg(asm::gpr::enc::RAX));
             collector.reg_clobbers(clobbers);
         }
 
@@ -1211,6 +1206,12 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         Inst::DummyUse { reg } => {
             collector.reg_use(reg);
         }
+
+        Inst::LabelAddress { dst, .. } => {
+            collector.reg_def(dst);
+        }
+
+        Inst::SequencePoint { .. } => {}
 
         Inst::External { inst } => {
             inst.visit(&mut external::RegallocVisitor { collector });
@@ -1310,6 +1311,19 @@ impl MachInst for Inst {
         }
     }
 
+    fn call_type(&self) -> CallType {
+        match self {
+            Inst::CallKnown { .. }
+            | Inst::CallUnknown { .. }
+            | Inst::ElfTlsGetAddr { .. }
+            | Inst::MachOTlsGetAddr { .. } => CallType::Regular,
+
+            Inst::ReturnCallKnown { .. } | Inst::ReturnCallUnknown { .. } => CallType::TailCall,
+
+            _ => CallType::None,
+        }
+    }
+
     fn is_term(&self) -> MachTerminator {
         match self {
             // Interesting cases.
@@ -1381,7 +1395,16 @@ impl MachInst for Inst {
     }
 
     fn gen_nop(preferred_size: usize) -> Inst {
-        Inst::nop(std::cmp::min(preferred_size, 9) as u8)
+        Inst::nop(core::cmp::min(preferred_size, 9) as u8)
+    }
+
+    fn gen_nop_units() -> Vec<Vec<u8>> {
+        vec![
+            // Standard 1-byte NOP.
+            vec![0x90],
+            // 5-byte NOP useful for patching out patchable calls.
+            vec![0x0f, 0x1f, 0x44, 0x00, 0x00],
+        ]
     }
 
     fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
@@ -1440,8 +1463,8 @@ impl MachInst for Inst {
         15
     }
 
-    fn ref_type_regclass(_: &settings::Flags) -> RegClass {
-        RegClass::Int
+    fn worst_case_island_growth() -> CodeOffset {
+        0
     }
 
     fn is_safepoint(&self) -> bool {
@@ -1475,6 +1498,104 @@ impl EmitInfo {
     /// Create a constant state for emission of instructions.
     pub fn new(flags: settings::Flags, isa_flags: x64_settings::Flags) -> Self {
         Self { flags, isa_flags }
+    }
+}
+
+impl asm::AvailableFeatures for &EmitInfo {
+    fn _64b(&self) -> bool {
+        // Currently, this x64 backend always assumes 64-bit mode.
+        true
+    }
+
+    fn compat(&self) -> bool {
+        // For 32-bit compatibility mode, see
+        // https://github.com/bytecodealliance/wasmtime/issues/1980 (TODO).
+        false
+    }
+
+    fn sse(&self) -> bool {
+        // Currently, this x64 backend always assumes SSE.
+        true
+    }
+
+    fn sse2(&self) -> bool {
+        // Currently, this x64 backend always assumes SSE2.
+        true
+    }
+
+    fn sse3(&self) -> bool {
+        self.isa_flags.has_sse3()
+    }
+
+    fn ssse3(&self) -> bool {
+        self.isa_flags.has_ssse3()
+    }
+
+    fn sse41(&self) -> bool {
+        self.isa_flags.has_sse41()
+    }
+
+    fn sse42(&self) -> bool {
+        self.isa_flags.has_sse42()
+    }
+
+    fn bmi1(&self) -> bool {
+        self.isa_flags.has_bmi1()
+    }
+
+    fn bmi2(&self) -> bool {
+        self.isa_flags.has_bmi2()
+    }
+
+    fn lzcnt(&self) -> bool {
+        self.isa_flags.has_lzcnt()
+    }
+
+    fn popcnt(&self) -> bool {
+        self.isa_flags.has_popcnt()
+    }
+
+    fn avx(&self) -> bool {
+        self.isa_flags.has_avx()
+    }
+
+    fn avx2(&self) -> bool {
+        self.isa_flags.has_avx2()
+    }
+
+    fn avx512f(&self) -> bool {
+        self.isa_flags.has_avx512f()
+    }
+
+    fn avx512vl(&self) -> bool {
+        self.isa_flags.has_avx512vl()
+    }
+
+    fn cmpxchg16b(&self) -> bool {
+        self.isa_flags.has_cmpxchg16b()
+    }
+
+    fn fma(&self) -> bool {
+        self.isa_flags.has_fma()
+    }
+    fn avx_vnni(&self) -> bool {
+        self.isa_flags.has_avx_vnni()
+    }
+
+    fn avx512dq(&self) -> bool {
+        self.isa_flags.has_avx512dq()
+    }
+
+    fn avx512bitalg(&self) -> bool {
+        self.isa_flags.has_avx512bitalg()
+    }
+
+    fn avx512vbmi(&self) -> bool {
+        self.isa_flags.has_avx512vbmi()
+    }
+
+    fn avx512vnni(&self) -> bool {
+        self.isa_flags.has_avx512vnni()
     }
 }
 

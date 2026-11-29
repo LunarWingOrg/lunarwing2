@@ -2,14 +2,14 @@
 //! library](https://github.com/WebAssembly/tool-conventions/blob/main/DynamicLinking.md) modules.
 
 use {
-    anyhow::{bail, Context, Error, Result},
+    anyhow::{Context, Error, Result, bail},
     std::{
         collections::{BTreeSet, HashMap, HashSet},
         fmt,
     },
     wasmparser::{
         Dylink0Subsection, ExternalKind, FuncType, KnownCustom, MemInfo, Parser, Payload, RefType,
-        SymbolFlags, TableType, TypeRef, ValType,
+        SymbolFlags, TableType, TagKind, TagType, TypeRef, ValType,
     },
 };
 
@@ -101,6 +101,7 @@ impl fmt::Display for GlobalType {
 pub enum Type {
     Function(FunctionType),
     Global(GlobalType),
+    Tag(FunctionType),
 }
 
 impl fmt::Display for Type {
@@ -108,6 +109,7 @@ impl fmt::Display for Type {
         match self {
             Self::Function(ty) => write!(f, "function {ty}"),
             Self::Global(ty) => write!(f, "global {ty}"),
+            Self::Tag(ty) => write!(f, "tag {ty}"),
         }
     }
 }
@@ -117,6 +119,7 @@ impl From<&Type> for wasm_encoder::ExportKind {
         match value {
             Type::Function(_) => wasm_encoder::ExportKind::Func,
             Type::Global(_) => wasm_encoder::ExportKind::Global,
+            Type::Tag(_) => wasm_encoder::ExportKind::Tag,
         }
     }
 }
@@ -169,6 +172,9 @@ pub struct Metadata<'a> {
     /// The `WASM_DYLINK_NEEDED` values, if any
     pub needed_libs: Vec<&'a str>,
 
+    /// The `WASM_DYLINK_RUNTIME_PATH` values, if any
+    pub runtime_path: Vec<&'a str>,
+
     /// Whether this module exports `__wasm_apply_data_relocs`
     pub has_data_relocs: bool,
 
@@ -200,6 +206,9 @@ pub struct Metadata<'a> {
     /// The table addresses imported from `GOT.func`, if any
     pub table_address_imports: BTreeSet<&'a str>,
 
+    /// Imported exception tags
+    pub tag_imports: BTreeSet<(&'a str, FunctionType)>,
+
     /// The symbols exported by this module, if any
     pub exports: BTreeSet<Export<'a>>,
 
@@ -228,6 +237,7 @@ impl<'a> Metadata<'a> {
                 table_alignment: 1,
             },
             needed_libs: Vec::new(),
+            runtime_path: Vec::new(),
             has_data_relocs: false,
             has_ctors: false,
             has_initialize: false,
@@ -240,10 +250,12 @@ impl<'a> Metadata<'a> {
             table_address_imports: BTreeSet::new(),
             exports: BTreeSet::new(),
             imports: BTreeSet::new(),
+            tag_imports: BTreeSet::new(),
         };
         let mut types = Vec::new();
         let mut function_types = Vec::new();
         let mut global_types = Vec::new();
+        let mut tag_types = Vec::new();
         let mut import_info = HashMap::new();
         let mut export_info = HashMap::new();
 
@@ -267,6 +279,9 @@ impl<'a> Metadata<'a> {
                                             .map(|info| ((info.module, info.field), info.flags)),
                                     );
                                 }
+                                Dylink0Subsection::RuntimePath(runtime_path) => {
+                                    result.runtime_path.extend(runtime_path.iter());
+                                }
                                 Dylink0Subsection::Unknown { ty, .. } => {
                                     bail!("unrecognized `dylink.0` subsection: {ty}")
                                 }
@@ -282,12 +297,13 @@ impl<'a> Metadata<'a> {
                 }
 
                 Payload::ImportSection(reader) => {
-                    for import in reader {
+                    for import in reader.into_imports() {
                         let import = import?;
 
                         match import.ty {
                             TypeRef::Func(ty) => function_types.push(usize::try_from(ty).unwrap()),
                             TypeRef::Global(ty) => global_types.push(ty),
+                            TypeRef::Tag(ty) => tag_types.push(ty),
                             _ => (),
                         }
 
@@ -343,8 +359,8 @@ impl<'a> Metadata<'a> {
                                     return type_error();
                                 }
                             }
-                            ("env", name) => {
-                                if let TypeRef::Func(ty) = import.ty {
+                            ("env", name) => match import.ty {
+                                TypeRef::Func(ty) => {
                                     result.env_imports.insert((
                                         name,
                                         (
@@ -357,10 +373,20 @@ impl<'a> Metadata<'a> {
                                                 .unwrap_or_default(),
                                         ),
                                     ));
-                                } else {
-                                    return type_error();
                                 }
-                            }
+                                TypeRef::Tag(TagType {
+                                    kind: TagKind::Exception,
+                                    func_type_idx,
+                                }) => {
+                                    result.tag_imports.insert((
+                                        name,
+                                        FunctionType::try_from(
+                                            &types[usize::try_from(func_type_idx).unwrap()],
+                                        )?,
+                                    ));
+                                }
+                                _ => return type_error(),
+                            },
                             ("GOT.mem", name) => {
                                 if let TypeRef::Global(wasmparser::GlobalType {
                                     content_type: ValType::I32,
@@ -368,7 +394,8 @@ impl<'a> Metadata<'a> {
                                 }) = import.ty
                                 {
                                     match name {
-                                        "__heap_base" | "__heap_end" => (),
+                                        "__heap_base" | "__heap_end" | "__stack_high"
+                                        | "__stack_low" => (),
                                         _ => {
                                             result.memory_address_imports.insert(name);
                                         }
@@ -438,6 +465,12 @@ impl<'a> Metadata<'a> {
                     }
                 }
 
+                Payload::TagSection(reader) => {
+                    for tag in reader {
+                        tag_types.push(tag?);
+                    }
+                }
+
                 Payload::ExportSection(reader) => {
                     for export in reader {
                         let export = export?;
@@ -463,6 +496,13 @@ impl<'a> Metadata<'a> {
                                             shared: ty.shared,
                                         })
                                     }
+                                    ExternalKind::Tag => Type::Tag(FunctionType::try_from(
+                                        &types[usize::try_from(
+                                            tag_types[usize::try_from(export.index).unwrap()]
+                                                .func_type_idx,
+                                        )
+                                        .unwrap()],
+                                    )?),
                                     kind => {
                                         bail!(
                                             "unsupported export kind for {}: {kind:?}",

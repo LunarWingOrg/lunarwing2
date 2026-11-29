@@ -1,5 +1,5 @@
 use self::bitvec::BitVec;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
 use std::{
     borrow::Cow,
@@ -8,7 +8,7 @@ use std::{
     mem,
     ops::Deref,
 };
-use wasm_encoder::{reencode::Reencode, Encode, EntityType, RawCustomSection};
+use wasm_encoder::{Encode, EntityType, RawCustomSection, reencode::Reencode};
 use wasmparser::*;
 
 const PAGE_SIZE: i32 = 64 * 1024;
@@ -234,7 +234,7 @@ impl<'a> Module<'a> {
                     }
                 }
                 Payload::ImportSection(s) => {
-                    for i in s {
+                    for i in s.into_imports() {
                         let i = i?;
                         match i.ty {
                             TypeRef::Func(ty) => self.funcs.push(Func {
@@ -254,6 +254,9 @@ impl<'a> Module<'a> {
                                 ty,
                             }),
                             TypeRef::Tag(_) => bail!("unsupported `tag` type"),
+                            TypeRef::FuncExact(_) => {
+                                bail!("unsupported `func_exact` type")
+                            }
                         }
                     }
                 }
@@ -322,7 +325,7 @@ impl<'a> Module<'a> {
                 // sections that shouldn't appear in the specially-crafted core
                 // wasm adapter self we're processing
                 other => match other.as_section() {
-                    Some((id, _)) => bail!("unsupported section `{}` in adapter", id),
+                    Some((id, _)) => bail!("unsupported section `{id}` in adapter"),
                     None => bail!("unsupported payload in adapter"),
                 },
             }
@@ -365,7 +368,7 @@ impl<'a> Module<'a> {
         let exports = mem::take(&mut self.exports);
         for (_, e) in exports.iter() {
             match e.kind {
-                ExternalKind::Func => self.func(e.index),
+                ExternalKind::Func | ExternalKind::FuncExact => self.func(e.index),
                 ExternalKind::Global => self.global(e.index),
                 ExternalKind::Table => self.table(e.index),
                 ExternalKind::Memory => self.memory(e.index),
@@ -441,6 +444,12 @@ impl<'a> Module<'a> {
         }
     }
 
+    fn valtys(&mut self, tys: &[ValType]) {
+        for i in tys {
+            self.valty(*i);
+        }
+    }
+
     fn refty(&mut self, ty: RefType) {
         self.heapty(ty.heap_type())
     }
@@ -448,7 +457,7 @@ impl<'a> Module<'a> {
     fn heapty(&mut self, ty: HeapType) {
         match ty {
             HeapType::Abstract { .. } => {}
-            HeapType::Concrete(i) => self.ty(i.as_module_index().unwrap()),
+            HeapType::Concrete(i) | HeapType::Exact(i) => self.ty(i.as_module_index().unwrap()),
         }
     }
 
@@ -465,10 +474,12 @@ impl<'a> Module<'a> {
         }));
     }
 
-    fn operators(&mut self, mut reader: BinaryReader<'a>) -> Result<()> {
-        while !reader.eof() {
-            reader.visit_operator(self)?;
+    fn operators(&mut self, reader: BinaryReader<'a>) -> Result<()> {
+        let mut ops = OperatorsReader::new(reader);
+        while !ops.eof() {
+            ops.visit_operator(self)?;
         }
+        ops.finish()?;
         Ok(())
     }
 
@@ -530,10 +541,10 @@ impl<'a> Module<'a> {
             let ty = map.memory_type(mem.ty);
             match &mem.def {
                 Definition::Import(m, n) => {
-                    imports.import(m, n, ty);
+                    imports.import(m, n, ty?);
                 }
                 Definition::Local(()) => {
-                    memories.memory(ty);
+                    memories.memory(ty?);
                 }
             }
             num_memories += 1;
@@ -931,6 +942,7 @@ impl<'a> Module<'a> {
 macro_rules! define_visit {
     ($(@$p:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
         $(
+            #[allow(unused_variables)]
             fn $visit(&mut self $(, $($arg: $argty),*)?)  {
                 $(
                     $(
@@ -950,7 +962,6 @@ macro_rules! define_visit {
     (mark_live $self:ident $arg:ident dst_table) => {$self.table($arg);};
     (mark_live $self:ident $arg:ident table_index) => {$self.table($arg);};
     (mark_live $self:ident $arg:ident table) => {$self.table($arg);};
-    (mark_live $self:ident $arg:ident table_index) => {$self.table($arg);};
     (mark_live $self:ident $arg:ident global_index) => {$self.global($arg);};
     (mark_live $self:ident $arg:ident function_index) => {$self.func($arg);};
     (mark_live $self:ident $arg:ident mem) => {$self.memory($arg);};
@@ -959,12 +970,12 @@ macro_rules! define_visit {
     (mark_live $self:ident $arg:ident memarg) => {$self.memory($arg.memory);};
     (mark_live $self:ident $arg:ident blockty) => {$self.blockty($arg);};
     (mark_live $self:ident $arg:ident ty) => {$self.valty($arg)};
+    (mark_live $self:ident $arg:ident tys) => {$self.valtys(&$arg)};
     (mark_live $self:ident $arg:ident hty) => {$self.heapty($arg)};
     (mark_live $self:ident $arg:ident from_ref_type) => {$self.refty($arg);};
     (mark_live $self:ident $arg:ident to_ref_type) => {$self.refty($arg);};
     (mark_live $self:ident $arg:ident lane) => {};
     (mark_live $self:ident $arg:ident lanes) => {};
-    (mark_live $self:ident $arg:ident flags) => {};
     (mark_live $self:ident $arg:ident value) => {};
     (mark_live $self:ident $arg:ident local_index) => {};
     (mark_live $self:ident $arg:ident relative_depth) => {};
@@ -976,8 +987,6 @@ macro_rules! define_visit {
     (mark_live $self:ident $arg:ident array_elem_index) => {};
     (mark_live $self:ident $arg:ident array_size) => {};
     (mark_live $self:ident $arg:ident field_index) => {};
-    (mark_live $self:ident $arg:ident from_type_nullable) => {};
-    (mark_live $self:ident $arg:ident to_type_nullable) => {};
     (mark_live $self:ident $arg:ident ordering) => {};
     (mark_live $self:ident $arg:ident try_table) => {unimplemented!();};
     (mark_live $self:ident $arg:ident argument_index) => {};
@@ -1008,11 +1017,7 @@ fn live_iter<'a, T>(
 ) -> impl Iterator<Item = (u32, T)> + 'a {
     iter.enumerate().filter_map(|(i, t)| {
         let i = i as u32;
-        if live.contains(i) {
-            Some((i, t))
-        } else {
-            None
-        }
+        if live.contains(i) { Some((i, t)) } else { None }
     })
 }
 
@@ -1025,23 +1030,25 @@ struct Encoder {
     tables: Remap,
 }
 
+type ReencodeResult<T> = Result<T, wasm_encoder::reencode::Error<Infallible>>;
+
 impl Reencode for Encoder {
     type Error = Infallible;
 
-    fn type_index(&mut self, i: u32) -> u32 {
-        self.types.remap(i)
+    fn type_index(&mut self, i: u32) -> ReencodeResult<u32> {
+        Ok(self.types.remap(i))
     }
-    fn function_index(&mut self, i: u32) -> u32 {
-        self.funcs.remap(i)
+    fn function_index(&mut self, i: u32) -> ReencodeResult<u32> {
+        Ok(self.funcs.remap(i))
     }
-    fn memory_index(&mut self, i: u32) -> u32 {
-        self.memories.remap(i)
+    fn memory_index(&mut self, i: u32) -> ReencodeResult<u32> {
+        Ok(self.memories.remap(i))
     }
-    fn global_index(&mut self, i: u32) -> u32 {
-        self.globals.remap(i)
+    fn global_index(&mut self, i: u32) -> ReencodeResult<u32> {
+        Ok(self.globals.remap(i))
     }
-    fn table_index(&mut self, i: u32) -> u32 {
-        self.tables.remap(i)
+    fn table_index(&mut self, i: u32) -> ReencodeResult<u32> {
+        Ok(self.tables.remap(i))
     }
 }
 

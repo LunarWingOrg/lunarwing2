@@ -1,15 +1,15 @@
 use super::{Adapter, ComponentEncoder, LibraryInfo, RequiredOptions};
 use crate::validation::{
-    validate_adapter_module, validate_module, Import, ImportMap, ValidatedModule,
+    Import, ImportMap, PayloadType, ValidatedModule, validate_adapter_module, validate_module,
 };
 use anyhow::{Context, Result};
 use indexmap::{IndexMap, IndexSet};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use wit_parser::{
-    abi::{AbiVariant, WasmSignature},
     Function, InterfaceId, LiveTypes, Resolve, TypeDefKind, TypeId, TypeOwner, WorldId, WorldItem,
     WorldKey,
+    abi::{AbiVariant, WasmSignature},
 };
 
 pub struct WorldAdapter<'a> {
@@ -49,6 +49,8 @@ pub struct ComponentWorld<'a> {
 pub struct ImportedInterface {
     pub lowerings: IndexMap<(String, AbiVariant), Lowering>,
     pub interface: Option<InterfaceId>,
+    pub implements: Option<String>,
+    pub external_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -63,7 +65,8 @@ pub enum Lowering {
 
 impl<'a> ComponentWorld<'a> {
     pub fn new(encoder: &'a ComponentEncoder) -> Result<Self> {
-        let info = validate_module(encoder, &encoder.module).context("module was not valid")?;
+        let info = validate_module(encoder, &encoder.module, encoder.module_import_map.as_ref())
+            .context("module was not valid")?;
 
         let mut ret = ComponentWorld {
             encoder,
@@ -109,7 +112,7 @@ impl<'a> ComponentWorld<'a> {
                         WorldItem::Interface { id, .. } => {
                             resolve.interfaces[*id].functions.is_empty()
                         }
-                        WorldItem::Type(_) => true,
+                        WorldItem::Type { .. } => true,
                     })
             };
             if no_required_by_import() && no_required_exports() && library_info.is_none() {
@@ -243,33 +246,46 @@ impl<'a> ComponentWorld<'a> {
         fn add_item(
             import_map: &mut IndexMap<Option<String>, ImportedInterface>,
             resolve: &Resolve,
-            name: &WorldKey,
+            key: &WorldKey,
             item: &WorldItem,
             required: &Required<'_>,
         ) -> Result<()> {
-            let name = resolve.name_world_key(name);
+            let name = resolve.name_world_key(key);
             log::trace!("register import `{name}`");
             let import_map_key = match item {
-                WorldItem::Function(_) | WorldItem::Type(_) => None,
+                WorldItem::Function(_) | WorldItem::Type { .. } => None,
                 WorldItem::Interface { .. } => Some(name),
             };
             let interface_id = match item {
-                WorldItem::Function(_) | WorldItem::Type(_) => None,
+                WorldItem::Function(_) | WorldItem::Type { .. } => None,
                 WorldItem::Interface { id, .. } => Some(*id),
+            };
+            let implements = resolve.implements_value(key, item);
+            // Note that `external_id` is only tracked for interface imports
+            // here. World-level functions and types all share the `None` entry
+            // in `import_map` but each item can have its own `external-id`
+            // which is emitted on a per-item basis instead.
+            let external_id = match item {
+                WorldItem::Function(_) | WorldItem::Type { .. } => None,
+                WorldItem::Interface { .. } => resolve.external_id_value(key, item),
             };
             let interface = import_map
                 .entry(import_map_key)
                 .or_insert_with(|| ImportedInterface {
                     interface: interface_id,
                     lowerings: Default::default(),
+                    implements: implements.clone(),
+                    external_id: external_id.clone(),
                 });
             assert_eq!(interface.interface, interface_id);
+            assert_eq!(interface.implements, implements);
+            assert_eq!(interface.external_id, external_id);
             match item {
                 WorldItem::Function(func) => {
                     interface.add_func(required, resolve, func);
                 }
-                WorldItem::Type(ty) => {
-                    interface.add_type(required, resolve, *ty);
+                WorldItem::Type { id, .. } => {
+                    interface.add_type(required, resolve, *id);
                 }
                 WorldItem::Interface { id, .. } => {
                     for (_name, ty) in resolve.interfaces[*id].types.iter() {
@@ -316,7 +332,7 @@ impl<'a> ComponentWorld<'a> {
             log::trace!("add live world export `{}`", resolve.name_world_key(name));
             let id = match item {
                 WorldItem::Interface { id, .. } => id,
-                WorldItem::Function(_) | WorldItem::Type(_) => {
+                WorldItem::Function(_) | WorldItem::Type { .. } => {
                     live.add_world_item(resolve, item);
                     continue;
                 }
@@ -350,31 +366,94 @@ impl<'a> ComponentWorld<'a> {
 
     fn add_live_imports(&self, world: WorldId, imports: &ImportMap, live: &mut LiveTypes) {
         let resolve = &self.encoder.metadata.resolve;
-        for (name, item) in resolve.worlds[world].imports.iter() {
-            let name = resolve.name_world_key(name);
-            match item {
-                WorldItem::Function(func) => {
-                    if !imports.uses_toplevel_func(name.as_str()) {
-                        continue;
-                    }
-                    log::trace!("add live function import `{name}`");
-                    live.add_func(resolve, func);
+        let world = &resolve.worlds[world];
+
+        // FIXME: ideally liveness information here would be plumbed through to
+        // encoding but that's not done at this time. Only liveness for each
+        // interface is plumbed so top-level world types are unconditionally
+        // encoded and therefore unconditionally live here. Once encoding is
+        // based on conditionally-live things then this should be removed.
+        for (_, item) in world.imports.iter() {
+            if let WorldItem::Type { id, .. } = item {
+                live.add_type_id(resolve, *id);
+            }
+        }
+
+        for (_, _, import) in imports.imports() {
+            match import {
+                // WIT-level function imports need the associated WIT definition.
+                Import::WorldFunc(key, _, _) => {
+                    live.add_world_item(resolve, &world.imports[key]);
                 }
-                WorldItem::Interface { id, .. } => {
-                    log::trace!("add live interface import `{name}`");
-                    for (name, func) in resolve.interfaces[*id].functions.iter() {
-                        if imports.uses_interface_func(*id, name.as_str()) {
-                            log::trace!("add live func `{name}`");
-                            live.add_func(resolve, func);
-                        }
-                    }
-                    for (_name, ty) in resolve.interfaces[*id].types.iter() {
-                        if imports.uses_imported_resource_drop(*ty) {
-                            live.add_type_id(resolve, *ty);
-                        }
+                Import::InterfaceFunc(_, id, name, _) => {
+                    live.add_func(resolve, &resolve.interfaces[*id].functions[name]);
+                }
+
+                // Resource-related intrinsics will need the resource.
+                Import::ImportedResourceDrop(.., ty)
+                | Import::ExportedResourceDrop(_, ty)
+                | Import::ExportedResourceNew(_, ty)
+                | Import::ExportedResourceRep(_, ty) => live.add_type_id(resolve, *ty),
+
+                // Future/Stream related intrinsics need to refer to the type
+                // that the intrinsic is operating on.
+                Import::StreamNew(info)
+                | Import::StreamRead { info, async_: _ }
+                | Import::StreamWrite { info, async_: _ }
+                | Import::StreamCancelRead { info, async_: _ }
+                | Import::StreamCancelWrite { info, async_: _ }
+                | Import::StreamDropReadable(info)
+                | Import::StreamDropWritable(info)
+                | Import::FutureNew(info)
+                | Import::FutureRead { info, async_: _ }
+                | Import::FutureWrite { info, async_: _ }
+                | Import::FutureCancelRead { info, async_: _ }
+                | Import::FutureCancelWrite { info, async_: _ }
+                | Import::FutureDropReadable(info)
+                | Import::FutureDropWritable(info) => {
+                    if let PayloadType::Type { id, .. } = info.ty {
+                        live.add_type_id(resolve, id);
                     }
                 }
-                WorldItem::Type(id) => live.add_type_id(resolve, *id),
+
+                // The `task.return` intrinsic needs to be able to refer to the
+                // type that is being returned.
+                Import::ExportedTaskReturn(.., func) => {
+                    if let Some(ty) = func.result {
+                        live.add_type(resolve, &ty);
+                    }
+                }
+
+                // Intrinsics that don't need to refer to WIT types can be
+                // skipped here.
+                Import::AdapterExport { .. }
+                | Import::MainModuleMemory
+                | Import::MainModuleExport { .. }
+                | Import::Item(_)
+                | Import::ContextGet { .. }
+                | Import::ContextSet { .. }
+                | Import::BackpressureInc
+                | Import::BackpressureDec
+                | Import::WaitableSetNew
+                | Import::WaitableSetWait { .. }
+                | Import::WaitableSetPoll { .. }
+                | Import::WaitableSetDrop
+                | Import::WaitableJoin
+                | Import::SubtaskDrop
+                | Import::SubtaskCancel { .. }
+                | Import::ErrorContextNew { .. }
+                | Import::ErrorContextDebugMessage { .. }
+                | Import::ErrorContextDrop
+                | Import::ExportedTaskCancel
+                | Import::ThreadIndex
+                | Import::ThreadNewIndirect { .. }
+                | Import::ThreadResumeLater
+                | Import::ThreadSuspend { .. }
+                | Import::ThreadYield { .. }
+                | Import::ThreadSuspendThenResume { .. }
+                | Import::ThreadYieldThenResume { .. }
+                | Import::ThreadSuspendThenPromote { .. }
+                | Import::ThreadYieldThenPromote { .. } => {}
             }
         }
     }
@@ -384,18 +463,19 @@ impl<'a> ComponentWorld<'a> {
         let world = self.encoder.metadata.world;
 
         let exports = &resolve.worlds[world].exports;
-        for (_name, item) in exports.iter() {
+        for (_key, item) in exports.iter() {
             let id = match item {
                 WorldItem::Function(_) => continue,
                 WorldItem::Interface { id, .. } => *id,
-                WorldItem::Type(_) => unreachable!(),
+                WorldItem::Type { .. } => unreachable!(),
             };
             let mut set = HashSet::new();
 
             for other in resolve.interface_direct_deps(id) {
+                let key = WorldKey::Interface(other);
                 // If this dependency is not exported, then it'll show up
                 // through an import, so we're not interested in it.
-                if !exports.contains_key(&WorldKey::Interface(other)) {
+                if !exports.contains_key(&key) {
                     continue;
                 }
 

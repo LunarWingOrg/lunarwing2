@@ -46,23 +46,205 @@
 
 use crate::binemit::{Addend, CodeInfo, CodeOffset, Reloc};
 use crate::ir::{
-    self, DynamicStackSlot, RelSourceLoc, StackSlot, Type, function::FunctionParameters,
+    self, DynamicStackSlot, Endianness, RelSourceLoc, StackSlot, TrapCode, Type,
+    function::FunctionParameters,
 };
 use crate::isa::FunctionAlignment;
 use crate::result::CodegenResult;
 use crate::settings;
-use crate::settings::Flags;
 use crate::value_label::ValueLabelsRanges;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use core::fmt::Debug;
+use core::num::NonZeroU8;
 use cranelift_control::ControlPlane;
 use cranelift_entity::PrimaryMap;
 use regalloc2::VReg;
 use smallvec::{SmallVec, smallvec};
-use std::string::String;
 
 #[cfg(feature = "enable-serde")]
 use serde_derive::{Deserialize, Serialize};
+
+/// Guaranteed to use "natural alignment" for the given type.
+const BIT_ALIGNED: u16 = 1 << 0;
+
+/// A load that reads data in memory that does not change for the
+/// duration of the function's execution.
+const BIT_READONLY: u16 = 1 << 1;
+
+/// Load multi-byte values from memory in a little-endian format.
+const BIT_LITTLE_ENDIAN: u16 = 1 << 2;
+
+/// Load multi-byte values from memory in a big-endian format.
+const BIT_BIG_ENDIAN: u16 = 1 << 3;
+
+/// Trap code, if any, for this memory operation.
+const MASK_TRAP_CODE: u16 = ((1 << TRAP_CODE_BITS) - 1) << TRAP_CODE_OFFSET;
+const TRAP_CODE_BITS: u16 = 8;
+const TRAP_CODE_OFFSET: u16 = 7;
+
+/// Whether this memory operation may be freely moved by the optimizer.
+const BIT_CAN_MOVE: u16 = 1 << 15;
+
+/// Backend memory-operation flags.
+///
+/// These are the bit-packed flags that backends operate on directly.
+///
+/// Unlike [`ir::MemFlagsData`], this does not carry alias-region metadata.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
+pub struct MachMemFlags {
+    // Bit layout:
+    //
+    // - Bit 0: aligned
+    // - Bit 1: readonly
+    // - Bit 2: little-endian
+    // - Bit 3: big-endian
+    // - Bits 4..6: unused
+    // - Bits 7..14: trap code
+    // - Bit 15: can_move
+    bits: u16,
+}
+
+impl MachMemFlags {
+    /// Create a new empty set of flags.
+    pub const fn new() -> Self {
+        Self { bits: 0 }.with_trap_code(Some(TrapCode::HEAP_OUT_OF_BOUNDS))
+    }
+
+    /// Create a set of flags representing an access from a "trusted" address.
+    pub const fn trusted() -> Self {
+        Self::new().with_notrap().with_aligned()
+    }
+
+    const fn read_bit(self, bit: u16) -> bool {
+        self.bits & bit != 0
+    }
+
+    const fn with_bit(mut self, bit: u16) -> Self {
+        self.bits |= bit;
+        self
+    }
+
+    /// Return endianness of the memory access.
+    pub const fn endianness(self, native_endianness: Endianness) -> Endianness {
+        if self.read_bit(BIT_LITTLE_ENDIAN) {
+            Endianness::Little
+        } else if self.read_bit(BIT_BIG_ENDIAN) {
+            Endianness::Big
+        } else {
+            native_endianness
+        }
+    }
+
+    /// Return endianness of the memory access, if explicitly specified.
+    pub const fn explicit_endianness(self) -> Option<Endianness> {
+        if self.read_bit(BIT_LITTLE_ENDIAN) {
+            Some(Endianness::Little)
+        } else if self.read_bit(BIT_BIG_ENDIAN) {
+            Some(Endianness::Big)
+        } else {
+            None
+        }
+    }
+
+    /// Set endianness of the memory access, returning new flags.
+    pub const fn with_endianness(self, endianness: Endianness) -> Self {
+        let res = match endianness {
+            Endianness::Little => self.with_bit(BIT_LITTLE_ENDIAN),
+            Endianness::Big => self.with_bit(BIT_BIG_ENDIAN),
+        };
+        assert!(!(res.read_bit(BIT_LITTLE_ENDIAN) && res.read_bit(BIT_BIG_ENDIAN)));
+        res
+    }
+
+    /// Test if this memory access cannot trap.
+    pub const fn notrap(self) -> bool {
+        self.trap_code().is_none()
+    }
+
+    /// Set these flags to indicate this access does not trap.
+    pub const fn with_notrap(self) -> Self {
+        self.with_trap_code(None)
+    }
+
+    /// Test if the `can_move` flag is set.
+    pub const fn can_move(self) -> bool {
+        self.read_bit(BIT_CAN_MOVE)
+    }
+
+    /// Set the `can_move` flag, returning new flags.
+    pub const fn with_can_move(self) -> Self {
+        self.with_bit(BIT_CAN_MOVE)
+    }
+
+    /// Test if the `aligned` flag is set.
+    pub const fn aligned(self) -> bool {
+        self.read_bit(BIT_ALIGNED)
+    }
+
+    /// Set the `aligned` flag, returning new flags.
+    pub const fn with_aligned(self) -> Self {
+        self.with_bit(BIT_ALIGNED)
+    }
+
+    /// Test if the `readonly` flag is set.
+    pub const fn readonly(self) -> bool {
+        self.read_bit(BIT_READONLY)
+    }
+
+    /// Set the `readonly` flag, returning new flags.
+    pub const fn with_readonly(self) -> Self {
+        self.with_bit(BIT_READONLY)
+    }
+
+    /// Get the trap code to report if this memory access traps.
+    pub const fn trap_code(self) -> Option<TrapCode> {
+        let byte = ((self.bits & MASK_TRAP_CODE) >> TRAP_CODE_OFFSET) as u8;
+        match NonZeroU8::new(byte) {
+            Some(code) => Some(TrapCode::from_raw(code)),
+            None => None,
+        }
+    }
+
+    /// Configures these flags with the specified trap code `code`.
+    pub const fn with_trap_code(mut self, code: Option<TrapCode>) -> Self {
+        let bits = match code {
+            Some(code) => code.as_raw().get() as u16,
+            None => 0,
+        };
+        self.bits &= !MASK_TRAP_CODE;
+        self.bits |= bits << TRAP_CODE_OFFSET;
+        self
+    }
+}
+
+impl fmt::Display for MachMemFlags {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.trap_code() {
+            None => write!(f, " notrap")?,
+            Some(TrapCode::HEAP_OUT_OF_BOUNDS) => {}
+            Some(t) => write!(f, " {t}")?,
+        }
+        if self.aligned() {
+            write!(f, " aligned")?;
+        }
+        if self.readonly() {
+            write!(f, " readonly")?;
+        }
+        if self.can_move() {
+            write!(f, " can_move")?;
+        }
+        if self.read_bit(BIT_BIG_ENDIAN) {
+            write!(f, " big")?;
+        }
+        if self.read_bit(BIT_LITTLE_ENDIAN) {
+            write!(f, " little")?;
+        }
+        Ok(())
+    }
+}
 
 #[macro_use]
 pub mod isle;
@@ -84,7 +266,6 @@ pub use helpers::*;
 pub mod valueregs;
 pub use reg::*;
 pub use valueregs::*;
-pub mod pcc;
 pub mod reg;
 
 /// A machine instruction.
@@ -108,6 +289,14 @@ pub trait MachInst: Clone + Debug {
 
     /// Is this an "args" pseudoinst?
     fn is_args(&self) -> bool;
+
+    /// Classify the type of call instruction this is.
+    ///
+    /// This enables more granular function type analysis and optimization.
+    /// Returns `CallType::None` for non-call instructions, `CallType::Regular`
+    /// for normal calls that return to the caller, and `CallType::TailCall`
+    /// for tail calls that don't return to the caller.
+    fn call_type(&self) -> CallType;
 
     /// Should this instruction's clobber-list be included in the
     /// clobber-set?
@@ -169,6 +358,10 @@ pub trait MachInst: Clone + Debug {
     /// the instruction must have a nonzero size if preferred_size is nonzero.
     fn gen_nop(preferred_size: usize) -> Self;
 
+    /// The various kinds of NOP, with size, sorted in ascending-size
+    /// order.
+    fn gen_nop_units() -> Vec<Vec<u8>>;
+
     /// Align a basic block offset (from start of function).  By default, no
     /// alignment occurs.
     fn align_basic_block(offset: CodeOffset) -> CodeOffset {
@@ -178,9 +371,18 @@ pub trait MachInst: Clone + Debug {
     /// What is the worst-case instruction size emitted by this instruction type?
     fn worst_case_size() -> CodeOffset;
 
-    /// What is the register class used for reference types (GC-observable pointers)? Can
-    /// be dependent on compilation flags.
-    fn ref_type_regclass(_flags: &Flags) -> RegClass;
+    /// Worst-case growth, in bytes, that emitting a single `MachInst`
+    /// instruction may add to the `MachBuffer`'s pending-island state
+    /// (constants, deferred traps, and worst-case veneers for new
+    /// fixups).
+    ///
+    /// `MachBuffer` treats one instruction emission as the atomic
+    /// "commit unit" and uses `worst_case_size() +
+    /// worst_case_island_growth()` as the per-instruction lookahead
+    /// bound when deciding whether to flush an island. Backends whose
+    /// label-use kinds always have wide enough range that islands are
+    /// never required may leave this at zero.
+    fn worst_case_island_growth() -> CodeOffset;
 
     /// Is this a safepoint?
     fn is_safepoint(&self) -> bool;
@@ -265,6 +467,55 @@ pub trait MachInstLabelUse: Clone + Copy + Debug + Eq {
     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self>;
 }
 
+/// Classification of call instruction types for granular analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallType {
+    /// Not a call instruction.
+    None,
+    /// Regular call that returns to the caller.
+    Regular,
+    /// Tail call that doesn't return to the caller.
+    TailCall,
+}
+
+/// Function classification based on call patterns.
+///
+/// This enum classifies functions based on their calling behavior to enable
+/// targeted optimizations. Functions are categorized as:
+/// - `None`: No calls at all (can use simplified calling conventions)
+/// - `TailOnly`: Only tail calls (may skip frame setup in some cases)
+/// - `Regular`: Has regular calls (requires full calling convention support)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FunctionCalls {
+    /// Function makes no calls at all.
+    #[default]
+    None,
+    /// Function only makes tail calls (no regular calls).
+    TailOnly,
+    /// Function makes at least one regular call (may also have tail calls).
+    Regular,
+}
+
+impl FunctionCalls {
+    /// Update the function classification based on a new call instruction.
+    ///
+    /// This method implements the merge logic for accumulating call patterns:
+    /// - Any regular call makes the function Regular
+    /// - Tail calls upgrade None to TailOnly
+    /// - Regular always stays Regular
+    pub fn update(&mut self, call_type: CallType) {
+        *self = match (*self, call_type) {
+            // No call instruction - state unchanged
+            (current, CallType::None) => current,
+            // Regular call always results in Regular classification
+            (_, CallType::Regular) => FunctionCalls::Regular,
+            // Tail call: None becomes TailOnly, others unchanged
+            (FunctionCalls::None, CallType::TailCall) => FunctionCalls::TailOnly,
+            (current, CallType::TailCall) => current,
+        };
+    }
+}
+
 /// Describes a block terminator (not call) in the VCode.
 ///
 /// Actual targets are not included: the single-source-of-truth for
@@ -332,16 +583,10 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
 pub struct CompiledCodeBase<T: CompilePhase> {
     /// Machine code.
     pub buffer: MachBufferFinalized<T>,
-    /// Size of stack frame, in bytes.
-    pub frame_size: u32,
     /// Disassembly, if requested.
     pub vcode: Option<String>,
     /// Debug info: value labels to registers/stackslots at code offsets.
     pub value_labels_ranges: ValueLabelsRanges,
-    /// Debug info: stackslots to stack pointer offsets.
-    pub sized_stackslot_offsets: PrimaryMap<StackSlot, u32>,
-    /// Debug info: stackslots to stack pointer offsets.
-    pub dynamic_stackslot_offsets: PrimaryMap<DynamicStackSlot, u32>,
     /// Basic-block layout info: block start offsets.
     ///
     /// This info is generated only if the `machine_code_cfg_info`
@@ -361,11 +606,8 @@ impl CompiledCodeStencil {
     pub fn apply_params(self, params: &FunctionParameters) -> CompiledCode {
         CompiledCode {
             buffer: self.buffer.apply_base_srcloc(params.base_srcloc()),
-            frame_size: self.frame_size,
             vcode: self.vcode,
             value_labels_ranges: self.value_labels_ranges,
-            sized_stackslot_offsets: self.sized_stackslot_offsets,
-            dynamic_stackslot_offsets: self.dynamic_stackslot_offsets,
             bb_starts: self.bb_starts,
             bb_edges: self.bb_edges,
         }
@@ -392,12 +634,13 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
         params: Option<&crate::ir::function::FunctionParameters>,
         cs: &capstone::Capstone,
     ) -> Result<String, anyhow::Error> {
-        use std::fmt::Write;
+        use core::fmt::Write;
 
         let mut buf = String::new();
 
         let relocs = self.buffer.relocs();
         let traps = self.buffer.traps();
+        let mut patchables = self.buffer.patchable_call_sites().peekable();
 
         // Normalize the block starts to include an initial block of offset 0.
         let mut block_starts = Vec::new();
@@ -447,6 +690,17 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
                     write!(buf, " ; trap: {}", trap.code)?;
                 }
 
+                if let Some(patchable) = patchables.peek()
+                    && patchable.ret_addr == end as u32
+                {
+                    write!(
+                        buf,
+                        " ; patchable call: NOP out last {} bytes",
+                        patchable.len
+                    )?;
+                    patchables.next();
+                }
+
                 writeln!(buf)?;
             }
         }
@@ -454,7 +708,7 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
         return Ok(buf);
 
         fn map_caperr(err: capstone::Error) -> anyhow::Error {
-            anyhow::format_err!("{}", err)
+            anyhow::format_err!("{err}")
         }
     }
 }

@@ -1,13 +1,12 @@
 //! A `Compilation` contains the compiled function bodies for a WebAssembly
 //! module.
 
+use crate::error::Result;
 use crate::prelude::*;
 use crate::{
-    BuiltinFunctionIndex, DefinedFuncIndex, FlagValue, FuncIndex, FunctionLoc, ObjectKind,
-    PrimaryMap, StaticModuleIndex, TripleExt, WasmError, WasmFuncType,
+    DefinedFuncIndex, FlagValue, FuncKey, FunctionLoc, ObjectKind, PrimaryMap, StaticModuleIndex,
+    TripleExt, Tunables, WasmError, obj,
 };
-use crate::{Tunables, obj};
-use anyhow::Result;
 use object::write::{Object, SymbolId};
 use object::{Architecture, BinaryFormat, FileFlags};
 use std::any::Any;
@@ -17,6 +16,7 @@ use std::path;
 use std::sync::Arc;
 
 mod address_map;
+mod frame_table;
 mod module_artifacts;
 mod module_environ;
 mod module_types;
@@ -24,6 +24,7 @@ mod stack_maps;
 mod trap_encoding;
 
 pub use self::address_map::*;
+pub use self::frame_table::*;
 pub use self::module_artifacts::*;
 pub use self::module_environ::*;
 pub use self::module_types::*;
@@ -70,19 +71,6 @@ impl core::error::Error for CompileError {
     }
 }
 
-/// What relocations can be applied against.
-///
-/// Each wasm function may refer to various other `RelocationTarget` entries.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RelocationTarget {
-    /// This is a reference to another defined wasm function in the same module.
-    Wasm(FuncIndex),
-    /// This is a reference to a trampoline for a builtin function.
-    Builtin(BuiltinFunctionIndex),
-    /// A pulley->host call from the interpreter.
-    PulleyHostcall(u32),
-}
-
 /// Implementation of an incremental compilation's key/value cache store.
 ///
 /// In theory, this could just be Cranelift's `CacheKvStore` trait, but it is not as we want to
@@ -109,7 +97,7 @@ pub trait CompilerBuilder: Send + Sync + fmt::Debug {
 
     /// Enables clif output in the directory specified.
     fn clif_dir(&mut self, _path: &path::Path) -> Result<()> {
-        anyhow::bail!("clif output not supported");
+        bail!("clif output not supported");
     }
 
     /// Returns the currently configured target triple that compilation will
@@ -141,6 +129,9 @@ pub trait CompilerBuilder: Send + Sync + fmt::Debug {
 
     /// Set the tunables for this compiler.
     fn set_tunables(&mut self, tunables: Tunables) -> Result<()>;
+
+    /// Get the tunables used by this compiler.
+    fn tunables(&self) -> Option<&Tunables>;
 
     /// Builds a new [`Compiler`] object from this configuration.
     fn build(&self) -> Result<Box<dyn Compiler>>;
@@ -191,7 +182,7 @@ pub struct CompiledFunctionBody {
 ///
 /// The diagram below depicts typical usage of this trait:
 ///
-/// ```ignore
+/// ```text
 ///                     +------+
 ///                     | Wasm |
 ///                     +------+
@@ -259,7 +250,7 @@ pub trait Compiler: Send + Sync {
     fn compile_function(
         &self,
         translation: &ModuleTranslation<'_>,
-        index: DefinedFuncIndex,
+        key: FuncKey,
         data: FunctionBodyData<'_>,
         types: &ModuleTypesBuilder,
         symbol: &str,
@@ -270,37 +261,11 @@ pub trait Compiler: Send + Sync {
     ///
     /// The trampoline should save the necessary state to record the
     /// host-to-Wasm transition (e.g. registers used for fast stack walking).
-    fn compile_array_to_wasm_trampoline(
+    fn compile_trampoline(
         &self,
-        translation: &ModuleTranslation<'_>,
+        translation: Option<&ModuleTranslation<'_>>,
+        key: FuncKey,
         types: &ModuleTypesBuilder,
-        index: DefinedFuncIndex,
-        symbol: &str,
-    ) -> Result<CompiledFunctionBody, CompileError>;
-
-    /// Compile a trampoline for a Wasm caller calling a array callee with the
-    /// given signature.
-    ///
-    /// The trampoline should save the necessary state to record the
-    /// Wasm-to-host transition (e.g. registers used for fast stack walking).
-    fn compile_wasm_to_array_trampoline(
-        &self,
-        wasm_func_ty: &WasmFuncType,
-        symbol: &str,
-    ) -> Result<CompiledFunctionBody, CompileError>;
-
-    /// Creates a trampoline that can be used to call Wasmtime's implementation
-    /// of the builtin function specified by `index`.
-    ///
-    /// The trampoline created can technically have any ABI but currently has
-    /// the native ABI. This will then perform all the necessary duties of an
-    /// exit trampoline from wasm and then perform the actual dispatch to the
-    /// builtin function. Builtin functions in Wasmtime are stored in an array
-    /// in all `VMContext` pointers, so the call to the host is an indirect
-    /// call.
-    fn compile_wasm_to_builtin(
-        &self,
-        index: BuiltinFunctionIndex,
         symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError>;
 
@@ -309,7 +274,7 @@ pub trait Compiler: Send + Sync {
     fn compiled_function_relocation_targets<'a>(
         &'a self,
         func: &'a dyn Any,
-    ) -> Box<dyn Iterator<Item = RelocationTarget> + 'a>;
+    ) -> Box<dyn Iterator<Item = FuncKey> + 'a>;
 
     /// Appends a list of compiled functions to an in-memory object.
     ///
@@ -341,9 +306,9 @@ pub trait Compiler: Send + Sync {
     fn append_code(
         &self,
         obj: &mut Object<'static>,
-        funcs: &[(String, Box<dyn Any + Send + Sync>)],
-        resolve_reloc: &dyn Fn(usize, RelocationTarget) -> usize,
-    ) -> Result<Vec<(SymbolId, FunctionLoc)>>;
+        funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
+    ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>>;
 
     /// Creates a new `Object` file which is used to build the results of a
     /// compilation into.
@@ -372,7 +337,7 @@ pub trait Compiler: Send + Sync {
             Pulley32 | Pulley32be => (Architecture::Riscv64, obj::EF_WASMTIME_PULLEY32),
             Pulley64 | Pulley64be => (Architecture::Riscv64, obj::EF_WASMTIME_PULLEY64),
             architecture => {
-                anyhow::bail!("target architecture {:?} is unsupported", architecture,);
+                bail!("target architecture {architecture:?} is unsupported");
             }
         };
         let mut obj = Object::new(
@@ -418,6 +383,10 @@ pub trait Compiler: Send + Sync {
                 | OperatingSystem::TvOS(_),
                 Architecture::Aarch64(..),
             ) => 0x4000,
+            // According to
+            // https://devblogs.microsoft.com/oldnewthing/20210510-00/?p=105200
+            // it seems like windows always use a 4k page size.
+            (OperatingSystem::Windows, Architecture::Aarch64(..)) => 0x1000,
             // 64 KB is the maximal page size (i.e. memory translation granule size)
             // supported by the architecture and is used on some platforms.
             (_, Architecture::Aarch64(..)) => 0x10000,
@@ -452,7 +421,7 @@ pub trait Compiler: Send + Sync {
         get_func: &'a dyn Fn(
             StaticModuleIndex,
             DefinedFuncIndex,
-        ) -> (SymbolId, &'a (dyn Any + Send + Sync)),
+        ) -> (Option<SymbolId>, &'a (dyn Any + Send + Sync)),
         dwarf_package_bytes: Option<&'a [u8]>,
         tunables: &'a Tunables,
     ) -> Result<()>;
@@ -469,7 +438,7 @@ pub trait Compiler: Send + Sync {
 /// An inlining compiler.
 pub trait InliningCompiler: Sync + Send {
     /// Enumerate the function calls that the given `func` makes.
-    fn calls(&self, func: &CompiledFunctionBody, calls: &mut IndexSet<FuncIndex>) -> Result<()>;
+    fn calls(&self, func: &CompiledFunctionBody, calls: &mut IndexSet<FuncKey>) -> Result<()>;
 
     /// Get the abstract size of the given function, for the purposes of
     /// inlining heuristics.
@@ -483,7 +452,7 @@ pub trait InliningCompiler: Sync + Send {
     fn inline<'a>(
         &self,
         func: &mut CompiledFunctionBody,
-        get_callee: &'a mut dyn FnMut(FuncIndex) -> Option<&'a CompiledFunctionBody>,
+        get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
     ) -> Result<()>;
 
     /// Finish compiling the given function.

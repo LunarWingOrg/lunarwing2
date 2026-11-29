@@ -3,6 +3,8 @@ use std::fs::File;
 use std::io;
 use std::sync::Arc;
 
+pub use crate::runtime::vm::pagemap_disabled::{PageMap, reset_with_pagemap};
+
 pub unsafe fn expose_existing_mapping(ptr: *mut u8, len: usize) -> io::Result<()> {
     unsafe {
         std::ptr::write_bytes(ptr, 0u8, len);
@@ -32,9 +34,17 @@ pub unsafe fn commit_pages(ptr: *mut u8, len: usize) -> io::Result<()> {
     Ok(())
 }
 
-pub unsafe fn decommit_pages(ptr: *mut u8, len: usize) -> io::Result<()> {
-    unsafe {
-        std::ptr::write_bytes(ptr, 0, len);
+#[allow(non_camel_case_types)] // matching C conventions
+pub struct iovec {
+    pub iov_base: *mut u8,
+    pub iov_len: usize,
+}
+
+pub unsafe fn decommit_pages(iov: &[iovec]) -> io::Result<()> {
+    for iov in iov {
+        unsafe {
+            std::ptr::write_bytes(iov.iov_base, 0, iov.iov_len);
+        }
     }
     Ok(())
 }

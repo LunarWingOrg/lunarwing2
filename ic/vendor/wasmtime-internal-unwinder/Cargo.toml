@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.86.0"
+rust-version = "1.95.0"
 name = "wasmtime-internal-unwinder"
-version = "36.0.23"
+version = "48.0.10"
 authors = ["The Wasmtime Project Developers"]
 build = "build.rs"
 autolib = false
@@ -41,40 +41,35 @@ default = []
 name = "wasmtime_internal_unwinder"
 path = "src/lib.rs"
 
-[dependencies.anyhow]
-version = "1.0.93"
-default-features = false
-
-[dependencies.cfg-if]
-version = "1.0"
-
 [dependencies.cranelift-codegen]
-version = "0.123.23"
-features = [
-    "std",
-    "unwind",
-]
+version = "0.135.10"
+features = ["unwind"]
 optional = true
 default-features = false
 
 [dependencies.log]
-version = "0.4.27"
+version = "0.4.28"
 default-features = false
 
 [dependencies.object]
-version = "0.37.0"
+version = "0.39.0"
 features = [
     "read_core",
     "elf",
 ]
 default-features = false
 
+[dependencies.wasmtime-environ]
+version = "=48.0.10"
+
 [lints.clippy]
 allow_attributes_without_reason = "warn"
 clone_on_copy = "warn"
+extra_unused_type_parameters = "warn"
 from_over_into = "warn"
 manual_strip = "warn"
 map_clone = "warn"
+multiple_bound_locations = "warn"
 redundant_field_names = "warn"
 uninlined_format_args = "warn"
 unnecessary_cast = "warn"
@@ -90,10 +85,10 @@ priority = -1
 [lints.rust]
 trivial_numeric_casts = "warn"
 unstable_features = "warn"
-unused-lifetimes = "warn"
-unused-macro-rules = "warn"
 unused_extern_crates = "warn"
 unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
@@ -102,4 +97,7 @@ check-cfg = [
     "cfg(pulley_tail_calls)",
     "cfg(pulley_assume_llvm_makes_tail_calls)",
     "cfg(pulley_disable_interp_simd)",
+    "cfg(arc_try_new)",
+    "cfg(fuzzing)",
+    "cfg(gc_zeal)",
 ]

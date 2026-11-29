@@ -7,7 +7,7 @@ use wasmtime::component::ResourceTable;
 /// This crate's WASI Host implementations depend on the contents of
 /// [`WasiCtx`]. The `T` type [`Store<T>`][`Store`] is defined in each
 /// embedding of Wasmtime. These implementations are connected to the
-/// [`Linker<T>`][`Linker`] by [`add_to_linker`](crate::p2::add_to_linker)
+/// [`Linker<T>`][`Linker`] by [`add_to_linker_async`](crate::p2::add_to_linker_async)
 /// functions.
 ///
 /// # Example
@@ -39,7 +39,7 @@ pub trait WasiView: Send {
     fn ctx(&mut self) -> WasiCtxView<'_>;
 }
 
-/// Structure returned from [`WasiView::ctx`] which provides accesss to WASI
+/// Structure returned from [`WasiView::ctx`] which provides access to WASI
 /// state for host functions to be implemented with.
 pub struct WasiCtxView<'a> {
     /// The [`WasiCtx`], or configuration, of the guest.
@@ -48,19 +48,33 @@ pub struct WasiCtxView<'a> {
     pub table: &'a mut ResourceTable,
 }
 
-impl<T: WasiView> crate::sockets::WasiSocketsView for T {
-    fn sockets(&mut self) -> crate::sockets::WasiSocketsCtxView<'_> {
+impl<T: WasiView> crate::cli::WasiCliView for T {
+    fn cli(&mut self) -> crate::cli::WasiCliCtxView<'_> {
         let WasiCtxView { ctx, table } = self.ctx();
-        crate::sockets::WasiSocketsCtxView {
-            ctx: &mut ctx.sockets,
+        crate::cli::WasiCliCtxView {
+            ctx: &mut ctx.cli,
             table,
         }
     }
 }
 
 impl<T: WasiView> crate::clocks::WasiClocksView for T {
-    fn clocks(&mut self) -> &mut crate::clocks::WasiClocksCtx {
-        &mut self.ctx().ctx.clocks
+    fn clocks(&mut self) -> crate::clocks::WasiClocksCtxView<'_> {
+        let WasiCtxView { ctx, table } = self.ctx();
+        crate::clocks::WasiClocksCtxView {
+            ctx: &mut ctx.clocks,
+            table,
+        }
+    }
+}
+
+impl<T: WasiView> crate::filesystem::WasiFilesystemView for T {
+    fn filesystem(&mut self) -> crate::filesystem::WasiFilesystemCtxView<'_> {
+        let WasiCtxView { ctx, table } = self.ctx();
+        crate::filesystem::WasiFilesystemCtxView {
+            ctx: &mut ctx.filesystem,
+            table,
+        }
     }
 }
 
@@ -70,12 +84,11 @@ impl<T: WasiView> crate::random::WasiRandomView for T {
     }
 }
 
-#[cfg(feature = "p3")]
-impl<T: WasiView> crate::p3::cli::WasiCliView for T {
-    fn cli(&mut self) -> crate::p3::cli::WasiCliCtxView<'_> {
+impl<T: WasiView> crate::sockets::WasiSocketsView for T {
+    fn sockets(&mut self) -> crate::sockets::WasiSocketsCtxView<'_> {
         let WasiCtxView { ctx, table } = self.ctx();
-        crate::p3::cli::WasiCliCtxView {
-            ctx: &mut ctx.cli,
+        crate::sockets::WasiSocketsCtxView {
+            ctx: &mut ctx.sockets,
             table,
         }
     }

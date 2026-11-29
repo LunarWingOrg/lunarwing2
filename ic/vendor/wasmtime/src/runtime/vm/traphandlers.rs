@@ -1,6 +1,11 @@
 //! WebAssembly trap handling, which is built on top of the lower-level
 //! signalhandling mechanisms.
 
+#![cfg_attr(
+    all(not(has_native_signals), not(feature = "pulley")),
+    expect(unused, reason = "easier to not #[cfg] methods and all related types")
+)]
+
 mod backtrace;
 
 #[cfg(feature = "coredump")]
@@ -15,16 +20,21 @@ mod signals;
 #[cfg(all(has_native_signals))]
 pub use self::signals::*;
 
+#[cfg(feature = "gc")]
+use crate::ThrownException;
 use crate::runtime::module::lookup_code;
 use crate::runtime::store::{ExecutorRef, StoreOpaque};
 use crate::runtime::vm::sys::traphandlers;
-use crate::runtime::vm::{InterpreterRef, VMContext, VMStoreContext, f32x4, f64x2, i8x16};
+use crate::runtime::vm::{InterpreterRef, VMContext, VMStore, VMStoreContext, f32x4, f64x2, i8x16};
 use crate::{EntryStoreContext, prelude::*};
 use crate::{StoreContextMut, WasmBacktrace};
 use core::cell::Cell;
 use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
+use wasmtime_unwinder::Handler;
 
+#[cfg(feature = "debug")]
+pub(crate) use self::backtrace::Activation;
 pub use self::backtrace::Backtrace;
 #[cfg(feature = "gc")]
 pub use wasmtime_unwinder::Frame;
@@ -46,52 +56,55 @@ pub(crate) enum TrapTest {
     /// Not a wasm trap, need to delegate to whatever process handler is next.
     NotWasm,
     /// This trap was handled by the embedder via custom embedding APIs.
-    #[cfg(has_host_compiler_backend)]
-    #[cfg_attr(miri, expect(dead_code, reason = "using #[cfg] too unergonomic"))]
+    #[cfg(all(has_native_signals, not(miri)))]
     HandledByEmbedder,
     /// This is a wasm trap, it needs to be handled.
-    #[cfg_attr(miri, expect(dead_code, reason = "using #[cfg] too unergonomic"))]
-    Trap {
-        /// How to longjmp back to the original wasm frame.
-        #[cfg(has_host_compiler_backend)]
-        jmp_buf: *const u8,
-    },
+    Trap(Handler),
 }
 
 fn lazy_per_thread_init() {
     traphandlers::lazy_per_thread_init();
 }
 
-/// Raises a preexisting trap and unwinds.
+/// Raises a preexisting trap or exception and unwinds.
 ///
-/// This function will execute the `longjmp` to make its way back to the
-/// original `setjmp` performed when wasm was entered. This is currently
-/// only called from the `raise` builtin of Wasmtime. This builtin is only used
-/// when the host returns back to wasm and indicates that a trap should be
-/// raised. In this situation the host has already stored trap information
-/// within the `CallThreadState` and this is the low-level operation to actually
-/// perform an unwind.
+/// If the preexisting state has registered a trap, this function will execute
+/// the `Handler::resume` to make its way back to the original exception
+/// handler created when Wasm was entered. If the state has registered an
+/// exception, this function will perform the unwind action registered: either
+/// resetting PC, FP, and SP to the handler in the middle of the Wasm
+/// activation on the stack, or the entry trampoline back to the the host, if
+/// the exception is uncaught.
 ///
-/// This function won't be use with Pulley, for example, as the interpreter
-/// halts differently than native code. Additionally one day this will ideally
-/// be implemented by Cranelift itself without need of a libcall when Cranelift
-/// implements the exception handling proposal for example.
+/// This is currently only called from the `raise` builtin of
+/// Wasmtime. This builtin is only used when the host returns back to
+/// wasm and indicates that a trap or exception should be raised. In
+/// this situation the host has already stored trap or exception
+/// information within the `CallThreadState` and this is the low-level
+/// operation to actually perform an unwind.
+///
+/// Note that this function is used both for Pulley and for native execution.
+/// For Pulley this function will return and the interpreter will be
+/// responsible for handling the control-flow transfer. For native this
+/// function will not return as the control flow transfer will be handled
+/// internally.
 ///
 /// # Safety
 ///
 /// Only safe to call when wasm code is on the stack, aka `catch_traps` must
 /// have been previously called. Additionally no Rust destructors can be on the
 /// stack. They will be skipped and not executed.
-#[cfg(has_host_compiler_backend)]
-pub(super) unsafe fn raise_preexisting_trap() -> ! {
-    tls::with(|info| unsafe { info.unwrap().unwind() })
+pub(super) unsafe fn raise_preexisting_trap(store: &mut dyn VMStore) {
+    tls::with(|info| unsafe { info.unwrap().unwind(store) })
 }
 
-/// Invokes the closure `f` and returns a `bool` if it succeeded.
+/// Invokes the closure `f` and handles any error/panic/trap that happens
+/// within.
 ///
-/// This will invoke the closure `f` which returns a value that implements
-/// `HostResult`. This trait abstracts over how host values are translated to
-/// ABI values when going back into wasm. Some examples are:
+/// This will invoke the closure `f` with the provided `store` and the closure
+/// will return a value that implements `HostResult`. This trait abstracts over
+/// how host values are translated to ABI values when going back into wasm.
+/// Some examples are:
 ///
 /// * `T` - bare return types (not results) are simply returned as-is. No
 ///   `catch_unwind` happens as if a trap can't happen then the host shouldn't
@@ -109,7 +122,10 @@ pub(super) unsafe fn raise_preexisting_trap() -> ! {
 /// This function acts as a bridge between the two to appropriately handle
 /// encoding host values to Cranelift-understood ABIs via the `HostResult`
 /// trait.
-pub fn catch_unwind_and_record_trap<R>(f: impl FnOnce() -> R) -> R::Abi
+pub fn catch_unwind_and_record_trap<R>(
+    store: &mut dyn VMStore,
+    f: impl FnOnce(&mut dyn VMStore) -> R,
+) -> R::Abi
 where
     R: HostResult,
 {
@@ -117,7 +133,7 @@ where
     // return value is always provided and if unwind information is provided
     // (e.g. `ret` is a "false"-y value) then it's recorded in TLS for the
     // unwind operation that's about to happen from Cranelift-generated code.
-    let (ret, unwind) = R::maybe_catch_unwind(f);
+    let (ret, unwind) = R::maybe_catch_unwind(store, |store| f(store));
     if let Some(unwind) = unwind {
         tls::with(|info| info.unwrap().record_unwind(unwind));
     }
@@ -151,7 +167,10 @@ pub trait HostResult {
     /// back to wasm (which should be soon after calling this through
     /// `catch_unwind_and_record_trap`) then wasm will very quickly turn around
     /// and initiate an unwind (currently through `raise_preexisting_trap`).
-    fn maybe_catch_unwind(f: impl FnOnce() -> Self) -> (Self::Abi, Option<UnwindReason>);
+    fn maybe_catch_unwind(
+        store: &mut dyn VMStore,
+        f: impl FnOnce(&mut dyn VMStore) -> Self,
+    ) -> (Self::Abi, Option<UnwindReason>);
 }
 
 // Base case implementations that do not catch unwinds. These are for libcalls
@@ -164,8 +183,12 @@ macro_rules! host_result_no_catch {
         $(
             impl HostResult for $t {
                 type Abi = $t;
-                fn maybe_catch_unwind(f: impl FnOnce() -> $t) -> ($t, Option<UnwindReason>) {
-                    (f(), None)
+                #[allow(unreachable_code, reason = "some types uninhabited on some platforms")]
+                fn maybe_catch_unwind(
+                    store: &mut dyn VMStore,
+                    f: impl FnOnce(&mut dyn VMStore) -> $t,
+                ) -> ($t, Option<UnwindReason>) {
+                    (f(store), None)
                 }
             }
         )*
@@ -180,6 +203,7 @@ host_result_no_catch! {
     u64,
     f32,
     f64,
+    usize,
     i8x16,
     f32x4,
     f64x2,
@@ -187,8 +211,11 @@ host_result_no_catch! {
 
 impl HostResult for NonNull<u8> {
     type Abi = *mut u8;
-    fn maybe_catch_unwind(f: impl FnOnce() -> Self) -> (*mut u8, Option<UnwindReason>) {
-        (f().as_ptr(), None)
+    fn maybe_catch_unwind(
+        store: &mut dyn VMStore,
+        f: impl FnOnce(&mut dyn VMStore) -> Self,
+    ) -> (*mut u8, Option<UnwindReason>) {
+        (f(store).as_ptr(), None)
     }
 }
 
@@ -214,13 +241,51 @@ where
 {
     type Abi = T::Abi;
 
-    fn maybe_catch_unwind(f: impl FnOnce() -> Result<T, E>) -> (T::Abi, Option<UnwindReason>) {
-        // First prepare the closure `f` as something that'll be invoked to
+    fn maybe_catch_unwind(
+        store: &mut dyn VMStore,
+        f: impl FnOnce(&mut dyn VMStore) -> Result<T, E>,
+    ) -> (T::Abi, Option<UnwindReason>) {
+        // First wrap `f` in call hooks if that feature is enabled. This is used
+        // as a "pretty far down in the stack" mechanism of ensuring that hooks
+        // aren't forgotten.
+        //
+        // Note that by being placed here this is handling:
+        //
+        // * libcalls
+        // * host functions
+        // * component versions of the above
+        //
+        // This specifically is NOT handling libcalls where the result can't
+        // carry a result. This should be safe as anything which doesn't return
+        // a `Result` sort of has to be simple enough to not allow recursion so
+        // it's just a brief exit from the guest to the host.
+        //
+        // Also note that this only happens with the `call-hook` feature because
+        // this otherwise imposes a dynamic dispatch on the `store` trait object
+        // which otherwise can't be optimized away.
+        #[cfg(feature = "call-hook")]
+        let f = move |store: &mut dyn VMStore| {
+            store.call_hook(crate::CallHook::CallingHost)?;
+
+            let res = f(store);
+
+            // Note that if this returns a trap then `ret` is discarded
+            // entirely.
+            store.call_hook(crate::CallHook::ReturningFromHost)?;
+
+            res.map_err(|e| e.into())
+        };
+
+        // Next prepare the closure `f` as something that'll be invoked to
         // generate the return value of this function. This is the
         // conditionally, below, passed to `catch_unwind`.
-        let f = move || match f() {
-            Ok(ret) => (ret.into_abi(), None),
-            Err(reason) => (T::SENTINEL, Some(UnwindReason::Trap(reason.into()))),
+        let f = move || match f(store) {
+            Ok(ret) => {
+                let abi = ret.into_abi();
+                debug_assert!(abi != T::SENTINEL);
+                (abi, None)
+            }
+            Err(reason) => (T::SENTINEL, Some(UnwindReason::from(reason))),
         };
 
         // With `panic=unwind` use `std::panic::catch_unwind` to catch possible
@@ -255,7 +320,7 @@ where
 /// `into_abi` function.
 pub unsafe trait HostResultHasUnwindSentinel {
     /// The Cranelift-understood ABI of this value (should not be `Self`).
-    type Abi: Copy;
+    type Abi: Copy + PartialEq;
 
     /// A value that indicates that an unwind should happen and is tested for in
     /// Cranelift-generated code.
@@ -315,7 +380,19 @@ unsafe impl HostResultHasUnwindSentinel for bool {
     }
 }
 
-/// Stores trace message with backtrace.
+unsafe impl HostResultHasUnwindSentinel for *mut u8 {
+    type Abi = *mut u8;
+    const SENTINEL: Self::Abi = ptr::without_provenance_mut(usize::MAX);
+    fn into_abi(self) -> Self::Abi {
+        self
+    }
+}
+
+/// A helper structure to schlep from this module to the
+/// `crate::trap::from_runtime_box` function.
+///
+/// This is boxed up on the heap to keep movement around optimized. This is
+/// mutated after creation to fill in `backtrace` in some situations as well.
 #[derive(Debug)]
 pub struct Trap {
     /// Original reason from where this trap originated.
@@ -326,10 +403,20 @@ pub struct Trap {
     pub coredumpstack: Option<CoreDumpStack>,
 }
 
-/// Enumeration of different methods of raising a trap.
+/// Enumeration of different methods of raising a trap (or a sentinel
+/// for an exception).
 #[derive(Debug)]
 pub enum TrapReason {
-    /// A user-raised trap through `raise_user_trap`.
+    /// A user-defined error has been raised, such as through a host function
+    /// call.
+    ///
+    /// This is constructed naturally through various `From` conversions leading
+    /// into a `TrapReason`. For example host functions returning `Result<()>`
+    /// will have any errors put here.
+    ///
+    /// Note that this variant can also represent an embedder-thrown exception.
+    /// Embedder-thrown exceptions are encoded as `ThrownException.into()` which
+    /// then looks for various handlers on the stack.
     User(Error),
 
     /// A trap raised from Cranelift-generated code.
@@ -352,92 +439,43 @@ pub enum TrapReason {
         faulting_addr: Option<usize>,
 
         /// The trap code associated with this trap.
-        trap: wasmtime_environ::Trap,
+        trap: wasmtime_environ::CompiledTrap,
     },
-
-    /// A trap raised from a wasm libcall
-    Wasm(wasmtime_environ::Trap),
 }
 
-impl From<Error> for TrapReason {
-    fn from(err: Error) -> Self {
-        TrapReason::User(err)
-    }
-}
-
-impl From<wasmtime_environ::Trap> for TrapReason {
-    fn from(code: wasmtime_environ::Trap) -> Self {
-        TrapReason::Wasm(code)
+impl<E> From<E> for TrapReason
+where
+    E: Into<Error>,
+{
+    fn from(error: E) -> Self {
+        TrapReason::User(error.into())
     }
 }
 
 /// Catches any wasm traps that happen within the execution of `closure`,
 /// returning them as a `Result`.
-///
-/// # Unsafety
-///
-/// This function is unsafe because during the execution of `closure` it may be
-/// longjmp'd over and none of its destructors on the stack may be run.
-pub unsafe fn catch_traps<T, F>(
+pub fn catch_traps<T, F>(
     store: &mut StoreContextMut<'_, T>,
     old_state: &mut EntryStoreContext,
     mut closure: F,
-) -> Result<(), Box<Trap>>
+) -> Result<()>
 where
     F: FnMut(NonNull<VMContext>, Option<InterpreterRef<'_>>) -> bool,
 {
     let caller = store.0.default_caller();
 
-    let result = CallThreadState::new(store.0, old_state).with(|cx| match store.0.executor() {
-        // In interpreted mode directly invoke the host closure since we won't
-        // be using host-based `setjmp`/`longjmp` as that's not going to save
-        // the context we want.
-        ExecutorRef::Interpreter(r) => {
-            cx.jmp_buf
-                .set(CallThreadState::JMP_BUF_INTERPRETER_SENTINEL);
-            closure(caller, Some(r))
-        }
-
-        // In native mode, however, defer to C to do the `setjmp` since Rust
-        // doesn't understand `setjmp`.
-        //
-        // Note that here we pass a function pointer to C to catch longjmp
-        // within, here it's `call_closure`, and that passes `None` for the
-        // interpreter since this branch is only ever taken if the interpreter
-        // isn't present.
+    let result = CallThreadState::new(store.0, old_state).with(|_cx| match store.0.executor() {
+        ExecutorRef::Interpreter(r) => closure(caller, Some(r)),
         #[cfg(has_host_compiler_backend)]
-        ExecutorRef::Native => unsafe {
-            traphandlers::wasmtime_setjmp(
-                cx.jmp_buf.as_ptr(),
-                {
-                    extern "C" fn call_closure<F>(
-                        payload: *mut u8,
-                        caller: NonNull<VMContext>,
-                    ) -> bool
-                    where
-                        F: FnMut(NonNull<VMContext>, Option<InterpreterRef<'_>>) -> bool,
-                    {
-                        unsafe { (*(payload as *mut F))(caller, None) }
-                    }
-
-                    call_closure::<F>
-                },
-                &mut closure as *mut F as *mut u8,
-                caller,
-            )
-        },
+        ExecutorRef::Native => closure(caller, None),
     });
 
-    return match result {
+    match result {
         Ok(x) => Ok(x),
-        Err((UnwindReason::Trap(reason), backtrace, coredumpstack)) => Err(Box::new(Trap {
-            reason,
-            backtrace,
-            coredumpstack,
-        })),
+        Err(UnwindReason::Trap(reason)) => Err(crate::trap::from_runtime_box(store.0, reason?)),
         #[cfg(all(feature = "std", panic = "unwind"))]
-        Err((UnwindReason::Panic(panic), _, _)) => std::panic::resume_unwind(panic),
-    };
+        Err(UnwindReason::Panic(panic)) => std::panic::resume_unwind(panic),
+    }
 }
 
 // Module to hide visibility of the `CallThreadState::prev` field and force
@@ -469,15 +507,18 @@ mod call_thread_state {
     /// interior mutability here since that only gives access to
     /// `&CallThreadState`.
     pub struct CallThreadState {
-        pub(super) unwind: Cell<Option<(UnwindReason, Option<Backtrace>, Option<CoreDumpStack>)>>,
-        pub(super) jmp_buf: Cell<*const u8>,
+        /// Unwind state set when initiating an unwind and read when
+        /// the control transfer occurs (after the `raise` point is
+        /// reached for host-code destinations and right when
+        /// performing the jump for Wasm-code destinations).
+        pub(super) unwind: Cell<Option<UnwindReason>>,
         #[cfg(all(has_native_signals))]
         pub(super) signal_handler: Option<*const SignalHandler>,
         pub(super) capture_backtrace: bool,
         #[cfg(feature = "coredump")]
         pub(super) capture_coredump: bool,
 
-        pub(crate) vm_store_context: NonNull<VMStoreContext>,
+        pub(crate) vm_store_context: Cell<NonNull<VMStoreContext>>,
         pub(crate) unwinder: &'static dyn Unwind,
 
         pub(super) prev: Cell<tls::Ptr>,
@@ -502,8 +543,6 @@ mod call_thread_state {
     }
 
     impl CallThreadState {
-        pub const JMP_BUF_INTERPRETER_SENTINEL: *mut u8 = 1 as *mut u8;
-
         #[inline]
         pub(super) fn new(
             store: &mut StoreOpaque,
@@ -512,21 +551,28 @@ mod call_thread_state {
             CallThreadState {
                 unwind: Cell::new(None),
                 unwinder: store.unwinder(),
-                jmp_buf: Cell::new(ptr::null()),
                 #[cfg(all(has_native_signals))]
                 signal_handler: store.signal_handler(),
-                capture_backtrace: store.engine().config().wasm_backtrace,
+                capture_backtrace: store.engine().config().wasm_backtrace_max_frames.is_some(),
                 #[cfg(feature = "coredump")]
                 capture_coredump: store.engine().config().coredump_on_trap,
-                vm_store_context: store.vm_store_context_ptr(),
+                vm_store_context: Cell::new(store.vm_store_context_ptr()),
                 prev: Cell::new(ptr::null()),
                 old_state,
             }
         }
 
         /// Get the saved FP upon exit from Wasm for the previous `CallThreadState`.
+        ///
+        /// # Safety
+        ///
+        /// Requires that the saved last Wasm trampoline FP points to
+        /// a valid trampoline frame, or is null.
         pub unsafe fn old_last_wasm_exit_fp(&self) -> usize {
-            unsafe { (&*self.old_state).last_wasm_exit_fp }
+            let trampoline_fp = unsafe { (&*self.old_state).last_wasm_exit_trampoline_fp };
+            // SAFETY: `trampoline_fp` is either a valid FP from an
+            // active trampoline frame or is null.
+            unsafe { VMStoreContext::wasm_exit_fp_from_trampoline_fp(trampoline_fp) }
         }
 
         /// Get the saved PC upon exit from Wasm for the previous `CallThreadState`.
@@ -598,10 +644,10 @@ mod call_thread_state {
             }
 
             unsafe {
-                let cx = self.vm_store_context.as_ref();
+                let cx = self.vm_store_context.get().as_ref();
                 swap(
-                    &cx.last_wasm_exit_fp,
-                    &mut (*self.old_state).last_wasm_exit_fp,
+                    &cx.last_wasm_exit_trampoline_fp,
+                    &mut (*self.old_state).last_wasm_exit_trampoline_fp,
                 );
                 swap(
                     &cx.last_wasm_exit_pc,
@@ -611,6 +657,14 @@ mod call_thread_state {
                     &cx.last_wasm_entry_fp,
                     &mut (*self.old_state).last_wasm_entry_fp,
                 );
+                swap(
+                    &cx.last_wasm_entry_sp,
+                    &mut (*self.old_state).last_wasm_entry_sp,
+                );
+                swap(
+                    &cx.last_wasm_entry_trap_handler,
+                    &mut (*self.old_state).last_wasm_entry_trap_handler,
+                );
                 swap(&cx.stack_chain, &mut (*self.old_state).stack_chain);
             }
         }
@@ -618,18 +672,47 @@ mod call_thread_state {
 }
 pub use call_thread_state::*;
 
+#[cfg(feature = "gc")]
+use super::compute_handler;
+
+/// The reasons why Wasmtime might unwind, stored within `CallThreadState`.
 pub enum UnwindReason {
+    /// The host panicked.
+    ///
+    /// In this situation Wasmtime must transfer the panic payload across Wasm
+    /// code since the native unwinder isn't guaranteed to be able to unwind
+    /// wasm. Once wasm is unwound, however, the panic is re-thrown on the
+    /// other side to propagate like usual.
     #[cfg(all(feature = "std", panic = "unwind"))]
     Panic(Box<dyn std::any::Any + Send>),
-    Trap(TrapReason),
+
+    /// Wasm or the host raised a trap for some reason.
+    ///
+    /// This is specifically stored as a `Result` to carry the `OutOfMemory`
+    /// error from when this is allocated to the catch-site of the error.
+    /// Otherwise keeping this in a `Box` means that moving this value in and
+    /// out of `CallThreadState` is optimized. Specifically the "hot function"
+    /// doesn't need a slow path which is much larger with lots of memcpy's and
+    /// such.
+    Trap(Result<Box<Trap>, OutOfMemory>),
+}
+
+impl<E> From<E> for UnwindReason
+where
+    E: Into<TrapReason>,
+{
+    fn from(value: E) -> UnwindReason {
+        UnwindReason::Trap(try_new::<Box<_>>(Trap {
+            reason: value.into(),
+            backtrace: None,
+            coredumpstack: None,
+        }))
+    }
 }
 
 impl CallThreadState {
     #[inline]
-    fn with(
-        mut self,
-        closure: impl FnOnce(&CallThreadState) -> bool,
-    ) -> Result<(), (UnwindReason, Option<Backtrace>, Option<CoreDumpStack>)> {
+    fn with(mut self, closure: impl FnOnce(&CallThreadState) -> bool) -> Result<(), UnwindReason> {
         let succeeded = tls::set(&mut self, |me| closure(me));
         if succeeded {
             Ok(())
@@ -639,19 +722,22 @@ impl CallThreadState {
     }
 
     #[cold]
-    fn read_unwind(&self) -> (UnwindReason, Option<Backtrace>, Option<CoreDumpStack>) {
+    fn read_unwind(&self) -> UnwindReason {
         self.unwind.replace(None).unwrap()
     }
 
-    /// Records the unwind information provided within this `CallThreadState`,
-    /// optionally capturing a backtrace at this time.
+    /// Records the unwind information provided within this `CallThreadState`.
     ///
     /// This function is used to stash metadata for why an unwind is about to
     /// happen. The actual unwind is expected to happen after this function is
-    /// called using, for example, the `unwind` function below.
+    /// called using the `unwind` function below. This function is expected to
+    /// be called from the host or a signal handler the moment a trap happens.
+    /// Signal handlers then immediately unwind to the entry state, and host
+    /// functions will return back to the entry trampoline which will
+    /// immediately turn around and call the `unwind` function below.
     ///
     /// Note that this is a relatively low-level function and will panic if
-    /// mis-used.
+    /// misused.
     ///
     /// # Panics
     ///
@@ -662,30 +748,8 @@ impl CallThreadState {
             let prev = self.unwind.replace(None);
             assert!(prev.is_none());
         }
-        let (backtrace, coredump) = match &reason {
-            // Panics don't need backtraces. There is nowhere to attach the
-            // hypothetical backtrace to and it doesn't really make sense to try
-            // in the first place since this is a Rust problem rather than a
-            // Wasm problem.
-            #[cfg(all(feature = "std", panic = "unwind"))]
-            UnwindReason::Panic(_) => (None, None),
-            // And if we are just propagating an existing trap that already has
-            // a backtrace attached to it, then there is no need to capture a
-            // new backtrace either.
-            UnwindReason::Trap(TrapReason::User(err))
-                if err.downcast_ref::<WasmBacktrace>().is_some() =>
-            {
-                (None, None)
-            }
-            UnwindReason::Trap(trap) => {
-                log::trace!("Capturing backtrace and coredump for {trap:?}");
-                (
-                    self.capture_backtrace(self.vm_store_context.as_ptr(), None),
-                    self.capture_coredump(self.vm_store_context.as_ptr(), None),
-                )
-            }
-        };
-        self.unwind.set(Some((reason, backtrace, coredump)));
+
+        self.unwind.set(Some(reason));
     }
 
     /// Helper function to perform an actual unwinding operation.
@@ -693,17 +757,179 @@ impl CallThreadState {
     /// This must be preceded by a `record_unwind` operation above to be
     /// processed correctly on the other side.
     ///
+    /// This is not used for signals-based-traps. When a signal is caught the
+    /// thread's register state is updated to the entrypoint handler. This is
+    /// only used for host-initiated traps. Note that this includes the host
+    /// implementation of throwing a wasm exception.
+    ///
+    /// Note that this function is expected to be called with the wasm backtrace
+    /// in such a state that it represents the unwinding condition.
+    /// Effectively, if a wasm backtrace is captured here, it reflects why the
+    /// unwind happened.
+    ///
     /// # Unsafety
     ///
-    /// This function is not safe if the corresponding setjmp wasn't already
-    /// called. Additionally this isn't safe as it will skip all Rust
-    /// destructors on the stack, if there are any.
-    #[cfg(has_host_compiler_backend)]
-    unsafe fn unwind(&self) -> ! {
-        debug_assert!(!self.jmp_buf.get().is_null());
-        debug_assert!(self.jmp_buf.get() != CallThreadState::JMP_BUF_INTERPRETER_SENTINEL);
+    /// This function is not safe if a corresponding handler wasn't already
+    /// setup in the entry trampoline. Additionally this isn't safe as it may
+    /// skip all Rust destructors on the stack, if there are any, for native
+    /// executors as `Handler::resume` will be used.
+    unsafe fn unwind(&self, store: &mut dyn VMStore) {
+        #[allow(unused_mut, reason = "only  mutated in `debug` configuration")]
+        let mut unwind = self.unwind.replace(None);
+
+        // If configured, fire a debug event for the cause of unwinding here.
+        //
+        // Note that by firing a debug event the trap being handled can be
+        // subtly different. For example in the event of a thrown exception the
+        // debug handler might take the exception from the store and put
+        // another one there, changing the type of the exception being thrown.
+        // This notably means that the calculation for what to do about `unwind`
+        // happens after this block, down below.
+        //
+        // Also note that this can execute arbitrary WebAssembly code within
+        // this block due to the store's debug handler. That means that we
+        // might be paused here for quite some time.
+        #[cfg(feature = "debug")]
+        if let Some(UnwindReason::Trap(Ok(trap))) = &unwind {
+            #[cfg(feature = "gc")]
+            use wasmtime_core::alloc::PanicOnOom;
+
+            let result = match &trap.reason {
+                TrapReason::User(err) => {
+                    let mut event = crate::DebugEvent::HostcallError(err);
+                    if let Some(trap) = err.downcast_ref() {
+                        event = crate::DebugEvent::Trap(*trap);
+                    }
+
+                    if let Some(trap) = err.downcast_ref() {
+                        event = crate::DebugEvent::Trap(*trap);
+                    }
+
+                    // For `ThrownException` errors that indicates that we should
+                    // look at the store to see if there's a pending exception
+                    // there, and if so then that's a different debug event than the
+                    // `HostcallError`.
+                    //
+                    // TODO(#12069): handle allocation failure here
+                    #[cfg(feature = "gc")]
+                    if err.is::<ThrownException>()
+                        && let Some(exn) = store.pending_exception_owned_rooted().panic_on_oom()
+                    {
+                        event = crate::DebugEvent::Exception(exn.clone());
+                    }
+
+                    store.block_on_debug_handler(event)
+                }
+
+                TrapReason::Jit { .. } => {
+                    // Not handled here. JIT traps only show up via signal
+                    // handlers, and the debugger isn't invoked from signal
+                    // handlers at this time.
+                    Ok(())
+                }
+            };
+
+            // If the debugger invocation itself resulted in an `Err`
+            // (which can only come from the `block_on` hitting a
+            // failure mode), we need to override our unwind as-if
+            // were handling a host error.
+            if let Err(err) = result {
+                unwind = Some(UnwindReason::from(err));
+            }
+        }
+
+        let handler;
+        let payload1;
+        let payload2;
+
+        // Determine, from `unwind`,  the `handler` and payloads that will be
+        // used to resume execution to. Note that the entry trampoline into wasm
+        // setup an entrypoint handler meaning we're guaranteed *something* to
+        // unwind to. In the case of a wasm exception, however, we may want to
+        // unwind to a different landing pad on the stack which is in-wasm.
+        'done: {
+            if let Some(UnwindReason::Trap(Ok(trap))) = &mut unwind {
+                let mut has_backtrace = trap.backtrace.is_some();
+
+                if let TrapReason::User(err) = &trap.reason {
+                    // If this trap indicates an exception is being thrown, aka
+                    // `ThrownException`, and there's a stored exception within the
+                    // store to lookup tag information for, then do so here. If
+                    // there's a wasm handler for this exception on the stack then
+                    // that's the handler to resume to.
+                    //
+                    // Note that `unwind` is intentionally dropped on the floor
+                    // here. We're resuming back into wasm with a normal state
+                    // meaning we're no longer in an exceptional state. By doing
+                    // this the internal `self.unwind` state reflects `None`.
+                    //
+                    // SAFETY: we are invoking `compute_handler()` while Wasm is
+                    // on the stack and we have re-entered via a trampoline, as
+                    // required by its stack-walking logic.
+                    #[cfg(feature = "gc")]
+                    if err.is::<ThrownException>()
+                        && let Some((instance, tag)) = store.pending_exception_tag_and_instance()
+                        && let Some(catch) = unsafe { compute_handler(store, instance, tag) }
+                    {
+                        handler = catch;
+                        // Take the pending exception at this time and use it as
+                        // payload.
+                        payload1 = usize::try_from(
+                            store.expose_pending_exception_to_wasm().unwrap().get(),
+                        )
+                        .expect("GC ref does not fit in usize");
+                        payload2 = 0;
+                        drop(unwind);
+                        break 'done;
+                    }
+
+                    has_backtrace = has_backtrace || err.is::<WasmBacktrace>();
+                }
+
+                // If doesn't yet already have a backtrace, and one's not been
+                // captured yet, then assign one now.
+                if !has_backtrace {
+                    trap.backtrace = self.capture_backtrace(store.vm_store_context_mut(), None);
+                    trap.coredumpstack = self.capture_coredump(store.vm_store_context_mut(), None);
+                }
+            }
+
+            // If this wasn't a wasm-caught exception, then catch the exception
+            // within the original entrypoint into wasm. Note that in this
+            // situation the `unwind` value is replaced within `self` to ensure
+            // that it's picked up on the other side of the trampoline catching
+            // this error.
+            handler = entry_trap_handler(store.vm_store_context());
+            payload1 = 0;
+            payload2 = 0;
+            self.unwind.set(unwind);
+            break 'done; // be sure `'done` is considered used
+        }
+
         unsafe {
-            traphandlers::wasmtime_longjmp(self.jmp_buf.get());
+            self.resume_to_exception_handler(store.executor(), &handler, payload1, payload2);
+        }
+    }
+
+    pub(crate) fn entry_trap_handler(&self) -> Handler {
+        unsafe { entry_trap_handler(self.vm_store_context.get().as_ref()) }
+    }
+
+    unsafe fn resume_to_exception_handler(
+        &self,
+        executor: ExecutorRef<'_>,
+        handler: &Handler,
+        payload1: usize,
+        payload2: usize,
+    ) {
+        unsafe {
+            match executor {
+                ExecutorRef::Interpreter(mut r) => {
+                    r.resume_to_exception_handler(handler, payload1, payload2)
+                }
+                #[cfg(has_host_compiler_backend)]
+                ExecutorRef::Native => handler.resume_tailcc(payload1, payload2),
+            }
         }
     }
 
@@ -751,13 +977,8 @@ impl CallThreadState {
         &self,
         regs: TrapRegisters,
         faulting_addr: Option<usize>,
-        call_handler: impl Fn(&SignalHandler) -> bool,
+        call_handler: impl FnOnce(&SignalHandler) -> bool,
     ) -> TrapTest {
-        // If we haven't even started to handle traps yet, bail out.
-        if self.jmp_buf.get().is_null() {
-            return TrapTest::NotWasm;
-        }
-
         // First up see if any instance registered has a custom trap handler,
         // in which case run them all. If anything handles the trap then we
         // return that the trap was handled.
@@ -783,36 +1004,39 @@ impl CallThreadState {
         };
 
         // If all that passed then this is indeed a wasm trap, so return the
-        // `jmp_buf` passed to `wasmtime_longjmp` to resume.
+        // `Handler` setup in the original wasm frame.
         self.set_jit_trap(regs, faulting_addr, trap);
-        TrapTest::Trap {
-            #[cfg(has_host_compiler_backend)]
-            jmp_buf: self.take_jmp_buf(),
-        }
-    }
-
-    #[cfg(has_host_compiler_backend)]
-    pub(crate) fn take_jmp_buf(&self) -> *const u8 {
-        self.jmp_buf.replace(ptr::null())
+        let entry_handler = self.entry_trap_handler();
+        TrapTest::Trap(entry_handler)
     }
 
     pub(crate) fn set_jit_trap(
         &self,
         TrapRegisters { pc, fp, .. }: TrapRegisters,
         faulting_addr: Option<usize>,
-        trap: wasmtime_environ::Trap,
+        trap: wasmtime_environ::CompiledTrap,
     ) {
-        let backtrace = self.capture_backtrace(self.vm_store_context.as_ptr(), Some((pc, fp)));
-        let coredump = self.capture_coredump(self.vm_store_context.as_ptr(), Some((pc, fp)));
-        self.unwind.set(Some((
-            UnwindReason::Trap(TrapReason::Jit {
-                pc,
-                faulting_addr,
-                trap,
-            }),
-            backtrace,
-            coredump,
-        )))
+        let mut unwind = UnwindReason::from(TrapReason::Jit {
+            pc,
+            faulting_addr,
+            trap,
+        });
+        if let UnwindReason::Trap(Ok(trap)) = &mut unwind {
+            trap.backtrace =
+                self.capture_backtrace(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
+            trap.coredumpstack =
+                self.capture_coredump(self.vm_store_context.get().as_ptr(), Some((pc, fp)));
+        }
+        self.record_unwind(unwind);
+    }
+}
+
+fn entry_trap_handler(vm_store_context: &VMStoreContext) -> Handler {
+    unsafe {
+        let fp = *vm_store_context.last_wasm_entry_fp.get();
+        let sp = *vm_store_context.last_wasm_entry_sp.get();
+        let pc = *vm_store_context.last_wasm_entry_trap_handler.get();
+        Handler { pc, sp, fp }
     }
 }
 
@@ -895,6 +1119,11 @@ impl CallThreadState {
 /// thread's current list pointed to by TLS is youngest-to-oldest links, while a
 /// suspended fiber stores oldest-to-youngest links.
 pub(crate) mod tls {
+    #[cfg(all(feature = "component-model-async", feature = "gc"))]
+    use crate::module::ModuleRegistry;
+    #[cfg(all(feature = "component-model-async", feature = "gc"))]
+    use crate::store::StoreOpaque;
+
     use super::CallThreadState;
 
     pub use raw::Ptr;
@@ -971,6 +1200,8 @@ pub(crate) mod tls {
     }
 
     pub use raw::initialize as tls_eager_initialize;
+    #[cfg(all(feature = "component-model-async", feature = "gc"))]
+    use wasmtime_unwinder::Unwind;
 
     /// Opaque state used to persist the state of the `CallThreadState`
     /// activations associated with a fiber stack that's used as part of an
@@ -989,6 +1220,15 @@ pub(crate) mod tls {
         // associated with has no activations.
         state: raw::Ptr,
     }
+
+    // SAFETY: This is a relatively unsafe unsafe block and not really all that
+    // well audited. The general idea is that the linked list of activations
+    // owned by `self.state` are safe to send to other threads, but that relies
+    // on everything internally being safe as well as stack variables and such.
+    // This is more-or-less tied to the very large comment in `fiber.rs` about
+    // `unsafe impl Send` there.
+    #[cfg(feature = "async")]
+    unsafe impl Send for AsyncWasmCallState {}
 
     #[cfg(feature = "async")]
     impl AsyncWasmCallState {
@@ -1065,7 +1305,33 @@ pub(crate) mod tls {
         /// we're leaving (e.g. allocated for a fiber).
         pub fn assert_current_state_not_in_range(range: core::ops::Range<usize>) {
             let p = raw::get() as usize;
-            assert!(p < range.start || range.end < p);
+            assert!(!range.contains(&p));
+        }
+
+        #[cfg(all(feature = "component-model-async", feature = "gc"))]
+        pub(crate) fn trace_gc_roots(
+            &mut self,
+            modules: &ModuleRegistry,
+            unwind: &dyn Unwind,
+            gc_roots_list: &mut crate::vm::GcRootsList,
+        ) {
+            let mut ptr = self.state;
+            unsafe {
+                while let Some(state) = ptr.as_ref() {
+                    let _ = wasmtime_unwinder::visit_frames::<()>(
+                        unwind,
+                        state.old_last_wasm_exit_pc(),
+                        state.old_last_wasm_exit_fp(),
+                        state.old_last_wasm_entry_fp(),
+                        |frame| {
+                            StoreOpaque::trace_wasm_stack_frame(modules, gc_roots_list, frame);
+                            core::ops::ControlFlow::Continue(())
+                        },
+                    );
+
+                    ptr = state.prev.get();
+                }
+            }
         }
     }
 

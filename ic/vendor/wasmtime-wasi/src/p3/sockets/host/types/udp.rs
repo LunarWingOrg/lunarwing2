@@ -1,19 +1,12 @@
 use crate::TrappableError;
 use crate::p3::bindings::sockets::types::{
-    ErrorCode, HostUdpSocket, HostUdpSocketWithStore, IpAddressFamily, IpSocketAddress,
+    HostUdpSocket, HostUdpSocketWithStore, IpAddressFamily, IpSocketAddress,
 };
-use crate::p3::sockets::udp::UdpSocket;
 use crate::p3::sockets::{SocketResult, WasiSockets};
-use crate::sockets::{MAX_UDP_DATAGRAM_SIZE, SocketAddrUse, WasiSocketsCtxView};
-use anyhow::Context as _;
-use core::net::SocketAddr;
+use crate::sockets::{UdpSocket, WasiSocketsCtxView};
+use std::net::SocketAddr;
 use wasmtime::component::{Accessor, Resource, ResourceTable};
-
-use super::is_addr_allowed;
-
-fn is_udp_allowed<T>(store: &Accessor<T, WasiSockets>) -> bool {
-    store.with(|mut view| view.get().ctx.allowed_network_uses.udp)
-}
+use wasmtime::error::Context as _;
 
 fn get_socket<'a>(
     table: &'a ResourceTable,
@@ -35,94 +28,68 @@ fn get_socket_mut<'a>(
         .map_err(TrappableError::trap)
 }
 
-impl HostUdpSocketWithStore for WasiSockets {
-    async fn bind<T>(
-        store: &Accessor<T, Self>,
-        socket: Resource<UdpSocket>,
-        local_address: IpSocketAddress,
-    ) -> SocketResult<()> {
-        let local_address = SocketAddr::from(local_address);
-        if !is_udp_allowed(store)
-            || !is_addr_allowed(store, local_address, SocketAddrUse::UdpBind).await
-        {
-            return Err(ErrorCode::AccessDenied.into());
-        }
-        store.with(|mut view| {
-            let socket = get_socket_mut(view.get().table, &socket)?;
-            socket.bind(local_address)?;
-            Ok(())
-        })
-    }
-
-    async fn connect<T>(
-        store: &Accessor<T, Self>,
-        socket: Resource<UdpSocket>,
-        remote_address: IpSocketAddress,
-    ) -> SocketResult<()> {
-        let remote_address = SocketAddr::from(remote_address);
-        if !is_udp_allowed(store)
-            || !is_addr_allowed(store, remote_address, SocketAddrUse::UdpConnect).await
-        {
-            return Err(ErrorCode::AccessDenied.into());
-        }
-        store.with(|mut view| {
-            let socket = get_socket_mut(view.get().table, &socket)?;
-            socket.connect(remote_address)?;
-            Ok(())
-        })
-    }
-
-    async fn send<T>(
+impl<T> HostUdpSocketWithStore<T> for WasiSockets {
+    async fn send(
         store: &Accessor<T, Self>,
         socket: Resource<UdpSocket>,
         data: Vec<u8>,
         remote_address: Option<IpSocketAddress>,
     ) -> SocketResult<()> {
-        if data.len() > MAX_UDP_DATAGRAM_SIZE {
-            return Err(ErrorCode::DatagramTooLarge.into());
-        }
-        if !is_udp_allowed(store) {
-            return Err(ErrorCode::AccessDenied.into());
-        }
-        if let Some(addr) = remote_address {
-            let addr = SocketAddr::from(addr);
-            if !is_addr_allowed(store, addr, SocketAddrUse::UdpOutgoingDatagram).await {
-                return Err(ErrorCode::AccessDenied.into());
-            }
-            let fut = store.with(|mut view| {
-                get_socket(view.get().table, &socket).map(|sock| sock.send_to(data, addr))
-            })?;
-            fut.await?;
-            Ok(())
-        } else {
-            let fut = store.with(|mut view| {
-                get_socket(view.get().table, &socket).map(|sock| sock.send(data))
-            })?;
-            fut.await?;
-            Ok(())
-        }
+        store
+            .with(|mut view| -> SocketResult<_> {
+                let socket = get_socket_mut(view.get().table, &socket)?;
+                Ok(socket.send(data, remote_address.map(SocketAddr::from)))
+            })?
+            .await?;
+        Ok(())
     }
 
-    async fn receive<T>(
+    async fn receive(
         store: &Accessor<T, Self>,
         socket: Resource<UdpSocket>,
     ) -> SocketResult<(Vec<u8>, IpSocketAddress)> {
-        if !is_udp_allowed(store) {
-            return Err(ErrorCode::AccessDenied.into());
-        }
-        let fut = store
-            .with(|mut view| get_socket(view.get().table, &socket).map(|sock| sock.receive()))?;
-        let (result, addr) = fut.await?;
-        Ok((result, addr))
+        let (data, addr) = store
+            .with(|mut view| -> SocketResult<_> {
+                let socket = get_socket_mut(view.get().table, &socket)?;
+                Ok(socket.recv())
+            })?
+            .await?;
+        Ok((data, addr.into()))
     }
 }
 
 impl HostUdpSocket for WasiSocketsCtxView<'_> {
-    fn new(&mut self, address_family: IpAddressFamily) -> wasmtime::Result<Resource<UdpSocket>> {
-        let socket = UdpSocket::new(address_family.into()).context("failed to create socket")?;
+    async fn bind(
+        &mut self,
+        socket: Resource<UdpSocket>,
+        local_address: IpSocketAddress,
+    ) -> SocketResult<()> {
+        let local_address = SocketAddr::from(local_address);
+        let socket = get_socket_mut(self.table, &socket)?;
+        socket.bind(local_address).await?;
+        Ok(())
+    }
+
+    async fn connect(
+        &mut self,
+        socket: Resource<UdpSocket>,
+        remote_address: IpSocketAddress,
+    ) -> SocketResult<()> {
+        let remote_address = SocketAddr::from(remote_address);
+        let socket = get_socket_mut(self.table, &socket)?;
+        socket.connect(remote_address).await?;
+        Ok(())
+    }
+
+    async fn create(
+        &mut self,
+        address_family: IpAddressFamily,
+    ) -> SocketResult<Resource<UdpSocket>> {
+        let socket = UdpSocket::new(self.ctx, address_family.into()).await?;
         self.table
             .push(socket)
             .context("failed to push socket resource to table")
+            .map_err(TrappableError::trap)
     }
 
     fn disconnect(&mut self, socket: Resource<UdpSocket>) -> SocketResult<()> {
@@ -131,22 +98,25 @@ impl HostUdpSocket for WasiSocketsCtxView<'_> {
         Ok(())
     }
 
-    fn local_address(&mut self, socket: Resource<UdpSocket>) -> SocketResult<IpSocketAddress> {
-        let sock = get_socket(self.table, &socket)?;
-        Ok(sock.local_address()?)
+    fn get_local_address(&mut self, socket: Resource<UdpSocket>) -> SocketResult<IpSocketAddress> {
+        let sock = get_socket_mut(self.table, &socket)?;
+        Ok(sock.local_address()?.into())
     }
 
-    fn remote_address(&mut self, socket: Resource<UdpSocket>) -> SocketResult<IpSocketAddress> {
-        let sock = get_socket(self.table, &socket)?;
-        Ok(sock.remote_address()?)
+    fn get_remote_address(&mut self, socket: Resource<UdpSocket>) -> SocketResult<IpSocketAddress> {
+        let sock = get_socket_mut(self.table, &socket)?;
+        Ok(sock.remote_address()?.into())
     }
 
-    fn address_family(&mut self, socket: Resource<UdpSocket>) -> wasmtime::Result<IpAddressFamily> {
+    fn get_address_family(
+        &mut self,
+        socket: Resource<UdpSocket>,
+    ) -> wasmtime::Result<IpAddressFamily> {
         let sock = get_socket(self.table, &socket)?;
-        Ok(sock.address_family())
+        Ok(sock.address_family().into())
     }
 
-    fn unicast_hop_limit(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u8> {
+    fn get_unicast_hop_limit(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u8> {
         let sock = get_socket(self.table, &socket)?;
         Ok(sock.unicast_hop_limit()?)
     }
@@ -161,7 +131,7 @@ impl HostUdpSocket for WasiSocketsCtxView<'_> {
         Ok(())
     }
 
-    fn receive_buffer_size(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u64> {
+    fn get_receive_buffer_size(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u64> {
         let sock = get_socket(self.table, &socket)?;
         Ok(sock.receive_buffer_size()?)
     }
@@ -176,7 +146,7 @@ impl HostUdpSocket for WasiSocketsCtxView<'_> {
         Ok(())
     }
 
-    fn send_buffer_size(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u64> {
+    fn get_send_buffer_size(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u64> {
         let sock = get_socket(self.table, &socket)?;
         Ok(sock.send_buffer_size()?)
     }

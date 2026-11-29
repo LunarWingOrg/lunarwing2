@@ -7,7 +7,7 @@
 //! and debugging and such.
 
 #![deny(missing_docs)]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use anyhow::{Context, Result, anyhow, bail};
 use operator::{OpPrinter, OperatorSeparator, OperatorState, PrintOperator, PrintOperatorFolded};
@@ -55,7 +55,7 @@ pub fn print_bytes(wasm: impl AsRef<[u8]>) -> Result<String> {
 
 /// Configuration used to print a WebAssembly binary.
 ///
-/// This structure is used to control the overal structure of how wasm binaries
+/// This structure is used to control the overall structure of how wasm binaries
 /// are printed and tweaks various ways that configures the output.
 #[derive(Debug)]
 pub struct Config {
@@ -165,14 +165,7 @@ struct State {
     core: CoreState,
     #[cfg(feature = "component-model")]
     component: ComponentState,
-    custom_section_place: Option<(&'static str, usize)>,
-    // `custom_section_place` stores the text representation of the location where
-    // a custom section should be serialized in the binary format.
-    // The tuple elements are a str (e.g. "after elem") and the line number
-    // where the custom section place was set. `update_custom_section_place` won't
-    // update the custom section place unless the line number changes; this prevents
-    // printing a place "after xxx" where the xxx section doesn't appear in the text format
-    // (e.g. because it was present but empty in the binary format).
+    custom_section_place: Option<&'static str>,
 }
 
 impl State {
@@ -485,8 +478,7 @@ impl Printer<'_, '_> {
                     match encoding {
                         Encoding::Module => {
                             states.push(State::new(Encoding::Module));
-                            states.last_mut().unwrap().custom_section_place =
-                                Some(("before first", self.line));
+                            states.last_mut().unwrap().custom_section_place = Some("before first");
                             if states.len() > 1 {
                                 self.start_group("core module")?;
                             } else {
@@ -546,7 +538,6 @@ impl Printer<'_, '_> {
                         self.result
                             .print_custom_section(c.name(), c.data_offset(), c.data())?;
                     if printed {
-                        self.update_custom_section_line(&mut states);
                         continue;
                     }
 
@@ -573,7 +564,7 @@ impl Printer<'_, '_> {
                                     self.print_known_custom_section(c.clone())?;
                                 }
                                 Ok(false) => self.print_raw_custom_section(state, c.clone())?,
-                                Err(e) if !e.is::<BinaryReaderError>() => return Err(e),
+                                Err(e) if !e.is::<wasmparser::Error>() => return Err(e),
                                 Err(e) => {
                                     let msg = format!(
                                         "failed to parse custom section `{}`: {e}",
@@ -589,16 +580,19 @@ impl Printer<'_, '_> {
                         }
                     }
                     assert!(self.nesting == start);
-                    self.update_custom_section_line(&mut states);
                 }
                 Payload::TypeSection(s) => {
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after type");
+                    }
                     self.print_types(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after type");
                 }
                 Payload::ImportSection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after import");
+                    }
                     self.print_imports(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after import");
                 }
                 Payload::FunctionSection(reader) => {
                     Self::ensure_module(&states)?;
@@ -609,35 +603,47 @@ impl Printer<'_, '_> {
                             MAX_WASM_FUNCTIONS
                         );
                     }
+                    if reader.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after func");
+                    }
                     for ty in reader {
                         states.last_mut().unwrap().core.func_to_type.push(Some(ty?))
                     }
-                    self.update_custom_section_place(&mut states, "after func");
                 }
                 Payload::TableSection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after table");
+                    }
                     self.print_tables(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after table");
                 }
                 Payload::MemorySection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after memory");
+                    }
                     self.print_memories(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after memory");
                 }
                 Payload::TagSection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after tag");
+                    }
                     self.print_tags(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after tag");
                 }
                 Payload::GlobalSection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after global");
+                    }
                     self.print_globals(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after global");
                 }
                 Payload::ExportSection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after export");
+                    }
                     self.print_exports(states.last().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after export");
                 }
                 Payload::StartSection { func, range } => {
                     Self::ensure_module(&states)?;
@@ -649,8 +655,10 @@ impl Printer<'_, '_> {
                 }
                 Payload::ElementSection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after elem");
+                    }
                     self.print_elems(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after elem");
                 }
                 Payload::CodeSectionStart { .. } => {
                     Self::ensure_module(&states)?;
@@ -669,8 +677,10 @@ impl Printer<'_, '_> {
                 }
                 Payload::DataSection(s) => {
                     Self::ensure_module(&states)?;
+                    if s.count() > 0 {
+                        self.update_custom_section_place(&mut states, "after data");
+                    }
                     self.print_data(states.last_mut().unwrap(), s)?;
-                    self.update_custom_section_place(&mut states, "after data");
                 }
 
                 #[cfg(feature = "component-model")]
@@ -739,7 +749,7 @@ impl Printer<'_, '_> {
                 }
 
                 Payload::End(offset) => {
-                    self.end_group()?; // close the `module` or `component` group
+                    self.end_group_at_pos(offset)?; // close the `module` or `component` group
 
                     #[cfg(feature = "component-model")]
                     {
@@ -758,15 +768,12 @@ impl Printer<'_, '_> {
                             continue;
                         }
                     }
-                    self.newline(offset)?;
-                    if self.config.print_offsets {
-                        self.result.newline()?;
-                    }
+                    self.result.newline()?;
                     break;
                 }
 
                 other => match other.as_section() {
-                    Some((id, _)) => bail!("found unknown section `{}`", id),
+                    Some((id, _)) => bail!("found unknown section `{id}`"),
                     None => bail!("found unknown payload"),
                 },
             }
@@ -777,19 +784,8 @@ impl Printer<'_, '_> {
 
     fn update_custom_section_place(&self, states: &mut Vec<State>, place: &'static str) {
         if let Some(last) = states.last_mut() {
-            if let Some((prev, prev_line)) = &mut last.custom_section_place {
-                if *prev_line != self.line {
-                    *prev = place;
-                    *prev_line = self.line;
-                }
-            }
-        }
-    }
-
-    fn update_custom_section_line(&self, states: &mut Vec<State>) {
-        if let Some(last) = states.last_mut() {
-            if let Some((_, prev_line)) = &mut last.custom_section_place {
-                *prev_line = self.line;
+            if let Some(prev) = &mut last.custom_section_place {
+                *prev = place;
             }
         }
     }
@@ -809,6 +805,20 @@ impl Printer<'_, '_> {
         if let Some(line) = self.group_lines.pop() {
             if line != self.line {
                 self.newline_unknown_pos()?;
+            }
+        }
+        self.result.write_str(")")?;
+        Ok(())
+    }
+
+    fn end_group_at_pos(&mut self, offset: usize) -> Result<()> {
+        self.nesting -= 1;
+        let start_group_line = self.group_lines.pop();
+        if self.config.print_offsets {
+            self.newline(offset)?;
+        } else if let Some(line) = start_group_line {
+            if line != self.line {
+                self.newline(offset)?;
             }
         }
         self.result.write_str(")")?;
@@ -925,6 +935,20 @@ impl Printer<'_, '_> {
             self.start_group("shared")?;
             self.result.write_str(" ")?;
         }
+        if let Some(idx) = ty.describes_idx {
+            self.start_group("describes")?;
+            self.result.write_str(" ")?;
+            self.print_idx(&state.core.type_names, idx.as_module_index().unwrap())?;
+            self.end_group()?;
+            self.result.write_str(" ")?;
+        }
+        if let Some(idx) = ty.descriptor_idx {
+            self.start_group("descriptor")?;
+            self.result.write_str(" ")?;
+            self.print_idx(&state.core.type_names, idx.as_module_index().unwrap())?;
+            self.end_group()?;
+            self.result.write_str(" ")?;
+        }
         let r = match &ty.inner {
             CompositeInnerType::Func(ty) => {
                 self.start_group("func")?;
@@ -980,6 +1004,8 @@ impl Printer<'_, '_> {
                     CompositeType {
                         inner: CompositeInnerType::Func(ty),
                         shared: false,
+                        descriptor_idx: None,
+                        describes_idx: None,
                     },
                 ..
             })) => self.print_func_type(state, ty, names_for).map(Some),
@@ -1143,6 +1169,11 @@ impl Printer<'_, '_> {
             HeapType::Concrete(i) => {
                 self.print_idx(&state.core.type_names, i.as_module_index().unwrap())?;
             }
+            HeapType::Exact(i) => {
+                self.start_group("exact ")?;
+                self.print_idx(&state.core.type_names, i.as_module_index().unwrap())?;
+                self.end_group()?;
+            }
             HeapType::Abstract { shared, ty } => {
                 use AbstractHeapType::*;
                 if shared {
@@ -1180,27 +1211,63 @@ impl Printer<'_, '_> {
     }
 
     fn print_imports(&mut self, state: &mut State, parser: ImportSectionReader<'_>) -> Result<()> {
-        for import in parser.into_iter_with_offsets() {
-            let (offset, import) = import?;
+        let update_state = |state: &mut State, ty: TypeRef| match ty {
+            TypeRef::Func(idx) | TypeRef::FuncExact(idx) => {
+                debug_assert!(state.core.func_to_type.len() == state.core.funcs as usize);
+                state.core.funcs += 1;
+                state.core.func_to_type.push(Some(idx))
+            }
+            TypeRef::Table(_) => state.core.tables += 1,
+            TypeRef::Memory(_) => state.core.memories += 1,
+            TypeRef::Tag(TagType {
+                kind: _,
+                func_type_idx: idx,
+            }) => {
+                debug_assert!(state.core.tag_to_type.len() == state.core.tags as usize);
+                state.core.tags += 1;
+                state.core.tag_to_type.push(Some(idx))
+            }
+            TypeRef::Global(_) => state.core.globals += 1,
+        };
+
+        for imports in parser.into_iter_with_offsets() {
+            let (offset, imports) = imports?;
             self.newline(offset)?;
-            self.print_import(state, &import, true)?;
-            match import.ty {
-                TypeRef::Func(idx) => {
-                    debug_assert!(state.core.func_to_type.len() == state.core.funcs as usize);
-                    state.core.funcs += 1;
-                    state.core.func_to_type.push(Some(idx))
+            match imports {
+                Imports::Single(_, import) => {
+                    self.print_import(state, &import, true)?;
+                    update_state(state, import.ty);
                 }
-                TypeRef::Table(_) => state.core.tables += 1,
-                TypeRef::Memory(_) => state.core.memories += 1,
-                TypeRef::Tag(TagType {
-                    kind: _,
-                    func_type_idx: idx,
-                }) => {
-                    debug_assert!(state.core.tag_to_type.len() == state.core.tags as usize);
-                    state.core.tags += 1;
-                    state.core.tag_to_type.push(Some(idx))
+                Imports::Compact1 { module, items } => {
+                    self.start_group("import ")?;
+                    self.print_str(module)?;
+                    for res in items.into_iter_with_offsets() {
+                        let (offset, item) = res?;
+                        self.newline(offset)?;
+                        self.start_group("item ")?;
+                        self.print_str(item.name)?;
+                        self.result.write_str(" ")?;
+                        self.print_import_ty(state, &item.ty, true)?;
+                        self.end_group()?;
+                        update_state(state, item.ty);
+                    }
+                    self.end_group()?;
                 }
-                TypeRef::Global(_) => state.core.globals += 1,
+                Imports::Compact2 { module, ty, names } => {
+                    self.start_group("import ")?;
+                    self.print_str(module)?;
+                    for res in names.into_iter_with_offsets() {
+                        let (offset, item) = res?;
+                        self.newline(offset)?;
+                        self.start_group("item ")?;
+                        self.print_str(item)?;
+                        self.end_group()?;
+                        update_state(state, ty);
+                    }
+                    self.newline(offset)?;
+                    self.print_import_ty(state, &ty, false)?;
+                    self.end_group()?;
+                }
             }
         }
         Ok(())
@@ -1226,6 +1293,16 @@ impl Printer<'_, '_> {
                     self.result.write_str(" ")?;
                 }
                 self.print_core_type_ref(state, *f)?;
+            }
+            TypeRef::FuncExact(f) => {
+                self.start_group("func ")?;
+                if index {
+                    self.print_name(&state.core.func_names, state.core.funcs)?;
+                    self.result.write_str(" ")?;
+                }
+                self.start_group("exact ")?;
+                self.print_core_type_ref(state, *f)?;
+                self.end_group()?;
             }
             TypeRef::Table(f) => self.print_table_type(state, f, index)?,
             TypeRef::Memory(f) => self.print_memory_type(state, f, index)?,
@@ -1411,11 +1488,13 @@ impl Printer<'_, '_> {
 
         if self.config.print_skeleton {
             self.result.write_str(" ...")?;
+            self.end_group()?;
         } else {
-            self.print_func_body(state, func_idx, params, &body, &hints, validator)?;
+            let end_pos =
+                self.print_func_body(state, func_idx, params, &body, &hints, validator)?;
+            self.end_group_at_pos(end_pos)?;
         }
 
-        self.end_group()?;
         state.core.funcs += 1;
         Ok(())
     }
@@ -1428,7 +1507,7 @@ impl Printer<'_, '_> {
         body: &FunctionBody<'_>,
         branch_hints: &[(usize, BranchHint)],
         mut validator: Option<operand_stack::FuncValidator>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut first = true;
         let mut local_idx = 0;
         let mut locals = NamedLocalPrinter::new("local");
@@ -1470,7 +1549,7 @@ impl Printer<'_, '_> {
         let fold_instructions = self.config.fold_instructions;
         let mut operator_state = OperatorState::new(self, OperatorSeparator::Newline);
 
-        if fold_instructions {
+        let end_pos = if fold_instructions {
             let mut folded_printer = PrintOperatorFolded::new(self, state, &mut operator_state);
             folded_printer.set_offset(func_start);
             folded_printer.begin_function(func_idx)?;
@@ -1480,7 +1559,7 @@ impl Printer<'_, '_> {
                 func_start,
                 &mut folded_printer,
                 validator,
-            )?;
+            )?
         } else {
             let mut flat_printer = PrintOperator::new(self, state, &mut operator_state);
             Self::print_operators(
@@ -1489,8 +1568,8 @@ impl Printer<'_, '_> {
                 func_start,
                 &mut flat_printer,
                 validator,
-            )?;
-        }
+            )?
+        };
 
         // If this was an invalid function body then the nesting may not
         // have reset back to normal. Fix that up here and forcibly insert
@@ -1502,7 +1581,7 @@ impl Printer<'_, '_> {
             self.newline(reader.original_position())?;
         }
 
-        Ok(())
+        Ok(end_pos)
     }
 
     fn print_operators<'a, O: OpPrinter>(
@@ -1511,7 +1590,7 @@ impl Printer<'_, '_> {
         func_start: usize,
         op_printer: &mut O,
         mut validator: Option<operand_stack::FuncValidator>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut ops = OperatorsReader::new(body.clone());
         while !ops.eof() {
             if ops.is_end_then_eof() {
@@ -1525,10 +1604,11 @@ impl Printer<'_, '_> {
                     }
                 }
 
+                let end_pos = ops.original_position();
                 ops.read()?; // final "end" opcode terminates instruction sequence
                 ops.finish()?;
                 op_printer.finalize(annotation.as_deref())?;
-                return Ok(());
+                return Ok(end_pos);
             }
 
             // Branch hints are stored in increasing order of their body offset
@@ -1613,7 +1693,7 @@ impl Printer<'_, '_> {
 
     fn print_external_kind(&mut self, state: &State, kind: ExternalKind, index: u32) -> Result<()> {
         match kind {
-            ExternalKind::Func => {
+            ExternalKind::Func | ExternalKind::FuncExact => {
                 self.start_group("func ")?;
                 self.print_idx(&state.core.func_names, index)?;
             }
@@ -1916,7 +1996,7 @@ impl Printer<'_, '_> {
         self.newline(section.range().start)?;
         self.start_group("@custom ")?;
         self.print_str(section.name())?;
-        if let Some((place, _)) = state.custom_section_place {
+        if let Some(place) = state.custom_section_place {
             write!(self.result, " ({place})")?;
         }
         self.result.write_str(" ")?;
@@ -2005,6 +2085,15 @@ impl Printer<'_, '_> {
                         self.print_dylink0_flags(info.flags)?;
                         self.end_group()?;
                     }
+                }
+                Dylink0Subsection::RuntimePath(runtime_path) => {
+                    self.newline(start)?;
+                    self.start_group("runtime-path")?;
+                    for s in runtime_path {
+                        self.result.write_str(" ")?;
+                        self.print_str(s)?;
+                    }
+                    self.end_group()?;
                 }
                 Dylink0Subsection::Unknown { ty, .. } => {
                     bail!("don't know how to print dylink.0 subsection id {ty}");

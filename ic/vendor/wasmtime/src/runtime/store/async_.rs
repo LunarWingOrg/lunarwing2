@@ -2,8 +2,10 @@
 use crate::CallHook;
 use crate::fiber::{self};
 use crate::prelude::*;
-use crate::store::{ResourceLimiterInner, StoreInner, StoreOpaque, StoreToken};
-use crate::{AsContextMut, Store, StoreContextMut, UpdateDeadline};
+#[cfg(feature = "gc")]
+use crate::runtime::vm::VMStore;
+use crate::store::{Asyncness, ResourceLimiterInner, StoreInner, StoreOpaque};
+use crate::{Store, StoreContextMut, UpdateDeadline};
 
 /// An object that can take callbacks when the runtime enters or exits hostcalls.
 #[cfg(feature = "call-hook")]
@@ -35,9 +37,12 @@ impl<T> Store<T> {
     ///
     /// Note that this limiter is only used to limit the creation/growth of
     /// resources in the future, this does not retroactively attempt to apply
-    /// limits to the [`Store`]. Additionally this must be used with an async
-    /// [`Store`] configured via
-    /// [`Config::async_support`](crate::Config::async_support).
+    /// limits to the [`Store`].
+    ///
+    /// After configuring this method it's required that synchronous APIs in
+    /// Wasmtime are no longer used, such as [`Func::call`](crate::Func::call).
+    /// Instead APIs such as [`Func::call_async`](crate::Func::call_async) must
+    /// be used instead.
     pub fn limiter_async(
         &mut self,
         mut limiter: impl (FnMut(&mut T) -> &mut dyn crate::ResourceLimiterAsync)
@@ -45,11 +50,10 @@ impl<T> Store<T> {
         + Sync
         + 'static,
     ) {
-        debug_assert!(self.inner.async_support());
         // Apply the limits on instances, tables, and memory given by the limiter:
         let inner = &mut self.inner;
         let (instance_limit, table_limit, memory_limit) = {
-            let l = limiter(&mut inner.data);
+            let l = limiter(inner.data_mut());
             (l.instances(), l.tables(), l.memories())
         };
         let innermost = &mut inner.inner;
@@ -59,6 +63,7 @@ impl<T> Store<T> {
 
         // Save the limiter accessor function:
         inner.limiter = Some(ResourceLimiterInner::Async(Box::new(limiter)));
+        inner.set_async_required(Asyncness::Yes);
     }
 
     /// Configures an async function that runs on calls and returns between
@@ -76,9 +81,12 @@ impl<T> Store<T> {
     ///
     /// After this function returns a trap, it may be called for subsequent
     /// returns to host or wasm code as the trap propagates to the root call.
+    ///
+    /// [`Trap`]: crate::Trap
     #[cfg(feature = "call-hook")]
     pub fn call_hook_async(&mut self, hook: impl CallHookHandler<T> + Send + Sync + 'static) {
         self.inner.call_hook = Some(crate::store::CallHookInner::Async(Box::new(hook)));
+        self.inner.set_async_required(Asyncness::Yes);
     }
 
     /// Perform garbage collection asynchronously.
@@ -93,7 +101,7 @@ impl<T> Store<T> {
     where
         T: Send,
     {
-        self.inner.gc_async(why).await
+        StoreContextMut(&mut self.inner).gc_async(why).await
     }
 
     /// Configures epoch-deadline expiration to yield to the async
@@ -136,7 +144,16 @@ impl<'a, T> StoreContextMut<'a, T> {
     where
         T: Send + 'static,
     {
-        self.0.gc_async(why).await
+        let (mut limiter, store) = self.0.resource_limiter_and_store_opaque();
+        store
+            .gc(
+                limiter.as_mut(),
+                None,
+                why.map(|e| e.bytes_needed()),
+                crate::store::Asyncness::Yes,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Configures epoch-deadline expiration to yield to the async
@@ -153,10 +170,10 @@ impl<'a, T> StoreContextMut<'a, T> {
 impl<T> StoreInner<T> {
     #[cfg(target_has_atomic = "64")]
     fn epoch_deadline_async_yield_and_update(&mut self, delta: u64) {
-        assert!(
-            self.async_support(),
-            "cannot use `epoch_deadline_async_yield_and_update` without enabling async support in the config"
-        );
+        // All future entrypoints must be async to handle the case that an epoch
+        // changes and a yield is required.
+        self.set_async_required(Asyncness::Yes);
+
         self.epoch_deadline_behavior =
             Some(Box::new(move |_store| Ok(UpdateDeadline::Yield(delta))));
     }
@@ -164,91 +181,6 @@ impl<T> StoreInner<T> {
 
 #[doc(hidden)]
 impl StoreOpaque {
-    /// Executes a synchronous computation `func` asynchronously on a new fiber.
-    ///
-    /// This function will convert the synchronous `func` into an asynchronous
-    /// future. This is done by running `func` in a fiber on a separate native
-    /// stack which can be suspended and resumed from.
-    pub(crate) async fn on_fiber<R: Send + Sync>(
-        &mut self,
-        func: impl FnOnce(&mut Self) -> R + Send + Sync,
-    ) -> Result<R> {
-        fiber::on_fiber(self, func).await
-    }
-
-    #[cfg(feature = "gc")]
-    pub(super) async fn do_gc_async(&mut self) {
-        assert!(
-            self.async_support(),
-            "cannot use `gc_async` without enabling async support in the config",
-        );
-
-        // If the GC heap hasn't been initialized, there is nothing to collect.
-        if self.gc_store.is_none() {
-            return;
-        }
-
-        log::trace!("============ Begin Async GC ===========");
-
-        // Take the GC roots out of `self` so we can borrow it mutably but still
-        // call mutable methods on `self`.
-        let mut roots = core::mem::take(&mut self.gc_roots_list);
-
-        self.trace_roots_async(&mut roots).await;
-        self.unwrap_gc_store_mut()
-            .gc_async(unsafe { roots.iter() })
-            .await;
-
-        // Restore the GC roots for the next GC.
-        roots.clear();
-        self.gc_roots_list = roots;
-
-        log::trace!("============ End Async GC ===========");
-    }
-
-    #[inline]
-    #[cfg(not(feature = "gc"))]
-    pub async fn gc_async(&mut self) {
-        // Nothing to collect.
-        //
-        // Note that this is *not* a public method, this is just defined for the
-        // crate-internal `StoreOpaque` type. This is a convenience so that we
-        // don't have to `cfg` every call site.
-    }
-
-    #[cfg(feature = "gc")]
-    async fn trace_roots_async(&mut self, gc_roots_list: &mut crate::runtime::vm::GcRootsList) {
-        use crate::runtime::vm::Yield;
-
-        log::trace!("Begin trace GC roots");
-
-        // We shouldn't have any leftover, stale GC roots.
-        assert!(gc_roots_list.is_empty());
-
-        self.trace_wasm_stack_roots(gc_roots_list);
-        Yield::new().await;
-        self.trace_vmctx_roots(gc_roots_list);
-        Yield::new().await;
-        self.trace_user_roots(gc_roots_list);
-
-        log::trace!("End trace GC roots")
-    }
-
-    /// Yields execution to the caller on out-of-gas or epoch interruption.
-    ///
-    /// This only works on async futures and stores, and assumes that we're
-    /// executing on a fiber. This will yield execution back to the caller once.
-    pub fn async_yield_impl(&mut self) -> Result<()> {
-        // When control returns, we have a `Result<()>` passed
-        // in from the host fiber. If this finished successfully then
-        // we were resumed normally via a `poll`, so keep going.  If
-        // the future was dropped while we were yielded, then we need
-        // to clean up this fiber. Do so by raising a trap which will
-        // abort all wasm and get caught on the other side to clean
-        // things up.
-        self.block_on(|_| Box::pin(crate::runtime::vm::Yield::new()))
-    }
-
     pub(crate) fn allocate_fiber_stack(&mut self) -> Result<wasmtime_fiber::FiberStack> {
         if let Some(stack) = self.async_state.last_fiber_stack().take() {
             return Ok(stack);
@@ -277,13 +209,7 @@ impl<T> StoreContextMut<'_, T> {
     pub(crate) async fn on_fiber<R: Send + Sync>(
         &mut self,
         func: impl FnOnce(&mut StoreContextMut<'_, T>) -> R + Send + Sync,
-    ) -> Result<R>
-    where
-        T: Send + 'static,
-    {
-        let token = StoreToken::new(self.as_context_mut());
-        self.0
-            .on_fiber(|opaque| func(&mut token.as_context_mut(opaque.traitobj_mut())))
-            .await
+    ) -> Result<R> {
+        fiber::on_fiber(self.0, |me| func(&mut StoreContextMut(me))).await
     }
 }

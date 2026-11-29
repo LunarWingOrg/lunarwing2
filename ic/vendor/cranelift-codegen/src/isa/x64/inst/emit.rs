@@ -165,38 +165,17 @@ pub(crate) fn emit(
     info: &EmitInfo,
     state: &mut EmitState,
 ) {
-    let matches_isa_flags = |iset_requirement: &InstructionSet| -> bool {
-        match iset_requirement {
-            // Cranelift assumes SSE2 at least.
-            InstructionSet::SSE | InstructionSet::SSE2 => true,
-            InstructionSet::CMPXCHG16b => info.isa_flags.use_cmpxchg16b(),
-            InstructionSet::SSE3 => info.isa_flags.use_sse3(),
-            InstructionSet::SSSE3 => info.isa_flags.use_ssse3(),
-            InstructionSet::SSE41 => info.isa_flags.use_sse41(),
-            InstructionSet::SSE42 => info.isa_flags.use_sse42(),
-            InstructionSet::Popcnt => info.isa_flags.use_popcnt(),
-            InstructionSet::Lzcnt => info.isa_flags.use_lzcnt(),
-            InstructionSet::BMI1 => info.isa_flags.use_bmi1(),
-            InstructionSet::BMI2 => info.isa_flags.has_bmi2(),
-            InstructionSet::FMA => info.isa_flags.has_fma(),
-            InstructionSet::AVX => info.isa_flags.has_avx(),
-            InstructionSet::AVX2 => info.isa_flags.has_avx2(),
-            InstructionSet::AVX512BITALG => info.isa_flags.has_avx512bitalg(),
-            InstructionSet::AVX512DQ => info.isa_flags.has_avx512dq(),
-            InstructionSet::AVX512F => info.isa_flags.has_avx512f(),
-            InstructionSet::AVX512VBMI => info.isa_flags.has_avx512vbmi(),
-            InstructionSet::AVX512VL => info.isa_flags.has_avx512vl(),
-        }
-    };
-
-    // Certain instructions may be present in more than one ISA feature set; we must at least match
-    // one of them in the target CPU.
-    let isa_requirements = inst.available_in_any_isa();
-    if !isa_requirements.is_empty() && !isa_requirements.iter().all(matches_isa_flags) {
+    if !inst.is_available(&info) {
+        let features = if let Inst::External { inst } = inst {
+            inst.features().to_string()
+        } else {
+            "see `is_available` source for feature term".to_string()
+        };
         panic!(
-            "Cannot emit inst '{inst:?}' for target; failed to match ISA requirements: {isa_requirements:?}"
-        )
+            "Cannot emit inst '{inst:?}' for target; failed to match ISA requirements: {features}"
+        );
     }
+
     match inst {
         Inst::CheckedSRemSeq { divisor, .. } | Inst::CheckedSRemSeq8 { divisor, .. } => {
             // Validate that the register constraints of the dividend and the
@@ -379,7 +358,7 @@ pub(crate) fn emit(
             //         sub  tmp_reg, guard_size * probe_count
             // .loop_start:
             //         sub  rsp, guard_size
-            //         mov  [rsp], rsp
+            //         mov  [rsp], 0
             //         cmp  rsp, tmp_reg
             //         jne  .loop_start
             //         add  rsp, guard_size * probe_count
@@ -404,11 +383,9 @@ pub(crate) fn emit(
                 .expect("`guard_size` is too large to fit in a 32-bit immediate");
             Inst::subq_mi(rsp, guard_size_).emit(sink, info, state);
 
-            // TODO: `mov [rsp], 0` would be better, but we don't have that instruction
-            // Probe the stack! We don't use Inst::gen_store_stack here because we need a predictable
-            // instruction size.
-            // mov  [rsp], rsp
-            asm::inst::movl_mr::new(Amode::imm_reg(0, regs::rsp()), Gpr::RSP)
+            // Touch the current page by storing an immediate zero.
+            // mov  [rsp], 0
+            asm::inst::movl_mi::new(Amode::imm_reg(0, regs::rsp()), 0i32.cast_unsigned())
                 .emit(sink, info, state);
 
             // Compare and jump if we are not done yet
@@ -432,6 +409,7 @@ pub(crate) fn emit(
         }
 
         Inst::CallKnown { info: call_info } => {
+            let start = sink.cur_offset();
             let stack_map = state.take_stack_map();
 
             asm::inst::callq_d::new(0).emit(sink, info, state);
@@ -449,7 +427,10 @@ pub(crate) fn emit(
             }
 
             if let Some(try_call) = call_info.try_call_info.as_ref() {
-                sink.add_try_call_site(try_call.exception_handlers(&state.frame_layout()));
+                sink.add_try_call_site(
+                    Some(state.frame_layout().sp_to_fp()),
+                    try_call.exception_handlers(&state.frame_layout()),
+                );
             } else {
                 sink.add_call_site();
             }
@@ -464,12 +445,16 @@ pub(crate) fn emit(
                 Inst::subq_mi(rsp, callee_pop_size).emit(sink, info, state);
             }
 
-            // Load any stack-carried return values.
-            call_info.emit_retval_loads::<X64ABIMachineSpec, _, _>(
-                state.frame_layout().stackslots_size,
-                |inst| inst.emit(sink, info, state),
-                |_space_needed| None,
-            );
+            if call_info.patchable {
+                sink.add_patchable_call_site(sink.cur_offset() - start);
+            } else {
+                // Load any stack-carried return values.
+                call_info.emit_retval_loads::<X64ABIMachineSpec, _, _>(
+                    state.frame_layout().stackslots_size,
+                    |inst| inst.emit(sink, info, state),
+                    |_space_needed| None,
+                );
+            }
 
             // If this is a try-call, jump to the continuation
             // (normal-return) block.
@@ -524,7 +509,10 @@ pub(crate) fn emit(
             }
 
             if let Some(try_call) = call_info.try_call_info.as_ref() {
-                sink.add_try_call_site(try_call.exception_handlers(&state.frame_layout()));
+                sink.add_try_call_site(
+                    Some(state.frame_layout().sp_to_fp()),
+                    try_call.exception_handlers(&state.frame_layout()),
+                );
             } else {
                 sink.add_call_site();
             }
@@ -747,7 +735,7 @@ pub(crate) fn emit(
             // Emit jump table (table of 32-bit offsets).
             sink.bind_label(start_of_jumptable, state.ctrl_plane_mut());
             let jt_off = sink.cur_offset();
-            for &target in targets.iter().chain(std::iter::once(default_target)) {
+            for &target in targets.iter().chain(core::iter::once(default_target)) {
                 let word_off = sink.cur_offset();
                 // off_into_table is an addend here embedded in the label to be later patched at
                 // the end of codegen. The offset is initially relative to this jump table entry;
@@ -1143,7 +1131,7 @@ pub(crate) fn emit(
                         inst.emit(sink, info, state);
                     }
                     OperandSize::Size64 => {
-                        // An f64 can represent `i32::min_value() - 1` exactly with precision to spare,
+                        // An f64 can represent `i32::MIN - 1` exactly with precision to spare,
                         // so there are values less than -2^(N-1) that convert correctly to INT_MIN.
                         let cst = if output_bits < 64 {
                             no_overflow_cc = CC::NBE; // >
@@ -1375,9 +1363,9 @@ pub(crate) fn emit(
                 let inst = Inst::imm(
                     OperandSize::Size64,
                     if *dst_size == OperandSize::Size64 {
-                        u64::max_value()
+                        u64::MAX
                     } else {
-                        u32::max_value() as u64
+                        u64::from(u32::MAX)
                     },
                     dst,
                 );
@@ -1556,16 +1544,18 @@ pub(crate) fn emit(
             one_way_jmp(sink, CC::NZ, again_label);
         }
 
-        Inst::Atomic128RmwSeq {
-            op,
-            mem,
-            operand_low,
-            operand_high,
-            temp_low,
-            temp_high,
-            dst_old_low,
-            dst_old_high,
-        } => {
+        Inst::Atomic128RmwSeq { args } => {
+            let Atomic128RmwSeqArgs {
+                op,
+                mem_low,
+                mem_high,
+                operand_low,
+                operand_high,
+                temp_low,
+                temp_high,
+                dst_old_low,
+                dst_old_high,
+            } = &**args;
             let operand_low = *operand_low;
             let operand_high = *operand_high;
             let temp_low = *temp_low;
@@ -1576,13 +1566,14 @@ pub(crate) fn emit(
             debug_assert_eq!(temp_high.to_reg(), regs::rcx());
             debug_assert_eq!(dst_old_low.to_reg(), regs::rax());
             debug_assert_eq!(dst_old_high.to_reg(), regs::rdx());
-            let mem = mem.finalize(state.frame_layout(), sink).clone();
+            let mem_low = mem_low.finalize(state.frame_layout(), sink).clone();
+            let mem_high = mem_high.finalize(state.frame_layout(), sink).clone();
 
             let again_label = sink.get_label();
 
             // Load the initial value.
-            asm::inst::movq_rm::new(dst_old_low, mem.clone()).emit(sink, info, state);
-            asm::inst::movq_rm::new(dst_old_high, mem.offset(8)).emit(sink, info, state);
+            asm::inst::movq_rm::new(dst_old_low, mem_low.clone()).emit(sink, info, state);
+            asm::inst::movq_rm::new(dst_old_high, mem_high).emit(sink, info, state);
 
             // again:
             sink.bind_label(again_label, state.ctrl_plane_mut());
@@ -1668,7 +1659,7 @@ pub(crate) fn emit(
                 PairedGpr::from(dst_old_high),
                 temp_low.to_reg(),
                 temp_high.to_reg(),
-                mem,
+                mem_low,
             )
             .emit(sink, info, state);
 
@@ -1676,13 +1667,15 @@ pub(crate) fn emit(
             one_way_jmp(sink, CC::NZ, again_label);
         }
 
-        Inst::Atomic128XchgSeq {
-            mem,
-            operand_low,
-            operand_high,
-            dst_old_low,
-            dst_old_high,
-        } => {
+        Inst::Atomic128XchgSeq { args } => {
+            let Atomic128XchgSeqArgs {
+                mem_low,
+                mem_high,
+                operand_low,
+                operand_high,
+                dst_old_low,
+                dst_old_high,
+            } = &**args;
             let operand_low = *operand_low;
             let operand_high = *operand_high;
             let dst_old_low = *dst_old_low;
@@ -1691,13 +1684,14 @@ pub(crate) fn emit(
             debug_assert_eq!(operand_high, regs::rcx());
             debug_assert_eq!(dst_old_low.to_reg(), regs::rax());
             debug_assert_eq!(dst_old_high.to_reg(), regs::rdx());
-            let mem = mem.finalize(state.frame_layout(), sink).clone();
+            let mem_low = mem_low.finalize(state.frame_layout(), sink).clone();
+            let mem_high = mem_high.finalize(state.frame_layout(), sink).clone();
 
             let again_label = sink.get_label();
 
             // Load the initial value.
-            asm::inst::movq_rm::new(dst_old_low, mem.clone()).emit(sink, info, state);
-            asm::inst::movq_rm::new(dst_old_high, mem.offset(8)).emit(sink, info, state);
+            asm::inst::movq_rm::new(dst_old_low, mem_low.clone()).emit(sink, info, state);
+            asm::inst::movq_rm::new(dst_old_high, mem_high).emit(sink, info, state);
 
             // again:
             sink.bind_label(again_label, state.ctrl_plane_mut());
@@ -1708,7 +1702,7 @@ pub(crate) fn emit(
                 PairedGpr::from(dst_old_high),
                 operand_low,
                 operand_high,
-                mem,
+                mem_low,
             )
             .emit(sink, info, state);
 
@@ -1825,6 +1819,15 @@ pub(crate) fn emit(
             // Nothing.
         }
 
+        Inst::LabelAddress { dst, label } => {
+            // Emit an LEA with a LabelUse given this label.
+            asm::inst::leaq_rm::new(*dst, Amode::rip_relative(*label)).emit(sink, info, state);
+        }
+
+        Inst::SequencePoint { .. } => {
+            // Nothing.
+        }
+
         Inst::External { inst } => {
             let frame = state.frame_layout();
             emit_maybe_shrink(
@@ -1911,7 +1914,7 @@ fn emit_return_call_common_sequence<T>(
     }
 }
 
-/// Conveniene trait to have an `emit` method on all `asm::inst::*` variants.
+/// Convenience trait to have an `emit` method on all `asm::inst::*` variants.
 trait ExternalEmit {
     fn emit(self, sink: &mut MachBuffer<Inst>, info: &EmitInfo, state: &mut EmitState);
 }
@@ -2096,7 +2099,7 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
             m32,
             sink,
             |dst, amode, s| leal_rm::<R>::new(dst, amode).encode(s),
-            |dst, simm32, s| addl_mi::<R>::new(dst, simm32.unsigned()).encode(s),
+            |dst, simm32, s| addl_mi::<R>::new(dst, simm32.cast_unsigned()).encode(s),
             |dst, reg, s| addl_rm::<R>::new(dst, reg).encode(s),
         ),
         Inst::leaq_rm(leaq_rm { r64, m64 }) => emit_lea(

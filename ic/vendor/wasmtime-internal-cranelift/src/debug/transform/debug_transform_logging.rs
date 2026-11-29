@@ -1,10 +1,7 @@
 use crate::{debug::Reader, translate::get_vmctx_value_label};
 use core::fmt;
 use cranelift_codegen::{LabelValueLoc, ValueLabelsRanges, ir::ValueLabel, isa::TargetIsa};
-use gimli::{
-    AttributeValue, DebuggingInformationEntry, Dwarf, LittleEndian, Unit, UnitOffset,
-    UnitSectionOffset, write,
-};
+use gimli::{AttributeValue, LittleEndian, UnitRef, write};
 
 macro_rules! dbi_log_enabled {
     () => {
@@ -22,15 +19,14 @@ macro_rules! dbi_log {
 pub(crate) use dbi_log;
 pub(crate) use dbi_log_enabled;
 
-pub struct CompileUnitSummary<'a> {
-    unit: &'a Unit<Reader<'a>, usize>,
+pub struct CompileUnitSummary<'a, 'r> {
+    unit: UnitRef<'a, Reader<'r>>,
 }
 
-impl<'a> fmt::Debug for CompileUnitSummary<'a> {
+impl<'a, 'r> fmt::Debug for CompileUnitSummary<'a, 'r> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let unit = self.unit;
-        let offs = get_offset_value(unit.header.offset());
-        write!(f, "0x{offs:08x} [")?;
+        write!(f, "0x{:08x} [", unit.header.offset().0)?;
         let comp_dir = match unit.comp_dir {
             Some(dir) => &dir.to_string_lossy(),
             None => "None",
@@ -44,59 +40,49 @@ impl<'a> fmt::Debug for CompileUnitSummary<'a> {
     }
 }
 
-pub fn log_get_cu_summary<'a>(unit: &'a Unit<Reader<'a>, usize>) -> CompileUnitSummary<'a> {
+pub fn log_get_cu_summary<'a, 'r>(unit: UnitRef<'a, Reader<'r>>) -> CompileUnitSummary<'a, 'r> {
     CompileUnitSummary { unit }
 }
 
-pub struct DieRefSummary<'a> {
-    unit: &'a Unit<Reader<'a>, usize>,
-    unit_ref: UnitOffset,
+pub struct DieRefSummary<'a, 'r> {
+    entry: &'a write::ConvertUnitEntry<'a, Reader<'r>>,
 }
 
-impl<'a> fmt::Debug for DieRefSummary<'a> {
+impl<'a, 'r> fmt::Debug for DieRefSummary<'a, 'r> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let section_offs = self.unit_ref.to_unit_section_offset(self.unit);
-        let offs = get_offset_value(section_offs);
-        write!(f, "0x{offs:08x}")
+        let section_offs = self
+            .entry
+            .offset
+            .to_unit_section_offset(&self.entry.read_unit);
+        write!(f, "0x{:08x}", section_offs.0)
     }
 }
 
-pub fn log_get_die_ref<'a>(
-    unit: &'a Unit<Reader<'a>, usize>,
-    unit_ref: UnitOffset,
-) -> DieRefSummary<'a> {
-    DieRefSummary { unit, unit_ref }
+pub fn log_get_die_ref<'a, 'r>(
+    entry: &'a write::ConvertUnitEntry<'a, Reader<'r>>,
+) -> DieRefSummary<'a, 'r> {
+    DieRefSummary { entry }
 }
 
-struct DieDetailedSummary<'a> {
-    dwarf: &'a Dwarf<Reader<'a>>,
-    unit: &'a Unit<Reader<'a>, usize>,
-    die: &'a DebuggingInformationEntry<'a, 'a, Reader<'a>>,
+struct DieDetailedSummary<'a, 'r> {
+    entry: &'a write::ConvertUnitEntry<'a, Reader<'r>>,
 }
 
-pub fn log_begin_input_die(
-    dwarf: &Dwarf<Reader<'_>>,
-    unit: &Unit<Reader<'_>, usize>,
-    die: &DebuggingInformationEntry<Reader<'_>>,
-    depth: isize,
-) {
+pub fn log_begin_input_die<'a, 'r>(entry: &'a write::ConvertUnitEntry<'a, Reader<'r>>) {
     dbi_log!(
         "=== Begin DIE at {:?} (depth = {}):\n{:?}",
-        log_get_die_ref(unit, die.offset()),
-        depth,
-        DieDetailedSummary { dwarf, unit, die }
+        log_get_die_ref(entry),
+        entry.depth,
+        DieDetailedSummary { entry }
     );
 }
 
-impl<'a> fmt::Debug for DieDetailedSummary<'a> {
+impl<'a, 'r> fmt::Debug for DieDetailedSummary<'a, 'r> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let die = self.die;
-        let unit = self.unit;
-        let dwarf = self.dwarf;
-        write!(f, "{}\n", die.tag())?;
+        let unit = self.entry.read_unit;
+        write!(f, "{}\n", self.entry.tag)?;
 
-        let mut attrs = die.attrs();
-        while let Some(attr) = attrs.next().unwrap_or(None) {
+        for attr in &self.entry.attrs {
             write!(f, "  {} (", attr.name())?;
             let attr_value = attr.value();
             match attr_value {
@@ -104,7 +90,7 @@ impl<'a> fmt::Debug for DieDetailedSummary<'a> {
                     write!(f, "{addr:08x}")
                 }
                 AttributeValue::DebugAddrIndex(index) => {
-                    if let Some(addr) = dwarf.address(unit, index).ok() {
+                    if let Some(addr) = unit.address(index).ok() {
                         write!(f, "{addr:08x}")
                     } else {
                         write!(f, "<error reading address at index: {}>", index.0)
@@ -123,18 +109,18 @@ impl<'a> fmt::Debug for DieDetailedSummary<'a> {
                 AttributeValue::String(_)
                 | AttributeValue::DebugStrRef(_)
                 | AttributeValue::DebugStrOffsetsIndex(_) => {
-                    if let Ok(s) = dwarf.attr_string(unit, attr_value) {
+                    if let Ok(s) = unit.attr_string(attr_value) {
                         write!(f, "\"{}\"", &s.to_string_lossy())
                     } else {
                         write!(f, "<error reading string>")
                     }
                 }
                 AttributeValue::RangeListsRef(_) | AttributeValue::DebugRngListsIndex(_) => {
-                    let _ = dwarf.attr_ranges_offset(unit, attr_value);
+                    let _ = unit.attr_ranges_offset(attr_value);
                     write!(f, "<TODO: rnglist dump>")
                 }
                 AttributeValue::LocationListsRef(_) | AttributeValue::DebugLocListsIndex(_) => {
-                    let _ = dwarf.attr_locations_offset(unit, attr_value);
+                    let _ = unit.attr_locations_offset(attr_value);
                     write!(f, "<TODO: loclist dump>")
                 }
                 AttributeValue::Exprloc(_) => {
@@ -153,8 +139,7 @@ impl<'a> fmt::Debug for DieDetailedSummary<'a> {
                 AttributeValue::Inline(value) => write!(f, "{value}"),
                 AttributeValue::Ordering(value) => write!(f, "{value}"),
                 AttributeValue::UnitRef(offset) => {
-                    let section_offset = offset.to_unit_section_offset(unit);
-                    write!(f, "0x{:08x}", get_offset_value(section_offset))
+                    write!(f, "0x{:08x}", offset.to_unit_section_offset(&unit).0)
                 }
                 AttributeValue::DebugInfoRef(offset) => write!(f, "0x{:08x}", offset.0),
                 unexpected_attr => write!(f, "<unexpected attr: {unexpected_attr:?}>"),
@@ -229,8 +214,8 @@ impl<'a> fmt::Debug for OutDieDetailedSummary<'a> {
                 write::AttributeValue::Ordering(value) => write!(f, "{value}"),
                 write::AttributeValue::UnitRef(unit_ref) => write!(f, "{unit_ref:?}>"),
                 write::AttributeValue::DebugInfoRef(reference) => match reference {
-                    write::Reference::Symbol(index) => write!(f, "symbol #{index}>"),
-                    write::Reference::Entry(unit_id, die_id) => {
+                    write::DebugInfoRef::Symbol(index) => write!(f, "symbol #{index}>"),
+                    write::DebugInfoRef::Entry(unit_id, die_id) => {
                         write!(f, "{die_id:?} in {unit_id:?}>")
                     }
                 },
@@ -243,44 +228,29 @@ impl<'a> fmt::Debug for OutDieDetailedSummary<'a> {
 }
 
 pub fn log_end_output_die(
-    input_die: &DebuggingInformationEntry<Reader<'_>>,
-    input_unit: &Unit<Reader<'_>, usize>,
     die_id: write::UnitEntryId,
-    unit: &write::Unit,
-    strings: &write::StringTable,
-    depth: isize,
+    entry: &write::ConvertUnitEntry<'_, Reader<'_>>,
+    unit: &write::ConvertUnit<'_, Reader<'_>>,
 ) {
     dbi_log!(
         "=== End DIE at {:?} (depth = {}):\n{:?}",
-        log_get_die_ref(input_unit, input_die.offset()),
-        depth,
+        log_get_die_ref(entry),
+        entry.depth,
         OutDieDetailedSummary {
             die_id,
-            unit,
-            strings
+            unit: &unit.unit,
+            strings: &unit.strings,
         }
     );
 }
 
-pub fn log_end_output_die_skipped(
-    input_die: &DebuggingInformationEntry<Reader<'_>>,
-    input_unit: &Unit<Reader<'_>, usize>,
-    reason: &str,
-    depth: isize,
-) {
+pub fn log_end_output_die_skipped(entry: &write::ConvertUnitEntry<'_, Reader<'_>>, reason: &str) {
     dbi_log!(
         "=== End DIE at {:?} (depth = {}):\n  Skipped as {}\n",
-        log_get_die_ref(input_unit, input_die.offset()),
-        depth,
+        log_get_die_ref(entry),
+        entry.depth,
         reason
     );
-}
-
-fn get_offset_value(offset: UnitSectionOffset) -> usize {
-    match offset {
-        UnitSectionOffset::DebugInfoOffset(offs) => offs.0,
-        UnitSectionOffset::DebugTypesOffset(offs) => offs.0,
-    }
 }
 
 pub fn log_get_value_name(value: ValueLabel) -> ValueNameSummary {

@@ -7,7 +7,7 @@
 //! component whose type is the union of any `component-type*` custom sections found in the input modules.
 //!
 //! The entry point into this process is `Linker::encode`, which analyzes and topologically sorts the input
-//! modules, then sythesizes two additional modules:
+//! modules, then synthesizes two additional modules:
 //!
 //! - `main` AKA `env`: hosts the component's single memory and function table and exports any functions needed to
 //! break dependency cycles discovered in the input modules. Those functions use `call.indirect` to invoke the real
@@ -24,8 +24,8 @@
 
 use {
     crate::encoding::{ComponentEncoder, Instance, Item, LibraryInfo, MainOrAdapter},
-    anyhow::{anyhow, bail, Context, Result},
-    indexmap::{map::Entry, IndexMap, IndexSet},
+    anyhow::{Context, Result, anyhow, bail},
+    indexmap::{IndexMap, IndexSet, map::Entry},
     metadata::{Export, ExportKey, FunctionType, GlobalType, Metadata, Type, ValueType},
     std::{
         collections::{BTreeMap, HashMap, HashSet},
@@ -37,7 +37,7 @@ use {
         CodeSection, ConstExpr, DataSection, ElementSection, Elements, EntityType, ExportKind,
         ExportSection, Function, FunctionSection, GlobalSection, ImportSection, Instruction as Ins,
         MemArg, MemorySection, MemoryType, Module, RawCustomSection, RefType, StartSection,
-        TableSection, TableType, TypeSection, ValType,
+        TableSection, TableType, TagKind, TagSection, TagType, TypeSection, ValType,
     },
     wasmparser::SymbolFlags,
 };
@@ -48,6 +48,7 @@ const PAGE_SIZE_BYTES: u32 = 65536;
 // This matches the default stack size LLVM produces:
 pub const DEFAULT_STACK_SIZE_BYTES: u32 = 16 * PAGE_SIZE_BYTES;
 const HEAP_ALIGNMENT_BYTES: u32 = 16;
+const STUB_LIBRARY_NAME: &str = "wit-component:stubs";
 
 enum Address<'a> {
     Function(u32),
@@ -70,7 +71,7 @@ struct DlOpenables<'a> {
 
     /// Linear memory addresses where global variable addresses will live
     ///
-    /// The init module will fill in the correct values at insantiation time.
+    /// The init module will fill in the correct values at instantiation time.
     global_addresses: Vec<(&'a str, &'a str, u32)>,
 
     /// Number of function references to be stored in the main module's table
@@ -100,7 +101,7 @@ impl<'a> DlOpenables<'a> {
                 let mut symbols = metadata
                     .exports
                     .iter()
-                    .map(|export| {
+                    .filter_map(|export| {
                         let name_address = memory_base + u32::try_from(buffer.len()).unwrap();
                         write_bytes_padded(&mut buffer, export.key.name.as_bytes());
 
@@ -109,9 +110,10 @@ impl<'a> DlOpenables<'a> {
                                 table_base + get_and_increment(&mut function_count),
                             ),
                             Type::Global(_) => Address::Global(export.key.name),
+                            Type::Tag(_) => return None,
                         };
 
-                        (export.key.name, name_address, address)
+                        Some((export.key.name, name_address, address))
                     })
                     .collect::<Vec<_>>();
 
@@ -257,7 +259,9 @@ impl<K: Hash + Eq + PartialEq + Debug, V: Debug> InsertUnique for HashMap<K, V> 
 
     fn insert_unique(&mut self, k: Self::Key, v: Self::Value) {
         if let Some(old_v) = self.get(&k) {
-            panic!("duplicate item inserted into map for key {k:?} (old value: {old_v:?}; new value: {v:?})");
+            panic!(
+                "duplicate item inserted into map for key {k:?} (old value: {old_v:?}; new value: {v:?})"
+            );
         }
         self.insert(k, v);
     }
@@ -267,7 +271,7 @@ impl<K: Hash + Eq + PartialEq + Debug, V: Debug> InsertUnique for HashMap<K, V> 
 /// dependencies, as well as hosting the memory and function table.
 fn make_env_module<'a>(
     metadata: &'a [Metadata<'a>],
-    function_exports: &[(&str, &FunctionType, usize)],
+    env_exports: &[EnvExport<'_>],
     cabi_realloc_exporter: Option<&str>,
     stack_size_bytes: u32,
 ) -> (Vec<u8>, DlOpenables<'a>, u32) {
@@ -303,6 +307,7 @@ fn make_env_module<'a>(
                                 shared: ty.shared,
                             })
                         }
+                        Type::Tag(_) => continue,
                     },
                 );
             }
@@ -366,6 +371,10 @@ fn make_env_module<'a>(
             add_global_export("__asyncify_data", 0, true);
         }
 
+        // The libc.so in WASI-SDK 28+ requires these:
+        add_global_export("__stack_high", stack_size_bytes, true);
+        add_global_export("__stack_low", 0, true);
+
         for metadata in metadata {
             memory_offset = align(memory_offset, 1 << metadata.mem_info.memory_alignment);
             table_offset = align(table_offset, 1 << metadata.mem_info.table_alignment);
@@ -392,19 +401,37 @@ fn make_env_module<'a>(
         }
 
         {
-            let offsets = function_exports
+            let offsets = env_exports
                 .iter()
+                .filter_map(|export| match export {
+                    EnvExport::Func { name, exporter, .. } => Some((name, exporter)),
+                    EnvExport::Tag { .. } => None,
+                })
                 .enumerate()
-                .map(|(offset, (name, ..))| (*name, table_offset + u32::try_from(offset).unwrap()))
+                .map(|(offset, (name, exporter))| {
+                    (
+                        *name,
+                        (
+                            table_offset + u32::try_from(offset).unwrap(),
+                            metadata[*exporter].name == STUB_LIBRARY_NAME,
+                        ),
+                    )
+                })
                 .collect_unique::<HashMap<_, _>>();
 
             for metadata in metadata {
                 for import in &metadata.table_address_imports {
-                    add_global_export(
-                        &format!("{}:{import}", metadata.name),
-                        *offsets.get(import).unwrap(),
-                        true,
-                    );
+                    let &(offset, is_stub) = offsets.get(import).unwrap();
+                    if is_stub
+                        && metadata
+                            .env_imports
+                            .iter()
+                            .any(|e| e.0 == *import && e.1.1.contains(SymbolFlags::BINDING_WEAK))
+                    {
+                        add_global_export(&format!("{}:{import}", metadata.name), 0, true);
+                    } else {
+                        add_global_export(&format!("{}:{import}", metadata.name), offset, true);
+                    }
                 }
             }
         }
@@ -421,7 +448,11 @@ fn make_env_module<'a>(
 
     let mut functions = FunctionSection::new();
     let mut code = CodeSection::new();
-    for (name, ty, _) in function_exports {
+    for export in env_exports {
+        let (name, ty) = match export {
+            EnvExport::Func { name, ty, .. } => (name, ty),
+            _ => continue,
+        };
         let index = get_and_increment(&mut function_count);
         types.ty().function(
             ty.parameters.iter().copied().map(ValType::from),
@@ -455,6 +486,29 @@ fn make_env_module<'a>(
         exports.export("_start", ExportKind::Func, index);
     }
 
+    let tags = {
+        let mut tags = TagSection::new();
+        for export in env_exports.iter() {
+            let (name, ty) = match export {
+                EnvExport::Tag { name, ty } => (name, ty),
+                _ => continue,
+            };
+
+            let func_type_idx = types.len();
+            types.ty().function(
+                ty.parameters.iter().copied().map(ValType::from),
+                ty.results.iter().copied().map(ValType::from),
+            );
+            let tag_idx = tags.len();
+            tags.tag(TagType {
+                kind: TagKind::Exception,
+                func_type_idx,
+            });
+            exports.export(name, ExportKind::Tag, tag_idx);
+        }
+        tags
+    };
+
     let mut module = Module::new();
 
     module.section(&types);
@@ -487,6 +541,9 @@ fn make_env_module<'a>(
         module.section(&memories);
     }
 
+    if !tags.is_empty() {
+        module.section(&tags);
+    }
     module.section(&globals);
     module.section(&exports);
     module.section(&code);
@@ -507,7 +564,7 @@ fn make_env_module<'a>(
 fn make_init_module(
     metadata: &[Metadata],
     exporters: &IndexMap<&ExportKey, (&str, &Export)>,
-    function_exports: &[(&str, &FunctionType, usize)],
+    env_exports: &[EnvExport<'_>],
     dl_openables: DlOpenables,
     indirection_table_base: u32,
 ) -> Result<Vec<u8>> {
@@ -533,7 +590,11 @@ fn make_init_module(
             }
         }
     }
-    for (_, ty, _) in function_exports {
+    for export in env_exports {
+        let ty = match export {
+            EnvExport::Func { ty, .. } => ty,
+            _ => continue,
+        };
         types.ty().function(
             ty.parameters.iter().copied().map(ValType::from),
             ty.results.iter().copied().map(ValType::from),
@@ -713,9 +774,13 @@ fn make_init_module(
         }
     }
 
-    let indirections = function_exports
+    let indirections = env_exports
         .iter()
-        .map(|(name, _, index)| {
+        .filter_map(|export| match export {
+            EnvExport::Func { name, exporter, .. } => Some((name, exporter)),
+            _ => None,
+        })
+        .map(|(name, index)| {
             add_function_import(
                 &mut imports,
                 names[index],
@@ -845,12 +910,9 @@ fn resolve_symbols<'a>(
 ) {
     let function_exporters = exporters
         .iter()
-        .filter_map(|(export, exporters)| {
-            if let Type::Function(_) = &export.ty {
-                Some((export.name, (export, exporters)))
-            } else {
-                None
-            }
+        .filter_map(|(export, exporters)| match &export.ty {
+            Type::Function(_) => Some((export.name, (export, exporters))),
+            Type::Global(_) | Type::Tag(_) => None,
         })
         .collect_unique::<IndexMap<_, _>>();
 
@@ -860,11 +922,11 @@ fn resolve_symbols<'a>(
 
     let mut triage = |metadata: &'a Metadata, export: Export<'a>| {
         if let Some((key, value)) = exporters.get_key_value(&export.key) {
+            // Note that we do not use `insert_unique` here since multiple libraries may import the same
+            // symbol, in which case we may redundantly insert the same value.
             match value.as_slice() {
                 [] => unreachable!(),
                 [exporter] => {
-                    // Note that we do not use `insert_unique` here since multiple libraries may import the same
-                    // symbol, in which case we may redundantly insert the same value.
                     resolved.insert(*key, *exporter);
                 }
                 [exporter, ..] => {
@@ -907,6 +969,19 @@ fn resolve_symbols<'a>(
                 },
             );
         }
+
+        for (name, ty) in &metadata.tag_imports {
+            triage(
+                metadata,
+                Export {
+                    key: ExportKey {
+                        name,
+                        ty: Type::Tag(ty.clone()),
+                    },
+                    flags: SymbolFlags::empty(),
+                },
+            );
+        }
     }
 
     for metadata in metadata {
@@ -924,6 +999,9 @@ fn resolve_symbols<'a>(
                         duplicates.push((metadata.name, *key, value.as_slice()));
                     }
                 }
+            } else if metadata.env_imports.iter().any(|(n, _)| n == name) {
+                // GOT entry for a function which is imported from the env module, but not exported by any library,
+                // already handled above.
             } else {
                 missing.push((
                     metadata.name,
@@ -947,7 +1025,7 @@ fn resolve_symbols<'a>(
 
 /// Recursively add a library (represented by its offset) and its dependency to the specified set, maintaining
 /// topological order (modulo cycles).
-fn topo_add<'a>(
+fn topo_add(
     sorted: &mut IndexSet<usize>,
     dependencies: &IndexMap<usize, IndexSet<usize>>,
     element: usize,
@@ -1048,19 +1126,37 @@ fn find_dependencies(
     }
 }
 
-struct EnvFunctionExports<'a> {
-    exports: Vec<(&'a str, &'a FunctionType, usize)>,
+struct EnvExports<'a> {
+    exports: Vec<EnvExport<'a>>,
     reexport_cabi_realloc: bool,
 }
 
-/// Analyze the specified metadata and generate a list of functions which should be re-exported as a
-/// `call.indirect`-based function by the main (AKA "env") module, including the offset of the library containing
-/// the original export.
-fn env_function_exports<'a>(
+enum EnvExport<'a> {
+    Func {
+        name: &'a str,
+        ty: &'a FunctionType,
+        exporter: usize,
+    },
+    Tag {
+        name: &'a str,
+        ty: &'a FunctionType,
+    },
+}
+
+/// Analyze the specified metadata and generate what needs to be exported from
+/// the main (aka "env") module.
+///
+/// This includes a list of functions which should be re-exported as a
+/// `call.indirect`-based function including the offset of the library
+/// containing the original export.
+///
+/// Additionally this includes any tags necessary that are shared amongst
+/// modules.
+fn env_exports<'a>(
     metadata: &'a [Metadata<'a>],
     exporters: &'a IndexMap<&'a ExportKey, (&'a str, &Export)>,
     topo_sorted: &[usize],
-) -> Result<EnvFunctionExports<'a>> {
+) -> Result<EnvExports<'a>> {
     let function_exporters = exporters
         .iter()
         .filter_map(|(export, exporter)| {
@@ -1091,7 +1187,11 @@ fn env_function_exports<'a>(
                     .get(name)
                     .ok_or_else(|| anyhow!("unable to find {name:?} in any library"))?;
 
-                result.push((*name, *ty, indexes[exporter]));
+                result.push(EnvExport::Func {
+                    name: *name,
+                    ty: *ty,
+                    exporter: indexes[exporter],
+                });
                 exported.insert(*name);
             }
         }
@@ -1102,17 +1202,31 @@ fn env_function_exports<'a>(
                     .unwrap()
                     .0];
                 if !seen.contains(&exporter) {
-                    result.push((*import_name, ty, exporter));
+                    result.push(EnvExport::Func {
+                        name: *import_name,
+                        ty,
+                        exporter,
+                    });
                     exported.insert(*import_name);
                 }
             }
         }
+
+        for (import_name, ty) in &metadata.tag_imports {
+            if exported.insert(import_name) {
+                result.push(EnvExport::Tag {
+                    name: *import_name,
+                    ty,
+                });
+            }
+        }
+
         seen.insert(index);
     }
 
     let reexport_cabi_realloc = exported.contains("cabi_realloc");
 
-    Ok(EnvFunctionExports {
+    Ok(EnvExports {
         exports: result,
         reexport_cabi_realloc,
     })
@@ -1218,6 +1332,9 @@ pub struct Linker {
     /// Whether to use a built-in implementation of `dlopen`/`dlsym`.
     use_built_in_libdl: bool,
 
+    /// Whether to generate debug `name` sections.
+    debug_names: bool,
+
     /// Size of stack (in bytes) to allocate in the synthesized main module
     ///
     /// If `None`, use `DEFAULT_STACK_SIZE_BYTES`.
@@ -1271,6 +1388,12 @@ impl Linker {
     /// Specify whether to use a built-in implementation of `dlopen`/`dlsym`.
     pub fn use_built_in_libdl(mut self, use_built_in_libdl: bool) -> Self {
         self.use_built_in_libdl = use_built_in_libdl;
+        self
+    }
+
+    /// Whether or not to generate debug name sections.
+    pub fn debug_names(mut self, enable: bool) -> Self {
+        self.debug_names = enable;
         self
     }
 
@@ -1374,11 +1497,8 @@ impl Linker {
                         .all(|(_, export)| export.flags.contains(SymbolFlags::BINDING_WEAK)))
             {
                 self.stub_missing_functions = false;
-                self.libraries.push((
-                    "wit-component:stubs".into(),
-                    make_stubs_module(&missing),
-                    false,
-                ));
+                self.libraries
+                    .push((STUB_LIBRARY_NAME.into(), make_stubs_module(&missing), false));
                 return self.encode();
             } else {
                 bail!(
@@ -1412,14 +1532,14 @@ impl Linker {
 
         let topo_sorted = topo_sort(metadata.len(), &dependencies)?;
 
-        let EnvFunctionExports {
-            exports: env_function_exports,
+        let EnvExports {
+            exports: env_exports,
             reexport_cabi_realloc,
-        } = env_function_exports(&metadata, &exporters, &topo_sorted)?;
+        } = env_exports(&metadata, &exporters, &topo_sorted)?;
 
         let (env_module, dl_openables, table_base) = make_env_module(
             &metadata,
-            &env_function_exports,
+            &env_exports,
             if reexport_cabi_realloc {
                 // If "env" module already reexports "cabi_realloc", we don't need to
                 // reexport it again.
@@ -1430,7 +1550,9 @@ impl Linker {
             self.stack_size.unwrap_or(DEFAULT_STACK_SIZE_BYTES),
         );
 
-        let mut encoder = ComponentEncoder::default().validate(self.validate);
+        let mut encoder = ComponentEncoder::default()
+            .validate(self.validate)
+            .debug_names(self.debug_names);
         if let Some(merge) = self.merge_imports_based_on_semver {
             encoder = encoder.merge_imports_based_on_semver(merge);
         };
@@ -1497,6 +1619,12 @@ impl Linker {
                         name: (*name).into(),
                     }
                 }))
+                .chain(metadata.tag_imports.iter().map(|(name, _ty)| Item {
+                    alias: (*name).into(),
+                    kind: ExportKind::Tag,
+                    which: MainOrAdapter::Main,
+                    name: (*name).into(),
+                }))
                 .chain(if metadata.is_asyncified {
                     vec![
                         Item {
@@ -1529,12 +1657,16 @@ impl Linker {
                 .iter()
                 .copied()
                 .map(global_item)
-                .chain(["__heap_base", "__heap_end"].into_iter().map(|name| Item {
-                    alias: name.into(),
-                    kind: ExportKind::Global,
-                    which: MainOrAdapter::Main,
-                    name: name.into(),
-                }))
+                .chain(
+                    ["__heap_base", "__heap_end", "__stack_high", "__stack_low"]
+                        .into_iter()
+                        .map(|name| Item {
+                            alias: name.into(),
+                            kind: ExportKind::Global,
+                            which: MainOrAdapter::Main,
+                            name: name.into(),
+                        }),
+                )
                 .collect();
 
             let func_items = metadata
@@ -1583,7 +1715,7 @@ impl Linker {
                 &make_init_module(
                     &metadata,
                     &exporters,
-                    &env_function_exports,
+                    &env_exports,
                     dl_openables,
                     table_base,
                 )?,

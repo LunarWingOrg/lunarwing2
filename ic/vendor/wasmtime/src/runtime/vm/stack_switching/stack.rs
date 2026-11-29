@@ -1,17 +1,18 @@
 //! This module contains a modified version of the `wasmtime_fiber` crate,
 //! specialized for executing stack switching continuations.
 
-use anyhow::Result;
+use crate::Result;
 use core::ops::Range;
 
 use crate::runtime::vm::stack_switching::VMHostArray;
 use crate::runtime::vm::{VMContext, VMFuncRef, ValRaw};
 
-cfg_if::cfg_if! {
-    if #[cfg(all(feature = "stack-switching", unix, target_arch = "x86_64"))] {
+cfg_select! {
+    all(feature = "stack-switching", unix, target_arch = "x86_64") => {
         mod unix;
         use unix as imp;
-    } else {
+    }
+    _ => {
         mod dummy;
         use dummy as imp;
     }
@@ -105,7 +106,7 @@ impl VMContinuationStack {
         args: *mut VMHostArray<ValRaw>,
         parameter_count: u32,
         return_value_count: u32,
-    ) {
+    ) -> Result<()> {
         self.0.initialize(
             func_ref,
             caller_vmctx,

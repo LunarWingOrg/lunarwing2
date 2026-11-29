@@ -1,4 +1,3 @@
-use super::structref::{initialize_field_impl, read_field_impl};
 use crate::{
     StorageType, Val,
     prelude::*,
@@ -6,7 +5,7 @@ use crate::{
     store::{AutoAssertNoGc, InstanceId},
 };
 use core::fmt;
-use wasmtime_environ::{DefinedTagIndex, GcExceptionLayout, VMGcKind};
+use wasmtime_environ::{DefinedTagIndex, GcStructLayout, VMGcKind};
 
 /// A `VMGcRef` that we know points to an `exn`.
 ///
@@ -41,15 +40,17 @@ impl VMGcRef {
             return false;
         }
 
-        let header = gc_heap.header(&self);
-        header.kind().matches(VMGcKind::ExnRef)
+        match gc_heap.header(&self) {
+            Ok(header) => header.kind().matches(VMGcKind::ExnRef),
+            Err(_) => false,
+        }
     }
 
     /// Create a new `VMExnRef` from the given `gc_ref`.
     ///
     /// If this is not a GC reference to an `exnref`, `Err(self)` is
     /// returned.
-    pub fn into_exnref(self, gc_heap: &impl GcHeap) -> Result<VMExnRef, VMGcRef> {
+    pub fn into_exnref(self, gc_heap: &(impl GcHeap + ?Sized)) -> Result<VMExnRef, VMGcRef> {
         if self.is_exnref(gc_heap) {
             Ok(self.into_exnref_unchecked())
         } else {
@@ -100,6 +101,16 @@ impl VMExnRef {
         &self.0
     }
 
+    /// Get a mutable borrow on the underlying `VMGcRef`.
+    ///
+    /// Requires that the mutation retains the reference's invariants,
+    /// namely: not null, and pointing to a valid exnref object. Doing
+    /// otherwise is memory safe, but will lead to general
+    /// incorrectness.
+    pub fn as_gc_ref_mut(&mut self) -> &mut VMGcRef {
+        &mut self.0
+    }
+
     /// Clone this `VMExnRef`, running any GC barriers as necessary.
     pub fn clone(&self, gc_store: &mut GcStore) -> Self {
         Self(gc_store.clone_gc_ref(&self.0))
@@ -134,12 +145,12 @@ impl VMExnRef {
     pub fn read_field(
         &self,
         store: &mut AutoAssertNoGc,
-        layout: &GcExceptionLayout,
+        layout: &GcStructLayout,
         ty: &StorageType,
         field: usize,
-    ) -> Val {
+    ) -> Result<Val> {
         let offset = layout.fields[field].offset;
-        read_field_impl(self.as_gc_ref(), store, ty, offset)
+        self.as_gc_ref().read_val(store, ty, offset)
     }
 
     /// Initialize a field in this exnref that is currently uninitialized.
@@ -161,50 +172,48 @@ impl VMExnRef {
     pub fn initialize_field(
         &self,
         store: &mut AutoAssertNoGc,
-        layout: &GcExceptionLayout,
+        layout: &GcStructLayout,
         ty: &StorageType,
         field: usize,
         val: Val,
     ) -> Result<()> {
         debug_assert!(val._matches_ty(&store, &ty.unpack())?);
         let offset = layout.fields[field].offset;
-        initialize_field_impl(self.as_gc_ref(), store, ty, offset, val)
+        self.as_gc_ref().initialize_val(store, ty, offset, val)
     }
 
     /// Initialize the tag referenced by this exception object.
     pub fn initialize_tag(
         &self,
         store: &mut AutoAssertNoGc,
-        layout: &GcExceptionLayout,
         instance: InstanceId,
         tag: DefinedTagIndex,
     ) -> Result<()> {
+        let layouts = store.engine().gc_runtime().unwrap().layouts();
+        let instance_offset = layouts.exception_tag_instance_offset();
+        let tag_offset = layouts.exception_tag_defined_offset();
+        let store = store.require_gc_store_mut()?;
         store
-            .gc_store_mut()?
-            .gc_object_data(&self.0)
-            .write_u32(layout.tag_offset, instance.as_u32());
+            .gc_object_data(&self.0)?
+            .write_u32(instance_offset, instance.as_u32())?;
         store
-            .gc_store_mut()?
-            .gc_object_data(&self.0)
-            .write_u32(layout.tag_offset + 4, tag.as_u32());
+            .gc_object_data(&self.0)?
+            .write_u32(tag_offset, tag.as_u32())?;
         Ok(())
     }
 
     /// Get the tag referenced by this exception object.
-    pub fn tag(
-        &self,
-        store: &mut AutoAssertNoGc,
-        layout: &GcExceptionLayout,
-    ) -> Result<(InstanceId, DefinedTagIndex)> {
+    pub fn tag(&self, store: &mut AutoAssertNoGc) -> Result<(InstanceId, DefinedTagIndex)> {
+        let layouts = store.engine().gc_runtime().unwrap().layouts();
+        let instance_offset = layouts.exception_tag_instance_offset();
+        let tag_offset = layouts.exception_tag_defined_offset();
         let instance = store
-            .gc_store_mut()?
-            .gc_object_data(&self.0)
-            .read_u32(layout.tag_offset);
+            .require_gc_store_mut()?
+            .gc_object_data(&self.0)?
+            .read_u32(instance_offset)?;
         let instance = InstanceId::from_u32(instance);
-        let tag = store
-            .gc_store_mut()?
-            .gc_object_data(&self.0)
-            .read_u32(layout.tag_offset + 4);
+        let store = store.require_gc_store_mut()?;
+        let tag = store.gc_object_data(&self.0)?.read_u32(tag_offset)?;
         let tag = DefinedTagIndex::from_u32(tag);
         Ok((instance, tag))
     }
