@@ -1201,9 +1201,8 @@ async fn vision_analyze_handler(
                         .metrics
                         .vl_fallback_count
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    degradation = Some(format!(
-                        "vision backend call failed; answered with OCR only: {e}"
-                    ));
+                    degradation =
+                        Some("vision backend call failed; answered with OCR only".to_string());
                     None
                 }
             }
