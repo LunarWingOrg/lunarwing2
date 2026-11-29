@@ -15,9 +15,9 @@
 //!   add-tenant path; existing tenants upgraded to a seed-capable binary
 //!   never carry it and are never seeded.
 //! - **Runs once.** A valid JSON state file records a completed pass and
-//!   suppresses bootstrap on later startups. Per-note failures are logged
-//!   and recorded without blocking the marker, which is published atomically
-//!   after the pass. If no valid marker is present, the next enabled startup
+//!   suppresses bootstrap on later startups. Operational failures and invalid
+//!   source notes are logged and recorded without blocking the marker, which
+//!   is published atomically after the pass. If no valid marker is present, the next enabled startup
 //!   retries the import. An operator can force a re-seed by deleting the
 //!   state file.
 //! - **Never overwrites.** A note whose workspace path already exists is
@@ -412,10 +412,11 @@ async fn apply_parsed_note(
 /// Enumerate importable note files, sorted for a deterministic pass order.
 ///
 /// Mirrors the lw2studymcp slug rules (lowercase, `_` → `-`, collapsed
-/// dashes). Dotfiles, non-Markdown files, symlinks, invalid slugs, and the
-/// reserved coordination wire namespace are skipped. When normalized sources
-/// target the same workspace path, the first source path wins and every other
-/// source is logged and counted as a collision.
+/// dashes). Dotfiles, non-Markdown files, symlinks, and the reserved
+/// coordination wire namespace are skipped. Invalid slugs are logged and
+/// counted as invalid source notes. When normalized sources target the same
+/// workspace path, the first source path wins and every other source is
+/// logged and counted as a collision.
 fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
     let mut notes = Vec::new();
     let mut skipped_invalid = 0_u32;
