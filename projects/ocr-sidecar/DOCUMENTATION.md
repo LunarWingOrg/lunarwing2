@@ -337,7 +337,7 @@ Provide native LunarWing integration via a sandboxed WebAssembly component.
 
 #### Features
 
-- Accepts base64 images or workspace file paths
+- Accepts base64-encoded image bytes in `image`; rejects filesystem paths in that field with an actionable error
 - Supports all three modes: `text`, `describe`, `auto`
 - Custom prompt support
 - Configurable OCR language
