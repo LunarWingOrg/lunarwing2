@@ -2,7 +2,7 @@
 
 The service in `projects/ocr-sidecar/` provides Tesseract OCR and optional vision-language analysis for LunarWing. The daemon uses it automatically for inbound image attachments when `VISION_SERVICE_URL` is configured; the `vision-analyze` WASM tool uses the same host-injected service URL and credential.
 
-The `vision-analyze` registry manifest is version `0.2.5`.
+The `vision-analyze` registry manifest is version `0.2.6`.
 
 ## Canonical Documentation
 
