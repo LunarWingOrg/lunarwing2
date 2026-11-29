@@ -612,6 +612,21 @@ fn build_rig_request(
     Ok(request)
 }
 
+fn usage_has_values(usage: RigUsage) -> bool {
+    [
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+        usage.cached_input_tokens,
+        usage.cache_creation_input_tokens,
+        usage.tool_use_prompt_tokens,
+        usage.reasoning_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|tokens| tokens > 0)
+}
+
 fn token_usage(usage: RigUsage) -> TokenUsage {
     TokenUsage {
         input_tokens: saturate_u32(usage.input_tokens.unwrap_or(0)),
@@ -722,10 +737,7 @@ impl RigStreamState {
     }
 
     fn done(&self, response: RigResponse) -> LlmStreamChunk {
-        let usage = response
-            .usage
-            .is_reported()
-            .then(|| token_usage(response.usage));
+        let usage = usage_has_values(response.usage).then(|| token_usage(response.usage));
         let finish_reason = reported_finish_reason(&response)
             .map(|reason| reason.as_str().to_string())
             .unwrap_or_else(|| {
@@ -1464,6 +1476,29 @@ mod tests {
                     cache_read_input_tokens: 2,
                     cache_creation_input_tokens: 0,
                 }),
+                finish_reason,
+            })) if finish_reason == "unknown"
+        ));
+    }
+
+    #[tokio::test]
+    async fn complete_stream_with_only_zero_usage_omits_usage() {
+        let model = ScriptedCompletionModel::new(vec![Ok(RawStreamingChoice::FinalResponse(
+            TestStreamingResponse::new(0, 0, 0),
+        ))]);
+        let adapter = RigAdapter::from_erased_model(model, "test-model");
+
+        let chunks = adapter
+            .complete_stream(CompletionRequest::new(vec![ChatMessage::user("hi")]))
+            .await
+            .expect("stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert!(matches!(
+            chunks.last(),
+            Some(Ok(LlmStreamChunk::Done {
+                usage: None,
                 finish_reason,
             })) if finish_reason == "unknown"
         ));
