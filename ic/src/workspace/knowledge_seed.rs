@@ -109,7 +109,9 @@ pub struct KnowledgeSeedReport {
     pub notes_skipped_existing: u32,
     /// Missing notes deferred by per-pass limits.
     pub notes_deferred: u32,
-    /// Notes that failed to parse or write (see logs).
+    /// Source notes rejected deterministically by validation (see logs).
+    pub notes_skipped_invalid: u32,
+    /// Notes that failed to read or write because of an operational error (see logs).
     pub notes_failed: u32,
     /// Source notes discarded because another source owns their workspace path.
     pub notes_collided: u32,
@@ -133,6 +135,8 @@ struct KnowledgeSeedState {
     source_home: PathBuf,
     notes_seeded: u32,
     notes_skipped_existing: u32,
+    #[serde(default)]
+    notes_skipped_invalid: u32,
     /// Notes that failed to import (logged during the pass).
     notes_failed: u32,
 }
@@ -153,6 +157,7 @@ struct NoteFile {
 struct CollectedNotes {
     notes: Vec<NoteFile>,
     collided: u32,
+    skipped_invalid: u32,
 }
 
 /// Result of importing a single note.
@@ -161,6 +166,12 @@ enum SeedOutcome {
     Seeded(usize),
     AlreadyExists,
     Deferred,
+}
+
+#[derive(Debug)]
+enum SeedNoteError {
+    Invalid(String),
+    Failed(String),
 }
 
 /// Run the one-shot seed when enabled and not yet completed.
@@ -246,8 +257,9 @@ pub async fn run_additive_knowledge_import(
 
     let collected = collect_note_files(&notes_dir);
     let mut report = KnowledgeSeedReport {
-        notes_found: collected.collided,
+        notes_found: collected.collided.saturating_add(collected.skipped_invalid),
         notes_collided: collected.collided,
+        notes_skipped_invalid: collected.skipped_invalid,
         ..Default::default()
     };
     for note in collected.notes {
@@ -265,7 +277,14 @@ pub async fn run_additive_knowledge_import(
             Ok(SeedOutcome::Deferred) => {
                 report.notes_deferred = report.notes_deferred.saturating_add(1);
             }
-            Err(error) => {
+            Err(SeedNoteError::Invalid(reason)) => {
+                report.notes_skipped_invalid = report.notes_skipped_invalid.saturating_add(1);
+                tracing::warn!(
+                    "knowledge import: {}: skipped invalid source note: {reason}",
+                    note.path.display()
+                );
+            }
+            Err(SeedNoteError::Failed(error)) => {
                 report.notes_failed = report.notes_failed.saturating_add(1);
                 tracing::warn!("knowledge import: {}: {error}", note.path.display());
             }
@@ -287,10 +306,15 @@ async fn seed_note(
     note: &NoteFile,
     allow_new_note: bool,
     remaining_bytes: usize,
-) -> Result<SeedOutcome, String> {
-    let raw =
-        std::fs::read_to_string(&note.path).map_err(|error| format!("read failed: {error}"))?;
-    let parsed = parse_note(note, &raw)?;
+) -> Result<SeedOutcome, SeedNoteError> {
+    let raw = std::fs::read_to_string(&note.path).map_err(|error| {
+        if error.kind() == ErrorKind::InvalidData {
+            SeedNoteError::Invalid(format!("source is not valid UTF-8: {error}"))
+        } else {
+            SeedNoteError::Failed(format!("read failed: {error}"))
+        }
+    })?;
+    let parsed = parse_note(note, &raw).map_err(SeedNoteError::Invalid)?;
     let path = note_path(&note.agent, &note.topic);
     let lookup = workspace.read_primary(&path).await;
     apply_parsed_note(
@@ -302,11 +326,15 @@ async fn seed_note(
         remaining_bytes,
     )
     .await
+    .map_err(SeedNoteError::Failed)
 }
 
 /// Parse and validate one checkout note's title, body, and metadata.
 fn parse_note(note: &NoteFile, raw: &str) -> Result<ParsedNote, String> {
     let source_bytes = raw.len();
+    if raw.contains('\0') {
+        return Err("source contains a NUL byte".to_string());
+    }
     let (metadata_json, markdown) = split_note(raw)?;
     let (title, body) = extract_title(markdown, &note.topic);
     if title.len() > MAX_TITLE_BYTES {
@@ -390,6 +418,7 @@ async fn apply_parsed_note(
 /// source is logged and counted as a collision.
 fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
     let mut notes = Vec::new();
+    let mut skipped_invalid = 0_u32;
     let wire_prefix = format!("{WIRE_AGENT_PREFIX}-");
     let Ok(agents) = std::fs::read_dir(notes_dir) else {
         return CollectedNotes::default();
@@ -409,10 +438,10 @@ fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
         if raw_agent.starts_with('.')
             || agent == WIRE_AGENT_PREFIX
             || agent.starts_with(&wire_prefix)
-            || !is_valid_slug(&agent, MAX_SLUG_BYTES)
         {
             continue;
         }
+        let valid_agent = is_valid_slug(&agent, MAX_SLUG_BYTES);
         let Ok(files) = std::fs::read_dir(&agent_dir) else {
             continue;
         };
@@ -431,7 +460,20 @@ fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
                 continue;
             }
             let topic = normalize_slug(stem);
+            if !valid_agent {
+                skipped_invalid = skipped_invalid.saturating_add(1);
+                tracing::warn!(
+                    "knowledge import: {}: skipped invalid source note: agent '{raw_agent}' is not a lowercase slug",
+                    file_entry.path().display()
+                );
+                continue;
+            }
             if !is_valid_slug(&topic, MAX_SLUG_BYTES) {
+                skipped_invalid = skipped_invalid.saturating_add(1);
+                tracing::warn!(
+                    "knowledge import: {}: skipped invalid source note: topic '{topic}' is not a lowercase slug",
+                    file_entry.path().display()
+                );
                 continue;
             }
             notes.push(NoteFile {
@@ -442,7 +484,9 @@ fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
         }
     }
     notes.sort_by(|a, b| a.path.cmp(&b.path));
-    deduplicate_notes(notes)
+    let mut collected = deduplicate_notes(notes);
+    collected.skipped_invalid = skipped_invalid;
+    collected
 }
 
 fn deduplicate_notes(notes: Vec<NoteFile>) -> CollectedNotes {
@@ -695,6 +739,7 @@ fn save_state(
         source_home: config.source_home.clone(),
         notes_seeded: report.notes_seeded,
         notes_skipped_existing: report.notes_skipped_existing,
+        notes_skipped_invalid: report.notes_skipped_invalid,
         notes_failed: report.notes_failed,
     };
     let json = serde_json::to_vec_pretty(&state).context("serialize completion marker")?;
@@ -846,6 +891,7 @@ mod tests {
         };
         write("rarity", "real-note.md");
         write("rarity", "UPPER_Slug.md");
+        write("rarity", "main.rs.md");
         write("coord-rarity-deadbeef", "wire-note.md");
         write(".hidden-agent", "hidden.md");
         write("rarity", "not-a-note.txt");
@@ -864,8 +910,10 @@ mod tests {
                 .expect("directory symlink");
         }
 
-        let found = collect_note_files(&notes).notes;
-        let mut paths: Vec<String> = found
+        let collected = collect_note_files(&notes);
+        assert_eq!(collected.skipped_invalid, 1);
+        let mut paths: Vec<String> = collected
+            .notes
             .iter()
             .map(|note| format!("{}/{}", note.agent, note.topic))
             .collect();
@@ -1259,6 +1307,55 @@ mod tests {
                 .expect("deterministic winner");
             assert!(document.content.contains("winning source body"));
             assert!(!document.content.contains("losing source body"));
+        }
+
+        #[tokio::test]
+        async fn additive_import_skips_invalid_sources_without_failing_valid_notes() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Workspace::new_with_db("alice", db);
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            write_note(&notes_dir, "rarity", "valid.md", "# Valid\n\nvalid body\n");
+            write_note(&notes_dir, "rarity", "empty.md", "# Heading only\n");
+            write_note(
+                &notes_dir,
+                "rarity",
+                "oversize.md",
+                &format!("# Oversize\n\n{}", "x".repeat(MAX_CONTENT_BYTES + 1)),
+            );
+            write_note(&notes_dir, "rarity", "nul.md", "# NUL\n\nbody \0 byte\n");
+            write_note(
+                &notes_dir,
+                "rarity",
+                "dotted-tag.md",
+                "<!-- study-notes-metadata\n{\"tags\":[\"v2.1.0.0\"]}\n-->\n\n# Dotted\n\nbody\n",
+            );
+            write_note(
+                &notes_dir,
+                "rarity",
+                "main.rs.md",
+                "# Invalid topic\n\nbody\n",
+            );
+            std::fs::write(notes_dir.join("rarity/not-utf8.md"), b"# Invalid\n\n\xff")
+                .expect("invalid UTF-8 fixture");
+
+            let report = run_additive_knowledge_import(
+                &workspace,
+                fixture.path(),
+                KnowledgeImportLimits::unlimited(),
+            )
+            .await;
+
+            assert_eq!(report.notes_found, 7);
+            assert_eq!(report.notes_seeded, 1);
+            assert_eq!(report.notes_skipped_invalid, 6);
+            assert_eq!(report.notes_failed, 0);
+            assert_eq!(report.notes_deferred, 0);
+            let valid = workspace
+                .read_primary(&note_path("rarity", "valid"))
+                .await
+                .expect("valid note");
+            assert!(valid.content.contains("valid body"));
         }
 
         /// A lookup that fails for a reason other than `DocumentNotFound` is
