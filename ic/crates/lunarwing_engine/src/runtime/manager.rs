@@ -282,15 +282,22 @@ impl ThreadManager {
 
     /// Preamble for a thread, selected by its host-stamped shared flag.
     ///
-    /// A shared thread prefers the group variant; if the host supplied none it
-    /// falls back to the direct preamble (older hosts), never the reverse.
-    fn preamble_for(&self, shared_conversation: bool) -> Option<&str> {
+    /// Returns the text plus whether it is the group variant. A shared thread
+    /// prefers the group variant; if the host supplied none it falls back to the
+    /// direct preamble (older hosts), never the reverse.
+    fn preamble_for(&self, shared_conversation: bool) -> Option<(&str, bool)> {
         if shared_conversation {
-            self.identity_preamble_group
-                .as_deref()
-                .or(self.identity_preamble.as_deref())
+            match self.identity_preamble_group.as_deref() {
+                Some(group) => Some((group, true)),
+                None => self
+                    .identity_preamble
+                    .as_deref()
+                    .map(|direct| (direct, false)),
+            }
         } else {
-            self.identity_preamble.as_deref()
+            self.identity_preamble
+                .as_deref()
+                .map(|direct| (direct, false))
         }
     }
 
@@ -875,8 +882,12 @@ impl ThreadManager {
             .with_store(Arc::clone(&self.store));
         // The thread's own host-stamped shared flag picks the preamble; room
         // turns must never receive the direct (MEMORY/profile) variant.
-        if let Some(identity) = self.preamble_for(shared_conversation) {
-            exec_loop = exec_loop.with_identity_preamble(identity.to_string());
+        if let Some((identity, is_group)) = self.preamble_for(shared_conversation) {
+            exec_loop = if is_group {
+                exec_loop.with_group_identity_preamble(identity.to_string())
+            } else {
+                exec_loop.with_identity_preamble(identity.to_string())
+            };
         }
 
         // Spawn background task
@@ -2240,8 +2251,11 @@ mod tests {
         mgr.set_identity_preamble(Some("DIRECT MEMORY PROFILE".into()));
         mgr.set_identity_preamble_group(Some("GROUP IDENTITY ONLY".into()));
 
-        assert_eq!(mgr.preamble_for(true), Some("GROUP IDENTITY ONLY"));
-        assert_eq!(mgr.preamble_for(false), Some("DIRECT MEMORY PROFILE"));
+        assert_eq!(mgr.preamble_for(true), Some(("GROUP IDENTITY ONLY", true)));
+        assert_eq!(
+            mgr.preamble_for(false),
+            Some(("DIRECT MEMORY PROFILE", false))
+        );
     }
 
     #[test]
@@ -2252,12 +2266,12 @@ mod tests {
         let mut mgr = make_manager(MockLlm::text("unused"));
         mgr.set_identity_preamble(Some("DIRECT".into()));
 
-        assert_eq!(mgr.preamble_for(true), Some("DIRECT"));
-        assert_eq!(mgr.preamble_for(false), Some("DIRECT"));
+        assert_eq!(mgr.preamble_for(true), Some(("DIRECT", false)));
+        assert_eq!(mgr.preamble_for(false), Some(("DIRECT", false)));
 
         mgr.set_identity_preamble_group(Some("GROUP".into()));
-        assert_eq!(mgr.preamble_for(true), Some("GROUP"));
-        assert_eq!(mgr.preamble_for(false), Some("DIRECT"));
+        assert_eq!(mgr.preamble_for(true), Some(("GROUP", true)));
+        assert_eq!(mgr.preamble_for(false), Some(("DIRECT", false)));
     }
 
     #[tokio::test]

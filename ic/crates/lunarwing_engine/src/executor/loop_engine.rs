@@ -125,6 +125,10 @@ pub struct ExecutionLoop {
     /// (bridge) reads these files and supplies the assembled text here. Without
     /// it, the engine uses only the generic CodeAct persona.
     identity_preamble: Option<String>,
+    /// Whether [`Self::identity_preamble`] is the group-aware variant. Only a
+    /// group preamble may compose a shared thread's prompt (WI#940); a host
+    /// that supplied none falls back to the direct text and never rebuilds.
+    identity_preamble_is_group: bool,
     /// Cancels in-flight provider or tool work when the thread is stopped. The
     /// manager supplies the running thread's token; direct unit-test construction
     /// gets a fresh, never-cancelled token.
@@ -155,6 +159,7 @@ impl ExecutionLoop {
             store: None,
             platform_info: None,
             identity_preamble: None,
+            identity_preamble_is_group: false,
             cancellation: CancellationToken::new(),
         }
     }
@@ -167,11 +172,28 @@ impl ExecutionLoop {
 
     /// Set the tenant identity/persona preamble (prepended to the system
     /// prompt). Supplied by the host, which reads the workspace identity files.
+    ///
+    /// This is the direct-context variant. Use
+    /// [`Self::with_group_identity_preamble`] for a shared thread's prompt.
     pub fn with_identity_preamble(mut self, identity: String) -> Self {
         let trimmed = identity.trim();
         if !trimmed.is_empty() {
             self.identity_preamble = Some(trimmed.to_string());
         }
+        self.identity_preamble_is_group = false;
+        self
+    }
+
+    /// Set the group-aware identity/persona preamble (room conversations).
+    ///
+    /// A shared thread composes its System message from this variant and may
+    /// rebuild a prompt composed from the direct one (WI#940).
+    pub fn with_group_identity_preamble(mut self, identity: String) -> Self {
+        let trimmed = identity.trim();
+        if !trimmed.is_empty() {
+            self.identity_preamble = Some(trimmed.to_string());
+        }
+        self.identity_preamble_is_group = true;
         self
     }
 
@@ -376,7 +398,7 @@ impl ExecutionLoop {
         // System message was not composed from the shared variant, drop it and
         // let this run rebuild the prompt — history (user/assistant/tool
         // turns) is untouched.
-        if self.thread.config.shared_conversation {
+        if self.thread.config.shared_conversation && self.identity_preamble_is_group {
             let composed_shared = self
                 .thread
                 .metadata
@@ -477,7 +499,8 @@ impl ExecutionLoop {
             // WI#940: record which preamble variant composed this System
             // message so a later run on a shared thread can tell whether it is
             // safe to reuse (see the repair pass above).
-            let scope = if self.thread.config.shared_conversation {
+            let scope = if self.thread.config.shared_conversation && self.identity_preamble_is_group
+            {
                 "shared"
             } else {
                 "direct"
@@ -1094,7 +1117,7 @@ mod tests {
             ..ThreadConfig::default()
         };
         let (exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
-        let mut exec = exec.with_identity_preamble("GROUP PREAMBLE ONLY".to_string());
+        let mut exec = exec.with_group_identity_preamble("GROUP PREAMBLE ONLY".to_string());
         exec.thread
             .messages
             .insert(0, ThreadMessage::system("LEAKED_MEMORY_MARKER".to_string()));
