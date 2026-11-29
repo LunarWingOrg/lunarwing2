@@ -29,6 +29,20 @@ enum RetrievalPurpose {
     Mission,
 }
 
+/// Who may see automatically recalled memory.
+///
+/// Prompt composition is not the only way personal context reaches a turn:
+/// keyword recall injects stored docs directly. Room turns therefore need the
+/// same scoping as the group-aware system prompt, applied here rather than in
+/// the prompt so no caller can forget it (WI#940).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationScope {
+    /// Direct message / private session: the owner's docs plus shared docs.
+    Direct,
+    /// Multi-actor room: shared docs only, fail-closed.
+    Shared,
+}
+
 impl RetrievalEngine {
     pub fn new(store: Arc<dyn Store>) -> Self {
         Self { store }
@@ -40,12 +54,17 @@ impl RetrievalEngine {
     /// whole-token overlap, and returns empty for queries without relevant
     /// matches. An empty result is not evidence that no stored memory exists;
     /// explicit memory search remains available for deliberate investigation.
+    ///
+    /// `scope` gates personal docs: a room turn must pass
+    /// [`ConversationScope::Shared`] so the owner's private memory docs are
+    /// never recalled into a shared conversation.
     pub async fn retrieve_context(
         &self,
         project_id: ProjectId,
         user_id: &str,
         query: &str,
         max_docs: usize,
+        scope: ConversationScope,
     ) -> Result<Vec<MemoryDoc>, EngineError> {
         self.retrieve_for(
             project_id,
@@ -53,6 +72,7 @@ impl RetrievalEngine {
             query,
             max_docs,
             RetrievalPurpose::Conversation,
+            scope,
         )
         .await
     }
@@ -73,6 +93,9 @@ impl RetrievalEngine {
             query,
             max_docs,
             RetrievalPurpose::Mission,
+            // Mission threads run on their own private surface; they are never
+            // a shared conversation, so room scoping does not apply.
+            ConversationScope::Direct,
         )
         .await
     }
@@ -84,24 +107,32 @@ impl RetrievalEngine {
         query: &str,
         max_docs: usize,
         purpose: RetrievalPurpose,
+        scope: ConversationScope,
     ) -> Result<Vec<MemoryDoc>, EngineError> {
         let keywords = extract_keywords(query);
         if max_docs == 0 || (keywords.is_empty() && purpose == RetrievalPurpose::Conversation) {
             return Ok(Vec::new());
         }
 
-        // Include both user-owned and shared system docs for context retrieval.
-        let all_docs: Vec<MemoryDoc> = self
-            .store
-            .list_memory_docs_with_shared(project_id, user_id)
-            .await?
-            .into_iter()
-            // Skills use deterministic activation in the orchestrator. Generic
-            // retrieval must not bypass that selector and inject them as knowledge.
-            .filter(|doc| doc.doc_type != DocType::Skill)
-            .filter(crate::memory::insights::recallable)
-            .filter(|doc| purpose == RetrievalPurpose::Mission || !is_engine_maintenance(doc))
-            .collect();
+        // Direct conversations recall both user-owned and shared system docs.
+        // A shared (room) conversation may only recall the tenant's shared
+        // docs: personal docs are the owner's private context and must not
+        // reach other actors in the room.
+        let all_docs: Vec<MemoryDoc> = match scope {
+            ConversationScope::Direct => {
+                self.store
+                    .list_memory_docs_with_shared(project_id, user_id)
+                    .await?
+            }
+            ConversationScope::Shared => self.store.list_shared_memory_docs(project_id).await?,
+        }
+        .into_iter()
+        // Skills use deterministic activation in the orchestrator. Generic
+        // retrieval must not bypass that selector and inject them as knowledge.
+        .filter(|doc| doc.doc_type != DocType::Skill)
+        .filter(crate::memory::insights::recallable)
+        .filter(|doc| purpose == RetrievalPurpose::Mission || !is_engine_maintenance(doc))
+        .collect();
         if all_docs.is_empty() {
             return Ok(Vec::new());
         }
@@ -341,7 +372,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "web_search error", 5)
+            .retrieve_context(
+                project,
+                "test-user",
+                "web_search error",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert!(!docs.is_empty());
@@ -373,14 +410,26 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs_a = engine
-            .retrieve_context(project_a, "test-user", "lesson", 5)
+            .retrieve_context(
+                project_a,
+                "test-user",
+                "lesson",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs_a.len(), 1);
         assert!(docs_a[0].title.contains("project A"));
 
         let docs_b = engine
-            .retrieve_context(project_b, "test-user", "lesson", 5)
+            .retrieve_context(
+                project_b,
+                "test-user",
+                "lesson",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs_b.len(), 1);
@@ -416,7 +465,7 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "lesson", 2)
+            .retrieve_context(project, "test-user", "lesson", 2, ConversationScope::Direct)
             .await
             .unwrap();
         assert_eq!(docs.len(), 2);
@@ -509,7 +558,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "scheduler dispatch", 5)
+            .retrieve_context(
+                project,
+                "test-user",
+                "scheduler dispatch",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
 
@@ -553,14 +608,20 @@ mod tests {
             "quantum flute repair",
         ] {
             let docs = engine
-                .retrieve_context(project, "test-user", query, 5)
+                .retrieve_context(project, "test-user", query, 5, ConversationScope::Direct)
                 .await
                 .unwrap();
             assert!(docs.is_empty(), "unexpected recall for {query:?}");
         }
         // A genuine partial match remains useful even with extra query terms.
         let docs = engine
-            .retrieve_context(project, "test-user", "review zebra unicorn", 5)
+            .retrieve_context(
+                project,
+                "test-user",
+                "review zebra unicorn",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs.len(), 1);
@@ -610,7 +671,13 @@ mod tests {
         let store = make_store(fixtures);
         let engine = RetrievalEngine::new(store.clone());
         let docs = engine
-            .retrieve_context(project, "test-user", "repair", 50)
+            .retrieve_context(
+                project,
+                "test-user",
+                "repair",
+                50,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(docs.len(), 2);
@@ -641,7 +708,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "anything", 5)
+            .retrieve_context(
+                project,
+                "test-user",
+                "anything",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert!(docs.is_empty());
@@ -669,7 +742,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "selection proof", 5)
+            .retrieve_context(
+                project,
+                "test-user",
+                "selection proof",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
 
@@ -700,11 +779,62 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_context(project, "test-user", "search", 5)
+            .retrieve_context(project, "test-user", "search", 5, ConversationScope::Direct)
             .await
             .unwrap();
         assert_eq!(docs.len(), 2);
         // Spec should rank first due to higher type weight
         assert_eq!(docs[0].doc_type, DocType::Spec);
+    }
+
+    #[tokio::test]
+    async fn shared_scope_excludes_personal_docs() {
+        // WI#940: a room turn must not recall the owner's personal memory docs
+        // through automatic retrieval, regardless of keyword match strength.
+        let project = ProjectId::new();
+        let store = make_store(vec![
+            MemoryDoc::new(
+                project,
+                "test-user",
+                DocType::Lesson,
+                "repair private",
+                "personal repair lesson",
+            ),
+            MemoryDoc::new(
+                project,
+                crate::types::shared_owner_id(),
+                DocType::Lesson,
+                "repair handbook",
+                "shared repair lesson",
+            ),
+        ]);
+        let engine = RetrievalEngine::new(store);
+
+        let direct = engine
+            .retrieve_context(
+                project,
+                "test-user",
+                "repair",
+                50,
+                ConversationScope::Direct,
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct.len(), 2);
+
+        let shared = engine
+            .retrieve_context(
+                project,
+                "test-user",
+                "repair",
+                50,
+                ConversationScope::Shared,
+            )
+            .await
+            .unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].title, "repair handbook");
+        assert!(shared[0].owner_id().is_shared());
+        assert!(shared.iter().all(|doc| doc.user_id != "test-user"));
     }
 }

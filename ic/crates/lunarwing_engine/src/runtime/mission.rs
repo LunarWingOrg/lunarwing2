@@ -1439,7 +1439,15 @@ impl MissionManager {
         let project_docs = match &mission_context {
             MissionContext::ConversationInsights { recall_query, .. } => {
                 retrieval
-                    .retrieve_context(mission.project_id, user_id, recall_query, 10)
+                    .retrieve_context(
+                        mission.project_id,
+                        user_id,
+                        recall_query,
+                        10,
+                        // Mission threads are owner-private surfaces, never a
+                        // shared room, so personal recall stays available.
+                        crate::memory::ConversationScope::Direct,
+                    )
                     .await
             }
             MissionContext::General => {

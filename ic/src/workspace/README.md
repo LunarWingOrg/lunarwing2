@@ -307,9 +307,11 @@ and `BOOTSTRAP.md` through ordinary `Workspace::write()` validation/indexing.
 `POST /api/prompts/write` saves one; `GET /api/prompts/preview` invokes
 `system_prompt_for_context_tz()` with explicit group/timezone controls.
 
-The preview shows current saved workspace composition. Engine V2 snapshots that
-component at thread-manager initialization and retains assembled System messages
-on existing threads. Activating edits there requires a tenant restart followed
+The preview shows current saved workspace composition. Engine V2 snapshots both
+contexts at thread-manager initialization (direct and group) and selects per
+thread from the thread's `shared_conversation` flag, so a room turn never gets
+`MEMORY.md`/profile personalization; it retains assembled System messages on
+existing threads. Activating edits there requires a tenant restart followed
 by a new conversation. See the [operator guide](../../../docs/guides/TENANT-SYSTEM-PROMPTS.md)
 for scope, preview, activation and API details.
 

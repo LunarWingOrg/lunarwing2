@@ -2144,13 +2144,27 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940)
 
-The bridge reads `agent.workspace().system_prompt()` once during thread-manager
-initialization and supplies it through `set_identity_preamble()`. This uses
-direct-context composition with UTC daily dates. The executor assembles its
-complete prompt only when the thread has no System message; existing persisted
-threads retain that message on reuse.
+The bridge reads the workspace prompt once during thread-manager initialization
+and supplies **two** variants: the direct-context composition via
+`set_identity_preamble()` and the group composition via
+`set_identity_preamble_group()`. `ThreadManager` picks per thread from the
+thread's host-stamped `ThreadConfig.shared_conversation`, so a room turn gets
+the group prompt (no `MEMORY.md`, profile or assistant directives) while a DM
+keeps the full one. A shared thread falls back to the direct variant only when
+the host supplied no group variant. Both use UTC daily dates.
+
+Automatic recall applies the same split: `RetrievalEngine::retrieve_context`
+takes a `ConversationScope` derived from `shared_conversation`, and a
+`Shared` scope lists shared docs only, so keyword recall cannot pull the
+owner's private memory docs into a room. This is not channel-specific — every
+Engine-V2-routed channel (`xmpp`, `darkirc`, `weechat`) gets it, whether or not
+the channel's `chat_type` stamp is correct.
+
+The executor assembles its complete prompt only when the thread has no System
+message; existing persisted threads retain that message on reuse, so a thread
+created before the group split keeps its old preamble until it starts fresh.
 
 The gateway's **Settings → System Prompt** editor writes primary-scope workspace
 documents. Its authenticated `/api/prompts/preview` endpoint independently
