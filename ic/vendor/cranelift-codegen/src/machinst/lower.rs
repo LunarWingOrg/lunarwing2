@@ -7,26 +7,25 @@
 
 use crate::entity::SecondaryMap;
 use crate::inst_predicates::{has_lowering_side_effect, is_constant_64bit};
-use crate::ir::pcc::{Fact, FactContext, PccError, PccResult};
 use crate::ir::{
     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
-    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, MemFlags,
-    RelSourceLoc, SigRef, Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
+    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, RelSourceLoc, SigRef,
+    Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
 };
 use crate::machinst::valueregs::InvalidSentinel;
 use crate::machinst::{
     ABIMachineSpec, BackwardsInsnIndex, BlockIndex, BlockLoweringOrder, CallArgList, CallInfo,
-    CallRetList, Callee, InsnIndex, LoweredBlock, MachLabel, Reg, Sig, SigSet, TryCallInfo, VCode,
-    VCodeBuilder, VCodeConstant, VCodeConstantData, VCodeConstants, VCodeInst, ValueRegs, Writable,
-    writable_value_regs,
+    CallRetList, Callee, InsnIndex, LoweredBlock, MachLabel, MachMemFlags, Reg, Sig, SigSet,
+    TryCallInfo, VCode, VCodeBuilder, VCodeConstant, VCodeConstantData, VCodeConstants, VCodeInst,
+    ValueRegs, Writable, writable_value_regs,
 };
 use crate::settings::Flags;
 use crate::{CodegenError, CodegenResult, trace};
+use crate::{FxHashMap, FxHashSet};
 use alloc::vec::Vec;
+use core::fmt::Debug;
 use cranelift_control::ControlPlane;
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
-use std::fmt::Debug;
 
 use super::{VCodeBuildDirection, VRegAllocator};
 
@@ -149,22 +148,6 @@ pub trait LowerBackend {
     fn maybe_pinned_reg(&self) -> Option<Reg> {
         None
     }
-
-    /// The type of state carried between `check_fact` invocations.
-    type FactFlowState: Default + Clone + Debug;
-
-    /// Check any facts about an instruction, given VCode with facts
-    /// on VRegs. Takes mutable `VCode` so that it can propagate some
-    /// kinds of facts automatically.
-    fn check_fact(
-        &self,
-        _ctx: &FactContext<'_>,
-        _vcode: &mut VCode<Self::MInst>,
-        _inst: InsnIndex,
-        _state: &mut Self::FactFlowState,
-    ) -> PccResult<()> {
-        Err(PccError::UnimplementedBackend)
-    }
 }
 
 /// Machine-independent lowering driver / machine-instruction container. Maintains a correspondence
@@ -194,7 +177,12 @@ pub struct Lower<'func, I: VCodeInst> {
     /// i.e., the version of global state that exists before an instruction
     /// executes.  For each side-effecting instruction, the *exit* color is its
     /// entry color plus one.
-    side_effect_inst_entry_colors: FxHashMap<Inst, InstColor>,
+    ///
+    /// The current color is incremented to at least 1 before any instruction is
+    /// processed, so every side-effecting instruction has a color `>= 1`, and
+    /// the default `InstColor::new(0)` serves as a "not side-effecting"
+    /// sentinel.
+    side_effect_inst_entry_colors: SecondaryMap<Inst, InstColor>,
 
     /// Current color as we scan during lowering. While we are lowering an
     /// instruction, this is equal to the color *at entry to* the instruction.
@@ -202,9 +190,6 @@ pub struct Lower<'func, I: VCodeInst> {
 
     /// Current instruction as we scan during lowering.
     cur_inst: Option<Inst>,
-
-    /// Instruction constant values, if known.
-    inst_constants: FxHashMap<Inst, u64>,
 
     /// Use-counts per SSA value, as counted in the input IR. These
     /// are "coarsened", in the abstract-interpretation sense: we only
@@ -408,7 +393,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             for &param in f.dfg.block_params(bb) {
                 let ty = f.dfg.value_type(param);
                 if value_regs[param].is_invalid() {
-                    let regs = vregs.alloc_with_maybe_fact(ty, f.dfg.facts[param].clone())?;
+                    let regs = vregs.alloc(ty)?;
                     value_regs[param] = regs;
                     trace!("bb {} param {}: regs {:?}", bb, param, regs);
                 }
@@ -417,7 +402,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 for &result in f.dfg.inst_results(inst) {
                     let ty = f.dfg.value_type(result);
                     if value_regs[result].is_invalid() && !ty.is_invalid() {
-                        let regs = vregs.alloc_with_maybe_fact(ty, f.dfg.facts[result].clone())?;
+                        let regs = vregs.alloc(ty)?;
                         value_regs[result] = regs;
                         trace!(
                             "bb {} inst {} ({:?}): result {} regs {:?}",
@@ -437,6 +422,10 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     try_call_rets.insert(inst, rets);
 
                     let mut payloads = smallvec![];
+                    // Note that this is intentionally using the calling
+                    // convention of the callee to determine what payload types
+                    // are available. The callee defines that, not the calling
+                    // convention of the caller.
                     for &ty in sig
                         .call_conv
                         .exception_payload_types(I::ABIMachineSpec::word_type())
@@ -475,12 +464,10 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             regs
         });
 
-        // Compute instruction colors, find constant instructions, and find instructions with
-        // side-effects, in one combined pass.
+        // Compute instruction colors and find instructions with side-effects.
         let mut cur_color = 0;
         let mut block_end_colors = SecondaryMap::with_default(InstColor::new(0));
-        let mut side_effect_inst_entry_colors = FxHashMap::default();
-        let mut inst_constants = FxHashMap::default();
+        let mut side_effect_inst_entry_colors = SecondaryMap::with_default(InstColor::new(0));
         for bb in f.layout.blocks() {
             cur_color += 1;
             for inst in f.layout.block_insts(bb) {
@@ -488,15 +475,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
                 trace!("bb {} inst {} has color {}", bb, inst, cur_color);
                 if side_effect {
-                    side_effect_inst_entry_colors.insert(inst, InstColor::new(cur_color));
+                    side_effect_inst_entry_colors[inst] = InstColor::new(cur_color);
                     trace!(" -> side-effecting; incrementing color for next inst");
                     cur_color += 1;
-                }
-
-                // Determine if this is a constant; if so, add to the table.
-                if let Some(c) = is_constant_64bit(f, inst) {
-                    trace!(" -> constant: {}", c);
-                    inst_constants.insert(inst, c);
                 }
             }
 
@@ -513,7 +494,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             sret_reg,
             block_end_colors,
             side_effect_inst_entry_colors,
-            inst_constants,
             value_ir_uses,
             value_lowered_uses: SecondaryMap::default(),
             inst_sunk: FxHashSet::default(),
@@ -533,10 +513,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
     pub fn sigs_mut(&mut self) -> &mut SigSet {
         self.vcode.sigs_mut()
-    }
-
-    pub fn vregs_mut(&mut self) -> &mut VRegAllocator<I> {
-        &mut self.vregs
     }
 
     fn gen_arg_setup(&mut self) {
@@ -706,10 +682,17 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         uses: CallArgList,
         defs: CallRetList,
         try_call_info: Option<TryCallInfo>,
+        patchable: bool,
     ) -> CallInfo<T> {
-        self.vcode
-            .abi()
-            .gen_call_info(self.vcode.sigs(), sig, dest, uses, defs, try_call_info)
+        self.vcode.abi().gen_call_info(
+            self.vcode.sigs(),
+            sig,
+            dest,
+            uses,
+            defs,
+            try_call_info,
+            patchable,
+        )
     }
 
     /// Has this instruction been sunk to a use-site (i.e., away from its
@@ -755,11 +738,16 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         // each IR instruction.
         for inst in self.f.layout.block_insts(block).rev() {
             let data = &self.f.dfg.insts[inst];
-            let has_side_effect = has_lowering_side_effect(self.f, inst);
+            // A non-zero entry color marks a side-effecting instruction (see the
+            // field's doc comment).
+            let entry_color = self.side_effect_inst_entry_colors[inst];
+            let has_side_effect = entry_color.get() != 0;
+
             // If  inst has been sunk to another location, skip it.
             if self.is_inst_sunk(inst) {
                 continue;
             }
+
             // Are any outputs used at least once?
             let value_needed = self.is_any_inst_result_needed(inst);
             trace!(
@@ -776,10 +764,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             // backward).
             self.cur_inst = Some(inst);
             if has_side_effect {
-                let entry_color = *self
-                    .side_effect_inst_entry_colors
-                    .get(&inst)
-                    .expect("every side-effecting inst should have a color-map entry");
                 self.cur_scan_entry_color = Some(entry_color);
             }
 
@@ -791,7 +775,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
             // Value defined by "inst" becomes live after it in normal
             // order, and therefore **before** in reversed order.
-            self.emit_value_label_live_range_start_for_inst(inst);
+            // Only emit value label aliases if the instruction will be lowered
+            // (otherwise we want to keep using the earlier label instead).
+            self.emit_value_label_live_range_start_for_inst(inst, has_side_effect || value_needed);
 
             // Normal instruction: codegen if the instruction is side-effecting
             // or any of its outputs is used.
@@ -869,6 +855,21 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 }
             }
 
+            // If the CLIF instruction had debug tags, copy them to
+            // the VCode. Place on all VCode instructions lowered from
+            // this CLIF instruction.
+            let debug_tags = self.f.debug_tags.get(inst);
+            if !debug_tags.is_empty() && self.vcode.vcode.num_insts() > 0 {
+                let end = self.vcode.vcode.num_insts();
+                for i in start..end {
+                    let backwards_index = BackwardsInsnIndex::new(i);
+                    log::trace!(
+                        "debug tags on {inst}; associating {debug_tags:?} with {backwards_index:?}"
+                    );
+                    self.vcode.add_debug_tags(backwards_index, debug_tags);
+                }
+            }
+
             // maybe insert random instruction
             if ctrl_plane.get_decision() {
                 if ctrl_plane.get_decision() {
@@ -923,14 +924,14 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         }
     }
 
-    fn emit_value_label_marks_for_value(&mut self, val: Value) {
+    fn emit_value_label_marks_for_value(&mut self, val: Value, allow_alias: bool) {
         let regs = self.value_regs[val];
         if regs.len() > 1 {
             return;
         }
         let reg = regs.only_reg().unwrap();
 
-        if let Some(label_starts) = self.get_value_labels(val, 0) {
+        if let Some(label_starts) = self.get_value_labels(val, if allow_alias { 0 } else { !0 }) {
             let labels = label_starts
                 .iter()
                 .map(|&ValueLabelStart { label, .. }| label)
@@ -945,7 +946,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         }
     }
 
-    fn emit_value_label_live_range_start_for_inst(&mut self, inst: Inst) {
+    fn emit_value_label_live_range_start_for_inst(&mut self, inst: Inst, allow_alias: bool) {
         if self.f.dfg.values_labels.is_none() {
             return;
         }
@@ -956,7 +957,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             inst
         );
         for &val in self.f.dfg.inst_results(inst) {
-            self.emit_value_label_marks_for_value(val);
+            self.emit_value_label_marks_for_value(val, allow_alias);
         }
     }
 
@@ -967,7 +968,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
         trace!("value labeling: block {}", block);
         for &arg in self.f.dfg.block_params(block) {
-            self.emit_value_label_marks_for_value(arg);
+            self.emit_value_label_marks_for_value(arg, true);
         }
         self.finish_ir_inst(Default::default());
     }
@@ -1124,19 +1125,15 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         // Reused vectors for branch lowering.
         let mut targets: SmallVec<[MachLabel; 2]> = SmallVec::new();
 
-        // get a copy of the lowered order; we hold this separately because we
-        // need a mut ref to the vcode to mutate it below.
-        let lowered_order: SmallVec<[LoweredBlock; 64]> = self
-            .vcode
-            .block_order()
-            .lowered_order()
-            .iter()
-            .cloned()
-            .collect();
-
         // Main lowering loop over lowered blocks.
-        for (bindex, lb) in lowered_order.iter().enumerate().rev() {
-            let bindex = BlockIndex::new(bindex);
+        let num_blocks = self.vcode.block_order().lowered_order().len();
+        for i in (0..num_blocks).rev() {
+            // We index into the (immutable) lowered order one block at a time,
+            // copying the block out, so that the immutable borrow of
+            // `self.vcode` ends immediately and leaves `&mut self` free for
+            // lowering below.
+            let bindex = BlockIndex::new(i);
+            let lb = self.vcode.block_order().lowered_order()[i];
 
             // Lower the block body in reverse order (see comment in
             // `lower_clif_block()` for rationale).
@@ -1144,8 +1141,27 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             // End branch.
             if let Some(bb) = lb.orig_block() {
                 if let Some(branch) = self.collect_branch_and_targets(bindex, bb, &mut targets) {
+                    let branch_start = self.vcode.vcode.num_insts();
                     self.lower_clif_branch(backend, bindex, bb, branch, &targets)?;
                     self.finish_ir_inst(self.srcloc(branch));
+
+                    // Branch instructions like try_call can also be safepoints
+                    // that need stack maps. Forward the stack map from the CLIF
+                    // branch to the VCode safepoint, just like we do for
+                    // non-branch instructions in `lower_clif_block`.
+                    if let Some(entries) = self.f.dfg.user_stack_map_entries(branch) {
+                        let branch_end = self.vcode.vcode.num_insts();
+                        for i in branch_start..branch_end {
+                            let iix = InsnIndex::new(i);
+                            if self.vcode.vcode[iix].is_safepoint() {
+                                self.vcode.add_user_stack_map(
+                                    BackwardsInsnIndex::new(iix.index()),
+                                    entries,
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             } else {
                 // If no orig block, this must be a pure edge block;
@@ -1196,6 +1212,20 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             ValueUseState::Unused => true,
             _ => false,
         }
+    }
+
+    pub fn block_successor_label(&self, block: Block, succ: usize) -> MachLabel {
+        trace!("block_successor_label: block {block} succ {succ}");
+        let lowered = self
+            .vcode
+            .block_order()
+            .lowered_index_for_block(block)
+            .expect("Unreachable block");
+        trace!(" -> lowered block {lowered:?}");
+        let (_, succs) = self.vcode.block_order().succ_indices(lowered);
+        trace!(" -> succs {succs:?}");
+        let succ_block = *succs.get(succ).expect("Successor index out of range");
+        MachLabel::from_block(succ_block)
     }
 }
 
@@ -1380,14 +1410,16 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     }
 
     /// Returns the memory flags of a given memory access.
-    pub fn memflags(&self, ir_inst: Inst) -> Option<MemFlags> {
+    pub fn memflags(&self, ir_inst: Inst) -> Option<MachMemFlags> {
         match &self.f.dfg.insts[ir_inst] {
-            &InstructionData::AtomicCas { flags, .. } => Some(flags),
-            &InstructionData::AtomicRmw { flags, .. } => Some(flags),
+            &InstructionData::AtomicCas { flags, .. } => Some(self.f.dfg.mem_flags[flags].into()),
+            &InstructionData::AtomicRmw { flags, .. } => Some(self.f.dfg.mem_flags[flags].into()),
             &InstructionData::Load { flags, .. }
             | &InstructionData::LoadNoOffset { flags, .. }
-            | &InstructionData::Store { flags, .. } => Some(flags),
-            &InstructionData::StoreNoOffset { flags, .. } => Some(flags),
+            | &InstructionData::Store { flags, .. } => Some(self.f.dfg.mem_flags[flags].into()),
+            &InstructionData::StoreNoOffset { flags, .. } => {
+                Some(self.f.dfg.mem_flags[flags].into())
+            }
             _ => None,
         }
     }
@@ -1426,16 +1458,17 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// Get the value of a constant instruction (`iconst`, etc.) as a 64-bit
     /// value, if possible.
     pub fn get_constant(&self, ir_inst: Inst) -> Option<u64> {
-        self.inst_constants.get(&ir_inst).map(|&c| {
-            // The upper bits must be zero, enforced during legalization and by
-            // the CLIF verifier.
-            debug_assert_eq!(c, {
-                let input_size = self.output_ty(ir_inst, 0).bits() as u64;
-                let shift = 64 - input_size;
-                (c << shift) >> shift
-            });
-            c
-        })
+        let c = is_constant_64bit(self.f, ir_inst)?;
+
+        // The upper bits must be zero, enforced during legalization and by
+        // the CLIF verifier.
+        debug_assert_eq!(c, {
+            let input_size = self.output_ty(ir_inst, 0).bits() as u64;
+            let shift = 64 - input_size;
+            (c << shift) >> shift
+        });
+
+        Some(c)
     }
 
     /// Get the input as one of two options other than a direct register:
@@ -1525,7 +1558,10 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             //   instruction was sunk, we allow other instructions (that came
             //   prior to the sunk instruction) to sink.
             ValueDef::Result(src_inst, result_idx) => {
-                let src_side_effect = has_lowering_side_effect(self.f, src_inst);
+                // A non-zero entry color marks a side-effecting instruction (see
+                // the field's doc comment).
+                let src_entry_color = self.side_effect_inst_entry_colors[src_inst];
+                let src_side_effect = src_entry_color.get() != 0;
                 trace!(" -> src inst {}", self.f.dfg.display_inst(src_inst));
                 trace!(" -> has lowering side effect: {}", src_side_effect);
                 if is_value_use_root(self.f, src_inst) {
@@ -1559,13 +1595,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     if self.cur_scan_entry_color.is_some()
                         && self.value_ir_uses[val] == ValueUseState::Once
                         && self.num_outputs(src_inst) == 1
-                        && self
-                            .side_effect_inst_entry_colors
-                            .get(&src_inst)
-                            .unwrap()
-                            .get()
-                            + 1
-                            == self.cur_scan_entry_color.unwrap().get()
+                        && src_entry_color.get() + 1 == self.cur_scan_entry_color.unwrap().get()
                     {
                         InputSourceInst::UniqueUse(src_inst, 0)
                     } else {
@@ -1581,6 +1611,13 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     }
 
     /// Increment the reference count for the Value, ensuring that it gets lowered.
+    #[cfg(any(
+        feature = "x86",
+        feature = "arm64",
+        feature = "riscv64",
+        feature = "s390x",
+        feature = "pulley"
+    ))]
     pub fn increment_lowered_uses(&mut self, val: Value) {
         self.value_lowered_uses[val] += 1
     }
@@ -1608,18 +1645,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
         regs
     }
-
-    /// Get the ValueRegs for the edge-defined values for special
-    /// try-call-return block arguments.
-    pub fn try_call_return_defs(&mut self, ir_inst: Inst) -> &[ValueRegs<Writable<Reg>>] {
-        &self.try_call_rets.get(&ir_inst).unwrap()[..]
-    }
-
-    /// Get the Regs for the edge-defined values for special
-    /// try-call-return exception payload arguments.
-    pub fn try_call_exception_defs(&mut self, ir_inst: Inst) -> &[Writable<Reg>] {
-        &self.try_call_payloads.get(&ir_inst).unwrap()[..]
-    }
 }
 
 /// Codegen primitives: allocate temps, emit instructions, set result registers,
@@ -1628,11 +1653,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// Get a new temp.
     pub fn alloc_tmp(&mut self, ty: Type) -> ValueRegs<Writable<Reg>> {
         writable_value_regs(self.vregs.alloc_with_deferred_error(ty))
-    }
-
-    /// Get the current root instruction that we are lowering.
-    pub fn cur_inst(&self) -> Inst {
-        self.cur_inst.unwrap()
     }
 
     /// Emit a machine instruction.
@@ -1654,11 +1674,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             assert!(self.value_lowered_uses[*result] == 0);
         }
 
-        let sunk_inst_entry_color = self
-            .side_effect_inst_entry_colors
-            .get(&ir_inst)
-            .cloned()
-            .unwrap();
+        let sunk_inst_entry_color = self.side_effect_inst_entry_colors[ir_inst];
         let sunk_inst_exit_color = InstColor::new(sunk_inst_entry_color.get() + 1);
         assert!(sunk_inst_exit_color == self.cur_scan_entry_color.unwrap());
         self.cur_scan_entry_color = Some(sunk_inst_entry_color);
@@ -1678,33 +1694,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// Indicate that a constant should be emitted.
     pub fn use_constant(&mut self, constant: VCodeConstantData) -> VCodeConstant {
         self.vcode.constants().insert(constant)
-    }
-
-    /// Cause the value in `reg` to be in a virtual reg, by copying it into a
-    /// new virtual reg if `reg` is a real reg. `ty` describes the type of the
-    /// value in `reg`.
-    pub fn ensure_in_vreg(&mut self, reg: Reg, ty: Type) -> Reg {
-        if reg.to_virtual_reg().is_some() {
-            reg
-        } else {
-            let new_reg = self.alloc_tmp(ty).only_reg().unwrap();
-            self.emit(I::gen_move(new_reg, reg, ty));
-            new_reg.to_reg()
-        }
-    }
-
-    /// Add a range fact to a register, if no other fact is present.
-    pub fn add_range_fact(&mut self, reg: Reg, bit_width: u16, min: u64, max: u64) {
-        if self.flags.enable_pcc() {
-            self.vregs.set_fact_if_missing(
-                reg.to_virtual_reg().unwrap(),
-                Fact::Range {
-                    bit_width,
-                    min,
-                    max,
-                },
-            );
-        }
     }
 }
 

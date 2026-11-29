@@ -1,8 +1,8 @@
 use crate::{
-    dummy_module, embed_component_metadata, encoding::encode_world, ComponentEncoder,
-    StringEncoding,
+    ComponentEncoder, StringEncoding, dummy_module, embed_component_metadata,
+    encoding::encode_world,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use wasm_encoder::{ComponentBuilder, ComponentExportKind, ComponentTypeRef};
 use wasmparser::Validator;
 use wit_parser::{ManglingAndAbi, Resolve, WorldId};
@@ -56,7 +56,9 @@ pub fn semver_check(mut resolve: Resolve, prev: WorldId, new: WorldId) -> Result
         .context("new world not in named package")?;
     let new_pkg_name = &resolve.packages[new_pkg_id].name;
     if old_pkg_name != new_pkg_name {
-        bail!("the old world is in package {old_pkg_name}, which is not the same as the new world, which is in package {new_pkg_name}", )
+        bail!(
+            "the old world is in package {old_pkg_name}, which is not the same as the new world, which is in package {new_pkg_name}",
+        )
     }
 
     // Component that will be validated at the end.
@@ -71,7 +73,7 @@ pub fn semver_check(mut resolve: Resolve, prev: WorldId, new: WorldId) -> Result
         .context("failed to register previous world encoded as a module")?
         .encode()
         .context("failed to encode previous world as a component")?;
-    let component_to_test_idx = root_component.component_raw(&prev_as_component);
+    let component_to_test_idx = root_component.component_raw(None, &prev_as_component);
 
     // (2) above - create a component which imports a component of the shape of
     // `new`.
@@ -79,16 +81,17 @@ pub fn semver_check(mut resolve: Resolve, prev: WorldId, new: WorldId) -> Result
         let component_ty =
             encode_world(&resolve, new).context("failed to encode the new world as a type")?;
         let mut component = ComponentBuilder::default();
-        let component_ty_idx = component.type_component(&component_ty);
+        let component_ty_idx = component.type_component(None, &component_ty);
         component.import(
             &resolve.worlds[new].name,
             ComponentTypeRef::Component(component_ty_idx),
         );
-        root_component.component(component)
+        root_component.component(None, component)
     };
 
     // (3) Instantiate the component from (2) with the component to test from (1).
     root_component.instantiate(
+        None,
         test_component_idx,
         [(
             resolve.worlds[new].name.clone(),

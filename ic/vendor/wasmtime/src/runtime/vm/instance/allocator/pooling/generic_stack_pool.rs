@@ -4,8 +4,8 @@
 )]
 
 use crate::PoolConcurrencyLimitError;
+use crate::config::PoolingAllocationConfig;
 use crate::prelude::*;
-use crate::runtime::vm::PoolingInstanceAllocatorConfig;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A generic implementation of a stack pool.
@@ -28,7 +28,12 @@ pub struct StackPool {
 }
 
 impl StackPool {
-    pub fn new(config: &PoolingInstanceAllocatorConfig) -> Result<Self> {
+    #[cfg(test)]
+    pub fn enabled() -> bool {
+        false
+    }
+
+    pub fn new(config: &PoolingAllocationConfig) -> Result<Self> {
         Ok(StackPool {
             stack_size: config.stack_size,
             stack_zeroing: config.async_stack_zeroing,
@@ -60,7 +65,14 @@ impl StackPool {
             Ok(stack) => Ok(stack),
             Err(e) => {
                 self.live_stacks.fetch_sub(1, Ordering::AcqRel);
-                Err(anyhow::Error::from(e))
+
+                #[allow(
+                    clippy::useless_conversion,
+                    reason = "some `cfg`s have `wasmtime::Error` as the error type, others don't"
+                )]
+                let e = crate::Error::from(e);
+
+                Err(e)
             }
         }
     }
@@ -69,15 +81,36 @@ impl StackPool {
         &self,
         _stack: &mut wasmtime_fiber::FiberStack,
         _decommit: impl FnMut(*mut u8, usize),
-    ) {
+    ) -> usize {
         // No need to actually zero the stack, since the stack won't ever be
         // reused on non-unix systems.
+        0
     }
 
     /// Safety: see the unix implementation.
-    pub unsafe fn deallocate(&self, stack: wasmtime_fiber::FiberStack) {
+    pub unsafe fn deallocate(&self, stack: wasmtime_fiber::FiberStack, _bytes_resident: usize) {
         self.live_stacks.fetch_sub(1, Ordering::AcqRel);
         // A no-op as we don't actually own the fiber stack on Windows.
         let _ = stack;
+    }
+
+    /// Safety: see the unix implementation.
+    pub unsafe fn deallocate_many(
+        &self,
+        stacks: impl Iterator<Item = (wasmtime_fiber::FiberStack, usize)>,
+    ) {
+        for (stack, bytes_resident) in stacks {
+            unsafe {
+                self.deallocate(stack, bytes_resident);
+            }
+        }
+    }
+
+    pub fn unused_warm_slots(&self) -> u32 {
+        0
+    }
+
+    pub fn unused_bytes_resident(&self) -> Option<usize> {
+        None
     }
 }

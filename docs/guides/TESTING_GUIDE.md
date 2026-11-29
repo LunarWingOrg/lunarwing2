@@ -85,6 +85,14 @@ For each enabled channel, test inbound and outbound delivery, sender identity, a
 - [ ] Run a lightweight routine that uses a harmless tool.
 - [ ] **Lightweight routine tool-round budget** (v2.1.5.0, WI#291) — a tool-enabled lightweight routine gets `min(max_tool_rounds, ROUTINES_LIGHTWEIGHT_MAX_ITERATIONS, 10)` tool-calling rounds plus one final text-only reply (previously N−1). With the default routine value of 3 (at or below the operator cap), confirm up to four model calls per run, and that a provider-recovery retry adds one model call without spending a round; raise one routine with `lunarwing routines edit --name <routine> --max-tool-rounds <n>` (values 1–10, refused not clamped) and confirm the limit reply names the knob(s) that bounded the run — both when the routine's value ties the `ROUTINES_LIGHTWEIGHT_MAX_ITERATIONS` cap (the reply must say both must rise) and when only one knob binds (the reply names only that knob) (see `../ops/TENANT-CONFIGURATION.md`).
 - [ ] Run a full-job routine through a configured supported worker.
+
+  On a Podman-only host with no Docker-compatible API, the boot warning
+  `Sandbox runs on podman but full-job (worker) containers are unavailable` is
+  an expected capability warning, not a generic-sandbox or connector failure.
+  The Podman CLI shell sandbox and lightweight routines remain available, but
+  full-job routines cannot dispatch. Record that mode as blocked until Docker
+  is running or `DOCKER_HOST` points at a compatible socket; do not treat its
+  dispatch failure as a CUA or vision regression.
 - [ ] Verify cooldown, duplicate-fire prevention, failure recording, and notification routing.
 
 ## Workers and Jobs

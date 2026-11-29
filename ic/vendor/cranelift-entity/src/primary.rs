@@ -11,6 +11,7 @@ use core::ops::{Index, IndexMut};
 use core::slice;
 #[cfg(feature = "enable-serde")]
 use serde_derive::{Deserialize, Serialize};
+use wasmtime_core::error::OutOfMemory;
 
 /// A primary mapping `K -> V` allocating dense entity references.
 ///
@@ -57,6 +58,13 @@ where
         }
     }
 
+    /// Like `with_capacity` but returns an error on allocation failure.
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, OutOfMemory> {
+        let mut map = Self::new();
+        map.try_reserve(capacity)?;
+        Ok(map)
+    }
+
     /// Check if `k` is a valid key in the map.
     pub fn is_valid(&self, k: K) -> bool {
         k.index() < self.elems.len()
@@ -65,6 +73,11 @@ where
     /// Get the element at `k` if it exists.
     pub fn get(&self, k: K) -> Option<&V> {
         self.elems.get(k.index())
+    }
+
+    /// Get the slice of values associated with the given range of keys, if any.
+    pub fn get_range(&self, range: core::ops::Range<K>) -> Option<&[V]> {
+        self.elems.get(range.start.index()..range.end.index())
     }
 
     /// Get the element at `k` if it exists, mutable version.
@@ -95,6 +108,11 @@ where
     /// Iterate over all the values in this map, mutable edition.
     pub fn values_mut(&mut self) -> slice::IterMut<'_, V> {
         self.elems.iter_mut()
+    }
+
+    /// Get this map's underlying values as a slice.
+    pub fn as_values_slice(&self) -> &[V] {
+        &self.elems
     }
 
     /// Iterate over all the keys and values in this map.
@@ -143,9 +161,23 @@ where
         self.elems.reserve(additional)
     }
 
+    /// Like `reserve` but returns an error on allocation failure.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), OutOfMemory> {
+        self.elems
+            .try_reserve(additional)
+            .map_err(|_| OutOfMemory::new(self.len().saturating_add(additional)))
+    }
+
     /// Reserves the minimum capacity for exactly `additional` more elements to be inserted.
     pub fn reserve_exact(&mut self, additional: usize) {
         self.elems.reserve_exact(additional)
+    }
+
+    /// Like `reserve_exact` but returns an error on allocation failure.
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), OutOfMemory> {
+        self.elems
+            .try_reserve_exact(additional)
+            .map_err(|_| OutOfMemory::new(self.len().saturating_add(additional)))
     }
 
     /// Shrinks the capacity of the `PrimaryMap` as much as possible.
@@ -291,6 +323,18 @@ where
             elems: Vec::from_iter(iter),
             unused: PhantomData,
         }
+    }
+}
+
+impl<K, V> Extend<V> for PrimaryMap<K, V>
+where
+    K: EntityRef,
+{
+    fn extend<T>(&mut self, iter: T)
+    where
+        T: IntoIterator<Item = V>,
+    {
+        self.elems.extend(iter);
     }
 }
 

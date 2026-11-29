@@ -38,10 +38,9 @@
 //!
 //! - To solve this problem, we emit "islands" full of "veneers". An island is
 //!   simply a chunk of code inserted in the middle of the code actually produced
-//!   by the emitter (e.g., vcode iterating over instruction structs). The emitter
-//!   has some awareness of this: it either asks for an island between blocks, so
-//!   it is not accidentally executed, or else it emits a branch around the island
-//!   when all other options fail (see `Inst::EmitIsland` meta-instruction).
+//!   by the emitter (e.g., VCode iterating over instruction structs). Islands
+//!   are emitted at "safe" points (no fall-through into the island contents):
+//!   between basic blocks during emission, or via a jump around the island.
 //!
 //! - A "veneer" is an instruction (or sequence of instructions) in an "island"
 //!   that implements a longer-range reference to a label. The idea is that, for
@@ -140,6 +139,35 @@
 //! Given these invariants, we argue why each optimization preserves execution
 //! semantics below (grep for "Preserves execution semantics").
 //!
+//! # Deadline-correctness for islands
+//!
+//! Every label-use (and indirectly every pending constant/trap, since
+//! each is referred to by a fixup) imposes a *deadline*: the maximum
+//! offset at which the use's target may be bound while still
+//! remaining in range. Each item that may be emitted into an island
+//! (a veneer, a pending constant, or a pending trap) also contributes
+//! a bounded number of bytes to a worst-case island size. The
+//! buffer's central invariant is:
+//!
+//! > `worst_case_end_of_island(0) <= soonest_deadline`
+//!
+//! Equivalently, "if we emitted an island right now, its end offset
+//! would land before the closest expiring deadline." Given this
+//! invariant, an island is always *feasible*: items can be laid out
+//! in any order and each one lands at an offset no later than the
+//! soonest deadline, which is no later than each individual item's
+//! deadline.
+//!
+//! To maintain the invariant, the buffer's user is expected to treat
+//! *one `MachInst` emission* as the atomic commit unit. After each
+//! instruction, the worst-case end-of-island and the soonest deadline
+//! can shift by no more than `worst_case_size() +
+//! worst_case_island_growth()` and one "smallest label-use range"
+//! worth of new deadline, respectively. The user (in VCode emission)
+//! consults [`MachBuffer::island_needed`] after each instruction and
+//! if one is needed, emits a jump-around branch followed by
+//! [`MachBuffer::emit_island`].
+//!
 //! # Avoiding Quadratic Behavior
 //!
 //! There are two cases where we've had to take some care to avoid
@@ -172,7 +200,7 @@
 
 use crate::binemit::{Addend, CodeOffset, Reloc};
 use crate::ir::function::FunctionParameters;
-use crate::ir::{ExceptionTag, ExternalName, RelSourceLoc, SourceLoc, TrapCode};
+use crate::ir::{DebugTag, ExceptionTag, ExternalName, RelSourceLoc, SourceLoc, TrapCode};
 use crate::isa::unwind::UnwindInst;
 use crate::machinst::{
     BlockIndex, MachInstLabelUse, TextSectionBuilder, VCodeConstant, VCodeConstants, VCodeInst,
@@ -180,15 +208,15 @@ use crate::machinst::{
 use crate::trace;
 use crate::{MachInstEmitState, ir};
 use crate::{VCodeConstantData, timing};
+use alloc::collections::BinaryHeap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::mem;
 use core::ops::Range;
 use cranelift_control::ControlPlane;
-use cranelift_entity::{PrimaryMap, entity_impl};
+use cranelift_entity::{PrimaryMap, SecondaryMap, entity_impl};
 use smallvec::SmallVec;
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-use std::mem;
-use std::string::String;
-use std::vec::Vec;
 
 #[cfg(feature = "enable-serde")]
 use serde::{Deserialize, Serialize};
@@ -250,10 +278,16 @@ pub struct MachBuffer<I: VCodeInst> {
     traps: SmallVec<[MachTrap; 16]>,
     /// Any call site records referring to this code.
     call_sites: SmallVec<[MachCallSite; 16]>,
+    /// Any patchable call site locations.
+    patchable_call_sites: SmallVec<[MachPatchableCallSite; 16]>,
     /// Any exception-handler records referred to at call sites.
     exception_handlers: SmallVec<[MachExceptionHandler; 16]>,
     /// Any source location mappings referring to this code.
     srclocs: SmallVec<[MachSrcLoc<Stencil>; 64]>,
+    /// Any debug tags referring to this code.
+    debug_tags: Vec<MachDebugTags>,
+    /// Pool of debug tags referenced by `MachDebugTags` entries.
+    debug_tag_pool: Vec<DebugTag>,
     /// Any user stack maps for this code.
     ///
     /// Each entry is an `(offset, span, stack_map)` triple. Entries are sorted
@@ -322,6 +356,10 @@ pub struct MachBuffer<I: VCodeInst> {
     /// Indicates when a patchable region is currently open, to guard that it's
     /// not possible to nest patchable regions.
     open_patchable: bool,
+    /// Stack frame layout metadata. If provided for a MachBuffer
+    /// containing a function body, this allows interpretation of
+    /// runtime state given a view of an active stack frame.
+    frame_layout: Option<MachBufferFrameLayout>,
 }
 
 impl MachBufferFinalized<Stencil> {
@@ -332,15 +370,20 @@ impl MachBufferFinalized<Stencil> {
             relocs: self.relocs,
             traps: self.traps,
             call_sites: self.call_sites,
+            patchable_call_sites: self.patchable_call_sites,
             exception_handlers: self.exception_handlers,
             srclocs: self
                 .srclocs
                 .into_iter()
                 .map(|srcloc| srcloc.apply_base_srcloc(base_srcloc))
                 .collect(),
+            debug_tags: self.debug_tags,
+            debug_tag_pool: self.debug_tag_pool,
             user_stack_maps: self.user_stack_maps,
             unwind_info: self.unwind_info,
             alignment: self.alignment,
+            frame_layout: self.frame_layout,
+            nop_units: self.nop_units,
         }
     }
 }
@@ -363,19 +406,38 @@ pub struct MachBufferFinalized<T: CompilePhase> {
     pub(crate) traps: SmallVec<[MachTrap; 16]>,
     /// Any call site records referring to this code.
     pub(crate) call_sites: SmallVec<[MachCallSite; 16]>,
+    /// Any patchable call site locations referring to this code.
+    pub(crate) patchable_call_sites: SmallVec<[MachPatchableCallSite; 16]>,
     /// Any exception-handler records referred to at call sites.
     pub(crate) exception_handlers: SmallVec<[FinalizedMachExceptionHandler; 16]>,
     /// Any source location mappings referring to this code.
     pub(crate) srclocs: SmallVec<[T::MachSrcLocType; 64]>,
+    /// Any debug tags referring to this code.
+    pub(crate) debug_tags: Vec<MachDebugTags>,
+    /// Pool of debug tags referenced by `MachDebugTags` entries.
+    pub(crate) debug_tag_pool: Vec<DebugTag>,
     /// Any user stack maps for this code.
     ///
     /// Each entry is an `(offset, span, stack_map)` triple. Entries are sorted
     /// by code offset, and each stack map covers `span` bytes on the stack.
     pub(crate) user_stack_maps: SmallVec<[(CodeOffset, u32, ir::UserStackMap); 8]>,
+    /// Stack frame layout metadata. If provided for a MachBuffer
+    /// containing a function body, this allows interpretation of
+    /// runtime state given a view of an active stack frame.
+    pub(crate) frame_layout: Option<MachBufferFrameLayout>,
     /// Any unwind info at a given location.
     pub unwind_info: SmallVec<[(CodeOffset, UnwindInst); 8]>,
     /// The required alignment of this buffer.
     pub alignment: u32,
+    /// The means by which to NOP out patchable call sites.
+    ///
+    /// This allows a consumer of a `MachBufferFinalized` to disable
+    /// patchable call sites (which are enabled by default) without
+    /// specific knowledge of the target ISA.
+    ///
+    /// Each entry is one form of nop, and these are required to be
+    /// sorted in ascending-size order.
+    pub nop_units: Vec<Vec<u8>>,
 }
 
 const UNKNOWN_LABEL_OFFSET: CodeOffset = 0xffff_ffff;
@@ -445,8 +507,11 @@ impl<I: VCodeInst> MachBuffer<I> {
             relocs: SmallVec::new(),
             traps: SmallVec::new(),
             call_sites: SmallVec::new(),
+            patchable_call_sites: SmallVec::new(),
             exception_handlers: SmallVec::new(),
             srclocs: SmallVec::new(),
+            debug_tags: vec![],
+            debug_tag_pool: vec![],
             user_stack_maps: SmallVec::new(),
             unwind_info: SmallVec::new(),
             cur_srcloc: None,
@@ -464,6 +529,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             constants: Default::default(),
             used_constants: Default::default(),
             open_patchable: false,
+            frame_layout: None,
         }
     }
 
@@ -733,7 +799,12 @@ impl<I: VCodeInst> MachBuffer<I> {
             offset,
             kind,
         };
-        self.pending_fixup_deadline = self.pending_fixup_deadline.min(fixup.deadline());
+        self.pending_fixup_deadline = self
+            .pending_fixup_deadline
+            // Subtract one alignment here to the deadline to account for
+            // extra space taken by aligning an island.
+            .min(fixup.deadline() - I::LabelUse::ALIGN);
+        trace!("pending_fixup_deadline = {}", self.pending_fixup_deadline);
         self.pending_fixup_records.push(fixup);
 
         // Post-invariant: no mutations to branches/labels data structures.
@@ -838,6 +909,8 @@ impl<I: VCodeInst> MachBuffer<I> {
         //    (end of buffer)
         self.data.truncate(b.start as usize);
         self.pending_fixup_records.truncate(b.fixup);
+
+        // Trim srclocs and debug tags now past the end of the buffer.
         while let Some(last_srcloc) = self.srclocs.last_mut() {
             if last_srcloc.end <= b.start {
                 break;
@@ -848,6 +921,13 @@ impl<I: VCodeInst> MachBuffer<I> {
             }
             self.srclocs.pop();
         }
+        while let Some(last_debug_tag) = self.debug_tags.last() {
+            if last_debug_tag.offset <= b.start {
+                break;
+            }
+            self.debug_tags.pop();
+        }
+
         // State:
         //    [PRE CODE]
         //  cur_off, Offset b.start, b.labels_at_this_branch:
@@ -1233,7 +1313,15 @@ impl<I: VCodeInst> MachBuffer<I> {
             Some(fixup) => fixup.deadline().min(self.pending_fixup_deadline),
             None => self.pending_fixup_deadline,
         };
-        deadline < u32::MAX && self.worst_case_end_of_island(distance) > deadline
+        trace!(
+            "checking island_needed: cur_offset = {} deadline = {} worst_case_end_of_island = {}",
+            self.cur_offset(),
+            deadline,
+            self.worst_case_end_of_island(distance)
+        );
+        let needed = deadline < u32::MAX && self.worst_case_end_of_island(distance) > deadline;
+        trace!(" -> needed = {needed}");
+        needed
     }
 
     /// Returns the maximal offset that islands can reach if `distance` more
@@ -1246,9 +1334,10 @@ impl<I: VCodeInst> MachBuffer<I> {
         // the worst-case size for each platform. This is an over-generalization
         // to avoid iterating over the `fixup_records` list or maintaining
         // information about it as we go along.
-        let island_worst_case_size = ((self.fixup_records.len() + self.pending_fixup_records.len())
-            as u32)
-            * (I::LabelUse::worst_case_veneer_size())
+        let max_veneer_count =
+            u32::try_from(self.fixup_records.len() + self.pending_fixup_records.len()).unwrap();
+        let island_worst_case_size = max_veneer_count
+            .saturating_mul(I::LabelUse::worst_case_veneer_size())
             + self.pending_constants_size
             + (self.pending_traps.len() * I::TRAP_OPCODE.len()) as u32;
         self.cur_offset()
@@ -1261,6 +1350,11 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// Should only be called if `island_needed()` returns true, i.e., if we
     /// actually reach a deadline. It's not necessarily a problem to do so
     /// otherwise but it may result in unnecessary work during emission.
+    ///
+    /// The current code-emission position must be a "safe" location for an
+    /// island: i.e., no fallthrough into the island contents from the
+    /// previous instruction is possible. Callers emitting inside a basic
+    /// block should emit a jump-around branch.
     pub fn emit_island(&mut self, distance: CodeOffset, ctrl_plane: &mut ControlPlane) {
         self.emit_island_maybe_forced(ForceVeneers::No, distance, ctrl_plane);
     }
@@ -1273,6 +1367,11 @@ impl<I: VCodeInst> MachBuffer<I> {
         distance: CodeOffset,
         ctrl_plane: &mut ControlPlane,
     ) {
+        trace!(
+            "emitting island at {}, distance = {distance}",
+            self.cur_offset()
+        );
+
         // We're going to purge fixups, so no latest-branch editing can happen
         // anymore.
         self.latest_branches.clear();
@@ -1289,13 +1388,63 @@ impl<I: VCodeInst> MachBuffer<I> {
         }
 
         let forced_threshold = self.worst_case_end_of_island(distance);
+        trace!("forced_threshold = {forced_threshold}");
 
-        // First flush out all traps/constants so we have more labels in case
-        // fixups are applied against these labels.
+        // Emit traps/constants after the island: with potentially
+        // unbounded pending constants/traps and potentially small
+        // deadlines, it would otherwise be possible to emit a
+        // small-range jump, have a nearby deadline *before* the end
+        // of pending constants/traps, and not be able to emit a
+        // veneer in time.
+        //
+        // Fixups whose labels aren't yet defined (e.g. references to
+        // pending constants/traps) are simply deferred here; they'll
+        // be resolved in the next island or in the final fixup pass
+        // at the end of emission.
+
+        // Either handle all pending fixups because they're ready or move them
+        // onto the `BinaryHeap` tracking all pending fixups if they aren't
+        // ready.
+        assert!(self.latest_branches.is_empty());
+        trace!(
+            "About to handle fixups at offset {}: {:?}",
+            self.cur_offset(),
+            self.pending_fixup_records
+        );
+        for fixup in mem::take(&mut self.pending_fixup_records) {
+            if self.should_apply_fixup(&fixup, forced_threshold) {
+                self.handle_fixup(fixup, force_veneers, forced_threshold);
+            } else {
+                self.fixup_records.push(fixup);
+            }
+        }
+        self.pending_fixup_deadline = u32::MAX;
+        while let Some(fixup) = self.fixup_records.peek() {
+            trace!(
+                "emit_island: fixup {:?} deadline {}",
+                fixup,
+                fixup.deadline()
+            );
+
+            // If this fixup shouldn't be applied, that means its label isn't
+            // defined yet and there'll be remaining space to apply a veneer if
+            // necessary in the future after this island. In that situation
+            // because `fixup_records` is sorted by deadline this loop can
+            // exit.
+            if !self.should_apply_fixup(fixup, forced_threshold) {
+                break;
+            }
+
+            let fixup = self.fixup_records.pop().unwrap();
+            self.handle_fixup(fixup, force_veneers, forced_threshold);
+        }
+
+        // Now emit pending traps and constants.
         //
         // Note that traps are placed first since this typically happens at the
         // end of the function and for disassemblers we try to keep all the code
         // contiguously together.
+        trace!("emitting pending traps: {:?}", self.pending_traps);
         for MachLabelTrap { label, code, loc } in mem::take(&mut self.pending_traps) {
             // If this trap has source information associated with it then
             // emit this information for the trap instruction going out now too.
@@ -1311,6 +1460,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             }
         }
 
+        trace!("emitting pending constants: {:?}", self.pending_constants);
         for constant in mem::take(&mut self.pending_constants) {
             let MachBufferConstant { align, size, .. } = self.constants[constant];
             let label = self.constants[constant].upcoming_label.take().unwrap();
@@ -1320,34 +1470,6 @@ impl<I: VCodeInst> MachBuffer<I> {
             self.get_appended_space(size);
         }
 
-        // Either handle all pending fixups because they're ready or move them
-        // onto the `BinaryHeap` tracking all pending fixups if they aren't
-        // ready.
-        assert!(self.latest_branches.is_empty());
-        for fixup in mem::take(&mut self.pending_fixup_records) {
-            if self.should_apply_fixup(&fixup, forced_threshold) {
-                self.handle_fixup(fixup, force_veneers, forced_threshold);
-            } else {
-                self.fixup_records.push(fixup);
-            }
-        }
-        self.pending_fixup_deadline = u32::MAX;
-        while let Some(fixup) = self.fixup_records.peek() {
-            trace!("emit_island: fixup {:?}", fixup);
-
-            // If this fixup shouldn't be applied, that means its label isn't
-            // defined yet and there'll be remaining space to apply a veneer if
-            // necessary in the future after this island. In that situation
-            // because `fixup_records` is sorted by deadline this loop can
-            // exit.
-            if !self.should_apply_fixup(fixup, forced_threshold) {
-                break;
-            }
-
-            let fixup = self.fixup_records.pop().unwrap();
-            self.handle_fixup(fixup, force_veneers, forced_threshold);
-        }
-
         if let Some(loc) = cur_loc {
             self.start_srcloc(loc);
         }
@@ -1355,7 +1477,20 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     fn should_apply_fixup(&self, fixup: &MachLabelFixup<I>, forced_threshold: CodeOffset) -> bool {
         let label_offset = self.resolve_label_offset(fixup.label);
-        label_offset != UNKNOWN_LABEL_OFFSET || fixup.deadline() < forced_threshold
+        trace!(
+            "should_apply_fixup: fixup {fixup:?} label_offset {label_offset} deadline {} forced_threshold {forced_threshold} supports_veneer {}",
+            fixup.deadline(),
+            fixup.kind.supports_veneer()
+        );
+        let result = (label_offset != UNKNOWN_LABEL_OFFSET)
+            || ((fixup.deadline() < forced_threshold) && fixup.kind.supports_veneer());
+        trace!(
+            " -> {}, {}, {} -> {result}",
+            label_offset != UNKNOWN_LABEL_OFFSET,
+            fixup.deadline() < forced_threshold,
+            fixup.kind.supports_veneer()
+        );
+        result
     }
 
     fn handle_fixup(
@@ -1478,7 +1613,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             // `emit_island()` will emit any pending veneers and constants, and
             // as a side-effect, will also take care of any fixups with resolved
             // labels eagerly.
-            self.emit_island_maybe_forced(force_veneers, u32::MAX, ctrl_plane);
+            self.emit_island_maybe_forced(force_veneers, 0, ctrl_plane);
         }
 
         // Ensure that all labels have been fixed up after the last island is emitted. This is a
@@ -1533,11 +1668,16 @@ impl<I: VCodeInst> MachBuffer<I> {
             relocs: finalized_relocs,
             traps: self.traps,
             call_sites: self.call_sites,
+            patchable_call_sites: self.patchable_call_sites,
             exception_handlers: finalized_exception_handlers,
             srclocs,
+            debug_tags: self.debug_tags,
+            debug_tag_pool: self.debug_tag_pool,
             user_stack_maps: self.user_stack_maps,
             unwind_info: self.unwind_info,
             alignment,
+            frame_layout: self.frame_layout,
+            nop_units: I::gen_nop_units(),
         }
     }
 
@@ -1574,7 +1714,7 @@ impl<I: VCodeInst> MachBuffer<I> {
         // relocation or to the veneer inserted. Additionally
         // `MachBuffer` needs the concept of a label which will never be
         // resolved, so `emit_island` doesn't trip over not actually ever
-        // knowning what some labels are. Currently the loop in
+        // knowing what some labels are. Currently the loop in
         // `finish_emission_maybe_forcing_veneers` would otherwise infinitely
         // loop.
         //
@@ -1611,13 +1751,14 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Add a call-site record at the current offset.
     pub fn add_call_site(&mut self) {
-        self.add_try_call_site(core::iter::empty());
+        self.add_try_call_site(None, core::iter::empty());
     }
 
     /// Add a call-site record at the current offset with exception
     /// handlers.
     pub fn add_try_call_site(
         &mut self,
+        frame_offset: Option<u32>,
         exception_handlers: impl Iterator<Item = MachExceptionHandler>,
     ) {
         let start = u32::try_from(self.exception_handlers.len()).unwrap();
@@ -1627,7 +1768,19 @@ impl<I: VCodeInst> MachBuffer<I> {
 
         self.call_sites.push(MachCallSite {
             ret_addr: self.data.len() as CodeOffset,
+            frame_offset,
             exception_handler_range,
+        });
+    }
+
+    /// Add a patchable call record at the current offset The actual
+    /// call is expected to have been emitted; the VCodeInst trait
+    /// specifies how to NOP it out, and we carry that information to
+    /// the finalized Machbuffer.
+    pub fn add_patchable_call_site(&mut self, len: u32) {
+        self.patchable_call_sites.push(MachPatchableCallSite {
+            ret_addr: self.cur_offset(),
+            len,
         });
     }
 
@@ -1691,6 +1844,19 @@ impl<I: VCodeInst> MachBuffer<I> {
         self.user_stack_maps.push((return_addr, span, stack_map));
     }
 
+    /// Push a debug tag associated with the current buffer offset.
+    pub fn push_debug_tags(&mut self, pos: MachDebugTagPos, tags: &[DebugTag]) {
+        trace!("debug tags at offset {}: {tags:?}", self.cur_offset());
+        let start = u32::try_from(self.debug_tag_pool.len()).unwrap();
+        self.debug_tag_pool.extend(tags.iter().cloned());
+        let end = u32::try_from(self.debug_tag_pool.len()).unwrap();
+        self.debug_tags.push(MachDebugTags {
+            offset: self.cur_offset(),
+            pos,
+            range: start..end,
+        });
+    }
+
     /// Increase the alignment of the buffer to the given alignment if bigger
     /// than the current alignment.
     pub fn set_log2_min_function_alignment(&mut self, align_to: u8) {
@@ -1698,6 +1864,12 @@ impl<I: VCodeInst> MachBuffer<I> {
             1u32.checked_shl(u32::from(align_to))
                 .expect("log2_min_function_alignment too large"),
         );
+    }
+
+    /// Set the frame layout metadata.
+    pub fn set_frame_layout(&mut self, frame_layout: MachBufferFrameLayout) {
+        debug_assert!(self.frame_layout.is_none());
+        self.frame_layout = Some(frame_layout);
     }
 }
 
@@ -1715,6 +1887,19 @@ impl<T: CompilePhase> MachBufferFinalized<T> {
         &self.srclocs[..]
     }
 
+    /// Get all debug tags, sorted by associated offset.
+    pub fn debug_tags(&self) -> impl Iterator<Item = MachBufferDebugTagList<'_>> {
+        self.debug_tags.iter().map(|tags| {
+            let start = usize::try_from(tags.range.start).unwrap();
+            let end = usize::try_from(tags.range.end).unwrap();
+            MachBufferDebugTagList {
+                offset: tags.offset,
+                pos: tags.pos,
+                tags: &self.debug_tag_pool[start..end],
+            }
+        })
+    }
+
     /// Get the total required size for the code.
     pub fn total_size(&self) -> CodeOffset {
         self.data.len() as CodeOffset
@@ -1723,7 +1908,7 @@ impl<T: CompilePhase> MachBufferFinalized<T> {
     /// Return the code in this mach buffer as a hex string for testing purposes.
     pub fn stringify_code_bytes(&self) -> String {
         // This is pretty lame, but whatever ..
-        use std::fmt::Write;
+        use core::fmt::Write;
         let mut s = String::with_capacity(self.data.len() * 2);
         for b in &self.data {
             write!(&mut s, "{b:02X}").unwrap();
@@ -1747,6 +1932,12 @@ impl<T: CompilePhase> MachBufferFinalized<T> {
         &self.data[..]
     }
 
+    /// Get a mutable slice of the code bytes, allowing patching
+    /// post-passes.
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        &mut self.data[..]
+    }
+
     /// Get the list of external relocations for this code.
     pub fn relocs(&self) -> &[FinalizedMachReloc] {
         &self.relocs[..]
@@ -1762,7 +1953,7 @@ impl<T: CompilePhase> MachBufferFinalized<T> {
         &self.user_stack_maps
     }
 
-    /// Take this buffer's user strack map metadata.
+    /// Take this buffer's user stack map metadata.
     pub fn take_user_stack_maps(&mut self) -> SmallVec<[(CodeOffset, u32, ir::UserStackMap); 8]> {
         mem::take(&mut self.user_stack_maps)
     }
@@ -1785,9 +1976,28 @@ impl<T: CompilePhase> MachBufferFinalized<T> {
                 ..usize::try_from(handler_range.end).unwrap();
             FinalizedMachCallSite {
                 ret_addr: call_site.ret_addr,
+                frame_offset: call_site.frame_offset,
                 exception_handlers: &self.exception_handlers[handler_range],
             }
         })
+    }
+
+    /// Get the frame layout, if known.
+    pub fn frame_layout(&self) -> Option<&MachBufferFrameLayout> {
+        self.frame_layout.as_ref()
+    }
+
+    /// Get the list of patchable call sites for this code.
+    ///
+    /// Each location in the buffer contains the bytes for a call
+    /// instruction to the specified target. If the call is to be
+    /// patched out, the bytes in the region should be replaced with
+    /// those given in the `MachBufferFinalized::nop` array, repeated
+    /// as many times as necessary. (The length of the patchable
+    /// region is guaranteed to be an integer multiple of that NOP
+    /// unit size.)
+    pub fn patchable_call_sites(&self) -> impl Iterator<Item = &MachPatchableCallSite> + '_ {
+        self.patchable_call_sites.iter()
     }
 }
 
@@ -1869,6 +2079,7 @@ struct MachBufferConstant {
 
 /// A trap that is deferred to the next time an island is emitted for either
 /// traps, constants, or fixups.
+#[derive(Debug)]
 struct MachLabelTrap {
     /// This label will refer to the trap's offset.
     label: MachLabel,
@@ -2017,6 +2228,19 @@ pub struct MachCallSite {
     /// start of the buffer*.
     pub ret_addr: CodeOffset,
 
+    /// The offset from the FP at this callsite down to the SP when
+    /// the call occurs, if known. In other words, the size of the
+    /// stack frame up to the saved FP slot. Useful to recover the
+    /// start of the stack frame and to look up dynamic contexts
+    /// stored in [`ExceptionContextLoc::SPOffset`].
+    ///
+    /// If `None`, the compiler backend did not specify a frame
+    /// offset. The runtime in use with the compiled code may require
+    /// the frame offset if exception handlers are present or dynamic
+    /// context is used, but that is not Cranelift's concern: the
+    /// frame offset is optional at this level.
+    pub frame_offset: Option<u32>,
+
     /// Range in `exception_handlers` corresponding to the exception
     /// handlers for this callsite.
     exception_handler_range: Range<u32>,
@@ -2029,9 +2253,38 @@ pub struct FinalizedMachCallSite<'a> {
     /// start of the buffer*.
     pub ret_addr: CodeOffset,
 
+    /// The offset from the FP at this callsite down to the SP when
+    /// the call occurs, if known. In other words, the size of the
+    /// stack frame up to the saved FP slot. Useful to recover the
+    /// start of the stack frame and to look up dynamic contexts
+    /// stored in [`ExceptionContextLoc::SPOffset`].
+    ///
+    /// If `None`, the compiler backend did not specify a frame
+    /// offset. The runtime in use with the compiled code may require
+    /// the frame offset if exception handlers are present or dynamic
+    /// context is used, but that is not Cranelift's concern: the
+    /// frame offset is optional at this level.
+    pub frame_offset: Option<u32>,
+
     /// Exception handlers at this callsite, with target offsets
     /// *relative to the start of the buffer*.
     pub exception_handlers: &'a [FinalizedMachExceptionHandler],
+}
+
+/// A patchable call site record resulting from a compilation.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "enable-serde",
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
+pub struct MachPatchableCallSite {
+    /// The offset of the call's return address (i.e., the address
+    /// after the end of the patchable region), *relative to the start
+    /// of the buffer*.
+    pub ret_addr: CodeOffset,
+
+    /// The length of the region to be patched by NOP bytes.
+    pub len: u32,
 }
 
 /// A source-location mapping resulting from a compilation.
@@ -2086,6 +2339,118 @@ impl MachBranch {
     fn is_uncond(&self) -> bool {
         self.inverted.is_none()
     }
+}
+
+/// Stack-frame layout information carried through to machine
+/// code. This provides sufficient information to interpret an active
+/// stack frame from a running function, if provided.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "enable-serde",
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
+pub struct MachBufferFrameLayout {
+    /// Offset from bottom of frame to FP (near top of frame). This
+    /// allows reading the frame given only FP.
+    pub frame_to_fp_offset: u32,
+    /// Offset from bottom of frame for each StackSlot,
+    pub stackslots: SecondaryMap<ir::StackSlot, MachBufferStackSlot>,
+}
+
+/// Descriptor for a single stack slot in the compiled function.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[cfg_attr(
+    feature = "enable-serde",
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
+pub struct MachBufferStackSlot {
+    /// Offset from the bottom of the stack frame.
+    pub offset: u32,
+
+    /// User-provided key to describe this stack slot.
+    pub key: Option<ir::StackSlotKey>,
+}
+
+/// Debug tags: a sequence of references to a stack slot, or a
+/// user-defined value, at a particular PC.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "enable-serde",
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
+pub(crate) struct MachDebugTags {
+    /// Offset at which this tag applies.
+    pub offset: CodeOffset,
+
+    /// Position on the attached instruction. This indicates whether
+    /// the tags attach to the prior instruction (i.e., as a return
+    /// point from a call) or the current instruction (i.e., as a PC
+    /// seen during a trap).
+    pub pos: MachDebugTagPos,
+
+    /// The range in the tag pool.
+    pub range: Range<u32>,
+}
+
+/// Debug tag position on an instruction.
+///
+/// We need to distinguish position on an instruction, and not just
+/// use offsets, because of the following case:
+///
+/// ```plain
+/// <tag1, tag2> call ...
+/// <tag3, tag4> trapping_store ...
+/// ```
+///
+/// If the stack is walked and interpreted with debug tags while
+/// within the call, the PC seen will be the return point, i.e. the
+/// address after the call. If the stack is walked and interpreted
+/// with debug tags upon a trap of the following instruction, it will
+/// be the PC of that instruction -- which is the same PC! Thus to
+/// disambiguate which tags we want, we attach a "pre/post" flag to
+/// every group of tags at an offset; and when we look up tags, we
+/// look them up for an offset and "position" at that offset.
+///
+/// Thus there are logically two positions at every offset -- so the
+/// above will be emitted as
+///
+/// ```plain
+/// 0: call ...
+///                          4, post: <tag1, tag2>
+///                          4, pre: <tag3, tag4>
+/// 4: trapping_store ...
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "enable-serde",
+    derive(serde_derive::Serialize, serde_derive::Deserialize)
+)]
+pub enum MachDebugTagPos {
+    /// Tags attached after the instruction that ends at this offset.
+    ///
+    /// This is used to attach tags to a call, because the PC we see
+    /// when walking the stack is the *return point*.
+    Post,
+    /// Tags attached before the instruction that starts at this offset.
+    ///
+    /// This is used to attach tags to every other kind of
+    /// instruction, because the PC we see when processing a trap of
+    /// that instruction is the PC of that instruction, not the
+    /// following one.
+    Pre,
+}
+
+/// Iterator item for visiting debug tags.
+pub struct MachBufferDebugTagList<'a> {
+    /// Offset at which this tag applies.
+    pub offset: CodeOffset,
+
+    /// Position at this offset ("post", attaching to prior
+    /// instruction, or "pre", attaching to next instruction).
+    pub pos: MachDebugTagPos,
+
+    /// The underlying tags.
+    pub tags: &'a [DebugTag],
 }
 
 /// Implementation of the `TextSectionBuilder` trait backed by `MachBuffer`.
@@ -2187,9 +2552,10 @@ mod test {
 
     use super::*;
     use crate::ir::UserExternalNameRef;
+    use crate::isa::aarch64;
     use crate::isa::aarch64::inst::{BranchTarget, CondBrKind, EmitInfo, Inst};
     use crate::isa::aarch64::inst::{OperandSize, xreg};
-    use crate::machinst::{MachInstEmit, MachInstEmitState};
+    use crate::machinst::{MachInst, MachInstEmit, MachInstEmitState};
     use crate::settings;
 
     fn label(n: u32) -> MachLabel {
@@ -2199,9 +2565,15 @@ mod test {
         BranchTarget::Label(label(n))
     }
 
+    fn emit_info() -> EmitInfo {
+        let flags = settings::Flags::new(settings::builder());
+        let isa_flags = aarch64::settings::Flags::new(&flags, &aarch64::settings::builder());
+        EmitInfo::new(flags, isa_flags)
+    }
+
     #[test]
     fn test_elide_jump_to_next() {
-        let info = EmitInfo::new(settings::Flags::new(settings::builder()));
+        let info = emit_info();
         let mut buf = MachBuffer::new();
         let mut state = <Inst as MachInstEmit>::State::default();
         let constants = Default::default();
@@ -2217,7 +2589,7 @@ mod test {
 
     #[test]
     fn test_elide_trivial_jump_blocks() {
-        let info = EmitInfo::new(settings::Flags::new(settings::builder()));
+        let info = emit_info();
         let mut buf = MachBuffer::new();
         let mut state = <Inst as MachInstEmit>::State::default();
         let constants = Default::default();
@@ -2248,7 +2620,7 @@ mod test {
 
     #[test]
     fn test_flip_cond() {
-        let info = EmitInfo::new(settings::Flags::new(settings::builder()));
+        let info = emit_info();
         let mut buf = MachBuffer::new();
         let mut state = <Inst as MachInstEmit>::State::default();
         let constants = Default::default();
@@ -2294,7 +2666,7 @@ mod test {
 
     #[test]
     fn test_island() {
-        let info = EmitInfo::new(settings::Flags::new(settings::builder()));
+        let info = emit_info();
         let mut buf = MachBuffer::new();
         let mut state = <Inst as MachInstEmit>::State::default();
         let constants = Default::default();
@@ -2363,7 +2735,7 @@ mod test {
 
     #[test]
     fn test_island_backward() {
-        let info = EmitInfo::new(settings::Flags::new(settings::builder()));
+        let info = emit_info();
         let mut buf = MachBuffer::new();
         let mut state = <Inst as MachInstEmit>::State::default();
         let constants = Default::default();
@@ -2449,7 +2821,7 @@ mod test {
         // label7:
         //   ret
 
-        let info = EmitInfo::new(settings::Flags::new(settings::builder()));
+        let info = emit_info();
         let mut buf = MachBuffer::new();
         let mut state = <Inst as MachInstEmit>::State::default();
         let constants = Default::default();
@@ -2526,7 +2898,7 @@ mod test {
         //
         // label0, label1, ..., label4:
         //   b label0
-        let info = EmitInfo::new(settings::Flags::new(settings::builder()));
+        let info = emit_info();
         let mut buf = MachBuffer::new();
         let mut state = <Inst as MachInstEmit>::State::default();
         let constants = Default::default();
@@ -2577,6 +2949,7 @@ mod test {
         buf.add_trap(TrapCode::INTEGER_OVERFLOW);
         buf.add_trap(TrapCode::INTEGER_DIVISION_BY_ZERO);
         buf.add_try_call_site(
+            Some(0x10),
             [
                 MachExceptionHandler::Tag(ExceptionTag::new(42), label(2)),
                 MachExceptionHandler::Default(label(1)),
@@ -2616,6 +2989,7 @@ mod test {
         );
         let call_sites: Vec<_> = buf.call_sites().collect();
         assert_eq!(call_sites[0].ret_addr, 2);
+        assert_eq!(call_sites[0].frame_offset, Some(0x10));
         assert_eq!(
             call_sites[0].exception_handlers,
             &[
@@ -2630,5 +3004,146 @@ mod test {
                 .collect::<Vec<_>>(),
             vec![(2, Reloc::Abs4), (3, Reloc::Abs8)]
         );
+    }
+
+    /// Drive the buffer in the same idiom that VCode emission uses:
+    /// emit instruction bytes via the given closure, then run the
+    /// per-instruction island check.
+    fn emit_with_island_check(
+        buf: &mut MachBuffer<Inst>,
+        state: &mut <Inst as MachInstEmit>::State,
+        f: impl FnOnce(&mut MachBuffer<Inst>, &mut <Inst as MachInstEmit>::State),
+    ) {
+        f(buf, state);
+        let lookahead = Inst::worst_case_size() + Inst::worst_case_island_growth();
+        if buf.island_needed(lookahead) {
+            let jump_around = buf.get_label();
+            Inst::gen_jump(jump_around).emit(buf, &emit_info(), state);
+            buf.emit_island(0, state.ctrl_plane_mut());
+            buf.bind_label(jump_around, state.ctrl_plane_mut());
+        }
+    }
+
+    /// Many constant loads in a single basic block: each emits an
+    /// `Ldr19` reference (+/- 1 MiB range, no veneer support) and
+    /// adds a 16-byte constant to the pool. Without the
+    /// per-instruction island check, the pool would grow past the
+    /// reach of earlier `ldr`s and the buffer would panic during the
+    /// final fixup pass (see issue #12968).
+    #[test]
+    fn test_many_constants_in_one_block() {
+        use crate::ir::constant::ConstantData;
+
+        let mut buf = MachBuffer::<Inst>::new();
+        let mut state = <Inst as MachInstEmit>::State::default();
+        let mut constants = VCodeConstants::default();
+
+        let n = 200_000;
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let bytes: Vec<u8> = (0..16).map(|b| ((i + b) & 0xff) as u8).collect();
+            let data = VCodeConstantData::Generated(ConstantData::from(&bytes[..]));
+            handles.push(constants.insert(data));
+        }
+        buf.register_constants(&constants);
+
+        buf.reserve_labels_for_blocks(1);
+        buf.bind_label(label(0), state.ctrl_plane_mut());
+
+        for &handle in &handles {
+            emit_with_island_check(&mut buf, &mut state, |buf, _state| {
+                let off = buf.cur_offset();
+                let const_label = buf.get_label_for_constant(handle);
+                buf.use_label_at_offset(off, const_label, aarch64::inst::LabelUse::Ldr19);
+                // Placeholder ldr literal instruction.
+                buf.put4(0);
+            });
+        }
+
+        let _ = buf.finish(&constants, state.ctrl_plane_mut());
+    }
+
+    /// Mix conditional branches with short ranges (`Branch19`, +/- 1
+    /// MiB) and many constant loads. The branches' veneers must
+    /// remain in range as the constant pool grows.
+    #[test]
+    fn test_short_branch_amid_constants() {
+        use crate::ir::constant::ConstantData;
+
+        let mut buf = MachBuffer::<Inst>::new();
+        let mut state = <Inst as MachInstEmit>::State::default();
+        let mut constants = VCodeConstants::default();
+
+        let n = 100_000;
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let bytes: Vec<u8> = (0..16).map(|b| ((i ^ b) & 0xff) as u8).collect();
+            handles.push(
+                constants.insert(VCodeConstantData::Generated(ConstantData::from(&bytes[..]))),
+            );
+        }
+        buf.register_constants(&constants);
+
+        buf.reserve_labels_for_blocks(2);
+        buf.bind_label(label(0), state.ctrl_plane_mut());
+
+        emit_with_island_check(&mut buf, &mut state, |buf, state| {
+            let inst = Inst::CondBr {
+                kind: CondBrKind::NotZero(xreg(0), OperandSize::Size64),
+                taken: target(1),
+                not_taken: target(0),
+            };
+            inst.emit(buf, &emit_info(), state);
+        });
+
+        for &handle in &handles {
+            emit_with_island_check(&mut buf, &mut state, |buf, _state| {
+                let off = buf.cur_offset();
+                let const_label = buf.get_label_for_constant(handle);
+                buf.use_label_at_offset(off, const_label, aarch64::inst::LabelUse::Ldr19);
+                buf.put4(0);
+            });
+        }
+
+        buf.bind_label(label(1), state.ctrl_plane_mut());
+        let _ = buf.finish(&constants, state.ctrl_plane_mut());
+    }
+
+    /// Driving an island in the middle of a block via the
+    /// jump-around-plus-`emit_island` idiom must emit a branch followed
+    /// by the island contents, such that fall-through reaches the
+    /// post-island code.
+    #[test]
+    fn test_mid_block_island_via_gen_jump() {
+        let mut buf = MachBuffer::<Inst>::new();
+        let mut state = <Inst as MachInstEmit>::State::default();
+        let constants = VCodeConstants::default();
+
+        buf.reserve_labels_for_blocks(1);
+        buf.bind_label(label(0), state.ctrl_plane_mut());
+
+        // Place a trap which will need to be emitted in the next island.
+        let trap_label = buf.defer_trap(TrapCode::HEAP_OUT_OF_BOUNDS);
+        let off = buf.cur_offset();
+        buf.use_label_at_offset(off, trap_label, aarch64::inst::LabelUse::Branch19);
+        buf.put4(0); // placeholder for cbnz-like reference
+
+        let before = buf.cur_offset();
+        let jump_around = buf.get_label();
+        Inst::gen_jump(jump_around).emit(&mut buf, &emit_info(), &mut state);
+        buf.emit_island(0, state.ctrl_plane_mut());
+        buf.bind_label(jump_around, state.ctrl_plane_mut());
+        let after = buf.cur_offset();
+
+        // The jump-around branch (4 bytes on AArch64) plus at least the
+        // deferred trap (4 bytes) gives a minimum island growth of 8 bytes.
+        assert!(
+            after - before >= 8,
+            "island grew too little: {}",
+            after - before
+        );
+
+        let buf = buf.finish(&constants, state.ctrl_plane_mut());
+        let _ = buf.total_size();
     }
 }

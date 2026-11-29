@@ -1,10 +1,12 @@
 //! AArch64 ISA definitions: immediate constants.
 
+#![expect(missing_docs, reason = "fields mostly self-describing")]
+
 use crate::ir::types::*;
 use crate::isa::aarch64::inst::{OperandSize, ScalarSize};
 use crate::machinst::PrettyPrint;
 
-use std::string::String;
+use alloc::string::String;
 
 /// An immediate that represents the NZCV flags.
 #[derive(Clone, Copy, Debug)]
@@ -270,6 +272,12 @@ pub struct Imm12 {
 }
 
 impl Imm12 {
+    /// Handy 0-value constant.
+    pub const ZERO: Imm12 = Imm12 {
+        bits: 0,
+        shift12: false,
+    };
+
     /// Compute a Imm12 from raw bits, if possible.
     pub fn maybe_from_u64(val: u64) -> Option<Imm12> {
         if val & !0xfff == 0 {
@@ -423,7 +431,7 @@ impl ImmLogic {
             let mask = (1 << d) - 1;
             (d, clz_a, 0, mask)
         } else {
-            (64, a.leading_zeros(), 1, u64::max_value())
+            (64, a.leading_zeros(), 1, u64::MAX)
         };
 
         // If the repeat period d is not a power of two, it can't be encoded.
@@ -468,7 +476,7 @@ impl ImmLogic {
         // makes the answer come out right for stretches that reach the very top of
         // the word (e.g. numbers like 0xffffc00000000000).
         let clz_b = if b == 0 {
-            u32::max_value() // -1
+            u32::MAX // -1
         } else {
             b.leading_zeros()
         };
@@ -481,7 +489,7 @@ impl ImmLogic {
             // where we compensate: the number of set bits becomes the number of clear
             // bits, and the rotation count is based on position b rather than position
             // a (since b is the location of the 'lowest' 1 bit after inversion).
-            // Need wrapping for when clz_b is max_value() (for when b == 0).
+            // Need wrapping for when clz_b is u32::MAX (for when b == 0).
             (d - s, clz_b.wrapping_add(1) & (d - 1))
         } else {
             (s, (clz_a + 1) & (d - 1))
@@ -596,7 +604,7 @@ impl MoveWideConst {
         None
     }
 
-    /// Create a `MoveWideCosnt` from a given shift, if possible.
+    /// Create a `MoveWideConst` from a given shift, if possible.
     pub fn maybe_with_shift(imm: u16, shift: u8) -> Option<MoveWideConst> {
         let shift_enc = shift / 16;
         if shift_enc > 3 {
@@ -618,10 +626,10 @@ impl MoveWideConst {
 /// Advanced SIMD modified immediate as used by MOVI/MVNI.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ASIMDMovModImm {
-    imm: u8,
-    shift: u8,
-    is_64bit: bool,
-    shift_ones: bool,
+    pub imm: u8,
+    pub shift: u8,
+    pub is_64bit: bool,
+    pub shift_ones: bool,
 }
 
 impl ASIMDMovModImm {
@@ -741,8 +749,8 @@ impl ASIMDMovModImm {
 /// Advanced SIMD modified immediate as used by the vector variant of FMOV.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ASIMDFPModImm {
-    imm: u8,
-    size: ScalarSize,
+    pub imm: u8,
+    pub size: ScalarSize,
 }
 
 impl ASIMDFPModImm {
@@ -969,7 +977,7 @@ mod test {
     #[test]
     fn imm_logical_test() {
         assert_eq!(None, ImmLogic::maybe_from_u64(0, I64));
-        assert_eq!(None, ImmLogic::maybe_from_u64(u64::max_value(), I64));
+        assert_eq!(None, ImmLogic::maybe_from_u64(u64::MAX, I64));
 
         assert_eq!(
             Some(ImmLogic {
@@ -1056,13 +1064,13 @@ mod test {
 
         assert_eq!(
             Some(ImmLogic {
-                value: u64::max_value() - 1,
+                value: u64::MAX - 1,
                 n: true,
                 r: 63,
                 s: 62,
                 size: OperandSize::Size64,
             }),
-            ImmLogic::maybe_from_u64(u64::max_value() - 1, I64)
+            ImmLogic::maybe_from_u64(u64::MAX - 1, I64)
         );
 
         assert_eq!(

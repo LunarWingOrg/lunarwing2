@@ -4,19 +4,19 @@ use crate::streams::{DynInputStream, DynOutputStream, StreamError, StreamResult}
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use wasmtime::component::{Resource, ResourceTable};
+use wasmtime::{Result, format_err};
 
 impl poll::Host for ResourceTable {
     async fn poll(&mut self, pollables: Vec<Resource<DynPollable>>) -> Result<Vec<u32>> {
         type ReadylistIndex = u32;
 
         if pollables.is_empty() {
-            return Err(anyhow!("empty poll list"));
+            return Err(format_err!("empty poll list"));
         }
 
         let mut table_futures: BTreeMap<u32, (MakeFuture, Vec<ReadylistIndex>)> = BTreeMap::new();
@@ -46,10 +46,10 @@ impl poll::Host for ResourceTable {
             fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                 let mut any_ready = false;
                 let mut results = Vec::new();
-                for (fut, readylist_indicies) in self.futures.iter_mut() {
+                for (fut, readylist_indices) in self.futures.iter_mut() {
                     match fut.as_mut().poll(cx) {
                         Poll::Ready(()) => {
-                            results.extend_from_slice(readylist_indicies);
+                            results.extend_from_slice(readylist_indices);
                             any_ready = true;
                         }
                         Poll::Pending => {}

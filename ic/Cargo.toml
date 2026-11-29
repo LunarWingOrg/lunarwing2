@@ -148,12 +148,12 @@ open = "5"
 # The postgres feature provides ToSql/FromSql for postgres-types (shared by tokio-postgres)
 pgvector = { version = "0.4", features = ["postgres"], optional = true }
 
-# WASM sandbox for untrusted tool execution
-# >=36.0.22 required for RUSTSEC-2026-0587 (wasmtime-wasi), in addition to
-# RUSTSEC-2026-0424 (fixed in 36.0.20) and the earlier
-# RUSTSEC-2026-0314/0316/0321/0322/0323/0352/0363/0379/0380 fixes.
-wasmtime = { version = "36.0.22", features = ["component-model"] }
-wasmtime-wasi = "36.0.22"  # WASI support for component model
+# WASM sandbox for untrusted tool execution.
+# WI#936: the 48 LTS line. 48.0.10 clears RUSTSEC-2026-0424 (>=48.0.8),
+# RUSTSEC-2026-0587 (>=48.0.10), and RUSTSEC-2026-0567/0573 (>=48.0.9).
+# Keep wasmtime and wasmtime-wasi on the same release.
+wasmtime = { version = "48.0.10", features = ["component-model"] }
+wasmtime-wasi = "48.0.10"  # WASI support for component model
 wasmparser = "0.220"  # WASM binary parsing for validation
 
 # Cryptography for secrets management

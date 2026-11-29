@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.86.0"
+rust-version = "1.95.0"
 name = "wiggle-generate"
-version = "36.0.23"
+version = "48.0.10"
 authors = [
     "Pat Hickey <phickey@fastly.com>",
     "Jakub Konka <kubkon@jakubkonka.com>",
@@ -45,22 +45,21 @@ resolver = "2"
 name = "wiggle_generate"
 path = "src/lib.rs"
 
-[dependencies.anyhow]
-version = "1.0.93"
-default-features = false
-
 [dependencies.heck]
 version = "0.5"
 
 [dependencies.proc-macro2]
-version = "1.0"
+version = "1.0.101"
 
 [dependencies.quote]
-version = "1.0"
+version = "1.0.41"
 
 [dependencies.syn]
-version = "2.0.25"
+version = "2.0.106"
 features = ["full"]
+
+[dependencies.wasmtime-environ]
+version = "=48.0.10"
 
 [dependencies.witx]
 version = "0.9.1"
@@ -68,9 +67,11 @@ version = "0.9.1"
 [lints.clippy]
 allow_attributes_without_reason = "warn"
 clone_on_copy = "warn"
+extra_unused_type_parameters = "warn"
 from_over_into = "warn"
 manual_strip = "warn"
 map_clone = "warn"
+multiple_bound_locations = "warn"
 redundant_field_names = "warn"
 uninlined_format_args = "warn"
 unnecessary_cast = "warn"
@@ -86,10 +87,10 @@ priority = -1
 [lints.rust]
 trivial_numeric_casts = "warn"
 unstable_features = "warn"
-unused-lifetimes = "warn"
-unused-macro-rules = "warn"
 unused_extern_crates = "warn"
 unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
@@ -98,4 +99,7 @@ check-cfg = [
     "cfg(pulley_tail_calls)",
     "cfg(pulley_assume_llvm_makes_tail_calls)",
     "cfg(pulley_disable_interp_simd)",
+    "cfg(arc_try_new)",
+    "cfg(fuzzing)",
+    "cfg(gc_zeal)",
 ]

@@ -1,12 +1,12 @@
-use core::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
-
-use std::net::ToSocketAddrs;
-
-use rustix::io::Errno;
-use tracing::debug;
-
 use crate::p3::bindings::sockets::types;
-use crate::sockets::util::{from_ipv4_addr, from_ipv6_addr, to_ipv4_addr, to_ipv6_addr};
+use crate::p3::sockets::SocketError;
+use crate::sockets::{
+    SocketAddressFamily, from_ipv4_addr, from_ipv6_addr, to_ipv4_addr, to_ipv6_addr,
+};
+use core::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use rustix::io::Errno;
+use std::net::ToSocketAddrs;
+use tracing::debug;
 
 impl From<IpAddr> for types::IpAddress {
     fn from(addr: IpAddr) -> Self {
@@ -105,20 +105,20 @@ impl ToSocketAddrs for types::Ipv6SocketAddress {
     }
 }
 
-impl From<types::IpAddressFamily> for cap_net_ext::AddressFamily {
-    fn from(family: types::IpAddressFamily) -> Self {
+impl From<SocketAddressFamily> for types::IpAddressFamily {
+    fn from(family: SocketAddressFamily) -> Self {
         match family {
-            types::IpAddressFamily::Ipv4 => Self::Ipv4,
-            types::IpAddressFamily::Ipv6 => Self::Ipv6,
+            SocketAddressFamily::Ipv4 => Self::Ipv4,
+            SocketAddressFamily::Ipv6 => Self::Ipv6,
         }
     }
 }
 
-impl From<cap_net_ext::AddressFamily> for types::IpAddressFamily {
-    fn from(family: cap_net_ext::AddressFamily) -> Self {
+impl From<types::IpAddressFamily> for SocketAddressFamily {
+    fn from(family: types::IpAddressFamily) -> Self {
         match family {
-            cap_net_ext::AddressFamily::Ipv4 => Self::Ipv4,
-            cap_net_ext::AddressFamily::Ipv6 => Self::Ipv6,
+            types::IpAddressFamily::Ipv4 => Self::Ipv4,
+            types::IpAddressFamily::Ipv6 => Self::Ipv6,
         }
     }
 }
@@ -150,7 +150,7 @@ impl From<&std::io::Error> for types::ErrorCode {
             std::io::ErrorKind::Unsupported => Self::NotSupported,
             _ => {
                 debug!("unknown I/O error: {value}");
-                Self::Unknown
+                Self::Other(None)
             }
         }
     }
@@ -199,29 +199,55 @@ impl From<&Errno> for types::ErrorCode {
             // FYI, EINPROGRESS should have already been handled by connect.
             _ => {
                 debug!("unknown I/O error: {value}");
-                Self::Unknown
+                Self::Other(None)
             }
         }
     }
 }
 
-impl From<crate::sockets::util::ErrorCode> for types::ErrorCode {
-    fn from(code: crate::sockets::util::ErrorCode) -> Self {
+impl From<crate::sockets::ErrorCode> for types::ErrorCode {
+    fn from(code: crate::sockets::ErrorCode) -> Self {
         match code {
-            crate::sockets::util::ErrorCode::Unknown => Self::Unknown,
-            crate::sockets::util::ErrorCode::AccessDenied => Self::AccessDenied,
-            crate::sockets::util::ErrorCode::NotSupported => Self::NotSupported,
-            crate::sockets::util::ErrorCode::InvalidArgument => Self::InvalidArgument,
-            crate::sockets::util::ErrorCode::OutOfMemory => Self::OutOfMemory,
-            crate::sockets::util::ErrorCode::Timeout => Self::Timeout,
-            crate::sockets::util::ErrorCode::InvalidState => Self::InvalidState,
-            crate::sockets::util::ErrorCode::AddressNotBindable => Self::AddressNotBindable,
-            crate::sockets::util::ErrorCode::AddressInUse => Self::AddressInUse,
-            crate::sockets::util::ErrorCode::RemoteUnreachable => Self::RemoteUnreachable,
-            crate::sockets::util::ErrorCode::ConnectionRefused => Self::ConnectionRefused,
-            crate::sockets::util::ErrorCode::ConnectionReset => Self::ConnectionReset,
-            crate::sockets::util::ErrorCode::ConnectionAborted => Self::ConnectionAborted,
-            crate::sockets::util::ErrorCode::DatagramTooLarge => Self::DatagramTooLarge,
+            crate::sockets::ErrorCode::Other => Self::Other(None),
+            crate::sockets::ErrorCode::AccessDenied => Self::AccessDenied,
+            crate::sockets::ErrorCode::NotSupported => Self::NotSupported,
+            crate::sockets::ErrorCode::InvalidArgument => Self::InvalidArgument,
+            crate::sockets::ErrorCode::OutOfMemory => Self::OutOfMemory,
+            crate::sockets::ErrorCode::Timeout => Self::Timeout,
+            crate::sockets::ErrorCode::InvalidState => Self::InvalidState,
+            crate::sockets::ErrorCode::AddressNotBindable => Self::AddressNotBindable,
+            crate::sockets::ErrorCode::AddressInUse => Self::AddressInUse,
+            crate::sockets::ErrorCode::RemoteUnreachable => Self::RemoteUnreachable,
+            crate::sockets::ErrorCode::ConnectionRefused => Self::ConnectionRefused,
+            crate::sockets::ErrorCode::ConnectionBroken => Self::ConnectionBroken,
+            crate::sockets::ErrorCode::ConnectionReset => Self::ConnectionReset,
+            crate::sockets::ErrorCode::ConnectionAborted => Self::ConnectionAborted,
+            crate::sockets::ErrorCode::DatagramTooLarge => Self::DatagramTooLarge,
+        }
+    }
+}
+
+impl From<crate::sockets::ErrorCode> for SocketError {
+    fn from(code: crate::sockets::ErrorCode) -> Self {
+        SocketError::from(types::ErrorCode::from(code))
+    }
+}
+
+impl From<crate::sockets::ip_name_lookup::ErrorCode>
+    for crate::p3::bindings::sockets::ip_name_lookup::ErrorCode
+{
+    fn from(code: crate::sockets::ip_name_lookup::ErrorCode) -> Self {
+        match code {
+            crate::sockets::ip_name_lookup::ErrorCode::AccessDenied => Self::AccessDenied,
+            crate::sockets::ip_name_lookup::ErrorCode::InvalidArgument => Self::InvalidArgument,
+            crate::sockets::ip_name_lookup::ErrorCode::NameUnresolvable => Self::NameUnresolvable,
+            crate::sockets::ip_name_lookup::ErrorCode::TemporaryResolverFailure => {
+                Self::TemporaryResolverFailure
+            }
+            crate::sockets::ip_name_lookup::ErrorCode::PermanentResolverFailure => {
+                Self::PermanentResolverFailure
+            }
+            crate::sockets::ip_name_lookup::ErrorCode::Other => Self::Other(None),
         }
     }
 }

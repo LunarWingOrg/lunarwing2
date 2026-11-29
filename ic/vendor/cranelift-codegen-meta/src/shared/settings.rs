@@ -38,12 +38,10 @@ pub(crate) fn define() -> SettingGroup {
 
             - `backtracking`: A backtracking allocator with range splitting; more expensive
                               but generates better code.
-
-            Note that the `single_pass` option is currently disabled because it does not
-            have adequate support for the kinds of allocations required by exception
-            handling (https://github.com/bytecodealliance/regalloc2/issues/217).
+            - `single_pass`: A single-pass algorithm that yields quick compilation but
+                             results in code with more register spills and moves.
         "#,
-        vec!["backtracking"],
+        vec!["backtracking", "single_pass"],
     );
 
     settings.add_enum(
@@ -79,22 +77,8 @@ pub(crate) fn define() -> SettingGroup {
         true,
     );
 
-    settings.add_bool(
-        "enable_pcc",
-        "Enable proof-carrying code translation validation.",
-        r#"
-            This adds a proof-carrying-code mode. Proof-carrying code (PCC) is a strategy to verify
-            that the compiler preserves certain properties or invariants in the compiled code.
-            For example, a frontend that translates WebAssembly to CLIF can embed PCC facts in
-            the CLIF, and Cranelift will verify that the final machine code satisfies the stated
-            facts at each intermediate computed value. Loads and stores can be marked as "checked"
-            and their memory effects can be verified as safe.
-        "#,
-        false,
-    );
-
     // Note that Cranelift doesn't currently need an is_pie flag, because PIE is
-    // just PIC where symbols can't be pre-empted, which can be expressed with the
+    // just PIC where symbols can't be preempted, which can be expressed with the
     // `colocated` flag on external functions and global values.
     settings.add_bool(
         "is_pic",
@@ -115,15 +99,6 @@ pub(crate) fn define() -> SettingGroup {
     );
 
     settings.add_bool(
-        "enable_float",
-        "Enable the use of floating-point instructions.",
-        r#"
-            Disabling use of floating-point instructions is not yet implemented.
-        "#,
-        true,
-    );
-
-    settings.add_bool(
         "enable_nan_canonicalization",
         "Enable NaN canonicalization.",
         r#"
@@ -141,24 +116,6 @@ pub(crate) fn define() -> SettingGroup {
             This register is excluded from register allocation, and is completely under the control of
             the end-user. It is possible to read it via the get_pinned_reg instruction, and to set it
             with the set_pinned_reg instruction.
-        "#,
-        false,
-    );
-
-    settings.add_bool(
-        "enable_atomics",
-        "Enable the use of atomic instructions",
-        "",
-        true,
-    );
-
-    settings.add_bool(
-        "enable_safepoints",
-        "Enable safepoint instruction insertions.",
-        r#"
-            This will allow the emit_stack_maps() function to insert the safepoint
-            instruction on top of calls and interrupt traps in order to display the
-            live reference values at that point in the program.
         "#,
         false,
     );
@@ -198,11 +155,11 @@ pub(crate) fn define() -> SettingGroup {
         vec![
             "isa_default",
             "fast",
-            "cold",
             "system_v",
             "windows_fastcall",
             "apple_aarch64",
             "probestack",
+            "preserve_all",
         ],
     );
 
@@ -326,16 +283,8 @@ pub(crate) fn define() -> SettingGroup {
         vec!["outline", "inline"],
     );
 
-    // Jump table options.
-
-    settings.add_bool(
-        "enable_jump_tables",
-        "Enable the use of jump tables in generated machine code.",
-        "",
-        true,
-    );
-
-    // Spectre options.
+    // Spectre options. (Only read by wasmtime-cranelift)
+    // FIXME move configuration out of Cranelift into Wasmtime
 
     settings.add_bool(
         "enable_heap_access_spectre_mitigation",
@@ -405,6 +354,24 @@ pub(crate) fn define() -> SettingGroup {
         "The log2 of the minimum alignment of functions",
         "The bigger of this value and the default alignment will be used as actual alignment.",
         0,
+    );
+
+    settings.add_bool(
+        "enable_compact_unwind_abi",
+        "Enable Mach-O compact unwind compatible code emission.",
+        r#"
+            This constrains function prologues and epilogues to the ABI shape
+            that Mach-O compact unwind can encode. Unwind instructions describe
+            which pairs of callee-save registers are saved and restored, but the
+            canonical stack frame layout is still expected: nonvolatile registers
+            must be placed near the top of the frame, immediately below the
+            return address.
+
+            The unwind encoding only supports register pairs emitted with `stp`;
+            it cannot encode individual registers. This may result in slightly
+            larger stack frames.
+        "#,
+        false,
     );
 
     // When adding new settings please check if they can also be added

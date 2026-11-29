@@ -1,4 +1,4 @@
-use crate::encoding::types::{FunctionKey, ValtypeEncoder};
+use crate::encoding::types::{TypeEncodingMaps, ValtypeEncoder, extern_name};
 use anyhow::Result;
 use indexmap::IndexSet;
 use std::collections::HashMap;
@@ -71,32 +71,9 @@ pub fn encode_world(resolve: &Resolve, world_id: WorldId) -> Result<ComponentTyp
     let world = &resolve.worlds[world_id];
     log::trace!("encoding world {}", world.name);
 
-    // This sort is similar in purpose to the sort below in
-    // `encode_instance`, but different in its sort. The purpose here is
-    // to ensure that when a document is either printed as WIT or
-    // encoded as wasm that decoding from those artifacts produces the
-    // same WIT package. Namely both encoding processes should encode
-    // things in the same order.
-    //
-    // When printing worlds in WIT freestanding function imports are
-    // printed first, then types. Resource functions are attached to
-    // types which means that they all come last. Sort all
-    // resource-related functions here to the back of the `imports` list
-    // while keeping everything else in front, using a stable sort to
-    // preserve preexisting ordering.
-    let mut imports = world.imports.iter().collect::<Vec<_>>();
-    imports.sort_by_key(|(_name, import)| match import {
-        WorldItem::Function(f) => match f.kind {
-            FunctionKind::Freestanding | FunctionKind::AsyncFreestanding => 0,
-            _ => 1,
-        },
-        _ => 0,
-    });
-
     // Encode the imports
-    for (name, import) in imports {
-        let name = resolve.name_world_key(name);
-        log::trace!("encoding import {name}");
+    for (key, import) in world.imports.iter() {
+        log::trace!("encoding import {}", resolve.name_world_key(key));
         let ty = match import {
             WorldItem::Interface { id, .. } => {
                 component.interface = Some(*id);
@@ -108,20 +85,21 @@ pub fn encode_world(resolve: &Resolve, world_id: WorldId) -> Result<ComponentTyp
                 let idx = component.encode_func_type(resolve, f)?;
                 ComponentTypeRef::Func(idx)
             }
-            WorldItem::Type(t) => {
+            WorldItem::Type { id, .. } => {
                 component.interface = None;
                 component.import_types = true;
-                component.encode_valtype(resolve, &Type::Id(*t))?;
+                component.encode_valtype(resolve, &Type::Id(*id))?;
                 component.import_types = false;
                 continue;
             }
         };
-        component.outer.import(&name, ty);
+        component
+            .outer
+            .import(component_extern_name(resolve, key, import), ty);
     }
     // Encode the exports
-    for (name, export) in world.exports.iter() {
-        let name = resolve.name_world_key(name);
-        log::trace!("encoding export {name}");
+    for (key, export) in world.exports.iter() {
+        log::trace!("encoding export {}", resolve.name_world_key(key));
         let ty = match export {
             WorldItem::Interface { id, .. } => {
                 component.interface = Some(*id);
@@ -133,12 +111,27 @@ pub fn encode_world(resolve: &Resolve, world_id: WorldId) -> Result<ComponentTyp
                 let idx = component.encode_func_type(resolve, f)?;
                 ComponentTypeRef::Func(idx)
             }
-            WorldItem::Type(_) => unreachable!(),
+            WorldItem::Type { .. } => unreachable!(),
         };
-        component.outer.export(&name, ty);
+        component
+            .outer
+            .export(component_extern_name(resolve, key, export), ty);
     }
 
     Ok(component.outer)
+}
+
+fn component_extern_name(
+    resolve: &Resolve,
+    key: &WorldKey,
+    item: &WorldItem,
+) -> wasm_encoder::ComponentExternName<'static> {
+    ComponentExternName {
+        name: resolve.name_world_key(key).into(),
+        implements: resolve.implements_value(key, item).map(|s| s.into()),
+        external_id: resolve.external_id_value(key, item).map(|s| s.into()),
+        version_suffix: None,
+    }
 }
 
 struct Encoder<'a> {
@@ -152,9 +145,9 @@ impl Encoder<'_> {
         // Encode all interfaces as component types and then export them.
         for (name, &id) in self.resolve.packages[self.package].interfaces.iter() {
             let component_ty = self.encode_interface(id)?;
-            let ty = self.component.type_component(&component_ty);
+            let ty = self.component.type_component(Some(name), &component_ty);
             self.component
-                .export(name.as_ref(), ComponentExportKind::Type, ty, None);
+                .export(name, ComponentExportKind::Type, ty, None);
         }
 
         // For each `world` encode it directly as a component and then create a
@@ -166,11 +159,11 @@ impl Encoder<'_> {
             let mut wrapper = ComponentType::new();
             wrapper.ty().component(&component_ty);
             let pkg = &self.resolve.packages[world.package.unwrap()];
-            wrapper.export(&pkg.name.interface_id(name), ComponentTypeRef::Component(0));
+            wrapper.export(pkg.name.interface_id(name), ComponentTypeRef::Component(0));
 
-            let ty = self.component.type_component(&wrapper);
+            let ty = self.component.type_component(Some(name), &wrapper);
             self.component
-                .export(name.as_ref(), ComponentExportKind::Type, ty, None);
+                .export(name, ComponentExportKind::Type, ty, None);
         }
 
         Ok(())
@@ -208,7 +201,7 @@ impl Encoder<'_> {
             if interface == id {
                 let idx = encoder.encode_instance(interface)?;
                 log::trace!("exporting self as {idx}");
-                encoder.outer.export(&name, ComponentTypeRef::Instance(idx));
+                encoder.outer.export(name, ComponentTypeRef::Instance(idx));
             } else {
                 encoder.push_instance();
                 for (_, id) in iface.types.iter() {
@@ -219,7 +212,7 @@ impl Encoder<'_> {
                 encoder.outer.ty().instance(&instance);
                 encoder.import_map.insert(interface, encoder.instances);
                 encoder.instances += 1;
-                encoder.outer.import(&name, ComponentTypeRef::Instance(idx));
+                encoder.outer.import(name, ComponentTypeRef::Instance(idx));
             }
         }
 
@@ -245,9 +238,8 @@ struct InterfaceEncoder<'a> {
     resolve: &'a Resolve,
     outer: ComponentType,
     ty: Option<InstanceType>,
-    func_type_map: HashMap<FunctionKey<'a>, u32>,
-    type_map: HashMap<TypeId, u32>,
-    saved_types: Option<(HashMap<TypeId, u32>, HashMap<FunctionKey<'a>, u32>)>,
+    type_encoding_maps: TypeEncodingMaps<'a>,
+    saved_maps: Option<TypeEncodingMaps<'a>>,
     import_map: HashMap<InterfaceId, u32>,
     outer_type_map: HashMap<TypeId, u32>,
     instances: u32,
@@ -261,12 +253,11 @@ impl InterfaceEncoder<'_> {
             resolve,
             outer: ComponentType::new(),
             ty: None,
-            type_map: Default::default(),
-            func_type_map: Default::default(),
+            type_encoding_maps: Default::default(),
             import_map: Default::default(),
             outer_type_map: Default::default(),
             instances: 0,
-            saved_types: None,
+            saved_maps: None,
             import_types: false,
             interface: None,
         }
@@ -304,10 +295,10 @@ impl InterfaceEncoder<'_> {
 
         for (name, func) in funcs {
             let ty = self.encode_func_type(self.resolve, func)?;
-            self.ty
-                .as_mut()
-                .unwrap()
-                .export(name, ComponentTypeRef::Func(ty));
+            self.ty.as_mut().unwrap().export(
+                extern_name(name, func.external_id.as_deref()),
+                ComponentTypeRef::Func(ty),
+            );
         }
         let instance = self.pop_instance();
         let idx = self.outer.type_count();
@@ -319,18 +310,14 @@ impl InterfaceEncoder<'_> {
 
     fn push_instance(&mut self) {
         assert!(self.ty.is_none());
-        assert!(self.saved_types.is_none());
-        self.saved_types = Some((
-            mem::take(&mut self.type_map),
-            mem::take(&mut self.func_type_map),
-        ));
+        assert!(self.saved_maps.is_none());
+        self.saved_maps = Some(mem::take(&mut self.type_encoding_maps));
         self.ty = Some(InstanceType::default());
     }
 
     fn pop_instance(&mut self) -> InstanceType {
-        let (types, funcs) = self.saved_types.take().unwrap();
-        self.type_map = types;
-        self.func_type_map = funcs;
+        let maps = self.saved_maps.take().unwrap();
+        self.type_encoding_maps = maps;
         mem::take(&mut self.ty).unwrap()
     }
 }
@@ -348,7 +335,7 @@ impl<'a> ValtypeEncoder<'a> for InterfaceEncoder<'a> {
             None => (self.outer.type_count(), self.outer.ty().function()),
         }
     }
-    fn export_type(&mut self, index: u32, name: &'a str) -> Option<u32> {
+    fn export_type(&mut self, index: u32, name: ComponentExternName<'a>) -> Option<u32> {
         match &mut self.ty {
             Some(ty) => {
                 assert!(!self.import_types);
@@ -369,7 +356,7 @@ impl<'a> ValtypeEncoder<'a> for InterfaceEncoder<'a> {
             }
         }
     }
-    fn export_resource(&mut self, name: &'a str) -> u32 {
+    fn export_resource(&mut self, name: ComponentExternName<'a>) -> u32 {
         let type_ref = ComponentTypeRef::Type(TypeBounds::SubResource);
         match &mut self.ty {
             Some(ty) => {
@@ -387,8 +374,8 @@ impl<'a> ValtypeEncoder<'a> for InterfaceEncoder<'a> {
             }
         }
     }
-    fn type_map(&mut self) -> &mut HashMap<TypeId, u32> {
-        &mut self.type_map
+    fn type_encoding_maps(&mut self) -> &mut TypeEncodingMaps<'a> {
+        &mut self.type_encoding_maps
     }
     fn interface(&self) -> Option<InterfaceId> {
         self.interface
@@ -417,8 +404,5 @@ impl<'a> ValtypeEncoder<'a> for InterfaceEncoder<'a> {
             }
             None => outer_idx,
         }
-    }
-    fn func_type_map(&mut self) -> &mut HashMap<FunctionKey<'a>, u32> {
-        &mut self.func_type_map
     }
 }

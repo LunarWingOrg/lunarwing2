@@ -31,10 +31,10 @@ pub(crate) const INITIAL_PERSISTED_STATE_METADATA_KEY: &str = "initial_persisted
 /// sanitized on this revision.
 pub(crate) const SANITIZED_AT_METADATA_KEY: &str = "sanitized_at";
 
-/// Metadata key recording which identity-preamble variant composed this
-/// thread's System message (`"shared"` or `"direct"`). Shared threads consult
-/// it to repair a System message built before the group split (WI#940); a
-/// direct thread never needs the stamp.
+/// Metadata key recording which conversation scope composed this thread's
+/// System message (`"shared"` or `"direct"`). Shared threads consult it to
+/// repair a direct-scoped message (WI#940, WI#951); a generic-persona message
+/// on a shared thread is also stamped `"shared"`.
 pub(crate) const SYSTEM_PROMPT_SCOPE_METADATA_KEY: &str = "system_prompt_scope";
 
 /// Cached tool-output keys purged unconditionally before execution
@@ -126,8 +126,8 @@ pub struct ExecutionLoop {
     /// it, the engine uses only the generic CodeAct persona.
     identity_preamble: Option<String>,
     /// Whether [`Self::identity_preamble`] is the group-aware variant. Only a
-    /// group preamble may compose a shared thread's prompt (WI#940); a host
-    /// that supplied none falls back to the direct text and never rebuilds.
+    /// group preamble may compose a shared thread's prompt; direct text is
+    /// withheld when no group variant was supplied (WI#940, WI#951).
     identity_preamble_is_group: bool,
     /// Cancels in-flight provider or tool work when the thread is stopped. The
     /// manager supplies the running thread's token; direct unit-test construction
@@ -175,6 +175,8 @@ impl ExecutionLoop {
     ///
     /// This is the direct-context variant. Use
     /// [`Self::with_group_identity_preamble`] for a shared thread's prompt.
+    /// The executor withholds direct text from shared threads even if a caller
+    /// configures it here (WI#951).
     pub fn with_identity_preamble(mut self, identity: String) -> Self {
         let trimmed = identity.trim();
         if !trimmed.is_empty() {
@@ -391,14 +393,14 @@ impl ExecutionLoop {
             Vec::new()
         };
 
-        // WI#940: a System message is composed once and retained for the
-        // thread's lifetime, so a room thread created before the group split
-        // would keep the direct preamble (MEMORY.md/profile) and keep leaking
-        // for as long as it is reused. Fail closed: when a shared thread's
-        // System message was not composed from the shared variant, drop it and
-        // let this run rebuild the prompt — history (user/assistant/tool
-        // turns) is untouched.
-        if self.thread.config.shared_conversation && self.identity_preamble_is_group {
+        // WI#940/WI#951: a System message is composed once and retained for
+        // the thread's lifetime, so a room thread created before the group
+        // split would keep the direct preamble (MEMORY.md/profile) and keep
+        // leaking for as long as it is reused. Fail closed whether or not a
+        // group preamble is available: drop any System message whose recorded
+        // scope is not shared and let this run rebuild from the group preamble
+        // or generic persona. Conversation history is untouched.
+        if self.thread.config.shared_conversation {
             let composed_shared = self
                 .thread
                 .metadata
@@ -413,7 +415,7 @@ impl ExecutionLoop {
                 if self.thread.messages.len() != before {
                     debug!(
                         thread_id = %self.thread.id,
-                        "rebuilt shared-conversation system prompt with the group preamble (WI#940)"
+                        "rebuilt shared-conversation system prompt from the group preamble or generic persona"
                     );
                 }
             }
@@ -462,11 +464,18 @@ impl ExecutionLoop {
                 );
             }
 
-            // Prepend the tenant identity/persona (if the host supplied it) so
-            // the agent speaks in its own voice rather than the generic CodeAct
-            // persona. Identity comes first; the CodeAct operating instructions
-            // follow.
-            let system_prompt = match &self.identity_preamble {
+            // Prepend the tenant identity/persona (if the host supplied a
+            // variant safe for this conversation) so the agent speaks in its
+            // own voice rather than the generic CodeAct persona. A shared
+            // thread never receives direct text, even if a caller configured
+            // it directly on this loop (WI#951).
+            let identity_preamble =
+                if self.thread.config.shared_conversation && !self.identity_preamble_is_group {
+                    None
+                } else {
+                    self.identity_preamble.as_deref()
+                };
+            let system_prompt = match identity_preamble {
                 Some(identity) => format!("{identity}\n\n---\n\n{codeact_prompt}"),
                 None => codeact_prompt,
             };
@@ -496,11 +505,10 @@ impl ExecutionLoop {
                 .messages
                 .insert(0, ThreadMessage::system(system_prompt));
 
-            // WI#940: record which preamble variant composed this System
-            // message so a later run on a shared thread can tell whether it is
-            // safe to reuse (see the repair pass above).
-            let scope = if self.thread.config.shared_conversation && self.identity_preamble_is_group
-            {
+            // WI#940/WI#951: record the conversation scope that composed this
+            // System message so a later run on a shared thread can tell whether
+            // it is safe to reuse. The generic persona is shared-safe too.
+            let scope = if self.thread.config.shared_conversation {
                 "shared"
             } else {
                 "direct"
@@ -1136,6 +1144,50 @@ mod tests {
             .expect("system message must exist");
         assert!(system.content.contains("GROUP PREAMBLE ONLY"));
         assert!(!system.content.contains("LEAKED_MEMORY_MARKER"));
+        assert!(
+            exec.thread
+                .messages
+                .iter()
+                .any(|m| m.role == crate::types::message::MessageRole::User
+                    && m.content == "hello"),
+            "conversation history must survive the prompt rebuild"
+        );
+        assert_eq!(
+            exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
+            "shared"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_thread_rebuilds_direct_scoped_prompt_without_group_preamble() {
+        // WI#951: a missing group preamble must not suppress the repair pass.
+        // Recompose from the generic persona rather than retaining or reusing
+        // the direct-scoped prompt, and mark the result as shared-safe.
+        let config = ThreadConfig {
+            shared_conversation: true,
+            ..ThreadConfig::default()
+        };
+        let (exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
+        let mut exec = exec.with_identity_preamble("DIRECT MEMORY PROFILE".to_string());
+        exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] = serde_json::json!("direct");
+        exec.thread
+            .messages
+            .insert(0, ThreadMessage::system("LEAKED_MEMORY_MARKER".to_string()));
+        exec.thread
+            .messages
+            .push(ThreadMessage::user("hello".to_string()));
+        exec.thread.goal = "ok".to_string();
+
+        exec.run().await.expect("run should complete");
+
+        let system = exec
+            .thread
+            .messages
+            .iter()
+            .find(|m| m.role == crate::types::message::MessageRole::System)
+            .expect("system message must exist");
+        assert!(!system.content.contains("LEAKED_MEMORY_MARKER"));
+        assert!(!system.content.contains("DIRECT MEMORY PROFILE"));
         assert!(
             exec.thread
                 .messages

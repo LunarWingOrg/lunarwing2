@@ -65,7 +65,7 @@ impl<'a> Disassembler<'a> {
         self
     }
 
-    /// Whether to include branche tables in the disassembly.
+    /// Whether to include branch tables in the disassembly.
     ///
     /// True by default.
     pub fn br_tables(&mut self, enable: bool) -> &mut Self {
@@ -321,7 +321,7 @@ macro_rules! impl_disas {
         )*
     };
 
-    // Diassembling `br_table` is a bit special as it has trailing byte after
+    // Disassembling `br_table` is a bit special as it has trailing byte after
     // the opcode of the branch table itself.
     (
         @one br_table32 = BrTable32 $( {

@@ -127,10 +127,7 @@ impl Tool for ImageEditTool {
         let media_type = super::media_type_from_path(image_path);
 
         // Use multipart form for image edit API
-        let url = format!(
-            "{}/v1/images/edits",
-            self.api_base_url.trim_end_matches('/')
-        );
+        let url = super::versioned_api_url(&self.api_base_url, "images/edits");
 
         let form = reqwest::multipart::Form::new()
             .text("model", self.model.clone())
@@ -204,10 +201,7 @@ impl ImageEditTool {
         prompt: &str,
         start: std::time::Instant,
     ) -> Result<ToolOutput, ToolError> {
-        let url = format!(
-            "{}/v1/images/generations",
-            self.api_base_url.trim_end_matches('/')
-        );
+        let url = super::versioned_api_url(&self.api_base_url, "images/generations");
 
         let request_body = serde_json::json!({
             "model": &self.model,

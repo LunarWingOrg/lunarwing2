@@ -25,13 +25,54 @@ ended. 50.0.3 and 51.0.0 both require 1.97.0. By the
 on 36.0.23 until the 48 LTS migration is ready rather than stepping through
 unsupported releases.
 
+**Landed (WI#936, 2026-11-29):** `wasmtime` and `wasmtime-wasi` are 48.0.10 in
+both lock roots, the cache patch is rebased to 48.0.10 with its `zstd = "0.14.3"`
+requirement, `ic/deny.toml` bans `>=48.0.0, <48.0.10` for both crates, and
+`WasmtimeSecurityFloorTests` asserts the new floors. Both engine configs disable
+GC, function references and exception handling so Wasmtime 48's `WASM3` defaults
+do not widen the tool, channel or MCP guest surface; focused tests reject a GC
+module. Everything below was the pre-migration gate list and now describes the
+checks that were run for it.
+
+**Local verification (WI#936):** the host's default and libSQL
+`cargo check -j18 --all-targets` runs passed. `ic/scripts/refresh-vendor.sh`
+reproduced the committed vendor set with no diff, and
+`WasmtimeSecurityFloorTests` plus all four advisory jobs passed. The full
+secret-history regression scanned 13,971 commits with no leaks. The
+digest-pinned CI image at Rust 1.96.1 then passed:
+
+```bash
+taskset -c 0-17 cargo check -j18 --locked
+taskset -c 0-17 cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings
+taskset -c 0-17 cargo test -j18 --locked --lib tools::wasm:: -- --test-threads=1
+taskset -c 0-17 cargo test -j18 --locked --lib channels::wasm:: -- --test-threads=1
+taskset -c 0-17 cargo test -j18 --locked --lib tools::mcp::wasm_transport:: -- --test-threads=1
+```
+
+The unit results were 238 tool, 226 channel and 13 MCP tests passed, including
+fuel, epoch, memory-limit, trap, GC-rejection and compilation-cache round-trip
+coverage. Cavepony, the echo tool, DarkIRC and WeeChat were built with
+`cargo build --locked --release --target wasm32-wasip2 --manifest-path <manifest>`
+(the same per-component command used by CI). These integration runs then passed:
+
+```bash
+taskset -c 0-17 cargo test -j18 --locked --test wit_compat -- --test-threads=1 --nocapture
+taskset -c 0-17 cargo test -j18 --locked --no-default-features --features libsql,integration --test engine_v2_wasm_tool -- --test-threads=1 --nocapture
+taskset -c 0-17 cargo test -j18 --locked --no-default-features --features libsql,integration --test engine_v2_irc_wasm -- --test-threads=1 --nocapture
+```
+
+Six WIT tests passed, including Cavepony's real action matrix and DarkIRC,
+WeeChat and XMPP instantiation. Three Engine V2 tool tests passed, including a
+real echo call. Ten Engine V2 IRC tests passed, including DarkIRC startup and
+both DarkIRC and WeeChat message delivery and shutdown.
+
 - **Cache gate:** Move the two runtime crates together and rebase the
   [local cache patch](../../ic/patches/wasmtime-internal-cache/LUNARWING-PATCH.md)
   in the same review. Wasmtime 48.0.10 requires `wasmtime-internal-cache`
   **`=48.0.10`**, and the [upstream cache](https://index.crates.io/wa/sm/wasmtime-internal-cache)
   still requests `zstd ^0.13.0` on 48 LTS. Keep the local `zstd = "0.14.3"`
   requirement. Both `ic/Cargo.lock` and `ic/bridges/xmpp-bridge/Cargo.lock`
-  currently select the source-less (path) cache at 36.0.23 with `zstd` 0.14.5
+  select the source-less (path) cache at 48.0.10 with `zstd` 0.14.5
   and `zstd-safe` 8.4.0. At the new pin, verify the same path-source invariant
   and the cache's own `zstd` edge in **both** graphs; a stale patch version
   can silently select the registry crate. Run `WasmtimeSecurityFloorTests`

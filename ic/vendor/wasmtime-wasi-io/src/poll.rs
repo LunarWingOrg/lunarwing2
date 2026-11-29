@@ -1,8 +1,8 @@
 use alloc::boxed::Box;
-use anyhow::Result;
 use core::any::Any;
 use core::future::Future;
 use core::pin::Pin;
+use wasmtime::Result;
 use wasmtime::component::{Resource, ResourceTable};
 
 pub type DynFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -80,7 +80,7 @@ pub trait Pollable: Send + 'static {
     async fn ready(&mut self);
 }
 
-/// Creates a `wasi:io/poll/pollable` resource which is subscribed to the provided
+/// Creates a `wasi:io/poll.pollable` resource which is subscribed to the provided
 /// `resource`.
 ///
 /// If `resource` is an owned resource then it will be deleted when the returned

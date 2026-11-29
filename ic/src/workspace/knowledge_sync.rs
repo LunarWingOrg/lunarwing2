@@ -62,6 +62,7 @@ pub struct KnowledgeSyncReport {
     pub notes_existing: u32,
     pub notes_deferred: u32,
     pub notes_failed: u32,
+    pub notes_collided: u32,
     pub bytes_added: usize,
     pub next_run_after_secs: u64,
 }
@@ -80,6 +81,7 @@ impl KnowledgeSyncReport {
             notes_existing: 0,
             notes_deferred: 0,
             notes_failed: 0,
+            notes_collided: 0,
             bytes_added: 0,
             next_run_after_secs,
         }
@@ -98,6 +100,7 @@ impl KnowledgeSyncReport {
             notes_existing: 0,
             notes_deferred: 0,
             notes_failed: 0,
+            notes_collided: 0,
             bytes_added: 0,
             next_run_after_secs,
         }
@@ -120,6 +123,7 @@ impl KnowledgeSyncReport {
             notes_existing: import.notes_skipped_existing,
             notes_deferred: import.notes_deferred,
             notes_failed: import.notes_failed,
+            notes_collided: import.notes_collided,
             bytes_added: import.bytes_seeded,
             next_run_after_secs,
         }
@@ -253,6 +257,7 @@ pub async fn run_knowledge_sync_once(
         report.notes_existing = import.notes_skipped_existing;
         report.notes_deferred = import.notes_deferred;
         report.notes_failed = import.notes_failed;
+        report.notes_collided = import.notes_collided;
         report.bytes_added = import.bytes_seeded;
         return report;
     }
@@ -446,6 +451,7 @@ fn record_failure(
         report.notes_existing = import.notes_skipped_existing;
         report.notes_deferred = import.notes_deferred;
         report.notes_failed = import.notes_failed;
+        report.notes_collided = import.notes_collided;
         report.bytes_added = import.bytes_seeded;
     }
     report
@@ -513,6 +519,22 @@ mod tests {
             deterministic_jitter_secs("alice", 300)
         );
         assert!(deterministic_jitter_secs("alice", 300) < 300);
+    }
+
+    #[test]
+    fn sync_report_preserves_collision_count() {
+        let report = KnowledgeSyncReport::from_import(
+            "abcdef1234567".to_string(),
+            KnowledgeSeedReport {
+                notes_found: 2,
+                notes_collided: 1,
+                ..Default::default()
+            },
+            60,
+        );
+
+        assert_eq!(report.notes_found, 2);
+        assert_eq!(report.notes_collided, 1);
     }
 
     #[test]

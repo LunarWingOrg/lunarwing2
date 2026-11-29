@@ -1,9 +1,9 @@
-use crate::runtime::vm::{GcStore, VMGcRef};
+use crate::runtime::vm::VMGcRef;
 use crate::{
     AsContext, AsContextMut, GcRef, Result, RootedGcRef,
-    runtime::Uninhabited,
     store::{AutoAssertNoGc, StoreOpaque},
 };
+use core::convert::Infallible;
 use core::fmt::{self, Debug};
 use core::hash::{Hash, Hasher};
 use core::marker;
@@ -34,21 +34,10 @@ mod sealed {
 }
 pub(crate) use sealed::*;
 
-#[derive(Debug, Default)]
-pub(crate) struct RootSet {}
-
-impl RootSet {
-    pub(crate) fn enter_lifo_scope(&self) -> usize {
-        usize::MAX
-    }
-
-    pub(crate) fn exit_lifo_scope(&mut self, _gc_store: Option<&mut GcStore>, _scope: usize) {}
-}
-
 /// This type is disabled because the `gc` cargo feature was not enabled at
 /// compile time.
 pub struct Rooted<T: GcRef> {
-    pub(crate) inner: Uninhabited,
+    pub(crate) inner: Infallible,
     _phantom: marker::PhantomData<T>,
 }
 
@@ -99,7 +88,7 @@ impl<T: GcRef> Rooted<T> {
         match self.inner {}
     }
 
-    pub fn to_manually_rooted(&self, _store: impl AsContextMut) -> Result<ManuallyRooted<T>> {
+    pub fn to_owned_rooted(&self, _store: impl AsContextMut) -> Result<OwnedRooted<T>> {
         match self.inner {}
     }
 
@@ -114,6 +103,14 @@ impl<T: GcRef> Rooted<T> {
     ) -> Result<bool> {
         a.assert_unreachable()
     }
+
+    pub(crate) fn try_gc_ref<'a>(&self, _store: &'a StoreOpaque) -> Result<&'a VMGcRef> {
+        match self.inner {}
+    }
+
+    pub(crate) fn try_clone_gc_ref(&self, _: &mut AutoAssertNoGc<'_>) -> Result<VMGcRef> {
+        match self.inner {}
+    }
 }
 
 /// This type has been disabled because the `gc` cargo feature was not enabled
@@ -122,7 +119,7 @@ pub struct RootScope<C>
 where
     C: AsContextMut,
 {
-    inner: Uninhabited,
+    inner: Infallible,
     _phantom: marker::PhantomData<C>,
 }
 
@@ -157,21 +154,21 @@ where
 
 /// This type has been disabled because the `gc` cargo feature was not enabled
 /// at compile time.
-pub struct ManuallyRooted<T>
+pub struct OwnedRooted<T>
 where
     T: GcRef,
 {
-    pub(crate) inner: Uninhabited,
+    pub(crate) inner: Infallible,
     _phantom: marker::PhantomData<T>,
 }
 
-impl<T: GcRef> Debug for ManuallyRooted<T> {
+impl<T: GcRef> Debug for OwnedRooted<T> {
     fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.inner {}
     }
 }
 
-impl<T: GcRef> Deref for ManuallyRooted<T> {
+impl<T: GcRef> Deref for OwnedRooted<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -179,15 +176,11 @@ impl<T: GcRef> Deref for ManuallyRooted<T> {
     }
 }
 
-impl<T> ManuallyRooted<T>
+impl<T> OwnedRooted<T>
 where
     T: GcRef,
 {
-    pub fn clone(&self, _store: impl AsContextMut) -> Self {
-        match self.inner {}
-    }
-
-    pub fn unroot(self, _store: impl AsContextMut) {
+    pub fn clone(&self) -> Self {
         match self.inner {}
     }
 
@@ -200,7 +193,7 @@ where
     }
 }
 
-impl<T: GcRef> RootedGcRefImpl<T> for ManuallyRooted<T> {
+impl<T: GcRef> RootedGcRefImpl<T> for OwnedRooted<T> {
     fn assert_unreachable<U>(&self) -> U {
         match self.inner {}
     }

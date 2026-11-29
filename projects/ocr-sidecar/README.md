@@ -62,7 +62,7 @@ Unified vision analysis endpoint with smart routing (Phase 2).
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `image` | yes | Base64-encoded image |
+| `image` | yes | Base64-encoded image bytes (standard alphabet, no `data:` prefix). A filesystem path is rejected with an explanatory error: this service cannot read the caller's files. |
 | `mode` | no | `text`=OCR only, `describe`=VL only, `auto`=smart routing (default: auto) |
 | `prompt` | no | Custom question for VL backend |
 | `ocr_lang` | no | Tesseract language (default: eng) |
@@ -71,7 +71,7 @@ Unified vision analysis endpoint with smart routing (Phase 2).
 **Response:**
 ```json
 {
-  "mode_used": "text | describe | hybrid",
+  "mode_used": "text",
   "ocr": {
     "full_text": "extracted text...",
     "blocks": [
@@ -79,17 +79,20 @@ Unified vision analysis endpoint with smart routing (Phase 2).
     ],
     "avg_confidence": 0.94
   },
-  "vision": {
-    "description": "A white pegasus with orange-highlighted mane...",
-    "prompt_answer": "The left image has warmer orange tones."
-  },
+  "vision": null,
   "meta": {
-    "backends_used": ["tesseract", "qwen3vl"],
+    "backends_used": ["tesseract"],
     "latency_ms": 512,
-    "tokens_used": 128
+    "tokens_used": null,
+    "degradation": "vision backend not configured (VL_URL unset); answered with OCR only"
   }
 }
 ```
+
+`meta.degradation` is omitted when the requested mode was fully honoured. It is
+present when a `describe` (or vision-routed `auto`) request was answered by OCR
+only, either because no vision backend is configured or because the vision call
+failed — check it before treating `mode_used: "text"` as a normal OCR result.
 
 **Smart Routing (`mode=auto`):**
 1. Runs OCR first (always — cheap and fast)
@@ -386,16 +389,16 @@ lunarwing tool install target/wasm32-wasi/release/vision_analyze_tool.wasm
 ### Usage from LunarWing
 
 ```
-@vision_analyze image="./screenshot.png" mode="auto"
+@vision_analyze image="<base64-data>" mode="auto"
 @vision_analyze image="<base64-data>" mode="describe" prompt="What colors are in this image?"
-@vision_analyze image="./document.jpg" mode="text" ocr_lang="eng"
+@vision_analyze image="<base64-data>" mode="text" ocr_lang="eng"
 ```
 
 ### Tool Parameters
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `image` | yes | Base64-encoded image or workspace file path |
+| `image` | yes | Base64-encoded image bytes. A workspace path is rejected with an explanatory error — base64-encode the file first. |
 | `mode` | no | `text`, `describe`, or `auto` (default: auto) |
 | `prompt` | no | Custom question for vision analysis |
 | `ocr_lang` | no | OCR language code (default: eng) |
