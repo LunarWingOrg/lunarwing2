@@ -6,16 +6,16 @@ tunnel (historical v2.0.24), carrying it (v2.1.2 shape), and drifted (module mov
 or a new RemoteTunnel export in use). The guard must pass the first, stub
 the second, and fail closed on every drift shape.
 
-The second half covers the flag pin anchor (WI#609 ABE-2): a tree with the
-v2.3.2 shape of the flag registry, the resolver and the Console plugin
-passes, and every way upstream could take the meaning out of the wrapper's
-OPENCODE_FLAGS=-console_watches,-mcp_events,-artifacts pin fails the build.
-The anchor pins the watch gate by hand and the registry of all three keys by
-whole-file digest (WI#804).
+The second half covers the v2.4.2 flag and MCP-event controls (WI#947): the
+reviewed registry, resolver, Console plugin and MCP connection pass, the MCP
+connection leaves with events=false, and every drift in those anchors fails
+before the tunnel is stubbed. The registry is checked by parsed key set and
+whole-file digest; the old aliases export and resolver fallback must stay gone.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import pathlib
 import subprocess
@@ -69,11 +69,13 @@ def write_tree(root: pathlib.Path, *, with_tunnel: bool) -> None:
 
 
 FLAG_REGISTRY = "packages/schema/src/config/flag.ts"
-FLAG_RESOLVER = "packages/core/src/flag.ts"
+FLAG_FACADE = "packages/core/src/flag.ts"
+FLAG_RESOLVER = "packages/core/src/flag/resolve.ts"
 CONSOLE_PLUGIN = "packages/core/src/plugin/provider/opencode.ts"
+MCP_CONNECTION = "packages/core/src/mcp/connection.ts"
+MCP_CLIENT = "packages/core/src/mcp/client.ts"
 
-# The lines of the three upstream files at v2.3.2 that the anchor reads, with
-# their original line breaks.
+# Exact v2.4.2 flag sources: the production anchor digests these bytes.
 REGISTRY_SOURCE = '''\
 export * as ConfigFlag from "./flag.js"
 
@@ -85,46 +87,51 @@ export const wildcard = "all"
  * named explicitly in `experimental.<key>` or `OPENCODE_FLAGS`. Read a flag with Core's `Flag.enabled("<key>")`.
  */
 export const registry = {
-  todo: "Enable the experimental todowrite tool.",
+  todo: "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
   media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",
-  automations:
-    "Run a prompt or Code Mode action on a timer, or on a connected MCP server's push event when mcp_events is enabled.",
   artifacts: "Enable experimental artifacts backed by pluggable providers.",
-  video_generate: "Enable the experimental video generation API.",
   console_watches:
     "Watch Slack threads, GitHub pull requests, issues, commits and Actions runs, and the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.",
-  mcp_events:
-    "Enable experimental MCP Events, a draft MCP extension: declare support to MCP servers and read the events of servers that offer them.",
-  full_codemode:
-    "Enable the full Code Mode work in progress. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=full_codemode or experimental.full_codemode: true.",
+  recommended_api: "Use each model's recommended API from models.dev instead of the first API it lists.",
+  model_speeds:
+    "Offer a model's faster and slower service tiers (fast, flex…) as speeds of that model: one entry in the model picker with a speed selector, instead of a separate entry per tier such as gpt-5.5-fast.",
+  full_codemode: "Enable the full Code Mode work in progress.",
+  machines: "Let a tool path name a machine, as in gpu:/work/train.py, and act on that machine's files and processes.",
+  home_memory:
+    "Give sessions in the home folder a persistent memory/, docs/ and scripts/ workspace the agent can use freely, tidied by a daily maintenance session that reads the day's home-folder conversations.",
+  project_overlay:
+    "Load a personal config dir for each project from ~/.config/opencode/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own, and let home memory keep the skills it builds for the user there.",
+  opencode_api:
+    'Let Code Mode scripts call the OpenCode HTTP API with fetch("opencode:///api/..."), in-process and already signed in, with no permission checks. Only in local and dev builds, and off there until you opt in with OPENCODE_FLAGS=opencode_api or experimental.opencode_api: true.',
+  mcp_skills:
+    "Load skills from MCP servers that offer them (the io.modelcontextprotocol/skills extension), named <server>:<skill>. A server that offers skills no longer has its instructions included.",
+  compaction_jobs:
+    "List a session's subagents, with their session IDs, and its running background jobs in its compaction checkpoints, so the agent can still continue or account for them after compacting.",
+  sqlite_fts:
+    "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
 } as const satisfies Record<string, string>
 export type Key = keyof typeof registry
 
-export const optInOnly: ReadonlySet<Key> = new Set(["full_codemode"])
+export const optInOnly: ReadonlySet<Key> = new Set(["todo", "opencode_api"])
 
-/** Earlier names of a flag, still read from `experimental.<name>` and `OPENCODE_FLAGS` when the new key is unset. */
-export const aliases = {
-  schedules: "automations",
-} as const satisfies Record<string, Key>
+/** Flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say. */
+export const localOnly: ReadonlySet<Key> = new Set(["opencode_api"])
 '''
 
-RESOLVER_SOURCE = '''\
+FLAG_FACADE_SOURCE = '''\
 export * as Flag from "./flag.js"
 
-import { Context, Effect, Layer, Record } from "effect"
+import { Context, Effect, Layer } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { ConfigFlag } from "@opencode/schema/config/flag"
-import type { Document, Entry } from "@opencode/schema/config"
+import type { Entry } from "@opencode/schema/config"
 import { App } from "./app.js"
 import { Config } from "./config.js"
+import { FlagResolve } from "./flag/resolve.js"
 
 export type Key = ConfigFlag.Key
 
-export interface State {
-  readonly enabled: boolean
-  /** Where `enabled` came from, highest priority first. */
-  readonly source: "env" | "config" | "default"
-}
+export type State = FlagResolve.State
 
 export interface Interface {
   readonly resolve: (entries: readonly Entry[]) => Record<Key, State>
@@ -134,59 +141,9 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Flag") {}
 
-/**
- * `OPENCODE_FLAGS`, a comma-separated list such as `automations,-media_blob`; a leading `-` turns a flag off, and
- * `all` enables all flags except opt-in-only flags and any disabled in the same list, as in `all,-media_blob`.
- */
-export const Overrides = Context.Reference<string | undefined>("@opencode/Flag/Overrides", {
-  defaultValue: () => process.env.OPENCODE_FLAGS,
-})
+export const Overrides = FlagResolve.Overrides
 
-// Any other channel, such as a release or a branch preview build, keeps flags off so none turns on by accident.
-const onByDefault = (channel: string) => channel === "local" || channel === "dev"
-
-/**
- * Resolves every flag: `OPENCODE_FLAGS` (`key` or `-key`, then `all`), then `experimental.<key>` from the highest-priority
- * document that sets `experimental` (the same document every other `experimental` setting reads), then `all_flags: true`
- * from the highest-priority document that sets `all_flags`, so a global switch survives a project's own `experimental`
- * block, then on for local and dev builds. `all_flags: false` falls through rather than turning flags off.
- * Opt-in-only flags skip both wildcards and default to off on every channel.
- * A remote kill switch belongs above `OPENCODE_FLAGS` here.
- */
-export function resolve(input: {
-  readonly entries: readonly Entry[]
-  readonly channel: string
-  readonly overrides?: string
-}) {
-  const env = new Map(
-    (input.overrides ?? "")
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .map((item): [string, boolean] => (item.startsWith("-") ? [item.slice(1), false] : [item, true])),
-  )
-  const all = env.get(ConfigFlag.wildcard) === true
-  const experimental = Config.latest(input.entries, "experimental")
-  const allFlags =
-    input.entries.findLast(
-      (entry): entry is Document => entry.type === "document" && entry.info.experimental?.all_flags !== undefined,
-    )?.info.experimental?.all_flags === true
-  const names = Object.keys(ConfigFlag.aliases) as Array<keyof typeof ConfigFlag.aliases>
-  return Record.map(ConfigFlag.registry, (_, key): State => {
-    const optInOnly = ConfigFlag.optInOnly.has(key)
-    const old = names.find((name) => ConfigFlag.aliases[name] === key)
-    const override = env.get(key) ?? (old === undefined ? undefined : env.get(old)) ?? (all && !optInOnly ? true : undefined)
-    const configured =
-      experimental?.[key] ?? (old === undefined ? undefined : experimental?.[old]) ?? (allFlags && !optInOnly ? true : undefined)
-    const [enabled, source]: [boolean, State["source"]] =
-      override !== undefined
-        ? [override, "env"]
-        : configured !== undefined
-          ? [configured, "config"]
-          : [!optInOnly && onByDefault(input.channel), "default"]
-    return { enabled, source }
-  })
-}
+export const resolve = FlagResolve.resolve
 
 export const layer = Layer.effect(
   Service,
@@ -212,11 +169,7 @@ export const testLayer = (
 ) =>
   Layer.fresh(layer).pipe(
     Layer.provideMerge(
-      Layer.mergeAll(
-        App.layer(options?.app),
-        Config.testLayer(entries),
-        Layer.succeed(Overrides, options?.overrides),
-      ),
+      Layer.mergeAll(App.layer(options?.app), Config.testLayer(entries), Layer.succeed(Overrides, options?.overrides)),
     ),
   )
 
@@ -232,6 +185,75 @@ export const all = Service.use((flags) => flags.all)
 export const enabled = (key: Key) => Service.use((flags) => flags.enabled(key))
 '''
 
+RESOLVER_SOURCE = '''\
+export * as FlagResolve from "./resolve.js"
+
+import { Context, Record } from "effect"
+import { ConfigFlag } from "@opencode/schema/config/flag"
+import type { Document, Entry } from "@opencode/schema/config"
+
+export interface State {
+  readonly enabled: boolean
+  /** Where `enabled` came from, highest priority first. */
+  readonly source: "env" | "config" | "default"
+}
+
+/**
+ * `OPENCODE_FLAGS`, a comma-separated list such as `artifacts,-media_blob`; a leading `-` turns a flag off, and
+ * `all` enables all flags except opt-in-only flags and any disabled in the same list, as in `all,-media_blob`.
+ */
+export const Overrides = Context.Reference<string | undefined>("@opencode/Flag/Overrides", {
+  defaultValue: () => process.env.OPENCODE_FLAGS,
+})
+
+// Any other channel, such as a release or a branch preview build, keeps flags off so none turns on by accident.
+const onByDefault = (channel: string) => channel === "local" || channel === "dev"
+
+/**
+ * Resolves every flag: `OPENCODE_FLAGS` (`key` or `-key`, then `all`), then `experimental.<key>` from the highest-priority
+ * document that sets `experimental` (the same document every other `experimental` setting reads), then `all_flags: true`
+ * from the highest-priority document that sets `all_flags`, so a global switch survives a project's own `experimental`
+ * block, then on for local and dev builds. `all_flags: false` falls through rather than turning flags off.
+ * Opt-in-only flags skip both wildcards and default to off on every channel. Local-only flags are off outside local and
+ * dev builds, whatever the environment or config say.
+ * A remote kill switch belongs above `OPENCODE_FLAGS` here.
+ */
+export function resolve(input: {
+  readonly entries: readonly Entry[]
+  readonly channel: string
+  readonly overrides?: string
+}) {
+  const env = new Map(
+    (input.overrides ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map((item): [string, boolean] => (item.startsWith("-") ? [item.slice(1), false] : [item, true])),
+  )
+  const all = env.get(ConfigFlag.wildcard) === true
+  const experimental = input.entries.findLast(
+    (entry): entry is Document => entry.type === "document" && entry.info.experimental !== undefined,
+  )?.info.experimental
+  const allFlags =
+    input.entries.findLast(
+      (entry): entry is Document => entry.type === "document" && entry.info.experimental?.all_flags !== undefined,
+    )?.info.experimental?.all_flags === true
+  return Record.map(ConfigFlag.registry, (_, key): State => {
+    if (ConfigFlag.localOnly.has(key) && !onByDefault(input.channel)) return { enabled: false, source: "default" }
+    const optInOnly = ConfigFlag.optInOnly.has(key)
+    const override = env.get(key) ?? (all && !optInOnly ? true : undefined)
+    const configured = experimental?.[key] ?? (allFlags && !optInOnly ? true : undefined)
+    const [enabled, source]: [boolean, State["source"]] =
+      override !== undefined
+        ? [override, "env"]
+        : configured !== undefined
+          ? [configured, "config"]
+          : [!optInOnly && onByDefault(input.channel), "default"]
+    return { enabled, source }
+  })
+}
+'''
+
 PLUGIN_SOURCE = '''\
       yield* syncInstructionsAndSkills(next, allowed)
       const watching = allowed && next.remote?.watches === true && (yield* flags.enabled("console_watches"))
@@ -239,12 +261,36 @@ PLUGIN_SOURCE = '''\
       const provider = OpencodeWatches.layer()
 '''
 
+MCP_CONNECTION_SOURCE = '''\
+      const result = yield* McpClient.connect({
+        server: input.name,
+        config,
+        directory: input.directory,
+        authProvider,
+        elicitation: input.elicitation,
+        clientInfo: input.clientInfo,
+        roots: !input.shared,
+        events: true,
+        skills: input.skills,
+      }).pipe(
+'''
+
+MCP_CLIENT_SOURCE = '''\
+                ...(options.events ? { [EVENTS]: {} } : {}),
+    if (options.events) {
+      events:
+        options.events && client.getProtocolEra() === "modern" && client.getServerCapabilities()?.extensions?.[EVENTS]
+'''
+
 
 def write_flag_files(root: pathlib.Path) -> None:
     for relative, source in (
         (FLAG_REGISTRY, REGISTRY_SOURCE),
+        (FLAG_FACADE, FLAG_FACADE_SOURCE),
         (FLAG_RESOLVER, RESOLVER_SOURCE),
         (CONSOLE_PLUGIN, PLUGIN_SOURCE),
+        (MCP_CONNECTION, MCP_CONNECTION_SOURCE),
+        (MCP_CLIENT, MCP_CLIENT_SOURCE),
     ):
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         (root / relative).write_text(source, encoding="utf-8")
@@ -253,6 +299,8 @@ def write_flag_files(root: pathlib.Path) -> None:
         'export const OpencodeWatches = {}\nconst namespace = "console_watch"\n',
         encoding="utf-8",
     )
+    artifacts = root / "packages/core/src/plugin/provider/opencode-artifacts.ts"
+    artifacts.write_text("export const watches = OpencodeWatches\n", encoding="utf-8")
 
 
 def run_guard(root: pathlib.Path) -> subprocess.CompletedProcess[str]:
@@ -402,11 +450,15 @@ class FlagPinAnchorTests(unittest.TestCase):
     def test_pinned_shape_passes_and_the_tunnel_is_still_stubbed(self) -> None:
         result = run_guard(self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("flag pin anchor text unchanged", result.stdout)
+        self.assertIn("v2.4.2 flag registry and pin anchors match", result.stdout)
+        self.assertIn("disabled MCP events", result.stdout)
         self.assertIn(STUB_MARK, (self.root / MODULE).read_text(encoding="utf-8"))
+        connection = (self.root / MCP_CONNECTION).read_text(encoding="utf-8")
+        self.assertIn("events: false,", connection)
+        self.assertNotIn("events: true,", connection)
 
     def test_pin_without_any_flag_surface_passes(self) -> None:
-        for relative in (FLAG_REGISTRY, FLAG_RESOLVER, CONSOLE_PLUGIN):
+        for relative in (FLAG_REGISTRY, FLAG_FACADE, FLAG_RESOLVER, CONSOLE_PLUGIN):
             (self.root / relative).unlink()
         (self.root / "packages/core/src/plugin/provider/opencode-watches.ts").unlink()
         result = run_guard(self.root)
@@ -423,20 +475,19 @@ class FlagPinAnchorTests(unittest.TestCase):
             "the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.\",\n",
             "",
         )
-        self.assert_fails("differs from the reviewed v2.3.2 text", "may predate the flag")
+        self.assert_fails("differs from the reviewed v2.4.2 text", "may predate the flag")
 
     def test_new_flag_fails_until_reviewed(self) -> None:
         self.edit(FLAG_REGISTRY, "  todo:", '  remote_control: "Let a hosted service drive the session.",\n  todo:')
-        self.assert_fails("differs from the reviewed v2.3.2 text", "remote_control")
+        self.assert_fails("differs from the reviewed v2.4.2 text", "remote_control")
 
     def test_removed_other_flag_fails_until_reviewed(self) -> None:
         self.edit(
             FLAG_REGISTRY,
-            '  automations:\n'
-            '    "Run a prompt or Code Mode action on a timer, or on a connected MCP server\'s push event when mcp_events is enabled.",\n',
+            '  media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",\n',
             "",
         )
-        self.assert_fails("differs from the reviewed v2.3.2 text", "automations")
+        self.assert_fails("differs from the reviewed v2.4.2 text", "media_blob")
 
     def test_reshaped_registry_fails_closed(self) -> None:
         self.edit(FLAG_REGISTRY, "export const registry = {", "export const registry: Registry = {")
@@ -481,10 +532,10 @@ class FlagPinAnchorTests(unittest.TestCase):
                 (self.root / MODULE).write_text(REAL_MODULE, encoding="utf-8")
                 (self.root / FLAG_RESOLVER).write_text(RESOLVER_SOURCE, encoding="utf-8")
                 self.edit(FLAG_RESOLVER, old, new)
-                self.assert_fails("differs from the reviewed v2.3.2 text")
+                self.assert_fails("differs from the reviewed v2.4.2 text")
 
     def test_moved_flag_files_fail_closed(self) -> None:
-        for relative in (FLAG_REGISTRY, FLAG_RESOLVER, CONSOLE_PLUGIN):
+        for relative in (FLAG_REGISTRY, FLAG_FACADE, FLAG_RESOLVER, CONSOLE_PLUGIN):
             with self.subTest(relative=relative):
                 (self.root / MODULE).write_text(REAL_MODULE, encoding="utf-8")
                 write_flag_files(self.root)
@@ -499,7 +550,7 @@ class FlagPinAnchorTests(unittest.TestCase):
             "Store new session media once in a deduplicated blob table",
             "Store media once in a table",
         )
-        self.assert_fails("differs from the reviewed v2.3.2 text")
+        self.assert_fails("differs from the reviewed v2.4.2 text")
 
     def test_watching_computed_but_unused_fails_closed(self) -> None:
         # `watching` is computed and then ignored: the flag no longer decides
@@ -541,13 +592,62 @@ class FlagPinAnchorTests(unittest.TestCase):
     def test_flag_files_moved_with_a_hidden_watch_surface_fails_closed(self) -> None:
         # The early pass must not fire when the watch code still exists but
         # has moved outside packages/*/src: the whole-tree scan sees it.
-        for relative in (FLAG_REGISTRY, FLAG_RESOLVER, CONSOLE_PLUGIN):
+        for relative in (FLAG_REGISTRY, FLAG_FACADE, FLAG_RESOLVER, CONSOLE_PLUGIN):
             (self.root / relative).unlink()
         (self.root / "packages/core/src/plugin/provider/opencode-watches.ts").unlink()
         moved = self.root / "packages/legacy/plugin.ts"
         moved.parent.mkdir(parents=True)
         moved.write_text('const watch = flags.enabled("console_watches")\n', encoding="utf-8")
         self.assert_fails("is gone")
+
+    def test_alias_export_and_resolver_fallback_fail_closed(self) -> None:
+        for relative, old, new in (
+            (
+                FLAG_REGISTRY,
+                "export const optInOnly:",
+                "export const aliases = { schedules: \"automations\" }\n"
+                "export const optInOnly:",
+            ),
+            (
+                FLAG_RESOLVER,
+                "  const env = new Map(",
+                "  const aliases = ConfigFlag.aliases\n  const env = new Map(",
+            ),
+        ):
+            with self.subTest(relative=relative):
+                (self.root / MODULE).write_text(REAL_MODULE, encoding="utf-8")
+                write_flag_files(self.root)
+                self.edit(relative, old, new)
+                self.assert_fails("must not reintroduce the removed flag aliases")
+
+    def test_mcp_connect_anchor_drift_fails_closed(self) -> None:
+        self.edit(MCP_CONNECTION, "events: true,", "events: input.mcpEvents,")
+        self.assert_fails("events=true calls: 0", "refusing to leave negotiation on")
+
+    def test_second_event_enabled_connect_fails_closed(self) -> None:
+        other = self.root / "packages/core/src/mcp/other.ts"
+        other.write_text("const other = { events: true, }\n", encoding="utf-8")
+        self.assert_fails("events=true calls: 2")
+
+    def test_mcp_client_event_gate_drift_fails_closed(self) -> None:
+        for label, old, new in (
+            ("declaration", "options.events ? { [EVENTS]: {} } : {}", "{ [EVENTS]: {} }"),
+            ("handler", "if (options.events) {", "if (true) {"),
+            ("stream", "options.events && client.getProtocolEra()", "client.getProtocolEra()"),
+        ):
+            with self.subTest(gate=label):
+                (self.root / MODULE).write_text(REAL_MODULE, encoding="utf-8")
+                write_flag_files(self.root)
+                self.edit(MCP_CLIENT, old, new)
+                self.assert_fails("MCP event declaration/handler/stream gates drifted")
+
+    def test_moved_mcp_event_files_fail_closed(self) -> None:
+        for relative in (MCP_CONNECTION, MCP_CLIENT):
+            with self.subTest(relative=relative):
+                (self.root / MODULE).write_text(REAL_MODULE, encoding="utf-8")
+                write_flag_files(self.root)
+                (self.root / relative).unlink()
+                self.assert_fails("MCP event code exists", relative)
 
     def test_older_pin_registry_diagnosis_is_hedged(self) -> None:
         # A registry without console_watches could be an older pin (the flag
@@ -562,9 +662,44 @@ class FlagPinAnchorTests(unittest.TestCase):
         )
         result = run_guard(self.root)
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("differs from the reviewed v2.3.2 text", result.stderr)
+        self.assertIn("differs from the reviewed v2.4.2 text", result.stderr)
         self.assertIn("may predate the flag", result.stderr)
         self.assertNotIn("always on", result.stderr)
+
+
+def load_python_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise AssertionError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RegistryParityTests(unittest.TestCase):
+    def test_compile_out_and_exposure_assert_share_the_reviewed_registry(self) -> None:
+        compile_out = load_python_module("compile_out_remote_tunnel_registry", SCRIPT)
+        exposure = load_python_module(
+            "exposure_policy_assert_registry", SCRIPT.parent / "exposure_policy_assert.py",
+        )
+        self.assertEqual(compile_out.REVIEWED_FLAGS, exposure.REVIEWED_FLAGS)
+        self.assertEqual(len(compile_out.REVIEWED_FLAGS), 14)
+
+    def test_parsed_registry_equality_is_enforced(self) -> None:
+        compile_out = load_python_module("compile_out_remote_tunnel_equality", SCRIPT)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary) / "opencode"
+            root.mkdir()
+            write_tree(root, with_tunnel=True)
+            write_flag_files(root)
+            reviewed = compile_out.REVIEWED_FLAGS
+            try:
+                compile_out.REVIEWED_FLAGS = tuple(flag for flag in reviewed if flag != "todo")
+                with self.assertRaises(SystemExit) as caught:
+                    compile_out.check_flag_pin_anchor(root, compile_out.scan_sources(root))
+                self.assertEqual(caught.exception.code, 1)
+            finally:
+                compile_out.REVIEWED_FLAGS = reviewed
 
 
 if __name__ == "__main__":
