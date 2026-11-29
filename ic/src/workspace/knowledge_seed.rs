@@ -37,6 +37,7 @@
 //! Best-effort: individual note failures are logged and counted but never
 //! propagated, so the agent never crashes because a seed pass failed.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -110,6 +111,8 @@ pub struct KnowledgeSeedReport {
     pub notes_deferred: u32,
     /// Notes that failed to parse or write (see logs).
     pub notes_failed: u32,
+    /// Source notes discarded because another source owns their workspace path.
+    pub notes_collided: u32,
     /// Whether the pass was skipped (disabled, already seeded, no checkout).
     pub skipped: bool,
 }
@@ -144,6 +147,12 @@ struct NoteFile {
     agent: String,
     topic: String,
     path: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct CollectedNotes {
+    notes: Vec<NoteFile>,
+    collided: u32,
 }
 
 /// Result of importing a single note.
@@ -236,7 +245,10 @@ pub async fn run_additive_knowledge_import(
     }
 
     let mut report = KnowledgeSeedReport::default();
-    for note in collect_note_files(&notes_dir) {
+    let collected = collect_note_files(&notes_dir);
+    report.notes_collided = collected.collided;
+    report.notes_found = report.notes_found.saturating_add(collected.collided);
+    for note in collected.notes {
         report.notes_found = report.notes_found.saturating_add(1);
         let remaining_bytes = limits.max_new_bytes.saturating_sub(report.bytes_seeded);
         let allow_new_note = report.notes_seeded < limits.max_new_notes;
@@ -371,12 +383,14 @@ async fn apply_parsed_note(
 ///
 /// Mirrors the lw2studymcp slug rules (lowercase, `_` → `-`, collapsed
 /// dashes). Dotfiles, non-Markdown files, symlinks, invalid slugs, and the
-/// reserved coordination wire namespace are skipped.
-fn collect_note_files(notes_dir: &Path) -> Vec<NoteFile> {
+/// reserved coordination wire namespace are skipped. When normalized sources
+/// target the same workspace path, the first source path wins and every other
+/// source is logged and counted as a collision.
+fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
     let mut notes = Vec::new();
     let wire_prefix = format!("{WIRE_AGENT_PREFIX}-");
     let Ok(agents) = std::fs::read_dir(notes_dir) else {
-        return notes;
+        return CollectedNotes::default();
     };
     for agent_entry in agents.flatten() {
         let Ok(agent_type) = agent_entry.file_type() else {
@@ -426,7 +440,31 @@ fn collect_note_files(notes_dir: &Path) -> Vec<NoteFile> {
         }
     }
     notes.sort_by(|a, b| a.path.cmp(&b.path));
-    notes
+    deduplicate_notes(notes)
+}
+
+fn deduplicate_notes(notes: Vec<NoteFile>) -> CollectedNotes {
+    let mut collected = CollectedNotes {
+        notes: Vec::with_capacity(notes.len()),
+        collided: 0,
+    };
+    let mut winners: HashMap<String, PathBuf> = HashMap::new();
+    for note in notes {
+        let target_path = note_path(&note.agent, &note.topic);
+        if let Some(winner) = winners.get(&target_path) {
+            collected.collided = collected.collided.saturating_add(1);
+            tracing::warn!(
+                target_path = %target_path,
+                kept_source = %winner.display(),
+                discarded_source = %note.path.display(),
+                "knowledge import: source notes collide on one workspace path; keeping first source"
+            );
+            continue;
+        }
+        winners.insert(target_path, note.path.clone());
+        collected.notes.push(note);
+    }
+    collected
 }
 
 /// Normalize a directory or file-stem name into a canonical slug, matching
@@ -824,13 +862,35 @@ mod tests {
                 .expect("directory symlink");
         }
 
-        let found = collect_note_files(&notes);
+        let found = collect_note_files(&notes).notes;
         let mut paths: Vec<String> = found
             .iter()
             .map(|note| format!("{}/{}", note.agent, note.topic))
             .collect();
         paths.sort();
         assert_eq!(paths, vec!["rarity/real-note", "rarity/upper-slug"]);
+    }
+
+    #[test]
+    fn collect_note_files_keeps_deterministic_collision_winner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join(NOTES_DIR).join("rarity");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::write(agent_dir.join("document_extraction.md"), "underscore")
+            .expect("underscore note");
+        std::fs::write(agent_dir.join("document-extraction.md"), "hyphen").expect("hyphen note");
+        std::fs::write(agent_dir.join("unrelated.md"), "unrelated").expect("unrelated note");
+
+        let collected = collect_note_files(&dir.path().join(NOTES_DIR));
+
+        assert_eq!(collected.collided, 1);
+        assert_eq!(collected.notes.len(), 2);
+        let winner = collected
+            .notes
+            .iter()
+            .find(|note| note.topic == "document-extraction")
+            .expect("collision winner");
+        assert!(winner.path.ends_with("document-extraction.md"));
     }
 
     #[cfg(feature = "libsql")]
@@ -1158,6 +1218,45 @@ mod tests {
                 .await
                 .expect("local note");
             assert!(local.content.contains("operator edit"));
+        }
+
+        #[tokio::test]
+        async fn additive_import_reports_collisions_without_treating_loser_as_existing() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Workspace::new_with_db("alice", db);
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            write_note(
+                &notes_dir,
+                "rarity",
+                "document_extraction.md",
+                "# Underscore\n\nlosing source body\n",
+            );
+            write_note(
+                &notes_dir,
+                "rarity",
+                "document-extraction.md",
+                "# Hyphen\n\nwinning source body\n",
+            );
+
+            let report = run_additive_knowledge_import(
+                &workspace,
+                fixture.path(),
+                KnowledgeImportLimits::unlimited(),
+            )
+            .await;
+
+            assert_eq!(report.notes_found, 2);
+            assert_eq!(report.notes_seeded, 1);
+            assert_eq!(report.notes_skipped_existing, 0);
+            assert_eq!(report.notes_failed, 0);
+            assert_eq!(report.notes_collided, 1);
+            let document = workspace
+                .read_primary(&note_path("rarity", "document-extraction"))
+                .await
+                .expect("deterministic winner");
+            assert!(document.content.contains("winning source body"));
+            assert!(!document.content.contains("losing source body"));
         }
 
         /// A lookup that fails for a reason other than `DocumentNotFound` is
