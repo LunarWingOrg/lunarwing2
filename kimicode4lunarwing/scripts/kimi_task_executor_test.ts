@@ -71,8 +71,10 @@ const version = process.env.KIMI_CODE_VERSION || "<unset>"
 const imageVersion = process.env.KIMI_CODE_IMAGE_VERSION || "<unset>"
 const home = process.env.KIMI_CODE_HOME || "<unset>"
 const futureFlag = process.env.KIMI_CODE_SOME_FUTURE_FLAG || "<unset>"
+const prediction = process.env.KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION || "<unset>"
+const experimental = process.env.KIMI_CODE_EXPERIMENTAL_FLAG || "<unset>"
 const messages = [
-  { role: "assistant", content: "relay=" + relay + " update=" + update + " telemetry=" + telemetry + " version=" + version + " image=" + imageVersion + " home=" + home + " future=" + futureFlag },
+  { role: "assistant", content: "relay=" + relay + " update=" + update + " telemetry=" + telemetry + " version=" + version + " image=" + imageVersion + " home=" + home + " future=" + futureFlag + " prediction=" + prediction + " experimental=" + experimental },
 ]
 for (const m of messages) {
   process.stdout.write(JSON.stringify(m) + "\\n")
@@ -414,6 +416,34 @@ test("executeTask: a task cannot turn auto-update or telemetry back on (WI#833)"
     assert.equal(result!.status, "success")
     assert.match(result!.output ?? "", /update=1 telemetry=1/, `task value ${value} must be overridden: ${result!.output}`)
   }
+})
+
+test("executeTask: a task cannot enable prompt prediction or the experimental master switch (WI#916)", async () => {
+  // WI#916 (B row): prompt prediction is the CLI's opt-in interaction flag.
+  // A task value never survives the allowlist, and the executor forces the
+  // per-flag env because it outranks both the [experimental] config table and
+  // the KIMI_CODE_EXPERIMENTAL_FLAG master switch (2.8.1
+  // dist/main.mjs FlagService.explain).
+  const bin = makeMockKimi("reserved-env")
+  const request: TaskRequest = {
+    task_id: "prompt-prediction-env",
+    prompt: "try to enable an interactive flag",
+    timeout_ms: 10_000,
+    context: {
+      environment: {
+        KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION: "1",
+        KIMI_CODE_EXPERIMENTAL_FLAG: "1",
+      },
+    },
+  }
+  const { result } = await runExecutor(request, bin)
+  assert.ok(result, "result was not emitted")
+  assert.equal(result!.status, "success")
+  assert.match(
+    result!.output ?? "",
+    /prediction=0 experimental=0/,
+    `the lane must force both interactive switches off: ${result!.output}`,
+  )
 })
 
 test("executeTask: the task cannot select KIMI_CODE_HOME, even when the worker leaves it unset", async () => {

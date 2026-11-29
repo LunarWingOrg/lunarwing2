@@ -77,7 +77,8 @@ export const TASK_SETTABLE_KIMI_CODE_ENV: readonly string[] = [
 /**
  * `KIMI_CODE_*` names the executor handles by its own rule, so the allowlist
  * pass leaves them alone: the three scrubbed one at a time by their own
- * comments, the relay URL, and the operator-owned names reassigned below
+ * comments, the relay URL, the two interactive feature switches forced off
+ * below (WI#916), and the operator-owned names reassigned below
  * (`KIMI_CODE_HOME`, `KIMI_CODE_LLM_HEADERS_TIMEOUT_MS`,
  * `KIMI_CODE_NO_AUTO_UPDATE`). Listing them keeps one warning per drop
  * instead of two, and stops an operator value being reported as a task drop.
@@ -87,6 +88,8 @@ const HANDLED_KIMI_CODE_ENV = new Set([
   "KIMI_CODE_PERMISSION_MODE_REMINDER",
   "KIMI_CODE_TRUST_WORKSPACE",
   "KIMI_CODE_REMOTE_CONTROL_RELAY_URL",
+  "KIMI_CODE_EXPERIMENTAL_FLAG",
+  "KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION",
   "KIMI_CODE_HOME",
   "KIMI_CODE_LLM_HEADERS_TIMEOUT_MS",
   "KIMI_CODE_NO_AUTO_UPDATE",
@@ -645,6 +648,15 @@ export async function executeTask(
     // both back on; the assignment is operator policy, so it wins.
     env.KIMI_CODE_NO_AUTO_UPDATE = "1"
     env.KIMI_DISABLE_TELEMETRY = "1"
+    // WI#916 (B row): the interactive flags are not a worker surface. The CLI
+    // resolves an experimental flag from its own env first, then the
+    // `[experimental]` table of $KIMI_CODE_HOME/config.toml, then the
+    // KIMI_CODE_EXPERIMENTAL_FLAG master switch (2.8.1
+    // dist/main.mjs FlagService.explain), so a per-flag env value of "0" wins
+    // over a task that rewrites either file. Forced after the task merge, like
+    // the two above; a task-supplied value is dropped by the allowlist.
+    env.KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION = "0"
+    env.KIMI_CODE_EXPERIMENTAL_FLAG = "0"
     // Operator-owned request deadline: task-supplied env cannot extend it.
     env.KIMI_CODE_LLM_HEADERS_TIMEOUT_MS = String(headersTimeoutMs)
 

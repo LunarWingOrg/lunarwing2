@@ -203,8 +203,8 @@ kimicode4lunarwing/scripts/task_runner_client_test.ts
 kimicode4lunarwing/scripts/task_prompt_test.ts
 kimicode4lunarwing/scripts/workspace_path.ts
 kimicode4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=2.7.2
-        build_args="KIMI_CODE_VERSION=2.7.2
+        source_ref=2.8.1
+        build_args="KIMI_CODE_VERSION=2.8.1
 WITH_TOOLCHAINS=false
 SOURCE_REVISION=$CI_COMMIT_SHA"
         ;;
