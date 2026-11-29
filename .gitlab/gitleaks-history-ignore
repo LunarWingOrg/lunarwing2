@@ -1901,6 +1901,8 @@ df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/monty/.cargo-checksum.json:ge
 df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/ruff_python_ast/.cargo-checksum.json:generic-api-key:1
 df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/ruff_python_parser/.cargo-checksum.json:generic-api-key:1
 df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/ruff_python_trivia/.cargo-checksum.json:generic-api-key:1
+f1b74bd40a544b24ccc3cab5eb0416c6eebb2e82:ic/vendor/rig-core/.cargo-checksum.json:generic-api-key:1
+f1b74bd40a544b24ccc3cab5eb0416c6eebb2e82:ic/vendor/rig-core/src/providers/chatgpt/extension/tests.rs:generic-api-key:24
 f690d36382f77e7133f8e72bfcb4931517b2a44b:lunardepth4lunarwing/scripts/lunarwing_bridge_test.ts:generic-api-key:24
 fb548a6685e69d9096f0ab3b2806387ac7bdfe31:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:31
 fb548a6685e69d9096f0ab3b2806387ac7bdfe31:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:32
