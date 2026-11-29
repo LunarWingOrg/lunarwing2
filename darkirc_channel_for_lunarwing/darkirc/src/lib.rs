@@ -160,6 +160,15 @@ struct DarkircMessageMetadata {
     // Stable, case-folded principal used for pairing and conversation scope.
     #[serde(default)]
     principal: Option<String>,
+    // This channel emits DMs only. A future room path must stamp "group".
+    // The default keeps legacy response metadata readable; emitted messages
+    // always carry the explicit stamp.
+    #[serde(default = "default_chat_type")]
+    chat_type: String,
+}
+
+fn default_chat_type() -> String {
+    "private".to_string()
 }
 
 fn rfc1459_casefold(value: &str) -> String {
@@ -582,6 +591,7 @@ fn handle_inbound_dm(msg: &AdapterMessage) {
     let metadata = DarkircMessageMetadata {
         nick: nick.clone(),
         principal: Some(principal.clone()),
+        chat_type: default_chat_type(),
     };
 
     let metadata_json = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string());
@@ -1266,11 +1276,14 @@ mod tests {
         let meta = DarkircMessageMetadata {
             nick: "sun".to_string(),
             principal: Some("darkirc:nick:sun".to_string()),
+            chat_type: default_chat_type(),
         };
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: DarkircMessageMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.nick, "sun");
         assert_eq!(parsed.principal.as_deref(), Some("darkirc:nick:sun"));
+        assert!(json.contains(r#""chat_type":"private""#));
+        assert_eq!(parsed.chat_type, "private");
     }
 
     #[test]
@@ -1289,6 +1302,7 @@ mod tests {
             .expect("legacy response metadata must remain readable");
         assert_eq!(parsed.nick, "sun");
         assert!(parsed.principal.is_none());
+        assert_eq!(parsed.chat_type, "private");
     }
 
     #[test]
