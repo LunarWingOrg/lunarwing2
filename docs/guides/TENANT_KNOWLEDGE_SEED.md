@@ -208,8 +208,8 @@ without importing directly, run `sync-knowledge-sources`.
   non-UTF-8 input, and raw NUL bytes, increment `notes_skipped_invalid`, and
   continue. Invalid slugs are counted during enumeration, and NUL input is
   rejected before any workspace write. These deterministic rejections do not
-  fail an additive refresh revision. Source read and workspace lookup/write
-  failures instead increment `notes_failed`: bootstrap records them and
+  fail an additive refresh revision. Per-note file read and workspace
+  lookup/write failures instead increment `notes_failed`: bootstrap records them and
   continues, while additive refresh retains the prior completed revision and
   retries with backoff.
 - **Interrupted bootstrap.** After the pass, the daemon syncs a temporary
@@ -276,11 +276,11 @@ After provisioning and the first `start-tenant`:
    `notes_skipped_invalid` counts deterministic source rejections, including
    invalid slugs or tags, malformed metadata, empty or oversize bodies,
    non-UTF-8 input, and raw NUL bytes. Each rejection is logged with its reason.
-   `notes_failed` counts operational source-read and workspace write failures.
-   A note whose primary-scope lookup fails with a storage error is counted too
-   and left untouched: only a confirmed "no such document" result may take the
-   new-note or repair path, so a database fault can never replace an existing
-   note. While the marker is valid, bootstrap does not retry either class on
+   `notes_failed` counts operational per-note file-read and workspace write
+   failures. A note whose primary-scope lookup fails with a storage error is
+   counted too and left untouched: only a confirmed "no such document" result
+   may take the new-note or repair path, so a database fault can never replace
+   an existing note. While the marker is valid, bootstrap does not retry either class on
    each boot. Additive refresh can complete a revision with invalid source
    notes, but operational failures retain the previous completed revision and
    retry with backoff.
