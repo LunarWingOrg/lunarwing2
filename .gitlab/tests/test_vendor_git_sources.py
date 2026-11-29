@@ -3,6 +3,7 @@
 
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -53,6 +54,7 @@ class VendorGitSourceTests(unittest.TestCase):
         locked = guard.locked_git_sources([self.lock])
         return guard.audit_git_sources(self.config, locked)
 
+    @unittest.skipUnless(shutil.which("git"), "git not installed in this image")
     def test_real_tree_passes(self):
         locked = guard.locked_git_sources(guard.tracked_lockfiles())
         self.assertEqual(guard.audit_git_sources(guard.CONFIG, locked), [])
