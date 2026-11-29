@@ -1695,7 +1695,7 @@ fn warn_workspace_listing_failure(directory: &str, error: &crate::error::Workspa
     };
     warn!(
         directory = ?directory,
-        error_kind,
+        error_kind = %error_kind,
         "engine boot: failed to list workspace directory; affected records will not be loaded"
     );
     debug!(
