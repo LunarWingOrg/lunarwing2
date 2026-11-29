@@ -1241,6 +1241,7 @@ impl AppBuilder {
                             tracing::info!(
                                 seeded = report.notes_seeded,
                                 skipped_existing = report.notes_skipped_existing,
+                                collided = report.notes_collided,
                                 "Seeded tenant knowledge store from lw2studymcp checkout"
                             );
                         }
