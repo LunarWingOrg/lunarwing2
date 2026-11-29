@@ -897,6 +897,15 @@ and unparseable mission documents plus failed project/mission directory
 listings; both listing failures also emit a WARN, and the boot DEBUG line
 exposes the total as `missions_dropped` (WI#963).
 
+Generic record hydration has the same per-file and aggregate warnings for
+projects, conversations, threads, step batches, event batches, and leases. Each
+`load_map` invocation emits at most one boot-level aggregate naming its `kind`
+and `dropped_records` count (WI#964). That count includes discovered files that
+fail to read or parse. A top-level or nested directory-listing failure instead
+emits its own WARN with `directory` and a static `error_kind`, because the
+number of records hidden by a failed listing is unknowable; raw backend errors
+remain at DEBUG.
+
 The daily thread budget (`max_threads_per_day`,
 default 30 via `DEFAULT_MAX_THREADS_PER_DAY` since work item #189, 0 =
 unlimited) is configurable at creation time through `mission_create` and
