@@ -9,6 +9,8 @@ replace-with = "vendored-sources"
 # git sources in the tracked Cargo.lock files under ic/ (excluding vendor/);
 # scripts/check-vendor-git-sources.py enforces that coverage and staleness rule.
 [source."git+https://github.com/astral-sh/ruff.git?rev=6ded4bed1651e30b34dd04cdaa50c763036abb0d"]
+git = "https://github.com/astral-sh/ruff.git"
+rev = "6ded4bed1651e30b34dd04cdaa50c763036abb0d"
 replace-with = "vendored-sources"
 
 [source.vendored-sources]
