@@ -260,17 +260,24 @@ After provisioning and the first `start-tenant`:
      "source_home": "/var/cache/lunarwing/lw2studymcp",
      "notes_seeded": 1249,
      "notes_skipped_existing": 4,
+     "notes_skipped_invalid": 20,
      "notes_failed": 2
    }
    ```
 
-   Complete older markers without `schema_version` still prevent a rerun.
-   `notes_failed` counts import failures, such as unreadable source files,
-   empty bodies, or workspace write errors. A note whose primary-scope lookup
-   fails with a storage error is counted too and left untouched: only a
-   confirmed "no such document" result may take the new-note or repair path,
-   so a database fault can never replace an existing note. While the marker is
-   valid, bootstrap does not retry those notes on each boot.
+   Complete older markers without `schema_version` still prevent a rerun;
+   markers predating `notes_skipped_invalid` read that counter as zero.
+   `notes_skipped_invalid` counts deterministic source rejections, including
+   invalid slugs or tags, malformed metadata, empty or oversize bodies,
+   non-UTF-8 input, and raw NUL bytes. Each rejection is logged with its reason.
+   `notes_failed` counts operational source-read and workspace write failures.
+   A note whose primary-scope lookup fails with a storage error is counted too
+   and left untouched: only a confirmed "no such document" result may take the
+   new-note or repair path, so a database fault can never replace an existing
+   note. While the marker is valid, bootstrap does not retry either class on
+   each boot. Additive refresh can complete a revision with invalid source
+   notes, but operational failures retain the previous completed revision and
+   retry with backoff.
 
 4. **Store populated:** the tenant's PostgreSQL contains
    `study-notes/<agent>/<topic>.md` documents (verification run: 1,249
@@ -305,7 +312,8 @@ After provisioning and the first `start-tenant`:
 | No flag in tenant env | Provisioned without `--with-study-mcp`, or it failed non-fatally | Use `configure-study-mcp <name> --sync --enable-knowledge-sync`, restart, then `refresh-knowledge <name>` |
 | `KNOWLEDGE_SEED_FROM_STUDY_MCP=1` present but no seed log | `LW2STUDYMCP_HOME` unset, or checkout missing (double-check warning in daemon log) | `configure-study-mcp <name> --sync` |
 | `knowledge seed: ... not found; will retry on next startup` | Checkout directory missing at startup | Re-sync via `configure-study-mcp <name> --sync`, then restart the tenant |
-| `N note(s) failed ... seed is complete and will not rerun` | Import failures counted in the state file | Correct or remove malformed source notes; additive refresh reports failures and retries |
+| `N note(s) failed ... seed is complete and will not rerun` | Operational import failures counted in the state file | Check source filesystem and workspace database health; additive refresh reports these failures and retries with backoff |
+| `skipped invalid source note` | A deterministic source rejection counted in `notes_skipped_invalid`; the log names the reason | Repair or remove the source note and publish a new generation; the current revision can still complete and subsequent unchanged checks short-circuit |
 | Daemon restarted before writing the marker | The next bootstrap scans the checkout again | Already-imported notes are skipped or repaired as described above |
 | `invalid or unreadable completion marker` | The existing marker cannot prove completion | Bootstrap retries automatically. If the warning repeats, check the checkout and state directory permissions |
 | `source_unavailable` refresh report | No validated generation is published, often after a failed/dirty checkout update | Repair the checkout, then run `refresh-knowledge <name> --sync-source` |
