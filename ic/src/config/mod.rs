@@ -542,7 +542,10 @@ mod tests {
         // SAFETY: the environment guard serializes access and restores the snapshot.
         unsafe {
             std::env::set_var("GATEWAY_ENABLED", "true");
+            std::env::set_var("DATABASE_BACKEND", "libsql");
             std::env::remove_var("GATEWAY_USER_TOKENS");
+            std::env::remove_var("LIBSQL_URL");
+            std::env::remove_var("LIBSQL_AUTH_TOKEN");
             std::env::remove_var("WORKSPACE_READ_SCOPES");
             std::env::set_var("MEMORY_LAYERS", r#"[{"name":"记忆","scope":"owner"}]"#);
         }
