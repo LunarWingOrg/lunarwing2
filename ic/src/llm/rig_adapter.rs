@@ -39,7 +39,7 @@ use crate::llm::provider::{
 #[async_trait]
 trait ErasedRigModel: Send + Sync {
     async fn complete(&self, request: RigRequest) -> Result<RigResponse, ProviderError>;
-    fn open_stream(&self, request: RigRequest) -> Result<CompletionStream, ProviderError>;
+    fn open_stream(&self, request: RigRequest) -> Result<CompletionStream, Box<ProviderError>>;
 }
 
 #[async_trait]
@@ -48,8 +48,8 @@ impl ErasedRigModel for DynModel<Completion> {
         self.call(request).await
     }
 
-    fn open_stream(&self, request: RigRequest) -> Result<CompletionStream, ProviderError> {
-        self.stream(request)
+    fn open_stream(&self, request: RigRequest) -> Result<CompletionStream, Box<ProviderError>> {
+        self.stream(request).map_err(Box::new)
     }
 }
 
@@ -1317,7 +1317,10 @@ mod tests {
                 })
         }
 
-        fn open_stream(&self, _request: RigRequest) -> Result<CompletionStream, ProviderError> {
+        fn open_stream(
+            &self,
+            _request: RigRequest,
+        ) -> Result<CompletionStream, Box<ProviderError>> {
             let items = self
                 .stream_items
                 .lock()
@@ -2307,7 +2310,7 @@ mod tests {
         match &history[0] {
             RigMessage::Assistant(AssistantMessage { content, .. }) => {
                 // Should have both text and tool call
-                assert!(content.iter().count() >= 2);
+                assert!(content.len() >= 2);
                 for item in content.iter() {
                     if let AssistantContent::ToolCall(tc) = item {
                         assert_eq!(tc.id.to_string(), "Xt7mK9pQ2");
