@@ -14,8 +14,9 @@ ci-config image. The online owner-liveness half of MR !1795 was dropped by
 the scope decision: no owner-liveness job or network call exists, and the
 doc-only owner form removes the liveness question instead of polling it.
 
-WI#524 also pins the Wasmtime 36.x security floor and the advisory-fixed
-cache/zstd selection in both affected lockfiles.
+WI#524 pinned the Wasmtime 36.x security floor and the advisory-fixed
+cache/zstd selection in both affected lockfiles. WI#936 moved that floor to
+the 48 LTS line at 48.0.10; the same policy shape is asserted below.
 """
 
 import importlib.util
@@ -43,10 +44,10 @@ config = load_module("validate_config", ".gitlab/scripts/validate_config.py")
 class WasmtimeSecurityFloorTests(unittest.TestCase):
     """WI#524: fix both graphs without undoing the advisory-fixed cache patch."""
 
-    def test_policy_bans_vulnerable_36_x_not_the_fixed_release(self):
+    def test_policy_bans_vulnerable_48_x_not_the_fixed_release(self):
         policy = tomllib.loads((ROOT / "ic/deny.toml").read_text(encoding="utf-8"))
         self.assertIn(
-            {"name": "wasmtime", "version": ">=36.0.0, <36.0.20"},
+            {"name": "wasmtime", "version": ">=48.0.0, <48.0.10"},
             policy["bans"]["deny"],
         )
         self.assertNotIn(
@@ -55,10 +56,10 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
         )
 
     def test_policy_bans_wasi_releases_below_the_sandbox_escape_fix(self):
-        # RUSTSEC-2026-0587 names wasmtime-wasi and is fixed in 36.0.22.
+        # RUSTSEC-2026-0587 names wasmtime-wasi and is fixed in 48.0.10.
         policy = tomllib.loads((ROOT / "ic/deny.toml").read_text(encoding="utf-8"))
         self.assertIn(
-            {"name": "wasmtime-wasi", "version": ">=36.0.0, <36.0.22"},
+            {"name": "wasmtime-wasi", "version": ">=48.0.0, <48.0.10"},
             policy["bans"]["deny"],
         )
         self.assertNotIn(
@@ -73,8 +74,8 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
                     (ROOT / relative).read_text(encoding="utf-8")
                 )["package"]
                 for name, floor in (
-                    ("wasmtime", (36, 0, 20)),
-                    ("wasmtime-wasi", (36, 0, 22)),
+                    ("wasmtime", (48, 0, 10)),
+                    ("wasmtime-wasi", (48, 0, 10)),
                     ("zstd", (0, 14, 3)),
                     ("zstd-safe", (8, 2, 0)),
                 ):
