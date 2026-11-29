@@ -262,10 +262,7 @@ impl Tool for ImageGenerateTool {
             )));
         }
 
-        let url = format!(
-            "{}/v1/images/generations",
-            self.api_base_url.trim_end_matches('/')
-        );
+        let url = super::versioned_api_url(&self.api_base_url, "images/generations");
 
         let request_body = ImageGenRequest {
             model: self.model.clone(),
