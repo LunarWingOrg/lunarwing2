@@ -61,6 +61,7 @@ pub struct KnowledgeSyncReport {
     pub notes_added: u32,
     pub notes_existing: u32,
     pub notes_deferred: u32,
+    pub notes_skipped_invalid: u32,
     pub notes_failed: u32,
     pub notes_collided: u32,
     pub bytes_added: usize,
@@ -80,6 +81,7 @@ impl KnowledgeSyncReport {
             notes_added: 0,
             notes_existing: 0,
             notes_deferred: 0,
+            notes_skipped_invalid: 0,
             notes_failed: 0,
             notes_collided: 0,
             bytes_added: 0,
@@ -99,6 +101,7 @@ impl KnowledgeSyncReport {
             notes_added: 0,
             notes_existing: 0,
             notes_deferred: 0,
+            notes_skipped_invalid: 0,
             notes_failed: 0,
             notes_collided: 0,
             bytes_added: 0,
@@ -122,6 +125,7 @@ impl KnowledgeSyncReport {
             notes_added: import.notes_seeded,
             notes_existing: import.notes_skipped_existing,
             notes_deferred: import.notes_deferred,
+            notes_skipped_invalid: import.notes_skipped_invalid,
             notes_failed: import.notes_failed,
             notes_collided: import.notes_collided,
             bytes_added: import.bytes_seeded,
@@ -256,6 +260,7 @@ pub async fn run_knowledge_sync_once(
         report.notes_added = import.notes_seeded;
         report.notes_existing = import.notes_skipped_existing;
         report.notes_deferred = import.notes_deferred;
+        report.notes_skipped_invalid = import.notes_skipped_invalid;
         report.notes_failed = import.notes_failed;
         report.notes_collided = import.notes_collided;
         report.bytes_added = import.bytes_seeded;
@@ -450,6 +455,7 @@ fn record_failure(
         report.notes_added = import.notes_seeded;
         report.notes_existing = import.notes_skipped_existing;
         report.notes_deferred = import.notes_deferred;
+        report.notes_skipped_invalid = import.notes_skipped_invalid;
         report.notes_failed = import.notes_failed;
         report.notes_collided = import.notes_collided;
         report.bytes_added = import.bytes_seeded;
@@ -535,6 +541,45 @@ mod tests {
 
         assert_eq!(report.notes_found, 2);
         assert_eq!(report.notes_collided, 1);
+    }
+
+    #[test]
+    fn operational_note_failures_still_backoff() {
+        let state_dir = tempfile::tempdir().expect("state");
+        let config = KnowledgeSyncConfig {
+            enabled: true,
+            source_home: PathBuf::from("/source/alice"),
+            state_dir: state_dir.path().to_path_buf(),
+            cadence_hours: 6,
+            max_records_per_run: 10,
+            max_bytes_per_run: 1_024,
+        };
+        let import = KnowledgeSeedReport {
+            notes_skipped_invalid: 2,
+            notes_failed: 1,
+            ..Default::default()
+        };
+
+        let report = record_failure(
+            &config,
+            KnowledgeSyncState::default(),
+            "note_import_failed",
+            Some(import),
+        );
+
+        assert!(!report.successful);
+        assert_eq!(report.error_class, Some("note_import_failed"));
+        assert_eq!(report.notes_skipped_invalid, 2);
+        assert_eq!(report.notes_failed, 1);
+        let state = load_state(&state_dir.path().join(SYNC_STATE_FILE))
+            .expect("state loads")
+            .expect("state exists");
+        assert_eq!(state.consecutive_failures, 1);
+        assert_eq!(state.completed_source_revision, None);
+        assert_eq!(
+            state.last_error_class.as_deref(),
+            Some("note_import_failed")
+        );
     }
 
     #[test]
@@ -632,5 +677,63 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn deterministic_rejections_complete_published_revision() {
+        let (db, _db_dir) = crate::testing::test_db().await;
+        let workspace = Workspace::new_with_db("alice", db);
+        let fixture = tempfile::tempdir().expect("fixture");
+        let notes = fixture.path().join("agent-notes-by-agent");
+        for agent in ["rarity", "kumo", "fugu-ultra", "sb-codebase-study"] {
+            std::fs::create_dir_all(notes.join(agent)).expect("agent dir");
+        }
+        std::fs::write(notes.join("rarity/valid.md"), "# Valid\n\nvalid body\n")
+            .expect("valid note");
+        std::fs::write(
+            notes.join("kumo/findings-index.md"),
+            format!("# Index\n\n{}", "x".repeat(50_001)),
+        )
+        .expect("oversize note");
+        std::fs::write(notes.join("fugu-ultra/test.md"), "# test\n").expect("empty note");
+        std::fs::write(
+            notes.join("sb-codebase-study/NEXT.md"),
+            "# Specify target for next study\n",
+        )
+        .expect("empty note");
+        write_generation(fixture.path(), "aaaaaaaaaaaa", "2026-09-09T00:00:00Z");
+        let state_dir = tempfile::tempdir().expect("state");
+        let config = KnowledgeSyncConfig {
+            enabled: true,
+            source_home: fixture.path().to_path_buf(),
+            state_dir: state_dir.path().to_path_buf(),
+            cadence_hours: 6,
+            max_records_per_run: 500,
+            max_bytes_per_run: 1_024,
+        };
+
+        let report = run_knowledge_sync_once(&workspace, &config, false).await;
+
+        assert!(report.successful);
+        assert!(!report.skipped);
+        assert_eq!(report.notes_found, 4);
+        assert_eq!(report.notes_added, 1);
+        assert_eq!(report.notes_skipped_invalid, 3);
+        assert_eq!(report.notes_failed, 0);
+        let state = load_state(&state_dir.path().join(SYNC_STATE_FILE))
+            .expect("state loads")
+            .expect("state exists");
+        assert_eq!(
+            state.completed_source_revision.as_deref(),
+            Some("aaaaaaaaaaaa")
+        );
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.last_error_class, None);
+
+        let unchanged = run_knowledge_sync_once(&workspace, &config, false).await;
+        assert!(unchanged.successful);
+        assert!(unchanged.skipped);
+        assert_eq!(unchanged.skip_reason, Some("source_unchanged"));
     }
 }

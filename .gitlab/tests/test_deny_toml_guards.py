@@ -22,6 +22,7 @@ the 48 LTS line at 48.0.10; the same policy shape is asserted below.
 import importlib.util
 import io
 import pathlib
+import re
 import tempfile
 import tomllib
 import unittest
@@ -89,6 +90,40 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
                 self.assertEqual(len(caches), 1)
                 self.assertEqual(caches[0]["version"], wasmtime["version"])
                 self.assertNotIn("source", caches[0], "registry cache bypasses our patch")
+
+
+class MontyPathPatchTests(unittest.TestCase):
+    """WI#962: a URL-only path patch must not hide an engine revision bump."""
+
+    def test_documented_base_revision_matches_engine_pin(self):
+        document = (ROOT / "ic/patches/monty/LUNARWING-PATCH.md").read_text(
+            encoding="utf-8"
+        )
+        base_revisions = re.findall(
+            r"^Base: `pydantic/monty` crate `monty [^`]+`, git revision\s+"
+            r"`([0-9a-f]{40})`",
+            document,
+            flags=re.MULTILINE,
+        )
+        self.assertEqual(
+            len(base_revisions),
+            1,
+            "expected exactly one Monty base revision in LUNARWING-PATCH.md",
+        )
+
+        manifest = tomllib.loads(
+            (ROOT / "ic/crates/lunarwing_engine/Cargo.toml").read_text(
+                encoding="utf-8"
+            )
+        )
+        monty = manifest["dependencies"]["monty"]
+        self.assertEqual(monty["git"], "https://github.com/pydantic/monty.git")
+        self.assertEqual(
+            base_revisions[0],
+            monty["rev"],
+            "Monty path patch base revision differs from lunarwing_engine's pin; "
+            "refresh ic/patches/monty and LUNARWING-PATCH.md together",
+        )
 
 
 class PostcardGrandparentPinTests(unittest.TestCase):

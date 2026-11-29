@@ -326,11 +326,12 @@ image; the managed sandbox image includes the full Python development suite.
 Enforced mode installs no credential mappings. Legacy `proxy` remains advisory
 and is never a default.
 
-**Personal onboarding** happens conversationally during the user's first interaction
-with the running assistant (not during the wizard). The `## First-Run Bootstrap` block in
-`src/workspace/mod.rs` injects onboarding instructions from `BOOTSTRAP.md` into the system
-prompt on first run. Once the agent writes a profile via `memory_write` and deletes
-`BOOTSTRAP.md`, the block stops injecting.
+**Personal onboarding** happens conversationally during the user's first direct
+interaction with the running assistant (not during the wizard). The
+`## First-Run Bootstrap` block in `src/workspace/mod.rs` injects onboarding
+instructions from `BOOTSTRAP.md` into direct/main system prompts on first run;
+group and room prompts never receive the ritual. Once the agent writes a profile
+via `memory_write` and deletes `BOOTSTRAP.md`, the block stops injecting.
 
 ---
 

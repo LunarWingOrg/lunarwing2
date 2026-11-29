@@ -43,7 +43,7 @@ impl WorkspaceConfig {
                     message: "layer name must not be empty".to_string(),
                 });
             }
-            if layer.name.len() > 64 {
+            if layer.name.chars().count() > 64 {
                 return Err(ConfigError::InvalidValue {
                     key: "MEMORY_LAYERS".to_string(),
                     message: format!("layer name '{}' exceeds 64 characters", layer.name),
@@ -108,7 +108,7 @@ impl WorkspaceConfig {
             .unwrap_or_default();
 
         for scope in &read_scopes {
-            if scope.len() > 128 {
+            if scope.chars().count() > 128 {
                 let prefix: String = scope.chars().take(32).collect();
                 return Err(ConfigError::InvalidValue {
                     key: "WORKSPACE_READ_SCOPES".to_string(),
@@ -223,6 +223,75 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn unicode_layer_names_are_accepted() {
+        for name in ["mémo", "记忆"] {
+            let json = format!(r#"[{{"name":"{name}","scope":"alice"}}]"#);
+            with_env("MEMORY_LAYERS", Some(&json), || {
+                let config = WorkspaceConfig::resolve("alice").expect("Unicode name should parse");
+                assert_eq!(config.memory_layers[0].name, name);
+            });
+        }
+    }
+
+    #[test]
+    fn layer_name_limit_counts_characters() {
+        for (length, should_pass) in [(64, true), (65, false)] {
+            let name = "记".repeat(length);
+            let json = format!(r#"[{{"name":"{name}","scope":"alice"}}]"#);
+            with_env("MEMORY_LAYERS", Some(&json), || {
+                let result = WorkspaceConfig::resolve("alice");
+                assert_eq!(
+                    result.is_ok(),
+                    should_pass,
+                    "unexpected result for {length} characters: {result:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn read_scope_validation_counts_characters_without_utf8_slicing() {
+        let _guard = lock_env();
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe { std::env::remove_var("MEMORY_LAYERS") };
+        for (length, expected) in [(100, "invalid characters"), (129, "exceeds 128 characters")] {
+            let scope = "é".repeat(length);
+            // SAFETY: the environment guard serializes access and restores the snapshot.
+            unsafe { std::env::set_var("WORKSPACE_READ_SCOPES", &scope) };
+            let error = WorkspaceConfig::resolve("alice")
+                .expect_err("non-ASCII or overlong scope should fail")
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "expected '{expected}' for {length} characters: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn channels_do_not_resolve_workspace_environment() {
+        let _guard = lock_env();
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::set_var("GATEWAY_ENABLED", "true");
+            std::env::remove_var("GATEWAY_USER_TOKENS");
+            std::env::remove_var("WORKSPACE_READ_SCOPES");
+            std::env::set_var("MEMORY_LAYERS", "not json");
+        }
+        crate::config::ChannelsConfig::resolve(&crate::settings::Settings::default(), "owner")
+            .expect("channels should leave MEMORY_LAYERS to WorkspaceConfig");
+
+        let long_scope = "a".repeat(129);
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::remove_var("MEMORY_LAYERS");
+            std::env::set_var("WORKSPACE_READ_SCOPES", &long_scope);
+        }
+        crate::config::ChannelsConfig::resolve(&crate::settings::Settings::default(), "owner")
+            .expect("channels should leave WORKSPACE_READ_SCOPES to WorkspaceConfig");
     }
 
     #[test]

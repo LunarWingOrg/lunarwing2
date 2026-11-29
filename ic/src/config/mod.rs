@@ -353,10 +353,8 @@ impl Config {
         let tunnel = TunnelConfig::resolve(settings)?;
         let channels = ChannelsConfig::resolve(settings, &owner_id)?;
 
-        // Resolve the startup workspace against the durable owner scope. The
-        // gateway may expose a distinct sender identity, but the base runtime
-        // workspace stays owner-scoped and per-user gateway workspaces are
-        // handled separately by WorkspacePool.
+        // Resolve the startup workspace against the durable owner scope.
+        // Per-user gateway workspaces are handled separately by WorkspacePool.
         let workspace = WorkspaceConfig::resolve(&owner_id)?;
 
         Ok(Self {
@@ -529,5 +527,51 @@ pub fn inject_single_var(key: &str, value: &str) {
                 .into_inner()
                 .insert(key.to_string(), value.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The lock serializes environment mutation across full async config resolution.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn build_uses_workspace_parser_for_gateway_workspace_environment() {
+        let _guard = helpers::lock_env();
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::set_var("GATEWAY_ENABLED", "true");
+            std::env::set_var("DATABASE_BACKEND", "libsql");
+            std::env::set_var("LLM_BACKEND", "openai_compatible");
+            std::env::set_var("LLM_BASE_URL", "http://127.0.0.1/v1");
+            std::env::set_var("LLM_MODEL", "test-model");
+            std::env::remove_var("LUNARWING_CLOUD_AUTH_URL");
+            std::env::remove_var("LUNARWING_CLOUD_API_KEY");
+            std::env::remove_var("GATEWAY_USER_TOKENS");
+            std::env::remove_var("LIBSQL_URL");
+            std::env::remove_var("LIBSQL_AUTH_TOKEN");
+            std::env::remove_var("WORKSPACE_READ_SCOPES");
+            std::env::set_var("MEMORY_LAYERS", r#"[{"name":"记忆","scope":"owner"}]"#);
+        }
+
+        let config = Config::build(&Settings::default())
+            .await
+            .expect("Unicode memory layers should pass full config resolution");
+        assert!(config.channels.gateway.is_some());
+        assert_eq!(config.workspace.memory_layers[0].name, "记忆");
+
+        let scope = format!("{}é{}", "a".repeat(31), "b".repeat(120));
+        // SAFETY: the environment guard serializes access and restores the snapshot.
+        unsafe {
+            std::env::remove_var("MEMORY_LAYERS");
+            std::env::set_var("WORKSPACE_READ_SCOPES", &scope);
+        }
+        let error = Config::build(&Settings::default())
+            .await
+            .expect_err("overlong scope should return an error, not panic")
+            .to_string();
+        assert!(error.contains("WORKSPACE_READ_SCOPES"), "{error}");
+        assert!(error.contains("exceeds 128 characters"), "{error}");
     }
 }

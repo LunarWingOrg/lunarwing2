@@ -2405,8 +2405,9 @@ impl Workspace {
     /// Build the system prompt, optionally excluding personal memory.
     ///
     /// When `is_group_chat` is true, MEMORY.md and the last two daily logs are
-    /// excluded, along with profile/onboarding data, to prevent leaking
-    /// personal context into group conversations.
+    /// excluded, along with profile/onboarding data and USER.md's generated
+    /// profile-sync sections, to prevent leaking personal context into group
+    /// conversations. Hand-written USER.md sections remain available.
     pub async fn system_prompt_for_context(
         &self,
         is_group_chat: bool,
@@ -2423,7 +2424,8 @@ impl Workspace {
     ) -> Result<String, WorkspaceError> {
         let mut parts = Vec::new();
 
-        // Bootstrap ritual: inject FIRST when present (first-run only).
+        // Bootstrap ritual: inject FIRST in direct/main sessions when present
+        // (first-run only). Never inject onboarding into a room turn.
         // The agent must complete the ritual and then delete this file.
         //
         // Note: BOOTSTRAP.md is in SYSTEM_PROMPT_FILES, so writes are scanned
@@ -2441,7 +2443,9 @@ impl Workspace {
         // own copy is missing — the agent would present as the wrong person.
         // Memory files (MEMORY.md, daily logs) intentionally use multi-scope
         // read() since sharing memory across scopes is a feature.
-        let bootstrap_injected = if self.is_bootstrap_completed() {
+        let bootstrap_injected = if is_group_chat {
+            false
+        } else if self.is_bootstrap_completed() {
             if self
                 .read_primary(paths::BOOTSTRAP)
                 .await
@@ -2472,17 +2476,23 @@ impl Workspace {
         ];
 
         for (path, header) in identity_files {
-            if let Ok(doc) = self.read_primary(path).await
-                && !doc.content.is_empty()
-            {
-                parts.push(format!("{}\n\n{}", header, doc.content));
+            if let Ok(doc) = self.read_primary(path).await {
+                let content = if is_group_chat && path == paths::USER {
+                    strip_profile_sections(&doc.content)
+                } else {
+                    doc.content
+                };
+                if !content.is_empty() {
+                    parts.push(format!("{}\n\n{}", header, content));
+                }
             }
         }
 
         // Tool notes: environment-specific guidance the agent or user has written.
         // TOOLS.md does not control tool availability; it is guidance only.
-        // Uses read_primary() — tool config is per-user, not inherited.
-        if let Ok(doc) = self.read_primary(paths::TOOLS).await
+        // Uses read_primary() — tool config is per-user, so direct/main sessions only.
+        if !is_group_chat
+            && let Ok(doc) = self.read_primary(paths::TOOLS).await
             && !doc.content.is_empty()
         {
             parts.push(format!("## Tool Notes\n\n{}", doc.content));
@@ -2693,6 +2703,30 @@ impl Workspace {
 
 const PROFILE_SECTION_BEGIN: &str = "<!-- BEGIN:profile-sync -->";
 const PROFILE_SECTION_END: &str = "<!-- END:profile-sync -->";
+
+/// Strip generated profile sections, failing closed on an unterminated block.
+fn strip_profile_sections(content: &str) -> String {
+    let mut remaining = content;
+    let mut result = String::with_capacity(content.len());
+    let mut found = false;
+
+    while let Some(begin) = remaining.find(PROFILE_SECTION_BEGIN) {
+        found = true;
+        result.push_str(&remaining[..begin]);
+        let after_begin = &remaining[begin + PROFILE_SECTION_BEGIN.len()..];
+        let Some(end) = after_begin.find(PROFILE_SECTION_END) else {
+            remaining = "";
+            break;
+        };
+        remaining = &after_begin[end + PROFILE_SECTION_END.len()..];
+    }
+
+    if !found {
+        return content.to_owned();
+    }
+    result.push_str(remaining);
+    result.trim().to_owned()
+}
 
 /// Wrap profile content in section delimiters.
 fn wrap_profile_section(content: &str) -> String {
@@ -3968,12 +4002,20 @@ mod runtime_index_tests {
     }
 
     #[tokio::test]
-    async fn group_chat_prompt_excludes_private_memory_and_daily_logs() {
+    async fn group_chat_prompt_excludes_private_context_and_onboarding() {
         let (workspace, _temp_dir) = create_test_workspace().await;
         workspace
             .write("AGENTS.md", "identity marker")
             .await
             .expect("write AGENTS.md");
+        workspace
+            .write("BOOTSTRAP.md", "bootstrap marker")
+            .await
+            .expect("write BOOTSTRAP.md");
+        workspace
+            .write("TOOLS.md", "tool notes marker")
+            .await
+            .expect("write TOOLS.md");
         workspace
             .write("MEMORY.md", "memory marker")
             .await
@@ -3989,6 +4031,10 @@ mod runtime_index_tests {
             .await
             .expect("direct prompt");
         assert!(direct.contains("identity marker"));
+        assert!(direct.contains("## First-Run Bootstrap"));
+        assert!(direct.contains("bootstrap marker"));
+        assert!(direct.contains("## Tool Notes"));
+        assert!(direct.contains("tool notes marker"));
         assert!(direct.contains("## Long-Term Memory"));
         assert!(direct.contains("daily marker"));
         assert!(direct.contains("## Today's Notes"));
@@ -4004,12 +4050,89 @@ mod runtime_index_tests {
                 .expect("group prompt with timezone"),
         ] {
             assert!(group.contains("identity marker"));
+            assert!(!group.contains("## First-Run Bootstrap"));
+            assert!(!group.contains("bootstrap marker"));
+            assert!(!group.contains("PROFILE ANALYSIS FRAMEWORK"));
+            assert!(!group.contains("## Tool Notes"));
+            assert!(!group.contains("tool notes marker"));
             assert!(!group.contains("## Long-Term Memory"));
             assert!(!group.contains("memory marker"));
             assert!(!group.contains("daily marker"));
             assert!(!group.contains("## Today's Notes"));
             assert!(!group.contains("## Yesterday's Notes"));
         }
+    }
+
+    #[tokio::test]
+    async fn group_chat_prompt_excludes_synced_profile_but_keeps_manual_user_context() {
+        let (workspace, _temp_dir) = create_test_workspace().await;
+        let private_name = "OwnerPrivateName";
+        let private_profession = "OwnerPrivateProfession";
+        let private_life_stage = "OwnerPrivateLifeStage";
+        let private_interest = "OwnerPrivateInterest";
+        let private_goal = "OwnerPrivateGoal";
+        let private_pain_point = "OwnerPrivatePainPoint";
+        let private_core_value = "OwnerPrivateCoreValue";
+        let manual_context = "Hand-written user context remains available.";
+
+        let mut profile = crate::profile::PsychographicProfile {
+            preferred_name: private_name.to_owned(),
+            ..Default::default()
+        };
+        profile.context.profession = Some(private_profession.to_owned());
+        profile.context.life_stage = Some(private_life_stage.to_owned());
+        profile.context.interests = vec![private_interest.to_owned()];
+        profile.assistance.goals = vec![private_goal.to_owned()];
+        profile.behavior.pain_points = vec![private_pain_point.to_owned()];
+        profile.relationship_values.primary = vec![private_core_value.to_owned()];
+        let profile_json = serde_json::to_string(&profile).expect("serialize profile");
+        workspace
+            .write(paths::PROFILE, &profile_json)
+            .await
+            .expect("write profile");
+        workspace
+            .write(paths::USER, manual_context)
+            .await
+            .expect("write manual user context");
+        assert!(
+            workspace
+                .sync_profile_documents()
+                .await
+                .expect("sync profile documents")
+        );
+
+        let synced_user = workspace
+            .read(paths::USER)
+            .await
+            .expect("read synced USER.md");
+        assert!(synced_user.content.contains(PROFILE_SECTION_BEGIN));
+        assert!(synced_user.content.contains(manual_context));
+
+        let direct = workspace
+            .system_prompt_for_context(false)
+            .await
+            .expect("direct prompt");
+        let group = workspace
+            .system_prompt_for_context(true)
+            .await
+            .expect("group prompt");
+        let private_fields = [
+            private_name,
+            private_profession,
+            private_life_stage,
+            private_interest,
+            private_goal,
+            private_pain_point,
+            private_core_value,
+        ];
+        for field in private_fields {
+            assert!(direct.contains(field), "direct prompt omitted {field}");
+            assert!(!group.contains(field), "group prompt leaked {field}");
+        }
+        assert!(direct.contains(manual_context));
+        assert!(group.contains(manual_context));
+        assert!(!group.contains(PROFILE_SECTION_BEGIN));
+        assert!(!group.contains(PROFILE_SECTION_END));
     }
 
     #[tokio::test]

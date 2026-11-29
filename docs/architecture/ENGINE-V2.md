@@ -890,9 +890,21 @@ re-injecting one stored field at a time into a known-good baseline document; it
 is `unknown` when nothing can be located, and every name it can print comes from
 the schema. Unknown variants, invalid values, and full parse errors are confined
 to DEBUG so user-authored goal text cannot leak into ordinary logs (WI#576).
-When at least one record is dropped, one boot-level WARN reports the count
-(`mission_records`) and states that the dropped missions' scheduled work will
-not run until the files are repaired (WI#930).
+When at least one record or listing is dropped, one boot-level WARN reports the
+count (`mission_records`) and states that the dropped missions' scheduled work
+will not run until the files are repaired (WI#930). The count covers unreadable
+and unparseable mission documents plus failed project/mission directory
+listings; both listing failures also emit a WARN, and the boot DEBUG line
+exposes the total as `missions_dropped` (WI#963).
+
+Generic record hydration has the same per-file and aggregate warnings for
+projects, conversations, threads, step batches, event batches, and leases. Each
+`load_map` invocation emits at most one boot-level aggregate naming its `kind`
+and `dropped_records` count (WI#964). That count includes discovered files that
+fail to read or parse. A top-level or nested directory-listing failure instead
+emits its own WARN with `directory` and a static `error_kind`, because the
+number of records hidden by a failed listing is unknowable; raw backend errors
+remain at DEBUG.
 
 The daily thread budget (`max_threads_per_day`,
 default 30 via `DEFAULT_MAX_THREADS_PER_DAY` since work item #189, 0 =
@@ -2144,15 +2156,16 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#954)
 
 The bridge reads the workspace prompt once during thread-manager initialization
 and supplies **two** variants: the direct-context composition via
 `set_identity_preamble()` and the group composition via
 `set_identity_preamble_group()`. `ThreadManager` picks per thread from the
 thread's host-stamped `ThreadConfig.shared_conversation`, so a room turn gets
-the group prompt (no `MEMORY.md`, profile or assistant directives) while a DM
-keeps the full one. A shared thread **never** falls back to the direct variant:
+the group prompt (no `MEMORY.md`, profile, assistant directives, `BOOTSTRAP.md`
+onboarding ritual, or per-user `TOOLS.md` notes) while a DM keeps the full one.
+A shared thread **never** falls back to the direct variant:
 when the group prompt is empty or cannot be loaded, the room receives no
 identity preamble and uses the generic persona instead. An empty group prompt
 alongside a non-empty direct prompt, or a group-prompt load failure, is logged

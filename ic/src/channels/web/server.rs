@@ -1455,9 +1455,6 @@ async fn chat_send_handler(
     let attachments = gateway_image_attachments(&req.images)?;
 
     let mut msg = IncomingMessage::new("gateway", &user.user_id, &req.content);
-    if state.owner_id != state.default_sender_id && user.user_id == state.owner_id {
-        msg = msg.with_sender_id(&state.default_sender_id);
-    }
     // Prefer timezone from JSON body, fall back to X-Timezone header
     let tz = req
         .timezone
@@ -1647,9 +1644,6 @@ pub(crate) async fn chat_approval_handler(
     })?;
 
     let mut msg = IncomingMessage::new("gateway", &user.user_id, content);
-    if state.owner_id != state.default_sender_id && user.user_id == state.owner_id {
-        msg = msg.with_sender_id(&state.default_sender_id);
-    }
 
     // Same metadata as a send, so the continuation is user-scoped and correlated.
     let meta = gateway_message_metadata(&user.user_id, &thread_id, msg.id, client_turn_id);
@@ -1960,9 +1954,6 @@ async fn queue_engine_auth_resume(
         credential_name: extension_name.to_string(),
         token: secrecy::SecretString::from(token.to_string()),
     });
-    if state.owner_id != state.default_sender_id && user_id == state.owner_id {
-        message = message.with_sender_id(&state.default_sender_id);
-    }
 
     let tx = {
         let tx_guard = state.msg_tx.read().await;
@@ -4941,9 +4932,6 @@ mod tests {
             port: 0,
             auth_token: Some(CHAT_TOKEN.to_string()),
             mascot_enabled: false,
-            user_id: "test-user".to_string(),
-            workspace_read_scopes: Vec::new(),
-            memory_layers: Vec::new(),
             ws_ping_interval_secs: 30,
             ws_idle_timeout_secs: 120,
         };
