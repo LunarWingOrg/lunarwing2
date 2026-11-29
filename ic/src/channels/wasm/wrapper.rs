@@ -881,6 +881,7 @@ enum WasmChannelHealthState {
 
 const CALLBACK_HEALTH_PREFIX: &str = "[health]";
 const POLL_FAILURE_HEALTH_THRESHOLD: u32 = 3;
+const POLL_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 impl WasmChannelHealthState {
     fn from_raw(value: u8) -> Self {
@@ -959,6 +960,9 @@ pub struct WasmChannel {
 
     /// If no poll tick occurs within this duration, the channel is considered stalled.
     poll_stall_threshold_ms: std::sync::atomic::AtomicU64,
+
+    /// Delay before re-probing an authentication-rejected polling endpoint.
+    poll_auth_retry_interval: Duration,
 
     /// Latest callback-level health state, shared with the polling supervisor.
     callback_health: Arc<std::sync::atomic::AtomicU8>,
@@ -1217,6 +1221,7 @@ impl WasmChannel {
             poll_task: RwLock::new(None),
             last_poll_epoch_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             poll_stall_threshold_ms: std::sync::atomic::AtomicU64::new(0),
+            poll_auth_retry_interval: POLL_AUTH_RETRY_INTERVAL,
             callback_health: Arc::new(std::sync::atomic::AtomicU8::new(
                 WasmChannelHealthState::Healthy as u8,
             )),
@@ -2837,6 +2842,7 @@ impl WasmChannel {
             consecutive_poll_failures: Arc::clone(&self.consecutive_poll_failures),
             auth_failure_logged: Arc::clone(&self.auth_failure_logged),
             credential_updates: self.credential_updates.clone(),
+            poll_auth_retry_interval: self.poll_auth_retry_interval,
         };
         let handle = tokio::spawn(supervise_polling(context, interval, shutdown_rx));
         *self.poll_task.write().await = Some(handle);
@@ -3103,6 +3109,7 @@ struct PollingContext {
     consecutive_poll_failures: Arc<std::sync::atomic::AtomicU32>,
     auth_failure_logged: Arc<std::sync::atomic::AtomicBool>,
     credential_updates: watch::Sender<u64>,
+    poll_auth_retry_interval: Duration,
 }
 
 struct EmitDispatchContext<'a> {
@@ -3276,11 +3283,12 @@ async fn supervise_polling(
                         if !context.auth_failure_logged.swap(true, std::sync::atomic::Ordering::AcqRel) {
                             tracing::warn!(
                                 channel = %context.channel_name,
-                                "weechat /api/wait: auth rejected — re-authentication needed; polling paused until credentials change"
+                                "weechat /api/wait: auth rejected — re-authentication needed; polling paused; retrying periodically or after credentials change"
                             );
                         }
                         let recovered = tokio::select! {
                             changed = WasmChannel::wait_for_auth_credential_update(&mut recovery_updates) => changed,
+                            () = tokio::time::sleep(context.poll_auth_retry_interval) => true,
                             _ = &mut shutdown => false,
                         };
                         if !recovered {
@@ -3566,12 +3574,17 @@ impl Channel for WasmChannel {
             let _ = tx.send(());
         }
 
-        // Stop polling by dropping the sender (receiver will complete)
-        let _ = self.poll_shutdown_tx.write().await.take();
+        // Signal the supervisor, then wait for its shutdown branch to abort and
+        // await the inner loop so no polling task survives this call.
+        let poll_shutdown_tx = self.poll_shutdown_tx.write().await.take();
+        let supervised = poll_shutdown_tx.is_some();
+        drop(poll_shutdown_tx);
 
-        // Abort the poll supervision task
         if let Some(handle) = self.poll_task.write().await.take() {
-            handle.abort();
+            if !supervised {
+                handle.abort();
+            }
+            let _ = handle.await;
         }
 
         // Clear the message sender
@@ -4524,6 +4537,41 @@ mod tests {
         }
     }
 
+    async fn create_weechat_auth_test_channel(
+        adapter_url: &str,
+    ) -> (
+        WasmChannel,
+        Arc<dyn crate::secrets::SecretsStore + Send + Sync>,
+    ) {
+        use crate::secrets::{CreateSecretParams, SecretsStore};
+
+        let secrets_store: Arc<dyn SecretsStore + Send + Sync> =
+            Arc::new(crate::testing::credentials::test_secrets_store());
+        secrets_store
+            .create(
+                "default",
+                CreateSecretParams::new("weechat_relay_password", "old"),
+            )
+            .await
+            .expect("old WeeChat relay secret should be stored");
+        let config = serde_json::json!({
+            "display_name": "WeeChat",
+            "relay_url": adapter_url,
+            "relay_password": "old",
+            "connection_mode": "websocket",
+            "ws_adapter_url": adapter_url,
+            "dm_policy": "open",
+            "group_policy": "allowlist",
+            "poll_interval_seconds": 3
+        })
+        .to_string();
+        let mut channel =
+            create_real_weechat_channel_with_secrets(&config, Some(Arc::clone(&secrets_store)))
+                .await;
+        channel.capabilities.min_poll_interval_ms = 3_000;
+        (channel, secrets_store)
+    }
+
     #[derive(Debug, Clone)]
     struct RecordedWeechatInput {
         authorization: Option<String>,
@@ -4617,7 +4665,9 @@ mod tests {
         }
     }
 
-    async fn start_mock_weechat_auth_adapter() -> (
+    async fn start_mock_weechat_auth_adapter(
+        rejected_wait_requests: usize,
+    ) -> (
         String,
         Arc<Mutex<Vec<Option<String>>>>,
         tokio::task::JoinHandle<()>,
@@ -4651,11 +4701,16 @@ mod tests {
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|value| value.to_str().ok())
                             .map(ToOwned::to_owned);
-                        requests
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .push(authorization.clone());
-                        if authorization.as_deref() == Some("Basic cGxhaW46b2xk") {
+                        let request_count = {
+                            let mut requests = requests
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            requests.push(authorization.clone());
+                            requests.len()
+                        };
+                        if authorization.as_deref() == Some("Basic cGxhaW46b2xk")
+                            && request_count <= rejected_wait_requests
+                        {
                             StatusCode::UNAUTHORIZED.into_response()
                         } else {
                             Json(serde_json::json!({"cursor": 1, "events": []})).into_response()
@@ -4909,35 +4964,14 @@ mod tests {
 
     #[tokio::test]
     async fn weechat_wait_auth_failure_pauses_polling_until_secret_refresh() {
-        use crate::secrets::{CreateSecretParams, SecretsStore};
+        use crate::secrets::CreateSecretParams;
 
         require_weechat_wasm!();
         let _env_lock = crate::channels::wasm::WEECHAT_MANAGED_ENV_LOCK.lock().await;
         let _relay_password_guard = RelayPasswordEnvGuard::without_managed_password();
-        let (adapter_url, requests, adapter_task) = start_mock_weechat_auth_adapter().await;
-        let secrets_store = Arc::new(crate::testing::credentials::test_secrets_store());
-        secrets_store
-            .create(
-                "default",
-                CreateSecretParams::new("weechat_relay_password", "old"),
-            )
-            .await
-            .expect("old WeeChat relay secret should be stored");
-        let secrets_store_trait: Arc<dyn SecretsStore + Send + Sync> = secrets_store.clone();
-        let config = serde_json::json!({
-            "display_name": "WeeChat",
-            "relay_url": adapter_url,
-            "relay_password": "old",
-            "connection_mode": "websocket",
-            "ws_adapter_url": adapter_url,
-            "dm_policy": "open",
-            "group_policy": "allowlist",
-            "poll_interval_seconds": 3
-        })
-        .to_string();
-        let mut channel =
-            create_real_weechat_channel_with_secrets(&config, Some(secrets_store_trait)).await;
-        channel.capabilities.min_poll_interval_ms = 3_000;
+        let (adapter_url, requests, adapter_task) =
+            start_mock_weechat_auth_adapter(usize::MAX).await;
+        let (channel, secrets_store) = create_weechat_auth_test_channel(&adapter_url).await;
 
         let _stream = channel.start().await.expect("WeeChat channel should start");
         wait_for_weechat_wait_requests(&requests, 1).await;
@@ -5006,6 +5040,80 @@ mod tests {
             .shutdown()
             .await
             .expect("WeeChat channel should stop");
+        adapter_task.abort();
+    }
+
+    #[tokio::test]
+    async fn weechat_wait_transient_auth_failure_recovers_without_secret_refresh() {
+        require_weechat_wasm!();
+        let _env_lock = crate::channels::wasm::WEECHAT_MANAGED_ENV_LOCK.lock().await;
+        let _relay_password_guard = RelayPasswordEnvGuard::without_managed_password();
+        let (adapter_url, requests, adapter_task) = start_mock_weechat_auth_adapter(2).await;
+        let (mut channel, _secrets_store) = create_weechat_auth_test_channel(&adapter_url).await;
+        channel.poll_auth_retry_interval = Duration::from_millis(100);
+
+        let _stream = channel.start().await.expect("WeeChat channel should start");
+        wait_for_weechat_wait_requests(&requests, 3).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if channel.health_check().await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("transient HTTP 401 responses should recover without a credential update");
+
+        let recorded = requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![
+                Some("Basic cGxhaW46b2xk".to_string()),
+                Some("Basic cGxhaW46b2xk".to_string()),
+                Some("Basic cGxhaW46b2xk".to_string()),
+            ],
+            "every retry must use the unchanged credential"
+        );
+
+        channel
+            .shutdown()
+            .await
+            .expect("WeeChat channel should stop");
+        adapter_task.abort();
+    }
+
+    #[tokio::test]
+    async fn weechat_shutdown_stops_inner_polling_task() {
+        require_weechat_wasm!();
+        let _env_lock = crate::channels::wasm::WEECHAT_MANAGED_ENV_LOCK.lock().await;
+        let _relay_password_guard = RelayPasswordEnvGuard::without_managed_password();
+        let (adapter_url, requests, adapter_task) = start_mock_weechat_auth_adapter(0).await;
+        let (channel, _secrets_store) = create_weechat_auth_test_channel(&adapter_url).await;
+
+        let _stream = channel.start().await.expect("WeeChat channel should start");
+        wait_for_weechat_wait_requests(&requests, 1).await;
+        tokio::time::timeout(Duration::from_secs(5), channel.shutdown())
+            .await
+            .expect("shutdown should await the polling supervisor")
+            .expect("WeeChat channel should stop");
+        let stopped_request_count = requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+
+        tokio::time::sleep(Duration::from_millis(3_200)).await;
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            stopped_request_count,
+            "no poll tick may run after shutdown returns"
+        );
         adapter_task.abort();
     }
 
