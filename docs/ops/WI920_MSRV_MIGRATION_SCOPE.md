@@ -25,13 +25,19 @@ ended. 50.0.3 and 51.0.0 both require 1.97.0. By the
 on 36.0.23 until the 48 LTS migration is ready rather than stepping through
 unsupported releases.
 
+**Landed (WI#936, 2026-11-29):** `wasmtime` and `wasmtime-wasi` are 48.0.10 in
+both lock roots, the cache patch is rebased to 48.0.10 with its `zstd = "0.14.3"`
+requirement, `ic/deny.toml` bans `>=48.0.0, <48.0.10` for both crates, and
+`WasmtimeSecurityFloorTests` asserts the new floors. Everything below was the
+pre-migration gate list and now describes the checks that were run for it.
+
 - **Cache gate:** Move the two runtime crates together and rebase the
   [local cache patch](../../ic/patches/wasmtime-internal-cache/LUNARWING-PATCH.md)
   in the same review. Wasmtime 48.0.10 requires `wasmtime-internal-cache`
   **`=48.0.10`**, and the [upstream cache](https://index.crates.io/wa/sm/wasmtime-internal-cache)
   still requests `zstd ^0.13.0` on 48 LTS. Keep the local `zstd = "0.14.3"`
   requirement. Both `ic/Cargo.lock` and `ic/bridges/xmpp-bridge/Cargo.lock`
-  currently select the source-less (path) cache at 36.0.23 with `zstd` 0.14.5
+  select the source-less (path) cache at 48.0.10 with `zstd` 0.14.5
   and `zstd-safe` 8.4.0. At the new pin, verify the same path-source invariant
   and the cache's own `zstd` edge in **both** graphs; a stale patch version
   can silently select the registry crate. Run `WasmtimeSecurityFloorTests`
