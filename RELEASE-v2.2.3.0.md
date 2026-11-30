@@ -179,6 +179,24 @@
   images are stashed only for effects that actually carry an image: a
   text-only effect call no longer stores owner-screen bytes, so a shared room
   turn cannot accumulate images the result said were omitted.
+- **The channel runtime's guest timeout actually fires (WI#903).** A WASM
+  channel engine enables epoch interruption with a coarse epoch deadline, but
+  no ticker advanced the epoch, so a runaway guest's `epoch_deadline_trap`
+  backstop was dead and the timeout fell through to the callback deadline
+  while a blocking thread stayed occupied. `ic/src/channels/wasm/runtime.rs`
+  now spawns a `wasm-channel-epoch-ticker` thread that increments the engine's
+  epoch on a fixed interval and exits when the last engine handle is dropped;
+  a failure to spawn it is a configuration error, not a silent degrade. The
+  tool runtime already had an equivalent ticker.
+- **WeeChat polling recovers from a transient `401` (WI#945).** A rejected
+  `/api/wait` used to park the channel on
+  `wait_for_auth_credential_update` with no timer, so one bad credential
+  reading flapped the tenant until an operator touched it. The supervisor now
+  sets the `PollAuthFailed` health state, logs
+  `weechat /api/wait: auth rejected — re-authentication needed; polling
+  paused; retrying periodically or after credentials change` once, and waits
+  on either a credential update or a five-minute retry timer before it
+  respawns the loop. A credential fix still recovers immediately.
 - **The OCR sidecar sends and caches the same bytes (WI#959, WI#972).** The
   image is decoded, trimmed and normalized once; the normalized bytes are
   both the vision-backend input and the cache key. A degraded, OCR-only
@@ -244,6 +262,14 @@
   <worker>` prints the status and the container-log hint; a missing image and
   a failed bridge are failures in the exit code, not soft skips (WI#796,
   WI#882).
+- **Tenant export and import carry the OpenCode 2 route (WI#861).**
+  `import-tenant.sh` accepts `--with-opencode2`, `--opencode2-model` and
+  `--opencode2-base-url`, and `OPENCODE2_MODEL`/`OPENCODE2_BASE_URL` are
+  accepted manifest keys. Legacy `LUNARDEPTH_*` and the worker-route keys in a
+  bundle are ignored on merge, because worker routes are supplied to
+  `add-tenant` on the destination host; the LunarDepth route itself comes from
+  `--with-lunardepth`, `--lunardepth-model`, `--lunardepth-base-url` and
+  `--lunardepth-api-key-file`.
 - **The build tree resolves git dependencies from `ic/vendor/` (WI#946).**
   `ic/.cargo/config.toml` source-replaces every crates-io and git source in
   the tracked locks with `ic/vendor/`, so `cargo check`, `cargo test` and
