@@ -443,6 +443,7 @@ impl ExecutionLoop {
                 &system_docs,
                 self.platform_info.as_ref(),
                 allow_self_modify,
+                self.thread.config.shared_conversation,
             );
 
             // Mission threads (and their rlm children via config.mission_child
