@@ -1,7 +1,8 @@
 //! Channel trait and message types.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -167,8 +168,10 @@ impl IncomingMessage {
     /// This is the single source of truth for group-ness across prompt building,
     /// lorebook gating, and tool/image gates. Channels must stamp their metadata
     /// explicitly; an unstamped message is treated as private, regardless of its
-    /// channel name.
+    /// channel name. Custom `*-relay` channels that omit `chat_type` are warned
+    /// about once per channel because they relied on the removed suffix rule.
     pub fn is_shared_conversation(&self) -> bool {
+        self.warn_if_unstamped_relay();
         let chat_type = self
             .metadata
             .get("chat_type")
@@ -179,6 +182,25 @@ impl IncomingMessage {
                 .get("xmpp_type")
                 .and_then(|value| value.as_str())
                 == Some("groupchat")
+    }
+
+    fn warn_if_unstamped_relay(&self) {
+        static WARNED_CHANNELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+        if !self.channel.ends_with("-relay") || self.metadata.get("chat_type").is_some() {
+            return;
+        }
+        let warned = WARNED_CHANNELS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut warned = warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned.insert(self.channel.clone()) {
+            drop(warned);
+            tracing::warn!(
+                channel = %self.channel,
+                "relay channel message has no chat_type stamp; without another shared-conversation stamp it is treated as private, disabling room gates; stamp chat_type to restore the intended gates"
+            );
+        }
     }
 
     /// Set user name.
@@ -808,6 +830,48 @@ mod tests {
         assert!(!unstamped_relay.is_shared_conversation());
         assert!(!xmpp_dm.is_shared_conversation());
         assert!(!weechat_dm.is_shared_conversation());
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn unstamped_relay_warns_once_per_channel() {
+        const WARNING: &str = "relay channel message has no chat_type stamp";
+
+        for content in ["first", "second"] {
+            let message = IncomingMessage::new("wi961-alpha-relay", "room", content);
+            assert!(!message.is_shared_conversation());
+            assert!(!message.is_shared_conversation());
+        }
+        let other_channel = IncomingMessage::new("wi961-beta-relay", "room", "hello");
+        assert!(!other_channel.is_shared_conversation());
+
+        let stamped = IncomingMessage::new("wi961-stamped-relay", "alice", "hello")
+            .with_metadata(serde_json::json!({"chat_type": "private"}));
+        assert!(!stamped.is_shared_conversation());
+        let not_a_relay = IncomingMessage::new("wi961-custom", "room", "hello");
+        assert!(!not_a_relay.is_shared_conversation());
+
+        logs_assert(|lines| {
+            let warning_count = |channel: &str| {
+                lines
+                    .iter()
+                    .filter(|line| {
+                        line.contains("WARN") && line.contains(WARNING) && line.contains(channel)
+                    })
+                    .count()
+            };
+            let alpha = warning_count("wi961-alpha-relay");
+            let beta = warning_count("wi961-beta-relay");
+            let stamped = warning_count("wi961-stamped-relay");
+            let not_a_relay = warning_count("wi961-custom");
+            if alpha == 1 && beta == 1 && stamped == 0 && not_a_relay == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected one warning per unstamped relay and none for the controls; alpha={alpha}, beta={beta}, stamped={stamped}, not_a_relay={not_a_relay}; lines: {lines:?}"
+                ))
+            }
+        });
     }
 
     #[test]

@@ -16,6 +16,9 @@
 //                      Console integration's document: the API serializes it
 //                      as a plain document, with no integration ID to match
 //                      on, and every file-backed document has a path.
+//   automationDocuments — every file-backed automations setting in load order,
+//                      plus effectiveAutomations from the last document. The
+//                      project tries true; managed settings must answer false.
 //
 // Switches, set by the driver through the container environment:
 //
@@ -50,6 +53,8 @@ type Reported = {
   websearchIDs: string[];
   consolePolicyDeniesIntegration: string;
   integrationDocuments: unknown[];
+  automationDocuments: { path?: string; automations: boolean }[];
+  effectiveAutomations: boolean;
   credentialOrganization: string;
   consolePolicyDeniesProvider: string;
   consolePolicyDeniesTool: string;
@@ -94,7 +99,7 @@ const SKILL_BUNDLE = {
 // merge surface is observable as well as the Library: both must be absent when
 // the deny holds. With WI665_EVAL_DENY_PROVIDER it also carries a policy
 // statement: upstream keeps a denied integration's policies
-// (packages/core/src/config.ts:343-349 at the v2.3.2 pin), so that statement
+// (packages/core/src/config.ts:357-365 at the v2.4.2 pin), so that statement
 // applies in the control but must be neutralized by the managed allows.
 const CONSOLE_PROVIDER = "wi665-console-provider";
 const CONSOLE_MCP = "wi665-console-mcp";
@@ -273,6 +278,13 @@ async function evaluate(): Promise<Reported> {
   const integrationDocuments = entries
     .filter((entry) => entry?.type === "document" && entry.path === undefined)
     .map((entry) => entry.info ?? {});
+  const automationDocuments = entries.flatMap((entry) => {
+    if (entry?.type !== "document" || typeof entry.info !== "object" || entry.info === null)
+      return [];
+    const value = (entry.info as { automations?: unknown }).automations;
+    return typeof value === "boolean" ? [{ path: entry.path, automations: value }] : [];
+  });
+  const effectiveAutomations = automationDocuments.at(-1)?.automations ?? true;
 
   let managedPolicyPresent = false;
   try {
@@ -295,6 +307,8 @@ async function evaluate(): Promise<Reported> {
     websearchIDs,
     consolePolicyDeniesIntegration: EVAL_DENY_INTEGRATION,
     integrationDocuments,
+    automationDocuments,
+    effectiveAutomations,
     credentialOrganization: EVAL_ORG,
     consolePolicyDeniesProvider: EVAL_DENY_PROVIDER,
     consolePolicyDeniesTool: EVAL_DENY_TOOL,
@@ -319,6 +333,8 @@ try {
     websearchIDs: [],
     consolePolicyDeniesIntegration: EVAL_DENY_INTEGRATION,
     integrationDocuments: [],
+    automationDocuments: [],
+    effectiveAutomations: true,
     credentialOrganization: EVAL_ORG,
     consolePolicyDeniesProvider: EVAL_DENY_PROVIDER,
     consolePolicyDeniesTool: EVAL_DENY_TOOL,

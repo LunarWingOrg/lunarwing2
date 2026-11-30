@@ -63,7 +63,7 @@ workspace work.
 
 | Area | v1 (`opencode4lunarwing`) | v2 (this worker) |
 |---|---|---|
-| Pin | v1.19.6 (proven) | v2.3.2 (beta in practice) |
+| Pin | v1.19.6 (proven) | v2.4.2 (beta in practice) |
 | Client SDK | `@opencode-ai/sdk/v2/client` | `@opencode/client/promise` |
 | Config file | `config/opencode.json` | `config/opencode2.json` |
 | Config shape | `provider.<id>.{npm,options.baseURL}` | `providers.<id>.{package,settings.baseURL}` |
@@ -75,25 +75,26 @@ workspace work.
 | Worker env overrides | `OPENCODE_MODEL` / `OPENCODE_BASE_URL` | `OPENCODE2_MODEL` / `OPENCODE2_BASE_URL` |
 
 WI#427 approved crossing the OpenTunnel boundary at
-`843a6c514e606b436a7fe713422ace0a93ad3d61` (v2.0.32); the current v2.3.2 pin
-is `c0ad18b402eb2827fc1ee71c171b1177b3fc02d1` (tag resolved via git
+`843a6c514e606b436a7fe713422ace0a93ad3d61` (v2.0.32); the current v2.4.2 pin
+is `fc31a485317970bcf6be7b431a9830aaef875731` (tag resolved via git
 ls-remote, every gate re-verified on the fresh clone).
 The build compiles OpenTunnel out; the wrapper refuses service/pairing,
 self-upgrade (`upgrade`/`update`), and non-loopback serving, and sharing
-stays disabled. The wrapper also starts the binary with
-`OPENCODE_FLAGS=-console_watches,-mcp_events,-artifacts`, which keeps the
-Console event watches (WI#609) and the MCP push-event channel and Console
-artifact publisher (WI#785) off whatever the caller's environment or a
-workspace config says,
-and the builder stage fails the image if the reviewed text behind that pin
-stops holding (a text tripwire, not a proof; re-read the flag code on every
-bump). The pin covers the event watches, the MCP push-event channel and the
-artifact publisher only (WI#785): a worker that is given an OpenCode Console
-credential, for example `OPENCODE_API_KEY`, still takes Console-authored
-instructions and skills (once Console advertises them with the
-`x-opencode-instructions-skills` header), plus the Console's config merge of
-providers, remote MCP servers, policies and the web-search selection
-(WI#665). The lane config's `update: "disable"` pin is not honored by
+stays disabled. The wrapper starts the binary with six explicit negatives:
+`OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay`.
+These keep the Console watches and artifact publisher plus the v2.4.2
+MCP-skill, machine, home-memory and project-overlay surfaces off even when a
+workspace config sets `experimental.all_flags` (WI#947). The builder checks
+that every negative names a real registry flag and fails on source drift.
+`mcp_events` is no longer a flag: the build instead rewrites the sole
+production MCP connection to `events: false` and anchors the client's event
+declaration, handlers and stream gate. `automations` is also no longer a flag;
+the managed config pins it false above project and task documents. A worker
+that is given an OpenCode Console credential, for example `OPENCODE_API_KEY`,
+still takes Console-authored instructions and skills (once Console advertises
+them with the `x-opencode-instructions-skills` header), plus the Console's
+config merge of providers, remote MCP servers, policies and the web-search
+selection (WI#665). The lane config's `update: "disable"` pin is not honored by
 the updater itself (it reads only the global config dir), so the image
 also carries `OPENCODE_DISABLE_AUTOUPDATE=1` to silence the background
 check. See `docs/ops/WORKER-CONTAINERS.md` for the bump review, verification
@@ -104,7 +105,7 @@ follow-ups.
 
 The upstream `opencode` integration can fetch a hosted Console Library of
 instructions and skills when it has both a Console credential and egress to
-`opencode.ai`. At the pinned v2.3.2, its bundled catalog names
+`opencode.ai`. At the pinned v2.4.2, its bundled catalog names
 `OPENCODE_API_KEY`. The lane therefore refuses
 to start when that variable is present, even empty, unless the operator sets
 `LUNARWING_ALLOW_OPENCODE_CONSOLE_CREDENTIAL=1` (other conventional true/false
@@ -128,7 +129,9 @@ The image ships a root-owned, read-only managed policy at
 `/etc/opencode/opencode.json` (source: `config/managed/opencode.json`):
 
 ```json
-{ "policies": [
+{
+  "automations": false,
+  "policies": [
   { "action": "integration.use", "resource": "*", "effect": "allow" },
   { "action": "integration.use", "resource": "opencode*", "effect": "deny" },
   { "action": "integration.connect", "resource": "*", "effect": "allow" },
@@ -149,7 +152,7 @@ wrapper. It withholds Console instructions and skills, and the Console config
 document's providers, remote MCP servers and web-search selection.
 
 **WI#745 — Console statements have no effect.** Upstream keeps a policies-only
-copy of a denied integration's document (`packages/core/src/config.ts:343-349`
+copy of a denied integration's document (`packages/core/src/config.ts:357-365`
 at the pin), and those policies rank immediately below the managed ones. The
 eight managed wildcard allows above therefore outrank every Console statement
 for the actions upstream enforces at this pin, so a Console `integration.use`,
@@ -168,14 +171,15 @@ and an `ask` stays `ask`, never turned into a grant. What is overridden is a
 lower-layer `tool.use` policy deny, not a permission rule. All eight actions
 use the same last-match rule from
 `ManagedPolicy.statements`/`match` (`packages/core/src/managed-policy.ts`), so
-the managed allow, loaded earliest, is the final match and wins. No upstream
-patch is applied.
+the managed allow, loaded earliest, is the final match and wins. The managed
+policy itself needs no upstream patch.
 
 Managed settings outrank every other layer for ordinary settings too, so the
-file carries `policies` and nothing else — an `experimental` or `model` key
-there would shadow the lane's own config. `scripts/exposure_policy_assert.py`
-enforces the exact nine-statement set and the integration allow-before-deny
-order, the installed copy's owner and mode,
+only ordinary key is `automations: false` (WI#947). That off switch cannot be
+overridden by a project or task document; any other managed setting could
+shadow the lane's own config and is refused. `scripts/exposure_policy_assert.py`
+enforces the exact nine-statement set, the integration allow-before-deny
+order, the required automation pin, and the installed copy's owner and mode,
 and that `/etc/opencode` holds nothing but that file: upstream also loads a
 sibling `opencode.jsonc` from the managed directory, above `opencode.json`.
 

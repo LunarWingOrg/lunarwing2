@@ -446,23 +446,27 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   tenant's private scope, preserving the canonical metadata (status,
   confidence, studied timestamp, source commit, tags, staleness thresholds).
   The daemon atomically publishes `knowledge_seed_state.json` under the base
-  directory after the pass, recording seeded/skipped/failed counts. Only a
-  valid completion marker suppresses bootstrap on later startups; complete
-  markers from before schema versioning still count. Without a valid marker,
-  the next enabled startup retries the import and skips already-imported notes.
-  Per-note operational failures and deterministic source rejections are logged
-  and recorded without blocking the marker, so unimportable upstream notes
-  cannot turn the one-shot seed into a per-boot rescan. The env flag is written
-  only on the add-tenant path — never
+  directory after a pass without operational per-note failures, recording
+  seeded/skipped/failed counts. Only a valid completion marker suppresses
+  bootstrap on later startups; complete markers from before schema versioning
+  still count. Without a valid marker, the next enabled startup retries the
+  import and skips already-imported notes. Deterministic source rejections are
+  logged and recorded without blocking the marker, so unimportable upstream
+  notes cannot turn the one-shot seed into a per-boot rescan. Operational
+  failures hold back the marker so the next startup retries them instead of
+  permanently stranding those notes. The env flag is written only on the
+  add-tenant path — never
   by `configure-study-mcp` or `upgrade-tenant` — so existing tenants upgraded
   to a seed-capable binary are never seeded.
-- **Normalized path collisions (WI#942)** — bootstrap and additive refresh sort
-  eligible source paths before import. If slug normalization gives multiple
-  sources the same workspace path, the first source path wins. Every additional
-  source emits a warning naming the target, kept source, and discarded source,
-  and increments `notes_collided`. `notes_found` still includes every eligible
-  source file; colliding losers increment neither `notes_skipped_existing` nor
-  `notes_failed`.
+- **Source-name normalization and path collisions (WI#942, WI#944)** — bootstrap
+  and additive refresh lowercase source names, map `_` and `.` to `-`, and
+  collapse repeated dashes. The dot mapping recovers legacy names such as
+  `main.rs.md` as `main-rs.md`. Eligible source paths are sorted before import;
+  if normalization gives multiple sources the same workspace path, the first
+  source path wins. Every additional source emits a warning naming the target,
+  kept source, and discarded source, and increments `notes_collided`.
+  `notes_found` still includes every eligible source file; colliding losers
+  increment neither `notes_skipped_existing` nor `notes_failed`.
 
 ### Additive refresh (Phase 4)
 

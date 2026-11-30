@@ -15,12 +15,12 @@
 //!   add-tenant path; existing tenants upgraded to a seed-capable binary
 //!   never carry it and are never seeded.
 //! - **Runs once.** A valid JSON state file records a completed pass and
-//!   suppresses bootstrap on later startups. Operational failures and invalid
-//!   source notes are logged and recorded without blocking the marker, which
-//!   is published atomically after the pass. If no valid marker is present,
-//!   the next enabled startup retries the import. An operator can force a
-//!   re-seed by deleting the
-//!   state file.
+//!   suppresses bootstrap on later startups. The marker is published
+//!   atomically after a pass with no operational per-note failures. Invalid
+//!   source notes are logged and recorded without blocking the marker, so
+//!   unimportable notes cannot cause a per-boot rescan. Operational failures
+//!   leave no new marker, so the next enabled startup retries the import. An
+//!   operator can force a re-seed by deleting the state file.
 //! - **Never overwrites.** A note whose workspace path already exists is
 //!   skipped, so operator-authored notes survive even a forced re-seed. The
 //!   only writes to existing paths are repairs of a previous pass's own
@@ -180,8 +180,10 @@ enum SeedNoteError {
 /// Writes are plain workspace documents, so chunking/FTS/embedding behave
 /// exactly as for `knowledge_submit_note`. The pass is idempotent: existing
 /// notes are skipped. The state file is published once the pass has walked
-/// every discovered note, even if individual notes failed. Later startups
-/// skip the pass only when that file contains a valid completion marker.
+/// every discovered note without operational failures. A failed pass leaves
+/// no new marker, so later startups retry until one pass completes cleanly.
+/// Later startups skip the pass only when that file contains a valid
+/// completion marker.
 pub async fn run_knowledge_seed_once(
     workspace: &Workspace,
     config: &KnowledgeSeedConfig,
@@ -222,17 +224,19 @@ pub async fn run_knowledge_seed_once(
         );
         return report;
     }
+    if report.notes_failed > 0 {
+        tracing::warn!(
+            path = %state_file.display(),
+            notes_failed = report.notes_failed,
+            "knowledge seed: operational note import failures; completion marker not written; bootstrap will retry on next startup"
+        );
+        return report;
+    }
     if let Err(error) = save_state(&state_file, config, &report) {
         tracing::warn!(
             path = %state_file.display(),
             %error,
             "knowledge seed: failed to persist completion marker"
-        );
-    } else if report.notes_failed > 0 {
-        tracing::warn!(
-            "knowledge seed: {} note(s) failed (recorded in {}); seed is complete and will not rerun",
-            report.notes_failed,
-            state_file.display()
         );
     }
     report
@@ -412,12 +416,12 @@ async fn apply_parsed_note(
 
 /// Enumerate importable note files, sorted for a deterministic pass order.
 ///
-/// Mirrors the lw2studymcp slug rules (lowercase, `_` → `-`, collapsed
-/// dashes). Dotfiles, non-Markdown files, symlinks, and the reserved
-/// coordination wire namespace are skipped. Invalid slugs are logged and
-/// counted as invalid source notes. When normalized sources target the same
-/// workspace path, the first source path wins and every other source is
-/// logged and counted as a collision.
+/// Extends the lw2studymcp slug rules (lowercase, `_` → `-`, collapsed
+/// dashes) with `.` → `-` for legacy dotted source names. Dotfiles,
+/// non-Markdown files, symlinks, and the reserved coordination wire namespace
+/// are skipped. Invalid slugs are logged and counted as invalid source notes.
+/// When normalized sources target the same workspace path, the first source
+/// path wins and every other source is logged and counted as a collision.
 fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
     let mut notes = Vec::new();
     let mut skipped_invalid = 0_u32;
@@ -516,14 +520,14 @@ fn deduplicate_notes(notes: Vec<NoteFile>) -> CollectedNotes {
     collected
 }
 
-/// Normalize a directory or file-stem name into a canonical slug, matching
-/// lw2studymcp `topic_slug` semantics.
+/// Normalize a directory or file-stem name into a canonical slug, extending
+/// lw2studymcp `topic_slug` semantics to recover legacy dotted source names.
 fn normalize_slug(raw: &str) -> String {
     let mut slug = String::with_capacity(raw.len());
     let mut last_dash = true; // trims leading dashes too
     for ch in raw.trim().chars() {
         let ch = match ch {
-            '_' => '-',
+            '_' | '.' => '-',
             other => other.to_ascii_lowercase(),
         };
         if ch == '-' {
@@ -877,9 +881,11 @@ mod tests {
     }
 
     #[test]
-    fn normalize_slug_matches_lw2studymcp_rules() {
+    fn normalize_slug_matches_canonical_rules_and_recovers_dotted_names() {
         assert_eq!(normalize_slug("My_Topic__Name"), "my-topic-name");
         assert_eq!(normalize_slug("--lead_trail--"), "lead-trail");
+        assert_eq!(normalize_slug("main.rs"), "main-rs");
+        assert_eq!(normalize_slug("profile..rs"), "profile-rs");
         assert_eq!(normalize_slug("plain"), "plain");
     }
 
@@ -895,6 +901,7 @@ mod tests {
         write("rarity", "real-note.md");
         write("rarity", "UPPER_Slug.md");
         write("rarity", "main.rs.md");
+        write("rarity", "invalid!.md");
         write("coord-rarity-deadbeef", "wire-note.md");
         write(".hidden-agent", "hidden.md");
         write("rarity", "not-a-note.txt");
@@ -921,7 +928,10 @@ mod tests {
             .map(|note| format!("{}/{}", note.agent, note.topic))
             .collect();
         paths.sort();
-        assert_eq!(paths, vec!["rarity/real-note", "rarity/upper-slug"]);
+        assert_eq!(
+            paths,
+            vec!["rarity/main-rs", "rarity/real-note", "rarity/upper-slug"]
+        );
     }
 
     #[test]
@@ -1104,6 +1114,121 @@ mod tests {
                     .expect("completion marker");
                 assert_eq!(state.notes_seeded, 1, "{topic}");
             }
+        }
+
+        #[tokio::test]
+        async fn operational_failure_retries_before_publishing_completion_marker() {
+            let db = crate::testing::FaultInjectingTestDb::new().await;
+            let workspace = Workspace::new_with_db("alice", db.database());
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            write_note(
+                &notes_dir,
+                "rarity",
+                "healthy.md",
+                "# Healthy\n\nfirst pass\n",
+            );
+            write_note(
+                &notes_dir,
+                "rarity",
+                "transient.md",
+                "# Transient\n\nretry succeeded\n",
+            );
+            let config = KnowledgeSeedConfig {
+                enabled: true,
+                source_home: fixture.path().to_path_buf(),
+                state_dir: fixture.path().join("state"),
+            };
+            let state_file = config.state_dir.join(SEED_STATE_FILE);
+            db.execute_batch(
+                "CREATE TRIGGER reject_seed_write BEFORE INSERT ON memory_documents
+                 WHEN NEW.path = 'study-notes/rarity/transient.md'
+                 BEGIN SELECT RAISE(ABORT, 'injected seed write failure'); END;",
+            )
+            .await;
+
+            let first = run_knowledge_seed_once(&workspace, &config).await;
+            assert_eq!(first.notes_found, 2);
+            assert_eq!(first.notes_seeded, 1);
+            assert_eq!(first.notes_failed, 1);
+            assert!(!state_file.exists());
+            assert!(
+                workspace
+                    .read_primary("study-notes/rarity/transient.md")
+                    .await
+                    .is_err()
+            );
+
+            db.execute_batch("DROP TRIGGER reject_seed_write;").await;
+            let second = run_knowledge_seed_once(&workspace, &config).await;
+            assert_eq!(second.notes_seeded, 1);
+            assert_eq!(second.notes_skipped_existing, 1);
+            assert_eq!(second.notes_failed, 0);
+            let state = load_state(&state_file)
+                .expect("valid marker")
+                .expect("clean pass publishes marker");
+            assert_eq!(state.notes_failed, 0);
+            let recovered = workspace
+                .read_primary("study-notes/rarity/transient.md")
+                .await
+                .expect("failed note was retried");
+            assert!(recovered.content.contains("retry succeeded"));
+
+            write_note(
+                &notes_dir,
+                "rarity",
+                "late.md",
+                "# Late\n\nmust not import\n",
+            );
+            let third = run_knowledge_seed_once(&workspace, &config).await;
+            assert!(third.skipped);
+            assert!(
+                workspace
+                    .read_primary("study-notes/rarity/late.md")
+                    .await
+                    .is_err()
+            );
+        }
+
+        #[tokio::test]
+        async fn invalid_source_notes_do_not_block_completion_marker() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Workspace::new_with_db("alice", db);
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            write_note(&notes_dir, "rarity", "valid.md", "# Valid\n\nvalid body\n");
+            write_note(&notes_dir, "rarity", "invalid.md", "# Heading only\n");
+            let config = KnowledgeSeedConfig {
+                enabled: true,
+                source_home: fixture.path().to_path_buf(),
+                state_dir: fixture.path().join("state"),
+            };
+
+            let first = run_knowledge_seed_once(&workspace, &config).await;
+            assert_eq!(first.notes_found, 2);
+            assert_eq!(first.notes_seeded, 1);
+            assert_eq!(first.notes_skipped_invalid, 1);
+            assert_eq!(first.notes_failed, 0);
+            let state = load_state(&config.state_dir.join(SEED_STATE_FILE))
+                .expect("valid marker")
+                .expect("invalid source does not block marker");
+            assert_eq!(state.notes_skipped_invalid, 1);
+            assert_eq!(state.notes_failed, 0);
+
+            write_note(
+                &notes_dir,
+                "rarity",
+                "late.md",
+                "# Late\n\nmust not import\n",
+            );
+            let second = run_knowledge_seed_once(&workspace, &config).await;
+            assert!(second.skipped);
+            assert!(
+                workspace
+                    .read_primary("study-notes/rarity/late.md")
+                    .await
+                    .is_err()
+            );
         }
 
         #[tokio::test]
@@ -1313,6 +1438,69 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn additive_import_recovers_dotted_topics_and_reports_collisions() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Workspace::new_with_db("alice", db);
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            let agents = [
+                "aj-codebase-study",
+                "applejack",
+                "rares-codebase-study",
+                "rarity",
+                "sb-codebase-study",
+                "sweetiebot",
+            ];
+            for agent in agents {
+                for file in ["main.rs.md", "profile.rs.md"] {
+                    write_note(
+                        &notes_dir,
+                        agent,
+                        file,
+                        &format!("# Dotted source\n\nlegacy dotted source: {agent}/{file}\n"),
+                    );
+                }
+            }
+            write_note(
+                &notes_dir,
+                "sweetiebot",
+                "main-rs.md",
+                "# Replacement\n\ncanonical replacement\n",
+            );
+
+            let report = run_additive_knowledge_import(
+                &workspace,
+                fixture.path(),
+                KnowledgeImportLimits::unlimited(),
+            )
+            .await;
+
+            assert_eq!(report.notes_found, 13);
+            assert_eq!(report.notes_seeded, 12);
+            assert_eq!(report.notes_skipped_invalid, 0);
+            assert_eq!(report.notes_failed, 0);
+            assert_eq!(report.notes_collided, 1);
+            for agent in agents {
+                for topic in ["main-rs", "profile-rs"] {
+                    let document = workspace
+                        .read_primary(&note_path(agent, topic))
+                        .await
+                        .expect("dotted source has a canonical workspace path");
+                    let meta = KnowledgeNoteMeta::from_metadata_json(&document.metadata)
+                        .expect("imported metadata");
+                    assert_eq!(meta.agent, agent);
+                    assert_eq!(meta.topic, topic);
+                }
+            }
+            let replacement = workspace
+                .read_primary(&note_path("sweetiebot", "main-rs"))
+                .await
+                .expect("collision winner");
+            assert!(replacement.content.contains("canonical replacement"));
+            assert!(!replacement.content.contains("legacy dotted source"));
+        }
+
+        #[tokio::test]
         async fn additive_import_skips_invalid_sources_without_failing_valid_notes() {
             let (db, _db_dir) = crate::testing::test_db().await;
             let workspace = Workspace::new_with_db("alice", db);
@@ -1336,7 +1524,7 @@ mod tests {
             write_note(
                 &notes_dir,
                 "rarity",
-                "main.rs.md",
+                "invalid!.md",
                 "# Invalid topic\n\nbody\n",
             );
             std::fs::write(notes_dir.join("rarity/not-utf8.md"), b"# Invalid\n\n\xff")

@@ -80,12 +80,14 @@ impl RetrievalEngine {
     /// Mission planning/maintenance can inspect internal docs and fall back to
     /// type priority + recency when the goal's vocabulary has no overlap.
     /// This policy is selected by the host, never by conversational model input.
+    /// `scope` still gates personal docs for mission children derived from rooms.
     pub(crate) async fn retrieve_mission_context(
         &self,
         project_id: ProjectId,
         user_id: &str,
         query: &str,
         max_docs: usize,
+        scope: ConversationScope,
     ) -> Result<Vec<MemoryDoc>, EngineError> {
         self.retrieve_for(
             project_id,
@@ -93,9 +95,7 @@ impl RetrievalEngine {
             query,
             max_docs,
             RetrievalPurpose::Mission,
-            // Mission threads run on their own private surface; they are never
-            // a shared conversation, so room scoping does not apply.
-            ConversationScope::Direct,
+            scope,
         )
         .await
     }
@@ -495,7 +495,13 @@ mod tests {
 
         // Vocabulary completely disjoint from every stored doc.
         let docs = engine
-            .retrieve_mission_context(project, "test-user", "quantum flute repair", 5)
+            .retrieve_mission_context(
+                project,
+                "test-user",
+                "quantum flute repair",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
 
@@ -527,7 +533,13 @@ mod tests {
         let engine = RetrievalEngine::new(store);
 
         let docs = engine
-            .retrieve_mission_context(project, "test-user", "unrelated vocabulary here", 5)
+            .retrieve_mission_context(
+                project,
+                "test-user",
+                "unrelated vocabulary here",
+                5,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
 
@@ -686,7 +698,13 @@ mod tests {
         assert!(docs.iter().any(|doc| doc.user_id == "test-user"));
 
         let mission_docs = engine
-            .retrieve_mission_context(project, "test-user", "repair", 50)
+            .retrieve_mission_context(
+                project,
+                "test-user",
+                "repair",
+                50,
+                ConversationScope::Direct,
+            )
             .await
             .unwrap();
         assert_eq!(mission_docs.len(), 18);

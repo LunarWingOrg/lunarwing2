@@ -2219,7 +2219,13 @@ async fn handle_retrieve_docs(
             || thread.config.mission_child
         {
             retrieval
-                .retrieve_mission_context(thread.project_id, &thread.user_id, &goal, max_docs)
+                .retrieve_mission_context(
+                    thread.project_id,
+                    &thread.user_id,
+                    &goal,
+                    max_docs,
+                    scope,
+                )
                 .await
         } else {
             retrieval
@@ -3569,6 +3575,56 @@ FINAL(ok)
             };
             assert_eq!(monty_to_json(&returned).as_array().unwrap().len(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn retrieve_docs_shared_mission_child_excludes_personal_docs() {
+        let project = ProjectId::new();
+        let retrieval =
+            RetrievalEngine::new(Arc::new(crate::tests::InMemoryStore::with_docs(vec![
+                MemoryDoc::new(
+                    project,
+                    "test-user",
+                    DocType::Lesson,
+                    "repair private",
+                    "personal repair lesson",
+                ),
+                MemoryDoc::new(
+                    project,
+                    shared_owner_id(),
+                    DocType::Lesson,
+                    "repair handbook",
+                    "shared repair lesson",
+                ),
+            ])));
+        let thread = Thread::new(
+            "repair",
+            ThreadType::Research,
+            project,
+            "test-user",
+            ThreadConfig {
+                mission_child: true,
+                shared_conversation: true,
+                ..ThreadConfig::default()
+            },
+        );
+
+        let result = handle_retrieve_docs(
+            &[MontyObject::String("repair".into()), MontyObject::Int(5)],
+            &[],
+            &thread,
+            Some(&retrieval),
+        )
+        .await;
+
+        let ExtFunctionResult::Return(returned) = result else {
+            panic!("expected retrieved doc list");
+        };
+        let returned = monty_to_json(&returned);
+        let docs = returned.as_array().expect("doc array");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["title"], "repair handbook");
+        assert_eq!(docs[0]["scope"], "shared");
     }
 
     #[test]

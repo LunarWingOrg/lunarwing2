@@ -2172,11 +2172,13 @@ alongside a non-empty direct prompt, or a group-prompt load failure, is logged
 at warning level without the prompt text. Both variants use UTC daily dates.
 
 Automatic recall applies the same split: `RetrievalEngine::retrieve_context`
-takes a `ConversationScope` derived from `shared_conversation`, and a
-`Shared` scope lists shared docs only, so keyword recall cannot pull the
-owner's private memory docs into a room. This is not channel-specific — every
-Engine-V2-routed channel (`xmpp`, `darkirc`, `weechat`) gets it, whether or not
-the channel's `chat_type` stamp is correct.
+and `retrieve_mission_context` take a `ConversationScope` derived from
+`shared_conversation`, and a `Shared` scope lists shared docs only, so recall
+cannot pull the owner's private memory docs into a room. Scheduled mission
+planning is owner-private and passes `Direct`; a mission child uses its
+inherited scope, including `Shared` when its parent is a room thread. This is
+not channel-specific — every Engine-V2-routed channel (`xmpp`, `darkirc`,
+`weechat`) gets it, whether or not the channel's `chat_type` stamp is correct.
 
 The executor assembles its complete prompt only when the thread has no System
 message. On a shared thread, any stored System message whose

@@ -61,26 +61,31 @@
 # naive-use guard.
 #
 # One environment variable is forced on every start (WI#609, !2398 AAV-1;
-# WI#785 AGN-2). OPENCODE_FLAGS=-console_watches,-mcp_events,-artifacts.
-# v2.2.7 shipped Console event watches, and v2.3.2 adds two more surfaces of
-# the same kind: `mcp_events` (declare event support to MCP servers and wake a
-# session on their push events) and `artifacts` (a publisher that uploads files
-# to OpenCode Console). Each hangs on a feature flag. Upstream resolves a flag
-# from OPENCODE_FLAGS first (a comma-separated list), then from
-# `experimental.<key>` in the highest-priority config document that sets
-# `experimental`, which can be a project's own opencode.json in the
-# task-writable workspace, then from the channel default. A leading `-` turns
-# a flag off, so this value keeps all three off whatever the caller's
-# environment or a workspace file says. It replaces the inherited value
-# instead of extending it: the lane runs with no flag opt-ins, so
-# OPENCODE_FLAGS=all must not survive. An operator's own `-<key>` entries are
-# dropped with it; the wrapper owns this variable.
+# WI#785 AGN-2; WI#947). OPENCODE_FLAGS pins off Console event watches, the
+# Console artifact publisher, MCP-provided skills, machine paths, home memory
+# and per-project config overlays. The last four are new at v2.4.2: MCP skills
+# are another remote instruction channel, machine paths can act on another
+# machine's files and processes, and the memory/overlay surfaces add persistent
+# instructions and configuration. Upstream resolves a flag from OPENCODE_FLAGS
+# first (a comma-separated list), then from `experimental.<key>` or all_flags
+# in the highest-priority applicable config document, which can be a project's
+# own opencode.json in the task-writable workspace, then from the channel
+# default. A leading `-` turns a flag off, so this value keeps all six off
+# whatever the caller's environment or a workspace file says. It replaces the
+# inherited value instead of extending it: the lane runs with no flag opt-ins,
+# so OPENCODE_FLAGS=all must not survive. An operator's own `-<key>` entries
+# are dropped with it; the wrapper owns this variable.
 #
-# What this does not cover: each pin gates only its own surface — the Console
-# event watches, the MCP push-event capability with its `watch_mcp_event`
-# tool, and the artifact service that the Console artifact publisher
-# registers with (WI#785 AGN-2, re-read at v2.3.2 in WI#804) — not what a
-# worker with a Console credential also takes from the Console with all three
+# v2.4.2 removed `mcp_events` as a flag and made event negotiation
+# unconditional, so the old negative is deliberately gone. The builder now
+# compiles that negotiation to `events: false` instead. `automations` also
+# stopped being a flag; the root-owned managed config pins it false above
+# every workspace document. exposure_policy_assert.py rejects any negative
+# that is absent from the reviewed v2.4.2 registry, so a future removal fails
+# closed instead of becoming another silent no-op.
+#
+# What this does not cover: each pin gates only its own surface — not what a
+# worker with a Console credential also takes from the Console with all six
 # off — Console-authored instructions, skills, providers, remote MCP servers,
 # policies and the web-search selection (WI#665). Children the real binary
 # spawns inherit the value, except a managed service started from a
@@ -178,5 +183,5 @@ for arg in "$@"; do
 done
 [ "$want_host" = 0 ] || refuse "--hostname" "missing value — the worker's opencode server must bind loopback only"
 
-export OPENCODE_FLAGS="-console_watches,-mcp_events,-artifacts"
+export OPENCODE_FLAGS="-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay"
 exec "$REAL_OPENCODE" "$@"

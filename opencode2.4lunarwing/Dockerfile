@@ -1,11 +1,11 @@
-# v2.3.2 resolves to this reviewed commit. Both must move together.
+# v2.4.2 resolves to this reviewed commit. Both must move together.
 # OpenCode 2 is beta in practice (upstream's own migration doc: "server and
 # plugin APIs may continue to change"). This lane is deliberately SEPARATE
 # from the proven v1 worker (opencode4lunarwing, pinned v1.19.6) so tenants
 # opt into v2 explicitly — see docs/plans/history/OPENCODE2_EXTERNAL_WORKER_PLAN.md.
 # Re-bump only after re-verifying the bridge against the v2 server API.
-ARG OPENCODE_VERSION=v2.3.2
-ARG OPENCODE_REF=c0ad18b402eb2827fc1ee71c171b1177b3fc02d1
+ARG OPENCODE_VERSION=v2.4.2
+ARG OPENCODE_REF=fc31a485317970bcf6be7b431a9830aaef875731
 ARG DEBIAN_SNAPSHOT=20261105T082236Z
 ARG SOURCE_REVISION=unknown
 
@@ -86,10 +86,11 @@ RUN python3 /build/prepare_reproducible_build.py script/build.ts
 # remote-tunnel.ts is replaced with a refusing stub. If upstream
 # moves/renames the module or extends its
 # export surface the build fails instead of silently shipping the tunnel.
-# The same script also trips the WI#609 flag-pin anchor: it compares the
-# flag registry and resolver against the reviewed v2.3.2 digests, requires
-# the two-statement Console watch gate, and counts the watch-wiring names —
-# a text tripwire, not a proof (bump checklist item 7 has the re-read).
+# The same script also trips the WI#947 flag and MCP-event anchors: it compares
+# the parsed v2.4.2 registry and three flag-file digests, requires the removed
+# aliases to stay absent and the two-statement Console watch gate to survive,
+# and rewrites the sole event-enabled MCP connection to events=false. Any drift
+# fails before the tunnel stub is written (checklist item 7 has the re-read).
 RUN python3 /build/compile_out_remote_tunnel.py /build/opencode
 # Build only the native platform target (mirrors the v1 worker's --single
 # rationale; the image is distributed same-host via podman save|load).
@@ -358,16 +359,16 @@ RUN set -eu; \
 
 # WI#665: managed Console-policy. opencode loads /etc/opencode as MANAGED
 # settings, above every project, global and explicit config document
-# (packages/core/src/config/discovery.ts:27-32, :63-67 at the v2.3.2 pin), and
+# (packages/core/src/config/discovery.ts:27-32, :63-67 at the v2.4.2 pin), and
 # splits a managed document's `policies` off to load first so they keep final
-# authority (packages/core/src/config.ts:305-325). The single
-# `integration.use` deny below therefore holds when the real binary is started
-# without the wrapper, from a workspace config, or with a saved Console login.
-# A managed config document also OUTRANKS every other layer for ordinary
-# settings, so this file carries `policies` and nothing else: an `experimental`
-# or `model` block here would shadow the lane's own. The content check lives in
-# scripts/exposure_policy_assert.py (WI#665) so `/app/config/managed/opencode.json`
-# and the installed copy cannot drift apart silently.
+# authority (packages/core/src/config.ts:320-343). The `integration.use` deny
+# therefore holds when the real binary is started without the wrapper, from a
+# workspace config, or with a saved Console login. Managed settings also load
+# after every project document, so the file's only ordinary setting is the
+# WI#947 `automations: false` control; a project `automations: true` cannot
+# outrank it. Any other setting could shadow the lane's own and is refused by
+# scripts/exposure_policy_assert.py, which also pins the installed copy to
+# /app/config/managed/opencode.json.
 RUN install -D -m 0444 -o 0 -g 0 \
         /app/config/managed/opencode.json /etc/opencode/opencode.json \
     && test "$(stat -c '%u:%g:%a' /etc/opencode/opencode.json)" = "0:0:444" \
