@@ -3,7 +3,7 @@
 ## What This Is
 
 Persistent container worker for upstream OpenCode **2** (the `v2` line, pinned
-v2.4.2). This is a separate worker lane from `opencode4lunarwing/` (the proven
+v2.4.3). This is a separate worker lane from `opencode4lunarwing/` (the proven
 v1 worker, pinned v1.19.6) per
 `docs/plans/history/OPENCODE2_EXTERNAL_WORKER_PLAN.md`. Tenants opt in explicitly; v1
 stays the default until v2 earns trust. The WebSocket bridge is
@@ -128,21 +128,22 @@ See checklist item 7 in `docs/ops/WORKER-CONTAINERS.md`.
 - Turn on the Console event watches (flag `console_watches`, WI#609): they let
   OpenCode Console, a hosted third party, steer a session, which is a second
   instruction channel into the worker (WI#609, decision on !2398 AAV-1). At
-  v2.4.2 the wrapper forces six negatives on every start:
-  `OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay`
-  (WI#947). The new MCP-skills, machine, home-memory and project-overlay
+  v2.4.3 the wrapper forces eight negatives on every start:
+  `OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents`
+  (WI#947, WI#984). The MCP-skills, machine, home-memory and project-overlay
   negatives close paths that a workspace's `experimental.all_flags` could
-  otherwise open. Upstream resolves the variable before every config document,
-  a project's own `opencode.json` included. Never remove or weaken that line,
-  never add a second way for the wrapper to start the binary, and never set a
-  pinned flag or `experimental.all_flags` in the lane config. The assert fails
-  a negative absent from the reviewed registry, so a deleted flag cannot pass
-  silently. `mcp_events` and `automations` are not flags at this pin: the
-  builder compiles the sole MCP connection to `events: false`, while managed
-  config pins `automations: false` above project config. The builder stage
-  checks the exact registry, resolver, watch and MCP anchors and fails on any
-  drift (`compile_out_remote_tunnel.py`). Re-read every new or removed surface
-  on each bump before touching `REVIEWED_FLAGS` or the digests.
+  otherwise open; the v2.4.3 negatives keep the browser-stream relay and Code
+  Mode agent fan-out off. Upstream resolves the variable before every config
+  document, a project's own `opencode.json` included. Never remove or weaken
+  that line, never add a second way for the wrapper to start the binary, and
+  never set a pinned flag or `experimental.all_flags` in the lane config. The
+  assert fails a negative absent from the reviewed registry, so a deleted flag
+  cannot pass silently. `mcp_events` and `automations` are not flags at this
+  pin: the builder compiles the sole MCP connection to `events: false`, while
+  managed config pins `automations: false` above project config. The builder
+  stage checks the exact registry, resolver, watch and MCP anchors and fails on
+  any drift (`compile_out_remote_tunnel.py`). Re-read every new or removed
+  surface on each bump before touching `REVIEWED_FLAGS` or the digests.
 - Give the worker an OpenCode Console credential (`OPENCODE_API_KEY` or a
   Console sign-in) without the maintainer's decision: with one, the worker
   takes Console-authored instructions and skills, and the Console's config
@@ -201,11 +202,11 @@ See checklist item 7 in `docs/ops/WORKER-CONTAINERS.md`.
 Workers must never self-expose; LunarWing owns every public path through the
 daemon's tunnel. See `docs/ops/WORKER-CONTAINERS.md` → "Worker exposure
 policy" for the full control set, the !1490 gate record, and the bump
-checklist. This lane pins v2.4.2 (the v2.0.26 boundary was crossed at
+checklist. This lane pins v2.4.3 (the v2.0.26 boundary was crossed at
 v2.0.32 under the maintainer-approved WI#427):
 v2.0.26 introduced OpenTunnel remote access (hosted relay, no self-host
 option). The compile-out guard stubs `remote-tunnel.ts` and disables MCP event
-negotiation at build time, re-verified against v2.4.2; CI and the build
+negotiation at build time, re-verified against v2.4.3; CI and the build
 assertions fail if either control drifts. Future bumps remain deliberate-only. WI#369's SDK-gate blind spots remain
 open; WI#424's egress allowlist is implemented (mt-admin `worker-egress`) and
 `scripts/runtime_smoke_entrypoint.sh` starts the real entrypoint for the

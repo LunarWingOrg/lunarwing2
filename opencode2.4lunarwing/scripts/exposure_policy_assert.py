@@ -26,7 +26,7 @@ Assertions (opencode2 lane):
      service/pair subcommands, the --service flag, every --hostname
      occurrence, and `auth login` with an http(s) target (the well-known
      remote-config registration, WI#750) (control 2, wrapper layer). It also forces
-     the reviewed six-negative OPENCODE_FLAGS pin right before it execs the real
+     the reviewed eight-negative OPENCODE_FLAGS pin right before it execs the real
      binary (WI#609, !2398 AAV-1; WI#785 AGN-2; WI#947): those two statements
      must be the last two code lines, and no other code line may launch the
      binary or touch the variable.
