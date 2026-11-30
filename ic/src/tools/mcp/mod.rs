@@ -51,7 +51,8 @@ pub(crate) mod wasm_transport;
 
 pub use auth::{is_authenticated, refresh_access_token};
 pub use client::McpClient;
-pub(crate) use client::{MAX_WORKER_MCP_TOOL_BYTES, MAX_WORKER_MCP_TOOLS};
+pub(crate) use client::{InstructionCandidate, server_instruction_carriers};
+pub(crate) use client::{MAX_WORKER_MCP_TOOL_BYTES, MAX_WORKER_MCP_TOOLS, SERVER_INSTRUCTIONS_PREFIX};
 pub use config::{
     MarketplaceConfig, McpGatewayMode, McpPlacement, McpServerConfig, McpServersFile,
     McpTransportConfig, OAuthConfig,
