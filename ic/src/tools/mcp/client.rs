@@ -1708,7 +1708,8 @@ mod tests {
         let error = test_client(transport)
             .create_worker_tools_with_generation()
             .await
-            .expect_err("expanded worker descriptors must fail");
+            .err()
+            .expect("expanded worker descriptors must fail");
 
         assert!(
             error
