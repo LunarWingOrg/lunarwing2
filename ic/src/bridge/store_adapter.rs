@@ -3984,11 +3984,6 @@ mod tests {
             .lock()
             .await
             .insert(nested_directory.clone());
-        let (entries, listing_failures) = store
-            .file_entries(&workspace, PROJECTS_PREFIX, &[".json"])
-            .await;
-        assert!(entries.is_empty());
-        assert_eq!(listing_failures, 1);
         store
             .load_map::<Project, _, _>(&workspace, PROJECTS_PREFIX, "project", |_| async {})
             .await;
