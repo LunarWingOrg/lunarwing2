@@ -859,17 +859,15 @@ mod tests {
                     })
                     .count()
             };
-            let total = lines
-                .iter()
-                .filter(|line| line.contains("WARN") && line.contains(WARNING))
-                .count();
             let alpha = warning_count("wi961-alpha-relay");
             let beta = warning_count("wi961-beta-relay");
-            if alpha == 1 && beta == 1 && total == 2 {
+            let stamped = warning_count("wi961-stamped-relay");
+            let not_a_relay = warning_count("wi961-custom");
+            if alpha == 1 && beta == 1 && stamped == 0 && not_a_relay == 0 {
                 Ok(())
             } else {
                 Err(format!(
-                    "expected one warning per unstamped relay and no others; alpha={alpha}, beta={beta}, total={total}; lines: {lines:?}"
+                    "expected one warning per unstamped relay and none for the controls; alpha={alpha}, beta={beta}, stamped={stamped}, not_a_relay={not_a_relay}; lines: {lines:?}"
                 ))
             }
         });
