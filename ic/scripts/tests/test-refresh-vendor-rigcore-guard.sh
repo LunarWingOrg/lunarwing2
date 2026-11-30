@@ -62,11 +62,19 @@ export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
 export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
 export CARGO_CALLS="$fixture/cargo-calls"
 
-# ── Fixture checkout: ic/scripts/refresh-vendor.sh, ic/vendor/rig-core, ic/Cargo.lock ──
+# ── Fixture checkout: refresh scripts/config, ic/vendor/rig-core, ic/Cargo.lock ──
 repo="$fixture/repo"
 rig="$repo/ic/vendor/rig-core"
-mkdir -p "$repo/ic/scripts" "$repo/.gitlab/scripts" "$fixture/bin"
+mkdir -p "$repo/ic/scripts" "$repo/ic/.cargo" "$repo/.gitlab/scripts" "$fixture/bin"
 cp "$SCRIPT" "$repo/ic/scripts/refresh-vendor.sh"
+cp "$TEST_DIR/../check-vendor-git-sources.py" "$repo/ic/scripts/check-vendor-git-sources.py"
+cat >"$repo/ic/.cargo/config.toml" <<'EOF'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor/"
+EOF
 printf '#!/usr/bin/env bash\necho "stub cargo-deny gate ok"\n' >"$repo/.gitlab/scripts/cargo-deny-check.sh"
 for rel in "${MARKER_FILES[@]}"; do
   mkdir -p "$rig/${rel%/*}"
@@ -173,6 +181,23 @@ check 'advisory gate ran' output_has 'stub cargo-deny gate ok'
 check 'all five markers and LUNARWING-PATCH.md are back' patch_present
 check 'rig-core is clean after the refresh' rig_clean
 check 'LUNARWING-PATCH.md is not reported as list drift' output_lacks 'WARNING'
+
+# 1b. WI#946: a locked git source without a vendored replacement is refused
+#     before cargo vendor can resolve it from the network.
+cat >>"$repo/ic/Cargo.lock" <<'EOF'
+
+[[package]]
+name = "ruff_text_size"
+version = "0.0.0"
+source = "git+https://github.com/astral-sh/ruff.git?rev=6ded4bed1651e30b34dd04cdaa50c763036abb0d#6ded4bed1651e30b34dd04cdaa50c763036abb0d"
+EOF
+commit_fixture 'add a locked git source without a replacement'
+run_refresh
+check 'a locked git source without a replacement is refused' exited_nonzero
+check 'the refusal names the missing git-source replacement' \
+  output_has 'missing vendored replacement for git+https://github.com/astral-sh/ruff.git?rev=6ded4bed1651e30b34dd04cdaa50c763036abb0d'
+check 'cargo vendor never ran without the git-source replacement' cargo_skipped
+reset_fixture
 
 # 2. A committed revert of one sibling file is refused before cargo runs.
 reverted="$(grep -v "$MARKER" "$rig/src/providers/openai/completion/streaming.rs")"
