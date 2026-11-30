@@ -142,7 +142,7 @@
       "manifest": "ic/unix-socket-client/Cargo.toml",
       "lockfile": "ic/unix-socket-client/Cargo.lock",
       "targets": ["unix-socket-client"],
-      "ci": ["standalone-deliverables"],
+      "ci": ["standalone-deliverables", "rust-test-lib"],
       "triggers": ["ic/unix-socket-client/**"]
     },
     {
@@ -225,7 +225,7 @@
       "manifest": "projects/voice-sidecar/Cargo.toml",
       "lockfile": "projects/voice-sidecar/Cargo.lock",
       "targets": ["lunarwing-voice-sidecar"],
-      "ci": ["standalone-deliverables"],
+      "ci": ["standalone-deliverables", "standalone-sidecars-check"],
       "triggers": ["projects/voice-sidecar/**"]
     },
     {
@@ -235,7 +235,7 @@
       "manifest": "projects/ocr-sidecar/Cargo.toml",
       "lockfile": "projects/ocr-sidecar/Cargo.lock",
       "targets": ["lunarwing-ocr-sidecar"],
-      "ci": ["standalone-deliverables"],
+      "ci": ["standalone-deliverables", "standalone-sidecars-check"],
       "triggers": ["projects/ocr-sidecar/**"]
     },
     {
