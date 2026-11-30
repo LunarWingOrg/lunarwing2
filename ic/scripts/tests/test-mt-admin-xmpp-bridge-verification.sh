@@ -28,6 +28,7 @@ git -C "$fixture/repo" add target.txt
 git -C "$fixture/repo" -c user.name=fixture -c user.email=fixture@example.invalid \
   commit -qm 'Target fixture'
 target="$(git -C "$fixture/repo" rev-parse HEAD)"
+git -C "$fixture/repo" push -q origin HEAD:refs/heads/master
 git -C "$fixture/repo" reset -q --hard "$source_rev"
 git clone -q "$fixture/origin.git" "$fixture/operator"
 LUNARWING_ROOT="$fixture/operator"
