@@ -48,7 +48,7 @@ impl RatchetState {
     /// Initialize for sender after X3DH.
     pub fn init_sender(shared_secret: [u8; 32], remote_ratchet_pub: [u8; 32]) -> Self {
         // Generate our initial ratchet key pair
-        let our_ratchet_priv = StaticSecret::random_from_rng(rand::thread_rng());
+        let our_ratchet_priv = StaticSecret::random();
         let our_ratchet_pub = PublicKey::from(&our_ratchet_priv);
 
         // First DH ratchet step to derive chain keys
@@ -190,7 +190,7 @@ pub fn ratchet_decrypt(
         let (new_root, recv_chain) = kdf_rk(&state.root_key, dh.as_bytes());
 
         // Generate new send ratchet
-        let new_send_priv = StaticSecret::random_from_rng(rand::thread_rng());
+        let new_send_priv = StaticSecret::random();
         let new_send_pub = PublicKey::from(&new_send_priv);
         let dh2 = new_send_priv.diffie_hellman(&their_pub);
         let (new_root2, send_chain) = kdf_rk(&new_root, dh2.as_bytes());
@@ -246,7 +246,7 @@ mod tests {
     fn test_ratchet_send_recv() {
         // Alice is sender, Bob is receiver
         let shared = make_shared_secret();
-        let bob_ratchet_priv = StaticSecret::random_from_rng(rand::thread_rng());
+        let bob_ratchet_priv = StaticSecret::random();
         let bob_ratchet_pub = PublicKey::from(&bob_ratchet_priv);
 
         let mut alice = RatchetState::init_sender(shared, bob_ratchet_pub.to_bytes());
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn test_ratchet_multiple_messages() {
         let shared = make_shared_secret();
-        let bob_ratchet_priv = StaticSecret::random_from_rng(rand::thread_rng());
+        let bob_ratchet_priv = StaticSecret::random();
         let bob_ratchet_pub = PublicKey::from(&bob_ratchet_priv);
 
         let mut alice = RatchetState::init_sender(shared, bob_ratchet_pub.to_bytes());
