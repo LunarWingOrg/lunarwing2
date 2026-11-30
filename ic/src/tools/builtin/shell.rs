@@ -50,9 +50,9 @@
 //! the whole tree on timeout or cancellation. On systemd hosts commands are
 //! additionally placed in transient `systemd-run --user` services under
 //! `lunarwing-workloads.slice`, keeping build memory/CPU out of the daemon's
-//! own service cgroup and out of its `NoNewPrivileges`/`PrivateTmp` context
-//! (which breaks podman's rootless userns join — see
-//! `docs/bugs/BUG-workload-scope-podman-userns.md`).
+//! own service cgroup and out of its sandboxing context, which breaks podman's
+//! rootless userns join — see
+//! `docs/bugs/BUG-workload-scope-podman-userns.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
