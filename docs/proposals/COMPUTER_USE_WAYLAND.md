@@ -28,7 +28,7 @@ portal code and adds a wlroots-protocol backend.
 |---|---|---|
 | How images reach the model | A user-role message placed right after the tool results of the step that produced them | The daemon reaches models through OpenAI Chat Completions (including TensorZero) and Ollama. Chat Completions accepts only text in tool messages, TensorZero stringifies them, and vendored rig-core rejects or replaces tool-result images on both providers. A user message after the tool results is valid everywhere. |
 | Where images live | Next to the text (`ToolOutput.images`, `#[serde(skip)]`), never inside it | The text safety pipeline, previews, transcripts, `conversation_messages`, `job_actions`, Engine V2 documents and events all read text only, so they cannot store or leak image bytes. |
-| Validation | Daemon-side checks for arbitrary MCP servers: magic-byte sniffing (PNG/JPEG/GIF/WebP) plus a structural check (PNG IHDR/IEND, JPEG end marker, GIF trailer, WebP RIFF size); at most 4 images, 5 MiB each, 7 MiB per result | Same sniffing as gateway uploads (`channels/image_mime.rs`); the declared MIME type is never trusted. The structural check stops one truncated image from failing every later request that resends it. |
+| Validation | Daemon-side checks for arbitrary MCP servers: magic-byte sniffing (PNG/JPEG/GIF/WebP) plus a structural check (PNG IHDR/IEND, JPEG end marker, GIF trailer, WebP RIFF size); at most 4 images and 3,096,576 decoded bytes (about 2.95 MiB), both per image and per result | Same sniffing as gateway uploads (`channels/image_mime.rs`); the declared MIME type is never trusted. The structural check stops one truncated image from failing every later request that resends it. Both byte budgets derive from the 4 MiB JSON-RPC line cap with 64 KiB reserved for framing, metadata and text. |
 | Context growth | A step shows at most 8 images and 8 MiB; only the newest 3 image-bearing steps, within 8 MiB, are resent within a turn (v1) or run (Engine V2) | A computer-use turn takes a screenshot after almost every action. Same limits on both engines. |
 | Shared conversations | Images are never shown in group chats or rooms (a note replaces them); tools of `--interactive-only` servers are refused there | The model's description of the owner's screen would reach everyone in the room. |
 | Lifetime | Turn-scoped (v1) and run-scoped (Engine V2), memory only | Same rule as inbound image attachments: descriptions persist, bytes do not. |
@@ -107,8 +107,9 @@ line cap.
 
 - stdio and unix MCP transports cap a response line at 4 MiB; an MCP
   server that returns more closes its connection (pre-existing transport
-  rule). The connector stays well under it; third-party image servers on
-  those transports must too.
+  rule). The daemon's per-image and aggregate image budgets derive from that
+  cap, but oversized non-image content can still trip it. The connector stays
+  well under it; third-party servers on those transports must too.
 - A provider that rejects an image (for example one that validates pixels
   more strictly than the structural check) fails that request; there is no
   automatic retry without images yet.
