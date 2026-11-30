@@ -850,7 +850,7 @@ mod tests {
         let not_a_relay = IncomingMessage::new("wi961-custom", "room", "hello");
         assert!(!not_a_relay.is_shared_conversation());
 
-        tracing_test::logs_assert(|lines| {
+        logs_assert(|lines| {
             let warning_count = |channel: &str| {
                 lines
                     .iter()
