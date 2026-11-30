@@ -380,6 +380,9 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         } else {
             Vec::new()
         };
+        self.tools()
+            .attach_server_instructions(&mut reason_ctx.available_tools)
+            .await;
 
         // Generate plan if planning is enabled
         let plan = if self.use_planning() {
@@ -1406,6 +1409,10 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
             }
             Err(_) => Vec::new(),
         };
+        self.worker
+            .tools()
+            .attach_server_instructions(&mut reason_ctx.available_tools)
+            .await;
         None
     }
 
