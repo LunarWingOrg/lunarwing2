@@ -517,11 +517,12 @@ render_worker_quadlet() {
 
   # SSH agent socket: the gateway creates an SSH agent server at startup,
   # with its socket at <tenant_home>/lunarwing/run/ssh-agent/ssh-agent.sock
-  # (NOT /tmp, because the daemon runs with PrivateTmp=true — a /tmp socket
-  # would be invisible to podman containers; and in a dedicated run/ssh-agent/
-  # subdir so mounting the directory exposes ONLY the agent — run/ also holds
-  # the daemon's REPL control socket lunarwing.sock, which workers must not
-  # reach). Non-kimi workers always include the DIRECTORY mount + env var in
+  # (NOT /tmp: podman workers can only see a bind-mounted path, and the
+  # daemon's /tmp is not a durable host location shared with containers; and
+  # in a dedicated run/ssh-agent/ subdir so mounting the directory exposes
+  # ONLY the agent — run/ also holds the daemon's REPL control socket
+  # lunarwing.sock, which workers must not reach). Non-kimi workers always
+  # include the DIRECTORY mount + env var in
   # the quadlet, even if the socket doesn't exist yet at render time — the
   # daemon creates it before the worker needs it (workers only use SSH when a
   # create_job with SSH commands is invoked, well after startup). Workers
@@ -1082,7 +1083,20 @@ TimeoutStopSec=30
 KillSignal=SIGTERM
 UMask=0077
 NoNewPrivileges=true
-PrivateTmp=true
+# WI#991: PrivateTmp stays OFF for the tenant daemon. systemd 258+ delegates
+# every namespace type to an unprivileged user-scope unit by default
+# (DelegateNamespaces= shown as all-bits-set, ULONG_MAX), and any mount
+# namespace (PrivateTmp=) then makes systemd unshare an identity-mapped user
+# namespace for the daemon and all its children. Inside that namespace files
+# owned by host root stat as nobody:nobody, so OpenSSH's strict config
+# ownership check fatally rejects /etc/ssh/ssh_config.d/* and every ssh-based
+# MCP server dies on initialize. Explicit PrivateUsers=no /
+# DelegateNamespaces= do NOT prevent the implied namespace (verified on
+# systemd 262: both still run the unit in a private userns); the mount
+# namespace is the trigger, so the daemon must not request one. /tmp stays a
+# shared sticky directory; tenants are isolated by their own UID, and the
+# daemon's own sockets live under <tenant_home>/lunarwing/run, not /tmp.
+PrivateTmp=false
 # BUG-005/WI#181: the daemon is capped separately from its transient workloads;
 # shell/compile jobs run as transient services under lunarwing-workloads.slice
 # (see ic/src/tools/process.rs), so their memory never lands here.
