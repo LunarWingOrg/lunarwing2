@@ -2231,8 +2231,9 @@ history or copied into authentication retries.
 Images a tool returns next to its text result (MCP `image` content blocks,
 for example desktop screenshots) use the same transient delivery. The effect
 adapter receives them validated (`crate::tools::images`: magic-byte type
-check, PNG/JPEG/GIF/WebP, at most 4 images, 5 MiB each, 7 MiB per result)
-and parks them by thread in the bridge mailbox (`ic/src/bridge/action_images.rs`).
+check, PNG/JPEG/GIF/WebP, at most 4 images and 3,096,576 decoded bytes
+(about 2.95 MiB), both per image and per result) and parks them by thread in
+the bridge mailbox (`ic/src/bridge/action_images.rs`).
 The mailbox holds at most 16 batches and 32 MiB total across threads. It drops
 batches aged 300 seconds or more on its next read or write. Forwarding the
 images leaves the text result intact. For a main model request with explicit
