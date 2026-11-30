@@ -21,6 +21,8 @@ XMPP_ENCRYPTED_ROOMS_JSON="${XMPP_ENCRYPTED_ROOMS_JSON:-[]}"
 XMPP_DEVICE_ID="${XMPP_DEVICE_ID:-0}"
 XMPP_OMEMO_STORE_DIR="${XMPP_OMEMO_STORE_DIR:-/home/user/.lunarwing/xmpp}"
 XMPP_ALLOW_PLAINTEXT_FALLBACK="${XMPP_ALLOW_PLAINTEXT_FALLBACK:-true}"
+XMPP_MAX_DELAYED_MESSAGE_AGE_SECS="${XMPP_MAX_DELAYED_MESSAGE_AGE_SECS:-3600}"
+XMPP_MUC_HISTORY_MAX_STANZAS="${XMPP_MUC_HISTORY_MAX_STANZAS:-0}"
 XMPP_RESOURCE="${XMPP_RESOURCE:-lunarwing}"
 XMPP_ALLOW_ROOMS_JSON="${XMPP_ALLOW_ROOMS_JSON:-}"
 XMPP_BRIDGE_WAIT_SECONDS="${XMPP_BRIDGE_WAIT_SECONDS:-15}"
@@ -50,6 +52,8 @@ Environment:
     XMPP_DEVICE_ID                default: 0
     XMPP_OMEMO_STORE_DIR          default: /home/user/.lunarwing/xmpp
     XMPP_ALLOW_PLAINTEXT_FALLBACK default: true
+    XMPP_MAX_DELAYED_MESSAGE_AGE_SECS default: 3600; 0 allows all delayed deliveries
+    XMPP_MUC_HISTORY_MAX_STANZAS  default: 0 (request no MUC history)
     XMPP_RESOURCE                 default: lunarwing
     XMPP_BRIDGE_WAIT_SECONDS      default: 15
     XMPP_BRIDGE_SERVICE           default: xmpp-bridge.service
@@ -151,6 +155,8 @@ jq -n \
   --argjson encrypted_rooms "$XMPP_ENCRYPTED_ROOMS_JSON" \
   --argjson device_id "$XMPP_DEVICE_ID" \
   --argjson allow_plaintext_fallback "$XMPP_ALLOW_PLAINTEXT_FALLBACK" \
+  --argjson max_delayed_message_age_secs "$XMPP_MAX_DELAYED_MESSAGE_AGE_SECS" \
+  --argjson muc_history_max_stanzas "$XMPP_MUC_HISTORY_MAX_STANZAS" \
   '{
     jid: $jid,
     password: $password,
@@ -161,6 +167,8 @@ jq -n \
     device_id: $device_id,
     omemo_store_dir: $omemo_store_dir,
     allow_plaintext_fallback: $allow_plaintext_fallback,
+    max_delayed_message_age_secs: $max_delayed_message_age_secs,
+    muc_history_max_stanzas: $muc_history_max_stanzas,
     resource: $resource
   }' | curl -sS -X POST "$BASE/v1/configure" \
   -H "Authorization: Bearer $XMPP_BRIDGE_TOKEN" \
