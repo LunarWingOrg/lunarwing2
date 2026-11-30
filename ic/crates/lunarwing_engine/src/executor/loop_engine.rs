@@ -457,6 +457,7 @@ impl ExecutionLoop {
                 &system_docs,
                 self.platform_info.as_ref(),
                 allow_self_modify,
+                self.thread.is_room_turn(),
             );
 
             // Mission threads (and their rlm children via config.mission_child

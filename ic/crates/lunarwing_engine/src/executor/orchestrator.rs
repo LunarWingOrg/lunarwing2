@@ -447,7 +447,7 @@ pub async fn execute_orchestrator(
                     monty_to_json(&obj)
                 };
                 sync_runtime_state(thread, result.get("state"));
-                let outcome = parse_outcome(&result);
+                let outcome = parse_outcome(&result, thread.is_room_turn());
                 sync_visible_outcome(thread, &outcome);
                 normalize_pause_outcome(thread, &outcome)?;
                 return Ok(OrchestratorResult {
@@ -2793,6 +2793,18 @@ fn sync_visible_outcome(thread: &mut Thread, outcome: &ThreadOutcome) {
     }
 }
 
+fn is_silent_reply(text: &str) -> bool {
+    use crate::executor::prompt::SILENT_REPLY_TOKEN;
+
+    let trimmed = text.trim();
+    trimmed == SILENT_REPLY_TOKEN
+        || trimmed.starts_with(SILENT_REPLY_TOKEN)
+            && trimmed.len() <= SILENT_REPLY_TOKEN.len() + 4
+            && trimmed[SILENT_REPLY_TOKEN.len()..]
+                .chars()
+                .all(|c| c.is_whitespace() || c.is_ascii_punctuation())
+}
+
 /// Parse the orchestrator's return value into a ThreadOutcome.
 ///
 /// Fail-loud contract (WI#302): the `outcome` key is required and must be one
@@ -2801,7 +2813,7 @@ fn sync_visible_outcome(thread: &mut Thread, outcome: &ThreadOutcome) {
 /// orchestrator result is not evidence of completed work, and silently
 /// completing the thread suppresses the error downstream (no channel reply,
 /// no mission record).
-fn parse_outcome(result: &serde_json::Value) -> ThreadOutcome {
+fn parse_outcome(result: &serde_json::Value, room_turn: bool) -> ThreadOutcome {
     let Some(outcome) = result.get("outcome").and_then(|v| v.as_str()) else {
         return ThreadOutcome::Failed {
             kind: ThreadFailureKind::Orchestrator,
@@ -2814,7 +2826,8 @@ fn parse_outcome(result: &serde_json::Value) -> ThreadOutcome {
             response: result
                 .get("response")
                 .and_then(|v| v.as_str())
-                .map(String::from),
+                .map(String::from)
+                .filter(|response| !room_turn || !is_silent_reply(response)),
         },
         "stopped" => ThreadOutcome::Stopped,
         "max_iterations" => ThreadOutcome::MaxIterations,
@@ -4613,8 +4626,73 @@ FINAL(ok)
     #[test]
     fn parse_outcome_completed() {
         let result = serde_json::json!({"outcome": "completed", "response": "Hello!"});
-        let outcome = parse_outcome(&result);
+        let outcome = parse_outcome(&result, false);
         assert!(matches!(outcome, ThreadOutcome::Completed { response: Some(r) } if r == "Hello!"));
+    }
+
+    #[test]
+    fn parse_outcome_shared_silent_reply_has_no_response() {
+        let room = Thread::new(
+            "room",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig {
+                shared_conversation: true,
+                ..ThreadConfig::default()
+            },
+        );
+        for response in ["NO_REPLY", " \tNO_REPLY\n", "NO_REPLY...", "NO_REPLY! "] {
+            let result = serde_json::json!({"outcome": "completed", "response": response});
+            let outcome = parse_outcome(&result, room.is_room_turn());
+            assert!(
+                matches!(outcome, ThreadOutcome::Completed { response: None }),
+                "shared silent reply {response:?} must be suppressed"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_outcome_direct_silent_token_is_verbatim() {
+        let direct = Thread::new(
+            "direct",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig::default(),
+        );
+        let result = serde_json::json!({"outcome": "completed", "response": "NO_REPLY"});
+        let outcome = parse_outcome(&result, direct.is_room_turn());
+        assert!(
+            matches!(outcome, ThreadOutcome::Completed { response: Some(r) } if r == "NO_REPLY")
+        );
+    }
+
+    #[test]
+    fn parse_outcome_shared_child_silent_token_is_verbatim() {
+        let parent = Thread::new(
+            "room",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig::default(),
+        );
+        let child = Thread::new(
+            "child",
+            ThreadType::Research,
+            parent.project_id,
+            "test-user",
+            ThreadConfig {
+                shared_conversation: true,
+                ..ThreadConfig::default()
+            },
+        )
+        .with_parent(parent.id);
+        let result = serde_json::json!({"outcome": "completed", "response": "NO_REPLY"});
+        let outcome = parse_outcome(&result, child.is_room_turn());
+        assert!(
+            matches!(outcome, ThreadOutcome::Completed { response: Some(r) } if r == "NO_REPLY")
+        );
     }
 
     #[test]
@@ -4624,7 +4702,7 @@ FINAL(ok)
             "failure_kind": "model_context_overflow",
             "error": "boom"
         });
-        let outcome = parse_outcome(&result);
+        let outcome = parse_outcome(&result, false);
         assert!(matches!(
             outcome,
             ThreadOutcome::Failed {
@@ -4644,7 +4722,7 @@ FINAL(ok)
             "failure_kind": "budget_exhausted",
             "error": "Token budget exhausted before the task completed."
         });
-        let outcome = parse_outcome(&result);
+        let outcome = parse_outcome(&result, false);
         assert!(matches!(
             outcome,
             ThreadOutcome::Failed {
@@ -4664,7 +4742,7 @@ FINAL(ok)
             "parameters": {"cmd": "rm -rf /"},
             "resume_kind": {"Approval": {"allow_always": true}}
         });
-        let outcome = parse_outcome(&result);
+        let outcome = parse_outcome(&result, false);
         assert!(
             matches!(outcome, ThreadOutcome::GatePaused { action_name, .. } if action_name == "shell")
         );
@@ -4673,14 +4751,14 @@ FINAL(ok)
     #[test]
     fn parse_outcome_max_iterations() {
         let result = serde_json::json!({"outcome": "max_iterations"});
-        let outcome = parse_outcome(&result);
+        let outcome = parse_outcome(&result, false);
         assert!(matches!(outcome, ThreadOutcome::MaxIterations));
     }
 
     #[test]
     fn parse_outcome_stopped() {
         let result = serde_json::json!({"outcome": "stopped"});
-        let outcome = parse_outcome(&result);
+        let outcome = parse_outcome(&result, false);
         assert!(matches!(outcome, ThreadOutcome::Stopped));
     }
 
@@ -4688,7 +4766,7 @@ FINAL(ok)
     /// than default to Completed.
     #[test]
     fn parse_outcome_missing_outcome_fails_loud() {
-        let outcome = parse_outcome(&serde_json::json!({"state": {}}));
+        let outcome = parse_outcome(&serde_json::json!({"state": {}}), false);
         assert!(matches!(
             outcome,
             ThreadOutcome::Failed {
@@ -4697,7 +4775,7 @@ FINAL(ok)
             }
         ));
 
-        let outcome = parse_outcome(&serde_json::json!({"outcome": 42}));
+        let outcome = parse_outcome(&serde_json::json!({"outcome": 42}), false);
         assert!(matches!(
             outcome,
             ThreadOutcome::Failed {
@@ -4713,7 +4791,7 @@ FINAL(ok)
     #[test]
     fn parse_outcome_unknown_outcome_fails_loud() {
         for unknown in ["done", "finished", "need_approval", "need_authentication"] {
-            let outcome = parse_outcome(&serde_json::json!({"outcome": unknown}));
+            let outcome = parse_outcome(&serde_json::json!({"outcome": unknown}), false);
             assert!(
                 matches!(
                     outcome,
@@ -4730,7 +4808,7 @@ FINAL(ok)
     /// WI#302: a non-dict VM return value is malformed, not a completion.
     #[test]
     fn parse_outcome_non_dict_result_fails_loud() {
-        let outcome = parse_outcome(&serde_json::json!("unreached"));
+        let outcome = parse_outcome(&serde_json::json!("unreached"), false);
         assert!(matches!(
             outcome,
             ThreadOutcome::Failed {
