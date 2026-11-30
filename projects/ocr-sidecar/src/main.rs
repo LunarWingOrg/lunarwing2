@@ -911,6 +911,20 @@ fn store_cache(
     }
 }
 
+fn store_vision_response(
+    cache: &DashMap<String, CachedResponse>,
+    key: String,
+    response: &VisionAnalyzeResponse,
+    cache_dir: &Option<PathBuf>,
+) {
+    if response.meta.degradation.is_some() {
+        return;
+    }
+    if let Ok(json_str) = serde_json::to_string(response) {
+        store_cache(cache, key, json_str, cache_dir);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum VlTaskType {
     OcrSupplement,
@@ -1255,9 +1269,7 @@ async fn vision_analyze_handler(
     if state.config.enable_cache {
         let cache_key =
             generate_cache_key(&normalized_image, &req.prompt, &req.mode, &req.detail_level);
-        if let Ok(json_str) = serde_json::to_string(&response) {
-            store_cache(&state.cache, cache_key, json_str, &cache_dir);
-        }
+        store_vision_response(&state.cache, cache_key, &response, &cache_dir);
     }
 
     state
