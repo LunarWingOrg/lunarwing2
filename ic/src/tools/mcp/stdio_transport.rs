@@ -22,8 +22,8 @@ use crate::tools::tool::ToolError;
 /// How much of a child's stderr to keep for activation diagnostics.
 const MCP_STDERR_TAIL_BYTES: usize = 2048;
 
-/// How long to let the stderr drain task finish after the child's stdout
-/// closed before snapshotting its tail.
+/// How long to let the stderr drain task finish after the child exited before
+/// snapshotting its tail.
 const MCP_STDERR_SETTLE_TIMEOUT: Duration = Duration::from_millis(200);
 
 const SAFE_INHERITED_ENV: &[&str] = &[
