@@ -189,9 +189,10 @@ may be uploaded later).
 
 1. Computes the socket path
    **`/home/<tenant_name>/lunarwing/run/ssh-agent/ssh-agent.sock`**.
-   This is deliberately **not** in `/tmp`: the daemon runs with
-   `PrivateTmp=true`, so a `/tmp` socket would be invisible to podman workers
-   and could not be bind-mounted. It also lives in a **dedicated `ssh-agent/`
+   This is deliberately **not** in `/tmp`: a `/tmp` socket is not a durable,
+   predictable host path (podman workers can only see a bind-mounted path, and
+   the daemon does not rely on its `/tmp` being the host's). It also lives in a
+   **dedicated `ssh-agent/`
    subdirectory** of the run dir, not directly in `run/`: `mt-admin` mounts
    that directory into workers (see §4.3), and `run/` itself also holds the
    daemon's REPL control socket `lunarwing.sock`, which workers must not
@@ -401,8 +402,9 @@ PascalCase (`"Strict"`) — clients must match the casing.
   spawning/managing an external agent and keeps the live signing keystore in the
   daemon. (`russh` 0.65; `russh-keys` is now a module within the `russh` crate,
   not a separate dependency.)
-- **Run-dir socket, not `/tmp`.** Required because the daemon runs with
-  `PrivateTmp=true`; a `/tmp` socket would be invisible to bind-mounted workers.
+- **Run-dir socket, not `/tmp`.** A `/tmp` socket is not a durable, predictable
+  path that podman workers can bind-mount; the tenant run dir is the daemon's
+  stable host-visible location.
 - **No `AcceptAny` host-key mode.** Refuses to offer a footgun; the strictest
   useful default (`Strict`) is the default.
 - **Durable TOFU is transactional and fail-closed.** AcceptFirst writes the
