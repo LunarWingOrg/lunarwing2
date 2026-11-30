@@ -178,7 +178,11 @@ kimicode4lunarwing/scripts/entrypoint_config_test.ts
 kimicode4lunarwing/scripts/entrypoint_supervisor_test.ts
 kimicode4lunarwing/scripts/guard_config.ts
 kimicode4lunarwing/scripts/guard_config_test.ts
+kimicode4lunarwing/scripts/headless_command_guard_deletion_test.ts
+kimicode4lunarwing/scripts/headless_command_guard_helpers.ts
+kimicode4lunarwing/scripts/headless_command_guard_pipes_test.ts
 kimicode4lunarwing/scripts/headless_command_guard_test.ts
+kimicode4lunarwing/scripts/headless_command_guard_words_test.ts
 kimicode4lunarwing/scripts/kimi_cli_contract_test.ts
 kimicode4lunarwing/scripts/kimi_result.ts
 kimicode4lunarwing/scripts/kimi_result_test.ts
