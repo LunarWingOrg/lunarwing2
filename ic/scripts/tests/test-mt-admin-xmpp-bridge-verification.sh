@@ -39,6 +39,10 @@ export LUNARWING_MT_XMPP_VERIFY_ATTEMPTS=1
 mkdir -p "$TENANT_LIFECYCLE_LOCK_DIR"
 install() { command mkdir -p "${!#}"; }
 stat() {
+  if [[ "$*" == *"/proc/$$"* ]]; then
+    command stat "$@"
+    return
+  fi
   case "$*" in
     *%d:%i*) printf '1:1\n' ;;
     *%u:%a*) printf '0:700\n' ;;
@@ -79,6 +83,40 @@ if [[ "$actual_expected" == "$expected_short" ]]; then
   pass 'expected bridge identity uses the checkout short commit'
 else
   fail "expected $expected_short, got $actual_expected"
+fi
+
+id() {
+  if [[ "${1:-}" == "-u" && "${2:-}" == fixture ]]; then
+    command id -u
+  else
+    command id "$@"
+  fi
+}
+ensure_init_system() { :; }
+INIT_SYSTEM=systemd
+_systemctl_user() {
+  [[ "$*" == 'fixture show xmpp-bridge-fixture.service -p MainPID --value' ]] || return 1
+  printf '%s\n' "$$"
+}
+# Exercise the real init-specific PID readers before the fixture override below.
+# shellcheck disable=SC2218
+systemd_managed="$(_tenant_xmpp_managed_pid fixture)"
+if [[ "$systemd_managed" == "$$" ]]; then
+  pass 'systemd bridge identity uses the service MainPID'
+else
+  fail "systemd MainPID reader returned $systemd_managed instead of $$"
+fi
+INIT_SYSTEM=openrc
+RC_SVCDIR="$fixture/openrc"
+openrc_record="$RC_SVCDIR/options/xmpp-bridge-fixture/child_pid"
+mkdir -p "$(dirname "$openrc_record")"
+printf '%s' "$$" >"$openrc_record"
+# shellcheck disable=SC2218
+openrc_managed="$(_tenant_xmpp_managed_pid fixture)"
+if [[ "$openrc_managed" == "$$" ]]; then
+  pass 'OpenRC bridge identity uses the supervised child_pid'
+else
+  fail "OpenRC child_pid reader returned $openrc_managed instead of $$"
 fi
 
 LISTENER_PID=4101
