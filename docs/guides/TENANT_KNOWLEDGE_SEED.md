@@ -180,10 +180,12 @@ without importing directly, run `sync-knowledge-sources`.
   wires the shared MCP read-only but never arms the seed. `upgrade-tenant`
   patches the tenant env but does not set the seed flag. Env regeneration
   only carries an existing value forward (including an explicit `=0` opt-out).
-- **Bootstrap completion marker.** After visiting the discovered notes, the
-  daemon publishes `knowledge_seed_state.json`. Later startups skip bootstrap
-  only if that marker is valid. The separate refresh cadence still adds newly
-  published paths.
+- **Bootstrap completion marker.** After visiting every discovered note
+  without operational per-note failures, the daemon publishes
+  `knowledge_seed_state.json`. An operational failure leaves no new marker, so
+  the next enabled startup retries. Later startups skip bootstrap only if that
+  marker is valid. The separate refresh cadence still adds newly published
+  paths.
 - **Existing rows and repair.** Both passes skip an existing path with parseable
   knowledge-note metadata regardless of its body. Without that metadata, a body
   that exactly matches the rendered seed note gets a metadata-only repair. A
@@ -210,14 +212,16 @@ without importing directly, run `sync-knowledge-sources`.
   for malformed metadata, invalid slugs or tags, empty or oversize bodies,
   non-UTF-8 input, and raw NUL bytes, increment `notes_skipped_invalid`, and
   continue. Invalid slugs are counted during enumeration, and NUL input is
-  rejected before any workspace write. These deterministic rejections do not
-  fail an additive refresh revision. Per-note file read and workspace
-  lookup/write failures instead increment `notes_failed`: bootstrap records them and
-  continues, while additive refresh retains the prior completed revision and
+  rejected before any workspace write. These deterministic rejections block
+  neither bootstrap completion nor an additive refresh revision. Per-note file
+  read and workspace lookup/write failures instead increment `notes_failed`:
+  bootstrap holds back its completion marker and retries on the next enabled
+  startup, while additive refresh retains the prior completed revision and
   retries with backoff.
-- **Interrupted bootstrap.** After the pass, the daemon syncs a temporary
-  marker and atomically renames it into place. If the daemon stops before that,
-  or the marker is invalid or unreadable, the next enabled startup scans again
+- **Interrupted bootstrap.** After a pass without operational failures, the
+  daemon syncs a temporary marker and atomically renames it into place. If the
+  daemon stops before that, or the marker is invalid or unreadable, the next
+  enabled startup scans again
   and skips or repairs existing paths as above. The daemon warns when it finds
   an invalid or unreadable marker.
 - **Missing checkout retries.** If the checkout directory is not present at
@@ -270,7 +274,7 @@ After provisioning and the first `start-tenant`:
      "notes_seeded": 1249,
      "notes_skipped_existing": 4,
      "notes_skipped_invalid": 20,
-     "notes_failed": 2
+     "notes_failed": 0
    }
    ```
 
@@ -278,13 +282,14 @@ After provisioning and the first `start-tenant`:
    markers predating `notes_skipped_invalid` read that counter as zero.
    `notes_skipped_invalid` counts deterministic source rejections, including
    invalid slugs or tags, malformed metadata, empty or oversize bodies,
-   non-UTF-8 input, and raw NUL bytes. Each rejection is logged with its reason.
-   `notes_failed` counts operational per-note file-read and workspace write
-   failures. A note whose primary-scope lookup fails with a storage error is
-   counted too and left untouched: only a confirmed "no such document" result
-   may take the new-note or repair path, so a database fault can never replace
-   an existing note. While the marker is valid, bootstrap does not retry either class on
-   each boot. Additive refresh can complete a revision with invalid source
+   non-UTF-8 input, and raw NUL bytes. Each rejection is logged with its reason
+   and does not block the bootstrap marker. `notes_failed` counts operational
+   per-note file-read and workspace lookup/write failures. It is zero in newly
+   published markers: any such failure holds back the marker and retries on the
+   next enabled startup. A note whose primary-scope lookup fails with a storage
+   error is left untouched: only a confirmed "no such document" result may take
+   the new-note or repair path, so a database fault can never replace an
+   existing note. Additive refresh can complete a revision with invalid source
    notes, but operational failures retain the previous completed revision and
    retry with backoff.
 
@@ -321,7 +326,7 @@ After provisioning and the first `start-tenant`:
 | No flag in tenant env | Provisioned without `--with-study-mcp`, or it failed non-fatally | Use `configure-study-mcp <name> --sync --enable-knowledge-sync`, restart, then `refresh-knowledge <name>` |
 | `KNOWLEDGE_SEED_FROM_STUDY_MCP=1` present but no seed log | `LW2STUDYMCP_HOME` unset, or checkout missing (double-check warning in daemon log) | `configure-study-mcp <name> --sync` |
 | `knowledge seed: ... not found; will retry on next startup` | Checkout directory missing at startup | Re-sync via `configure-study-mcp <name> --sync`, then restart the tenant |
-| `N note(s) failed ... seed is complete and will not rerun` | Operational import failures counted in the state file | Check source filesystem and workspace database health; additive refresh reports these failures and retries with backoff |
+| `operational note import failures; completion marker not written` | One or more notes hit a retryable source-read or workspace fault, so bootstrap remains incomplete | Check source filesystem and workspace database health, then restart; the next bootstrap retries automatically |
 | `skipped invalid source note` | A deterministic source rejection counted in `notes_skipped_invalid`; the log names the reason | Repair or remove the source note and publish a new generation; the current revision can still complete and subsequent unchanged checks short-circuit |
 | Daemon restarted before writing the marker | The next bootstrap scans the checkout again | Already-imported notes are skipped or repaired as described above |
 | `invalid or unreadable completion marker` | The existing marker cannot prove completion | Bootstrap retries automatically. If the warning repeats, check the checkout and state directory permissions |
