@@ -204,12 +204,12 @@ tempfile = "3"
 # XMPP channel
 tokio-xmpp = { version = "6", features = ["starttls"] }
 xmpp-parsers = "0.23"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets"] }
 
 # HTML to Markdown conversion (feature gated)
 html-to-markdown-rs = { version = "3", optional = true }
 readabilityrs = { version = "0.1.2", optional = true }
-ed25519-dalek = { version = "2.2.0", features = ["std"] }
+ed25519-dalek = "3.0.0"
 hex = "0.4.3"
 libsignal-protocol = { path = "vendor/libsignal-protocol" }
 
