@@ -901,10 +901,11 @@ Generic record hydration has the same per-file and aggregate warnings for
 projects, conversations, threads, step batches, event batches, and leases. Each
 `load_map` invocation emits at most one boot-level aggregate naming its `kind`
 and `dropped_records` count (WI#964). That count includes discovered files that
-fail to read or parse. A top-level or nested directory-listing failure instead
-emits its own WARN with `directory` and a static `error_kind`, because the
-number of records hidden by a failed listing is unknowable; raw backend errors
-remain at DEBUG.
+fail to read or parse, plus one for each failed top-level or nested directory
+listing (WI#979). Each listing failure also emits its own WARN with `directory`
+and a static `error_kind`; the increment is per failed listing, not an estimate
+of the unknowable number of records hidden by it. Raw backend errors remain at
+DEBUG.
 
 The daily thread budget (`max_threads_per_day`,
 default 30 via `DEFAULT_MAX_THREADS_PER_DAY` since work item #189, 0 =
