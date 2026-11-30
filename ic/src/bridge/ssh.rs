@@ -461,16 +461,16 @@ impl SSHBridge {
     /// `/home/<tenant_name>/lunarwing/run/ssh-agent/ssh-agent.sock`
     /// that workers can connect to for SSH authentication. Keys are loaded from
     /// the secrets store and never written to disk. The socket lives in a
-    /// DEDICATED `run/ssh-agent/` subdirectory (not /tmp, because the daemon
-    /// runs with PrivateTmp=true — a /tmp socket would be invisible to podman
-    /// containers — and not directly in run/, whose siblings include the
+    /// DEDICATED `run/ssh-agent/` subdirectory (not /tmp: a /tmp socket is not
+    /// a durable, predictable host path for the directory mount into podman
+    /// containers, and not directly in run/, whose siblings include the
     /// daemon's REPL control socket `lunarwing.sock`). mt-admin bind-mounts
     /// that DIRECTORY into worker containers, so a daemon restart that binds a
     /// fresh socket inode is picked up without recreating the workers:
     /// <tenant_home>/lunarwing/run/ssh-agent.
     #[instrument(skip(self))]
     pub async fn start_agent_server(&mut self) -> Result<()> {
-        // Use the tenant's run directory (PrivateTmp-safe) with a dedicated
+        // Use the tenant's run directory (stable host path) with a dedicated
         // ssh-agent subdir so the directory mount exposes only the agent.
         let run_dir = format!("/home/{}/lunarwing/run", self.tenant_name);
         let socket_path = PathBuf::from(format!("{run_dir}/ssh-agent/ssh-agent.sock"));
