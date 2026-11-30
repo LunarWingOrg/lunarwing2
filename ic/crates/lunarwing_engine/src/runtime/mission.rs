@@ -1457,6 +1457,9 @@ impl MissionManager {
                         &mission.user_id,
                         &mission.goal,
                         10,
+                        // Scheduled mission planning is owner-private; room-derived
+                        // mission children instead inherit their thread's scope.
+                        crate::memory::ConversationScope::Direct,
                     )
                     .await
             }
