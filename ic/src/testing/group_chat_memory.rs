@@ -85,13 +85,14 @@ impl RoomMemoryHarness {
     }
 
     pub fn take_resolved_scopes(&self) -> Vec<String> {
-        let mut scopes = self
-            .resolver
-            .resolved_scopes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .drain(..)
-            .collect::<Vec<_>>();
+        let mut scopes = {
+            let mut resolved = self
+                .resolver
+                .resolved_scopes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *resolved)
+        };
         scopes.sort();
         scopes.dedup();
         scopes
