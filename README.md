@@ -34,21 +34,26 @@ LunarWing is a self-hosted, privacy-focused AI agent runtime written in Rust. It
 
 **Live interaction.** `/interrupt` stops an in-flight LLM stream or tool batch, and `/steer <note>` redirects a running turn after its current tool call completes. Both work through the browser gateway, XMPP, WeeChat, and the REPL. See the [cross-channel live verification](docs/ops/history/v2.1.0.0_GOAL9_STEER_INTERRUPT_LIVE.md).
 
+**Desktop computer use (experimental).** The optional [Wayland computer-use connector](projects/computer-use/README.md) lets a vision-capable agent see and operate an existing desktop with per-monitor screenshots and zooms, pointer and keyboard input, scrolling, and drag-and-drop. It supports wlroots compositors directly and GNOME, KDE Plasma, and COSMIC through XDG desktop portals, runs locally as the desktop user or over SSH, and opens no network listener. Fresh, single-use frame IDs tie input to a recent screenshot; interactive-only registration and per-tool approvals can keep control out of unattended and shared runs. Bounded tool-result images stay out of the persisted transcript, and optional LunarVision descriptions provide a text fallback for models without vision. The connector is headless-tested but still awaits live-compositor acceptance.
+
 **Channels, tools, and workers.**
 
-- Browser gateway, CLI, and HTTP interfaces
+- Browser gateway, [Wingtip terminal client](docs/guides/WINGTIP_GUIDE.md) with text, images, voice dictation, and tool/approval views, CLI/REPL, and HTTP interfaces
 - WASM channels for XMPP, WeeChat, DarkIRC, and Multica, with XMPP file attachments via XEP-0363
 - MCP servers over HTTP(S), Unix sockets, host stdio, and sandboxed WASM components
-- Persistent Pebble, OpenCode, and Kimi Code worker containers, plus an extensible ACP for wiring up your own open source harnesses
+- Persistent Pebble, OpenCode, OpenCode 2, Kimi Code, and LunarDepth worker containers, plus an extensible ACP for wiring up your own open source harnesses
+- Non-root bridge/task pairs and per-tenant egress allowlists for external workers, with [explicit per-task host-tool grants](docs/architecture/HARNESS_WORKER_CAPABILITIES.md), scheduled missions, progress reporting, and cancellation
 - Optional extras: [LunarVoice](projects/voice-sidecar/README.md) speech and voice activity detection, [LunarVision](docs/guides/VISION_OCR_SIDECAR.md) OCR and vision-language analysis, Gotify notifications, GitLab and SSH tooling, and NetBird tunnels
 
 **A real security model for tools.** MCP-over-WASM servers run as sandboxed component actors with no ambient filesystem, network, or process access, bounded by memory, fuel, and time limits. Host stdio servers can be sandboxed with seccomp, Landlock, and network isolation, and pinned artifacts are verified before execution. An optional marketplace trust stack adds signed manifests, dependency lockfiles, and revocation lists. Automatic npm/pip package installation stays disabled by design. Details: [MCP overall status](docs/ops/MCP_OVERALL_STATUS.md).
 
-**Memory and learning.** Workspace memory gives agents durable, file-like documents with hybrid keyword and vector search. The native [Study-Notes knowledge store](ic/src/workspace/README.md#study-notes-knowledge-store) adds provenance-aware notes with staleness tracking.  Skills provide reusable prompt-driven capabilities, with optional self-improvement missions that stay proposals until a user approves them.
+**Sandboxed execution and networking.** On Linux, the generic shell defaults to kernel-enforced `proxy-enforced` networking: the container has no direct egress and reaches only allowlisted public HTTP(S) destinations through a per-execution relay. Optional [per-call capability manifests](docs/guides/SANDBOX_CAPABILITY_MANIFEST.md) can only narrow host-approved filesystem, network, and resource limits; an explicit Git extension grants credential-free access to operator-approved remotes. Opt-in [tunnel networking](docs/guides/SANDBOX_TUNNEL_NETWORKING.md) provides egress-only NetBird or WireGuard connectivity with verified nftables rules and no new inbound flows.
 
-**Automation and health.** An optional reflex compiler turns recurring prompts into WASM fast paths. An opt-in [multi-agent coordination pipeline](docs/proposals/MULTIAGENTTEAMORCHESTRATION/DEPLOYMENT.md) adds policy, secret detection, and rate limiting for designated rooms. The bundled [infrastructure health system](ic-infrastructure-health-check/README.md) checks and can remediate services with backoff and flapping protection, and exports Prometheus metrics — on both systemd and OpenRC.
+**Memory and learning.** Workspace memory gives agents durable, file-like documents with hybrid keyword and vector search. The native [Study-Notes knowledge store](ic/src/workspace/README.md#study-notes-knowledge-store) adds provenance-aware notes with staleness tracking. Skills provide reusable prompt-driven capabilities, with optional self-improvement missions that stay proposals until a user approves them.
 
-**Model providers.** Local Ollama and OpenAI-compatible endpoints (including gateways like TensorZero). Operators can add or override providers declaratively, without touching Rust.
+**Automation and health.** An optional reflex compiler turns recurring prompts into WASM fast paths. An opt-in [multi-agent coordination pipeline](docs/proposals/MULTIAGENTTEAMORCHESTRATION/DEPLOYMENT.md) adds policy, secret detection, and rate limiting for designated rooms. Detached turns earn bounded late-completion time from completed tool actions, while read-only runtime calibration reports observed tool and LLM timings without changing behavior by default. The bundled [infrastructure health system](ic-infrastructure-health-check/README.md) checks services, filesystems, and worker egress, can remediate services with backoff and flapping protection, and exports Prometheus metrics — on both systemd and OpenRC.
+
+**Model providers.** Local Ollama and OpenAI-compatible endpoints (including gateways like TensorZero), with declarative provider overrides, response caching, failover, and bounded retry budgets. Browser and Wingtip clients can opt into streamed reasoning updates.
 
 ## Getting started
 
@@ -81,7 +86,7 @@ Prefer the terminal? The [Python onboarding CLI](lunarwing_mt_onboard/README.md)
 
 ## Upgrades and migration
 
-The GUI upgrade workflow wraps `upgrade-tenant`, accepting a branch, tag, or commit, with PostgreSQL backup and unit rendering on by default.
+The GUI upgrade workflow wraps `upgrade-tenant`, accepting a branch, tag, or commit, with PostgreSQL backup and unit rendering on by default. Upgrades build candidate worker and sandbox images before stopping the tenant, refresh enabled worker containers after promotion, and retain previous image IDs for rollback.
 
 Moving a v1 tenant to v2 uses a staged Kawarimi export/import: rehearse on a separate v2 deployment, validate the restored tenant, and stop the old daemon and bridge before cutover when both sides share an XMPP identity. Bundles are AES-256 encrypted, and import mints fresh gateway and webhook tokens. Back up first and delete bundles after verification. Runbooks: [machine migration](docs/ops/MT-MACHINE-MIGRATION.md), [legacy notes](docs/ops/MT-LEGACY-UPGRADE-NOTES.md).
 
