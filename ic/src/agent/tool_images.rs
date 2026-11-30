@@ -134,7 +134,7 @@ fn decoded_size(parts: &[ContentPart]) -> usize {
 mod tests {
     use super::*;
     use crate::llm::Role;
-    use crate::tools::images::{TEST_PNG, test_png_of_size};
+    use crate::tools::images::{TEST_PNG, TOOL_RESULT_IMAGE_LIMITS, test_png_of_size};
 
     fn png() -> ToolImage {
         ToolImage::from_bytes(TEST_PNG.to_vec()).expect("png")
@@ -179,14 +179,17 @@ mod tests {
         assert_eq!(omitted, 2);
 
         let mut budget = BatchImageBudget::default();
-        let big = || ToolImage::from_bytes(test_png_of_size(5 * 1024 * 1024)).expect("big png");
-        let (kept, omitted) = budget.admit(vec![big()]);
-        assert_eq!((kept.len(), omitted), (1, 0));
+        let big = || {
+            ToolImage::from_bytes(test_png_of_size(TOOL_RESULT_IMAGE_LIMITS.max_bytes))
+                .expect("big png")
+        };
+        let (kept, omitted) = budget.admit(vec![big(), big()]);
+        assert_eq!((kept.len(), omitted), (2, 0));
         let (kept, omitted) = budget.admit(vec![big(), png()]);
         assert_eq!(
             (kept.len(), omitted),
             (1, 1),
-            "the second big image does not fit, the small one does"
+            "the third big image does not fit, the small one does"
         );
     }
 
@@ -238,7 +241,10 @@ mod tests {
     fn retention_also_respects_the_byte_budget() {
         // Regression guard: retention used to count messages only, so large
         // batches could resend far more than Engine V2's per-request budget.
-        let big = || ToolImage::from_bytes(test_png_of_size(3 * 1024 * 1024)).expect("big png");
+        let big = || {
+            ToolImage::from_bytes(test_png_of_size(TOOL_RESULT_IMAGE_LIMITS.max_bytes))
+                .expect("big png")
+        };
         let mut messages: Vec<ChatMessage> = (0..3)
             .map(|step| {
                 tool_images_message(vec![call(
@@ -256,6 +262,10 @@ mod tests {
             .iter()
             .map(|message| !message.content_parts.is_empty())
             .collect();
-        assert_eq!(kept, vec![false, true, true], "3 x 3 MiB exceeds 8 MiB");
+        assert_eq!(
+            kept,
+            vec![false, true, true],
+            "3 x 3,096,576-byte images exceed 8 MiB"
+        );
     }
 }
