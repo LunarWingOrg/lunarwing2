@@ -630,6 +630,18 @@ host's concurrent builds before retrying manually.
   unclassified locks still fail validation. Pebble's patched upstream lock is
   one such input. `ci-config` checks its reviewed SHA256 default and runs
   `.gitlab/tests` regressions for the inventory and full package-record guard.
+- `standalone-sidecars-check` (WI#980) tests and lints the production OCR and
+  voice sidecars selected through `deliverables.json`, using `cargo test -j2
+  --locked` and `cargo clippy -j2 --locked --all-targets -- -D warnings`. It
+  installs the native build dependencies from both Dockerfiles, verifies the
+  checked sherpa-onnx library checksums, and builds voice-sidecar's default
+  `onnx` feature with `SHERPA_LIB_PATH` and the runtime library path set. Both
+  sidecar images and CI use Rust 1.96.1. `rust-test-lib` runs the socket
+  client's test and all-target clippy with `-D warnings`. `ci-config` rejects a
+  production entry in the `standalone-deliverables` lane whose `ci` list names
+  no blocking job that compiles its manifest, including either plan-driven
+  runner. The sidecar job follows the `wasm-tools-check` MR, default/release
+  branch, tag, schedule, and full-validation rules, with `**/*` changes globs.
 - `wasm-tools-check` (WI#809) compiles, tests and lints every production WASM
   tool crate. `standalone-deliverables` only proves a tool's lockfile matches
   its manifest; before this job nothing compiled an `ic/tools-src` crate until
