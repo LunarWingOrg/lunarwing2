@@ -11,4 +11,7 @@
   custom `*-relay` channel that leaves its messages unstamped is now treated as
   private, disabling its shared-conversation approval, private-only tool, and
   tool-image gates. Stamp `chat_type: "group"` on room messages and
-  `chat_type: "private"` on direct messages before upgrading.
+  `chat_type: "private"` on direct messages before upgrading. If an unstamped
+  message still arrives on a custom `*-relay` channel, LunarWing logs a warning
+  once per channel with this remediation; processing continues with the private
+  default rather than refusing the message.
