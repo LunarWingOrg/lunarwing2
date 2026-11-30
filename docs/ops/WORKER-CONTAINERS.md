@@ -5514,3 +5514,64 @@ all in-image suites, `console_policy_eval.py`, out-of-band verification, and
 final bump record remain undone. MR `worker-exposure-policy-guard` and
 `worker-opencode2-ts`, followed after merge by the protected candidate, scan,
 and exposure-verify jobs, remain required; none is claimed by this review.
+
+## Kimi guard suite split for slow hosts — WI#977 (2026-11-30)
+
+**The upgrade blocker is the in-image test gate, not the product.** Any
+in-image test failure or cancellation fails the kimi worker image build, and
+`upgrade-tenant` builds worker images from the release ref, so the N150 tenant
+rolled back on `kimicode4lunarwing`'s own suite. Two budgets in that gate were
+sized for CI runners: a 2 s spawn limit in one guard case (this item's
+`352 / 344 / 1` result) and the per-file limit (`cancelled 1`,
+`duration_ms 300716`).
+
+**The earlier fix.** WI#977's first two MRs removed the 13 explicit `2_000`
+spawn timeouts so `runGuard` uses its 10 s default (matching the CLI hook's own
+`timeout = 10` in `config/config.toml`; the guard's internal
+`ANALYSIS_TIMEOUT_MS = 2_000` still decides linearity and fails closed with
+"command analysis exceeded its time budget" instead of a killed process), and
+raised `--test-timeout` from 120 s to 600 s. Both are in
+`kimicode4lunarwing/scripts/package.json` and
+`kimicode4lunarwing/scripts/headless_command_guard_test.ts` at this revision.
+
+**What this change adds: the per-file headroom.** Even with the 600 s limit,
+one file still carried all 144 guard cases and measured 257 s at four loaded
+cores on this host — 86% of the item's half-limit target (300 s). The suite is
+now four same-size slices, `headless_command_guard_test.ts`,
+`headless_command_guard_words_test.ts`,
+`headless_command_guard_deletion_test.ts` and
+`headless_command_guard_pipes_test.ts`, sharing the spawn and fixture helpers
+in `headless_command_guard_helpers.ts`. `node --test` runs test files side by
+side, so the slices divide the 144 sequential `node` starts by four. Test
+bodies are unchanged: all 144 cases were compared verbatim and in order against
+the pre-split file before the split landed.
+
+**Measured on this host** (AMD Ryzen AI 9 HX 370, 18 cores) with
+`taskset -c 0-3` so Node sees four cores, and N background busy loops pinned to
+the same cores — the item's own recipe. Times are the sum of a file's test
+durations, the method WI#977 note 25102 used to reproduce the item's 220.6 s.
+
+| Load | Gate wall | Cases | Failures | Slowest file | vs 600 s |
+|---|---|---|---|---|---|
+| 4 loops | 112 s | 354 | 0 | `_pipes_test.js` 102.0 s | 17% |
+| 8 loops | 150 s | 354 | 0 | `_pipes_test.js` 149.3 s | 25% |
+
+The four slices take 102.0 / 62.0 / 54.4 / 29.3 s at four loops and
+149.3 / 92.3 / 76.6 / 41.2 s at eight, so the slowest file is at most a
+quarter of the 600 s limit even at the harsher load — inside the item's
+half-limit target with the whole gate finishing in 150 s. Before the split the
+same host took 248 s at four loops for the single file (102 + 62 + 54 + 30),
+against 3.4 s for the next-slowest file.
+
+**Files that move together.** A new guard test slice must join
+`kimicode4lunarwing/scripts/package.json`'s `test` script and the `kimi`
+`input_files` manifest in `.gitlab/scripts/build-worker-image.sh`;
+`validate_config.py` fails the build otherwise, because the Dockerfile's
+`COPY scripts/*.ts` makes every bridge source a build input. The shared
+fixtures live in `headless_command_guard_helpers.ts`; `rm` temp-root helpers
+and `REDIRECT_FORMS` moved there from the first file.
+
+**Not claimed.** No image build and no protected pipeline ran in this change;
+`worker-kimi-ts` on the MR and `worker-kimi-candidate` after merge remain the
+gates, and the N150 tenant's upgrade to a release carrying this change is the
+item's last open box.
