@@ -179,7 +179,7 @@ for retry. The first poll of a new bridge process and normal successive polls
 do not expire messages when their gap is below the threshold. Choose a
 threshold above the configured poll interval and expected processing delays;
 a long processing stall is indistinguishable from poller downtime here.
-Missing, unreadable, or invalid values warn and use the one-hour default.
+Missing values use the one-hour default; unreadable or invalid values also warn.
 Managed bridge env re-renders preserve a configured numeric value, including
 an explicit zero. Delay-stamp filtering is independent and also covers the
 first poll after a bridge restart, which queue-age expiry intentionally does
