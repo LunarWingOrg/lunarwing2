@@ -53,14 +53,17 @@
   supported line fails the gate rather than shipping an unpatched runtime.
 - **OpenCode 2 moves to `v2.4.2` and Kimi Code to `2.8.1`, each with its
   exposure controls re-read against the new source (WI#916, WI#947,
-  WI#976).** The OpenCode 2 wrapper pins the new flag registry's
-  `console_watches`, `mcp_events`, `artifacts`, `browser_stream_tunnel`,
-  `codemode_agents` and the rest off; managed `automations: false` is loaded
-  last so a workspace cannot re-enable it; the compile-out rewrites the MCP
-  connect call to `events: false` and stubs the remote tunnel, and refuses a
-  build whose flag text does not match the reviewed anchor. The v2.4.3
-  pre-window review is recorded in `docs/ops/WORKER-CONTAINERS.md`; the bump
-  itself is a later item (WI#984).
+  WI#976).** The OpenCode 2 wrapper pins six flags off —
+  `console_watches`, `artifacts`, `mcp_skills`, `machines`, `home_memory`,
+  `project_overlay` — and `exposure_policy_assert.py` checks that the pin
+  matches the v2.4.2 registry. `mcp_events` is no longer a registry key on
+  `v2.4.2`, so the MCP event path is closed by the compile-out, which rewrites
+  the one production connect call to `events: false` and refuses on any other
+  shape; `automations` is off through managed settings that load last, so a
+  workspace cannot re-enable it. The v2.4.3 flags `browser_stream_tunnel` and
+  `codemode_agents` are reviewed and recorded in
+  `docs/ops/WORKER-CONTAINERS.md`; the bump that pins them is a later item
+  (WI#984).
 - **The gateway's dead multi-user surface is gone, and the settings that never
   worked are refused instead of accepted (WI#921, WI#938).** `GATEWAY_USER_TOKENS`
   is now rejected at configuration load with a message pointing at
@@ -114,11 +117,11 @@
   `parse_outcome_shared_silent_reply_has_no_response` pins the suppression;
   a direct thread's `NO_REPLY` stays verbatim
   (`parse_outcome_direct_silent_token_is_verbatim`).
-- **A mission child of a room thread retrieves in the room's scope (WI#955).**
-  A child thread launched from a shared thread inherits `shared_conversation`
-  and now builds its retrieval with the matching conversation scope instead
-  of a forced `Direct` scope, so a room mission cannot pull owner-scoped
-  memory into its context.
+- **A room thread retrieves in the room's scope (WI#955).** Context recall
+  takes its scope from the thread's host-stamped `shared_conversation` flag,
+  never from model input: a shared thread recalls shared documents only, and
+  a direct thread keeps personal recall. A mission or child context attached
+  to a shared thread therefore cannot pull owner-scoped memory into it.
 
 ## Agent runtime and turn handling
 
@@ -129,39 +132,33 @@
   instead of reaching for an unleased tool. The runtime-advertised list is
   what `tool_list` shows; `tool_info("mission_update")` reports whether the
   current thread holds a lease as `callable`.
-- **The generic boot loader reports a listing fault instead of booting empty
-  (WI#963, WI#964).** The loader behind projects, conversations, threads,
-  steps, events and leases swallows a directory-listing error by returning an
-  empty vector, so six record families could boot empty with a clean log. It
-  now counts and logs a listing fault with the directory and the error, and
-  the boot summary distinguishes "nothing stored" from "could not be read".
-  The mission loader counts read-side failures as well as parse failures, so
-  `missions_unparseable` is no longer `0` when a listing or read fault zeroed
-  the mission set.
-- **A bounded turn still leaves one `Turn finished` record, and the late
-  window carries over (WI#865).** The observation rules of v2.2.2.0 are
-  unchanged; the estimation evaluation now records a machine-readable
-  `gate_pass` per category: `true` only when the learned prediction beats the
-  comparison baseline by at least 10% on median absolute error, `false` when
-  the category was judged and fell short, and `null` when it could not be
-  judged. `null` is not a pass. The operator procedure stays in
-  [`docs/plans/WI191_PERFORMANCE_EMA_INTEGRATION.md`](docs/plans/WI191_PERFORMANCE_EMA_INTEGRATION.md).
+- **A boot record family that cannot be read is no longer reported as an
+  empty one (WI#963, WI#964).** The loader behind projects, conversations,
+  threads, steps, events and leases swallows a directory-listing error by
+  returning an empty vector, so six record families could boot empty with a
+  clean log. It now counts and logs a listing fault with the directory and the
+  error, and the boot summary distinguishes "nothing stored" from "could not
+  be read". The mission loader counts read-side failures as well as parse
+  failures, so `missions_unparseable` is no longer `0` when a listing or read
+  fault zeroed the mission set.
 
 ## Tools and extensions
 
-- **The GitLab tool reads merge-request diffs (WI#279, WI#891).** `get_mr_changes`
-  takes `project`, `iid` and an optional `access_raw_diffs`;
-  `list_merge_requests` gained `source_branch`, `target_branch` and
-  `all_pages`; `unapprove_merge_request` is the counterpart of approve. Every
-  project-scoped search runs through one page-capped path (page size clamped
-  to 20), a blob snippet is cut to 2,000 characters with a `data_truncated`
-  flag, and responses are parsed typed. The tool is at `0.1.20`.
-- **A WASM trap reports its cause, not a bare backtrace (WI#891).**
-  `ic/src/tools/wasm/trap.rs` classifies traps structurally: it reads the
-  root cause, downcasts to `wasmtime::Trap` before string matching, matches
-  the 48-line fuel wording, and folds a recorded `memory.grow` denial into a
-  memory-limit explanation. A refused memory growth is recorded as a denial
-  rather than surfacing as an opaque trap.
+- **The trap classifier follows the 48 line's error chain (WI#936).** Wasmtime
+  48's `wasmtime::Error` walks the whole context chain, so
+  `ic/src/tools/wasm/trap.rs` now reads the chain rather than only the
+  outermost message; it still downcasts to `wasmtime::Trap` before string
+  matching and recognizes both `all fuel consumed by WebAssembly` and the
+  older `out of fuel` wording. A refused memory growth is recorded as a
+  denial rather than surfacing as an opaque trap.
+- **The GitLab, Gotify, DarkIRC and other extension crates patch-bump with
+  their sources (WI#911).** Every tool whose source or dependencies moved in
+  the sweep takes a patch version: cavepony-tool `0.4.14`, gitlab `0.1.20`,
+  gotify `0.1.10`, llm-context `0.1.12`, multica-bridge `0.1.13`, ssh
+  `0.1.11`, vision-analyze `0.2.6`, voice-transcribe `0.1.11` and web-search
+  `0.2.13`; channels are darkirc `0.1.19`, multica `0.1.23`, weechat `0.2.20`
+  and xmpp `0.1.26`. The GitLab tool's only change is that bump; its
+  merge-request diff and search behavior are as released in v2.2.2.0.
 - **An MCP server's `instructions` reach the model (WI#967).** The
   `initialize` result's `instructions` are appended once to the server's tool
   descriptions behind an explicit untrusted-data prefix: "MCP server
@@ -218,18 +215,23 @@
   bump entry in [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
   move together. `2.8.0` was superseded by `2.8.1` inside its own 24-hour
   window and was never pinned. The lane's guard is re-read against the new
-  CLI: the listener subcommands and every `KIMI_CODE_*` name on the
-  executor's allowlist are re-checked, and a value not on the allowlist is
-  dropped. The image must be rebuilt through the protected candidate, scan
-  and promotion jobs.
-- **OpenCode 2 moves to `v2.4.2` at `fc31a485…` (WI#947, WI#976).** The new
-  flag registry is pinned off in `opencode2.4lunarwing/scripts/opencode-exposure-guard.sh`
-  and asserted by `exposure_policy_assert.py`; managed `automations: false` is
-  written where a project setting cannot override it; the compile-out anchors
-  the v2.4.2 flag text and the moved MCP connect call, and fails closed on
-  drift — it already refuses `v2.4.3` on its two new keys. `v2.4.3` was
-  published 2026-11-29 19:38:33Z; its source review is recorded and the bump
-  is WI#984, not part of this release.
+  CLI: the public subcommand list is unchanged, 2.8.1's hidden
+  `server ensure-daemon` sits behind `server` and is already denied, and the
+  executor still drops every task-supplied `KIMI_CODE_*` value that is not on
+  its allowlist. The image must be rebuilt through the protected candidate,
+  scan and promotion jobs.
+- **OpenCode 2 moves to `v2.4.2` at `fc31a485…` (WI#947, WI#976).** The lane's
+  wrapper pins `console_watches`, `artifacts`, `mcp_skills`, `machines`,
+  `home_memory` and `project_overlay` off in
+  `opencode2.4lunarwing/scripts/opencode-exposure-guard.sh`, and
+  `exposure_policy_assert.py` rejects an unknown negative, a missing pin or a
+  wrapper whose code lines drift from the recorded hash. Managed
+  `automations: false` is written where a project setting cannot override it;
+  the compile-out anchors the v2.4.2 registry and rewrites the moved MCP
+  connect call to `events: false`, failing closed on any other shape. It
+  already refuses `v2.4.3` on its two new keys. `v2.4.3` was published
+  2026-11-29 19:38:33Z; its source review is recorded and the bump is WI#984,
+  not part of this release.
 - **OpenCode v1 stays at `v1.19.6` at `f4e363c8…`, and Pebble keeps
   `2d0f3786…`.** Both were re-resolved and neither moved; LunarDepth's HEAD
   moved to `ca905dfe5…` and is pinned there. Base images, the Debian snapshot
