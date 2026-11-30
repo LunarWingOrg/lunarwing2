@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Regression tests for production standalone crate CI coverage (WI#980)."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import tempfile
@@ -117,14 +119,29 @@ class StandaloneSidecarRunnerTests(unittest.TestCase):
         for unit in runner.load_plan():
             with self.subTest(crate=unit["deliverable"]):
                 commands = runner.cargo_commands(unit["manifest"])
-                self.assertEqual(commands[0][1][0:2], ["cargo", "test"])
-                self.assertEqual(commands[1][1][0:2], ["cargo", "clippy"])
+                self.assertEqual(
+                    commands[0][1][:5], ["taskset", "-c", "0-5", "cargo", "test"]
+                )
+                self.assertEqual(
+                    commands[1][1][:5], ["taskset", "-c", "0-5", "cargo", "clippy"]
+                )
                 for _, command in commands:
                     self.assertIn("-j2", command)
                     self.assertIn("--locked", command)
                     self.assertNotIn("--no-default-features", command)
                 self.assertIn("--all-targets", commands[1][1])
                 self.assertEqual(commands[1][1][-2:], ["-D", "warnings"])
+
+    def test_missing_taskset_refuses_to_start_cargo(self):
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(runner.shutil, "which", return_value=None),
+            mock.patch.object(runner.subprocess, "run") as cargo_run,
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(runner.main([]), 2)
+        self.assertIn("taskset is required for bounded Cargo execution", stderr.getvalue())
+        cargo_run.assert_not_called()
 
     def test_voice_environment_uses_checked_native_libraries(self):
         voice = next(
