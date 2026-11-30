@@ -2717,6 +2717,7 @@ fn is_generated_profile_document(content: &str) -> bool {
 
 /// Strip generated profile content, failing closed on an unterminated block.
 fn strip_profile_sections(content: &str) -> String {
+    let content = without_utf8_bom(content);
     if is_generated_profile_document(content) {
         return String::new();
     }
@@ -2753,14 +2754,19 @@ fn wrap_profile_section(content: &str) -> String {
 
 /// Merge auto-generated profile content into an existing USER.md.
 ///
-/// - If delimiters are found, replaces only the delimited block.
 /// - If a legacy header or unwrapped generated summary is present, does a full replace.
+/// - If delimiters are found, replaces only the delimited block.
 /// - If the content matches the seed template, does a full replace.
 /// - Otherwise appends the delimited block (preserves user-authored content).
 fn merge_profile_section(existing: &str, new_content: &str) -> String {
     let delimited = wrap_profile_section(new_content);
 
-    // Case 1: existing delimiters — replace the range.
+    // Case 1: old-format or unwrapped generated document — full replace.
+    if is_generated_profile_document(existing) {
+        return delimited;
+    }
+
+    // Case 2: existing delimiters — replace the range.
     // Search for END *after* BEGIN to avoid matching a stray END marker earlier in the file.
     if let Some(begin) = existing.find(PROFILE_SECTION_BEGIN)
         && let Some(end_offset) = existing[begin..].find(PROFILE_SECTION_END)
@@ -2772,11 +2778,6 @@ fn merge_profile_section(existing: &str, new_content: &str) -> String {
         result.push_str(&delimited);
         result.push_str(&existing[end..]);
         return result;
-    }
-
-    // Case 2: old-format or unwrapped generated document — full replace.
-    if is_generated_profile_document(existing) {
-        return delimited;
     }
 
     // Case 3: seed template — full replace.
@@ -3532,25 +3533,34 @@ mod tests {
     #[test]
     fn test_merge_migrates_bom_prefixed_generated_documents() {
         let legacy = format!(
-            "\u{feff}{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\nold profile"
+            "\u{feff}{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\nold profile\n\n\
+             {PROFILE_SECTION_BEGIN}\nprevious\n{PROFILE_SECTION_END}"
         );
-        let summary = format!("\u{feff}{PROFILE_SUMMARY_HEADER}\n\nold profile");
+        let summary = format!(
+            "\u{feff}{PROFILE_SUMMARY_HEADER}\n\nold profile\n\n\
+             {PROFILE_SECTION_BEGIN}\nprevious\n{PROFILE_SECTION_END}"
+        );
         for existing in [legacy, summary] {
             let result = merge_profile_section(&existing, "new profile");
             assert!(result.contains(PROFILE_SECTION_BEGIN));
             assert!(result.contains("new profile"));
             assert!(!result.contains("old profile"));
+            assert!(!result.contains("previous"));
             assert!(!result.contains('\u{feff}'));
         }
     }
 
     #[test]
     fn test_merge_migrates_unwrapped_generated_summary() {
-        let existing = format!("{PROFILE_SUMMARY_HEADER}\n\n**Name**: old profile");
+        let existing = format!(
+            "{PROFILE_SUMMARY_HEADER}\n\n**Name**: old profile\n\n\
+             {PROFILE_SECTION_BEGIN}\nprevious\n{PROFILE_SECTION_END}"
+        );
         let result = merge_profile_section(&existing, "new profile");
         assert!(result.contains(PROFILE_SECTION_BEGIN));
         assert!(result.contains("new profile"));
         assert!(!result.contains("old profile"));
+        assert!(!result.contains("previous"));
     }
 
     #[test]
@@ -3585,6 +3595,14 @@ mod tests {
         ] {
             assert!(strip_profile_sections(&content).is_empty());
         }
+    }
+
+    #[test]
+    fn test_strip_removes_bom_before_delimited_profile() {
+        let content = format!(
+            "\u{feff}manual context\n{PROFILE_SECTION_BEGIN}\nprivate\n{PROFILE_SECTION_END}"
+        );
+        assert_eq!(strip_profile_sections(&content), "manual context");
     }
 
     #[test]
@@ -4213,10 +4231,12 @@ mod runtime_index_tests {
             "{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\n\
              {PROFILE_SUMMARY_HEADER}\n\n{profile_body}"
         );
+        let summary = format!("{PROFILE_SUMMARY_HEADER}\n\n{profile_body}");
         let fixtures = [
             legacy.clone(),
             format!("\u{feff}{legacy}"),
-            format!("{PROFILE_SUMMARY_HEADER}\n\n{profile_body}"),
+            summary.clone(),
+            format!("{summary}\n\n{PROFILE_SECTION_BEGIN}\nsynced\n{PROFILE_SECTION_END}"),
         ];
 
         for (index, fixture) in fixtures.into_iter().enumerate() {
