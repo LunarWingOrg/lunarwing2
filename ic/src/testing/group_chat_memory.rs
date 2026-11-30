@@ -128,7 +128,7 @@ async fn seed_workspaces(db: Arc<dyn Database>) -> HashMap<String, Arc<Workspace
             workspace
                 .write(path, &format!("{scope_id} withheld sentinel: {path}"))
                 .await
-                .expect("seed room-memory document");
+                .expect("seed room-memory document"); // safety: cfg(test)-only harness, fresh temp DB
         }
         workspaces.insert(scope_id.to_string(), workspace);
     }
