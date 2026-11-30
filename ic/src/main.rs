@@ -1627,6 +1627,14 @@ async fn migrate_native_xmpp_to_installable(
             xmpp.max_messages_per_hour.to_string(),
         );
     }
+    fields.insert(
+        "max_delayed_message_age_secs".to_string(),
+        xmpp.max_delayed_message_age_secs.to_string(),
+    );
+    fields.insert(
+        "muc_history_max_stanzas".to_string(),
+        xmpp.muc_history_max_stanzas.to_string(),
+    );
     if xmpp.device_id != 0 {
         fields.insert("device_id".to_string(), xmpp.device_id.to_string());
     }
