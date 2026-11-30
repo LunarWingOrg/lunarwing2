@@ -2071,13 +2071,15 @@ ENVEOF
 # 0 is indistinguishable from an operator opt-out, so the pin line opts out:
 # set XMPP_BRIDGE_STALE_QUEUE_SECS=0 and XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1.
 migrate_tenant_xmpp_bridge_replay_defaults() {  # <tenant>
-  local name="$1" path snapshot value pinned
+  # Not named `snapshot`: _snapshot_tenant_env declares a local of that name,
+  # which would capture its own nameref instead of this caller's variable.
+  local name="$1" path bridge_snapshot value pinned
   path="$(tenant_env_dir "$name")/xmpp-bridge.env"
   [[ -e "$path" || -L "$path" ]] || return 0
-  _snapshot_tenant_env "$name" "$path" snapshot
-  value="$(_read_env_value "$snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
-  pinned="$(_read_env_value "$snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
-  rm -f -- "$snapshot"
+  _snapshot_tenant_env "$name" "$path" bridge_snapshot
+  value="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
+  pinned="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
+  rm -f -- "$bridge_snapshot"
   [[ "$value" == 0 && "$pinned" != 1 ]] || return 0
   _tenant_env_replace "$name" "$path" XMPP_BRIDGE_STALE_QUEUE_SECS 3600 \
     || die "could not migrate XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'"
