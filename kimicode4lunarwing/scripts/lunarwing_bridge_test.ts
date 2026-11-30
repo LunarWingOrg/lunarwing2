@@ -82,7 +82,7 @@ const KILL_GRACE_MS = 3_000
  *
  * A bare `child.kill("SIGTERM")` only queues the signal: the process can
  * outlive it holding a stdio pipe open, which keeps the runner's event loop
- * alive until the 300 s per-file test timeout. SIGKILL after a short grace
+ * alive until the 600 s per-file test timeout. SIGKILL after a short grace
  * bounds a bridge that ignores or outlives SIGTERM. This is hygiene, not a
  * credited pipeline fix (run-205 NQ-3): the file-level hang shape is
  * pipeline 6252's kimi candidate (job 127798: one `not ok -
