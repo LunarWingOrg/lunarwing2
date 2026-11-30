@@ -157,6 +157,7 @@ user, that identity file and a verified known-hosts entry, then:
 ```bash
 lunarwing mcp add computer --transport stdio \
   --command /usr/bin/ssh \
+  --arg=-F --arg=/dev/null \
   --arg=-T --arg=-o --arg=BatchMode=yes \
   --arg=-o --arg=StrictHostKeyChecking=yes \
   --arg=my-desktop --arg=/home/desktop-user/.local/bin/lunarwing-computer \
@@ -166,6 +167,14 @@ lunarwing mcp add computer --transport stdio \
   --require-approval desktop_click \
   --require-approval desktop_drag
 ```
+
+`-F /dev/null` skips the system-wide ssh config. Every option this
+registration needs is explicit on the command line, and the flag keeps the
+server robust against host quirks such as the implied user namespace that
+systemd 258+ creates for tenant daemons: inside it, host-root-owned files such
+as `/etc/ssh/ssh_config.d/*` stat as `nobody:nobody` and OpenSSH's strict
+ownership check aborts ssh before it connects (WI#991). Use the same flag for
+any other ssh-based MCP registration.
 
 SSH provides authentication and encryption; the connector itself listens on
 nothing. LunarWing does not pass `SSH_AUTH_SOCK` to stdio servers, and
