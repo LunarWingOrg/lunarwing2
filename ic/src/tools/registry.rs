@@ -434,6 +434,36 @@ impl ToolRegistry {
         defs
     }
 
+    /// Append each MCP server's instructions once to the first surviving tool
+    /// of that server in `defs` (WI#986).
+    ///
+    /// Discovery attaches one copy to the server's lexicographically first
+    /// tool. A context filter (the autonomous allow-list, skill attenuation,
+    /// a worker grant) can drop exactly that tool while keeping its siblings,
+    /// which would hide the server's whole operating contract from the model.
+    /// Call this on the filtered, model-facing list just before it is sent:
+    /// each server's text moves to the lexicographically first tool the
+    /// context still exposes, and a list that already carries the
+    /// discovery-time copy is left unchanged.
+    pub async fn attach_server_instructions(&self, defs: &mut [ToolDefinition]) {
+        let tools = self.tools.read().await;
+        let candidates: Vec<crate::tools::mcp::InstructionCandidate<'_>> = defs
+            .iter()
+            .map(|definition| crate::tools::mcp::InstructionCandidate {
+                name: definition.name.as_str(),
+                instructions: tools
+                    .get(&definition.name)
+                    .and_then(|tool| tool.server_instructions()),
+                already_carries: definition
+                    .description
+                    .contains(crate::tools::mcp::SERVER_INSTRUCTIONS_PREFIX),
+            })
+            .collect();
+        for (index, appendix) in crate::tools::mcp::server_instruction_carriers(&candidates) {
+            defs[index].description.push_str(&appendix);
+        }
+    }
+
     /// Get tool definitions for specific tools.
     pub async fn tool_definitions_for(&self, names: &[&str]) -> Vec<ToolDefinition> {
         let tools = self.tools.read().await;
