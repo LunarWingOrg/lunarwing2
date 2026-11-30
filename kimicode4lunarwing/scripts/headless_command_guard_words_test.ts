@@ -1,3 +1,5 @@
+import { test } from "node:test"
+
 /**
  * WI#206 regression coverage for hooks/headless_command_guard.mjs: shell word, quote, option and launcher readers.
  *
@@ -5,8 +7,6 @@
  * them side by side; shared fixtures live in
  * `headless_command_guard_helpers.ts`.
  */
-
-import { test } from "node:test"
 
 import {
   assert,

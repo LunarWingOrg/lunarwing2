@@ -2548,14 +2548,15 @@ because they need not agree (AHU-3). Both opencode tags are lightweight:
 **Files that moved together (kimi).** the Dockerfile `ARG
 KIMI_CODE_VERSION`, `kimi-cli/package.json`, `kimi-cli/package-lock.json`,
 `.env.example`, the `config/config.toml` hook comment,
-`scripts/headless_command_guard_test.ts`, `scripts/kimi_cli_contract_test.ts`,
+`scripts/headless_command_guard_*_test.ts` (four slices since WI#977),
+`scripts/kimi_cli_contract_test.ts`,
 `AGENTS.md`, the `kimi` case of `.gitlab/scripts/build-worker-image.sh`
 (`source_ref` and `KIMI_CODE_VERSION`), and the `KIMI_CODE_VERSION` paragraph
 of this file. A search for `2.6.3` returns only historical mentions: the
 v2.3.2 entry in this file (pin table, verification, AGN-3 and local-build
 paragraphs), the trail sentences that list older pins by date
 (`kimicode4lunarwing/AGENTS.md:20`,
-`scripts/headless_command_guard_test.ts:12-13`,
+`scripts/headless_command_guard_test.ts:7-8`,
 `scripts/kimi_cli_contract_test.ts:242`, the `KIMI_CODE_VERSION` paragraph
 here), `docs/releases/RELEASE-v2.2.1.0.md`, and
 `.gitlab/tests/test_ci_apt_with_retry.py:204` (an unrelated
