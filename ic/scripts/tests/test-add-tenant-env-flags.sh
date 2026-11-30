@@ -1559,6 +1559,21 @@ write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost" >/dev/nul
 assert_eq "bridge re-render keeps a pinned expiry opt-out" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 0
 assert_eq "bridge re-render preserves the expiry pin marker" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)" 1
 
+# The upgrade path edits the existing bridge env in place, so pin the migrator
+# separately from the renderer.
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS=0\n' >"$MT_FIXTURE/env/xmpp-bridge.env"
+chmod 600 "$MT_FIXTURE/env/xmpp-bridge.env"
+migrate_tenant_xmpp_bridge_replay_defaults fixture-tenant >/dev/null
+assert_eq "bridge upgrade migrates the historical 0 default" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS=0\nXMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1\n' >"$MT_FIXTURE/env/xmpp-bridge.env"
+chmod 600 "$MT_FIXTURE/env/xmpp-bridge.env"
+migrate_tenant_xmpp_bridge_replay_defaults fixture-tenant >/dev/null
+assert_eq "bridge upgrade respects a pinned expiry opt-out" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 0
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS=600\n' >"$MT_FIXTURE/env/xmpp-bridge.env"
+chmod 600 "$MT_FIXTURE/env/xmpp-bridge.env"
+migrate_tenant_xmpp_bridge_replay_defaults fixture-tenant >/dev/null
+assert_eq "bridge upgrade leaves an explicit threshold alone" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 600
+
 # A daemon allowlist with no owner must not gain one in the bridge env.
 printf 'XMPP_ALLOW_FROM=user@xmpp.localhost\n' >>"$MT_FIXTURE/env/lunarwing.env"
 out="$(run_bridge_writer "")"
