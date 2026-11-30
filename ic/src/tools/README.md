@@ -431,6 +431,8 @@ documented in
 | Runtime placement | Host-local process, in-daemon WASM actor, remote HTTP, Unix, external dedicated/shared gateway, and core Docker job-worker placement are implemented. A bundled gateway control-plane service is not implemented. |
 | Reliability | Explicit lifecycle cleanup and whole-runtime stdio/WASM crash recovery are implemented. WASM traps stop and discard the actor before manager reconstruction; per-message deadlines and shutdown bounds are enforced. General configurable startup/request timeouts remain open. |
 
+Non-blank `initialize.instructions` are appended to every discovered tool description under an explicit untrusted-server-data, tool-usage-guidance-only label. Missing or blank instructions leave descriptions unchanged. The propagated text counts toward the discovery and worker-descriptor byte budgets, including on cached discovery and tools-list refreshes.
+
 #### MCP-over-WASM servers
 
 An MCP component exports `lunarwing:mcp/server@0.1.0` from
