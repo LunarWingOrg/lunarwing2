@@ -1540,10 +1540,14 @@ bridgeval() {  # <key>
 # Case 1: no extras and no daemon allowlist → local user
 out="$(run_bridge_writer "")"
 assert_eq "bridge json defaults to local user" "$(bridgeval XMPP_ALLOW_FROM_JSON)" '["user@xmpp.localhost"]'
-assert_eq "bridge stale queue expiry defaults off" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 0
-printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="600"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+assert_eq "bridge stale queue expiry defaults on" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
+assert_eq "bridge delayed messages default to one hour" "$(bridgeval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" 3600
+assert_eq "bridge MUC history defaults off" "$(bridgeval XMPP_MUC_HISTORY_MAX_STANZAS)" 0
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="600"\nXMPP_MAX_DELAYED_MESSAGE_AGE_SECS="0"\nXMPP_MUC_HISTORY_MAX_STANZAS="4"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
 write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost"
 assert_eq "bridge re-render preserves stale queue policy" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 600
+assert_eq "bridge re-render preserves disabled delay filtering" "$(bridgeval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" 0
+assert_eq "bridge re-render preserves MUC history bound" "$(bridgeval XMPP_MUC_HISTORY_MAX_STANZAS)" 4
 
 # A daemon allowlist with no owner must not gain one in the bridge env.
 printf 'XMPP_ALLOW_FROM=user@xmpp.localhost\n' >>"$MT_FIXTURE/env/lunarwing.env"

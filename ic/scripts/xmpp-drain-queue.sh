@@ -28,7 +28,7 @@ Environment:
   XMPP_BRIDGE_TOKEN  required
 
 Commands:
-  status             show retained and pending counts and the oldest pending age
+  status             show build identity, retained/pending counts, and oldest pending age
   drain --all        discard all pending inbound messages, including a page awaiting retry
   drain n            discard never-served pending messages at least n seconds old
 
@@ -73,6 +73,8 @@ show_status() {
   local response
   response="$(bridge_curl "$BASE/v1/status")"
   print_json_or_fail "$response" '{
+      version,
+      build_commit,
       configured,
       running,
       queued_messages,

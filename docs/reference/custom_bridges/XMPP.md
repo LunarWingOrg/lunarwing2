@@ -75,7 +75,9 @@ The WASM channel defaults to reaching the bridge at `http://127.0.0.1:8787`
 | `XMPP_BRIDGE_BIND` | `127.0.0.1:8787` | Listen address. Non-loopback clients are always rejected regardless of bind. |
 | `XMPP_BRIDGE_TOKEN` | _(unset)_ | Bearer token required on every request when set. Empty/unset disables token auth (loopback restriction still applies). |
 | `XMPP_BRIDGE_MAX_MESSAGES` | `2048` | Inbound ring-buffer capacity. Values `<= 0` or unparseable fall back to the default. The production systemd unit sets this to `1024`. |
-| `XMPP_BRIDGE_STALE_QUEUE_SECS` | `0` (disabled) | Opt-in expiry, minimum 120 seconds. On the first poll after at least this long without a poll, discard pending, never-served messages at least this old. Invalid values warn and disable expiry. |
+| `XMPP_BRIDGE_STALE_QUEUE_SECS` | `3600` | Queue-expiry threshold, minimum 120 seconds; `0` disables it. On the first poll after at least this long without a poll, discard pending, never-served messages at least this old. Missing values use the one-hour default; unreadable or invalid values also warn. Managed env re-renders preserve an explicit numeric value, including `0`. |
+| `XMPP_MAX_DELAYED_MESSAGE_AGE_SECS` | `3600` | Channel/configure-helper setting forwarded as `max_delayed_message_age_secs`. Drop an inbound stanza whose XEP-0203 `<delay stamp=…>` is older than this limit instead of emitting it as a new instruction; `0` allows delayed deliveries of any age. |
+| `XMPP_MUC_HISTORY_MAX_STANZAS` | `0` | Channel/configure-helper setting forwarded as `muc_history_max_stanzas`. Every MUC join includes `<history maxstanzas=…>`; the default requests no room history. |
 | `RUST_LOG` | `info` | Standard `tracing` env filter. |
 | `LUNARWING_BASE_DIR` | _(see bootstrap)_ | Base dir whose `xmpp/` subdir is the default OMEMO store when `omemo_store_dir` is not supplied. `IRONCLAW_BASE_DIR` is still accepted as a legacy alias. |
 
@@ -114,11 +116,22 @@ Notable request handling:
   already contains `*`), so encrypted rooms are always joined.
 - `resource`, when provided and the JID has no `/resource`, is appended to the
   JID.
+- `max_delayed_message_age_secs` defaults to `3600` in the managed channel and
+  configure helper. A stanza with a valid XEP-0203 delay stamp older than the
+  configured limit is dropped before pairing, allowlist, decryption, attachment,
+  or agent-delivery work. Set it to `0` to accept delayed deliveries of any age.
+  A delay stamp in the future is not considered old.
+- `muc_history_max_stanzas` defaults to `0`. The value is sent as XEP-0045
+  `<history maxstanzas=…>` on every configured-room join, including reconnects,
+  so server-supplied history is bounded explicitly rather than left unlimited.
 
 ### `GET /v1/status`
 
 Returns connection and crypto diagnostics. Fields include:
 
+- `version` (bridge package version) and `build_commit` (the LunarWing source
+  revision embedded when the binary was built); both are always present on a
+  current bridge, and `ic/scripts/xmpp-drain-queue.sh status` prints them
 - `configured`, `running`, `jid`
 - `current_cursor`, `queued_messages` (retained replay entries),
   `pending_messages` (retained but unacknowledged), and
@@ -221,7 +234,8 @@ The `xmpp` channel package (`ic/channels-src/xmpp/`) consumes:
 - Secrets: `xmpp_password`, `xmpp_bridge_token` (optional)
 - Setup fields: `xmpp_jid`, `bridge_url`, `dm_policy`, `allow_from`, `rooms`,
   `encrypted_rooms`, `allow_plaintext_fallback`, `max_messages_per_hour`,
-  `resource`, `device_id`, `omemo_store_dir`
+  `max_delayed_message_age_secs`, `muc_history_max_stanzas`, `resource`,
+  `device_id`, `omemo_store_dir`
 
 `max_messages_per_hour` caps outbound XMPP sends per bot instance; set it to `0`
 to disable the cap. Secrets and fields are persisted via onboarding, the channel
@@ -253,6 +267,27 @@ Production system-level templates live at `ic/systemd/lunarwing.service` and
 
 Keep `XMPP_BRIDGE_BIND` loopback-only unless a separate audited
 network/auth boundary sits in front of the bridge.
+
+### Managed start and upgrade verification
+
+On multi-tenant hosts, `mt-admin start-tenant` verifies the bridge after either
+the systemd-user or OpenRC starter returns; `upgrade-tenant` inherits the same
+check through its normal start path. The check requires all of the following:
+
+- exactly one process holds the tenant's registered bridge port, and it is the
+  bridge child recorded by the managed init service (systemd `MainPID`, or
+  OpenRC's `child_pid` record rather than the supervisor PID file);
+- `/proc/<pid>/exe` resolves to the checkout's managed bridge binary, not a
+  replaced/`(deleted)` executable or another tenant's binary;
+- authenticated `/v1/status` reports a nonempty version and the same source
+  commit as the checkout that was just built (including `-dirty` when applicable).
+
+The check retries for up to 15 seconds while a service finishes starting. A
+surviving old listener, a deleted executable, a missing identity field, or a
+commit mismatch fails the start or upgrade with the listener and managed PIDs,
+executables, and expected/reported commits in the error. This deliberately does
+not assume why an old process survived the stop. `ss`, `curl`, `jq`, and `/proc`
+must be available to mt-admin for the verification.
 
 ## See also
 
