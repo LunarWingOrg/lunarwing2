@@ -307,8 +307,7 @@ impl ChannelsConfig {
             )?;
             let max_delayed_message_age_secs =
                 parse_optional_env("XMPP_MAX_DELAYED_MESSAGE_AGE_SECS", 3600u64)?;
-            let muc_history_max_stanzas =
-                parse_optional_env("XMPP_MUC_HISTORY_MAX_STANZAS", 0u32)?;
+            let muc_history_max_stanzas = parse_optional_env("XMPP_MUC_HISTORY_MAX_STANZAS", 0u32)?;
             Some(XmppConfig {
                 jid,
                 password: secrecy::SecretString::from(password),

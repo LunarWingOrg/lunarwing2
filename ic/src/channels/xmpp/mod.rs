@@ -581,9 +581,9 @@ fn build_muc_join_presence(
 ) -> Result<Presence, xmpp_parsers::jid::Error> {
     let room: xmpp_parsers::jid::BareJid = room_jid.parse()?;
     let occupant = room.with_resource_str(nick)?;
-    Ok(Presence::available().with_to(occupant).with_payload(
-        Muc::new().with_history(History::new().with_maxstanzas(history_max_stanzas)),
-    ))
+    Ok(Presence::available()
+        .with_to(occupant)
+        .with_payload(Muc::new().with_history(History::new().with_maxstanzas(history_max_stanzas))))
 }
 
 fn build_muc_affiliation_query(affiliation: &str) -> Result<Element, ChannelError> {
@@ -5582,7 +5582,11 @@ mod tests {
             "bot@example.com".parse::<Jid>().expect("valid bot jid"),
         )
         .with_body(Lang::from(""), "replayed instruction".to_string());
-        msg.from = Some("alice@example.com/laptop".parse::<Jid>().expect("valid sender"));
+        msg.from = Some(
+            "alice@example.com/laptop"
+                .parse::<Jid>()
+                .expect("valid sender"),
+        );
         msg.payloads.push(
             "<delay xmlns='urn:xmpp:delay' stamp='2002-09-10T23:08:25Z'/>"
                 .parse::<Element>()
@@ -5603,7 +5607,10 @@ mod tests {
         .await
         .expect("delayed message handled");
 
-        assert!(rx.try_recv().is_err(), "old delayed message must be dropped");
+        assert!(
+            rx.try_recv().is_err(),
+            "old delayed message must be dropped"
+        );
     }
 
     #[tokio::test]

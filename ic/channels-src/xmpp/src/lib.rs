@@ -616,10 +616,9 @@ mod tests {
 
     #[test]
     fn replay_controls_have_safe_defaults_and_accept_overrides() {
-        let defaults = parse_runtime_config(
-            r#"{"xmpp_jid":"bot@example.com","xmpp_password":"fixture"}"#,
-        )
-        .expect("default config parses");
+        let defaults =
+            parse_runtime_config(r#"{"xmpp_jid":"bot@example.com","xmpp_password":"fixture"}"#)
+                .expect("default config parses");
         assert_eq!(defaults.max_delayed_message_age_secs, 3600);
         assert_eq!(defaults.muc_history_max_stanzas, 0);
 
