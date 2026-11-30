@@ -642,7 +642,11 @@ host's concurrent builds before retrying manually.
   client's test and all-target clippy with `-D warnings`. `ci-config` rejects a
   production entry in the `standalone-deliverables` lane whose `ci` list names
   no blocking job that compiles its manifest, including either plan-driven
-  runner. The sidecar runner prefixes every Cargo command with `taskset -c
+  runner. A production sidecar (manifest under `projects/`) that drops the
+  `standalone-deliverables` opt-in fails as well, and the WASM plan runner only
+  counts for registry tool sources, so naming `wasm-tools-check` cannot stand
+  in for a sidecar (WI#988). The sidecar runner prefixes every Cargo command
+  with `taskset -c
   0-5` and refuses to start one when `taskset` is unavailable. The sidecar job
   follows the `wasm-tools-check` MR, default/release branch, tag, schedule, and
   full-validation rules, with `**/*` changes globs.
