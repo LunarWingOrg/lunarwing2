@@ -275,7 +275,7 @@ impl Agent {
             .tools()
             .tool_definitions_for_user(&message.user_id)
             .await;
-        let initial_tool_defs = if !active_skills.is_empty() {
+        let mut initial_tool_defs = if !active_skills.is_empty() {
             let attenuation = crate::skills::attenuate_tools(&initial_tool_defs, &active_skills);
             if !attenuation.removed_tools.is_empty() {
                 // Surface once per turn at info level so operators can tell why a
@@ -292,6 +292,11 @@ impl Agent {
         } else {
             initial_tool_defs
         };
+        // Skills can attenuate away the tool that carries its MCP server's
+        // instructions; re-attach them to the first surviving tool.
+        self.tools()
+            .attach_server_instructions(&mut initial_tool_defs)
+            .await;
         let cached_prompt = reasoning.build_system_prompt_with_tools(&initial_tool_defs);
         let cached_prompt_no_tools = reasoning.build_system_prompt_with_tools(&[]);
 
@@ -466,7 +471,7 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
             .await;
 
         // Apply trust-based tool attenuation if skills are active.
-        let tool_defs = if !self.active_skills.is_empty() {
+        let mut tool_defs = if !self.active_skills.is_empty() {
             let result = crate::skills::attenuate_tools(&tool_defs, &self.active_skills);
             tracing::debug!(
                 min_trust = %result.min_trust,
@@ -480,6 +485,12 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
         } else {
             tool_defs
         };
+        // Attenuation can drop the tool that carries its MCP server's
+        // instructions; keep the server's contract visible in this context.
+        self.agent
+            .tools()
+            .attach_server_instructions(&mut tool_defs)
+            .await;
 
         // Update context for this iteration
         reason_ctx.available_tools = tool_defs;
