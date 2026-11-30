@@ -4,8 +4,9 @@
 # restore from git, the version-bump refusal and its discard hint, the
 # RIGCORE_MARKER_FILES drift warning (whole crate, not only src/), and the
 # recovery when cargo vendor itself fails or is signalled part-way (rig-core
-# restore even with a dead log reader, stale .vendor-staging* cleanup), and
-# the set check's --prune-removed path (item 1 of v2.2.0.0).
+# restore even with a dead log reader, stale .vendor-staging* cleanup), the
+# set check's --prune-removed path (item 1 of v2.2.0.0), and --prune-version's
+# refusals, successful prune and sequential multi-spec behavior (WI#981).
 # A stub `cargo` plays `cargo vendor` (re-extracts vendor/rig-core pristine:
 # no markers, no LUNARWING-PATCH.md; a version bump also adds a new file) and
 # a stub replaces the network-bound cargo-deny gate, so the harness is
@@ -139,7 +140,7 @@ out=""
 status=0
 run_refresh() {
   : >"$CARGO_CALLS"
-  if out="$(cd "$repo/ic" && PATH="$fixture/bin:$PATH" bash scripts/refresh-vendor.sh 2>&1)"; then
+  if out="$(cd "$repo/ic" && PATH="$fixture/bin:$PATH" bash scripts/refresh-vendor.sh "$@" 2>&1)"; then
     status=0
   else
     status=$?
@@ -369,6 +370,172 @@ printf '[workspace]\n\n[patch.crates-io]\npatched-crate = { path = "patches/patc
 run_refresh_prune
 check '--prune-removed keeps a [patch.crates-io] crate' [ -d "$repo/ic/vendor/patched-crate" ]
 check 'nothing is reported removed for an exempt crate' output_lacks 'removing vendor/'
+reset_fixture
+
+write_vendor_package() {  # <directory> <package-name> <version>
+  local dir="$1" name="$2" version="$3"
+  mkdir -p "$repo/ic/vendor/$dir"
+  printf '[package]\nname = "%s"\nversion = "%s"\n' "$name" "$version" \
+    >"$repo/ic/vendor/$dir/Cargo.toml"
+}
+
+lock_package() {  # <package-name> <version>
+  cat >>"$repo/ic/Cargo.lock" <<EOF
+
+[[package]]
+name = "$1"
+version = "$2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+EOF
+}
+
+vendor_dirs() {
+  (cd "$repo/ic/vendor" && printf '%s\n' */) | LC_ALL=C sort
+}
+
+snapshot_vendor_dirs() {
+  vendor_dirs_before="$(vendor_dirs)"
+}
+
+vendor_dirs_unchanged() {
+  [[ "$(vendor_dirs)" == "$vendor_dirs_before" ]]
+}
+
+check_prune_refusal() {  # <label> <expected-message>
+  local label="$1" message="$2"
+  check "$label exits non-zero" exited_nonzero
+  check "$label reports the script's refusal" output_has "$message"
+  check "$label removes no vendor directory" vendor_dirs_unchanged
+}
+
+# 10. --prune-version requires an argument and exactly name@version. Empty
+#     names and versions are invalid just like a spec with no @ separator.
+snapshot_vendor_dirs
+run_refresh --prune-version
+check_prune_refusal 'missing --prune-version argument' \
+  'refresh-vendor: --prune-version requires name@version'
+check 'missing --prune-version argument exits 2' exited_with 2
+run_refresh --prune-version not-a-spec
+check_prune_refusal 'malformed --prune-version spec' \
+  "refresh-vendor: ERROR invalid --prune-version 'not-a-spec'; expected name@version"
+run_refresh --prune-version '@1.0.0'
+check_prune_refusal 'empty --prune-version package name' \
+  "refresh-vendor: ERROR invalid --prune-version '@1.0.0'; expected name@version"
+run_refresh --prune-version demo@
+check_prune_refusal 'empty --prune-version package version' \
+  "refresh-vendor: ERROR invalid --prune-version 'demo@'; expected name@version"
+
+# 11. A package version in any synced lock cannot be pruned.
+lock_package demo 1.0.0
+write_vendor_package demo demo 1.0.0
+snapshot_vendor_dirs
+run_refresh --prune-version demo@1.0.0
+check_prune_refusal 'locked --prune-version package' \
+  'refresh-vendor: ERROR refusing to prune locked package demo@1.0.0'
+reset_fixture
+
+# 12. Pre-vendored libsignal path dependencies and every [patch.crates-io]
+#     name remain protected even when the requested version is unlocked.
+write_vendor_package libsignal-protocol libsignal-protocol 0.1.0
+write_vendor_package libsignal-protocol-sys libsignal-protocol-sys 0.1.0
+snapshot_vendor_dirs
+run_refresh --prune-version libsignal-protocol@0.1.0
+check_prune_refusal 'libsignal-protocol prune' \
+  'refresh-vendor: ERROR refusing to prune path/patch dependency libsignal-protocol@0.1.0'
+snapshot_vendor_dirs
+run_refresh --prune-version libsignal-protocol-sys@0.1.0
+check_prune_refusal 'libsignal-protocol-sys prune' \
+  'refresh-vendor: ERROR refusing to prune path/patch dependency libsignal-protocol-sys@0.1.0'
+write_vendor_package patched-crate patched-crate 1.0.0
+printf '[workspace]\n\n[patch.crates-io]\npatched-crate = { path = "patches/patched-crate" }\n' \
+  >"$repo/ic/Cargo.toml"
+snapshot_vendor_dirs
+run_refresh --prune-version patched-crate@1.0.0
+check_prune_refusal '[patch.crates-io] prune' \
+  'refresh-vendor: ERROR refusing to prune path/patch dependency patched-crate@1.0.0'
+reset_fixture
+
+# 13. Both possible candidate layouts need a Cargo.toml so their package
+#     identity can be checked before anything is removed.
+lock_package demo 1.0.0
+write_vendor_package demo demo 1.0.0
+mkdir -p "$repo/ic/vendor/demo-2.0.0"
+snapshot_vendor_dirs
+run_refresh --prune-version demo@2.0.0
+check_prune_refusal 'versioned candidate without Cargo.toml' \
+  'refresh-vendor: ERROR cannot identify package in vendor/demo-2.0.0'
+reset_fixture
+lock_package demo 1.0.0
+write_vendor_package demo-1.0.0 demo 1.0.0
+mkdir -p "$repo/ic/vendor/demo"
+snapshot_vendor_dirs
+run_refresh --prune-version demo@2.0.0
+check_prune_refusal 'bare candidate without Cargo.toml' \
+  'refresh-vendor: ERROR cannot identify package in vendor/demo'
+reset_fixture
+
+# 14. Zero matching package manifests and two matching candidate directories
+#     are both refused: exactly one is required.
+lock_package demo 1.0.0
+write_vendor_package demo demo 1.0.0
+snapshot_vendor_dirs
+run_refresh --prune-version demo@2.0.0
+check_prune_refusal 'zero matching prune candidates' \
+  'refresh-vendor: ERROR expected one vendor directory for unlocked demo@2.0.0, found 0'
+reset_fixture
+lock_package demo 1.0.0
+write_vendor_package demo-1.0.0 demo 1.0.0
+write_vendor_package demo demo 2.0.0
+write_vendor_package demo-2.0.0 demo 2.0.0
+snapshot_vendor_dirs
+run_refresh --prune-version demo@2.0.0
+check_prune_refusal 'multiple matching prune candidates' \
+  'refresh-vendor: ERROR expected one vendor directory for unlocked demo@2.0.0, found 2'
+reset_fixture
+
+# 15. An unlocked superseded version is removed beside its locked namesake;
+#     script-only options never reach cargo vendor.
+lock_package demo 1.0.0
+write_vendor_package demo demo 1.0.0
+write_vendor_package demo-0.9.0 demo 0.9.0
+run_refresh --prune-version demo@0.9.0
+check 'successful --prune-version exits 0' exited_ok
+check 'successful --prune-version reports the removal' \
+  output_has 'refresh-vendor: removing vendor/demo-0.9.0 (requested unlocked demo@0.9.0)'
+check 'successful --prune-version removes the unlocked directory' \
+  [ ! -e "$repo/ic/vendor/demo-0.9.0" ]
+check 'successful --prune-version keeps the locked directory' \
+  [ -f "$repo/ic/vendor/demo/Cargo.toml" ]
+check 'successful --prune-version passes the set check' \
+  output_has 'vendor set matches synced Cargo.lock files'
+check '--prune-version and its argument are not forwarded to cargo vendor' \
+  grep -qx 'vendor --locked --no-delete vendor' "$CARGO_CALLS"
+reset_fixture
+
+# 16. Specs are processed in sorted order, one at a time. Keep the existing
+#     non-transactional behavior: an earlier allowed prune survives a later
+#     refusal, even when the refused spec appeared first on the command line.
+lock_package alpha 1.0.0
+write_vendor_package alpha alpha 1.0.0
+write_vendor_package alpha-0.9.0 alpha 0.9.0
+lock_package z-locked 1.0.0
+write_vendor_package z-locked z-locked 1.0.0
+run_refresh --prune-version z-locked@1.0.0 --prune-version alpha@0.9.0
+check 'mixed multi-spec prune exits non-zero on the later refusal' exited_nonzero
+check 'mixed multi-spec prune reports the earlier allowed removal' \
+  output_has 'refresh-vendor: removing vendor/alpha-0.9.0 (requested unlocked alpha@0.9.0)'
+check 'mixed multi-spec prune reports the later locked refusal' \
+  output_has 'refresh-vendor: ERROR refusing to prune locked package z-locked@1.0.0'
+check 'earlier allowed directory stays removed after the later refusal' \
+  [ ! -e "$repo/ic/vendor/alpha-0.9.0" ]
+check 'mixed multi-spec prune keeps the allowed package locked directory' \
+  [ -f "$repo/ic/vendor/alpha/Cargo.toml" ]
+check 'mixed multi-spec prune keeps the refused package directory' \
+  [ -f "$repo/ic/vendor/z-locked/Cargo.toml" ]
+check 'mixed multi-spec prune does not reach the successful set check' \
+  output_lacks 'vendor set matches synced Cargo.lock files'
+check 'mixed multi-spec options are not forwarded to cargo vendor' \
+  grep -qx 'vendor --locked --no-delete vendor' "$CARGO_CALLS"
 reset_fixture
 
 if ((failures > 0)); then
