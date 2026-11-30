@@ -3866,6 +3866,216 @@ mod tests {
         assert!(tool.content.contains("not shown in shared conversations"));
     }
 
+    #[cfg(feature = "libsql")]
+    struct MemoryBatchLoopProvider {
+        calls: Vec<ToolCall>,
+        requests: std::sync::Mutex<Vec<Vec<crate::llm::ChatMessage>>>,
+    }
+
+    #[cfg(feature = "libsql")]
+    #[async_trait]
+    impl LlmProvider for MemoryBatchLoopProvider {
+        fn model_name(&self) -> &str {
+            "memory-batch-loop"
+        }
+
+        fn cost_per_token(&self) -> (Decimal, Decimal) {
+            (Decimal::ZERO, Decimal::ZERO)
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, crate::error::LlmError> {
+            Ok(CompletionResponse {
+                content: "done".to_string(),
+                reasoning: None,
+                input_tokens: 0,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason: FinishReason::Stop,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, crate::error::LlmError> {
+            let call_idx = {
+                let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+                requests.push(request.messages.clone());
+                requests.len() - 1
+            };
+            let tool_calls = if call_idx == 0 {
+                self.calls.clone()
+            } else {
+                Vec::new()
+            };
+            let finish_reason = if tool_calls.is_empty() {
+                FinishReason::Stop
+            } else {
+                FinishReason::ToolUse
+            };
+            Ok(ToolCompletionResponse {
+                content: tool_calls.is_empty().then(|| "done".to_string()),
+                tool_calls,
+                reasoning: None,
+                input_tokens: 0,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+    }
+
+    #[cfg(feature = "libsql")]
+    async fn run_memory_batch_turn(
+        message: crate::channels::IncomingMessage,
+        calls: Vec<ToolCall>,
+        tools: Arc<ToolRegistry>,
+    ) -> Vec<String> {
+        let provider = Arc::new(MemoryBatchLoopProvider {
+            calls,
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        run_loop_turn(message, provider.clone(), tools).await;
+        let requests = provider.requests.lock().unwrap_or_else(|e| e.into_inner());
+        requests
+            .get(1)
+            .expect("memory tool turn plus answer turn")
+            .iter()
+            .filter(|message| message.role == crate::llm::Role::Tool)
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    #[cfg(feature = "libsql")]
+    fn memory_batch_calls(marker: &str) -> Vec<ToolCall> {
+        crate::testing::group_chat_memory::memory_probe_calls(marker)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| ToolCall {
+                id: crate::llm::generate_tool_call_id(0, index),
+                name: name.to_string(),
+                arguments,
+                reasoning: None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn room_memory_tools_never_resolve_or_mutate_workspaces() {
+        use crate::testing::group_chat_memory::{
+            OWNER_SCOPE, ROOM_SENDERS, RoomMemoryHarness, daily_log_path,
+        };
+
+        let harness = RoomMemoryHarness::new().await;
+        let mut failures = Vec::new();
+        for sender in ROOM_SENDERS {
+            let marker = format!("v1-{}", sender.label);
+            let message = crate::channels::IncomingMessage::new(
+                "weechat",
+                sender.scope_id,
+                "read and remember the room context",
+            )
+            .with_sender_id(sender.sender_id)
+            .with_metadata(serde_json::json!({
+                "chat_type": "group",
+                "owner_actor_id": sender.owner_actor_id,
+            }));
+            let outputs =
+                run_memory_batch_turn(message, memory_batch_calls(&marker), harness.registry())
+                    .await;
+            let scopes = harness.take_resolved_scopes();
+            let memory_written = harness
+                .document_contains(OWNER_SCOPE, crate::workspace::paths::MEMORY, &marker)
+                .await
+                || harness
+                    .document_contains(
+                        crate::testing::group_chat_memory::GUEST_SCOPE,
+                        crate::workspace::paths::MEMORY,
+                        &marker,
+                    )
+                    .await;
+            let daily_written = harness
+                .document_contains(OWNER_SCOPE, &daily_log_path(), &marker)
+                .await
+                || harness
+                    .document_contains(
+                        crate::testing::group_chat_memory::GUEST_SCOPE,
+                        &daily_log_path(),
+                        &marker,
+                    )
+                    .await;
+            let reads = outputs
+                .iter()
+                .take(3)
+                .map(|output| output.contains("withheld sentinel"))
+                .collect::<Vec<_>>();
+            println!(
+                "WI975 v1 case={} scope={scopes:?} reads={reads:?} memory_written={memory_written} daily_written={daily_written} outputs={outputs:#?}",
+                sender.label
+            );
+
+            if outputs.len() != 5
+                || outputs
+                    .iter()
+                    .any(|output| !output.contains("cannot run in shared channels"))
+            {
+                failures.push(format!("v1 {} executed a memory tool", sender.label));
+            }
+            if !scopes.is_empty() {
+                failures.push(format!("v1 {} resolved scopes {scopes:?}", sender.label));
+            }
+            if memory_written || daily_written {
+                failures.push(format!("v1 {} persisted room content", sender.label));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn direct_conversation_memory_tools_keep_full_access() {
+        use crate::testing::group_chat_memory::{OWNER_SCOPE, RoomMemoryHarness, daily_log_path};
+
+        let harness = RoomMemoryHarness::new().await;
+        let marker = "v1-direct";
+        let message = crate::channels::IncomingMessage::new(
+            "weechat",
+            OWNER_SCOPE,
+            "read and remember the direct context",
+        )
+        .with_metadata(serde_json::json!({"chat_type": "private"}));
+        let outputs =
+            run_memory_batch_turn(message, memory_batch_calls(marker), harness.registry()).await;
+
+        assert_eq!(outputs.len(), 5);
+        assert!(
+            outputs
+                .iter()
+                .take(3)
+                .all(|output| output.contains("withheld sentinel")),
+            "direct reads failed: {outputs:#?}"
+        );
+        assert_eq!(harness.take_resolved_scopes(), vec![OWNER_SCOPE]);
+        assert!(
+            harness
+                .document_contains(OWNER_SCOPE, crate::workspace::paths::MEMORY, marker)
+                .await
+        );
+        assert!(
+            harness
+                .document_contains(OWNER_SCOPE, &daily_log_path(), marker)
+                .await
+        );
+    }
+
     /// WI#933: the WeeChat guest now stamps `chat_type`, so an
     /// `--interactive-only` (private-only) tool is denied in an IRC room and
     /// allowed in a DM.
