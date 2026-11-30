@@ -809,6 +809,7 @@ fn with_server_instructions(
 
 /// One exposed tool in a model-facing list, used to choose which tool carries
 /// its server's instructions after a context filter has run.
+#[derive(Clone, Copy)]
 pub(crate) struct InstructionCandidate<'a> {
     /// Name of the tool as exposed by this context.
     pub(crate) name: &'a str,
@@ -1155,15 +1156,24 @@ mod tests {
             already_carries: false,
         };
 
-        // The discovery carrier survives: nothing is appended.
-        assert!(
-            server_instruction_carriers(&[carrier, survivor, other, plain]).is_empty(),
-            "a list holding the carrier must not gain a second copy"
+        // The discovery carrier survives for server `a`: no second copy for
+        // it, while server `b` (whose carrier is filtered out) still gets one.
+        let carriers = server_instruction_carriers(&[carrier, survivor, other, plain]);
+        assert_eq!(carriers.len(), 1);
+        assert_eq!(carriers[0].0, 2);
+        assert_eq!(
+            carriers[0].1,
+            format!("{SERVER_INSTRUCTIONS_PREFIX}B rules")
         );
+
+        // Server `a` alone, already carrying its copy: nothing appended.
+        assert!(server_instruction_carriers(&[carrier, survivor]).is_empty());
+        assert!(server_instruction_carriers(&[survivor.clone(), carrier]).is_empty());
 
         // The carrier is filtered out: the first surviving tool of each server
         // carries its own server's text, once.
-        let carriers = server_instruction_carriers(&[survivor, other, plain]);
+        let survivors = [survivor, other, plain];
+        let carriers = server_instruction_carriers(&survivors);
         assert_eq!(carriers.len(), 2);
         assert_eq!(carriers[0].0, 0);
         assert_eq!(
