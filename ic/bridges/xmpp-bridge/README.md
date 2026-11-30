@@ -180,10 +180,12 @@ do not expire messages when their gap is below the threshold. Choose a
 threshold above the configured poll interval and expected processing delays;
 a long processing stall is indistinguishable from poller downtime here.
 Missing values use the one-hour default; unreadable or invalid values also warn.
-Managed bridge env re-renders preserve a configured numeric value, including
-an explicit zero. Delay-stamp filtering is independent and also covers the
-first poll after a bridge restart, which queue-age expiry intentionally does
-not expire.
+A managed upgrade rewrites the historical generated default of `0` to `3600`
+(the old value is indistinguishable from an untended render); to keep expiry
+off, set `XMPP_BRIDGE_STALE_QUEUE_SECS=0` together with
+`XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1`, which re-renders preserve. Delay-stamp
+filtering is independent and also covers the first poll after a bridge restart,
+which queue-age expiry intentionally does not expire.
 
 Neither drains nor queue expiry protects acknowledged messages already queued
 in the daemon at restart. That durability gap (WI#854 D3) remains open.
