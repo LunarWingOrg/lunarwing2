@@ -512,10 +512,10 @@ impl HybridStore {
         let search_prefixes = [KNOWLEDGE_PREFIX, ORCHESTRATOR_PREFIX];
 
         for prefix in search_prefixes {
-            for entry in self
+            let (entries, _) = self
                 .file_entries(ws, prefix, &[".md", ".json", ".py"])
-                .await
-            {
+                .await;
+            for entry in entries {
                 match ws.read(&entry.path).await {
                     Ok(doc) => {
                         // Try frontmatter format first, then JSON
@@ -727,7 +727,8 @@ impl HybridStore {
     /// debug it was invisible under the default log filter and the record then
     /// also vanished from every listing and schedule. `kind` names the record
     /// family so the warning reads without a stack of surrounding context. One
-    /// aggregate warning per kind reports the total dropped (WI#964).
+    /// aggregate warning per kind reports the total dropped (WI#964), counting
+    /// each failed directory listing once (WI#979).
     ///
     /// The per-file warning carries UUID-validated identifiers, the operator-facing path
     /// and a static error class. Directory slugs in that path can derive from
@@ -745,8 +746,9 @@ impl HybridStore {
         F: Fn(T) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        let mut dropped_records = 0usize;
-        for entry in self.file_entries(ws, directory, &[".json"]).await {
+        let (entries, listing_failures) = self.file_entries(ws, directory, &[".json"]).await;
+        let mut dropped_records = listing_failures;
+        for entry in entries {
             match self.read_workspace(ws, &entry.path).await {
                 Ok(doc) => match serde_json::from_str::<T>(&doc.content) {
                     Ok(value) => on_value(value).await,
@@ -786,30 +788,32 @@ impl HybridStore {
             warn!(
                 kind = %kind,
                 dropped_records,
-                "engine boot: dropped {kind} records after read or parse failures; \
-                 repair the stored files to restore them"
+                "engine boot: dropped {kind} records after read, parse, or listing failures; \
+                 repair the stored files or restore directory access to recover them"
             );
         }
     }
 
     /// List files under a directory, recursing one level into subdirectories.
     /// Listing failures warn with a static error class; full backend errors stay
-    /// at debug. A failed listing cannot contribute a reliable dropped-record count.
+    /// at debug. The second return value counts failed listings, not an unreliable
+    /// estimate of the records hidden by them.
     async fn file_entries(
         &self,
         ws: &Workspace,
         directory: &str,
         extensions: &[&str],
-    ) -> Vec<WorkspaceEntry> {
+    ) -> (Vec<WorkspaceEntry>, usize) {
         let top = match self.list_workspace(ws, directory).await {
             Ok(entries) => entries,
             Err(error) => {
                 warn_workspace_listing_failure(directory, &error);
-                return Vec::new();
+                return (Vec::new(), 1);
             }
         };
 
         let mut files = Vec::new();
+        let mut listing_failures = 0usize;
         for entry in top {
             if entry.is_directory {
                 match self.list_workspace(ws, &entry.path).await {
@@ -817,13 +821,16 @@ impl HybridStore {
                         !child.is_directory
                             && extensions.iter().any(|ext| child.path.ends_with(ext))
                     })),
-                    Err(error) => warn_workspace_listing_failure(&entry.path, &error),
+                    Err(error) => {
+                        listing_failures += 1;
+                        warn_workspace_listing_failure(&entry.path, &error);
+                    }
                 }
             } else if extensions.iter().any(|ext| entry.path.ends_with(ext)) {
                 files.push(entry);
             }
         }
-        files
+        (files, listing_failures)
     }
 
     async fn persist_json<T: serde::Serialize>(&self, path: String, value: &T) {
@@ -3814,7 +3821,7 @@ mod tests {
                 lines,
                 "WARN",
                 &[
-                    "engine boot: dropped project records after read or parse failures",
+                    "engine boot: dropped project records after read, parse, or listing failures",
                     "dropped_records=2",
                 ],
             )?;
@@ -3962,12 +3969,11 @@ mod tests {
             .lock()
             .await
             .insert(PROJECTS_PREFIX.to_owned());
-        assert!(
-            store
-                .file_entries(&workspace, PROJECTS_PREFIX, &[".json"])
-                .await
-                .is_empty()
-        );
+        let (entries, listing_failures) = store
+            .file_entries(&workspace, PROJECTS_PREFIX, &[".json"])
+            .await;
+        assert!(entries.is_empty());
+        assert_eq!(listing_failures, 1);
         store
             .fail_workspace_lists
             .lock()
@@ -3978,12 +3984,9 @@ mod tests {
             .lock()
             .await
             .insert(nested_directory.clone());
-        assert!(
-            store
-                .file_entries(&workspace, PROJECTS_PREFIX, &[".json"])
-                .await
-                .is_empty()
-        );
+        store
+            .load_map::<Project, _, _>(&workspace, PROJECTS_PREFIX, "project", |_| async {})
+            .await;
 
         let top_field = format!("directory={PROJECTS_PREFIX:?}");
         let nested_field = format!("directory={nested_directory:?}");
@@ -4004,6 +4007,14 @@ mod tests {
                     "engine boot: failed to list workspace directory",
                     &nested_field,
                     "error_kind=search",
+                ],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "engine boot: dropped project records after read, parse, or listing failures",
+                    "dropped_records=1",
                 ],
             )?;
             assert_no_log_carries_at_or_above(lines, "injected workspace listing failure", "WARN")
@@ -4288,7 +4299,7 @@ mod tests {
                 lines,
                 "WARN",
                 &[
-                    "engine boot: dropped project records after read or parse failures",
+                    "engine boot: dropped project records after read, parse, or listing failures",
                     "dropped_records=1",
                 ],
             )?;

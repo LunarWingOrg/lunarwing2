@@ -911,6 +911,20 @@ fn store_cache(
     }
 }
 
+fn store_vision_response(
+    cache: &DashMap<String, CachedResponse>,
+    key: String,
+    response: &VisionAnalyzeResponse,
+    cache_dir: &Option<PathBuf>,
+) {
+    if response.meta.degradation.is_some() {
+        return;
+    }
+    if let Ok(json_str) = serde_json::to_string(response) {
+        store_cache(cache, key, json_str, cache_dir);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum VlTaskType {
     OcrSupplement,
@@ -1255,9 +1269,7 @@ async fn vision_analyze_handler(
     if state.config.enable_cache {
         let cache_key =
             generate_cache_key(&normalized_image, &req.prompt, &req.mode, &req.detail_level);
-        if let Ok(json_str) = serde_json::to_string(&response) {
-            store_cache(&state.cache, cache_key, json_str, &cache_dir);
-        }
+        store_vision_response(&state.cache, cache_key, &response, &cache_dir);
     }
 
     state
@@ -2080,6 +2092,24 @@ async fn main() {
 mod tests {
     use super::*;
 
+    fn vision_analyze_response(degradation: Option<&str>) -> VisionAnalyzeResponse {
+        VisionAnalyzeResponse {
+            mode_used: "text".to_string(),
+            ocr: OcrResult {
+                full_text: "recognized text".to_string(),
+                blocks: Vec::new(),
+                avg_confidence: 0.9,
+            },
+            vision: None,
+            meta: MetaInfo {
+                backends_used: vec!["tesseract".to_string()],
+                latency_ms: 1,
+                tokens_used: None,
+                degradation: degradation.map(str::to_string),
+            },
+        }
+    }
+
     #[test]
     fn image_size_limit_applies_to_decoded_bytes() {
         let max_size = vec![0; MAX_IMAGE_SIZE];
@@ -2140,6 +2170,38 @@ mod tests {
         let first = cache_file_path(&cache_dir, "first").expect("first cache path");
         let second = cache_file_path(&cache_dir, "second").expect("second cache path");
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn degraded_vision_response_is_not_cached() {
+        let temp_dir = tempfile::tempdir().expect("create cache directory");
+        let cache_dir = Some(temp_dir.path().to_path_buf());
+        let cache = DashMap::new();
+        let response =
+            vision_analyze_response(Some("vision backend call failed; answered with OCR only"));
+
+        store_vision_response(&cache, "shared-key".to_string(), &response, &cache_dir);
+
+        assert!(cache.is_empty());
+        let cache_path = cache_file_path(&cache_dir, "shared-key").expect("cache path");
+        assert!(!cache_path.exists());
+    }
+
+    #[test]
+    fn healthy_vision_response_is_cached_in_memory_and_on_disk() {
+        let temp_dir = tempfile::tempdir().expect("create cache directory");
+        let cache_dir = Some(temp_dir.path().to_path_buf());
+        let cache = DashMap::new();
+        let response = vision_analyze_response(None);
+
+        store_vision_response(&cache, "shared-key".to_string(), &response, &cache_dir);
+
+        let cached = check_cache(&cache, "shared-key", &cache_dir).expect("cached response");
+        let cached: serde_json::Value = serde_json::from_str(&cached).expect("cached JSON");
+        assert_eq!(cached["ocr"]["full_text"], "recognized text");
+        assert!(cached["meta"].get("degradation").is_none());
+        let cache_path = cache_file_path(&cache_dir, "shared-key").expect("cache path");
+        assert!(cache_path.exists());
     }
 
     #[test]

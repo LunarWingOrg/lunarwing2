@@ -901,10 +901,11 @@ Generic record hydration has the same per-file and aggregate warnings for
 projects, conversations, threads, step batches, event batches, and leases. Each
 `load_map` invocation emits at most one boot-level aggregate naming its `kind`
 and `dropped_records` count (WI#964). That count includes discovered files that
-fail to read or parse. A top-level or nested directory-listing failure instead
-emits its own WARN with `directory` and a static `error_kind`, because the
-number of records hidden by a failed listing is unknowable; raw backend errors
-remain at DEBUG.
+fail to read or parse, plus one for each failed top-level or nested directory
+listing (WI#979). Each listing failure also emits its own WARN with `directory`
+and a static `error_kind`; the increment is per failed listing, not an estimate
+of the unknowable number of records hidden by it. Raw backend errors remain at
+DEBUG.
 
 The daily thread budget (`max_threads_per_day`,
 default 30 via `DEFAULT_MAX_THREADS_PER_DAY` since work item #189, 0 =
@@ -2156,7 +2157,7 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#954)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#954, WI#973)
 
 The bridge reads the workspace prompt once during thread-manager initialization
 and supplies **two** variants: the direct-context composition via
@@ -2181,11 +2182,17 @@ not channel-specific — every Engine-V2-routed channel (`xmpp`, `darkirc`,
 `weechat`) gets it, whether or not the channel's `chat_type` stamp is correct.
 
 The executor assembles its complete prompt only when the thread has no System
-message. On a shared thread, any stored System message whose
-`system_prompt_scope` is not `shared` is removed and recomposed from the group
-preamble or generic persona, whether or not a group preamble is available;
-conversation history is retained. Direct threads retain their stored System
-message unchanged.
+message. New shared-thread prompts record `system_prompt_scope` as
+`shared-group` or `shared-generic`, distinguishing a real group preamble from
+the generic persona. A generic prompt is recomposed when a group preamble
+becomes available, restoring the tenant persona without discarding conversation
+history; until then it is retained. Legacy `shared` stamps do not identify the
+variant, so they likewise receive a one-time upgrade when a group preamble is
+available. A `shared-group` prompt is retained even if the group preamble later
+becomes unavailable. Any non-shared scope on a shared thread is still removed
+and recomposed from the group preamble or generic persona, whether or not a
+group preamble is available. Direct threads retain their stored System message
+unchanged.
 
 The gateway's **Settings → System Prompt** editor writes primary-scope workspace
 documents. Its authenticated `/api/prompts/preview` endpoint independently
@@ -2233,8 +2240,11 @@ history or copied into authentication retries.
 Images a tool returns next to its text result (MCP `image` content blocks,
 for example desktop screenshots) use the same transient delivery. The effect
 adapter receives them validated (`crate::tools::images`: magic-byte type
-check, PNG/JPEG/GIF/WebP, at most 4 images, 5 MiB each, 7 MiB per result)
-and parks them by thread in the bridge mailbox (`ic/src/bridge/action_images.rs`).
+check, PNG/JPEG/GIF/WebP, at most 4 images and 3,096,576 decoded bytes
+(about 2.95 MiB), both per image and per result) and parks them by thread in
+the bridge mailbox (`ic/src/bridge/action_images.rs`). The shared byte budget
+derives from the 4 MiB stdio/unix JSON-RPC line cap and also applies to HTTP
+MCP servers, which have no such line cap.
 The mailbox holds at most 16 batches and 32 MiB total across threads. It drops
 batches aged 300 seconds or more on its next read or write. Forwarding the
 images leaves the text result intact. For a main model request with explicit

@@ -18,7 +18,8 @@ use crate::tools::mcp::protocol::{
 };
 use crate::tools::tool::ToolError;
 
-const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest newline-delimited JSON-RPC frame accepted from a stream transport.
+pub(crate) const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct McpNotificationState {

@@ -15,12 +15,20 @@
 use base64::Engine;
 
 use crate::channels::image_mime::{ImageLimits, sniff_image_mime};
+use crate::tools::mcp::transport::MAX_JSONRPC_LINE_BYTES;
+
+/// Space reserved for JSON-RPC framing, content metadata and accompanying text.
+const JSONRPC_IMAGE_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// Largest decoded image payload whose base64 representation fits one JSON-RPC line.
+const MAX_TOOL_RESULT_IMAGE_BYTES: usize =
+    (MAX_JSONRPC_LINE_BYTES - JSONRPC_IMAGE_OVERHEAD_BYTES) / 4 * 3;
 
 /// Bounds for the images of one tool result.
 pub(crate) const TOOL_RESULT_IMAGE_LIMITS: ImageLimits = ImageLimits {
     max_count: 4,
-    max_bytes: 5 * 1024 * 1024,
-    max_total_bytes: 7 * 1024 * 1024,
+    max_bytes: MAX_TOOL_RESULT_IMAGE_BYTES,
+    max_total_bytes: MAX_TOOL_RESULT_IMAGE_BYTES,
 };
 
 /// Image-bearing steps (one batch of tool calls) whose images are still
@@ -361,6 +369,30 @@ mod tests {
     }
 
     #[test]
+    fn image_budgets_fit_within_jsonrpc_line() {
+        let image = test_png_of_size(MAX_TOOL_RESULT_IMAGE_BYTES);
+        let encoded = b64(&image);
+        assert!(ToolImage::from_base64(&encoded).is_ok());
+
+        let response = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "image", "data": encoded, "mimeType": "image/png"}],
+                "isError": false,
+            },
+        }))
+        .expect("serialize image response");
+        assert!(response.len() <= MAX_JSONRPC_LINE_BYTES);
+
+        let oversized = test_png_of_size(MAX_TOOL_RESULT_IMAGE_BYTES + 1);
+        assert_eq!(
+            ToolImage::from_base64(&b64(&oversized)),
+            Err(ToolImageRejection::TooLarge)
+        );
+    }
+
+    #[test]
     fn debug_output_never_contains_image_bytes() {
         let image = ToolImage::from_bytes(PNG.to_vec()).expect("png");
         let debug = format!("{image:?}");
@@ -423,7 +455,7 @@ mod tests {
             TOOL_RESULT_IMAGE_LIMITS.max_count
         );
 
-        let big = test_png_of_size(4 * 1024 * 1024);
+        let big = test_png_of_size(TOOL_RESULT_IMAGE_LIMITS.max_total_bytes);
         let mut collector = ToolImageCollector::default();
         collector.push_base64(&b64(&big));
         collector.push_base64(&b64(&big));
