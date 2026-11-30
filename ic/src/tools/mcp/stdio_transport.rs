@@ -479,13 +479,21 @@ impl StdioMcpTransport {
 
     /// Snapshot the stderr tail after giving the drain task a bounded moment
     /// to finish. The reader sees stdout EOF the instant the child exits,
-    /// while the fatal line may still be moving out of the stderr pipe.
+    /// while the fatal line may still be moving out of the stderr pipe. Only a
+    /// terminal child is awaited here: for a live server the drain keeps
+    /// running and the tail is whatever has arrived so far.
     async fn settled_stderr_tail(&self) -> Option<String> {
-        let child_exited = matches!(self.exit_status().await, Ok(Some(_)));
-        if child_exited || self.reader_finished().await {
+        if matches!(self.exit_status().await, Ok(Some(_))) {
             let handle = self.stderr_handle.lock().await.take();
-            if let Some(handle) = handle {
-                let _ = tokio::time::timeout(MCP_STDERR_SETTLE_TIMEOUT, handle).await;
+            if let Some(mut handle) = handle {
+                if tokio::time::timeout(MCP_STDERR_SETTLE_TIMEOUT, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    // The child is gone, so a pipe still open belongs to a
+                    // grandchild; stop the drain instead of leaking the task.
+                    handle.abort();
+                }
             }
         }
         self.stderr_tail()
