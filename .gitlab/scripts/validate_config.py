@@ -3119,7 +3119,7 @@ def validate_standalone_compile_coverage(merged: dict, errors: list[str]) -> Non
         crate_dir = (ROOT / manifest).parent.relative_to(ROOT).as_posix()
         source_dir = posixpath.relpath(crate_dir, CARGO_CI_DIRECTORY)
         if not any(
-            compiling_job_covers(job, source_dir, merged)
+            compiling_job_covers(job, source_dir, merged) or sidecar_plan_job_covers(job, merged)
             for job in ci
             if isinstance(job, str)
         ):
@@ -3129,16 +3129,30 @@ def validate_standalone_compile_coverage(merged: dict, errors: list[str]) -> Non
             )
 
 
+def sidecar_plan_job_covers(job_name: str, merged: dict) -> bool:
+    """Only the dedicated sidecar job gains the sidecar-plan exception."""
+    if job_name != STANDALONE_SIDECAR_PLAN_JOB or job_name not in merged:
+        return False
+    effective = resolve_extends(merged.get(job_name), merged)
+    if effective.get("allow_failure") is True or effective.get(EXTENDS_TRUNCATED_KEY):
+        return False
+    text = "\n".join(
+        _script_text(effective.get(key)) for key in ("before_script", "script")
+    )
+    return STANDALONE_SIDECAR_PLAN_RUNNER in text
+
+
 def compiling_job_covers(job_name: str, source_dir: str, merged: dict) -> bool:
     """True when ``job_name`` is a blocking job that compiles ``source_dir``.
 
     A job covers a tool when its extends-resolved ``before_script`` or
     ``script`` runs a cargo compile of that crate — from inside the crate's
     directory or with ``--manifest-path`` naming its manifest, directly or
-    through ``cargo-ci.sh`` — or runs a plan-driven runner selected by the same
-    deliverable metadata. A path that only appears in the text (an ``echo``, a
-    comment, a lone ``cd``) is not coverage (WI#825). Templates and missing jobs
-    never count.
+    through ``cargo-ci.sh`` — or runs the WASM plan-driven runner. A path that
+    only appears in the text (an ``echo``, a comment, a lone ``cd``) is not
+    coverage (WI#825). Templates and missing jobs never count. The standalone
+    sidecar runner has its own exception in ``sidecar_plan_job_covers`` so it
+    cannot stand in for a tool's WASM build.
     """
     if job_name.startswith(".") or job_name not in merged:
         return False
@@ -3149,7 +3163,7 @@ def compiling_job_covers(job_name: str, source_dir: str, merged: dict) -> bool:
         _script_text(effective.get(key))
         for key in ("before_script", "script")
     )
-    if WASM_TOOL_PLAN_RUNNER in text or STANDALONE_SIDECAR_PLAN_RUNNER in text:
+    if WASM_TOOL_PLAN_RUNNER in text:
         return True
     crate_dir = posixpath.normpath(posixpath.join("ic", source_dir))
     cwd = ""
