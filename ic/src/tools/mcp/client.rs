@@ -851,10 +851,7 @@ pub(crate) fn server_instruction_carriers(
             already_carries: false,
         });
         group.already_carries |= candidate.already_carries;
-        if group
-            .carrier
-            .is_none_or(|(_, name)| candidate.name < name)
-        {
+        if group.carrier.is_none_or(|(_, name)| candidate.name < name) {
             group.carrier = Some((index, candidate.name));
         }
     }
@@ -1866,13 +1863,9 @@ mod tests {
                     ),
                 ],
             ));
-            let config = McpServerConfig::new_stdio(
-                "desktop",
-                "connector",
-                Vec::new(),
-                HashMap::new(),
-            )
-            .with_always_require_approval(["alpha"]);
+            let config =
+                McpServerConfig::new_stdio("desktop", "connector", Vec::new(), HashMap::new())
+                    .with_always_require_approval(["alpha"]);
             let client = McpClient::new_with_transport(
                 "desktop",
                 transport,
