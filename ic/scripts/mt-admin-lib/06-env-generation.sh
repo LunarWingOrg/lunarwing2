@@ -2004,15 +2004,29 @@ write_tenant_bridge_env() {
   fi
 
   rm -f -- "$lunarwing_snapshot"
-  local bridge_snapshot stale_queue_secs max_delayed_age muc_history
+  local bridge_snapshot stale_queue_secs stale_queue_pinned max_delayed_age muc_history
   _snapshot_tenant_env "$name" "$path" bridge_snapshot
   stale_queue_secs="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
+  stale_queue_pinned="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
   max_delayed_age="$(_read_env_value "$bridge_snapshot" XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)"
   muc_history="$(_read_env_value "$bridge_snapshot" XMPP_MUC_HISTORY_MAX_STANZAS)"
   rm -f -- "$bridge_snapshot"
   if [[ -n "$stale_queue_secs" && ! "$stale_queue_secs" =~ ^[0-9]+$ ]]; then
     warn_err "invalid XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'; using the default expiry"
     stale_queue_secs=3600
+  fi
+  # WI#970: every pre-WI#970 render wrote 0 ("expiry off") because that was the
+  # shipped default, so a preserved 0 is indistinguishable from an operator
+  # opt-out. Migrate it once to the new default; an operator who wants expiry
+  # off sets XMPP_BRIDGE_STALE_QUEUE_SECS=0 together with the pin below, which
+  # this writer preserves verbatim.
+  if [[ "$stale_queue_secs" == 0 && "$stale_queue_pinned" != 1 ]]; then
+    stale_queue_secs=3600
+    say "migrated XMPP_BRIDGE_STALE_QUEUE_SECS for '$name' from the historical 0 default to 3600 (pin 0 to keep expiry off)"
+  fi
+  local stale_queue_pin_line=""
+  if [[ "$stale_queue_pinned" == 1 ]]; then
+    stale_queue_pin_line=$'\nXMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1'
   fi
   if [[ -n "$max_delayed_age" && ! "$max_delayed_age" =~ ^[0-9]+$ ]]; then
     warn_err "invalid XMPP_MAX_DELAYED_MESSAGE_AGE_SECS for '$name'; using the default age limit"
@@ -2032,7 +2046,7 @@ IRONCLAW_BASE_DIR=$state_dir
 XMPP_BRIDGE_BIND=127.0.0.1:${bridge_port}
 XMPP_BRIDGE_TOKEN=$bridge_token
 XMPP_BRIDGE_MAX_MESSAGES=256
-XMPP_BRIDGE_STALE_QUEUE_SECS=${stale_queue_secs:-3600}
+XMPP_BRIDGE_STALE_QUEUE_SECS=${stale_queue_secs:-3600}${stale_queue_pin_line}
 XMPP_MAX_DELAYED_MESSAGE_AGE_SECS=${max_delayed_age:-3600}
 XMPP_MUC_HISTORY_MAX_STANZAS=${muc_history:-0}
 RUST_LOG=xmpp_bridge=info,info
@@ -2050,6 +2064,24 @@ XMPP_RESOURCE=$name
 XMPP_BRIDGE_WAIT_SECONDS=15
 ENVEOF
   say "wrote: $path"
+}
+
+# WI#970: an existing bridge env carries the historical default of 0 ("expiry
+# off") that pre-WI#970 renders wrote, so upgrades must migrate it. A literal
+# 0 is indistinguishable from an operator opt-out, so the pin line opts out:
+# set XMPP_BRIDGE_STALE_QUEUE_SECS=0 and XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1.
+migrate_tenant_xmpp_bridge_replay_defaults() {  # <tenant>
+  local name="$1" path snapshot value pinned
+  path="$(tenant_env_dir "$name")/xmpp-bridge.env"
+  [[ -e "$path" || -L "$path" ]] || return 0
+  _snapshot_tenant_env "$name" "$path" snapshot
+  value="$(_read_env_value "$snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
+  pinned="$(_read_env_value "$snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
+  rm -f -- "$snapshot"
+  [[ "$value" == 0 && "$pinned" != 1 ]] || return 0
+  _tenant_env_replace "$name" "$path" XMPP_BRIDGE_STALE_QUEUE_SECS 3600 \
+    || die "could not migrate XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'"
+  say "migrated XMPP_BRIDGE_STALE_QUEUE_SECS for '$name' from the historical 0 default to 3600 (pin 0 to keep expiry off)"
 }
 
 write_tenant_proxy_env() {

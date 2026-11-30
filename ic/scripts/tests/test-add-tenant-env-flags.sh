@@ -1549,6 +1549,16 @@ assert_eq "bridge re-render preserves stale queue policy" "$(bridgeval XMPP_BRID
 assert_eq "bridge re-render preserves disabled delay filtering" "$(bridgeval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" 0
 assert_eq "bridge re-render preserves MUC history bound" "$(bridgeval XMPP_MUC_HISTORY_MAX_STANZAS)" 4
 
+# WI#970: the 0 that pre-WI#970 renders wrote is migrated on re-render, unless
+# the operator pins the opt-out (AQK-1).
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="0"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost" >/dev/null
+assert_eq "bridge re-render migrates the historical 0 default" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="0"\nXMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost" >/dev/null
+assert_eq "bridge re-render keeps a pinned expiry opt-out" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 0
+assert_eq "bridge re-render preserves the expiry pin marker" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)" 1
+
 # A daemon allowlist with no owner must not gain one in the bridge env.
 printf 'XMPP_ALLOW_FROM=user@xmpp.localhost\n' >>"$MT_FIXTURE/env/lunarwing.env"
 out="$(run_bridge_writer "")"

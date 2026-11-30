@@ -75,7 +75,7 @@ The WASM channel defaults to reaching the bridge at `http://127.0.0.1:8787`
 | `XMPP_BRIDGE_BIND` | `127.0.0.1:8787` | Listen address. Non-loopback clients are always rejected regardless of bind. |
 | `XMPP_BRIDGE_TOKEN` | _(unset)_ | Bearer token required on every request when set. Empty/unset disables token auth (loopback restriction still applies). |
 | `XMPP_BRIDGE_MAX_MESSAGES` | `2048` | Inbound ring-buffer capacity. Values `<= 0` or unparseable fall back to the default. The production systemd unit sets this to `1024`. |
-| `XMPP_BRIDGE_STALE_QUEUE_SECS` | `3600` | Queue-expiry threshold, minimum 120 seconds; `0` disables it. On the first poll after at least this long without a poll, discard pending, never-served messages at least this old. Missing values use the one-hour default; unreadable or invalid values also warn. Managed env re-renders preserve an explicit numeric value, including `0`. |
+| `XMPP_BRIDGE_STALE_QUEUE_SECS` | `3600` | Queue-expiry threshold, minimum 120 seconds; `0` disables it. On the first poll after at least this long without a poll, discard pending, never-served messages at least this old. Missing values use the one-hour default; unreadable or invalid values also warn. A managed upgrade rewrites the historical generated default of `0` to `3600`; to keep expiry off, set both `XMPP_BRIDGE_STALE_QUEUE_SECS=0` and `XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1`, which re-renders preserve. |
 | `XMPP_MAX_DELAYED_MESSAGE_AGE_SECS` | `3600` | Channel/configure-helper setting forwarded as `max_delayed_message_age_secs`. Drop an inbound stanza whose XEP-0203 `<delay stamp=…>` is older than this limit instead of emitting it as a new instruction; `0` allows delayed deliveries of any age. |
 | `XMPP_MUC_HISTORY_MAX_STANZAS` | `0` | Channel/configure-helper setting forwarded as `muc_history_max_stanzas`. Every MUC join includes `<history maxstanzas=…>`; the default requests no room history. |
 | `RUST_LOG` | `info` | Standard `tracing` env filter. |
@@ -286,8 +286,10 @@ The check retries for up to 15 seconds while a service finishes starting. A
 surviving old listener, a deleted executable, a missing identity field, or a
 commit mismatch fails the start or upgrade with the listener and managed PIDs,
 executables, and expected/reported commits in the error. This deliberately does
-not assume why an old process survived the stop. `ss`, `curl`, `jq`, and `/proc`
-must be available to mt-admin for the verification.
+not assume why an old process survived the stop. The listener lookup uses `ss`
+when iproute2 is installed and otherwise maps the listening socket inode from
+`/proc/net/tcp{,6}` to its `/proc/<pid>/fd` owners, so the check does not depend
+on `ss` being present. `curl`, `jq`, and `/proc` are required.
 
 ## See also
 
