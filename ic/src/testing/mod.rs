@@ -20,6 +20,8 @@
 
 pub mod credentials;
 pub mod fault_injection;
+#[cfg(feature = "libsql")]
+pub mod group_chat_memory;
 
 use std::sync::Arc;
 use std::sync::Mutex;
