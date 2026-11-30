@@ -390,6 +390,11 @@ impl Thread {
         self
     }
 
+    /// Whether this is a top-level turn in an externally visible shared room.
+    pub fn is_room_turn(&self) -> bool {
+        self.config.shared_conversation && self.parent_id.is_none()
+    }
+
     pub fn owner_id(&self) -> OwnerId<'_> {
         OwnerId::from_user_id(&self.user_id)
     }
@@ -758,6 +763,28 @@ mod tests {
         )
         .with_parent(parent.id);
         assert_eq!(child.parent_id, Some(parent.id));
+    }
+
+    #[test]
+    fn room_turn_excludes_direct_and_child_threads() {
+        let mut room = make_thread();
+        assert!(!room.is_room_turn());
+
+        room.config.shared_conversation = true;
+        assert!(room.is_room_turn());
+
+        let child = Thread::new(
+            "child goal",
+            ThreadType::Research,
+            room.project_id,
+            "test-user",
+            ThreadConfig {
+                shared_conversation: true,
+                ..ThreadConfig::default()
+            },
+        )
+        .with_parent(room.id);
+        assert!(!child.is_room_turn());
     }
 
     #[test]
