@@ -456,13 +456,15 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   only on the add-tenant path — never
   by `configure-study-mcp` or `upgrade-tenant` — so existing tenants upgraded
   to a seed-capable binary are never seeded.
-- **Normalized path collisions (WI#942)** — bootstrap and additive refresh sort
-  eligible source paths before import. If slug normalization gives multiple
-  sources the same workspace path, the first source path wins. Every additional
-  source emits a warning naming the target, kept source, and discarded source,
-  and increments `notes_collided`. `notes_found` still includes every eligible
-  source file; colliding losers increment neither `notes_skipped_existing` nor
-  `notes_failed`.
+- **Source-name normalization and path collisions (WI#942, WI#944)** — bootstrap
+  and additive refresh lowercase source names, map `_` and `.` to `-`, and
+  collapse repeated dashes. The dot mapping recovers legacy names such as
+  `main.rs.md` as `main-rs.md`. Eligible source paths are sorted before import;
+  if normalization gives multiple sources the same workspace path, the first
+  source path wins. Every additional source emits a warning naming the target,
+  kept source, and discarded source, and increments `notes_collided`.
+  `notes_found` still includes every eligible source file; colliding losers
+  increment neither `notes_skipped_existing` nor `notes_failed`.
 
 ### Additive refresh (Phase 4)
 

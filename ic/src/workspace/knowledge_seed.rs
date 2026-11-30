@@ -412,12 +412,12 @@ async fn apply_parsed_note(
 
 /// Enumerate importable note files, sorted for a deterministic pass order.
 ///
-/// Mirrors the lw2studymcp slug rules (lowercase, `_` → `-`, collapsed
-/// dashes). Dotfiles, non-Markdown files, symlinks, and the reserved
-/// coordination wire namespace are skipped. Invalid slugs are logged and
-/// counted as invalid source notes. When normalized sources target the same
-/// workspace path, the first source path wins and every other source is
-/// logged and counted as a collision.
+/// Extends the lw2studymcp slug rules (lowercase, `_` → `-`, collapsed
+/// dashes) with `.` → `-` for legacy dotted source names. Dotfiles,
+/// non-Markdown files, symlinks, and the reserved coordination wire namespace
+/// are skipped. Invalid slugs are logged and counted as invalid source notes.
+/// When normalized sources target the same workspace path, the first source
+/// path wins and every other source is logged and counted as a collision.
 fn collect_note_files(notes_dir: &Path) -> CollectedNotes {
     let mut notes = Vec::new();
     let mut skipped_invalid = 0_u32;
@@ -516,14 +516,14 @@ fn deduplicate_notes(notes: Vec<NoteFile>) -> CollectedNotes {
     collected
 }
 
-/// Normalize a directory or file-stem name into a canonical slug, matching
-/// lw2studymcp `topic_slug` semantics.
+/// Normalize a directory or file-stem name into a canonical slug, extending
+/// lw2studymcp `topic_slug` semantics to recover legacy dotted source names.
 fn normalize_slug(raw: &str) -> String {
     let mut slug = String::with_capacity(raw.len());
     let mut last_dash = true; // trims leading dashes too
     for ch in raw.trim().chars() {
         let ch = match ch {
-            '_' => '-',
+            '_' | '.' => '-',
             other => other.to_ascii_lowercase(),
         };
         if ch == '-' {
@@ -877,9 +877,11 @@ mod tests {
     }
 
     #[test]
-    fn normalize_slug_matches_lw2studymcp_rules() {
+    fn normalize_slug_matches_canonical_rules_and_recovers_dotted_names() {
         assert_eq!(normalize_slug("My_Topic__Name"), "my-topic-name");
         assert_eq!(normalize_slug("--lead_trail--"), "lead-trail");
+        assert_eq!(normalize_slug("main.rs"), "main-rs");
+        assert_eq!(normalize_slug("profile..rs"), "profile-rs");
         assert_eq!(normalize_slug("plain"), "plain");
     }
 
@@ -895,6 +897,7 @@ mod tests {
         write("rarity", "real-note.md");
         write("rarity", "UPPER_Slug.md");
         write("rarity", "main.rs.md");
+        write("rarity", "invalid!.md");
         write("coord-rarity-deadbeef", "wire-note.md");
         write(".hidden-agent", "hidden.md");
         write("rarity", "not-a-note.txt");
@@ -921,7 +924,10 @@ mod tests {
             .map(|note| format!("{}/{}", note.agent, note.topic))
             .collect();
         paths.sort();
-        assert_eq!(paths, vec!["rarity/real-note", "rarity/upper-slug"]);
+        assert_eq!(
+            paths,
+            vec!["rarity/main-rs", "rarity/real-note", "rarity/upper-slug"]
+        );
     }
 
     #[test]
@@ -1313,6 +1319,69 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn additive_import_recovers_dotted_topics_and_reports_collisions() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Workspace::new_with_db("alice", db);
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            let agents = [
+                "aj-codebase-study",
+                "applejack",
+                "rares-codebase-study",
+                "rarity",
+                "sb-codebase-study",
+                "sweetiebot",
+            ];
+            for agent in agents {
+                for file in ["main.rs.md", "profile.rs.md"] {
+                    write_note(
+                        &notes_dir,
+                        agent,
+                        file,
+                        &format!("# Dotted source\n\nlegacy dotted source: {agent}/{file}\n"),
+                    );
+                }
+            }
+            write_note(
+                &notes_dir,
+                "sweetiebot",
+                "main-rs.md",
+                "# Replacement\n\ncanonical replacement\n",
+            );
+
+            let report = run_additive_knowledge_import(
+                &workspace,
+                fixture.path(),
+                KnowledgeImportLimits::unlimited(),
+            )
+            .await;
+
+            assert_eq!(report.notes_found, 13);
+            assert_eq!(report.notes_seeded, 12);
+            assert_eq!(report.notes_skipped_invalid, 0);
+            assert_eq!(report.notes_failed, 0);
+            assert_eq!(report.notes_collided, 1);
+            for agent in agents {
+                for topic in ["main-rs", "profile-rs"] {
+                    let document = workspace
+                        .read_primary(&note_path(agent, topic))
+                        .await
+                        .expect("dotted source has a canonical workspace path");
+                    let meta = KnowledgeNoteMeta::from_metadata_json(&document.metadata)
+                        .expect("imported metadata");
+                    assert_eq!(meta.agent, agent);
+                    assert_eq!(meta.topic, topic);
+                }
+            }
+            let replacement = workspace
+                .read_primary(&note_path("sweetiebot", "main-rs"))
+                .await
+                .expect("collision winner");
+            assert!(replacement.content.contains("canonical replacement"));
+            assert!(!replacement.content.contains("legacy dotted source"));
+        }
+
+        #[tokio::test]
         async fn additive_import_skips_invalid_sources_without_failing_valid_notes() {
             let (db, _db_dir) = crate::testing::test_db().await;
             let workspace = Workspace::new_with_db("alice", db);
@@ -1336,7 +1405,7 @@ mod tests {
             write_note(
                 &notes_dir,
                 "rarity",
-                "main.rs.md",
+                "invalid!.md",
                 "# Invalid topic\n\nbody\n",
             );
             std::fs::write(notes_dir.join("rarity/not-utf8.md"), b"# Invalid\n\n\xff")
