@@ -1168,7 +1168,7 @@ mod tests {
 
         // Server `a` alone, already carrying its copy: nothing appended.
         assert!(server_instruction_carriers(&[carrier, survivor]).is_empty());
-        assert!(server_instruction_carriers(&[survivor.clone(), carrier]).is_empty());
+        assert!(server_instruction_carriers(&[survivor, carrier]).is_empty());
 
         // The carrier is filtered out: the first surviving tool of each server
         // carries its own server's text, once.
