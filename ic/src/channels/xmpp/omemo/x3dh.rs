@@ -64,7 +64,7 @@ pub fn x3dh_init_sender(
         .map_err(|_| X3dhError::InvalidSignature)?;
 
     // Generate ephemeral key
-    let ek_priv = StaticSecret::random_from_rng(rand::thread_rng());
+    let ek_priv = StaticSecret::random();
     let ek_pub = PublicKey::from(&ek_priv);
 
     let our_ik = StaticSecret::from(*our_identity.ik_priv.expose_secret());
@@ -165,7 +165,7 @@ mod tests {
         let bob = bob_store.load_or_init_identity(2).await.unwrap();
 
         // Generate a one-time prekey for Bob
-        let opk_priv = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let opk_priv = x25519_dalek::StaticSecret::random();
         let opk_pub = x25519_dalek::PublicKey::from(&opk_priv);
         let opk = PreKey {
             id: 1,
