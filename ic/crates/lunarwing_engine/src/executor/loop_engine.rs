@@ -31,10 +31,12 @@ pub(crate) const INITIAL_PERSISTED_STATE_METADATA_KEY: &str = "initial_persisted
 /// sanitized on this revision.
 pub(crate) const SANITIZED_AT_METADATA_KEY: &str = "sanitized_at";
 
-/// Metadata key recording which conversation scope composed this thread's
-/// System message (`"shared"` or `"direct"`). Shared threads consult it to
-/// repair a direct-scoped message (WI#940, WI#951); a generic-persona message
-/// on a shared thread is also stamped `"shared"`.
+/// Metadata key recording which conversation scope and identity variant
+/// composed this thread's System message (`"shared-group"`,
+/// `"shared-generic"`, or `"direct"`). Shared threads consult it to repair a
+/// direct-scoped message (WI#940, WI#951) and to upgrade a generic-persona
+/// message when a group preamble becomes available (WI#973). The legacy
+/// `"shared"` value is variant-unknown.
 pub(crate) const SYSTEM_PROMPT_SCOPE_METADATA_KEY: &str = "system_prompt_scope";
 
 /// Cached tool-output keys purged unconditionally before execution
@@ -400,14 +402,26 @@ impl ExecutionLoop {
         // group preamble is available: drop any System message whose recorded
         // scope is not shared and let this run rebuild from the group preamble
         // or generic persona. Conversation history is untouched.
+        //
+        // WI#973: a generic shared prompt is safe but not final. Rebuild it
+        // once a group preamble is available so the room gains the tenant
+        // persona. Legacy `"shared"` stamps do not record their variant, so
+        // they receive the same one-time upgrade; a group-backed prompt is
+        // never rebuilt merely because the group preamble is later missing.
         if self.thread.config.shared_conversation {
-            let composed_shared = self
+            let prompt_scope = self
                 .thread
                 .metadata
                 .get(SYSTEM_PROMPT_SCOPE_METADATA_KEY)
-                .and_then(serde_json::Value::as_str)
-                == Some("shared");
-            if !composed_shared {
+                .and_then(serde_json::Value::as_str);
+            let group_preamble_available =
+                self.identity_preamble_is_group && self.identity_preamble.is_some();
+            let composed_for_available_variant = match prompt_scope {
+                Some("shared-group") => true,
+                Some("shared-generic" | "shared") => !group_preamble_available,
+                _ => false,
+            };
+            if !composed_for_available_variant {
                 let before = self.thread.messages.len();
                 self.thread
                     .messages
@@ -505,13 +519,16 @@ impl ExecutionLoop {
                 .messages
                 .insert(0, ThreadMessage::system(system_prompt));
 
-            // WI#940/WI#951: record the conversation scope that composed this
-            // System message so a later run on a shared thread can tell whether
-            // it is safe to reuse. The generic persona is shared-safe too.
-            let scope = if self.thread.config.shared_conversation {
-                "shared"
-            } else {
+            // WI#940/WI#951/WI#973: record both the conversation scope and the
+            // identity variant that composed this System message. A later run
+            // can then retain shared-safe prompts while still upgrading the
+            // generic persona to a newly available group preamble.
+            let scope = if !self.thread.config.shared_conversation {
                 "direct"
+            } else if identity_preamble.is_some() {
+                "shared-group"
+            } else {
+                "shared-generic"
             };
             if let Some(metadata) = self.thread.metadata.as_object_mut() {
                 metadata.insert(
@@ -1154,7 +1171,7 @@ mod tests {
         );
         assert_eq!(
             exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
-            "shared"
+            "shared-group"
         );
     }
 
@@ -1162,7 +1179,7 @@ mod tests {
     async fn shared_thread_rebuilds_direct_scoped_prompt_without_group_preamble() {
         // WI#951: a missing group preamble must not suppress the repair pass.
         // Recompose from the generic persona rather than retaining or reusing
-        // the direct-scoped prompt, and mark the result as shared-safe.
+        // the direct-scoped prompt, and record the generic shared variant.
         let config = ThreadConfig {
             shared_conversation: true,
             ..ThreadConfig::default()
@@ -1198,8 +1215,91 @@ mod tests {
         );
         assert_eq!(
             exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
-            "shared"
+            "shared-generic"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_thread_upgrades_generic_and_legacy_prompts_when_group_is_available() {
+        // WI#973: scope-only legacy stamps and explicitly generic prompts must
+        // not prevent a later group preamble from restoring the tenant persona.
+        for stored_scope in ["shared-generic", "shared"] {
+            let config = ThreadConfig {
+                shared_conversation: true,
+                ..ThreadConfig::default()
+            };
+            let (exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
+            let mut exec =
+                exec.with_group_identity_preamble("GROUP PREAMBLE NOW AVAILABLE".to_string());
+            exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] =
+                serde_json::json!(stored_scope);
+            let stored_prompt = format!("STORED_GENERIC_PROMPT_{stored_scope}");
+            exec.thread
+                .messages
+                .insert(0, ThreadMessage::system(stored_prompt.clone()));
+            exec.thread
+                .messages
+                .push(ThreadMessage::user("hello".to_string()));
+            exec.thread.goal = "ok".to_string();
+
+            exec.run().await.expect("run should complete");
+
+            let system = exec
+                .thread
+                .messages
+                .iter()
+                .find(|m| m.role == crate::types::message::MessageRole::System)
+                .expect("system message must exist");
+            assert!(system.content.contains("GROUP PREAMBLE NOW AVAILABLE"));
+            assert!(!system.content.contains(&stored_prompt));
+            assert!(
+                exec.thread
+                    .messages
+                    .iter()
+                    .any(|m| m.role == crate::types::message::MessageRole::User
+                        && m.content == "hello"),
+                "conversation history must survive the prompt upgrade"
+            );
+            assert_eq!(
+                exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
+                "shared-group"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_safe_prompt_is_retained_without_group_preamble() {
+        // A missing group preamble must not cause repeated rebuilds or discard
+        // an already group-backed prompt. Legacy shared prompts are also safe
+        // to retain until a group variant becomes available.
+        for stored_scope in ["shared-generic", "shared-group", "shared"] {
+            let config = ThreadConfig {
+                shared_conversation: true,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
+            exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] =
+                serde_json::json!(stored_scope);
+            let stored_prompt = format!("EXISTING_SHARED_SAFE_PROMPT_{stored_scope}");
+            exec.thread
+                .messages
+                .insert(0, ThreadMessage::system(stored_prompt.clone()));
+            exec.thread.goal = "ok".to_string();
+
+            exec.run().await.expect("run should complete");
+
+            let system = exec
+                .thread
+                .messages
+                .iter()
+                .find(|m| m.role == crate::types::message::MessageRole::System)
+                .expect("system message must exist");
+            assert!(system.content.contains(&stored_prompt));
+            assert_eq!(
+                exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
+                stored_scope
+            );
+        }
     }
 
     #[tokio::test]
