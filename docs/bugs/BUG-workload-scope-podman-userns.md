@@ -17,6 +17,12 @@
 > Podman 6.1.2. The direct reaper scan/cleanup now use the isolated workload
 > launcher, and client-version probes use the `version` subcommand; the live
 > reproduction and repair limitation are described below.
+>
+> **WI#991 note (2026-11-30):** tenant daemon units now render
+> `PrivateTmp=false`. The daemon therefore no longer lives in an implied
+> user namespace at all, which removes the namespace context this incident
+> was about; the manager-forked transient-service launcher remains the
+> supported workload path and is unchanged.
 
 ## Symptom
 
