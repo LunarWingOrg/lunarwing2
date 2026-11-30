@@ -22,6 +22,8 @@ const CONFIG_PATH: &str = "config.json";
 const CURSOR_PATH: &str = "cursor.txt";
 const DEFAULT_BRIDGE_URL: &str = "http://127.0.0.1:8787";
 const DEFAULT_POLL_INTERVAL_MS: u32 = 30_000;
+const DEFAULT_MAX_DELAYED_MESSAGE_AGE_SECS: u64 = 3600;
+const DEFAULT_MUC_HISTORY_MAX_STANZAS: u32 = 0;
 
 /// Messages requested per bridge poll, and the most one poll processes.
 ///
@@ -44,6 +46,8 @@ struct RuntimeConfig {
     encrypted_rooms: Vec<String>,
     allow_plaintext_fallback: bool,
     max_messages_per_hour: u32,
+    max_delayed_message_age_secs: u64,
+    muc_history_max_stanzas: u32,
     resource: Option<String>,
     device_id: u32,
     omemo_store_dir: Option<String>,
@@ -63,6 +67,8 @@ struct ConfigureRequest {
     omemo_store_dir: Option<String>,
     allow_plaintext_fallback: bool,
     max_messages_per_hour: u32,
+    max_delayed_message_age_secs: u64,
+    muc_history_max_stanzas: u32,
     resource: Option<String>,
 }
 
@@ -300,6 +306,10 @@ fn parse_runtime_config(config_json: &str) -> Result<RuntimeConfig, String> {
         encrypted_rooms: read_string_list(&value, "encrypted_rooms"),
         allow_plaintext_fallback: read_bool(&value, "allow_plaintext_fallback").unwrap_or(true),
         max_messages_per_hour: read_u32(&value, "max_messages_per_hour").unwrap_or(0),
+        max_delayed_message_age_secs: read_u64(&value, "max_delayed_message_age_secs")
+            .unwrap_or(DEFAULT_MAX_DELAYED_MESSAGE_AGE_SECS),
+        muc_history_max_stanzas: read_u32(&value, "muc_history_max_stanzas")
+            .unwrap_or(DEFAULT_MUC_HISTORY_MAX_STANZAS),
         resource: read_optional_string(&value, "resource"),
         device_id: read_u32(&value, "device_id").unwrap_or(0),
         omemo_store_dir: read_optional_string(&value, "omemo_store_dir"),
@@ -323,6 +333,8 @@ fn ensure_bridge_configured(config: &RuntimeConfig) -> Result<(), String> {
         omemo_store_dir: config.omemo_store_dir.clone(),
         allow_plaintext_fallback: config.allow_plaintext_fallback,
         max_messages_per_hour: config.max_messages_per_hour,
+        max_delayed_message_age_secs: config.max_delayed_message_age_secs,
+        muc_history_max_stanzas: config.muc_history_max_stanzas,
         resource: config.resource.clone(),
     };
 
@@ -554,6 +566,14 @@ fn read_bool(value: &serde_json::Value, key: &str) -> Option<bool> {
     })
 }
 
+fn read_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|value| match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
 fn read_u32(value: &serde_json::Value, key: &str) -> Option<u32> {
     value.get(key).and_then(|value| match value {
         serde_json::Value::Number(number) => {
@@ -593,6 +613,22 @@ fn json_response(status: u16, value: serde_json::Value) -> OutgoingHttpResponse 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_controls_have_safe_defaults_and_accept_overrides() {
+        let defaults =
+            parse_runtime_config(r#"{"xmpp_jid":"bot@example.com","xmpp_password":"fixture"}"#)
+                .expect("default config parses");
+        assert_eq!(defaults.max_delayed_message_age_secs, 3600);
+        assert_eq!(defaults.muc_history_max_stanzas, 0);
+
+        let custom = parse_runtime_config(
+            r#"{"xmpp_jid":"bot@example.com","xmpp_password":"fixture","max_delayed_message_age_secs":"120","muc_history_max_stanzas":4}"#,
+        )
+        .expect("custom config parses");
+        assert_eq!(custom.max_delayed_message_age_secs, 120);
+        assert_eq!(custom.muc_history_max_stanzas, 4);
+    }
 
     #[test]
     fn bounded_page_passes_a_current_bridge_page_through() {

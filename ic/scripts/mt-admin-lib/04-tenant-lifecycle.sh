@@ -1024,14 +1024,116 @@ _wait_tenant_gateway() {
   return 0
 }
 
+_tenant_xmpp_expected_build_commit() {  # <tenant>
+  local name="$1" repo revision dirty
+  repo="$(tenant_repo "$name")"
+  revision="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
+    -C "$repo" rev-parse --short=8 HEAD 2>/dev/null)" || return 1
+  [[ "$revision" =~ ^[0-9a-f]{8}$ ]] || return 1
+  dirty="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
+    -C "$repo" status --porcelain --untracked-files=no -- . 2>/dev/null)" || return 1
+  if [[ -n "$dirty" ]]; then revision+="-dirty"; fi
+  printf '%s\n' "$revision"
+}
+
+_tenant_xmpp_managed_pid() {  # <tenant>; prints the init-owned bridge child PID
+  local name="$1" svc="xmpp-bridge-$1" pid uid
+  ensure_init_system || return 1
+  if [[ "$INIT_SYSTEM" == openrc ]]; then
+    local record="${RC_SVCDIR:-/run/openrc}/options/${svc}/child_pid"
+    [[ -r "$record" ]] || return 1
+    pid="$(cat -- "$record" 2>/dev/null | _daemon_pid_read_record)" || return 1
+  else
+    pid="$(_systemctl_user "$name" show "${svc}.service" -p MainPID --value 2>/dev/null \
+      | _daemon_pid_read_record)" || return 1
+  fi
+  uid="$(id -u "$name" 2>/dev/null)" || return 1
+  [[ -d "/proc/$pid" && "$(stat -c %u "/proc/$pid" 2>/dev/null || echo -1)" == "$uid" ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+_tenant_xmpp_listener_pids() {  # <bridge port>; prints a space-separated PID set
+  local port="$1" output
+  [[ "$port" =~ ^[1-9][0-9]*$ ]] || return 1
+  command -v ss >/dev/null 2>&1 || return 1
+  output="$(ss -H -ltnp "sport = :${port}" 2>/dev/null)" || return 1
+  printf '%s\n' "$output" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -un | paste -sd' ' - || true
+}
+
+_tenant_xmpp_status() {  # <tenant>; authenticated status without exposing its token
+  local name="$1" port token env_path
+  port="$(ports_get "$name" bridge)" || return 1
+  env_path="$(tenant_env_dir "$name")/xmpp-bridge.env"
+  token="$(read_tenant_env_value "$name" "$env_path" XMPP_BRIDGE_TOKEN)" || return 1
+  [[ -n "$token" ]] || return 1
+  curl --disable --silent --show-error --fail --connect-timeout 2 --max-time 2 \
+    --noproxy '*' -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+    "http://127.0.0.1:${port}/v1/status" 2>/dev/null
+}
+
+verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new managed build
+  local name="$1" expected expected_exe response version reported
+  local listener_pids listener_pid listener_exes managed_pid managed_exe
+  local attempt max_attempts="${LUNARWING_MT_XMPP_VERIFY_ATTEMPTS:-15}"
+  local -a listener_pid_array=()
+  [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || max_attempts=15
+  expected="$(_tenant_xmpp_expected_build_commit "$name")" || {
+    say "ERROR: cannot determine the XMPP bridge build commit for tenant '$name'" >&2
+    return 1
+  }
+  expected_exe="$(realpath -e -- "$(tenant_repo "$name")/bridges/xmpp-bridge/target/${PROFILE}/xmpp-bridge" 2>/dev/null)" || {
+    say "ERROR: cannot resolve the managed XMPP bridge executable for tenant '$name'" >&2
+    return 1
+  }
+
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    listener_pids="" listener_pid="" listener_exes="" managed_pid="" managed_exe=""
+    response="" version="" reported=""
+    listener_pids="$(_tenant_xmpp_listener_pids "$(ports_get "$name" bridge)" 2>/dev/null)" || listener_pids=""
+    read -r -a listener_pid_array <<<"$listener_pids"
+    if [[ "${#listener_pid_array[@]}" -eq 1 ]]; then
+      listener_pid="${listener_pid_array[0]}"
+      listener_exes="$(readlink -- "/proc/$listener_pid/exe" 2>/dev/null)" || listener_exes="unreadable"
+    else
+      local pid exe
+      for pid in "${listener_pid_array[@]}"; do
+        exe="$(readlink -- "/proc/$pid/exe" 2>/dev/null)" || exe="unreadable"
+        listener_exes+="${listener_exes:+; }${pid}=${exe}"
+      done
+    fi
+    managed_pid="$(_tenant_xmpp_managed_pid "$name" 2>/dev/null)" || managed_pid=""
+    if [[ -n "$managed_pid" ]]; then
+      managed_exe="$(readlink -- "/proc/$managed_pid/exe" 2>/dev/null)" || managed_exe="unreadable"
+    fi
+    if [[ -n "$listener_pid" && "$listener_pid" == "$managed_pid" && "$managed_exe" == "$expected_exe" ]]; then
+      response="$(_tenant_xmpp_status "$name")" || response=""
+      if [[ -n "$response" ]]; then
+        version="$(jq -r '.version // empty' <<<"$response" 2>/dev/null)" || version=""
+        reported="$(jq -r '.build_commit // empty' <<<"$response" 2>/dev/null)" || reported=""
+        if [[ -n "$version" && "$reported" == "$expected" ]]; then
+          say "verified xmpp-bridge-${name}: pid=${managed_pid}, version=${version}, commit=${reported}"
+          return 0
+        fi
+      fi
+    fi
+    if [[ "$attempt" -lt "$max_attempts" ]]; then
+      sleep "${LUNARWING_MT_XMPP_VERIFY_SLEEP_SECS:-1}"
+    fi
+  done
+
+  say "ERROR: xmpp-bridge-${name} failed post-start verification: listener pid=${listener_pids:-unknown} executable=${listener_exes:-unknown}; managed pid=${managed_pid:-unknown} executable=${managed_exe:-unknown}; expected commit=${expected}, reported commit=${reported:-unavailable}" >&2
+  return 1
+}
+
 _start_tenant_init_services() {
   local name="$1"
   ensure_init_system || return 1
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-    start_tenant_systemd "$name"
+    start_tenant_systemd "$name" || return 1
   else
-    start_tenant_openrc "$name"
+    start_tenant_openrc "$name" || return 1
   fi
+  verify_tenant_xmpp_bridge "$name"
 }
 
 # Restart ONLY the lunarwing daemon unit for a tenant (not the full stack).

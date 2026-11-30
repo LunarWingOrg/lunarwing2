@@ -19,6 +19,16 @@ pub struct ConfigureRequest {
     pub allow_plaintext_fallback: bool,
     #[serde(default)]
     pub max_messages_per_hour: u32,
+    /// Drop XEP-0203 delayed deliveries older than this many seconds; 0 disables.
+    ///
+    /// A caller that omits the field (an older guest or configure script) gets
+    /// the same one-hour default the daemon and unit templates use, so the
+    /// replay protection cannot be switched off by omission.
+    #[serde(default = "default_max_delayed_message_age_secs")]
+    pub max_delayed_message_age_secs: u64,
+    /// Maximum MUC history stanzas requested on join; 0 requests no history.
+    #[serde(default)]
+    pub muc_history_max_stanzas: u32,
     pub resource: Option<String>,
 }
 
@@ -174,6 +184,12 @@ pub struct BridgeAttachment {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct BridgeStatusResponse {
+    /// Bridge package version and LunarWing source revision embedded at build time.
+    /// Empty when reported by a bridge that predates WI#970.
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub build_commit: String,
     #[serde(default)]
     pub configured: bool,
     #[serde(default)]
@@ -220,6 +236,10 @@ pub struct BridgeStatusResponse {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_max_delayed_message_age_secs() -> u64 {
+    3600
 }
 
 #[cfg(test)]
@@ -307,10 +327,20 @@ mod tests {
     }
 
     #[test]
-    fn status_without_queue_age_deserializes() {
-        // A bridge that predates WI#854 omits the field entirely.
+    fn status_from_an_old_bridge_deserializes() {
+        // Bridges predating WI#854 and WI#970 omit these fields entirely.
         let json = r#"{"configured":true,"queued_messages":0}"#;
         let status: BridgeStatusResponse = serde_json::from_str(json).expect("deserializes");
         assert_eq!(status.oldest_queued_age_secs, None);
+        assert_eq!(status.version, "");
+        assert_eq!(status.build_commit, "");
+    }
+
+    #[test]
+    fn configure_from_an_old_guest_uses_safe_replay_defaults() {
+        let json = r#"{"jid":"bot@example.com","password":"secret"}"#;
+        let request: ConfigureRequest = serde_json::from_str(json).expect("deserializes");
+        assert_eq!(request.max_delayed_message_age_secs, 3600);
+        assert_eq!(request.muc_history_max_stanzas, 0);
     }
 }

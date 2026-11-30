@@ -577,6 +577,8 @@ mod tests {
             omemo_store_dir: store_dir,
             allow_plaintext_fallback: false,
             max_messages_per_hour: 0,
+            max_delayed_message_age_secs: 3600,
+            muc_history_max_stanzas: 0,
         }
     }
 

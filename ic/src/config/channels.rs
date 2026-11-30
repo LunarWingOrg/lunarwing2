@@ -125,6 +125,10 @@ pub struct XmppConfig {
     pub allow_plaintext_fallback: bool,
     /// Maximum outbound XMPP messages per hour (0 = unlimited).
     pub max_messages_per_hour: u32,
+    /// Drop XEP-0203 delayed deliveries older than this many seconds (0 = allow all).
+    pub max_delayed_message_age_secs: u64,
+    /// Maximum MUC history stanzas requested on join (0 = no history).
+    pub muc_history_max_stanzas: u32,
 }
 
 impl ChannelsConfig {
@@ -301,6 +305,9 @@ impl ChannelsConfig {
                 "XMPP_MAX_MESSAGES_PER_HOUR",
                 cs.xmpp_max_messages_per_hour.unwrap_or(0u32),
             )?;
+            let max_delayed_message_age_secs =
+                parse_optional_env("XMPP_MAX_DELAYED_MESSAGE_AGE_SECS", 3600u64)?;
+            let muc_history_max_stanzas = parse_optional_env("XMPP_MUC_HISTORY_MAX_STANZAS", 0u32)?;
             Some(XmppConfig {
                 jid,
                 password: secrecy::SecretString::from(password),
@@ -312,6 +319,8 @@ impl ChannelsConfig {
                 omemo_store_dir,
                 allow_plaintext_fallback,
                 max_messages_per_hour,
+                max_delayed_message_age_secs,
+                muc_history_max_stanzas,
             })
         } else {
             None

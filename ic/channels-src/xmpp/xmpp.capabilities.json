@@ -59,6 +59,16 @@
                 "optional": true
             },
             {
+                "name": "max_delayed_message_age_secs",
+                "prompt": "Maximum XEP-0203 delayed-delivery age in seconds (0 = allow all)",
+                "optional": true
+            },
+            {
+                "name": "muc_history_max_stanzas",
+                "prompt": "Maximum MUC history stanzas requested on join (0 = no history)",
+                "optional": true
+            },
+            {
                 "name": "resource",
                 "prompt": "Optional XMPP resource override",
                 "optional": true
@@ -133,6 +143,8 @@
         "encrypted_rooms": "",
         "allow_plaintext_fallback": true,
         "max_messages_per_hour": 0,
+        "max_delayed_message_age_secs": 3600,
+        "muc_history_max_stanzas": 0,
         "resource": null,
         "device_id": null,
         "omemo_store_dir": null,
