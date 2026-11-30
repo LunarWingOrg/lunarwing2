@@ -447,7 +447,7 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   confidence, studied timestamp, source commit, tags, staleness thresholds).
   The daemon atomically publishes `knowledge_seed_state.json` under the base
   directory after a pass without operational per-note failures, recording
-  seeded/skipped/failed counts. Only a valid completion marker suppresses
+  seeded/skipped/failed/collision counts. Only a valid completion marker suppresses
   bootstrap on later startups; complete markers from before schema versioning
   still count. Without a valid marker, the next enabled startup retries the
   import and skips already-imported notes. Deterministic source rejections are
@@ -463,8 +463,12 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   collapse repeated dashes. The dot mapping recovers legacy names such as
   `main.rs.md` as `main-rs.md`. Eligible source paths are sorted before import;
   if normalization gives multiple sources the same workspace path, the first
-  source path wins. Every additional source emits a warning naming the target,
-  kept source, and discarded source, and increments `notes_collided`.
+  source path wins. Each pass with collisions emits one summary warning naming
+  the collision count, and increments `notes_collided`; per-source detail
+  (target path, kept source, discarded source) is logged at debug level so a
+  permanent corpus collision cannot repeat the same warning per source on
+  every additive refresh. The one-shot seed marker records `notes_collided`
+  (legacy markers without the field load as zero).
   `notes_found` still includes every eligible source file; colliding losers
   increment neither `notes_skipped_existing` nor `notes_failed`.
 

@@ -140,6 +140,9 @@ struct KnowledgeSeedState {
     notes_skipped_invalid: u32,
     /// Notes that failed to import (logged during the pass).
     notes_failed: u32,
+    /// Sources discarded because another source owned their workspace path.
+    #[serde(default)]
+    notes_collided: u32,
 }
 
 fn legacy_seed_state_version() -> u32 {
@@ -180,8 +183,10 @@ enum SeedNoteError {
 /// Writes are plain workspace documents, so chunking/FTS/embedding behave
 /// exactly as for `knowledge_submit_note`. The pass is idempotent: existing
 /// notes are skipped. The state file is published once the pass has walked
-/// every discovered note without operational failures. A failed pass leaves
-/// no new marker, so later startups retry until one pass completes cleanly.
+/// every discovered note without operational failures, and records seeded,
+/// skipped, failed, and path-collision counts so the marker alone tells an
+/// operator which source notes were discarded. A failed pass leaves no new
+/// marker, so later startups retry until one pass completes cleanly.
 /// Later startups skip the pass only when that file contains a valid
 /// completion marker.
 pub async fn run_knowledge_seed_once(
@@ -294,6 +299,15 @@ pub async fn run_additive_knowledge_import(
                 tracing::warn!("knowledge import: {}: {error}", note.path.display());
             }
         }
+    }
+    if report.notes_collided > 0 {
+        // One line per pass: a permanent corpus collision must not emit the
+        // same per-source warning on every additive refresh. Per-source
+        // kept/discarded detail stays available at debug level.
+        tracing::warn!(
+            notes_collided = report.notes_collided,
+            "knowledge import: source notes collided on workspace paths; kept the first sorted source for each path (per-source detail at debug)"
+        );
     }
     report
 }
@@ -506,7 +520,7 @@ fn deduplicate_notes(notes: Vec<NoteFile>) -> CollectedNotes {
         let target_path = note_path(&note.agent, &note.topic);
         if let Some(winner) = winners.get(&target_path) {
             collected.collided = collected.collided.saturating_add(1);
-            tracing::warn!(
+            tracing::debug!(
                 target_path = %target_path,
                 kept_source = %winner.display(),
                 discarded_source = %note.path.display(),
@@ -748,6 +762,7 @@ fn save_state(
         notes_skipped_existing: report.notes_skipped_existing,
         notes_skipped_invalid: report.notes_skipped_invalid,
         notes_failed: report.notes_failed,
+        notes_collided: report.notes_collided,
     };
     let json = serde_json::to_vec_pretty(&state).context("serialize completion marker")?;
     let parent = path
@@ -806,6 +821,48 @@ mod tests {
     fn split_note_rejects_unclosed_comment() {
         let raw = "<!-- study-notes-metadata\n{}\n# T\n";
         assert!(split_note(raw).is_err());
+    }
+
+    #[test]
+    fn legacy_seed_marker_without_notes_collided_loads_as_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SEED_STATE_FILE);
+        let legacy = serde_json::json!({
+            "seeded_at": "2026-08-22T17:00:00Z",
+            "source_home": "/previous/checkout",
+            "notes_seeded": 42,
+            "notes_skipped_existing": 3,
+            "notes_failed": 0,
+        });
+        std::fs::write(&path, legacy.to_string()).expect("legacy marker");
+
+        let state = load_state(&path).expect("parses").expect("marker");
+        assert_eq!(state.notes_seeded, 42);
+        assert_eq!(state.notes_collided, 0);
+    }
+
+    #[test]
+    fn save_state_persists_notes_collided() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SEED_STATE_FILE);
+        let config = KnowledgeSeedConfig {
+            enabled: true,
+            source_home: dir.path().join("checkout"),
+            state_dir: dir.path().to_path_buf(),
+        };
+        let report = KnowledgeSeedReport {
+            notes_seeded: 7,
+            notes_collided: 4,
+            ..Default::default()
+        };
+
+        save_state(&path, &config, &report).expect("save");
+
+        let state = load_state(&path).expect("parses").expect("marker");
+        assert_eq!(state.notes_seeded, 7);
+        assert_eq!(state.notes_collided, 4);
+        let raw = std::fs::read_to_string(&path).expect("raw marker");
+        assert!(raw.contains("\"notes_collided\": 4"), "{raw}");
     }
 
     #[test]
@@ -1229,6 +1286,45 @@ mod tests {
                     .await
                     .is_err()
             );
+        }
+
+        #[tokio::test]
+        async fn completion_marker_records_collisions_discarded_in_the_pass() {
+            let (db, _db_dir) = crate::testing::test_db().await;
+            let workspace = Workspace::new_with_db("alice", db);
+            let fixture = tempfile::tempdir().expect("fixture");
+            let notes_dir = fixture.path().join(NOTES_DIR);
+            write_note(
+                &notes_dir,
+                "rarity",
+                "document_extraction.md",
+                "# Underscore\n\nlosing source body\n",
+            );
+            write_note(
+                &notes_dir,
+                "rarity",
+                "document-extraction.md",
+                "# Hyphen\n\nwinning source body\n",
+            );
+            let config = KnowledgeSeedConfig {
+                enabled: true,
+                source_home: fixture.path().to_path_buf(),
+                state_dir: fixture.path().join("state"),
+            };
+
+            let report = run_knowledge_seed_once(&workspace, &config).await;
+            assert_eq!(report.notes_seeded, 1);
+            assert_eq!(report.notes_collided, 1);
+            assert_eq!(report.notes_failed, 0);
+
+            let state = load_state(&config.state_dir.join(SEED_STATE_FILE))
+                .expect("valid marker")
+                .expect("completion marker");
+            assert_eq!(state.notes_seeded, 1);
+            assert_eq!(state.notes_collided, 1);
+
+            let second = run_knowledge_seed_once(&workspace, &config).await;
+            assert!(second.skipped);
         }
 
         #[tokio::test]
