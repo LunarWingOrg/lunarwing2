@@ -119,6 +119,39 @@ else
   fail "OpenRC child_pid reader returned $openrc_managed instead of $$"
 fi
 
+if command -v python3 >/dev/null 2>&1; then
+  port_file="$fixture/proc-listener-port"
+  python3 - "$port_file" <<'PY' &
+import socket
+import sys
+import time
+
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen()
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    handle.write(str(listener.getsockname()[1]))
+time.sleep(10)
+PY
+  proc_listener_pid=$!
+  for _ in $(seq 1 50); do
+    [[ -s "$port_file" ]] && break
+    sleep 0.1
+  done
+  proc_port="$(cat -- "$port_file" 2>/dev/null || true)"
+  # shellcheck disable=SC2218  # exercise the real fallback, not a fixture stub
+  proc_listener_pids="$(_tenant_xmpp_listener_pids_from_proc "$proc_port" 2>/dev/null || true)"
+  kill "$proc_listener_pid" 2>/dev/null || true
+  wait "$proc_listener_pid" 2>/dev/null || true
+  if [[ -n "$proc_port" && " $proc_listener_pids " == *" $proc_listener_pid "* ]]; then
+    pass 'proc fallback finds the listener without ss'
+  else
+    fail "proc fallback returned '$proc_listener_pids' for pid $proc_listener_pid port $proc_port"
+  fi
+else
+  printf 'SKIP: python3 unavailable; /proc listener fallback not exercised\n'
+fi
+
 LISTENER_PID=4101
 MANAGED_PID=4202
 REPORTED_COMMIT=abc12345

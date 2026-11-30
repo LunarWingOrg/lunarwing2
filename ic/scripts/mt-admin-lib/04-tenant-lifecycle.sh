@@ -1052,12 +1052,44 @@ _tenant_xmpp_managed_pid() {  # <tenant>; prints the init-owned bridge child PID
   printf '%s\n' "$pid"
 }
 
+# Fallback for hosts without iproute2 (`ss`): map the listening socket inode
+# from /proc/net/tcp{,6} to /proc/<pid>/fd owners. Both files are namespace-
+# aware, and the bridge listens on host loopback, so root sees it either way.
+_tenant_xmpp_listener_pids_from_proc() {  # <bridge port>; prints a space-separated PID set
+  local port="$1" hex pid fd target inode
+  [[ "$port" =~ ^[1-9][0-9]*$ ]] || return 1
+  hex="$(printf '%04X' "$port")" || return 1
+  local -A wanted=()
+  while IFS= read -r inode; do
+    [[ -n "$inode" ]] && wanted["$inode"]=1
+  done < <(awk -v hex="$hex" '
+    $4 == "0A" { split($2, parts, ":"); if (parts[2] == hex) print $10 }
+  ' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+  [[ "${#wanted[@]}" -gt 0 ]] || { printf '\n'; return 0; }
+  for pid in /proc/[0-9]*; do
+    pid="${pid##*/}"
+    for fd in /proc/"$pid"/fd/*; do
+      target="$(readlink -- "$fd" 2>/dev/null)" || continue
+      [[ "$target" == socket:\[*\] ]] || continue
+      inode="${target#socket:[}"
+      inode="${inode%]}"
+      if [[ -n "${wanted[$inode]:-}" ]]; then
+        printf '%s\n' "$pid"
+        continue 2
+      fi
+    done
+  done | sort -un | paste -sd' ' -
+}
+
 _tenant_xmpp_listener_pids() {  # <bridge port>; prints a space-separated PID set
   local port="$1" output
   [[ "$port" =~ ^[1-9][0-9]*$ ]] || return 1
-  command -v ss >/dev/null 2>&1 || return 1
-  output="$(ss -H -ltnp "sport = :${port}" 2>/dev/null)" || return 1
-  printf '%s\n' "$output" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -un | paste -sd' ' - || true
+  if command -v ss >/dev/null 2>&1; then
+    output="$(ss -H -ltnp "sport = :${port}" 2>/dev/null)" || return 1
+    printf '%s\n' "$output" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -un | paste -sd' ' - || true
+    return 0
+  fi
+  _tenant_xmpp_listener_pids_from_proc "$port"
 }
 
 _tenant_xmpp_status() {  # <tenant>; authenticated status without exposing its token
@@ -2190,6 +2222,9 @@ upgrade_tenant_locked() {
     say "skipping ordinary render-units (--skip-render)"
   fi
   if [[ "$post_rc" -eq 0 ]]; then ( set -e; patch_tenant_env "$name" ) || post_rc=$?; fi
+  if [[ "$post_rc" -eq 0 ]]; then
+    ( set -e; migrate_tenant_xmpp_bridge_replay_defaults "$name" ) || post_rc=$?
+  fi
   if [[ "$caller_errexit" == true ]]; then set -e; else set +e; fi
   if [[ "$post_rc" -ne 0 ]]; then
     upgrade_converge_after_failure "$name" "$lw_root" "$previous_commit" \
