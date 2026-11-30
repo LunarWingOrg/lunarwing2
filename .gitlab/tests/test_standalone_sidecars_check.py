@@ -82,6 +82,17 @@ class StandaloneCompileCoverageTests(unittest.TestCase):
         self.jobs["standalone-sidecars-check"]["allow_failure"] = True
         self.assertTrue(self.errors())
 
+    def test_hollow_sidecar_job_does_not_cover_sidecar(self):
+        self.jobs["standalone-sidecars-check"]["script"] = ["echo not compiling"]
+        self.assertTrue(self.errors())
+
+    def test_sidecar_runner_does_not_count_as_a_wasm_tool_build(self):
+        self.assertFalse(
+            config.compiling_job_covers(
+                "standalone-sidecars-check", "tools-src/x", self.jobs
+            )
+        )
+
     def test_direct_cargo_command_covers_root_level_crate(self):
         self.jobs["builds-ocr"] = {
             "script": ["cargo test --manifest-path projects/ocr-sidecar/Cargo.toml"]
