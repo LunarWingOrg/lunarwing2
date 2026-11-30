@@ -555,6 +555,15 @@ identity files (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`) remain injected. Daily lo
 were previously injected into every prompt regardless of `is_group_chat`; they
 follow `MEMORY.md` now.
 
+The memory tools cannot bypass this boundary (WI#975). `memory_read`,
+`memory_search`, `memory_tree`, and `memory_write` are private-only tools: v1 and
+Engine V2 refuse them in shared conversations before they resolve a workspace.
+Consequently a room turn can neither read a group-withheld document through a
+tool nor write `MEMORY.md`, a daily log, or another file loaded by a later direct
+prompt. This deliberately refuses the whole tool surface instead of maintaining
+a second list of withheld paths that could drift from the prompt gates. Direct
+conversations retain full memory-tool behavior.
+
 ### Lorebooks
 
 `lorebooks/*.json` accepts the bounded SillyTavern World Info import subset and
