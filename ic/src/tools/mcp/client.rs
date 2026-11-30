@@ -1133,6 +1133,55 @@ mod tests {
     }
 
     #[test]
+    fn carrier_planner_picks_the_first_survivor_per_server() {
+        let carrier = InstructionCandidate {
+            name: "a_alpha",
+            instructions: Some(("a", "A rules")),
+            already_carries: true,
+        };
+        let survivor = InstructionCandidate {
+            name: "a_beta",
+            instructions: Some(("a", "A rules")),
+            already_carries: false,
+        };
+        let other = InstructionCandidate {
+            name: "b_solo",
+            instructions: Some(("b", "B rules")),
+            already_carries: false,
+        };
+        let plain = InstructionCandidate {
+            name: "builtin",
+            instructions: None,
+            already_carries: false,
+        };
+
+        // The discovery carrier survives: nothing is appended.
+        assert!(
+            server_instruction_carriers(&[carrier, survivor, other, plain]).is_empty(),
+            "a list holding the carrier must not gain a second copy"
+        );
+
+        // The carrier is filtered out: the first surviving tool of each server
+        // carries its own server's text, once.
+        let carriers = server_instruction_carriers(&[survivor, other, plain]);
+        assert_eq!(carriers.len(), 2);
+        assert_eq!(carriers[0].0, 0);
+        assert_eq!(
+            carriers[0].1,
+            format!("{SERVER_INSTRUCTIONS_PREFIX}A rules")
+        );
+        assert_eq!(carriers[1].0, 1);
+        assert_eq!(
+            carriers[1].1,
+            format!("{SERVER_INSTRUCTIONS_PREFIX}B rules")
+        );
+
+        // A fully filtered-out server contributes nothing.
+        assert!(server_instruction_carriers(&[plain]).is_empty());
+        assert!(server_instruction_carriers(&[]).is_empty());
+    }
+
+    #[test]
     fn test_mcp_request_list_tools() {
         let req = McpRequest::list_tools(1);
         assert_eq!(req.method, "tools/list");
