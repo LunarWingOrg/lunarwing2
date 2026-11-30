@@ -442,6 +442,8 @@ Discovery attaches the copy to the server's lexicographically first tool. Every 
 - embedded and container job workers (`ic/src/worker/job.rs`, `ic/src/worker/container.rs`);
 - the code-builder tool set is a fixed built-in list, so no MCP tool is exposed there.
 
+Engine V2 does not re-select tools per thread type: `registered_action_defs` publishes every registry tool as a `Stateful` action, so `LeasePlanner` grants MCP actions in foreground, research and mission threads alike and the discovery carrier survives in `available_actions`. A `--require-approval` pin there is an execution-time `LeaseDenied` in autonomous threads, not a list-time removal, so the instructions stay visible.
+
 External worker grants carry no MCP descriptions: `tool_allowlist` entries are filtered by the phase-1 proxy capability set (`PROXY_TOOL_ALLOWLIST` in `ic/src/orchestrator/external_worker.rs`), which contains only built-in `memory_*`, `knowledge_*` and `gitlab_tool` names, so no MCP tool is reachable through the proxied catalog. MCP tools a worker container discovers for itself go through its own registry, covered by the worker attach calls above.
 
 #### MCP-over-WASM servers
