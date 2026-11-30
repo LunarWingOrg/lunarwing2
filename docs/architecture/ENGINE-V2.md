@@ -2156,7 +2156,7 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#954)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#953, WI#954)
 
 The bridge reads the workspace prompt once during thread-manager initialization
 and supplies **two** variants: the direct-context composition via
@@ -2186,6 +2186,16 @@ message. On a shared thread, any stored System message whose
 preamble or generic persona, whether or not a group preamble is available;
 conversation history is retained. Direct threads retain their stored System
 message unchanged.
+
+The same host-stamped flag gates the engine-side `## Group Chat` directive in
+the CodeAct prompt. It tells the agent to contribute selectively, act as a room
+participant rather than the owner's proxy, withhold private context, and return
+the engine-side `SILENT_REPLY_TOKEN` (`NO_REPLY`) when it has nothing to add. A
+shared turn whose final response matches that token with the v1 whitespace and
+punctuation tolerance completes without response text before visible-history
+synchronization, so the host's existing empty-response path delivers nothing.
+Direct threads receive neither the group directive nor silent-token suppression:
+a direct `NO_REPLY` response remains verbatim user-visible text.
 
 The gateway's **Settings → System Prompt** editor writes primary-scope workspace
 documents. Its authenticated `/api/prompts/preview` endpoint independently
