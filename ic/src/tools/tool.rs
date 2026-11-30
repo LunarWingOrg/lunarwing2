@@ -426,6 +426,18 @@ pub trait Tool: Send + Sync {
         true
     }
 
+    /// Server-level operating instructions that apply to every tool in this
+    /// tool's group, as `(group, instructions)`. MCP tools return the
+    /// server's `initialize.instructions`; other tools return `None`.
+    ///
+    /// Model-facing tool lists re-attach the text once per context with
+    /// [`crate::tools::ToolRegistry::attach_server_instructions`], so a
+    /// filter that drops the tool carrying it at discovery (autonomous
+    /// allow-lists, skill attenuation) cannot hide it from that context.
+    fn server_instructions(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// Maximum time this tool is allowed to run before the caller kills it.
     /// Override for long-running tools like sandbox execution.
     /// Default: 60 seconds.
