@@ -224,11 +224,13 @@ previews, transcripts and every persistence sink keep seeing text only.
   JPEG, GIF, WebP), never from the declared MIME type, plus a cheap
   structural check (PNG IHDR/IEND and dimensions, JPEG end marker, GIF
   trailer, WebP RIFF size) so a truncated image cannot fail every later
-  request. Per tool result: at most 4 images, 5 MiB each, 7 MiB total; the
-  base64 length is checked before decoding. Note that stdio and unix MCP
-  transports cap one JSON-RPC line at 4 MiB (`mcp/transport.rs`), so a
-  server on those transports must keep a result under about 3 MiB of image
-  data or the connection is closed.
+  request. Per tool result: at most 4 images and 3,096,576 decoded bytes
+  (about 2.95 MiB), both per image and in total. Both byte budgets derive
+  from the 4 MiB JSON-RPC line cap (`mcp/transport.rs`) after reserving
+  64 KiB for framing, content metadata and accompanying text, so accepted
+  image payloads fit on stdio and unix MCP transports. HTTP MCP servers use
+  the same limits even though their transport has no such line cap. The
+  base64 length is checked before decoding.
 - **MCP** (`mcp/client.rs`): results are read with the specification's
   field names (`isError`, `mimeType`, `structuredContent`); the legacy
   snake_case spellings are still accepted. `image` blocks become
