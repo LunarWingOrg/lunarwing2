@@ -833,6 +833,7 @@ mod tests {
     }
 
     #[tracing_test::traced_test]
+    #[test]
     fn unstamped_relay_warns_once_per_channel() {
         const WARNING: &str = "relay channel message has no chat_type stamp";
 
