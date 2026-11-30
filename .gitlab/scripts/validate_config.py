@@ -156,6 +156,8 @@ DELIVERABLE_REQUIRED_KEYS = ("name", "status", "owner", "manifest", "lockfile", 
 WASM_TOOL_REGISTRY = ROOT / "ic" / "registry" / "tools"
 WASM_TOOL_PLAN_JOB = "wasm-tools-check"
 WASM_TOOL_PLAN_RUNNER = ".gitlab/scripts/wasm-tools-check.py"
+STANDALONE_SIDECAR_PLAN_JOB = "standalone-sidecars-check"
+STANDALONE_SIDECAR_PLAN_RUNNER = ".gitlab/scripts/standalone-sidecars-check.py"
 # WI#825: coverage must be a cargo invocation that compiles the crate, not the
 # crate's path appearing anywhere in the script text (an echo, a comment, a
 # lone `cd`). Only these cargo subcommands produce (or type-check) a build.
@@ -3094,15 +3096,49 @@ def validate_tool_compile_coverage(merged: dict, errors: list[str]) -> None:
             )
 
 
+def validate_standalone_compile_coverage(merged: dict, errors: list[str]) -> None:
+    """Production crates in the standalone lane must have a compiling gate."""
+    if not DELIVERABLES.is_file():
+        errors.append(".gitlab/deliverables.json missing")
+        return
+    try:
+        data = json.loads(DELIVERABLES.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        errors.append(f".gitlab/deliverables.json is unreadable: {error}")
+        return
+    for entry in data.get("deliverables", []):
+        if not isinstance(entry, dict) or entry.get("status") != "production":
+            continue
+        ci = entry.get("ci")
+        if not isinstance(ci, list) or "standalone-deliverables" not in ci:
+            continue
+        name = entry.get("name", "<unnamed>")
+        manifest = safe_relative_path(entry.get("manifest"))
+        if manifest is None:
+            continue
+        crate_dir = (ROOT / manifest).parent.relative_to(ROOT).as_posix()
+        source_dir = posixpath.relpath(crate_dir, CARGO_CI_DIRECTORY)
+        if not any(
+            compiling_job_covers(job, source_dir, merged)
+            for job in ci
+            if isinstance(job, str)
+        ):
+            errors.append(
+                f"production standalone deliverable {name!r} names no blocking CI job "
+                "that compiles it"
+            )
+
+
 def compiling_job_covers(job_name: str, source_dir: str, merged: dict) -> bool:
     """True when ``job_name`` is a blocking job that compiles ``source_dir``.
 
     A job covers a tool when its extends-resolved ``before_script`` or
     ``script`` runs a cargo compile of that crate — from inside the crate's
     directory or with ``--manifest-path`` naming its manifest, directly or
-    through ``cargo-ci.sh`` — or runs the plan-driven runner. A path that only
-    appears in the text (an ``echo``, a comment, a lone ``cd``) is not
-    coverage (WI#825). Templates and missing jobs never count.
+    through ``cargo-ci.sh`` — or runs a plan-driven runner selected by the same
+    deliverable metadata. A path that only appears in the text (an ``echo``, a
+    comment, a lone ``cd``) is not coverage (WI#825). Templates and missing jobs
+    never count.
     """
     if job_name.startswith(".") or job_name not in merged:
         return False
@@ -3113,7 +3149,7 @@ def compiling_job_covers(job_name: str, source_dir: str, merged: dict) -> bool:
         _script_text(effective.get(key))
         for key in ("before_script", "script")
     )
-    if WASM_TOOL_PLAN_RUNNER in text:
+    if WASM_TOOL_PLAN_RUNNER in text or STANDALONE_SIDECAR_PLAN_RUNNER in text:
         return True
     crate_dir = posixpath.normpath(posixpath.join("ic", source_dir))
     cwd = ""
@@ -3509,6 +3545,64 @@ def validate_wasm_tools_check_shape(merged: dict, errors: list[str]) -> None:
                 errors.append(
                     f"{WASM_TOOL_PLAN_JOB} changes: globs do not cover trigger "
                     f"{trigger!r} of production tool {entry.get('name')!r}"
+                )
+
+
+def validate_standalone_sidecars_check_shape(merged: dict, errors: list[str]) -> None:
+    """Keep the standalone sidecar compile gate blocking and path-complete."""
+    job = merged.get(STANDALONE_SIDECAR_PLAN_JOB)
+    if not isinstance(job, dict):
+        errors.append(f"{STANDALONE_SIDECAR_PLAN_JOB} job missing")
+        return
+    effective = resolve_extends(job, merged)
+    if effective.get("allow_failure") is True or effective.get(EXTENDS_TRUNCATED_KEY):
+        errors.append(f"{STANDALONE_SIDECAR_PLAN_JOB} must be blocking")
+    if not extends_template(job, ".rust-job"):
+        errors.append(
+            f"{STANDALONE_SIDECAR_PLAN_JOB} must extend .rust-job for the pinned Rust bootstrap"
+        )
+    if effective.get("stage") != "test":
+        errors.append(f"{STANDALONE_SIDECAR_PLAN_JOB} must run in the test stage")
+    script = _script_text(effective.get("script"))
+    for required in (
+        STANDALONE_SIDECAR_PLAN_RUNNER,
+        "libtesseract-dev",
+        "libclang-dev",
+        "sha256sum -c SHA256SUMS",
+    ):
+        if required not in script:
+            errors.append(f"{STANDALONE_SIDECAR_PLAN_JOB} must run or install {required}")
+    conditions = [
+        str(rule.get("if", "")) for rule in effective.get("rules") or [] if isinstance(rule, dict)
+    ]
+    required_rules = FULL_VALIDATION_RULES[:4] + FULL_VALIDATION_RULES[-1:]
+    for required in required_rules:
+        if required not in conditions:
+            errors.append(f"{STANDALONE_SIDECAR_PLAN_JOB} must also run for {required!r}")
+    changes: list[str] = []
+    for rule in effective.get("rules") or []:
+        if isinstance(rule, dict) and "merge_request_event" in str(rule.get("if", "")):
+            changes.extend(glob for glob in rule.get("changes") or [] if isinstance(glob, str))
+    if not changes:
+        errors.append(f"{STANDALONE_SIDECAR_PLAN_JOB} needs an MR rule with changes: globs")
+    if not DELIVERABLES.is_file():
+        return
+    try:
+        data = json.loads(DELIVERABLES.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    for entry in data.get("deliverables", []):
+        if not isinstance(entry, dict) or entry.get("status") != "production":
+            continue
+        if STANDALONE_SIDECAR_PLAN_JOB not in (entry.get("ci") or []):
+            continue
+        for trigger in entry.get("triggers") or []:
+            if not isinstance(trigger, str):
+                continue
+            if not any(pattern_covers(glob, trigger) for glob in changes):
+                errors.append(
+                    f"{STANDALONE_SIDECAR_PLAN_JOB} changes: globs do not cover trigger "
+                    f"{trigger!r} of production sidecar {entry.get('name')!r}"
                 )
 
 
@@ -4347,7 +4441,9 @@ def main() -> int:
     validate_trivy_gate_inputs(merged_config, errors)
     validate_deliverables_manifest(merged_config, errors)
     validate_tool_compile_coverage(merged_config, errors)
+    validate_standalone_compile_coverage(merged_config, errors)
     validate_wasm_tools_check_shape(merged_config, errors)
+    validate_standalone_sidecars_check_shape(merged_config, errors)
     validate_ci_tool_image_pins(merged_config, merged_variables, errors)
     validate_worker_snapshots(merged_variables, errors)
     rust_image = extract_rust_image(defaults, ".rust-job", merged_variables)
