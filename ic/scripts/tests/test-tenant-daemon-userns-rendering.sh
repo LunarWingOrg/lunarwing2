@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# WI#991: the tenant daemon unit must not request a mount namespace.
+#
+# systemd 258+ delegates namespaces to unprivileged user-scope units by
+# default; any mount namespace (PrivateTmp=, PrivateDevices=, ProtectSystem=,
+# ...) then makes systemd unshare an identity-mapped user namespace for the
+# daemon and all its children. In that namespace host-root-owned files stat as
+# nobody:nobody and OpenSSH's config ownership check rejects
+# /etc/ssh/ssh_config.d/*, which kills every ssh-based MCP server on
+# initialize. PrivateUsers=no and DelegateNamespaces= do not prevent it.
+#
+# This harness renders the daemon unit with stubbed tenant helpers and asserts
+# the rendered [Service] block stays free of mount-namespace triggers.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ADMIN_SCRIPT="$SCRIPT_DIR/../lunarwing-mt-admin.sh"
+
+# shellcheck source=../lunarwing-mt-admin.sh
+source "$ADMIN_SCRIPT"
+
+failures=0
+pass() { printf '  PASS: %s\n' "$1"; }
+fail() { printf '  FAIL: %s\n' "$1"; failures=$((failures + 1)); }
+
+fixture="$(mktemp -d)"
+trap 'rm -rf "$fixture"' EXIT
+
+# ── Stubbed tenant world ────────────────────────────────────────────────────
+tenant_home() { printf '%s/%s' "$fixture" "$1"; }
+tenant_repo() { printf '%s/ic' "$(tenant_home "$1")"; }
+tenant_env_dir() { printf '%s/lunarwing/env' "$(tenant_home "$1")"; }
+tenant_state_dir() { printf '%s/lunarwing/state' "$(tenant_home "$1")"; }
+tenant_lw_root() { printf '%s/lunarwing' "$(tenant_home "$1")"; }
+tenant_mkdir_p() { mkdir -p "$2"; }
+tenant_weechat_enabled() { return 1; }
+tenant_proxy_enabled() { return 1; }
+tenant_darkirc_enabled() { return 1; }
+ensure_container_runtime() { :; }
+podman_supports_quadlet() { return 1; }
+ports_get() { echo 0; }
+render_vision_systemd_assets() { :; }
+say() { :; }
+
+# Capture every rendered unit body instead of writing tenant-side files.
+_write_systemd_unit() {  # <tenant> <path> <mode> — unit body on stdin
+  mkdir -p "$fixture/units"
+  cat >"$fixture/units/$(basename "$2")"
+}
+
+# shellcheck disable=SC2034  # Consumed by sourced mt-admin functions.
+MT_ROOTLESS=false
+render_tenant_systemd_units render-test
+
+unit="$fixture/units/lunarwing-render-test.service"
+
+if [[ -f "$unit" ]]; then
+  pass "daemon unit rendered"
+else
+  fail "daemon unit rendered"
+  exit 1
+fi
+
+if grep -qx 'PrivateTmp=false' "$unit"; then
+  pass "daemon unit keeps PrivateTmp off"
+else
+  fail "daemon unit keeps PrivateTmp off (rendered: $(grep -n '^PrivateTmp=' "$unit" || echo 'missing'))"
+fi
+
+if grep -qx 'PrivateTmp=true' "$unit"; then
+  fail "daemon unit does not enable PrivateTmp"
+else
+  pass "daemon unit does not enable PrivateTmp"
+fi
+
+# Any of these settings entropy/API-VFS-mounts a namespace (or asks for a
+# private user namespace directly) and reintroduces the implied userns.
+mount_ns_keys='PrivateDevices|PrivateMounts|PrivatePIDs|PrivateNetwork|PrivateUsers|ProtectSystem|ProtectHome|ProtectKernelTunables|ProtectKernelModules|ProtectKernelLogs|ProtectClock|ProtectHostname|ProtectControlGroups|TemporaryFileSystem|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|BindPaths|BindReadOnlyPaths'
+if grep -Eq "^(${mount_ns_keys})=" "$unit"; then
+  fail "daemon unit has no mount-namespace triggers"
+  grep -En "^(${mount_ns_keys})=" "$unit" | sed 's/^/        /'
+else
+  pass "daemon unit has no mount-namespace triggers"
+fi
+
+if grep -qx 'NoNewPrivileges=true' "$unit"; then
+  pass "daemon unit keeps NoNewPrivileges"
+else
+  fail "daemon unit keeps NoNewPrivileges"
+fi
+
+if [[ "$failures" -eq 0 ]]; then
+  echo "✓ tenant daemon userns rendering checks passed"
+  exit 0
+fi
+echo "✗ ${failures} tenant daemon userns rendering check(s) failed"
+exit 1
