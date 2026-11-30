@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -19,6 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DELIVERABLES = ROOT / ".gitlab" / "deliverables.json"
 JOB_NAME = "standalone-sidecars-check"
 DEFAULT_TARGET_DIR = ROOT / ".ci-cache" / "standalone-sidecars-target"
+CARGO_PREFIX = ("taskset", "-c", "0-5", "cargo")
 
 
 class PlanError(Exception):
@@ -65,16 +67,21 @@ def load_plan() -> list[dict[str, str]]:
     return plan
 
 
+def require_taskset() -> None:
+    if shutil.which("taskset") is None:
+        raise PlanError("taskset is required for bounded Cargo execution")
+
+
 def cargo_commands(manifest: str) -> list[tuple[str, list[str]]]:
     return [
         (
             "test default features",
-            ["cargo", "test", "-j2", "--locked", "--manifest-path", manifest],
+            [*CARGO_PREFIX, "test", "-j2", "--locked", "--manifest-path", manifest],
         ),
         (
             "clippy all targets -D warnings",
             [
-                "cargo", "clippy", "-j2", "--locked", "--all-targets",
+                *CARGO_PREFIX, "clippy", "-j2", "--locked", "--all-targets",
                 "--manifest-path", manifest, "--", "-D", "warnings",
             ],
         ),
@@ -122,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         plan = load_plan()
+        if not args.list:
+            require_taskset()
     except PlanError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
