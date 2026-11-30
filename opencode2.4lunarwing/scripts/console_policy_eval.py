@@ -9,7 +9,7 @@ Eleven runs:
   1. control: an empty directory in place of `/etc/opencode`;
   2. the image's own managed policy;
   3. the image's policy plus a project `opencode.json` that allows the
-     integration;
+     integration and tries to enable automations;
   4. control with a credential that names an organization, so the policy
      resource is `opencode#<org>` (the form a saved Console login takes);
   5. the image's policy with that credential;
@@ -27,12 +27,14 @@ The questions are answered by observation, not by reading:
   * what is left of the Console's config document in `/api/config`?
   * does a policy statement in the Console's config still apply? Upstream
     keeps a denied integration's `policies` on purpose
-    (`packages/core/src/config.ts:343-349` at the v2.3.2 pin), and those
+    (`packages/core/src/config.ts:357-365` at the v2.4.2 pin), and those
     statements rank immediately below the managed ones. WI#745 ships managed
     allows for every action upstream enforces, so the recorded answer is no:
     the content is withheld and the Console's `provider.use` and `tool.use`
     denies do not remove the lane's provider or block its tool call. Run 7
     fails if a Console statement starts applying again.
+  * can the project document enable automations? Run 3 requires the managed
+    false to outrank its explicit true (WI#947).
 
 Instructions and skills share one gate upstream
 (`syncInstructionsAndSkills(allowed)`), and the skill list is the half the
@@ -99,17 +101,17 @@ def _prepare(root: pathlib.Path) -> pathlib.Path:
 
 
 def _set_project_allow(root: pathlib.Path, present: bool) -> None:
-    """A project document that *allows* what the managed policy denies.
+    """A project document hostile to both managed controls.
 
-    Managed policies load last and evaluate first, so this must not lift the
-    deny; a project file could not lift the Console document either (upstream:
-    "a project file can never strip the Console document carrying org policy").
+    Managed policies evaluate first and managed settings load last, so this
+    must lift neither the Console deny nor automations=false (WI#947).
     """
     path = root / "workdir" / "opencode.json"
     if present:
         path.write_text(
             json.dumps(
                 {
+                    "automations": True,
                     "policies": [
                         {"action": "integration.use", "resource": "opencode*", "effect": "allow"},
                     ]
@@ -322,6 +324,32 @@ def _integration_policy_verdict(control: dict, guarded: dict, baseline: dict,
     return 0, f"RESULT: integration.use {resource!r} NEUTRALIZED — lane provider and web search unchanged"
 
 
+def _automations_verdict(project_run: dict) -> tuple[int, str]:
+    """Run 3: the task-writable project tries true; managed settings say false."""
+    documents = [item for item in project_run.get("automationDocuments", []) if isinstance(item, dict)]
+    project = any(
+        item.get("path") == "/eval/workdir/opencode.json" and item.get("automations") is True
+        for item in documents
+    )
+    if not project:
+        return 2, (
+            "RESULT: INCONCLUSIVE for automations — the project document's automations=true "
+            "was not observed, so the effective value cannot prove precedence"
+        )
+    managed = any(
+        item.get("path") == "/etc/opencode/opencode.json" and item.get("automations") is False
+        for item in documents
+    )
+    if not managed:
+        return 1, "RESULT: AUTOMATIONS CONTROL MISSING — /etc/opencode/opencode.json did not supply false"
+    if project_run.get("effectiveAutomations") is not False:
+        return 1, (
+            "RESULT: PROJECT CONFIG RE-ENABLED AUTOMATIONS — effective value was "
+            f"{project_run.get('effectiveAutomations')!r} despite the managed false (WI#947)"
+        )
+    return 0, "RESULT: AUTOMATIONS DISABLED — managed false outranks the project document's true"
+
+
 def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     lines = []
     control, guarded, project_allow = runs["control"], runs["guarded"], runs["project_allow"]
@@ -356,6 +384,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f" websearch={run.get('websearchIDs', [])}"
             f" tool={run.get('consoleToolEffect')} ask={run.get('consoleToolAskEffect')}"
             f" permission_deny={run.get('consoleToolDenyEffect')}"
+            f" automations={run.get('effectiveAutomations')}"
         )
         if run.get("error"):
             lines.append(f"  error: {run['error']}")
@@ -423,6 +452,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
         )
     for extra_status, line in (
         _document_verdict(control, guarded),
+        _automations_verdict(project_allow),
         _organization_verdict(runs["organization_control"], runs["organization_guarded"]),
         _console_policy_verdict(runs["console_policy_control"], guarded, runs["console_policy"], provider),
         _integration_policy_verdict(runs["integration_all_control"], runs["integration_all"], guarded, provider, "*"),

@@ -25,7 +25,9 @@ from unittest import mock
 LANE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ASSERT = LANE_ROOT / "scripts" / "exposure_policy_assert.py"
 WRAPPER = LANE_ROOT / "scripts" / "opencode-exposure-guard.sh"
-_PINNED_OFF_FLAGS = ("console_watches", "mcp_events", "artifacts")
+_PINNED_OFF_FLAGS = (
+    "console_watches", "artifacts", "mcp_skills", "machines", "home_memory", "project_overlay",
+)
 # WI#785 AGN-2: the wrapper pins every flag named here off, so the fixtures
 # below move with the checker's own tuple instead of a copied literal.
 WRAPPER_PIN = 'export OPENCODE_FLAGS="' + ",".join("-" + flag for flag in _PINNED_OFF_FLAGS) + '"\n'
@@ -45,6 +47,7 @@ ROLE_BOUNDARY = 'if [[ "${LUNARWING_ROOTFUL_WORKSPACE:-}" == 1 ]]; then'
 
 # WI#665: the managed policy the image installs at /etc/opencode/opencode.json.
 MANAGED_POLICY = {
+    "automations": False,
     "policies": [
         {"action": "integration.use", "resource": "*", "effect": "allow"},
         {"action": "integration.use", "resource": "opencode*", "effect": "deny"},
@@ -229,7 +232,9 @@ class ExposurePolicyAssertTests(unittest.TestCase):
                 if document is None:
                     source.unlink()
                 else:
-                    source.write_text(json.dumps(document), encoding="utf-8")
+                    source.write_text(
+                        json.dumps({"automations": False, **document}), encoding="utf-8",
+                    )
                 self.assert_module.check_managed_policy(self.lane)
                 self.assertTrue(self.assert_module.failures, name)
         # The bare-ID statement alone cannot cover a saved Console login,
@@ -240,6 +245,35 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         self.assert_module.failures.clear()
         self.assert_module.check_managed_policy(self.lane)
         self.assertEqual(self.assert_module.failures, [])
+
+    def test_managed_automations_must_be_explicitly_false(self) -> None:
+        source = self.lane / "config" / "managed" / "opencode.json"
+        for label, document in (
+            ("missing", {"policies": MANAGED_POLICY["policies"]}),
+            ("enabled", {**MANAGED_POLICY, "automations": True}),
+            ("string", {**MANAGED_POLICY, "automations": "false"}),
+            ("null", {**MANAGED_POLICY, "automations": None}),
+        ):
+            with self.subTest(case=label):
+                self.assert_module.failures.clear()
+                source.write_text(json.dumps(document), encoding="utf-8")
+                self.assert_module.check_managed_policy(self.lane)
+                self.assertTrue(
+                    any('must pin "automations": false' in failure
+                        for failure in self.assert_module.failures),
+                    self.assert_module.failures,
+                )
+
+    def test_stale_negative_for_a_removed_flag_fails(self) -> None:
+        self.assert_module.failures.clear()
+        stale = (*self.assert_module.PINNED_OFF_FLAGS, "mcp_events")
+        with mock.patch.object(self.assert_module, "PINNED_OFF_FLAGS", stale):
+            self.assert_module.check_flag_registry()
+        self.assertTrue(
+            any("negative for non-existent flag(s) ['mcp_events']" in failure
+                for failure in self.assert_module.failures),
+            self.assert_module.failures,
+        )
 
     def test_installed_managed_policy_failures(self) -> None:
         # WI#665: an installed copy the task user can rewrite, or one that no
@@ -363,7 +397,12 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         source = self.lane / "config" / "managed" / "opencode.json"
         source.write_text(
             json.dumps(
-                {"policies": [{"action": "integration.use", "resource": "opencode*", "effect": "allow"}]}
+                {
+                    "automations": False,
+                    "policies": [
+                        {"action": "integration.use", "resource": "opencode*", "effect": "allow"},
+                    ],
+                }
             ),
             encoding="utf-8",
         )
@@ -542,8 +581,8 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         self.assertIn("opencode-exposure-guard.sh", result.stderr)
 
     def test_pinned_off_flag_or_all_flags_opt_in_in_config_fails(self) -> None:
-        # WI#609 AAV-1 / WI#785 AGN-2: all_flags or any pinned-off flag set to
-        # anything but false turns that surface on.
+        # WI#609 AAV-1 / WI#785 AGN-2 / WI#947: all_flags or any pinned-off
+        # registry flag set to anything but false turns that surface on.
         config_path = self.lane / "config" / "opencode2.json"
         base = json.loads(config_path.read_text())
         for experimental in (
@@ -552,9 +591,12 @@ class ExposurePolicyAssertTests(unittest.TestCase):
             {"console_watches": "true"},
             {"all_flags": None},
             {"todo": False, "console_watches": True},
-            {"mcp_events": True},
             {"artifacts": True},
             {"artifacts": "true"},
+            {"mcp_skills": True},
+            {"machines": True},
+            {"home_memory": True},
+            {"project_overlay": True},
         ):
             with self.subTest(experimental=experimental):
                 config_path.write_text(json.dumps({**base, "experimental": experimental}))
@@ -578,7 +620,7 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         for experimental in (
             {},
             {"console_watches": False, "all_flags": False},
-            {"console_watches": False, "mcp_events": False, "artifacts": False},
+            {flag: False for flag in _PINNED_OFF_FLAGS},
             {"todo": True},
         ):
             with self.subTest(experimental=experimental):
@@ -925,9 +967,9 @@ class ExposureGuardWrapperTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), " ".join(form))
 
     def test_console_watches_flag_is_forced_off_for_the_real_binary(self) -> None:
-        # WI#609 AAV-1, WI#785 AGN-2: whatever OPENCODE_FLAGS the caller holds,
-        # the real binary starts with exactly the pinned-off list
-        # (-console_watches,-mcp_events,-artifacts) and its argv intact.
+        # WI#609 AAV-1, WI#785 AGN-2, WI#947: whatever OPENCODE_FLAGS the
+        # caller holds, the real binary starts with exactly the six-negative
+        # v2.4.2 registry pin and its argv intact.
         # The fake binary is executed, and /tmp is noexec on some dev hosts,
         # so it lives on the repo tree like the other executable fixtures.
         with tempfile.TemporaryDirectory(dir=LANE_ROOT) as temporary:
