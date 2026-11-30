@@ -260,9 +260,11 @@ frame is issued. `--max-edge` sets the initial resolution cap; this encoding
 and downscale ladder then enforces the connector's tighter transport budget.
 
 The daemon separately validates generic MCP image results: at most four
-images, 5 MiB each and 7 MiB per result. This connector returns at most one
-image per result and stays below its own tighter budget, so it does not
-exercise those daemon limits. In particular, the multi-image count and
+images and 3,096,576 decoded bytes (about 2.95 MiB), both per image and per
+result. These budgets derive from the daemon's 4 MiB transport line cap with
+64 KiB reserved for framing, metadata and text. This connector returns at
+most one image per result and stays below its own tighter budget, so it does
+not exercise those daemon limits. In particular, the multi-image count and
 aggregate budgets apply to third-party MCP servers, not to additional images
 that this connector might emit.
 
