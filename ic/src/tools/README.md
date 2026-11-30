@@ -599,6 +599,10 @@ values remain visible to the trusted child and potentially to other processes wi
 the same OS privileges; use WASM tools when host-side credential injection is
 required. When `env_secrets` is non-empty, LunarWing suppresses raw MCP child
 stderr content to avoid copying an accidentally printed secret into daemon logs.
+For servers without injected credentials the stdio transport retains the last
+2 KiB of child stderr; a failed request — including activation's `initialize` —
+carries those lines in the returned error and logs them at WARN, so a child that
+dies at startup reports its own fatal line instead of only `closed connection`.
 
 If an active managed stdio child exits or an MCP-over-WASM actor traps,
 `ExtensionManager` removes its dead wrappers, re-reads the owner's enabled config,
