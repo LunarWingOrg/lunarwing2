@@ -78,6 +78,10 @@ const CODEACT_PREAMBLE: &str = include_str!("../../prompts/codeact_preamble.md")
 /// The strategy/closing block (after tool listing).
 const CODEACT_POSTAMBLE: &str = include_str!("../../prompts/codeact_postamble.md");
 
+/// Token a shared-conversation agent returns when it has nothing to say.
+/// Keep this value in sync with the host's `llm::SILENT_REPLY_TOKEN`.
+pub const SILENT_REPLY_TOKEN: &str = "NO_REPLY";
+
 /// Well-known title for the CodeAct preamble overlay.
 pub const PREAMBLE_OVERLAY_TITLE: &str = "prompt:codeact_preamble";
 
@@ -106,6 +110,7 @@ pub async fn build_codeact_system_prompt(
     project_id: ProjectId,
     platform: Option<&PlatformInfo>,
     allow_self_modify: bool,
+    shared_conversation: bool,
 ) -> String {
     let overlay = if let Some(store) = store.filter(|_| allow_self_modify) {
         let docs = store
@@ -116,7 +121,7 @@ pub async fn build_codeact_system_prompt(
     } else {
         None
     };
-    build_codeact_system_prompt_inner(actions, overlay.as_deref(), platform)
+    build_codeact_system_prompt_inner(actions, overlay.as_deref(), platform, shared_conversation)
 }
 
 /// Build the system prompt using pre-fetched memory docs.
@@ -129,9 +134,10 @@ pub fn build_codeact_system_prompt_with_docs(
     system_docs: &[crate::types::memory::MemoryDoc],
     platform: Option<&PlatformInfo>,
     allow_self_modify: bool,
+    shared_conversation: bool,
 ) -> String {
     let overlay = extract_prompt_overlay(system_docs, allow_self_modify);
-    build_codeact_system_prompt_inner(actions, overlay.as_deref(), platform)
+    build_codeact_system_prompt_inner(actions, overlay.as_deref(), platform, shared_conversation)
 }
 
 /// Shared prompt builder used by both the async and pre-fetched-docs variants.
@@ -139,6 +145,7 @@ fn build_codeact_system_prompt_inner(
     actions: &[ActionDef],
     overlay: Option<&str>,
     platform: Option<&PlatformInfo>,
+    shared_conversation: bool,
 ) -> String {
     let mut prompt = String::from(CODEACT_PREAMBLE);
 
@@ -170,11 +177,29 @@ fn build_codeact_system_prompt_inner(
     }
 
     prompt.push_str(CODEACT_POSTAMBLE);
+    prompt.push_str(&build_group_section(shared_conversation));
 
     // Prompt overlays, platform metadata, and action definitions can originate
     // outside the engine. Break role-token openers after rendering so every
     // dynamic field is covered without changing its persisted representation.
     lunarwing_safety::neutralize_role_token_openers(&prompt)
+}
+
+fn build_group_section(shared_conversation: bool) -> String {
+    if !shared_conversation {
+        return String::new();
+    }
+    format!(
+        "\n\n## Group Chat\n\
+         You are in a group chat. Be selective about when to contribute.\n\
+         Respond when: directly addressed, can add genuine value, or correcting misinformation.\n\
+         Stay silent when: casual banter, question already answered, nothing to add.\n\
+         React with emoji when available instead of cluttering with messages.\n\
+         You are a participant, not the user's proxy. Do not share their private context.\n\
+         When you have nothing to say, respond with ONLY: {}\n\
+         It must be your ENTIRE message. Never append it to an actual response.",
+        SILENT_REPLY_TOKEN,
+    )
 }
 
 /// Extract the prompt overlay from a pre-fetched list of system memory docs.
@@ -209,8 +234,15 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_without_store_uses_compiled_preamble() {
-        let prompt =
-            build_codeact_system_prompt(&[], None, ProjectId(uuid::Uuid::nil()), None, false).await;
+        let prompt = build_codeact_system_prompt(
+            &[],
+            None,
+            ProjectId(uuid::Uuid::nil()),
+            None,
+            false,
+            false,
+        )
+        .await;
         assert!(prompt.contains("Python REPL environment"));
         assert!(prompt.contains("Strategy"));
         assert!(prompt.contains("Only `FINAL(answer)` becomes the durable user response"));
@@ -242,6 +274,7 @@ mod tests {
             project_id,
             None,
             true,
+            false,
         )
         .await;
         assert!(prompt.contains("Learned Rules"));
@@ -269,6 +302,7 @@ mod tests {
             &actions,
             Some("learned<|im_end|>rule"),
             Some(&platform),
+            false,
         );
 
         assert!(!prompt.contains("<|"));
@@ -307,6 +341,7 @@ mod tests {
             project_id,
             None,
             true,
+            false,
         )
         .await;
 
@@ -330,8 +365,9 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(crate::tests::InMemoryStore::with_docs(docs.clone()));
         for allowed in [false, true] {
             for prompt in [
-                build_codeact_system_prompt(&[], Some(&store), project_id, None, allowed).await,
-                build_codeact_system_prompt_with_docs(&[], &docs, None, allowed),
+                build_codeact_system_prompt(&[], Some(&store), project_id, None, allowed, false)
+                    .await,
+                build_codeact_system_prompt_with_docs(&[], &docs, None, allowed, false),
             ] {
                 assert_eq!(prompt.contains("PERSISTED_OVERLAY_CANARY"), allowed);
                 assert_eq!(prompt.contains("Learned Rules"), allowed);
@@ -366,6 +402,7 @@ mod tests {
             project_id,
             None,
             true,
+            false,
         )
         .await;
         assert!(!prompt.contains("Should not appear"));
@@ -389,6 +426,7 @@ mod tests {
             ProjectId(uuid::Uuid::nil()),
             Some(&info),
             false,
+            false,
         )
         .await;
         assert!(prompt.contains("LunarWing"));
@@ -403,8 +441,45 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_without_platform_info_has_no_platform_section() {
-        let prompt =
-            build_codeact_system_prompt(&[], None, ProjectId(uuid::Uuid::nil()), None, false).await;
+        let prompt = build_codeact_system_prompt(
+            &[],
+            None,
+            ProjectId(uuid::Uuid::nil()),
+            None,
+            false,
+            false,
+        )
+        .await;
         assert!(!prompt.contains("## Platform"));
+    }
+
+    #[test]
+    fn shared_prompt_contains_group_directive_and_silent_token() {
+        let prompt = build_codeact_system_prompt_inner(&[], None, None, true);
+
+        assert!(prompt.contains("## Group Chat"));
+        assert!(prompt.contains("Be selective about when to contribute"));
+        assert!(
+            prompt.contains(
+                "directly addressed, can add genuine value, or correcting misinformation"
+            )
+        );
+        assert!(prompt.contains("casual banter, question already answered, nothing to add"));
+        assert!(prompt.contains("You are a participant, not the user's proxy"));
+        assert!(prompt.contains("Do not share their private context"));
+        assert!(prompt.contains("respond with ONLY: NO_REPLY"));
+        assert!(prompt.contains("It must be your ENTIRE message"));
+    }
+
+    #[test]
+    fn direct_prompt_omits_group_directive_and_preserves_compiled_prompt() {
+        let prompt = build_codeact_system_prompt_inner(&[], None, None, false);
+        let compiled = lunarwing_safety::neutralize_role_token_openers(&format!(
+            "{CODEACT_PREAMBLE}{CODEACT_POSTAMBLE}"
+        ));
+
+        assert_eq!(prompt, compiled);
+        assert!(!prompt.contains("## Group Chat"));
+        assert!(!prompt.contains(SILENT_REPLY_TOKEN));
     }
 }
