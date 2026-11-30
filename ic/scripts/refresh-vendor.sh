@@ -3,7 +3,7 @@
 # result still matches the committed lockfiles set-wise, and re-verify the
 # vendored set against the RustSec advisory database before merge.
 #
-# Usage: scripts/refresh-vendor.sh [--prune-removed] [extra cargo-vendor args...]
+# Usage: scripts/refresh-vendor.sh [--prune-removed] [--prune-version name@version]... [extra cargo-vendor args...]
 #
 # Notes:
 #   - Vendors the ic workspace plus every tracked satellite lockfile root
@@ -27,13 +27,31 @@
 #     files (the approved pins), never re-resolving them. By default any stray
 #     fails the check. --prune-removed explicitly removes crate names absent
 #     from every lock; superseded versions of locked crates always remain.
+#     --prune-version removes one named superseded version after proving that
+#     exact name/version is absent from every synced lock.
 set -euo pipefail
 
 prune_removed=0
-if [[ "${1:-}" == "--prune-removed" ]]; then
-  prune_removed=1
-  shift
-fi
+prune_versions=()
+while (($#)); do
+  case "$1" in
+    --prune-removed)
+      prune_removed=1
+      shift
+      ;;
+    --prune-version)
+      if (($# < 2)); then
+        echo "refresh-vendor: --prune-version requires name@version" >&2
+        exit 2
+      fi
+      prune_versions+=("$2")
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 cd "$(dirname "$0")/.."
 
@@ -233,7 +251,7 @@ done
 # use, but it also leaves crates whose names disappeared from every lockfile.
 # --prune-removed removes only those wholly unused names; never re-resolve the
 # locks. Local [patch.crates-io] and pre-vendored path dependencies are exempt.
-PRUNE_REMOVED="$prune_removed" python3 - "$VENDOR_DIR" "${lockfiles[@]}" <<'PYEOF'
+PRUNE_REMOVED="$prune_removed" PRUNE_VERSIONS="${prune_versions[*]:-}" python3 - "$VENDOR_DIR" "${lockfiles[@]}" <<'PYEOF'
 import os, shutil, sys, tomllib
 
 vendor_dir = sys.argv[1]
@@ -243,12 +261,14 @@ lockfiles = sys.argv[2:]
 # git+); cargo vendor vendored both families into the vendor dir. Workspace-
 # local packages have no source and are never vendored.
 lock_names = set()
+lock_packages = set()
 patched_names = set()
 for lock in lockfiles:
     with open(lock, "rb") as fh:
         for pkg in tomllib.load(fh).get("package", []):
             if pkg.get("source"):
                 lock_names.add(pkg["name"])
+                lock_packages.add((pkg["name"], pkg["version"]))
     # A lockfile without a sibling manifest has no [patch] table to read
     # (!1952 OV-1: the unconditional open crashed the set check).
     manifest = os.path.join(os.path.dirname(lock), "Cargo.toml")
@@ -296,6 +316,47 @@ for d in strays:
     crate_dir = os.path.join(vendor_dir, d)
     print(f"refresh-vendor: removing {crate_dir} (absent from every synced Cargo.lock)")
     shutil.rmtree(crate_dir)
+
+requested_prunes = sorted(set(filter(None, os.environ["PRUNE_VERSIONS"].split())))
+for spec in requested_prunes:
+    if spec.count("@") != 1:
+        print(f"refresh-vendor: ERROR invalid --prune-version '{spec}'; expected name@version", file=sys.stderr)
+        sys.exit(1)
+    name, version = spec.split("@")
+    if not name or not version:
+        print(f"refresh-vendor: ERROR invalid --prune-version '{spec}'; expected name@version", file=sys.stderr)
+        sys.exit(1)
+    if (name, version) in lock_packages:
+        print(f"refresh-vendor: ERROR refusing to prune locked package {spec}", file=sys.stderr)
+        sys.exit(1)
+    if name in ("libsignal-protocol", "libsignal-protocol-sys") or name in patched_names:
+        print(f"refresh-vendor: ERROR refusing to prune path/patch dependency {spec}", file=sys.stderr)
+        sys.exit(1)
+
+    matches = []
+    for d in (name, f"{name}-{version}"):
+        crate_dir = os.path.join(vendor_dir, d)
+        manifest = os.path.join(crate_dir, "Cargo.toml")
+        if not os.path.isdir(crate_dir):
+            continue
+        if not os.path.isfile(manifest):
+            print(f"refresh-vendor: ERROR cannot identify package in {crate_dir}", file=sys.stderr)
+            sys.exit(1)
+        with open(manifest, "rb") as fh:
+            package = tomllib.load(fh).get("package", {})
+        if (package.get("name"), package.get("version")) == (name, version):
+            matches.append(crate_dir)
+    if len(matches) != 1:
+        print(
+            f"refresh-vendor: ERROR expected one vendor directory for unlocked {spec}, found {len(matches)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(f"refresh-vendor: removing {matches[0]} (requested unlocked {spec})")
+    shutil.rmtree(matches[0])
+    joints[name] -= 1
+    if joints[name] == 0:
+        del joints[name]
 
 top = sorted(joints.items(), key=lambda kv: -kv[1])[:5]
 print(
