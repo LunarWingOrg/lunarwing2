@@ -2550,7 +2550,7 @@ because they need not agree (AHU-3). Both opencode tags are lightweight:
 **Files that moved together (kimi).** the Dockerfile `ARG
 KIMI_CODE_VERSION`, `kimi-cli/package.json`, `kimi-cli/package-lock.json`,
 `.env.example`, the `config/config.toml` hook comment,
-`scripts/headless_command_guard_*_test.ts` (four slices since WI#977),
+`scripts/headless_command_guard_*_test.ts` (five slices since WI#977),
 `scripts/kimi_cli_contract_test.ts`,
 `AGENTS.md`, the `kimi` case of `.gitlab/scripts/build-worker-image.sh`
 (`source_ref` and `KIMI_CODE_VERSION`), and the `KIMI_CODE_VERSION` paragraph
@@ -5688,14 +5688,17 @@ raised `--test-timeout` from 120 s to 600 s. Both are in
 **What this change adds: the per-file headroom.** Even with the 600 s limit,
 one file still carried all 144 guard cases and measured 257 s at four loaded
 cores on this host — 86% of the item's half-limit target (300 s). The suite is
-now four same-size slices, `headless_command_guard_test.ts`,
+now five slices — `headless_command_guard_test.ts`,
 `headless_command_guard_words_test.ts`,
-`headless_command_guard_deletion_test.ts` and
-`headless_command_guard_pipes_test.ts`, sharing the spawn and fixture helpers
-in `headless_command_guard_helpers.ts`. `node --test` runs test files side by
-side, so the slices divide the 144 sequential `node` starts by four. Test
-bodies are unchanged: all 144 cases were compared verbatim and in order against
-the pre-split file before the split landed.
+`headless_command_guard_deletion_test.ts`,
+`headless_command_guard_pipes_test.ts` and
+`headless_command_guard_redirect_test.ts` (the WI#889 redirection reading,
+split out of the pipes slice because it was that slice's heaviest contiguous
+block) — sharing the spawn and fixture helpers in
+`headless_command_guard_helpers.ts`. `node --test` runs test files side by
+side, so the slices divide the 144 sequential `node` starts. Test bodies are
+unchanged: all 144 cases were compared against the pre-split file before the
+split landed.
 
 **Measured on this host** (AMD Ryzen AI 9 HX 370, 18 cores) with
 `taskset -c 0-3` so Node sees four cores, and N background busy loops pinned to
@@ -5704,15 +5707,17 @@ durations, the method WI#977 note 25102 used to reproduce the item's 220.6 s.
 
 | Load | Gate wall | Cases | Failures | Slowest file | vs 600 s |
 |---|---|---|---|---|---|
-| 4 loops | 112 s | 354 | 0 | `_pipes_test.js` 102.0 s | 17% |
-| 8 loops | 150 s | 354 | 0 | `_pipes_test.js` 149.3 s | 25% |
+| 4 loops | 120 s | 354 | 0 | `_pipes_test.js` 69.1 s | 12% |
+| 8 loops | 156 s | 354 | 0 | `_pipes_test.js` 99.1 s | 17% |
 
-The four slices take 102.0 / 62.0 / 54.4 / 29.3 s at four loops and
-149.3 / 92.3 / 76.6 / 41.2 s at eight, so the slowest file is at most a
-quarter of the 600 s limit even at the harsher load — inside the item's
-half-limit target with the whole gate finishing in 150 s. Before the split the
-same host took 248 s at four loops for the single file (102 + 62 + 54 + 30),
-against 3.4 s for the next-slowest file.
+The five slices take 69.1 / 65.4 / 54.2 / 33.9 / 29.9 s at four loops and
+99.1 / 81.1 / 73.4 / 46.8 / 41.5 s at eight, so the slowest file is under a
+fifth of the 600 s limit at the harsher load — inside the item's half-limit
+target with the whole gate finishing in 156 s. Three consecutive eight-loop
+runs before the redirection slice was split out all passed (slowest file
+149.3 / 170.9 / 141.3 s); the five-slice shape was then measured once at each
+load. Before any split the same host took about 248 s at four loops for the
+single file, against 3.4 s for the next-slowest file.
 
 **Files that move together.** A new guard test slice must join
 `kimicode4lunarwing/scripts/package.json`'s `test` script and the `kimi`
