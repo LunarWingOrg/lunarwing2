@@ -72,6 +72,8 @@ report_retained_sandbox_image() { :; }
 recover_failed_tenant_checkout() { :; }
 
 expected_short="$(git -C "$fixture/repo" rev-parse --short=8 HEAD)"
+# Exercise the real helper before replacing it with the fixture override below.
+# shellcheck disable=SC2218
 actual_expected="$(_tenant_xmpp_expected_build_commit fixture)"
 if [[ "$actual_expected" == "$expected_short" ]]; then
   pass 'expected bridge identity uses the checkout short commit'
