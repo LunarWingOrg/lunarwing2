@@ -2834,9 +2834,10 @@ mod tests {
                 "chat_type": chat_type,
                 "owner_actor_id": owner_actor_id,
             }));
+        let shared_conversation = message.is_shared_conversation();
         let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), None);
         context.user_id = message.user_id;
-        context.shared_conversation = message.is_shared_conversation();
+        context.shared_conversation = shared_conversation;
         context.source_channel = Some(message.channel);
         context
     }
