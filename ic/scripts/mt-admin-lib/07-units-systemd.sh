@@ -1083,19 +1083,22 @@ TimeoutStopSec=30
 KillSignal=SIGTERM
 UMask=0077
 NoNewPrivileges=true
-# WI#991: PrivateTmp stays OFF for the tenant daemon. systemd 258+ delegates
-# every namespace type to an unprivileged user-scope unit by default
-# (DelegateNamespaces= shown as all-bits-set, ULONG_MAX), and any mount
-# namespace (PrivateTmp=) then makes systemd unshare an identity-mapped user
-# namespace for the daemon and all its children. Inside that namespace files
-# owned by host root stat as nobody:nobody, so OpenSSH's strict config
-# ownership check fatally rejects /etc/ssh/ssh_config.d/* and every ssh-based
-# MCP server dies on initialize. Explicit PrivateUsers=no /
-# DelegateNamespaces= do NOT prevent the implied namespace (verified on
-# systemd 262: both still run the unit in a private userns); the mount
-# namespace is the trigger, so the daemon must not request one. /tmp stays a
-# shared sticky directory; tenants are isolated by their own UID, and the
-# daemon's own sockets live under <tenant_home>/lunarwing/run, not /tmp.
+# WI#991: PrivateTmp stays OFF for the tenant daemon. systemd puts an
+# unprivileged user-scope unit that requests ANY mount-namespace sandboxing
+# (PrivateTmp= among others) into an identity-mapped user namespace, forcing
+# PrivateUsers=self even when the unit says PrivateUsers=no — see
+# exec_context_need_unprivileged_private_users() in exec-invoke.c, which has
+# done this since before 258; on 258+ an explicit DelegateNamespaces= implies
+# PrivateUsers=self as well. Inside that namespace files owned by host root
+# stat as nobody:nobody, so OpenSSH's strict config ownership check fatally
+# rejects /etc/ssh/ssh_config.d/* and every ssh-based MCP server dies on
+# initialize. `systemctl show` printing DelegateNamespaces=18446744073709551615
+# is the unset sentinel (ULONG_MAX), not a configured default; and explicit
+# PrivateUsers=no / DelegateNamespaces= do NOT prevent the implied namespace
+# (verified on systemd 262: both still run the unit in a private userns). The
+# mount namespace is the trigger, so the daemon must not request one. /tmp
+# stays a shared sticky directory; tenants are isolated by their own UID, and
+# the daemon's own sockets live under <tenant_home>/lunarwing/run, not /tmp.
 PrivateTmp=false
 # BUG-005/WI#181: the daemon is capped separately from its transient workloads;
 # shell/compile jobs run as transient services under lunarwing-workloads.slice
