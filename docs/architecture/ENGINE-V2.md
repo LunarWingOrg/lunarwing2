@@ -2156,7 +2156,7 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#954)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#954, WI#973)
 
 The bridge reads the workspace prompt once during thread-manager initialization
 and supplies **two** variants: the direct-context composition via
@@ -2181,11 +2181,17 @@ not channel-specific — every Engine-V2-routed channel (`xmpp`, `darkirc`,
 `weechat`) gets it, whether or not the channel's `chat_type` stamp is correct.
 
 The executor assembles its complete prompt only when the thread has no System
-message. On a shared thread, any stored System message whose
-`system_prompt_scope` is not `shared` is removed and recomposed from the group
-preamble or generic persona, whether or not a group preamble is available;
-conversation history is retained. Direct threads retain their stored System
-message unchanged.
+message. New shared-thread prompts record `system_prompt_scope` as
+`shared-group` or `shared-generic`, distinguishing a real group preamble from
+the generic persona. A generic prompt is recomposed when a group preamble
+becomes available, restoring the tenant persona without discarding conversation
+history; until then it is retained. Legacy `shared` stamps do not identify the
+variant, so they likewise receive a one-time upgrade when a group preamble is
+available. A `shared-group` prompt is retained even if the group preamble later
+becomes unavailable. Any non-shared scope on a shared thread is still removed
+and recomposed from the group preamble or generic persona, whether or not a
+group preamble is available. Direct threads retain their stored System message
+unchanged.
 
 The gateway's **Settings → System Prompt** editor writes primary-scope workspace
 documents. Its authenticated `/api/prompts/preview` endpoint independently
