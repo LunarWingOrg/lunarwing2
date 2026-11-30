@@ -19,12 +19,14 @@ cannot yet activate one verified CI artifact safely.
 - Validation jobs are interruptible and receive no production credentials.
   Registry-writing candidate/promotion jobs are non-interruptible and exist only
   on a protected default branch or protected, version-shaped push tag.
-- Cargo always runs through `scripts/cargo-ci.sh`, with CPU affinity `0-5` and
-  at most two build jobs to bound peak memory. Rust test cases run serially
-  because many mutate the process environment.
+- Cargo runs with CPU affinity `0-5` and at most two build jobs to bound peak
+  memory. Workspace jobs use `scripts/cargo-ci.sh`; the standalone sidecar
+  runner applies the same `taskset` bound from the repository root so the
+  `ic/` vendored-source configuration does not leak into those crates. Rust
+  test cases run serially because many mutate the process environment.
 - PostgreSQL integration now uses a disposable pgvector service. Browser,
-  standalone-crate, native package, and production deployment work remains
-  deferred until its separate prerequisites are met.
+  native package, and production deployment work remains deferred until its
+  separate prerequisites are met.
 
 ### Log-scrubber test feature boundary (WI#662)
 
@@ -630,6 +632,20 @@ host's concurrent builds before retrying manually.
   unclassified locks still fail validation. Pebble's patched upstream lock is
   one such input. `ci-config` checks its reviewed SHA256 default and runs
   `.gitlab/tests` regressions for the inventory and full package-record guard.
+- `standalone-sidecars-check` (WI#980) tests and lints the production OCR and
+  voice sidecars selected through `deliverables.json`, using `cargo test -j2
+  --locked` and `cargo clippy -j2 --locked --all-targets -- -D warnings`. It
+  installs the native build dependencies from both Dockerfiles, verifies the
+  checked sherpa-onnx library checksums, and builds voice-sidecar's default
+  `onnx` feature with `SHERPA_LIB_PATH` and the runtime library path set. Both
+  sidecar images and CI use Rust 1.96.1. `rust-test-lib` runs the socket
+  client's test and all-target clippy with `-D warnings`. `ci-config` rejects a
+  production entry in the `standalone-deliverables` lane whose `ci` list names
+  no blocking job that compiles its manifest, including either plan-driven
+  runner. The sidecar runner prefixes every Cargo command with `taskset -c
+  0-5` and refuses to start one when `taskset` is unavailable. The sidecar job
+  follows the `wasm-tools-check` MR, default/release branch, tag, schedule, and
+  full-validation rules, with `**/*` changes globs.
 - `wasm-tools-check` (WI#809) compiles, tests and lints every production WASM
   tool crate. `standalone-deliverables` only proves a tool's lockfile matches
   its manifest; before this job nothing compiled an `ic/tools-src` crate until

@@ -101,6 +101,47 @@ wasm-tools-check:
     - python3 .gitlab/scripts/wasm-tools-check.py --list
     - python3 .gitlab/scripts/wasm-tools-check.py
 
+# WI#980: compile the production sidecars before a tenant image build does.
+# The runner derives the plan from deliverables.json and keeps Cargo's default
+# features, including voice-sidecar's sherpa-onnx backend. These packages match
+# both sidecar Dockerfiles; the checksum step matches the voice image build.
+standalone-sidecars-check:
+  extends:
+    - .rust-job
+  stage: test
+  needs:
+    - job: rust-check-default
+      artifacts: false
+      optional: true
+    - job: rust-cache-refresh
+      artifacts: false
+      optional: true
+  variables:
+    CARGO_TARGET_DIR: "$CI_PROJECT_DIR/.ci-cache/standalone-sidecars-target"
+  timeout: 2h
+  rules:
+    - if: '$LUNARWING_CI_FULL_VALIDATION == "1"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - "projects/ocr-sidecar/**/*"
+        - "projects/voice-sidecar/**/*"
+        - ".gitlab/deliverables.json"
+        - ".gitlab/scripts/standalone-sidecars-check.py"
+        - ".gitlab/scripts/ci-apt-with-retry.sh"
+        - ".gitlab/ci/integration.yml"
+        - ".gitlab/ci/defaults.yml"
+        - ".gitlab/scripts/bootstrap-rust.sh"
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^aragents\/kimil00p\//'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+\.\d+(-rc[1-9]\d*)?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+  script:
+    - sh .gitlab/scripts/ci-apt-with-retry.sh bzip2 clang cmake libclang-dev libleptonica-dev libssl-dev libtesseract-dev pkg-config
+    - (cd projects/voice-sidecar/native-libs && sha256sum -c SHA256SUMS)
+    - python3 .gitlab/scripts/standalone-sidecars-check.py --list
+    - python3 .gitlab/scripts/standalone-sidecars-check.py
+
 # Architecture boundaries: blocking changed-line/hard-violation ratchet since
 # 2026-09-11 (goals 2.1.1.0 item 23). The script exits non-zero only for NEW
 # hard violations vs the pipeline base; the full-tree debt counts it prints
