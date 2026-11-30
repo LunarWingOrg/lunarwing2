@@ -272,6 +272,7 @@ ENABLE_PADDLEOCR=true  # Enable fallback
 
 **Behavior**:
 - Identical requests within 5 minutes return cached result instantly
+- Responses with `meta.degradation` are not cached, allowing later requests to retry vision
 - Cache automatically expires after TTL
 - Cache hits/misses tracked in metrics
 
