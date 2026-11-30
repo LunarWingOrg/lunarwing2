@@ -5389,3 +5389,128 @@ candidate-versus-uncached-clean-rebuild digest comparison and a protected
 post-merge master pipeline are not claimed. No tenant rollout or live-model
 dispatch was performed. The release window must be checked again at merge time;
 v2.4.3 becomes eligible only after its own window closes.
+
+## OpenCode 2 v2.4.3 pre-window source review — WI#976 (2026-11-30)
+
+### Hold: the release window has not closed
+
+SweetieBot checked the release and tag state at **2026-11-30 13:11–13:12Z**. The
+newest stable release is **v2.4.3**, published 2026-11-29 19:38:33Z, and its
+lightweight tag resolves directly to
+`4e517ca4987fd57daffef1b47dd16c31c165b114`. No v2.5 tag exists. Its 24-hour
+window does not close until **2026-11-30 19:38:33Z**, so it is not yet eligible
+for the lane. The live carriers stay at **v2.4.2** /
+`fc31a485317970bcf6be7b431a9830aaef875731`: the Dockerfile and the opencode2
+case of `.gitlab/scripts/build-worker-image.sh` are unchanged. OpenCode v1
+(v1.19.6) and Kimi are unchanged too.
+
+This is a source-review record, **not a bump or an acceptance claim**. The
+v2.4.2 and v2.4.3 source archives were read at the two immutable commits above.
+No repo pin, wrapper, registry checker, or compile-out was moved before the
+window, and no image or protected-pipeline result is claimed below.
+
+### Registry and new-flag decisions, reviewed at `4e517ca4`
+
+The v2.4.3 registry has **16 keys**: the 14 reviewed at WI#947 plus
+`browser_stream_tunnel` and `codemode_agents`. `optInOnly` is now only `todo`;
+`opencode_api` left that set but remains the sole `localOnly` key, so it stays
+unavailable in this release build. The resolver implementation is byte-identical
+to v2.4.2: an explicit environment negative still outranks workspace
+`experimental.<key>` and `all_flags`. The facade now maintains current values
+and publishes flag changes on config updates; that does not change precedence.
+The hand-re-read flag-file SHA-256 values for the post-window anchor update are:
+
+- `packages/core/src/flag.ts`:
+  `f1f55f452b3fd8975da765b05aa2ae253676d39c9dffeb84ef8b1465467540ed`;
+- `packages/core/src/flag/resolve.ts`:
+  `f1ac353f096591d6e23ea114dcb66e64a47f318198af589cecce9eec7cbe7c7e`;
+- `packages/schema/src/config/flag.ts`:
+  `9dccfb8c30c45eb4a0b7a56cee4b8271e60db3e99610e842d0a0bdd016d3cf62`.
+
+Both new flags are **chosen off**, not merely left at their release defaults.
+The post-window wrapper pin should therefore add
+`-browser_stream_tunnel,-codemode_agents` to the existing six negatives, with
+both keys added to both `REVIEWED_FLAGS` copies and to the forbidden lane-config
+flags. Tests must prove the environment pin wins over inherited `all`, explicit
+positives, and workspace opt-ins, and that every negative is a registry key.
+
+- **`browser_stream_tunnel`:** `plugin/internal.ts` passes the flag to
+  `BrowserTunnelGateway.hostForLocation`. The browser connection issues a ticket
+  only when its attachment and this host enable streaming; the server upgrade
+  route otherwise has no ticket to consume. The route uses an origin check and
+  a single-use, attachment-bound 32-byte ticket with a 30-second TTL (at most
+  2,048 pending), then hands a binary WebSocket to the live attachment. This is
+  a new remote-desktop relay path that the worker must not open for itself
+  (WI#357), so the explicit negative is required even though the default is off.
+  The existing loopback bind and tenant egress allowlist remain separate
+  boundaries, not reasons to leave the feature workspace-enableable.
+- **`codemode_agents`:** the flag gates the plugin, the Code Mode `agent()` and
+  `llm()` extension, session-context registration/instructions, and structured
+  child-output handling. `agent()` uses the ordinary `subagent` permission
+  action with the calling tool as its source and an allow-always save resource;
+  children inherit the parent's location, metadata, cwd and session permissions,
+  with the selected subagent's own rules also applied. Its model defaults to the
+  selected agent's model, then the parent's, but a script can request another
+  available model. `llm()` has no tools or history and also permits a model
+  override. Generation usage is recorded on the parent session. Those inherited
+  approvals and accounting do **not** supply a dedicated hard cost budget:
+  per-script limits allow 100 agents and 500 `llm()` calls (16 and 32 concurrent,
+  respectively), with caller retries, up to three structured-output attempts for
+  `llm()`, and one structured-output reminder for `agent()`. Pin the fan-out
+  surface off rather than allow workspace Code Mode to create nested jobs and
+  model spend the lane did not request.
+
+### MCP event anchor and remote-server re-read
+
+The sole production `events: true` moved but remains unique in the scanned
+sources. At `packages/core/src/mcp/connection.ts:268-275`, the reviewed block is
+now:
+
+```ts
+            const opened = yield* McpClient.connect({
+              ...input.spec,
+              server: input.spec.name,
+              authProvider,
+              elicitation: input.elicitation,
+              roots: !input.shared,
+              events: true,
+            }).pipe(
+```
+
+The post-window `MCP_CONNECT_BLOCK` must use this exact block, and the disabled
+replacement must match its 14-space `events` indentation. It must still emit
+exactly one `events: false`, leave no `events: true`, and fail on the old block,
+a second enabled call, or any client declaration/handler/stream-gate drift. The
+three client event anchors and the two Console watch lines are unchanged;
+`OpencodeWatches` still occurs in three scanned files and `Flag.Overrides` in
+zero. The OpenTunnel importers still use only `run`, `ensure`, and `hostname`.
+
+The `oauth.ts`, `pool.ts`, `stdio.ts`, and new `target.ts` changes were re-read
+with `client.ts`, `connection.ts`, and `index.ts`. They centralize parsing of the
+configured local/remote target, credential-aware pooling, OAuth discovery and
+refresh, and environment-aware stdio startup. OAuth authorization opens only a
+loopback callback during an explicit login; ordinary connect does not start a
+login. The remote dial still uses the configured MCP URL (optionally adding
+`codemode=false`, then retrying that same URL without it on 400/404). No new
+remote MCP endpoint class or implicit worker listener was found.
+
+**The remote MCP `auto` residual stays.** Both baked remote servers leave
+`protocol` unset, so the default remains `auto`. v2.4.3 additionally falls back
+to legacy after an era-negotiation HTTP failure (including servers that answer
+the discovery probe with 500), rather than only after a timeout. That fallback
+is still required for ordinary context7 and exa connections and does not grant
+MCP events or skills: event negotiation remains compiled off and `mcp_skills`
+stays pinned off. Configured remote endpoints and OAuth discovery remain bounded
+by the per-tenant egress allowlist; this is not claimed to be a new boundary.
+
+### Remaining post-window work
+
+After 2026-11-30 19:38:33Z, re-list stable releases before choosing the pin; a
+newer release starts its own window and invalidates this candidate choice. Only
+then move both live pin carriers and apply the reviewed wrapper, registry,
+digest, and MCP-anchor changes with their drift tests. The full bump checklist,
+exact-tag compile-out and deliberate-drift run, local Docker-format image with
+all in-image suites, `console_policy_eval.py`, out-of-band verification, and
+final bump record remain undone. MR `worker-exposure-policy-guard` and
+`worker-opencode2-ts`, followed after merge by the protected candidate, scan,
+and exposure-verify jobs, remain required; none is claimed by this review.
