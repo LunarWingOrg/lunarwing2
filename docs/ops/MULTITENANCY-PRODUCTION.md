@@ -1060,12 +1060,12 @@ sudo scripts/lunarwing-mt-admin.sh build-kimi-worker
 - PostgreSQL containers bind to `127.0.0.1` only
 - All HTTP services bind to `127.0.0.1` by default
 - Systemd units include `NoNewPrivileges=true`. Tenant daemons render
-  `PrivateTmp=false` deliberately: since systemd 258, any mount namespace on
-  an unprivileged user-scope unit (such as `PrivateTmp=`) makes systemd
-  unshare an identity-mapped user namespace, where host-root-owned files stat
-  as `nobody:nobody` and OpenSSH rejects `/etc/ssh/ssh_config.d/*` (WI#991).
-  Tenants stay isolated by their own UID; `/tmp` remains a shared sticky
-  directory.
+  `PrivateTmp=false` deliberately: systemd runs an unprivileged user-scope
+  unit that requests any mount-namespace sandboxing (`PrivateTmp=` among
+  others) in an identity-mapped user namespace with `PrivateUsers=self`
+  forced, and there host-root-owned files stat as `nobody:nobody`, so OpenSSH
+  rejects `/etc/ssh/ssh_config.d/*` (WI#991). Tenants stay isolated by their
+  own UID; `/tmp` remains a shared sticky directory.
 
 ## Environment Variables
 
