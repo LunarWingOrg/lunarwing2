@@ -363,7 +363,7 @@ External:
 When `ENABLE_PADDLEOCR=true`, if Tesseract confidence < 0.7, the service automatically tries PaddleOCR and uses the better result.
 
 ### Response Caching
-When `ENABLE_CACHE=true` (default), responses are cached for 5 minutes based on image hash + prompt + mode. Identical requests return cached results instantly.
+When `ENABLE_CACHE=true` (default), responses are cached for 5 minutes based on image hash + prompt + mode. Identical requests return cached results instantly. Responses with `meta.degradation` are not cached, so a later request can retry vision instead of receiving a pinned OCR-only fallback.
 
 ### Rate Limiting
 All `/ocr` and `/vision/analyze` endpoints are rate-limited per IP (default: 10 req/s). Excess requests receive `429 Too Many Requests` with "Rate limit exceeded".
