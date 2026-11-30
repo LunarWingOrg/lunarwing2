@@ -82,7 +82,7 @@ struct NormalizedConfig {
 struct QueuedMessage {
     cursor: u64,
     /// When this process queued the message. Used for the queue-age report
-    /// and the opt-in stale-queue policy (WI#854).
+    /// and the stale-queue policy (WI#854, WI#970).
     queued_at: Instant,
     /// Included in a poll response, even if the poller hasn't acknowledged it.
     served: bool,
@@ -126,7 +126,7 @@ struct AppState {
     inner: Arc<RwLock<BridgeInner>>,
     expected_token: Option<String>,
     max_messages: usize,
-    /// Minimum poll gap and unserved message age for opt-in expiry; 0 disables it.
+    /// Minimum poll gap and unserved message age for expiry; 0 disables it.
     stale_queue_secs: u64,
 }
 
