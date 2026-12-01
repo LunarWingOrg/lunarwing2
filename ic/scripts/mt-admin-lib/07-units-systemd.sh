@@ -1054,7 +1054,10 @@ EOF
     weechat_sd_wants=" lunarwing-weechat-${name}.service lunarwing-weechat-adapter-${name}.service"
   fi
 
-  # Main daemon unit
+  # Main daemon unit.
+  # NOTE: unit bodies below are UNQUOTED heredocs, so `$var` expands and
+  # backticks or `$(...)` are executed. Do not put either in a comment or text
+  # that should reach the unit verbatim; write command names plainly instead.
   _write_systemd_unit "$name" "$user_unit_dir/lunarwing-${name}.service" 644 <<EOF \
     || return 1
 [Unit]
@@ -1092,13 +1095,15 @@ NoNewPrivileges=true
 # PrivateUsers=self as well. Inside that namespace files owned by host root
 # stat as nobody:nobody, so OpenSSH's strict config ownership check fatally
 # rejects /etc/ssh/ssh_config.d/* and every ssh-based MCP server dies on
-# initialize. `systemctl show` printing DelegateNamespaces=18446744073709551615
-# is the unset sentinel (ULONG_MAX), not a configured default; and explicit
-# PrivateUsers=no / DelegateNamespaces= do NOT prevent the implied namespace
-# (verified on systemd 262: both still run the unit in a private userns). The
-# mount namespace is the trigger, so the daemon must not request one. /tmp
-# stays a shared sticky directory; tenants are isolated by their own UID, and
-# the daemon's own sockets live under <tenant_home>/lunarwing/run, not /tmp.
+# initialize. The DelegateNamespaces value that systemctl-show prints on such
+# units, 18446744073709551615, is the unset sentinel (ULONG_MAX), not a
+# configured default; and explicit PrivateUsers=no / DelegateNamespaces= do
+# NOT prevent the implied namespace (verified on systemd 262: both still run
+# the unit in a private userns). The mount namespace is the trigger, so the
+# daemon must not request one. Without it the daemon shares the host tmpfs,
+# so mt-admin gives every tenant its own 0700 TMPDIR
+# (<tenant_home>/lunarwing/tmp) instead; the daemon's own sockets live under
+# <tenant_home>/lunarwing/run either way.
 PrivateTmp=false
 # BUG-005/WI#181: the daemon is capped separately from its transient workloads;
 # shell/compile jobs run as transient services under lunarwing-workloads.slice
