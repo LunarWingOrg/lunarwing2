@@ -2,7 +2,7 @@
 //!
 //! Allows the agent to proactively message users on any connected channel.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -103,6 +103,42 @@ fn channel_matches_source(resolved_channel: Option<&str>, source_channel: Option
         (Some(resolved), Some(source)) if resolved == source => true,
         _ => false,
     }
+}
+
+/// Whether an attachment path names state that must never leave the tenant.
+///
+/// `MessageTool::base_dir` is `LUNARWING_BASE_DIR`, which multi-tenant
+/// deployments set to the tenant state directory. That directory holds
+/// `config.toml` (gateway bearer token, LLM API keys, external-worker
+/// `auth_token`s), `.env` (`SECRETS_MASTER_KEY`, `DATABASE_URL`), the libSQL
+/// database (`ironclaw.db`), and `pending-gates/`. Containment in `base_dir`
+/// (or `/tmp`) therefore cannot be the whole attachment policy: these names
+/// are refused on every root, including direct conversations and autonomous
+/// runs, and after canonicalization so a symlink cannot smuggle them out.
+fn attachment_is_secret_bearing(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if lower == "config.toml" || lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
+    if [
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".db-journal",
+        ".sqlite",
+        ".sqlite3",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+    {
+        return true;
+    }
+    path.components()
+        .any(|component| component.as_os_str() == "pending-gates")
 }
 
 async fn resolve_channel_fallback_target(
@@ -320,7 +356,10 @@ impl Tool for MessageTool {
         let attachment_count = attachments.len();
 
         // Validate all attachment paths against the sandbox and verify existence.
-        // Allow paths under the base_dir (~/.lunarwing) or /tmp/.
+        // Allow paths under the base_dir (the tenant state directory on
+        // multi-tenant hosts) or /tmp/, but never the state files themselves:
+        // an outbound sink whose root is the whole state dir could otherwise
+        // ship config.toml, .env, the database or the pending approval gates.
         for path in &attachments {
             let tmp_dir = PathBuf::from("/tmp");
             let resolved =
@@ -335,6 +374,14 @@ impl Tool for MessageTool {
                             e
                         ))
                     })?;
+            if attachment_is_secret_bearing(&resolved)
+                || attachment_is_secret_bearing(Path::new(path))
+            {
+                return Err(ToolError::NotAuthorized(format!(
+                    "Attachment path is tenant state and cannot be sent: {}",
+                    path
+                )));
+            }
             if !resolved.exists() {
                 return Err(ToolError::ExecutionFailed(format!(
                     "Attachment file not found: {}",
@@ -439,7 +486,20 @@ impl Tool for MessageTool {
     fn requires_approval(&self, _params: &serde_json::Value) -> ApprovalRequirement {
         // Message tool only delivers to channels the user has configured
         // (TUI, XMPP, web gateway, etc.) via ChannelManager::broadcast.
+        // Shared conversations are handled by allows_shared_conversation:
+        // raising this to Always would auto-deny the tool in every room.
         ApprovalRequirement::Never
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        // Outbound egress (WI#1003): this is the one tool that sends files
+        // out of the tenant, to a caller-chosen channel and target. A room
+        // turn can be steered by a guest, and the attachment root is the
+        // tenant state directory (config.toml, .env, the database). Proactive
+        // cross-channel sends are a direct-conversation capability; a room
+        // reply in place goes through the normal channel response path and
+        // does not need this tool.
+        false
     }
 
     fn rate_limit_config(&self) -> Option<ToolRateLimitConfig> {
