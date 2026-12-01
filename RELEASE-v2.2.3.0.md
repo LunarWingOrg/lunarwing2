@@ -356,12 +356,15 @@
   `docs/guides/` pages were re-read against the source and corrected where
   they described older behaviour. The review record is on WI#915.
 - **The Study Notes and workspace guides state the import contract
-  (WI#932, WI#974, WI#975, WI#978).** `docs/guides/TENANT_KNOWLEDGE_SEED.md`
+  (WI#932, WI#974, WI#975, WI#978, WI#1000, WI#1001).**
+  `docs/guides/TENANT_KNOWLEDGE_SEED.md`
   describes the completion marker, its counters and the retry rule;
   `ic/src/workspace/README.md` states what a group prompt withholds and what
-  the profile strip recognises; `ic/src/tools/README.md` states that the memory
-  tools are private-only and how MCP server instructions are re-attached per
-  context.
+  the profile strip recognises; `ic/src/tools/README.md` states the
+  shared-conversation contract for the memory tools, `attachment_store` and
+  all seven `knowledge_*` tools, and how MCP server instructions are
+  re-attached per context. `docs/architecture/ENGINE-V2.md` documents the
+  `system_prompt_sections` stamp and the repair rule.
 - **New operator material.**
   [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
   carries the Kimi `2.8.1` and OpenCode 2 `v2.4.3` bump records, the v2.4.3
@@ -382,7 +385,7 @@
 | External workers | Kimi Code `2.8.1`, OpenCode `v1.19.6` (`f4e363c82…`), OpenCode 2 `v2.4.3` (`4e517ca4…`), Pebble `2d0f3786…`, LunarDepth `ca905dfe5…` |
 | Worker toolchain | Debian snapshot `20261105T082236Z`; Node `22.23.4` (Kimi, LunarDepth); pnpm `11.7.0` (LunarDepth); Bun `1.4.4` (OpenCode lanes) |
 | Sandbox | Linux default `proxy-enforced`; `tunnel` opt-in; optional version-1 `capability_manifest` that can only narrow host policy; one credential-free git grant (`git-remotes`) when `SANDBOX_GIT_REMOTES` is set; relay serves 32 live connections and reaps them |
-| Room conversations | Explicit `chat_type`/`xmpp_type` stamps only; no `-relay` suffix inference; group prompt omits `MEMORY.md`, daily logs, generated profile content, `BOOTSTRAP.md` and `TOOLS.md`; memory tools are private-only; silence token `NO_REPLY`, held back from response deltas |
+| Room conversations | Explicit `chat_type`/`xmpp_type` stamps only; no `-relay` suffix inference; group prompt omits `MEMORY.md`, daily logs, generated profile content, `BOOTSTRAP.md` and `TOOLS.md`; memory, attachment-store and `knowledge_*` tools are refused in shared conversations; silence token `NO_REPLY`, held back from response deltas; `system_prompt_scope` and `system_prompt_sections` recorded per thread |
 | Runtime estimation | Observe by default; approval hints need `LUNARWING_TOOL_ESTIMATES=1`; tool models per-user, per-tool; LLM call timing daemon-wide (`LUNARWING_LLM_TIMINGS=0` disables); A4 evaluation carries `gate_pass`; all in memory, lost on restart |
 | Computer use | Optional stdio MCP server under `projects/computer-use/`; Python 3.10+; `wlr` and `portal` backends; no listener; not yet tested against a real compositor |
 | Terminal client / local REPL | Wingtip `0.1.0` over HTTP/SSE; TUI history recovery covers the daemon's 2,530 s longest late window while the legacy `unanswered` seal stays at 610 s; daemon Unix socket supports protocol 1 and legacy compatibility responses |
