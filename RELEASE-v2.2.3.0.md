@@ -255,8 +255,8 @@
   `home_memory`, `project_overlay`, `browser_stream_tunnel`,
   `codemode_agents` — and `exposure_policy_assert.py` rejects an unknown
   negative, a missing pin, or a wrapper whose code lines drift from the
-  recorded hash. `mcp_events` and `automations` are removed registry keys at
-  this tag: the compile-out anchors the v2.4.3 registry, rewrites the one
+  recorded hash. `mcp_events` and `automations` are not flags in the v2.4.3
+  registry: the compile-out anchors the v2.4.3 registry, rewrites the one
   production MCP connect call to `events: false` and fails closed on any other
   shape, and managed settings load last so a workspace cannot re-enable
   `automations`.
