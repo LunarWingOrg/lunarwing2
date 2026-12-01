@@ -20,6 +20,9 @@ harness_isolate_mt_state "$fixture"
 # so the run can be shown to leave it untouched.
 production_record_dir="${XMPP_BRIDGE_BUILD_DIR:-/var/lib/lunarwing/xmpp-bridge-builds}"
 production_before="$(command ls -A -- "$production_record_dir" 2>/dev/null || true)"
+failures=0
+pass() { printf 'PASS: %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*"; failures=$((failures + 1)); }
 # shellcheck disable=SC2218  # exercise the real helper, not a fixture stub
 isolated_record="$(tenant_xmpp_bridge_build_file fixture)"
 if [[ "$isolated_record" == "$fixture/xmpp-bridge-builds/fixture-xmpp-bridge-build" ]]; then
@@ -27,9 +30,6 @@ if [[ "$isolated_record" == "$fixture/xmpp-bridge-builds/fixture-xmpp-bridge-bui
 else
   fail "bridge build record resolved to '$isolated_record', not the fixture"
 fi
-failures=0
-pass() { printf 'PASS: %s\n' "$*"; }
-fail() { printf 'FAIL: %s\n' "$*"; failures=$((failures + 1)); }
 
 mkdir -p "$fixture/repo/ic/migrations" "$fixture/repo/kimicode4lunarwing"
 git -C "$fixture" init -q repo
