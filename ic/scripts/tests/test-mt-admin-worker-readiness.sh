@@ -355,7 +355,9 @@ eval "$_real_probe"
 # WI#882: the strict gate fails if a selected lane's port refuses or drops a
 # connection, even when the other selected lanes are healthy.
 INIT_SYSTEM=systemd
-unset LUNARWING_MT_WORKER_READY_WAIT_SECS
+# WI#994 ask #2: the default window is now the lanes' 120s start budget, so the
+# gate cases below that dial a dead port set an explicit 0 to stay fast.
+LUNARWING_MT_WORKER_READY_WAIT_SECS=0
 GATE_PORT="$DEAD_PORT"
 ports_get() {  # <tenant> <slot>
   case "$2" in
@@ -416,15 +418,22 @@ WORKER_PORT_HOLD_SECS=not-a-number
   || fail "an invalid hold does not break the probe"
 WORKER_PORT_HOLD_SECS=1
 
-# The wait is a bounded shared window, and a wait of 0 costs no sleep at all.
+# WI#994 ask #2: the wait defaults to the lanes' own start budget (the bridge
+# Quadlets carry TimeoutStartSec=120 and a split launcher waits up to 120s for
+# the task-runner socket), never to a single immediate probe; an explicit 0
+# restores the single probe, and an invalid value falls back to the budget.
 unset LUNARWING_MT_WORKER_READY_WAIT_SECS
-[[ "$(_worker_ready_wait_secs)" == "0" ]] \
-  && pass "the readiness wait defaults to no polling" \
-  || fail "the readiness wait defaults to no polling"
+[[ "$(_worker_ready_wait_secs)" == "120" ]] \
+  && pass "the readiness wait defaults to the 120s lane start budget" \
+  || fail "the readiness wait defaults to the 120s lane start budget (got '$(_worker_ready_wait_secs)')"
 LUNARWING_MT_WORKER_READY_WAIT_SECS=not-a-number
+[[ "$(_worker_ready_wait_secs)" == "120" ]] \
+  && pass "an invalid readiness wait falls back to the start budget" \
+  || fail "an invalid readiness wait falls back to the start budget (got '$(_worker_ready_wait_secs)')"
+LUNARWING_MT_WORKER_READY_WAIT_SECS=0
 [[ "$(_worker_ready_wait_secs)" == "0" ]] \
-  && pass "an invalid readiness wait falls back to no polling" \
-  || fail "an invalid readiness wait falls back to no polling"
+  && pass "an explicit 0 restores the single probe" \
+  || fail "an explicit 0 restores the single probe"
 LUNARWING_MT_WORKER_READY_WAIT_SECS=3
 [[ "$(_worker_ready_wait_secs)" == "3" ]] \
   && pass "an explicit readiness wait is honoured" \
