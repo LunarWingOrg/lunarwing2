@@ -1636,7 +1636,8 @@ mod tests {
 
     #[test]
     fn test_save_to_accepts_simple_tmp_path() {
-        let path = validate_save_to_path_under("/tmp/test_lunarwing_photo.jpg", tmp_base()).unwrap();
+        let path =
+            validate_save_to_path_under("/tmp/test_lunarwing_photo.jpg", tmp_base()).unwrap();
         assert!(path.starts_with("/tmp"));
         let _ = std::fs::remove_file(&path);
     }
