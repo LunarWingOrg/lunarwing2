@@ -541,7 +541,7 @@ When a workspace has additional read scopes (via `with_additional_read_scopes`),
 
 **Design rule:** If you want shared identity across users, seed the same content into each user's scope at setup time. Don't rely on multi-scope fallback for identity files.
 
-### Group-Chat Prompt Gating (WI#941, WI#954, WI#960)
+### Group-Chat Prompt Gating (WI#941, WI#954, WI#960, WI#978)
 
 `system_prompt_for_context(true)` and `system_prompt_for_context_tz(true, tz)` build
 the prompt for a shared conversation. Because other participants read the agent's
@@ -550,10 +550,12 @@ and onboarding context: `MEMORY.md`, the last two `daily/*.md` logs (today and
 yesterday), `context/profile.json` (both tiers), profile onboarding and its schema,
 `context/assistant-directives.md`, `BOOTSTRAP.md`, and `TOOLS.md`. They also strip
 USER.md's generated `profile-sync` sections (WI#960), which would otherwise mirror
-the same psychographic profile. Hand-written USER.md sections and the other
-identity files (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`) remain injected. Daily logs
-were previously injected into every prompt regardless of `is_group_chat`; they
-follow `MEMORY.md` now.
+the same psychographic profile. A USER.md that is entirely generated — the legacy
+`<!-- Auto-generated from context/profile.json` document or an unwrapped
+`# User Profile` summary — is dropped whole, including UTF-8 BOM-prefixed copies
+(WI#978). Other hand-written USER.md sections and the other identity files
+(`AGENTS.md`, `SOUL.md`, `IDENTITY.md`) remain injected. Daily logs were previously
+injected into every prompt regardless of `is_group_chat`; they follow `MEMORY.md` now.
 
 ### Lorebooks
 
