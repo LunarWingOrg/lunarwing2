@@ -995,7 +995,12 @@ tenant_sandbox_image_status_file() {
 }
 
 tenant_xmpp_bridge_build_file() {
-  printf '%s' "${LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE:-$(_tenant_marker_dir)/$1-xmpp-bridge-build}"
+  if [[ -n "${LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE:-}" ]]; then
+    printf '%s' "$LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE"
+    return 0
+  fi
+  printf '%s/%s-xmpp-bridge-build' \
+    "${XMPP_BRIDGE_BUILD_DIR:-/var/lib/lunarwing/xmpp-bridge-builds}" "$1"
 }
 
 # WI#970: the commit string a bridge build from the tenant checkout embeds.
@@ -1028,14 +1033,19 @@ _tenant_xmpp_checkout_reports_identity() {  # <tenant>
 # Record what the bridge build just embedded, right after it succeeds, while
 # the checkout still matches the build. The post-start verification reads this
 # instead of re-deriving the expected commit from a checkout that an upgrade
-# may already have moved.
+# may already have moved. The record is root-owned in persistent host state
+# (umask 077, directory 0700), so a reboot does not lose it (ARQ-1).
 _record_tenant_xmpp_bridge_build() {  # <tenant>
-  local name="$1" commit identity=no
+  local name="$1" commit identity=no file dir
   commit="$(_tenant_xmpp_build_commit "$name")" || return 1
   if _tenant_xmpp_checkout_reports_identity "$name"; then identity=yes; fi
-  _ensure_marker_dir
-  printf 'commit=%s\nidentity=%s\n' "$commit" "$identity" \
-    >"$(tenant_xmpp_bridge_build_file "$name")"
+  file="$(tenant_xmpp_bridge_build_file "$name")"
+  dir="$(dirname -- "$file")"
+  # mkdir -p stays outside umask 077: a 0700 /var/lib/lunarwing would block
+  # tenants from reaching the 0755 voice-models tree below it (see
+  # _store_container_hash in 00-common.sh).
+  mkdir -p -- "$dir" 2>/dev/null && chmod 0700 -- "$dir" 2>/dev/null || return 1
+  (umask 077 && printf 'commit=%s\nidentity=%s\n' "$commit" "$identity" >"$file") 2>/dev/null
 }
 
 _record_sandbox_image_status() {  # <tenant> <status>
