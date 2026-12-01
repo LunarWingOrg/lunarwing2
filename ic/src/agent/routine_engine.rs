@@ -2007,8 +2007,8 @@ impl ToolRoundBudget {
 /// - Uses the owner's live autonomous tool scope when lightweight tools are enabled
 /// - Auto-approval of non-Always tools
 /// - No hooks or approval dialogs
-/// Filter the registry's model-facing tool list down to the autonomous
-/// allow-list and re-attach each MCP server's instructions.
+/// Apply the autonomous allow-list to the registry's model-facing tools and
+/// re-attach each MCP server's instructions.
 ///
 /// The autonomous allow-list drops pinned and interactive-only tools per
 /// tool, which can be exactly the tool carrying its MCP server's
