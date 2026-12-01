@@ -3717,8 +3717,11 @@ worker_listeners() {  # <tenant>
         "  published: \($shown):\(.HostPort) -> \($port) (\(if $ip == "127.0.0.1" or $ip == "::1" then "host loopback" else "NOT loopback" end))"' 2>/dev/null || true)"
       if [[ -n "$published" ]]; then
         while IFS= read -r line; do say "$line"; done <<< "$published"
+      elif [[ "$bindings" == "{}" ]]; then
+        say "  published mappings: none"
       else
-        say "  published mappings: host loopback only"
+        say "  WARNING: could not list published mappings for $container"
+        findings=$((findings + 1))
       fi
     fi
 
