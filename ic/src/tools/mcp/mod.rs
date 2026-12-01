@@ -114,10 +114,9 @@ pub(crate) mod test_support {
         ) -> Result<McpResponse, ToolError> {
             let mut responses = self.responses.lock().expect("queued transport mutex");
             if responses.is_empty() {
-                return Err(ToolError::ExecutionFailed {
-                    name: SERVER_NAME.to_string(),
-                    reason: "queued MCP transport exhausted".to_string(),
-                });
+                return Err(ToolError::ExecutionFailed(
+                    "queued MCP transport exhausted".to_string(),
+                ));
             }
             Ok(responses.remove(0))
         }
