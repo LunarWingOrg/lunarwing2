@@ -22,7 +22,7 @@ import { test } from "node:test"
  */
 
 /**
- * WI#977: the suite is split into four `headless_command_guard_*_test.ts`
+ * WI#977: the suite is split into five `headless_command_guard_*_test.ts`
  * slices so node --test runs them side by side; shared fixtures live in
  * `headless_command_guard_helpers.ts`.
  */

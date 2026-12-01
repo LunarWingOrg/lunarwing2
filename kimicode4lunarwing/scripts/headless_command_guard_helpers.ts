@@ -7,7 +7,7 @@ import { join } from "node:path"
 /**
  * Shared fixture for the headless command guard suites.
  *
- * WI#977: the regression coverage lives in four `headless_command_guard_*_test.ts`
+ * WI#977: the regression coverage lives in five `headless_command_guard_*_test.ts`
  * suites so node --test can run the slices side by side. Before the split one
  * file carried all 144 cases and took about 257 s at four loaded cores, 86% of
  * the half-limit target the work item sets for slow hardware.
