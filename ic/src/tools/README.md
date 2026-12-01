@@ -264,7 +264,7 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
-### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001)
+### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001, WI#1003)
 
 `memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
 from `allows_shared_conversation()`, and so does `attachment_store` (WI#1000:
@@ -295,6 +295,21 @@ the hook is parameterless — and would need a shared-conversation flag on
 `JobContext` threaded through every dispatcher and worker construction site,
 where a single missed site would fail open. Direct conversations keep the full
 knowledge-tool surface.
+
+`message` is the outbound instance of the same boundary (WI#1003): it sends
+caller-chosen content and file attachments to a caller-chosen channel target,
+so it returns `false` from `allows_shared_conversation()` too. A room turn
+replies in place through the normal channel response path; proactive
+cross-channel sends are a direct-conversation capability. The gate matters
+even more here than for the reads above because the attachment root is
+`LUNARWING_BASE_DIR`, which multi-tenant deployments set to the tenant state
+directory. The tool therefore also refuses tenant state by name on every
+root, direct conversations and autonomous runs included: `config.toml`
+(gateway bearer token, LLM API keys, external-worker `auth_token`s), `.env`
+and `.env.*` (`SECRETS_MASTER_KEY`, `DATABASE_URL`), database files
+(`*.db`, `*.db-wal`, `*.db-shm`, `*.db-journal`, `*.sqlite`, `*.sqlite3`), and
+anything under `pending-gates/`. The check runs after path canonicalization,
+so a symlink cannot smuggle a protected file out under another name.
 
 ### MCP servers that act on the user's desktop
 

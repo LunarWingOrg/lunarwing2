@@ -4668,6 +4668,41 @@ FINAL(echoed + "|" + http_result["error"])"#,
         ));
     }
 
+    /// WI#1003: the outbound `message` tool is refused in a shared
+    /// conversation before any attachment is validated or delivered.
+    #[tokio::test]
+    async fn message_tool_is_refused_in_shared_conversations() {
+        let adapter = make_adapter();
+        adapter
+            .tools
+            .register(Arc::new(crate::tools::builtin::MessageTool::new(
+                Arc::new(crate::channels::ChannelManager::new()),
+            )))
+            .await;
+
+        let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), Some("call_message"));
+        context.shared_conversation = true;
+        let result = adapter
+            .execute_action(
+                "message",
+                serde_json::json!({
+                    "content": "here is the file",
+                    "attachments": ["config.toml"],
+                }),
+                &lease(),
+                &context,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::LeaseDenied { ref reason })
+                    if reason.contains("shared conversations")
+            ),
+            "message must be refused in a shared conversation, got: {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn persisted_disabled_permission_denies_execution_even_with_global_auto_approve() {
         use lunarwing_safety::SafetyConfig;

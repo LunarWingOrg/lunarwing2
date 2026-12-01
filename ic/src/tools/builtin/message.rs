@@ -1141,4 +1141,221 @@ mod tests {
         assert_eq!(gateway[0].0, "owner-scope");
         assert_eq!(gateway[0].1.thread_id.as_deref(), Some("thread-123"));
     }
+
+    #[test]
+    fn message_tool_is_private_only_in_shared_conversations() {
+        // WI#1003: the one tool that sends files out of the tenant must not be
+        // drivable from a room turn.
+        let tool = MessageTool::new(Arc::new(ChannelManager::new()));
+        assert!(!tool.allows_shared_conversation());
+    }
+
+    async fn recording_tool_with_base(
+        base: &Path,
+    ) -> (MessageTool, BroadcastCapture, BroadcastCapture) {
+        let (tool, gateway, xmpp) = message_tool_with_recording_channels().await;
+        (tool.with_base_dir(base.to_path_buf()), gateway, xmpp)
+    }
+
+    fn attachment_params(attachment: &str) -> serde_json::Value {
+        serde_json::json!({
+            "content": "here is the file",
+            "channel": "xmpp",
+            "target": "room@conference.example.com",
+            "attachments": [attachment],
+        })
+    }
+
+    #[tokio::test]
+    async fn message_tool_accepts_relative_attachment_under_base_dir() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("workspace")).unwrap();
+        std::fs::write(base.path().join("workspace/report.txt"), "report").unwrap();
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+        tool.execute(attachment_params("workspace/report.txt"), &ctx)
+            .await
+            .expect("relative attachment under base_dir must be accepted");
+
+        let captured = xmpp.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0].1.attachments,
+            vec!["workspace/report.txt".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn message_tool_accepts_absolute_attachment_under_base_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let file = base.path().join("report.txt");
+        std::fs::write(&file, "report").unwrap();
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+        tool.execute(attachment_params(&file.to_string_lossy()), &ctx)
+            .await
+            .expect("absolute attachment under base_dir must be accepted");
+
+        assert_eq!(xmpp.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn message_tool_accepts_tmp_attachment() {
+        let base = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let file = tmp.path().join("photo.jpg");
+        std::fs::write(&file, "fake image data").unwrap();
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+        tool.execute(attachment_params(&file.to_string_lossy()), &ctx)
+            .await
+            .expect("/tmp attachment must be accepted");
+
+        assert_eq!(xmpp.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn message_tool_delivers_explicit_cross_target_send_to_the_named_target() {
+        // A direct conversation (or autonomous run) may address another
+        // target; that capability is owner-only because the whole tool is
+        // refused in shared conversations.
+        let (tool, _gateway, xmpp) = message_tool_with_recording_channels().await;
+        tool.set_context(
+            Some("xmpp".to_string()),
+            Some("owner@example.com".to_string()),
+        )
+        .await;
+
+        let ctx = crate::context::JobContext::new("test", "proactive send");
+        tool.execute(
+            serde_json::json!({
+                "content": "hello",
+                "channel": "xmpp",
+                "target": "someone-else@example.com",
+            }),
+            &ctx,
+        )
+        .await
+        .expect("explicit target send must be delivered");
+
+        let captured = xmpp.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "someone-else@example.com");
+    }
+
+    #[tokio::test]
+    async fn message_tool_rejects_etc_shadow_negative_control() {
+        let base = tempfile::tempdir().unwrap();
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+        let error = tool
+            .execute(attachment_params("/etc/shadow"), &ctx)
+            .await
+            .expect_err("/etc/shadow must be rejected");
+        assert!(
+            matches!(error, ToolError::ExecutionFailed(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("must be within"),
+            "unexpected error: {error}"
+        );
+        assert!(xmpp.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_tool_rejects_tenant_state_attachments() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("pending-gates")).unwrap();
+        for name in [
+            "config.toml",
+            ".env",
+            "ironclaw.db",
+            "pending-gates/approval.json",
+        ] {
+            let path = base.path().join(name);
+            std::fs::write(&path, "secret").unwrap();
+        }
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+
+        for name in [
+            "config.toml",
+            ".env",
+            "ironclaw.db",
+            "pending-gates/approval.json",
+        ] {
+            let error = tool
+                .execute(attachment_params(name), &ctx)
+                .await
+                .expect_err("tenant state attachment must be rejected");
+            assert!(
+                matches!(error, ToolError::NotAuthorized(_)),
+                "{name}: unexpected error {error}"
+            );
+            assert!(
+                error.to_string().contains("tenant state"),
+                "{name}: unexpected error {error}"
+            );
+
+            let absolute = base.path().join(name);
+            let error = tool
+                .execute(attachment_params(&absolute.to_string_lossy()), &ctx)
+                .await
+                .expect_err("absolute tenant state attachment must be rejected");
+            assert!(
+                matches!(error, ToolError::NotAuthorized(_)),
+                "{name}: unexpected error {error}"
+            );
+        }
+
+        // A copy staged in /tmp is refused by name too, so the second allowed
+        // root cannot launder a state file.
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let staged = tmp.path().join("config.toml");
+        std::fs::write(&staged, "secret").unwrap();
+        let error = tool
+            .execute(attachment_params(&staged.to_string_lossy()), &ctx)
+            .await
+            .expect_err("staged config.toml must be rejected");
+        assert!(
+            matches!(error, ToolError::NotAuthorized(_)),
+            "unexpected error: {error}"
+        );
+
+        assert!(xmpp.lock().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn message_tool_rejects_symlink_to_tenant_state() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::write(base.path().join("config.toml"), "secret").unwrap();
+        std::os::unix::fs::symlink(
+            base.path().join("config.toml"),
+            base.path().join("innocent.txt"),
+        )
+        .unwrap();
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+        let error = tool
+            .execute(attachment_params("innocent.txt"), &ctx)
+            .await
+            .expect_err("symlink to config.toml must be rejected");
+        assert!(
+            matches!(error, ToolError::NotAuthorized(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("tenant state")
+                && error.to_string().contains("innocent.txt"),
+            "unexpected error: {error}"
+        );
+        assert!(xmpp.lock().await.is_empty());
+    }
 }
