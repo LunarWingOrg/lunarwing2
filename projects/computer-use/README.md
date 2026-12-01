@@ -96,6 +96,16 @@ private turn you are watching. Both flags are recommended for desktop control;
 `lunarwing mcp update` keeps them, but re-running `lunarwing mcp add` for the
 same name replaces the entry, so repeat them there.
 
+**Approving once (Always).** A pinned tool also accepts LunarWing's existing
+per-session `Always` grant, so you do not have to approve every keystroke
+during a typing test. The first prompt for `desktop_key` offers Always
+alongside Approve/Deny; choosing it (the button, or the chat reply `always`)
+stops further prompts for `desktop_key` in that session only. The grant is
+per raw tool name: `desktop_type_text`, `desktop_click` and `desktop_drag`
+keep prompting until each is granted too. Global auto-approve still does not
+apply to pinned tools, routines/jobs/missions still refuse them, and a new
+session starts unpinned.
+
 How LunarWing shows the screenshots: each `image` block is validated and
 attached to a user-role message right after the tool results, for the model
 only. The transcript and database keep the text result alone. Within one turn
@@ -195,8 +205,8 @@ Read-only tools declare `{"readOnlyHint": true, "destructiveHint": false}` and
 need no approval in LunarWing. Input tools declare `{"readOnlyHint": false,
 "destructiveHint": true, "idempotentHint": false, "openWorldHint": true}` and
 need approval unless the session auto-approves; `--require-approval` forces
-approval for the listed tools regardless, and keeps them out of autonomous
-runs.
+approval for the listed tools regardless, keeps them out of autonomous
+runs, and lets an explicit per-session Always grant cover that one tool.
 
 The loop the tools are built for:
 
@@ -338,7 +348,10 @@ Hyprland wiki's permissions page for the syntax of your version.
 - **Approvals.** Register with `--interactive-only` and `--require-approval`
   for the input tools you want confirmed every time. On wlroots compositors
   there is no compositor-side consent dialog, so LunarWing's approval is the
-  gate.
+  gate. During long typing sessions, grant Always on `desktop_key` /
+  `desktop_type_text` deliberately: it covers that one tool in that session
+  and stops the per-keystroke prompts. Revoke it (or start a new session)
+  when you want per-call approval back.
 - **No listener, no upload.** The connector speaks MCP on stdin/stdout only,
   connects to the local compositor socket and session bus, runs `grim` with an
   argument list (no shell) and reads its image from a pipe. Screenshots and
