@@ -1581,8 +1581,9 @@ impl ExternalWorkerManager {
     /// background task so it can never delay boot: wait out
     /// [`WORKER_LIVENESS_BOOT_GRACE`] (mt-admin starts worker containers after
     /// the daemon), take a startup pass that reports a dead socket as `warn!`,
-    /// then confirm after [`WORKER_LIVENESS_CONFIRM_DELAY`] and promote a
-    /// still-dead worker to `error!`.  Cancelled by the shutdown broadcast.
+    /// then confirm no earlier than [`WORKER_LIVENESS_STARTUP_BUDGET`] after
+    /// boot (WI#994: a lane is allowed its full 120s start window) and promote
+    /// a still-dead worker to `error!`.  Cancelled by the shutdown broadcast.
     pub fn spawn_boot_liveness_probe(&self, mut shutdown_rx: broadcast::Receiver<()>) {
         let configs = self.probe_configs();
         if configs.is_empty() {
@@ -1615,7 +1616,7 @@ impl ExternalWorkerManager {
                 return;
             }
             run_probe_pass(&configs, &probe_state, ProbeMode::Startup).await;
-            if !sleep_unless_shutdown(WORKER_LIVENESS_CONFIRM_DELAY, &mut shutdown_rx).await {
+            if !sleep_unless_shutdown(boot_confirm_delay(), &mut shutdown_rx).await {
                 return;
             }
             run_probe_pass(&configs, &probe_state, ProbeMode::Steady).await;
@@ -2027,10 +2028,32 @@ const WORKER_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_LIVENESS_BOOT_GRACE: Duration = Duration::from_secs(30);
 
 /// A worker that is unreachable at the end of the grace period gets one
-/// confirmation dial this much later before the observation is promoted from
-/// `warn!` ("not yet reachable") to `error!`.  Counted from the second dial,
-/// so the acceptance "an ERROR line within the probe timeout" still holds.
+/// confirmation dial at least this much later before the observation is
+/// promoted from `warn!` ("not yet reachable") to `error!`.  Counted from the
+/// second dial, so the acceptance "an ERROR line within the probe timeout"
+/// still holds.
 const WORKER_LIVENESS_CONFIRM_DELAY: Duration = Duration::from_secs(30);
+
+/// WI#994: how long a worker lane may legitimately spend before its published
+/// port answers.  The worker bridge Quadlets carry `TimeoutStartSec=120`, and
+/// the split launchers wait up to 120s for the task runner socket before the
+/// bridge is even exec'd, so the service manager still considers the lane
+/// "starting" for two minutes.  The boot confirmation pass must not promote a
+/// lane to `error!` inside that budget: derpy's pebble reports were exactly
+/// the WARN→ERROR pair at +30s/+60s, which cannot distinguish a lane that
+/// binds late from one that never binds.
+const WORKER_LIVENESS_STARTUP_BUDGET: Duration = Duration::from_secs(120);
+
+/// WI#994: delay between the startup pass and the confirming pass, measured so
+/// the confirmation lands no earlier than [`WORKER_LIVENESS_STARTUP_BUDGET`]
+/// after boot (the startup pass runs at [`WORKER_LIVENESS_BOOT_GRACE`]).  The
+/// plain confirmation delay is the floor, so a budget smaller than the grace
+/// still keeps the original two-dial spacing.
+fn boot_confirm_delay() -> Duration {
+    WORKER_LIVENESS_STARTUP_BUDGET
+        .saturating_sub(WORKER_LIVENESS_BOOT_GRACE)
+        .max(WORKER_LIVENESS_CONFIRM_DELAY)
+}
 
 /// WI#464: how an unreachable result should be reported.  The startup pass
 /// runs while the workers may still be starting (see
@@ -7314,6 +7337,26 @@ mod tests {
         assert!(
             mgr.worker_probe_states().is_empty(),
             "the grace period has not elapsed, so no probe state exists yet"
+        );
+    }
+
+    #[test]
+    fn boot_confirm_pass_waits_out_the_worker_startup_budget() {
+        // WI#994 ask #2: the bridge Quadlets carry TimeoutStartSec=120 and the
+        // split launchers wait up to 120s for the task runner socket, so the
+        // pass that promotes WARN→ERROR must not fire inside that budget.  The
+        // derpy pebble reports were the WARN→ERROR pair at +30s/+60s, which
+        // could not distinguish a slow lane from a dead one.
+        assert_eq!(WORKER_LIVENESS_BOOT_GRACE, Duration::from_secs(30));
+        assert_eq!(WORKER_LIVENESS_STARTUP_BUDGET, Duration::from_secs(120));
+        let confirm_at = WORKER_LIVENESS_BOOT_GRACE + boot_confirm_delay();
+        assert!(
+            confirm_at >= WORKER_LIVENESS_STARTUP_BUDGET,
+            "the authoritative pass fired at {confirm_at:?}, inside the lane's start budget"
+        );
+        assert!(
+            boot_confirm_delay() >= WORKER_LIVENESS_CONFIRM_DELAY,
+            "the confirmation still keeps the original minimum delay"
         );
     }
 
