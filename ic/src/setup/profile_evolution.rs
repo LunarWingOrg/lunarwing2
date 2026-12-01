@@ -77,7 +77,7 @@ Steps:
 3. Analyze whether any profile fields should be updated based on what you've learned in the past week.
 4. Only update fields where your confidence in the new value exceeds 0.6. Leave ambiguous fields unchanged.
 5. If updates are needed, write the updated profile to `context/profile.json` using `memory_write`.
-6. Also update `USER.md` with a refreshed markdown summary if the profile changed.
+6. Do not edit `USER.md` directly; the `memory_write` in step 5 refreshes its delimited `profile-sync` section automatically.
 7. Update `analysis_metadata` with message_count, analysis_method="evolution", update_type="weekly", and recalculated confidence_score.
 8. If overall confidence_score drops below 0.3, note in the daily log that a profile refresh conversation may help.
 9. If no updates are needed, do nothing.
@@ -119,5 +119,11 @@ mod tests {
         assert!(PROFILE_EVOLUTION_ROUTINE_PROMPT.contains("memory_read"));
         assert!(PROFILE_EVOLUTION_ROUTINE_PROMPT.contains("memory_write"));
         assert!(PROFILE_EVOLUTION_ROUTINE_PROMPT.contains("memory_search"));
+    }
+
+    #[test]
+    fn test_routine_prompt_keeps_user_md_behind_delimiters() {
+        assert!(PROFILE_EVOLUTION_ROUTINE_PROMPT.contains("Do not edit `USER.md` directly"));
+        assert!(PROFILE_EVOLUTION_ROUTINE_PROMPT.contains("delimited `profile-sync` section"));
     }
 }
