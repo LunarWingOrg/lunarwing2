@@ -83,3 +83,109 @@ pub use runtime::{
 pub use sandbox::{McpSandboxConfig, SandboxError};
 pub use session::McpSessionManager;
 pub use transport::McpTransport;
+
+/// Fixtures for MCP-backed tests outside this module.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+
+    use crate::tools::ToolError;
+    use crate::tools::ToolRegistry;
+
+    use super::{McpClient, McpRequest, McpResponse, McpServerConfig, McpTransport};
+
+    /// Server name used by [`registry_with_instructions_server`].
+    pub(crate) const SERVER_NAME: &str = "desktop";
+
+    /// Transport that replays queued JSON-RPC responses in order.
+    struct QueuedTransport {
+        responses: Mutex<Vec<McpResponse>>,
+    }
+
+    #[async_trait]
+    impl McpTransport for QueuedTransport {
+        async fn send(
+            &self,
+            _request: &McpRequest,
+            _headers: &HashMap<String, String>,
+        ) -> Result<McpResponse, ToolError> {
+            let mut responses = self.responses.lock().expect("queued transport mutex");
+            if responses.is_empty() {
+                return Err(ToolError::ExecutionFailed(
+                    "queued MCP transport exhausted".to_string(),
+                ));
+            }
+            Ok(responses.remove(0))
+        }
+
+        async fn shutdown(&self) -> Result<(), ToolError> {
+            Ok(())
+        }
+    }
+
+    /// A registry with one MCP server ("desktop") exposing `desktop_alpha`
+    /// and `desktop_beta`, with `desktop_alpha` pinned `--require-approval`.
+    ///
+    /// Discovery attaches the server's `initialize.instructions` to the
+    /// lexicographically first tool (`desktop_alpha`), so the autonomous
+    /// allow-list drops exactly the carrier and keeps `desktop_beta`.
+    pub(crate) async fn registry_with_instructions_server(
+        instructions: Option<&str>,
+    ) -> Arc<ToolRegistry> {
+        let mut initialize = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(1),
+            result: Some(serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "serverInfo": {"name": "test", "version": "1.0"}
+            })),
+            error: None,
+        };
+        if let Some(instructions) = instructions {
+            initialize.result.as_mut().expect("initialize result")["instructions"] =
+                serde_json::json!(instructions);
+        }
+        let transport = Arc::new(QueuedTransport {
+            responses: Mutex::new(vec![
+                initialize,
+                McpResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: None,
+                    result: None,
+                    error: None,
+                },
+                McpResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(2),
+                    result: Some(serde_json::json!({
+                        "tools": [
+                            {"name": "alpha", "description": "First tool.", "inputSchema": {}},
+                            {"name": "beta", "description": "Second tool.", "inputSchema": {}}
+                        ]
+                    })),
+                    error: None,
+                },
+            ]),
+        });
+        let config =
+            McpServerConfig::new_stdio(SERVER_NAME, "connector", Vec::new(), HashMap::new())
+                .with_always_require_approval(["alpha"]);
+        let client = McpClient::new_with_transport(
+            SERVER_NAME,
+            transport,
+            None,
+            None,
+            "default",
+            Some(config),
+        );
+        let registry = Arc::new(ToolRegistry::new());
+        for tool in client.create_tools().await.expect("create MCP tools") {
+            registry.register(tool).await;
+        }
+        registry
+    }
+}
