@@ -287,7 +287,15 @@ The expected commit is the one `build-tenant` recorded when it compiled the
 bridge, not whatever HEAD the checkout holds when `start-tenant` runs. That
 matters after an aborted upgrade: the WI#527 recovery restarts the previous
 build, and the checkout is returned to its previous commit first, so the
-binary, the units and the source agree. A bridge built from a checkout older
+binary, the units and the source agree. Each bridge build deletes the previous
+record before it compiles and writes a new one only after a successful build,
+so a failed build or a failed record step can never leave a stale commit that
+wins over the checkout. The record lives in root-owned persistent state
+(`/var/lib/lunarwing/xmpp-bridge-builds`, `LUNARWING_MT_XMPP_BRIDGE_BUILD_DIR`
+to relocate) at mode 0600, so it survives a reboot; when it is absent or
+unreadable — a first start after an upgrade from an older mt-admin, a failed
+record step, or a record removed by hand — the check compares against the
+checkout HEAD instead, and only then. A bridge built from a checkout older
 than this verification carries no version or build commit at all, so it is
 verified by the pid and executable checks only rather than failing every
 start of a tenant on an earlier release.

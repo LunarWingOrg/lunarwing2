@@ -53,12 +53,15 @@ checkout's current binary rather than a `(deleted)` old one, and that
 compiled the bridge. The expected commit is what was built, not the checkout
 HEAD at start time, so the WI#527 recovery restart of the previous build
 verifies cleanly; the recovery also returns the clone to the previous commit
-first. A bridge built from a checkout that predates these fields reports no
-identity, and is verified by the pid and executable checks only. The check
-runs on both init systems and fails the start or upgrade with the
-listener/managed PIDs, executables, and expected/reported commits when an old
-process survives; on failure it also stops the tenant daemon so it cannot
-poll the unverified bridge.
+first. The record is root-owned and persistent (under
+`/var/lib/lunarwing/xmpp-bridge-builds`), deleted before each bridge build and
+rewritten after a successful one, so a failed build or record step falls back
+to the checkout HEAD rather than trusting an older commit. A bridge built from
+a checkout that predates these fields reports no identity, and is verified by
+the pid and executable checks only. The check runs on both init systems and
+fails the start or upgrade with the listener/managed PIDs, executables, and
+expected/reported commits when an old process survives; on failure it also
+stops the tenant daemon so it cannot poll the unverified bridge.
 
 ## API
 
