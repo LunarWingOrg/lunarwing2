@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for production standalone crate CI coverage (WI#980)."""
+"""Regression tests for production standalone crate CI coverage (WI#980, WI#988)."""
 
 import contextlib
 import importlib.util
@@ -101,6 +101,111 @@ class StandaloneCompileCoverageTests(unittest.TestCase):
         }
         self.write_inventory([sidecar(ci=["standalone-deliverables", "builds-ocr"])])
         self.assertEqual(self.errors(), [])
+
+    # WI#988: the gate must not fail open when a sidecar drops the lane
+    # opt-in or names a runner that never touches it.
+
+    def test_missing_opt_in_fails_for_production_sidecar(self):
+        self.write_inventory([sidecar(ci=["standalone-sidecars-check"])])
+        errors = self.errors()
+        self.assertTrue(
+            any("standalone-deliverables" in error for error in errors), errors
+        )
+
+    def test_missing_opt_in_is_ignored_for_unbuilt_statuses(self):
+        for status in ("retired", "fixture", "staging", "mirror", "experimental"):
+            with self.subTest(status=status):
+                entry = sidecar(ci=["standalone-sidecars-check"])
+                entry["status"] = status
+                self.write_inventory([entry])
+                self.assertEqual(self.errors(), [])
+
+    def test_wasm_runner_does_not_cover_sidecar(self):
+        self.jobs["wasm-tools-check"] = {
+            "script": ["python3 .gitlab/scripts/wasm-tools-check.py"]
+        }
+        self.write_inventory(
+            [sidecar(ci=["standalone-deliverables", "wasm-tools-check"])]
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("names no blocking CI job" in error for error in errors), errors
+        )
+
+    def test_wasm_runner_does_not_cover_root_level_crate(self):
+        self.jobs["wasm-tools-check"] = {
+            "script": ["python3 .gitlab/scripts/wasm-tools-check.py"]
+        }
+        self.assertFalse(
+            config.compiling_job_covers(
+                "wasm-tools-check", "../projects/ocr-sidecar", self.jobs
+            )
+        )
+        self.assertFalse(
+            config.compiling_job_covers(
+                "wasm-tools-check", "unix-socket-client", self.jobs
+            )
+        )
+        self.assertTrue(
+            config.compiling_job_covers("wasm-tools-check", "tools-src/gitlab", self.jobs)
+        )
+
+    def test_wasm_runner_still_covers_wasm_tool(self):
+        # Acceptance WI#988: gitlab-wasm-tool needs no standalone-deliverables
+        # opt-in; the WASM short-circuit must keep working for real tools.
+        self.jobs["wasm-tools-check"] = {
+            "script": ["python3 .gitlab/scripts/wasm-tools-check.py"]
+        }
+        tool = sidecar(ci=["wasm-tools-check"])
+        tool.update(
+            name="gitlab-wasm-tool",
+            manifest="ic/tools-src/gitlab/Cargo.toml",
+            lockfile="ic/tools-src/gitlab/Cargo.lock",
+            triggers=["ic/tools-src/gitlab/**"],
+        )
+        self.write_inventory([tool])
+        self.assertEqual(self.errors(), [])
+
+    def test_wasm_runner_still_covers_registry_symlink_target(self):
+        # gotify's manifest sits at the repository root; the registry reaches
+        # it through ic/tools-src/gotify, which the runner builds.
+        copy = self.root / "lunarwing-gotify-tool"
+        copy.mkdir()
+        (copy / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+        tools = self.root / "ic" / "tools-src"
+        tools.mkdir(parents=True)
+        (tools / "gotify").symlink_to(copy)
+        registry = self.root / "registry"
+        registry.mkdir()
+        (registry / "gotify.json").write_text(
+            json.dumps(
+                {
+                    "name": "gotify",
+                    "source": {"dir": "tools-src/gotify", "crate_name": "gotify-tool"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.jobs["wasm-tools-check"] = {
+            "script": ["python3 .gitlab/scripts/wasm-tools-check.py"]
+        }
+        entry = sidecar(ci=["standalone-deliverables", "wasm-tools-check"])
+        entry.update(
+            name="gotify-tool",
+            manifest="lunarwing-gotify-tool/Cargo.toml",
+            lockfile="lunarwing-gotify-tool/Cargo.lock",
+            triggers=["lunarwing-gotify-tool/**"],
+        )
+        self.write_inventory([entry])
+        errors = []
+        with mock.patch.multiple(
+            config,
+            ROOT=self.root,
+            DELIVERABLES=self.inventory,
+            WASM_TOOL_REGISTRY=registry,
+        ):
+            config.validate_standalone_compile_coverage(self.jobs, errors)
+        self.assertEqual(errors, [])
 
     def test_real_tree_standalone_crates_are_covered(self):
         errors = []
