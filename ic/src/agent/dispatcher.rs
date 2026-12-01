@@ -3979,6 +3979,92 @@ mod tests {
     }
 
     #[cfg(feature = "libsql")]
+    fn attachment_batch_calls() -> Vec<ToolCall> {
+        crate::testing::group_chat_memory::attachment_probe_calls()
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| ToolCall {
+                id: crate::llm::generate_tool_call_id(0, index),
+                name: name.to_string(),
+                arguments,
+                reasoning: None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn room_attachment_store_never_resolves_workspaces() {
+        use crate::testing::group_chat_memory::{ROOM_SENDERS, RoomMemoryHarness};
+
+        let harness = RoomMemoryHarness::new().await;
+        let mut failures = Vec::new();
+        for sender in ROOM_SENDERS {
+            let message = crate::channels::IncomingMessage::new(
+                "weechat",
+                sender.scope_id,
+                "list and read the stored attachments",
+            )
+            .with_sender_id(sender.sender_id)
+            .with_metadata(serde_json::json!({
+                "chat_type": "group",
+                "owner_actor_id": sender.owner_actor_id,
+            }));
+            let outputs =
+                run_memory_batch_turn(message, attachment_batch_calls(), harness.registry()).await;
+            let scopes = harness.take_resolved_scopes();
+            println!(
+                "WI1000 case={} scope={scopes:?} outputs={outputs:#?}",
+                sender.label
+            );
+
+            if outputs.len() != 2
+                || outputs
+                    .iter()
+                    .any(|output| !output.contains("cannot run in shared channels"))
+            {
+                failures.push(format!(
+                    "{} executed an attachment tool in a room",
+                    sender.label
+                ));
+            }
+            if !scopes.is_empty() {
+                failures.push(format!("{} resolved scopes {scopes:?}", sender.label));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn direct_conversation_attachment_store_keeps_full_access() {
+        use crate::testing::group_chat_memory::{
+            OWNER_SCOPE, RoomMemoryHarness, attachment_probe_path,
+        };
+
+        let harness = RoomMemoryHarness::new().await;
+        let message = crate::channels::IncomingMessage::new(
+            "weechat",
+            OWNER_SCOPE,
+            "list and read the stored attachments",
+        )
+        .with_metadata(serde_json::json!({"chat_type": "private"}));
+        let outputs =
+            run_memory_batch_turn(message, attachment_batch_calls(), harness.registry()).await;
+
+        assert_eq!(outputs.len(), 2, "{outputs:#?}");
+        assert!(
+            outputs[0].contains(attachment_probe_path()),
+            "list lost the seeded attachment: {outputs:#?}"
+        );
+        assert!(
+            outputs[1].contains("wi975-owner attachment sentinel"),
+            "read lost the attachment content: {outputs:#?}"
+        );
+        assert_eq!(harness.take_resolved_scopes(), vec![OWNER_SCOPE]);
+    }
+
+    #[cfg(feature = "libsql")]
     #[tokio::test]
     async fn room_memory_tools_never_resolve_or_mutate_workspaces() {
         use crate::testing::group_chat_memory::{
