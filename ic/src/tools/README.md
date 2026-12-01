@@ -264,15 +264,17 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
-### Memory tools in shared conversations (WI#975)
+### Workspace document tools in shared conversations (WI#975, WI#1000)
 
 `memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
-from `allows_shared_conversation()`. The v1 preflight and Engine V2 effect
-adapter therefore refuse every memory-tool call in a group chat or room before
-the tool resolves its user's workspace. This prevents tool reads from bypassing
-the group-prompt document gates and prevents room-originated writes from reaching
-files that later direct prompts load. Direct conversations keep the complete
-memory-tool surface.
+from `allows_shared_conversation()`, and so does `attachment_store` (WI#1000:
+the attachment store is channel-independent, so a room could otherwise list and
+read the owner's DM attachments from every other channel). The v1 preflight and
+Engine V2 effect adapter therefore refuse every such call in a group chat or
+room before the tool resolves its user's workspace. This prevents tool reads
+from bypassing the group-prompt document gates and prevents room-originated
+writes from reaching files that later direct prompts load. Direct conversations
+keep the complete memory-tool and attachment-store surface.
 
 ### MCP servers that act on the user's desktop
 

@@ -1402,7 +1402,7 @@ mod tests {
 
     #[cfg(feature = "libsql")]
     #[tokio::test]
-    async fn memory_tools_are_private_only_in_shared_conversations() {
+    async fn workspace_document_tools_are_private_only_in_shared_conversations() {
         let harness = crate::testing::group_chat_memory::RoomMemoryHarness::new().await;
         let registry = harness.registry();
         for name in [
@@ -1410,6 +1410,7 @@ mod tests {
             "memory_write",
             "memory_read",
             "memory_tree",
+            "attachment_store",
         ] {
             let tool = registry.get(name).await.expect("registered memory tool");
             assert!(
