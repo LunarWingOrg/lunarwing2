@@ -4146,7 +4146,10 @@ therefore waits a **30-second grace**, reports an unreachable worker as:
 WARN External worker '<name>' not yet reachable at <host>:<port> (still starting?): <reason>
 ```
 
-and confirms **30 seconds later**; a worker still dead then is promoted to:
+and confirms once the worker's own **120-second startup budget** has elapsed
+(the worker Quadlets carry `TimeoutStartSec=120`, and the split launchers
+wait up to 120s for the task runner socket before exec'ing the bridge); a
+worker still dead then is promoted to:
 
 ```
 ERROR External worker '<name>' unreachable at <host>:<port>: <reason>
@@ -5727,7 +5730,10 @@ single file, against 3.4 s for the next-slowest file.
 fixtures live in `headless_command_guard_helpers.ts`; `rm` temp-root helpers
 and `REDIRECT_FORMS` moved there from the first file.
 
-**Not claimed.** No image build and no protected pipeline ran in this change;
-`worker-kimi-ts` on the MR and `worker-kimi-candidate` after merge remain the
-gates, and the N150 tenant's upgrade to a release carrying this change is the
-item's last open box.
+**Not claimed by the change itself.** No image build and no protected pipeline
+ran when it landed; `worker-kimi-ts` on the MR and `worker-kimi-candidate`
+after merge were its gates. Both have since passed: `worker-kimi-ts` green on
+pipelines 9070/9071, and `worker-kimi-candidate` (job 224314) green on master
+pipeline 9095 at `d1e96a4aa`, the merge that carries this split, in 164.6 s.
+The N150 tenant's upgrade to a release carrying this change is the item's last
+open box.
