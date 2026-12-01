@@ -169,8 +169,26 @@ pub struct McpServerConfig {
     pub description: Option<String>,
 
     /// Raw MCP tool names that always require explicit approval.
+    ///
+    /// An approval prompt for these tools offers only one-time approval. To
+    /// let an interactive user grant a persistent `Always` for a specific
+    /// pinned tool, list that raw tool name in
+    /// [`Self::allow_always_approval`] as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_require_approval: Vec<String>,
+
+    /// Raw MCP tool names that may accept an `Always` approval grant while
+    /// pinned by [`Self::always_require_approval`].
+    ///
+    /// This is the explicit operator opt-in for pinned tools: without it a
+    /// pin keeps offering one-time approval only. Listing a tool here has no
+    /// effect unless the same raw name is pinned, so a separately written
+    /// `tool_permissions` row cannot bypass a pin added later. The grant is
+    /// persisted per user (the same `tool_permissions.<tool>` setting as any
+    /// other tool), not per session, and remains subject to the server's
+    /// `interactive_only` restrictions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_always_approval: Vec<String>,
 
     /// Keep this server's tools out of every autonomous context (routines,
     /// background jobs, missions) and out of shared conversations (group
@@ -237,6 +255,7 @@ impl McpServerConfig {
             recovery_circuit_open: false,
             description: None,
             always_require_approval: Vec::new(),
+            allow_always_approval: Vec::new(),
             interactive_only: false,
             provenance: None,
             sandbox: None,
@@ -279,6 +298,7 @@ impl McpServerConfig {
             recovery_circuit_open: false,
             description: None,
             always_require_approval: Vec::new(),
+            allow_always_approval: Vec::new(),
             interactive_only: false,
             provenance: None,
             sandbox: None,
@@ -302,6 +322,7 @@ impl McpServerConfig {
             recovery_circuit_open: false,
             description: None,
             always_require_approval: Vec::new(),
+            allow_always_approval: Vec::new(),
             interactive_only: false,
             provenance: None,
             sandbox: None,
@@ -328,6 +349,7 @@ impl McpServerConfig {
             recovery_circuit_open: false,
             description: None,
             always_require_approval: Vec::new(),
+            allow_always_approval: Vec::new(),
             interactive_only: false,
             provenance: None,
             sandbox: None,
@@ -420,6 +442,19 @@ impl McpServerConfig {
         tools: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.always_require_approval = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Let the listed pinned raw MCP tool names offer an `Always` grant.
+    ///
+    /// Names without a matching [`Self::always_require_approval`] pin are a
+    /// no-op; this only widens the approval options of tools the operator
+    /// already pinned to per-call approval.
+    pub fn with_allow_always_approval(
+        mut self,
+        tools: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allow_always_approval = tools.into_iter().map(Into::into).collect();
         self
     }
 
@@ -842,6 +877,17 @@ impl McpServerConfig {
         {
             return Err(ConfigError::InvalidConfig {
                 reason: "Approval-required MCP tool names cannot be empty or contain NUL bytes"
+                    .to_string(),
+            });
+        }
+
+        if self
+            .allow_always_approval
+            .iter()
+            .any(|name| name.is_empty() || name.contains('\0'))
+        {
+            return Err(ConfigError::InvalidConfig {
+                reason: "Always-approvable MCP tool names cannot be empty or contain NUL bytes"
                     .to_string(),
             });
         }
