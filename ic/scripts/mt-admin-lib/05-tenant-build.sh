@@ -1176,6 +1176,12 @@ build_tenant() {
       || die "lunarwing build failed for $name"
     _record_build_stage "$name" daemon
 
+    # WI#970 (MR !2926 review ARQ-1): delete any record from an earlier build
+    # before this one starts. A removed record cannot outlive the binary it
+    # described when the build or the record step fails, and the post-start
+    # check then falls back to the checkout HEAD instead of trusting a stale
+    # commit.
+    rm -f -- "$(tenant_xmpp_bridge_build_file "$name")"
     say "building xmpp-bridge for $name ..."
     _run_tenant_build "$name" "$cargo_env $(_vendor_guarded_cargo_build "$repo" "$repo/bridges/xmpp-bridge")" \
       || die "xmpp-bridge build failed for $name"
