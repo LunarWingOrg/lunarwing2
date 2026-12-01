@@ -994,6 +994,50 @@ tenant_sandbox_image_status_file() {
   printf '%s' "${LUNARWING_MT_SANDBOX_IMAGE_STATUS_FILE:-$(_tenant_marker_dir)/$1-sandbox-image-status}"
 }
 
+tenant_xmpp_bridge_build_file() {
+  printf '%s' "${LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE:-$(_tenant_marker_dir)/$1-xmpp-bridge-build}"
+}
+
+# WI#970: the commit string a bridge build from the tenant checkout embeds.
+# `ic/build.rs` derives it the same way (short HEAD, `-dirty` when tracked
+# files under ic/ differ), so recording it beside a successful build lets the
+# post-start check compare against what was built instead of whatever HEAD
+# happens to be when the tenant is started (ARE-2/ARE-4, MR !2908 review).
+_tenant_xmpp_build_commit() {  # <tenant>; prints the short commit
+  local name="$1" repo revision dirty
+  repo="$(tenant_repo "$name")"
+  revision="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
+    -C "$repo" rev-parse --short=8 HEAD 2>/dev/null)" || return 1
+  [[ "$revision" =~ ^[0-9a-f]{8,}$ ]] || return 1
+  dirty="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
+    -C "$repo" status --porcelain --untracked-files=no -- . 2>/dev/null)" || return 1
+  if [[ -n "$dirty" ]]; then revision+="-dirty"; fi
+  printf '%s\n' "$revision"
+}
+
+# Whether the bridge source in the tenant checkout reports version and build
+# commit on /v1/status (WI#970). A checkout that predates the fields builds a
+# bridge that cannot answer them, and must not be held to them (ARE-1).
+_tenant_xmpp_checkout_reports_identity() {  # <tenant>
+  local source
+  source="$(tenant_repo "$1")/bridges/xmpp-bridge/src/main.rs"
+  [[ -r "$source" ]] || return 1
+  grep -q 'build_commit: lunarwing::build_info::COMMIT' "$source"
+}
+
+# Record what the bridge build just embedded, right after it succeeds, while
+# the checkout still matches the build. The post-start verification reads this
+# instead of re-deriving the expected commit from a checkout that an upgrade
+# may already have moved.
+_record_tenant_xmpp_bridge_build() {  # <tenant>
+  local name="$1" commit identity=no
+  commit="$(_tenant_xmpp_build_commit "$name")" || return 1
+  if _tenant_xmpp_checkout_reports_identity "$name"; then identity=yes; fi
+  _ensure_marker_dir
+  printf 'commit=%s\nidentity=%s\n' "$commit" "$identity" \
+    >"$(tenant_xmpp_bridge_build_file "$name")"
+}
+
 _record_sandbox_image_status() {  # <tenant> <status>
   _ensure_marker_dir
   printf '%s\n' "$2" >"$(tenant_sandbox_image_status_file "$1")"
@@ -1136,6 +1180,8 @@ build_tenant() {
     _run_tenant_build "$name" "$cargo_env $(_vendor_guarded_cargo_build "$repo" "$repo/bridges/xmpp-bridge")" \
       || die "xmpp-bridge build failed for $name"
     _record_build_stage "$name" bridge
+    _record_tenant_xmpp_bridge_build "$name" \
+      || say "WARNING: could not record the xmpp-bridge build identity for '$name'; start-tenant will compare against the checkout HEAD instead" >&2
 
     if [[ "$with_wasm" == "true" ]]; then
       if ensure_tenant_wasm_toolchain "$name"; then
