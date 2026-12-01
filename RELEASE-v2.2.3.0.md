@@ -489,6 +489,18 @@ do not replace those gates.
   trailing punctuation characters tolerated) suppresses delivery. The delta
   hold keeps a token from being rendered before the outcome is parsed, but it
   does not stop a model that writes extra text.
+- **The Console-withholding check is inconclusive at the OpenCode 2 `v2.4.3`
+  pin (WI#996).** `opencode2.4lunarwing/scripts/console_policy_eval.py` exits
+  `2` (INCONCLUSIVE) because its control run registers no Console-authored
+  skill at this pin: the worker fetches `/api/v2/config`,
+  `/api/v2/instructions` and `/api/v2/skills`, yet neither the Console provider
+  nor the Console skill appears in `/api/config` or `/api/skill` even with an
+  empty managed directory. By source at `4e517ca4` the managed
+  `integration.use` deny withholds Console skills and instructions, but that
+  reading is not a run, and the evaluator cannot certify the deny on this
+  release. The other bump-checklist results — including `automations: false`
+  outranking a project document that sets it true — are recorded in
+  [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md).
 - **`rig-core` stays at `0.40.0` and `html-to-markdown-rs` at `3.19.1`.** The
   0.44.0 and 3.23.4 moves are gated on finish-reason parity and on a newer
   MSRV, and neither landed in this release (WI#937, WI#920).
