@@ -51,6 +51,24 @@ _write_systemd_unit() {  # <tenant> <path> <mode> — unit body on stdin
   cat >"$fixture/units/$(basename "$2")"
 }
 
+# The OpenRC renderer writes init scripts directly; point it at the fixture and
+# stub the host installation/asset steps it would otherwise run.
+# shellcheck disable=SC2034  # Consumed by the sourced mt-admin renderer.
+OPENRC_INITD_DIR="$fixture/init.d"
+# shellcheck disable=SC2034  # Consumed by the sourced mt-admin renderer.
+OPENRC_CONFD_DIR="$fixture/conf.d"
+# shellcheck disable=SC2034  # Consumed by the sourced mt-admin renderer.
+OPENRC_RUNLEVELS_DIR="$fixture/runlevels"
+# shellcheck disable=SC2034  # Consumed by the sourced mt-admin renderer.
+OPENRC_ENV_EXEC="$fixture/openrc-env-exec"
+mkdir -p "$OPENRC_INITD_DIR" "$OPENRC_CONFD_DIR" "$OPENRC_RUNLEVELS_DIR"
+install_openrc_env_exec() { :; }
+prepare_relay_start_barrier() { :; }
+render_container_babysitter_unit() { :; }
+render_vision_openrc_assets() { :; }
+_render_openrc_lunarwing_confd() { :; }
+tenant_weechat_home() { printf '%s/.config/weechat' "$(tenant_home "$1")"; }
+
 # shellcheck disable=SC2034  # Consumed by sourced mt-admin functions.
 MT_ROOTLESS=false
 render_tenant_systemd_units render-test
@@ -106,6 +124,24 @@ if [[ -d "$tenant_tmp" && "$(stat -c %a "$tenant_tmp")" == 700 ]]; then
   pass "tenant scratch dir is private"
 else
   fail "tenant scratch dir is private (missing or wrong mode: $tenant_tmp)"
+fi
+
+# OpenRC parity: there is no mount namespace to reason about, but the daemon
+# still needs the same scratch-space default, and it must come from the
+# renderer (not from the caller's environment).
+render_tenant_openrc_units render-test >/dev/null
+openrc_unit="$OPENRC_INITD_DIR/lunarwing-render-test"
+expected_export='export TMPDIR="${lunarwing_tmpdir}"'
+expected_default=": \"\${lunarwing_tmpdir:=$tenant_tmp}\""
+if [[ -f "$openrc_unit" ]] && grep -qxF "$expected_export" "$openrc_unit"; then
+  pass "OpenRC daemon init exports the scratch-space TMPDIR"
+else
+  fail "OpenRC daemon init exports the scratch-space TMPDIR (rendered: $(grep -n 'TMPDIR' "$openrc_unit" 2>/dev/null || echo 'missing'))"
+fi
+if grep -qxF "$expected_default" "$openrc_unit" 2>/dev/null; then
+  pass "OpenRC TMPDIR default is the tenant scratch dir"
+else
+  fail "OpenRC TMPDIR default is the tenant scratch dir (rendered: $(grep -n 'lunarwing_tmpdir' "$openrc_unit" 2>/dev/null || echo 'missing'))"
 fi
 
 # ARH-1 (WI#991 rework): the unit body is written from an UNQUOTED heredoc, so
