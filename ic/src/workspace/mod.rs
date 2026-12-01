@@ -2405,9 +2405,11 @@ impl Workspace {
     /// Build the system prompt, optionally excluding personal memory.
     ///
     /// When `is_group_chat` is true, MEMORY.md and the last two daily logs are
-    /// excluded, along with profile/onboarding data and USER.md's generated
-    /// profile-sync sections, to prevent leaking personal context into group
-    /// conversations. Hand-written USER.md sections remain available.
+    /// excluded, along with profile/onboarding data and generated USER.md
+    /// profile content (delimited `profile-sync` sections, the legacy
+    /// auto-generated document, and unwrapped `# User Profile` summaries), to
+    /// prevent leaking personal context into group conversations. Hand-written
+    /// USER.md sections remain available.
     pub async fn system_prompt_for_context(
         &self,
         is_group_chat: bool,
