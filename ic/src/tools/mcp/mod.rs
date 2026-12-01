@@ -92,7 +92,7 @@ pub(crate) mod test_support {
 
     use async_trait::async_trait;
 
-    use crate::error::ToolError;
+    use crate::tools::ToolError;
     use crate::tools::ToolRegistry;
 
     use super::{McpClient, McpRequest, McpResponse, McpServerConfig, McpTransport};
