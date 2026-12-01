@@ -508,8 +508,8 @@ impl StdioMcpTransport {
         // ARH-4 (WI#991): the child is untrusted, and this log line is at WARN
         // (default-visible). Log it through the Debug formatter so newlines and
         // other control characters are escaped and a server cannot forge log
-        // lines; the (bounded) text still reaches the operator verbatim in the
-        // error below.
+        // lines. The error text gets the same treatment below (ARR-3): callers
+        // log it through Display, which does not escape.
         tracing::warn!(
             server = %self.server_name,
             stderr = ?tail,
