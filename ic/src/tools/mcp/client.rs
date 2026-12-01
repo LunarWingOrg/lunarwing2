@@ -1087,6 +1087,24 @@ impl Tool for McpToolWrapper {
             ApprovalRequirement::Never
         }
     }
+
+    fn allows_always_approval(&self, _params: &serde_json::Value) -> bool {
+        // `--require-approval <TOOL>` is already an explicit per-tool operator
+        // opt-in: it names the raw tools that must be approved on every
+        // interactive call. That pin is also the opt-in for the existing
+        // per-session `Always` grant (WI#992), so a live desktop session does
+        // not prompt for every keystroke. Nothing broadens silently: the
+        // operator still lists each tool, the requirement stays `Always`
+        // (global auto-approve cannot bypass it), and grants are per tool
+        // name, session-scoped and revocable. Pinned tools already opt out of
+        // autonomous execution and interactive-only servers of shared
+        // conversations, so no grant can reach those contexts.
+        self.always_requires_approval()
+            || !matches!(
+                self.requires_approval(_params),
+                ApprovalRequirement::Always
+            )
+    }
 }
 
 /// Remove top-level keys whose value is JSON null from an object.
@@ -2624,6 +2642,77 @@ mod tests {
             wrapper.requires_approval(&serde_json::json!({})),
             ApprovalRequirement::Always
         );
+    }
+
+    /// WI#992: a `--require-approval` pin is the operator's explicit opt-in
+    /// for the existing per-session `Always` grant — the posture built-in
+    /// `ssh` established. The pin is per tool name, so pointer tools the
+    /// operator also pinned get the grant too, while siblings do not.
+    #[test]
+    fn allows_always_approval_matrix_for_pinned_mcp_tools() {
+        let params = serde_json::json!({});
+
+        let wrapper = |name: &str, pinned: &[&str], interactive_only: bool| {
+            let mut config = McpServerConfig::new_stdio(
+                "desktop",
+                "connector",
+                Vec::new(),
+                HashMap::new(),
+            )
+            .with_always_require_approval(pinned.iter().copied())
+            .with_interactive_only(interactive_only);
+            config.name = format!("desktop-{name}");
+            let mut client = McpClient::new("http://localhost:8080");
+            client.server_config = Some(config);
+            McpToolWrapper {
+                tool: worker_tool(name, serde_json::json!({})),
+                prefixed_name: format!("desktop_{name}"),
+                client: Arc::new(client),
+            }
+        };
+
+        // Keyboard-activity tool: pinned and grantable.
+        let key = wrapper("desktop_key", &["desktop_key", "desktop_type_text"], true);
+        assert_eq!(key.requires_approval(&params), ApprovalRequirement::Always);
+        assert!(key.allows_always_approval(&params));
+        assert!(
+            key.requires_approval(&params)
+                .needs_prompt_with_user_grant(true, false, true),
+            "global auto-approve must still prompt without a grant"
+        );
+        assert!(
+            !key.requires_approval(&params)
+                .needs_prompt_with_user_grant(true, true, true),
+            "an explicit per-session grant is the only bypass"
+        );
+
+        // Pointer tool pinned by the operator: grantable, per tool name.
+        let click = wrapper("desktop_click", &["desktop_key", "desktop_click"], true);
+        assert_eq!(
+            click.requires_approval(&params),
+            ApprovalRequirement::Always
+        );
+        assert!(click.allows_always_approval(&params));
+
+        // Sibling tool on the same server that was not pinned keeps the
+        // default (grantable) UnlessAutoApproved/Never behavior.
+        let screenshot = wrapper("desktop_screenshot", &["desktop_key"], true);
+        assert_ne!(
+            screenshot.requires_approval(&params),
+            ApprovalRequirement::Always
+        );
+        assert!(screenshot.allows_always_approval(&params));
+
+        // A pinned tool on an interactive-only server still refuses
+        // autonomous runs and shared conversations whatever the grant says.
+        assert!(key.allows_always_approval(&params));
+        assert!(!key.allows_autonomous_execution());
+        assert!(!key.allows_shared_conversation());
+
+        // Unpinned helpers on that same server stay blocked autonomously
+        // because of `--interactive-only` alone.
+        assert!(!screenshot.allows_autonomous_execution());
+        assert!(!screenshot.allows_shared_conversation());
     }
 
     #[tokio::test]
