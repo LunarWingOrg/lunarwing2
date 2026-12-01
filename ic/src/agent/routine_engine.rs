@@ -1998,15 +1998,6 @@ impl ToolRoundBudget {
     }
 }
 
-/// Execute a lightweight routine with tool execution support (agentic loop).
-///
-/// This is a simplified version of the full dispatcher loop:
-/// - At most `budget.rounds` tool-calling rounds, then one text-only turn
-/// - A provider-recovery retry does not spend a tool round
-/// - Sequential tool execution (not parallel)
-/// - Uses the owner's live autonomous tool scope when lightweight tools are enabled
-/// - Auto-approval of non-Always tools
-/// - No hooks or approval dialogs
 /// Apply the autonomous allow-list to the registry's model-facing tools and
 /// re-attach each MCP server's instructions.
 ///
@@ -2029,6 +2020,15 @@ async fn autonomous_tool_definitions(
     tool_defs
 }
 
+/// Execute a lightweight routine with tool execution support (agentic loop).
+///
+/// This is a simplified version of the full dispatcher loop:
+/// - At most `budget.rounds` tool-calling rounds, then one text-only turn
+/// - A provider-recovery retry does not spend a tool round
+/// - Sequential tool execution (not parallel)
+/// - Uses the owner's live autonomous tool scope when lightweight tools are enabled
+/// - Auto-approval of non-Always tools
+/// - No hooks or approval dialogs
 async fn execute_lightweight_with_tools(
     ctx: &EngineContext,
     routine: &Routine,
