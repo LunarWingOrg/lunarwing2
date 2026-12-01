@@ -1541,13 +1541,20 @@ bridgeval() {  # <key>
 out="$(run_bridge_writer "")"
 assert_eq "bridge json defaults to local user" "$(bridgeval XMPP_ALLOW_FROM_JSON)" '["user@xmpp.localhost"]'
 assert_eq "bridge stale queue expiry defaults on" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
-assert_eq "bridge delayed messages default to one hour" "$(bridgeval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" 3600
-assert_eq "bridge MUC history defaults off" "$(bridgeval XMPP_MUC_HISTORY_MAX_STANZAS)" 0
-printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="600"\nXMPP_MAX_DELAYED_MESSAGE_AGE_SECS="0"\nXMPP_MUC_HISTORY_MAX_STANZAS="4"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+# WI#970 (MR !2926 review ARQ-6): the delay limit and history bound are the
+# daemon's channel settings, read from lunarwing.env and sent over
+# /v1/configure. The bridge never reads them from its own env, so the bridge
+# env must not carry them (a copy there only invites an operator to set a
+# value that does nothing).
+assert_eq "bridge env omits the daemon-only delay limit" "$(bridgeval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" ""
+assert_eq "bridge env omits the daemon-only MUC history bound" "$(bridgeval XMPP_MUC_HISTORY_MAX_STANZAS)" ""
+# They are rendered into the daemon env instead, where the channel reads them.
+run_writer fixture-tenant >/dev/null
+assert_eq "daemon env carries the delay limit" "$(envval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" 3600
+assert_eq "daemon env carries the MUC history bound" "$(envval XMPP_MUC_HISTORY_MAX_STANZAS)" 0
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="600"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
 write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost"
 assert_eq "bridge re-render preserves stale queue policy" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 600
-assert_eq "bridge re-render preserves disabled delay filtering" "$(bridgeval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" 0
-assert_eq "bridge re-render preserves MUC history bound" "$(bridgeval XMPP_MUC_HISTORY_MAX_STANZAS)" 4
 
 # WI#970: the 0 that pre-WI#970 renders wrote is migrated on re-render, unless
 # the operator pins the opt-out (AQK-1).

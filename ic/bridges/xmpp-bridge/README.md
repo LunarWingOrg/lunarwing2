@@ -133,16 +133,19 @@ usage at the same time.
 
 ## Delayed deliveries and MUC history
 
-The channel's `max_delayed_message_age_secs` setting (also accepted by
-`ic/scripts/xmpp-configure.sh` as `XMPP_MAX_DELAYED_MESSAGE_AGE_SECS`) defaults
-to `3600`. An inbound stanza carrying an XEP-0203 `<delay stamp=…>` older than
-that age is dropped before pairing, decryption, attachment processing, or agent
-delivery, so server-redelivered offline messages and old room history cannot
-become new instructions merely because this bridge just received them. Set the
-value to `0` to allow delayed deliveries of any age. Future stamps are not old.
+The channel's `max_delayed_message_age_secs` setting (from `lunarwing.env` as
+`XMPP_MAX_DELAYED_MESSAGE_AGE_SECS`, also accepted by
+`ic/scripts/xmpp-configure.sh`) defaults to `3600`. Neither key is read by the
+bridge from its own environment file: both reach it only through
+`POST /v1/configure`, and mt-admin's bridge env does not carry them. An inbound
+stanza carrying an XEP-0203 `<delay stamp=…>` older than that age is dropped
+before pairing, decryption, attachment processing, or agent delivery, so
+server-redelivered offline messages and old room history cannot become new
+instructions merely because this bridge just received them. Set the value to
+`0` to allow delayed deliveries of any age. Future stamps are not old.
 
 The channel's `muc_history_max_stanzas` setting
-(`XMPP_MUC_HISTORY_MAX_STANZAS` in the configure helper) defaults to `0`.
+(`XMPP_MUC_HISTORY_MAX_STANZAS`, likewise `lunarwing.env` only) defaults to `0`.
 Configured-room joins and reconnect joins always include XEP-0045
 `<history maxstanzas=…>`, so the default requests no room history; a positive
 value requests at most that many stanzas. Both settings are forwarded in

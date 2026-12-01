@@ -2004,12 +2004,10 @@ write_tenant_bridge_env() {
   fi
 
   rm -f -- "$lunarwing_snapshot"
-  local bridge_snapshot stale_queue_secs stale_queue_pinned max_delayed_age muc_history
+  local bridge_snapshot stale_queue_secs stale_queue_pinned
   _snapshot_tenant_env "$name" "$path" bridge_snapshot
   stale_queue_secs="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
   stale_queue_pinned="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
-  max_delayed_age="$(_read_env_value "$bridge_snapshot" XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)"
-  muc_history="$(_read_env_value "$bridge_snapshot" XMPP_MUC_HISTORY_MAX_STANZAS)"
   rm -f -- "$bridge_snapshot"
   if [[ -n "$stale_queue_secs" && ! "$stale_queue_secs" =~ ^[0-9]+$ ]]; then
     warn_err "invalid XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'; using the default expiry"
@@ -2028,14 +2026,6 @@ write_tenant_bridge_env() {
   if [[ "$stale_queue_pinned" == 1 ]]; then
     stale_queue_pin_line=$'\nXMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1'
   fi
-  if [[ -n "$max_delayed_age" && ! "$max_delayed_age" =~ ^[0-9]+$ ]]; then
-    warn_err "invalid XMPP_MAX_DELAYED_MESSAGE_AGE_SECS for '$name'; using the default age limit"
-    max_delayed_age=3600
-  fi
-  if [[ -n "$muc_history" && ! "$muc_history" =~ ^[0-9]+$ ]]; then
-    warn_err "invalid XMPP_MUC_HISTORY_MAX_STANZAS for '$name'; requesting no room history"
-    muc_history=0
-  fi
 
   # WI#390: write as the tenant through the atomic writer — root never opens
   # xmpp-bridge.env inside the tenant-writable env dir (see proxy.env). The
@@ -2047,8 +2037,6 @@ XMPP_BRIDGE_BIND=127.0.0.1:${bridge_port}
 XMPP_BRIDGE_TOKEN=$bridge_token
 XMPP_BRIDGE_MAX_MESSAGES=256
 XMPP_BRIDGE_STALE_QUEUE_SECS=${stale_queue_secs:-3600}${stale_queue_pin_line}
-XMPP_MAX_DELAYED_MESSAGE_AGE_SECS=${max_delayed_age:-3600}
-XMPP_MUC_HISTORY_MAX_STANZAS=${muc_history:-0}
 RUST_LOG=xmpp_bridge=info,info
 
 XMPP_JID=$xmpp_jid
