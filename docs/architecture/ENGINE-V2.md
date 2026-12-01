@@ -2157,7 +2157,7 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#953, WI#954, WI#973)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#953, WI#954, WI#973, WI#989)
 
 The bridge reads the workspace prompt once during thread-manager initialization
 and supplies **two** variants: the direct-context composition via
@@ -2193,6 +2193,19 @@ becomes unavailable. Any non-shared scope on a shared thread is still removed
 and recomposed from the group preamble or generic persona, whether or not a
 group preamble is available. Direct threads retain their stored System message
 unchanged.
+
+Prompt compositions also record `system_prompt_sections`, the optional
+sections the retained message actually contains (room directive, mission-memory
+note, channel constraints, learned-rules overlay, platform block). The scope
+stamp answers only which identity variant composed the prompt; a room prompt
+composed between WI#973 and WI#953 is stamped `shared-group` with no
+`## Group Chat` section, and a scope-only repair pass would retain it forever
+with no silence token (WI#989). The repair pass therefore also requires the
+recorded section set to match this run's composition and, for a room turn, the
+retained prompt to actually carry the `## Group Chat` heading; an absent,
+malformed, or stale set fails closed and recomposes. The identity variant stays
+out of the section set so a group-backed prompt is still retained when the
+group preamble is later missing.
 
 For top-level room turns, the same host-stamped `shared_conversation` flag gates
 the engine-side `## Group Chat` directive in the CodeAct prompt. It tells the
