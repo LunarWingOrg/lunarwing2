@@ -2802,6 +2802,90 @@ mod tests {
         assert!(adapter.take_action_images(thread_id).await.is_empty());
     }
 
+    /// WI#1004: register the four owner-scope job/routine query tools on a
+    /// disposable test database, matching the daemon's registration set.
+    #[cfg(feature = "libsql")]
+    async fn job_query_adapter() -> (EffectBridgeAdapter, tempfile::TempDir) {
+        use crate::tools::builtin::{
+            JobEventsTool, JobStatusTool, ListJobsTool, RoutineHistoryTool,
+        };
+
+        let (store, db_guard) = crate::testing::test_db().await;
+        let manager = Arc::new(crate::context::ContextManager::new(1));
+        let adapter = make_adapter();
+        adapter
+            .tools
+            .register(Arc::new(ListJobsTool::new(Arc::clone(&manager))))
+            .await;
+        adapter
+            .tools
+            .register(Arc::new(JobStatusTool::new(Arc::clone(&manager))))
+            .await;
+        adapter
+            .tools
+            .register(Arc::new(JobEventsTool::new(Arc::clone(&store), manager)))
+            .await;
+        adapter
+            .tools
+            .register(Arc::new(RoutineHistoryTool::new(store)))
+            .await;
+        (adapter, db_guard)
+    }
+
+    /// WI#1004: the Engine V2 effect adapter refuses the owner's job and
+    /// routine query tools in a shared conversation before execution.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn job_and_routine_history_tools_are_refused_in_shared_conversations() {
+        let (adapter, _db_guard) = job_query_adapter().await;
+        let job_id = "00000000-0000-0000-0000-000000000000";
+        let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), Some("call_job"));
+        context.shared_conversation = true;
+
+        let probes = [
+            ("list_jobs", serde_json::json!({})),
+            ("job_status", serde_json::json!({ "job_id": job_id })),
+            ("job_events", serde_json::json!({ "job_id": job_id })),
+            (
+                "routine_history",
+                serde_json::json!({ "name": "no-such-routine" }),
+            ),
+        ];
+        for (name, parameters) in probes {
+            let result = adapter
+                .execute_action(name, parameters, &lease(), &context)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(EngineError::LeaseDenied { ref reason })
+                        if reason.contains("shared conversations")
+                ),
+                "{name} must be refused in a shared conversation, got: {result:?}"
+            );
+        }
+    }
+
+    /// WI#1004: a direct Engine V2 conversation keeps full access; the gate
+    /// only fires for shared conversations.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn direct_conversation_job_query_tools_keep_full_access() {
+        let (adapter, _db_guard) = job_query_adapter().await;
+        let context = exec_ctx(lunarwing_engine::ThreadId::new(), None);
+
+        let result = adapter
+            .execute_action("list_jobs", serde_json::json!({}), &lease(), &context)
+            .await
+            .expect("list_jobs executes in a direct conversation");
+        assert!(!result.is_error, "{:?}", result.output);
+        assert!(
+            result.output.get("returned").is_some(),
+            "list_jobs did not execute in a direct conversation: {:?}",
+            result.output
+        );
+    }
+
     #[cfg(feature = "libsql")]
     async fn execute_memory_probe(
         adapter: &EffectBridgeAdapter,
