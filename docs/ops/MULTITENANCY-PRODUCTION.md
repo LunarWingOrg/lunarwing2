@@ -1065,7 +1065,12 @@ sudo scripts/lunarwing-mt-admin.sh build-kimi-worker
   others) in an identity-mapped user namespace with `PrivateUsers=self`
   forced, and there host-root-owned files stat as `nobody:nobody`, so OpenSSH
   rejects `/etc/ssh/ssh_config.d/*` (WI#991). Tenants stay isolated by their
-  own UID; `/tmp` remains a shared sticky directory.
+  own UID, and because the daemon no longer gets a private tmpfs, mt-admin
+  gives each tenant a 0700 scratch directory (`<tenant_home>/lunarwing/tmp`)
+  and exports it as `TMPDIR` from `lunarwing.env`, so attachments, `http`
+  `save_to` downloads and builder output never land in the host-wide `/tmp`.
+  The directory is created on `add-tenant` and on the next `upgrade-tenant` /
+  re-render for existing tenants.
 
 ## Environment Variables
 

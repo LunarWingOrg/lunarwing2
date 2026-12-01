@@ -150,6 +150,10 @@ envval() {  # <key> — extract DECODED value from the last-written fixture env
 # Case 1: defaults (no flags) on first write
 out="$(run_writer fixture-tenant)"
 assert_eq "default LLM_MODEL" "$(envval LLM_MODEL)" "tensorzero::function_name::lunarwing"
+# WI#991 (ARH-2): the daemon renders without PrivateTmp=, so the env must point
+# TMPDIR at the tenant's own 0700 scratch directory.
+assert_eq "per-tenant TMPDIR" "$(envval TMPDIR)" "$MT_FIXTURE/tmp"
+assert_eq "tenant TMPDIR is private" "$(stat -c %a "$MT_FIXTURE/tmp")" "700"
 assert_eq "default GATEWAY_HOST" "$(envval GATEWAY_HOST)" "127.0.0.1"
 assert_eq "default MASCOT_ENABLED" "$(envval MASCOT_ENABLED)" "false"
 # WI#205: the sandbox must be told which tenant directories hold credentials.
