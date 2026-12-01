@@ -8,15 +8,18 @@
 //! # Socket placement (!1044 review finding 1)
 //!
 //! The socket path must be resolvable by **both** the daemon process and the
-//! container runtime's mount namespace. The daemon may run under a systemd
-//! unit with `PrivateTmp=true`, and on multi-tenant hosts the workload
-//! spawner runs the container CLI from a manager-forked transient service in
-//! a *different* mount namespace. A socket created under the daemon's private
-//! `/tmp` would then be invisible at `podman/docker create` time ("statfs
-//! ...: no such file or directory"). `$XDG_RUNTIME_DIR` (`/run/user/<uid>`)
-//! is shared per-user and never private-tmp'd, so it is the preferred parent.
-//! The process temp dir remains the fallback for contexts where the runtime
-//! dir does not exist or is not ours.
+//! container runtime's mount namespace. A daemon installed by
+//! `lunarwing service install` may run under a systemd unit with
+//! `PrivateTmp=true`, and on multi-tenant hosts the workload spawner runs the
+//! container CLI from a manager-forked transient service in a *different*
+//! mount namespace. A socket created under a private `/tmp` would then be
+//! invisible at `podman/docker create` time ("statfs ...: no such file or
+//! directory"). `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) is shared per-user and
+//! never private-tmp'd, so it is the preferred parent. The process temp dir
+//! remains the fallback for contexts where the runtime dir does not exist or
+//! is not ours — note that on a managed multi-tenant host that fallback is
+//! the tenant's own `TMPDIR`, which a workload transient service does not
+//! inherit.
 //!
 //! # SELinux (WI#641)
 //!
@@ -582,9 +585,10 @@ fn mode_of(path: &Path) -> u32 {
 /// never private-tmp'd) when it exists and belongs to our euid. `/run/user/<uid>`
 /// is shared across the user manager's mount namespaces — daemon,
 /// transient-service workloads, and rootless podman state — so relay sockets
-/// remain resolvable even when the daemon runs with `PrivateTmp=true` and the
-/// container CLI runs in a different mount namespace (manager-forked transient
-/// services). Falls back to the process temp dir otherwise.
+/// remain resolvable even when the daemon runs with `PrivateTmp=true` (the
+/// single-node install path) and the container CLI runs in a different mount
+/// namespace (manager-forked transient services). Falls back to the process
+/// temp dir otherwise.
 #[cfg(target_os = "linux")]
 pub(crate) fn relay_parent_dir() -> std::io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
