@@ -2330,6 +2330,12 @@ impl Tool for ListJobsTool {
         "list_jobs"
     }
 
+    /// WI#1004: job titles quote owner DM content, so a room turn must not
+    /// enumerate the owner's jobs.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List up to 100 recent jobs or filter by status. Shows job IDs, titles, and current \
          status. Cron-mission tick jobs are hidden by default so ordinary jobs stay \
@@ -2563,6 +2569,12 @@ impl JobStatusTool {
 impl Tool for JobStatusTool {
     fn name(&self) -> &str {
         "job_status"
+    }
+
+    /// WI#1004: returns owner job metadata, `partial_output`,
+    /// `fallback_deliverable` and `failure_reason`; direct conversations only.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -2981,6 +2993,12 @@ impl JobEventsTool {
 impl Tool for JobEventsTool {
     fn name(&self) -> &str {
         "job_events"
+    }
+
+    /// WI#1004: event `data` carries the worker's `tool_result` output text
+    /// verbatim, so a room turn must not read a job transcript.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
