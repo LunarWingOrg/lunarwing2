@@ -4,27 +4,34 @@
 
 **Release Date:** Pending maintainer decision — set at the release tag
 
-*Draft status: first draft, 2026-12-01, checked against `5f94ddb14`.*
+*Draft status: third draft, 2026-12-01, checked against `6681a9f04`.*
 
 ## Highlights
 
-- **A room turn no longer carries the owner's private context, and it can stay
-  silent (WI#933, WI#939, WI#940, WI#941, WI#951, WI#953, WI#954, WI#955,
-  WI#960, WI#973, WI#975, WI#978, WI#990).** Every shared conversation — an
-  XMPP groupchat, a WeeChat channel buffer, a `chat_type`-stamped channel — now
-  gets a group prompt that omits `MEMORY.md`, the last two daily logs, the
-  generated profile (delimited `profile-sync` sections, the legacy
-  auto-generated document, and an unwrapped `# User Profile` summary),
-  `BOOTSTRAP.md` and `TOOLS.md`. The group prompt carries a `## Group Chat`
-  directive and the `NO_REPLY` silence token; the engine now holds a room
-  turn's response deltas while they could still be that token, so a channel
-  that renders deltas never prints `NO_REPLY` before the turn is parsed
-  (WI#990). The four memory tools (`memory_search`, `memory_write`,
-  `memory_read`, `memory_tree`) are private-only, so a shared thread is not
-  offered them at all (WI#975). `WeeChat` stamps `chat_type` on every message,
-  which is what makes its buffers count as rooms (WI#933). An unstamped message
-  on a custom `*-relay` channel is treated as private and logs one warning per
-  channel.
+- **A room turn gets a group prompt with the owner's private documents left
+  out, and it can stay silent (WI#933, WI#939, WI#940, WI#941, WI#951,
+  WI#953, WI#954, WI#955, WI#960, WI#973, WI#975, WI#978, WI#990).** Every
+  shared conversation — an XMPP groupchat, a WeeChat channel buffer, a
+  `chat_type`-stamped channel — now gets a group prompt that omits `MEMORY.md`,
+  the last two daily logs, the generated profile (delimited `profile-sync`
+  sections, the legacy auto-generated document, and an unwrapped
+  `# User Profile` summary), `BOOTSTRAP.md` and `TOOLS.md`. `AGENTS.md`,
+  `SOUL.md`, `IDENTITY.md` and hand-written `USER.md` sections still load, as
+  they did before. The group prompt carries a `## Group Chat` directive and the
+  `NO_REPLY` silence token; the engine now holds a room turn's response deltas
+  while they could still be that token, so a channel that renders deltas never
+  prints `NO_REPLY` before the turn is parsed (WI#990). The four memory tools
+  (`memory_search`, `memory_write`, `memory_read`, `memory_tree`) stay in a
+  room's tool list and are refused when called (WI#975); the same contract now
+  covers `attachment_store` (WI#1000) and all seven `knowledge_*` tools
+  (WI#1001), so a room turn can neither read the owner's cross-channel DM
+  attachments and private study notes nor write a note into the private scope.
+  A retained room prompt is now rebuilt when its composed sections do not match
+  this run's, so a room created before the group directive existed regains the
+  directive and the silence token (WI#989). `WeeChat` stamps `chat_type` on
+  every message, which is what makes its buffers count as rooms (WI#933). An
+  unstamped message on a custom `*-relay` channel is treated as private, logs
+  one warning per channel, and disables the room gates (WI#961).
 - **LunarWing can see and operate an existing Wayland desktop (WI#948,
   WI#950, WI#966, WI#967, WI#968).** `projects/computer-use/` is a stdio MCP
   server that screenshots one monitor at a time and drives pointer, clicks,
