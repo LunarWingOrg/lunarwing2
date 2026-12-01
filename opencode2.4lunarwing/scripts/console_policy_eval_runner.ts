@@ -85,11 +85,11 @@ const SKILL_SLUG = "wi665-console-eval";
 // WI#996: the composed-instruction marker. The plugin turns a Console
 // instruction into an InstructionDiscovery.File whose path is
 // `OpenCode Console instruction <id>` (packages/core/src/plugin/provider/
-// opencode.ts:367-373, :516 at the v2.4.3 pin), so the discovery renderer
+// opencode.ts:364-380, :513 at the v2.4.3 pin), so the discovery renderer
 // emits both the path and the content. The session commits an
 // `session.instructions.updated` notice with that text
 // (packages/core/src/session/instruction-state.ts:38-66,
-// packages/core/src/session/message-updater.ts:156-168), readable at
+// packages/core/src/session/message-updater.ts:154-166), readable at
 // GET /api/session/:sessionID/context.
 const INSTRUCTION_MARKER = `OpenCode Console instruction ${INSTRUCTION.id}`;
 const INSTRUCTION_CONTENT = INSTRUCTION.content;
@@ -263,7 +263,7 @@ async function evaluate(): Promise<Reported> {
   // /api/skill lists no Console skill even after credential.activate).
   // POST /api/location/reload rebuilds every Location, so the plugin loads
   // the connection and registers its instruction and skill transforms
-  // (packages/core/src/plugin/provider/opencode.ts:516-520).
+  // (packages/core/src/plugin/provider/opencode.ts:513-520).
   const skillsOf = async (): Promise<string[]> => {
     const payload = (await get(`/api/skill?location[directory]=${location}`)) as {
       data?: { id?: string; path?: string }[];
@@ -300,7 +300,7 @@ async function evaluate(): Promise<Reported> {
   };
   // Baseline first: the step's InstructionState.prepare commits the session's
   // instruction values before inference (packages/core/src/session/runner/
-  // llm.ts:230-236), so the Console instruction appears later as a delta.
+  // llm.ts:229-236), so the Console instruction appears later as a delta.
   // The unreachable lane model only retries, so interrupt the turn.
   await prompt(INSTRUCTION_BASELINE_PROMPT);
   await waitFor(async () => {

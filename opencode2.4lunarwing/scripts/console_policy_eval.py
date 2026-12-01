@@ -41,14 +41,14 @@ Instructions and skills share one gate upstream
 through `/api/skill`, and the Console instruction through the session's
 composed instructions (WI#996). A Console instruction becomes an
 `InstructionDiscovery.File` (`packages/core/src/plugin/provider/opencode.ts:
-367-373` at the v2.4.3 pin) and reaches the session as an
+364-380` at the v2.4.3 pin) and reaches the session as an
 `session.instructions.updated` notice (`packages/core/src/session/
-message-updater.ts:156-168`), readable at
+message-updater.ts:154-166`), readable at
 `GET /api/session/:sessionID/context`.
 
 The library is per-Location plugin state at this pin, not config: the plugin
-adds the instruction files at `:516` and the skills at `:517-520`, and the
-config document's allow-list (`packages/core/src/config/integration.ts:31-34`)
+adds the instruction files at `:513` and the skills at `:514-517`, and the
+config document's allow-list (`packages/core/src/config/integration.ts:32-38`)
 carries only providers, mcp, policies and websearch. The Location the harness
 reads boots before the credential exists, so the runner reloads the
 Locations (`POST /api/location/reload`) before it reads either half.
