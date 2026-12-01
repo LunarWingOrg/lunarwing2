@@ -870,6 +870,23 @@ impl EffectBridgeAdapter {
             });
         }
 
+        // WI#1004: the mission read verbs dispatch before the registry-tool
+        // gate stack, so they carry their own shared-conversation arm.
+        // `mission_history` renders each run's `result_summary` — arbitrary
+        // agent output from another turn — which is the same owner-scope
+        // content v1's `routine_history` refuses in a room. `routine_history`
+        // redirects here (WI#269), so without this arm the redirect would be
+        // the bypass. `mission_list` stays metadata-only, and its
+        // shared-conversation decision belongs with v1's `routine_list`.
+        if context.shared_conversation && action_name == "mission_history" {
+            return Some(EngineError::LeaseDenied {
+                reason: format!(
+                    "Tool '{action_name}' cannot run in shared conversations. Ask the user to \
+                     message me directly to use this tool."
+                ),
+            });
+        }
+
         // WI#356 (run-107 GM-1, run-111 HB-1): a Mission thread's
         // `mission_update` may steer (goal, current_focus,
         // success_criteria, retry policy) but must not reshape the
@@ -2832,8 +2849,10 @@ mod tests {
         (adapter, db_guard)
     }
 
-    /// WI#1004: the Engine V2 effect adapter refuses the owner's job and
-    /// routine query tools in a shared conversation before execution.
+    /// WI#1004: the Engine V2 effect adapter refuses the owner's job query
+    /// tools in a shared conversation before execution. `routine_history` is
+    /// v1-only in Engine V2 and is refused by the redirect that names
+    /// `mission_history`, so the redirect target carries the same gate.
     #[cfg(feature = "libsql")]
     #[tokio::test]
     async fn job_and_routine_history_tools_are_refused_in_shared_conversations() {
@@ -2846,10 +2865,6 @@ mod tests {
             ("list_jobs", serde_json::json!({})),
             ("job_status", serde_json::json!({ "job_id": job_id })),
             ("job_events", serde_json::json!({ "job_id": job_id })),
-            (
-                "routine_history",
-                serde_json::json!({ "name": "no-such-routine" }),
-            ),
         ];
         for (name, parameters) in probes {
             let result = adapter
@@ -2864,6 +2879,75 @@ mod tests {
                 "{name} must be refused in a shared conversation, got: {result:?}"
             );
         }
+
+        // `routine_history` never reaches the shared gate in Engine V2: the
+        // v1-only redirect refuses it first. Either refusal is pre-execution.
+        let result = adapter
+            .execute_action(
+                "routine_history",
+                serde_json::json!({ "name": "no-such-routine" }),
+                &lease(),
+                &context,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Effect { ref reason })
+                    if reason.contains("not available in engine v2")
+            ),
+            "routine_history must be refused in a v2 shared conversation, got: {result:?}"
+        );
+    }
+
+    /// WI#1004: `routine_history` redirects to `mission_history` in Engine V2,
+    /// and `mission_history` renders each run's `result_summary`. The mission
+    /// read verbs dispatch before the registry gate stack, so their own
+    /// shared-conversation arm is what keeps that content out of a room.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn mission_history_is_refused_in_shared_conversations() {
+        let (adapter, mgr, _store) = adapter_with_mission_manager_parts();
+        adapter.set_mission_manager(mgr).await;
+
+        let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), Some("call_mission"));
+        context.shared_conversation = true;
+        let result = adapter
+            .execute_action(
+                "mission_history",
+                serde_json::json!({ "name": "self-improvement" }),
+                &lease(),
+                &context,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::LeaseDenied { ref reason })
+                    if reason.contains("shared conversations")
+            ),
+            "mission_history must be refused in a shared conversation, got: {result:?}"
+        );
+
+        // A direct conversation is not refused by the shared arm; the lookup
+        // then fails on its own because no mission has that name.
+        context.shared_conversation = false;
+        let result = adapter
+            .execute_action(
+                "mission_history",
+                serde_json::json!({ "name": "self-improvement" }),
+                &lease(),
+                &context,
+            )
+            .await;
+        assert!(
+            !matches!(
+                result,
+                Err(EngineError::LeaseDenied { ref reason })
+                    if reason.contains("shared conversations")
+            ),
+            "mission_history must keep full access in a direct conversation, got: {result:?}"
+        );
     }
 
     /// WI#1004: a direct Engine V2 conversation keeps full access; the gate
