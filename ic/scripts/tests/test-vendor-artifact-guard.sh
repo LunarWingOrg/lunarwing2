@@ -8,6 +8,8 @@ set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$TEST_DIR/.."
+# shellcheck source=tests/lib/harness-state.sh
+source "$TEST_DIR/lib/harness-state.sh"
 GUARD="$SCRIPTS_DIR/vendor-artifact-guard.sh"
 ADMIN_SCRIPT="$SCRIPTS_DIR/lunarwing-mt-admin.sh"
 WASM_SCRIPT="$SCRIPTS_DIR/build-wasm-extensions.sh"
@@ -15,6 +17,7 @@ STATE_HEADER="# lunarwing vendor-artifact-guard state v1"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
+harness_isolate_mt_state "$fixture"
 failures=0
 
 pass() { printf 'PASS: %s\n' "$1"; }

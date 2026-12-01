@@ -4,6 +4,8 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MT_ADMIN="$SCRIPT_DIR/../lunarwing-mt-admin.sh"
+# shellcheck source=tests/lib/harness-state.sh
+source "$SCRIPT_DIR/lib/harness-state.sh"
 # shellcheck source=../lunarwing-mt-admin.sh
 source "$MT_ADMIN"
 ensure_container_runtime() { :; }
@@ -142,6 +144,7 @@ smoke_should_fail=false
 # WI#539: tenant revisions select the image, but only operator-archived bytes build.
 fixture_dir="$(mktemp -d)"
 trap 'rm -rf "$fixture_dir"' EXIT
+harness_isolate_mt_state "$fixture_dir"
 git_fixture() { git -C "$1" -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "${@:2}"; }
 reviewed_root="$LUNARWING_ROOT"
 make_worker_checkout() {

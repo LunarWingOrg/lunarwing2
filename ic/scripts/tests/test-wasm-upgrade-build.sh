@@ -4,9 +4,12 @@ set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADMIN_SCRIPT="$TEST_DIR/../lunarwing-mt-admin.sh"
 BUILD_SCRIPT="$TEST_DIR/../build-wasm-extensions.sh"
+# shellcheck source=tests/lib/harness-state.sh
+source "$TEST_DIR/lib/harness-state.sh"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
+harness_isolate_mt_state "$fixture"
 failures=0
 
 pass() { printf 'PASS: %s\n' "$1"; }

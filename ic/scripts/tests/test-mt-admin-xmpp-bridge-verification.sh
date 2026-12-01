@@ -4,11 +4,29 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tests/lib/harness-state.sh
+source "$SCRIPT_DIR/lib/harness-state.sh"
 # shellcheck source=../lunarwing-mt-admin.sh
 source "$SCRIPT_DIR/../lunarwing-mt-admin.sh"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
+# Isolate the root-owned bridge build record before any check reads it: a
+# previous harness in the same CI job must not seed this one (MR !2941 review
+# ARZ-6).
+harness_isolate_mt_state "$fixture"
+# WI#970 (MR !2941 review ARZ-6): this harness runs as root in CI. Prove the
+# configured record lands in the fixture and snapshot the real host directory
+# so the run can be shown to leave it untouched.
+production_record_dir="${XMPP_BRIDGE_BUILD_DIR:-/var/lib/lunarwing/xmpp-bridge-builds}"
+production_before="$(command ls -A -- "$production_record_dir" 2>/dev/null || true)"
+# shellcheck disable=SC2218  # exercise the real helper, not a fixture stub
+isolated_record="$(tenant_xmpp_bridge_build_file fixture)"
+if [[ "$isolated_record" == "$fixture/xmpp-bridge-builds/fixture-xmpp-bridge-build" ]]; then
+  pass 'the bridge build record resolves inside the harness fixture'
+else
+  fail "bridge build record resolved to '$isolated_record', not the fixture"
+fi
 failures=0
 pass() { printf 'PASS: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*"; failures=$((failures + 1)); }
@@ -129,6 +147,12 @@ if grep -qx "commit=$expected_short" "$record_file" && grep -qx 'identity=yes' "
   pass 'build_tenant records the commit and identity support it just built'
 else
   fail "bridge build record is $(cat "$record_file" 2>/dev/null | paste -sd' ' -)"
+fi
+production_after="$(command ls -A -- "$production_record_dir" 2>/dev/null || true)"
+if [[ "$production_after" == "$production_before" ]]; then
+  pass 'a harness run leaves the production bridge build record directory untouched'
+else
+  fail "harness wrote the production record directory: before=[$production_before] after=[$production_after]"
 fi
 printf 'commit=abc12345\nidentity=yes\n' >"$record_file"
 # shellcheck disable=SC2218
