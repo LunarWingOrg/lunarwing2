@@ -1,11 +1,11 @@
-# v2.4.2 resolves to this reviewed commit. Both must move together.
+# v2.4.3 resolves to this reviewed commit. Both must move together.
 # OpenCode 2 is beta in practice (upstream's own migration doc: "server and
 # plugin APIs may continue to change"). This lane is deliberately SEPARATE
 # from the proven v1 worker (opencode4lunarwing, pinned v1.19.6) so tenants
 # opt into v2 explicitly — see docs/plans/history/OPENCODE2_EXTERNAL_WORKER_PLAN.md.
 # Re-bump only after re-verifying the bridge against the v2 server API.
-ARG OPENCODE_VERSION=v2.4.2
-ARG OPENCODE_REF=fc31a485317970bcf6be7b431a9830aaef875731
+ARG OPENCODE_VERSION=v2.4.3
+ARG OPENCODE_REF=4e517ca4987fd57daffef1b47dd16c31c165b114
 ARG DEBIAN_SNAPSHOT=20261105T082236Z
 ARG SOURCE_REVISION=unknown
 
@@ -87,7 +87,7 @@ RUN python3 /build/prepare_reproducible_build.py script/build.ts
 # moves/renames the module or extends its
 # export surface the build fails instead of silently shipping the tunnel.
 # The same script also trips the WI#947 flag and MCP-event anchors: it compares
-# the parsed v2.4.2 registry and three flag-file digests, requires the removed
+# the parsed v2.4.3 registry and three flag-file digests, requires the removed
 # aliases to stay absent and the two-statement Console watch gate to survive,
 # and rewrites the sole event-enabled MCP connection to events=false. Any drift
 # fails before the tunnel stub is written (checklist item 7 has the re-read).
@@ -359,9 +359,9 @@ RUN set -eu; \
 
 # WI#665: managed Console-policy. opencode loads /etc/opencode as MANAGED
 # settings, above every project, global and explicit config document
-# (packages/core/src/config/discovery.ts:27-32, :63-67 at the v2.4.2 pin), and
+# (packages/core/src/config/discovery.ts:28-32, :74-79 at the v2.4.3 pin), and
 # splits a managed document's `policies` off to load first so they keep final
-# authority (packages/core/src/config.ts:320-343). The `integration.use` deny
+# authority (packages/core/src/config.ts:327-351). The `integration.use` deny
 # therefore holds when the real binary is started without the wrapper, from a
 # workspace config, or with a saved Console login. Managed settings also load
 # after every project document, so the file's only ordinary setting is the

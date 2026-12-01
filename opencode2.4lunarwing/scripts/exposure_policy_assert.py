@@ -14,7 +14,7 @@ Assertions (opencode2 lane):
   2. config/opencode2.json pins "update": "disable".
   3. config/opencode2.json carries the shell deny rules for the
      self-exposure subcommands (control 2, config layer), and sets neither
-     experimental.all_flags nor any pinned-off v2.4.2 registry flag. Every
+     experimental.all_flags nor any pinned-off v2.4.3 registry flag. Every
      negative in the wrapper pin must name a reviewed registry key (WI#947):
      a removed flag fails instead of passing as a silent no-op.
   4. entrypoint.sh starts the server with a password and a loopback default
@@ -26,7 +26,7 @@ Assertions (opencode2 lane):
      service/pair subcommands, the --service flag, every --hostname
      occurrence, and `auth login` with an http(s) target (the well-known
      remote-config registration, WI#750) (control 2, wrapper layer). It also forces
-     the reviewed six-negative OPENCODE_FLAGS pin right before it execs the real
+     the reviewed eight-negative OPENCODE_FLAGS pin right before it execs the real
      binary (WI#609, !2398 AAV-1; WI#785 AGN-2; WI#947): those two statements
      must be the last two code lines, and no other code line may launch the
      binary or touch the variable.
@@ -91,10 +91,12 @@ OPENTUNNEL_MARKERS = (b"opentunnel.xyz", b"@opentunnel/client", b"@opentunnel/pr
 # sync with sessionPermissions() in scripts/opencode_task_executor.ts.
 REQUIRED_SHELL_DENIES = tuple(f"*opencode {sub} *" for sub in ("service", "pair", "serve"))
 
-# WI#947: the complete v2.4.2 registry. compile_out_remote_tunnel.py parses
+# WI#947/WI#984: the complete v2.4.3 registry. compile_out_remote_tunnel.py parses
 # the real registry and its test asserts that both copies stay identical.
 REVIEWED_FLAGS = (
     "artifacts",
+    "browser_stream_tunnel",
+    "codemode_agents",
     "compaction_jobs",
     "console_watches",
     "full_codemode",
@@ -110,10 +112,11 @@ REVIEWED_FLAGS = (
     "todo",
 )
 # Explicit negatives outrank every workspace config document. Keep the two
-# existing Console surfaces off and close the four new instruction/machine/
-# persistence paths that experimental.all_flags could otherwise open.
+# existing Console surfaces off, close the four instruction/machine/
+# persistence paths that experimental.all_flags could otherwise open, and pin
+# off the v2.4.3 browser-stream relay and Code Mode agent fan-out.
 # mcp_events and automations are deliberately absent: neither is a registry
-# key at v2.4.2; their controls are the compile-out and managed setting.
+# key at v2.4.3; their controls are the compile-out and managed setting.
 PINNED_OFF_FLAGS = (
     "console_watches",
     "artifacts",
@@ -121,6 +124,8 @@ PINNED_OFF_FLAGS = (
     "machines",
     "home_memory",
     "project_overlay",
+    "browser_stream_tunnel",
+    "codemode_agents",
 )
 FORBIDDEN_EXPERIMENTAL_FLAGS = ("all_flags", *PINNED_OFF_FLAGS)
 WRAPPER_FLAG_PIN = 'export OPENCODE_FLAGS="' + ",".join("-" + flag for flag in PINNED_OFF_FLAGS) + '"'
@@ -129,7 +134,7 @@ REAL_BINARY_PATH = "/usr/local/lib/opencode2/opencode"
 # SHA-256 over the wrapper's code lines (comments and blank lines stripped),
 # so ANY code edit — including one the shape checks below do not name — needs
 # a review of this checker in the same commit (WI#609 ABH-2).
-WRAPPER_CODE_DIGEST = "9f0032a9687407aedde77674f366e5c711fe15207af20cb8aaf97f6e4e76a71e"
+WRAPPER_CODE_DIGEST = "c24fba5f17053746413f72adafc364971d22f26a27e99f0062c7954e97e2b69a"
 # Shell features that can make the wrapper's tail unreachable or change what
 # its last two lines mean. The wrapper needs none of them. Dot-sourcing is
 # refused wherever it appears, not only at a line start.
@@ -376,9 +381,9 @@ def check(message: str) -> None:
 
 
 def check_flag_registry() -> None:
-    """Reject a wrapper negative that v2.4.2 would silently ignore."""
+    """Reject a wrapper negative that v2.4.3 would silently ignore."""
     if len(set(REVIEWED_FLAGS)) != len(REVIEWED_FLAGS):
-        fail("the reviewed v2.4.2 flag registry contains a duplicate key")
+        fail("the reviewed v2.4.3 flag registry contains a duplicate key")
         return
     unknown = sorted(set(PINNED_OFF_FLAGS) - set(REVIEWED_FLAGS))
     if unknown:
@@ -386,7 +391,7 @@ def check_flag_registry() -> None:
              "upstream ignores unknown OPENCODE_FLAGS entries; re-read the registry "
              "and replace the control before bumping (WI#947)")
         return
-    check(f"wrapper pin names only reviewed v2.4.2 registry keys: {list(PINNED_OFF_FLAGS)}")
+    check(f"wrapper pin names only reviewed v2.4.3 registry keys: {list(PINNED_OFF_FLAGS)}")
 
 
 def check_config(lane: pathlib.Path, config_name: str, is_v2: bool) -> None:
@@ -626,7 +631,7 @@ def check_wrapper(lane: pathlib.Path) -> None:
         problems.append("the line before the pin ends in a shell operator that continues into it")
     if problems:
         fail(f"{wrapper} must end with exactly {WRAPPER_FLAG_PIN!r} then {WRAPPER_EXEC!r} and "
-             f"launch the real binary nowhere else: {problems} — all six pinned flags "
+             f"launch the real binary nowhere else: {problems} — all eight pinned flags "
              "stay off (WI#609 AAV-1, WI#785 AGN-2, WI#947)")
         return
     digest = hashlib.sha256("\n".join(code).encode()).hexdigest()

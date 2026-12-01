@@ -27,6 +27,7 @@ ASSERT = LANE_ROOT / "scripts" / "exposure_policy_assert.py"
 WRAPPER = LANE_ROOT / "scripts" / "opencode-exposure-guard.sh"
 _PINNED_OFF_FLAGS = (
     "console_watches", "artifacts", "mcp_skills", "machines", "home_memory", "project_overlay",
+    "browser_stream_tunnel", "codemode_agents",
 )
 # WI#785 AGN-2: the wrapper pins every flag named here off, so the fixtures
 # below move with the checker's own tuple instead of a copied literal.
@@ -597,6 +598,8 @@ class ExposurePolicyAssertTests(unittest.TestCase):
             {"machines": True},
             {"home_memory": True},
             {"project_overlay": True},
+            {"browser_stream_tunnel": True},
+            {"codemode_agents": True},
         ):
             with self.subTest(experimental=experimental):
                 config_path.write_text(json.dumps({**base, "experimental": experimental}))
@@ -968,8 +971,8 @@ class ExposureGuardWrapperTests(unittest.TestCase):
 
     def test_console_watches_flag_is_forced_off_for_the_real_binary(self) -> None:
         # WI#609 AAV-1, WI#785 AGN-2, WI#947: whatever OPENCODE_FLAGS the
-        # caller holds, the real binary starts with exactly the six-negative
-        # v2.4.2 registry pin and its argv intact.
+        # caller holds, the real binary starts with exactly the eight-negative
+        # v2.4.3 registry pin and its argv intact.
         # The fake binary is executed, and /tmp is noexec on some dev hosts,
         # so it lives on the repo tree like the other executable fixtures.
         with tempfile.TemporaryDirectory(dir=LANE_ROOT) as temporary:
@@ -982,7 +985,9 @@ class ExposureGuardWrapperTests(unittest.TestCase):
             )
             fake.chmod(0o755)
             for inherited in (None, "", "all", "console_watches", "schedules,console_watches",
-                              "-console_watches,console_watches", "-schedules,-artifacts"):
+                              "-console_watches,console_watches", "-schedules,-artifacts",
+                              "all,browser_stream_tunnel,codemode_agents",
+                              "browser_stream_tunnel,codemode_agents"):
                 # Every start mode of entrypoint.sh (serve, run, acp), a
                 # leading global flag, and a server-backed command.
                 for form in (
