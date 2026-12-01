@@ -9,3 +9,4 @@
 * MCafe 4SIGM ORDA
 * CUA Standard
 * CU WASM tool
+* catch up on mobile/desktop development
