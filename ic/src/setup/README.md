@@ -333,6 +333,13 @@ instructions from `BOOTSTRAP.md` into direct/main system prompts on first run;
 group and room prompts never receive the ritual. Once the agent writes a profile
 via `memory_write` and deletes `BOOTSTRAP.md`, the block stops injecting.
 
+Writing `context/profile.json` also refreshes USER.md: the generated summary
+lands inside the delimited `profile-sync` section, which group prompts strip.
+Routine prompts (for example `PROFILE_EVOLUTION_ROUTINE_PROMPT`) must not write
+USER.md free-form summaries outside that section — the group-prompt filter only
+recognizes delimited sections and the known whole-file generated formats
+(WI#978).
+
 ---
 
 ### Step 1: Database Connection
