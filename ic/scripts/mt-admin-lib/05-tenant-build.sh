@@ -999,8 +999,12 @@ tenant_xmpp_bridge_build_file() {
     printf '%s' "$LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE"
     return 0
   fi
+  # Read the directory override live rather than through the global mt-admin
+  # computed at source time: harnesses export it after sourcing mt-admin, and a
+  # root harness run must never write the real host record directory (MR !2941
+  # review ARZ-6).
   printf '%s/%s-xmpp-bridge-build' \
-    "${XMPP_BRIDGE_BUILD_DIR:-/var/lib/lunarwing/xmpp-bridge-builds}" "$1"
+    "${LUNARWING_MT_XMPP_BRIDGE_BUILD_DIR:-${XMPP_BRIDGE_BUILD_DIR:-/var/lib/lunarwing/xmpp-bridge-builds}}" "$1"
 }
 
 # WI#970: the commit string a bridge build from the tenant checkout embeds.
