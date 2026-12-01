@@ -1465,7 +1465,15 @@ Enforced controls (opencode2 lane unless noted):
    Docker/Podman missing-object/container diagnostic naming that exact
    container; account/runtime-directory errors are findings. Warning lines
    before a valid state line are tolerated, and a failed PortBindings inspect
-   is also a finding. Re-run against the `scootaloo` tenant on
+   is also a finding. Since WI#994 it also prints each **published host
+   mapping** and positively confirms the bind: a published WSS port with no
+   TCP listener in the container is reported as
+   `MISSING: published port <n> has no TCP listener in the container`, and a
+   published port bound to the container's loopback only (unreachable through
+   the host forwarder, which dials the container address) as
+   `UNREACHABLE: ...`. Before that, "clean" meant only "no unexpected
+   listeners", so a lane that never bound its published port audited clean.
+   Re-run against the `scootaloo` tenant on
    2026-10-13 (rootless podman, after the run-79 EI-6 hardening):
    **clean** — all four lanes showed exactly the expected bridge-WS + 8443
    binds, all mappings host-loopback only.
@@ -4160,6 +4168,18 @@ per dead endpoint; when the worker is still usable through another endpoint
 the line is `WARN ... endpoint <host>:<port> is unreachable (worker reachable
 via another endpoint)`. A healthy fleet logs one summary line,
 `INFO External worker liveness probe: all N worker(s) reachable`.
+
+The start-time readiness pass in mt-admin (`check_tenant_worker_readiness`,
+run at start/upgrade and as `worker-readiness`) uses the **same 120-second
+window** (WI#994): it polls until every enabled lane's published loopback port
+accepts and holds a connection, and an explicit
+`LUNARWING_MT_WORKER_READY_WAIT_SECS=0` restores the old single immediate
+probe. A healthy lane answers on the first dial, so the window only costs time
+on a lane that is genuinely slow or dead. To answer "is this the right port
+and does anything inside bind it" from the host, after that window:
+`worker-listeners <tenant>` (published mapping + in-netns binds, with
+`MISSING`/`UNREACHABLE` findings) and `status <tenant>` (per-lane
+`listening` / `dead (...)` verdict).
 
 The probe never sends job content, never logs the bearer token, never fails
 boot, never disables a worker, and never changes dispatch: a dead configured
