@@ -308,6 +308,16 @@ room turn runs under the owner's `user_id`, so without the gate a
 guest-steered turn reads "another user's job" that is in fact the owner's.
 Direct conversations keep the complete job and routine query surface.
 
+The gate is a census, not a hand-kept list: `src/tools/gate_census.rs`
+registers the dependency-free tool families plus the job and routine tools,
+classifies every registered tool as gated (private only), approval-gated, or
+ungated, and fails when an ungated tool has no entry in its
+`SHARED_CONVERSATION_ALLOWLIST`. Each entry either justifies why a room may
+use the tool or names the work item that still owns its gate, so a newly
+registered tool cannot inherit the permissive defaults unnoticed. The test
+also carries the negative controls (`memory_read` must classify as gated,
+`shell` as approval-gated) and fails on a stale allowlist entry.
+
 ### MCP servers that act on the user's desktop
 
 `lunarwing mcp add` takes two operator safety flags (persisted in
