@@ -4146,7 +4146,10 @@ therefore waits a **30-second grace**, reports an unreachable worker as:
 WARN External worker '<name>' not yet reachable at <host>:<port> (still starting?): <reason>
 ```
 
-and confirms **30 seconds later**; a worker still dead then is promoted to:
+and confirms once the worker's own **120-second startup budget** has elapsed
+(the worker Quadlets carry `TimeoutStartSec=120`, and the split launchers
+wait up to 120s for the task runner socket before exec'ing the bridge); a
+worker still dead then is promoted to:
 
 ```
 ERROR External worker '<name>' unreachable at <host>:<port>: <reason>

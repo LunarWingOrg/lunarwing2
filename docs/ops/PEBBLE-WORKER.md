@@ -303,6 +303,13 @@ The bridge unit is `Requires=` the task unit and restarts on failure
 runner that cannot bind its socket burns the burst in about ten minutes and
 leaves the lane failed.
 
+The daemon's boot liveness window covers that same budget (WI#994): it logs
+`WARN ... (still starting?)` 30s after boot and only promotes the lane to
+`ERROR` once the 120s startup budget has elapsed, so a lane that binds late
+is not reported as dead while its units are still starting. A lane that is
+still unreachable after that is a startup defect; read the task container's
+log before the bridge's (the bridge log only shows its wait).
+
 **The volume survives `podman rm`/recreate**, so anything wrong at that path
 outlives the container. Both halves therefore clear a stale runner socket
 before they start (WI#994): the `split-task` entrypoint removes it, and the
