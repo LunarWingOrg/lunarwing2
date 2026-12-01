@@ -94,7 +94,7 @@
   treated any channel name ending in `-relay` as a room is gone. The WeeChat
   guest now stamps `chat_type: "group"` on a channel buffer and
   `chat_type: "private"` on a direct message, so its room gates — the
-  shared-conversation approval, the private-only tool list and the tool-image
+  shared-conversation approval, the private-only tool gate and the tool-image
   gate — fire where they were meant to. A custom `*-relay` channel that
   leaves its messages unstamped is treated as private, which *disables* those
   gates; stamp `chat_type: "group"` on room messages and `chat_type:
