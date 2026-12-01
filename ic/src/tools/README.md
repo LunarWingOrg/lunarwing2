@@ -320,9 +320,23 @@ knowledge-tool surface.
   Engine V2 background threads. This also applies to the managed Study
   Notes writer, whose write tools are pinned. `--interactive-only` is what
   also keeps a server's unpinned tools and shared conversations out.
+- `--allow-always-approval <TOOL>` (repeatable, `allow_always_approval`):
+  separate operator opt-in that lets a tool already pinned by
+  `--require-approval` offer the explicit **Always** approval option.
+  Without it a pin offers one-time approval only — that is what keeps the
+  managed Study Notes writer at approval-on-every-call. The opt-in is
+  keyed by raw tool name and has no effect unless the same name is pinned,
+  so a `tool_permissions` row written while the tool was unpinned cannot
+  bypass a pin added later. Granting Always writes the ordinary per-user
+  `tool_permissions.<tool> = always_allow` setting: it is explicit,
+  audit-logged, and persists across chat sessions and daemon restarts.
+  Revoke it by deleting that setting (`DELETE /api/settings/<key>`) or
+  setting it back to `ask_each_time`. Global `auto_approve_tools` still
+  prompts for `Always`, and the autonomous and shared-conversation
+  refusals above are unchanged.
 
 The Wayland computer-use connector in `projects/computer-use/` is the
-intended user of both; its README has the full registration commands.
+intended user of all three; its README has the full registration commands.
 
 ### What Goes in Tools (capabilities.json)
 

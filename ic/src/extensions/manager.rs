@@ -3104,6 +3104,7 @@ impl ExtensionManager {
             new_config.description = existing.description.clone();
         }
         new_config.always_require_approval = existing.always_require_approval.clone();
+        new_config.allow_always_approval = existing.allow_always_approval.clone();
         // Operator safety setting: an update must not silently re-enable
         // autonomous use of the server's tools.
         new_config.interactive_only = existing.interactive_only;

@@ -219,6 +219,12 @@ pub struct McpAddArgs {
     /// routines, background jobs or missions (can be repeated)
     #[arg(long = "require-approval", value_name = "TOOL")]
     pub require_approval: Vec<String>,
+
+    /// Raw MCP tool name that may offer a persistent "Always" approval option
+    /// when the same name is pinned with --require-approval (can be repeated;
+    /// has no effect without the matching pin)
+    #[arg(long = "allow-always-approval", value_name = "TOOL")]
+    pub allow_always_approval: Vec<String>,
 }
 
 /// Arguments for the `mcp update` subcommand.
@@ -654,6 +660,14 @@ fn apply_add_metadata(
     if !args.require_approval.is_empty() {
         config = config.with_always_require_approval(
             args.require_approval
+                .iter()
+                .map(|tool| tool.trim())
+                .filter(|tool| !tool.is_empty()),
+        );
+    }
+    if !args.allow_always_approval.is_empty() {
+        config = config.with_allow_always_approval(
+            args.allow_always_approval
                 .iter()
                 .map(|tool| tool.trim())
                 .filter(|tool| !tool.is_empty()),
@@ -1325,6 +1339,7 @@ fn build_update_config(
     config.header_secrets = existing.header_secrets.clone();
     config.description = existing.description.clone();
     config.always_require_approval = existing.always_require_approval.clone();
+    config.allow_always_approval = existing.allow_always_approval.clone();
     // Operator safety setting: an update must not re-enable autonomous or
     // shared-conversation use of the server's tools.
     config.interactive_only = existing.interactive_only;
@@ -2112,6 +2127,10 @@ mod tests {
             "desktop_type_text",
             "--require-approval",
             "desktop_key",
+            "--allow-always-approval",
+            "desktop_type_text",
+            "--allow-always-approval",
+            "desktop_key",
         ])
         .expect("parse desktop flags");
         let McpCommand::Add(args) = parsed.cmd else {
@@ -2128,14 +2147,26 @@ mod tests {
             config.always_require_approval,
             vec!["desktop_type_text".to_string(), "desktop_key".to_string()]
         );
+        assert_eq!(
+            config.allow_always_approval,
+            vec!["desktop_type_text".to_string(), "desktop_key".to_string()]
+        );
 
         let json = serde_json::to_value(&config).expect("serialize");
         assert_eq!(json["interactive_only"], true);
+        assert_eq!(
+            json["allow_always_approval"],
+            serde_json::json!(["desktop_type_text", "desktop_key"])
+        );
         let plain = McpServerConfig::new_stdio("plain", "cat", Vec::new(), HashMap::new());
         let json = serde_json::to_value(&plain).expect("serialize");
         assert!(
             json.get("interactive_only").is_none(),
             "default stays off and is not written"
+        );
+        assert!(
+            json.get("allow_always_approval").is_none(),
+            "empty opt-in is not written"
         );
     }
 
@@ -2486,7 +2517,8 @@ mod tests {
         )
         .with_placement(McpPlacement::JobWorker)
         .with_description("worker tools")
-        .with_always_require_approval(["write"]);
+        .with_always_require_approval(["write"])
+        .with_allow_always_approval(["write"]);
         existing.enabled = false;
         existing.recovery_circuit_open = true;
 
@@ -2501,6 +2533,11 @@ mod tests {
         assert!(preserved.recovery_circuit_open);
         assert_eq!(preserved.description.as_deref(), Some("worker tools"));
         assert_eq!(preserved.always_require_approval, vec!["write"]);
+        assert_eq!(
+            preserved.allow_always_approval,
+            vec!["write"],
+            "an update must not silently widen the approval options"
+        );
 
         let parsed =
             TestCli::try_parse_from(["test", "update", "worker-tools", "--placement", "host"])

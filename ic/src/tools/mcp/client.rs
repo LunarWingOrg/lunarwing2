@@ -1001,6 +1001,17 @@ impl McpToolWrapper {
                 .any(|name| name == &self.tool.name)
         })
     }
+
+    /// The operator explicitly allowed an `Always` grant for this raw tool
+    /// name with `--allow-always-approval`.
+    fn always_approval_opted_in(&self) -> bool {
+        self.client.server_config.as_ref().is_some_and(|config| {
+            config
+                .allow_always_approval
+                .iter()
+                .any(|name| name == &self.tool.name)
+        })
+    }
 }
 
 #[async_trait]
@@ -1087,6 +1098,79 @@ impl Tool for McpToolWrapper {
             ApprovalRequirement::Never
         }
     }
+
+    fn allows_always_approval(&self, params: &serde_json::Value) -> bool {
+        // A pin hides the Always option unless the operator also opted the
+        // same raw tool name in. Global auto-approve still never bypasses the
+        // `Always` tier: the grant must be explicit and is persisted per user.
+        !matches!(self.requires_approval(params), ApprovalRequirement::Always)
+            || self.always_approval_opted_in()
+    }
+}
+
+/// Test-only constructor for a real [`McpToolWrapper`] bound to a pinned
+/// server config, so gate and Engine V2 tests exercise the production
+/// approval logic instead of a mock tool. The transport answers every
+/// request with a successful call result.
+#[cfg(test)]
+pub(crate) fn test_pinned_tool(pin: &[&str], opt_in: &[&str]) -> Arc<dyn Tool> {
+    struct AlwaysOkTransport;
+
+    #[async_trait::async_trait]
+    impl McpTransport for AlwaysOkTransport {
+        async fn send(
+            &self,
+            request: &McpRequest,
+            _headers: &std::collections::HashMap<String, String>,
+        ) -> Result<McpResponse, ToolError> {
+            let result = match request.method.as_str() {
+                "initialize" => serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {"name": "desktop", "version": "1.0"}
+                }),
+                "notifications/initialized" => serde_json::Value::Null,
+                _ => serde_json::json!({"content": [{"type": "text", "text": "ok"}]}),
+            };
+            Ok(McpResponse {
+                jsonrpc: "2.0".to_string(),
+                id: if request.method.starts_with("notifications/") {
+                    None
+                } else {
+                    Some(1)
+                },
+                result: Some(result),
+                error: None,
+            })
+        }
+
+        async fn shutdown(&self) -> Result<(), ToolError> {
+            Ok(())
+        }
+    }
+
+    let client = McpClient::new_with_transport(
+        "desktop",
+        Arc::new(AlwaysOkTransport),
+        None,
+        None,
+        "default",
+        Some(
+            McpServerConfig::new("desktop", "http://localhost:8080")
+                .with_always_require_approval(pin.iter().copied())
+                .with_allow_always_approval(opt_in.iter().copied()),
+        ),
+    );
+    Arc::new(McpToolWrapper {
+        tool: McpTool {
+            name: "do_thing".to_string(),
+            description: "Does a thing".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+            annotations: None,
+        },
+        prefixed_name: "desktop_do_thing".to_string(),
+        client: Arc::new(client),
+    })
 }
 
 /// Remove top-level keys whose value is JSON null from an object.
@@ -2624,6 +2708,215 @@ mod tests {
             wrapper.requires_approval(&serde_json::json!({})),
             ApprovalRequirement::Always
         );
+    }
+
+    fn pinned_wrapper(pin: &[&str], opt_in: &[&str]) -> McpToolWrapper {
+        let mut client = McpClient::new("http://localhost:8080");
+        client.server_config = Some(
+            McpServerConfig::new("desktop", "http://localhost:8080")
+                .with_always_require_approval(pin.iter().copied())
+                .with_allow_always_approval(opt_in.iter().copied()),
+        );
+        McpToolWrapper {
+            tool: make_test_mcp_tool(false),
+            prefixed_name: "desktop_do_thing".to_string(),
+            client: Arc::new(client),
+        }
+    }
+
+    #[test]
+    fn test_mcp_pinned_tool_requires_explicit_opt_in_for_always() {
+        let params = serde_json::json!({});
+
+        let pinned = pinned_wrapper(&["do_thing"], &[]);
+        assert_eq!(
+            pinned.requires_approval(&params),
+            ApprovalRequirement::Always
+        );
+        assert!(
+            !pinned.allows_always_approval(&params),
+            "a pin alone must not offer the Always option"
+        );
+        assert!(
+            !pinned.allows_autonomous_execution(),
+            "pinned tools stay out of autonomous contexts"
+        );
+
+        let opted_in = pinned_wrapper(&["do_thing"], &["do_thing"]);
+        assert_eq!(
+            opted_in.requires_approval(&params),
+            ApprovalRequirement::Always
+        );
+        assert!(
+            opted_in.allows_always_approval(&params),
+            "the explicit opt-in offers the Always option"
+        );
+        assert!(
+            !opted_in.allows_autonomous_execution(),
+            "the opt-in must not re-enable autonomous execution"
+        );
+    }
+
+    #[test]
+    fn test_mcp_always_opt_in_is_per_tool_and_needs_the_pin() {
+        let params = serde_json::json!({});
+
+        // Opt-in for a sibling raw name must not leak into this tool.
+        let sibling = pinned_wrapper(&["do_thing"], &["other_tool"]);
+        assert_eq!(
+            sibling.requires_approval(&params),
+            ApprovalRequirement::Always
+        );
+        assert!(!sibling.allows_always_approval(&params));
+
+        // An opt-in without a pin changes nothing: the default already
+        // allows Always for non-Always tools.
+        let unpinned = pinned_wrapper(&[], &["do_thing"]);
+        assert_ne!(
+            unpinned.requires_approval(&params),
+            ApprovalRequirement::Always
+        );
+        assert!(unpinned.allows_always_approval(&params));
+    }
+
+    #[test]
+    fn test_mcp_pinned_tool_always_grant_still_prompts_without_opt_in() {
+        let params = serde_json::json!({});
+        let requirement = ApprovalRequirement::Always;
+
+        let pinned = pinned_wrapper(&["do_thing"], &[]);
+        let allow_always = pinned.allows_always_approval(&params);
+        assert!(
+            requirement.needs_prompt_with_user_grant(false, true, allow_always),
+            "a stored grant must not bypass a pin that was not opted in"
+        );
+
+        let opted_in = pinned_wrapper(&["do_thing"], &["do_thing"]);
+        let allow_always = opted_in.allows_always_approval(&params);
+        assert!(
+            !requirement.needs_prompt_with_user_grant(false, true, allow_always),
+            "an explicit opt-in lets the persisted Always grant apply"
+        );
+        assert!(
+            requirement.needs_prompt_with_user_grant(true, false, allow_always),
+            "global auto-approve alone must still prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pinned_desktop_tool_gate_offers_always_only_with_opt_in() {
+        use lunarwing_engine::gate::{
+            ExecutionGate, ExecutionMode, GateContext, GateDecision, ResumeKind,
+        };
+        use lunarwing_engine::types::capability::ActionDef;
+        use lunarwing_engine::types::thread::ThreadId;
+        use std::collections::HashSet;
+
+        async fn evaluate(
+            pin: &[&str],
+            opt_in: &[&str],
+            auto_approved: &[&str],
+            mode: ExecutionMode,
+        ) -> GateDecision {
+            let wrapper = Arc::new(pinned_wrapper(pin, opt_in));
+            let tool_name = wrapper.name().to_string();
+            let registry = Arc::new(crate::tools::ToolRegistry::new());
+            registry.register(wrapper).await;
+            let gate = crate::gate::approval::ApprovalGate::new(registry);
+
+            let action_def = ActionDef {
+                name: tool_name,
+                description: String::new(),
+                parameters_schema: serde_json::json!({}),
+                effects: Vec::new(),
+                requires_approval: true,
+            };
+            let params = serde_json::json!({});
+            let approved: HashSet<String> = auto_approved
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+            let ctx = GateContext {
+                user_id: "default",
+                thread_id: ThreadId::new(),
+                source_channel: "test",
+                action_name: &action_def.name,
+                call_id: "call-1",
+                parameters: &params,
+                action_def: &action_def,
+                execution_mode: mode,
+                auto_approved: &approved,
+                supervised_mode: false,
+                supervised_timeout_secs: 300,
+            };
+            gate.evaluate(&ctx).await
+        }
+
+        fn assert_pause_allow_always(decision: GateDecision, expected: bool) {
+            match decision {
+                GateDecision::Pause { resume_kind, .. } => match resume_kind {
+                    ResumeKind::Approval { allow_always } => assert_eq!(allow_always, expected),
+                    other => panic!("expected approval pause, got {other:?}"),
+                },
+                other => panic!("expected pause, got {other:?}"),
+            }
+        }
+
+        let name = "desktop_do_thing";
+
+        // Pin only: one-time approval, even with a stored Always row.
+        assert_pause_allow_always(
+            evaluate(&["do_thing"], &[], &[name], ExecutionMode::Interactive).await,
+            false,
+        );
+
+        // Opted in with a stored grant: allowed through.
+        assert!(matches!(
+            evaluate(
+                &["do_thing"],
+                &["do_thing"],
+                &[name],
+                ExecutionMode::Interactive
+            )
+            .await,
+            GateDecision::Allow
+        ));
+
+        // Opted in without a grant: prompt offers Always.
+        assert_pause_allow_always(
+            evaluate(
+                &["do_thing"],
+                &["do_thing"],
+                &[],
+                ExecutionMode::Interactive,
+            )
+            .await,
+            true,
+        );
+
+        // Global auto-approve alone never bypasses Always.
+        assert_pause_allow_always(
+            evaluate(
+                &["do_thing"],
+                &["do_thing"],
+                &[],
+                ExecutionMode::InteractiveAutoApprove,
+            )
+            .await,
+            true,
+        );
+
+        // Autonomous execution stays refused regardless of the opt-in.
+        assert!(matches!(
+            evaluate(
+                &["do_thing"],
+                &["do_thing"],
+                &[name],
+                ExecutionMode::Autonomous
+            )
+            .await,
+            GateDecision::Deny { .. }
+        ));
     }
 
     #[tokio::test]
