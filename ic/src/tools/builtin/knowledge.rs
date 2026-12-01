@@ -5,6 +5,11 @@
 //! `study-note` provenance tag, backed by PostgreSQL FTS (see
 //! `workspace::knowledge`). Every tool reads across the caller's private scope
 //! plus the shared herd scope unless narrowed with the `scope` parameter.
+//!
+//! All seven tools opt out of shared conversations (WI#1001): a room turn must
+//! not read the owner's private notes or write into the owner's private scope.
+//! See `src/tools/README.md`, "Memory and knowledge tools in shared
+//! conversations".
 
 use std::sync::Arc;
 
@@ -481,6 +486,10 @@ impl Tool for KnowledgeSearchTool {
         "knowledge_search"
     }
 
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "Search shared study notes with PostgreSQL full-text search. Use as the first research \
          layer before broad codebase exploration. Covers your private scope and the shared herd \
@@ -615,6 +624,10 @@ impl KnowledgeGetTopicTool {
 impl Tool for KnowledgeGetTopicTool {
     fn name(&self) -> &str {
         "knowledge_get_topic"
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -798,6 +811,10 @@ impl Tool for KnowledgeSubmitNoteTool {
         "knowledge_submit_note"
     }
 
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "Record a durable, source-verified codebase-study finding as a study note in the \
          shared knowledge store (PostgreSQL FTS, survives restarts). Submit only after \
@@ -953,6 +970,10 @@ impl Tool for KnowledgeListStaleTool {
         "knowledge_list_stale"
     }
 
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List study notes needing verification: status stale/needs-verification, studied \
          older than max_age_days (or the note's own stale_after_days when no explicit limit \
@@ -1078,6 +1099,10 @@ impl Tool for KnowledgeStatsTool {
         "knowledge_stats"
     }
 
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "Report knowledge-store statistics across your private scope and the shared herd \
          scope: total notes, distinct topics, lifecycle status counts, the count of \
@@ -1141,6 +1166,10 @@ impl KnowledgeListTopicsTool {
 impl Tool for KnowledgeListTopicsTool {
     fn name(&self) -> &str {
         "knowledge_list_topics"
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -1275,6 +1304,10 @@ impl KnowledgeUpdateStatusTool {
 impl Tool for KnowledgeUpdateStatusTool {
     fn name(&self) -> &str {
         "knowledge_update_status"
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -1671,6 +1704,45 @@ mod tests {
         let get_topic = KnowledgeGetTopicTool::new(resolver);
         assert!(search.requires_sanitization());
         assert!(get_topic.requires_sanitization());
+    }
+
+    /// WI#1001: the `knowledge_*` tools own the same workspace and `scope`
+    /// helpers as the WI#975 memory tools, so they take the same contract.
+    /// All seven must be refused in a shared conversation; the herd scope is
+    /// shared by design, but the default `all` read and default `private`
+    /// write would otherwise expose the owner's private scope to a room.
+    #[test]
+    fn knowledge_tools_are_private_only_in_shared_conversations() {
+        let resolver: Arc<dyn WorkspaceResolver> = Arc::new(UnusedResolver);
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(KnowledgeSearchTool::new(Arc::clone(&resolver))),
+            Arc::new(KnowledgeGetTopicTool::new(Arc::clone(&resolver))),
+            Arc::new(KnowledgeSubmitNoteTool::new(Arc::clone(&resolver))),
+            Arc::new(KnowledgeListStaleTool::new(Arc::clone(&resolver))),
+            Arc::new(KnowledgeStatsTool::new(Arc::clone(&resolver))),
+            Arc::new(KnowledgeListTopicsTool::new(Arc::clone(&resolver))),
+            Arc::new(KnowledgeUpdateStatusTool::new(resolver)),
+        ];
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "knowledge_search",
+                "knowledge_get_topic",
+                "knowledge_submit_note",
+                "knowledge_list_stale",
+                "knowledge_stats",
+                "knowledge_list_topics",
+                "knowledge_update_status",
+            ]
+        );
+        for tool in &tools {
+            assert!(
+                !tool.allows_shared_conversation(),
+                "{} must not bypass shared-conversation gating",
+                tool.name()
+            );
+        }
     }
 
     #[test]

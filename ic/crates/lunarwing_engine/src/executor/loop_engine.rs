@@ -39,6 +39,28 @@ pub(crate) const SANITIZED_AT_METADATA_KEY: &str = "sanitized_at";
 /// `"shared"` value is variant-unknown.
 pub(crate) const SYSTEM_PROMPT_SCOPE_METADATA_KEY: &str = "system_prompt_scope";
 
+/// Metadata key recording the optional sections a composed System message
+/// contains, as a sorted JSON array of section ids.
+///
+/// WI#989: the scope stamp answers "which identity variant composed this
+/// prompt", not "which sections did it contain". A room prompt composed
+/// before the group directive existed is stamped `shared-group` and passed
+/// the scope check, so the repair pass retained it forever with no silence
+/// token. The section set is the question the repair pass actually needs to
+/// answer, and a missing or unknown set fails closed.
+pub(crate) const SYSTEM_PROMPT_SECTIONS_METADATA_KEY: &str = "system_prompt_sections";
+
+/// Section id: the `## Group Chat` room directive and silence token.
+const PROMPT_SECTION_GROUP_DIRECTIVE: &str = "group-directive";
+/// Section id: the mission memory persistence note.
+const PROMPT_SECTION_MISSION_MEMORY: &str = "mission-memory";
+/// Section id: the channel delivery constraints.
+const PROMPT_SECTION_CHANNEL_CONSTRAINTS: &str = "channel-constraints";
+/// Section id: the self-improvement prompt overlay.
+const PROMPT_SECTION_LEARNED_RULES: &str = "learned-rules";
+/// Section id: the platform identity/runtime metadata.
+const PROMPT_SECTION_PLATFORM: &str = "platform";
+
 /// Cached tool-output keys purged unconditionally before execution
 /// (work item #109 scope B, Tier 1). These are write-only caches: the
 /// orchestrator stores tool outputs under the action name and step-return
@@ -99,6 +121,85 @@ fn sanitize_checkpoint_state(
         }
     }
     purged
+}
+
+/// Optional sections present in a composed System message.
+///
+/// Computed from the same thread/config inputs at composition time and at
+/// repair time so the recorded set describes the actual prompt (WI#989). The
+/// identity preamble variant is owned by
+/// [`SYSTEM_PROMPT_SCOPE_METADATA_KEY`] instead: its presence depends on the
+/// currently available preamble, and folding it into this set would rebuild a
+/// group-backed prompt merely because the group preamble is later missing
+/// (the churn WI#973 forbids). The always-present CodeAct body, tool listing,
+/// and closing block are not listed: the repair pass cannot recompute the
+/// action list without another lease query, and their presence is advisory
+/// rather than safety-relevant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PromptSections {
+    group_directive: bool,
+    mission_memory: bool,
+    channel_constraints: bool,
+    learned_rules: bool,
+    platform: bool,
+}
+
+impl PromptSections {
+    /// Compute the sections a composition for `thread` would include.
+    fn for_thread(thread: &Thread, has_platform_info: bool, has_prompt_overlay: bool) -> Self {
+        Self {
+            group_directive: thread.is_room_turn(),
+            mission_memory: thread.thread_type == crate::types::thread::ThreadType::Mission
+                || thread.config.mission_child,
+            channel_constraints: thread
+                .config
+                .channel_context
+                .as_deref()
+                .is_some_and(|context| !context.trim().is_empty()),
+            learned_rules: has_prompt_overlay,
+            platform: has_platform_info,
+        }
+    }
+
+    /// Section ids in sorted order.
+    fn section_ids(self) -> Vec<&'static str> {
+        let mut ids = Vec::new();
+        if self.channel_constraints {
+            ids.push(PROMPT_SECTION_CHANNEL_CONSTRAINTS);
+        }
+        if self.group_directive {
+            ids.push(PROMPT_SECTION_GROUP_DIRECTIVE);
+        }
+        if self.learned_rules {
+            ids.push(PROMPT_SECTION_LEARNED_RULES);
+        }
+        if self.mission_memory {
+            ids.push(PROMPT_SECTION_MISSION_MEMORY);
+        }
+        if self.platform {
+            ids.push(PROMPT_SECTION_PLATFORM);
+        }
+        ids
+    }
+
+    /// Whether `stored` (the metadata value) records exactly this set.
+    /// Absent, malformed, or non-string entries are a mismatch.
+    fn matches(self, stored: Option<&serde_json::Value>) -> bool {
+        let Some(entries) = stored.and_then(serde_json::Value::as_array) else {
+            return false;
+        };
+        let Some(mut stored_ids) = entries
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let mut expected = self.section_ids();
+        expected.sort_unstable();
+        stored_ids.sort_unstable();
+        stored_ids == expected
+    }
 }
 
 /// The core execution loop for a thread.
@@ -408,6 +509,13 @@ impl ExecutionLoop {
         // persona. Legacy `"shared"` stamps do not record their variant, so
         // they receive the same one-time upgrade; a group-backed prompt is
         // never rebuilt merely because the group preamble is later missing.
+        //
+        // WI#989: the scope stamp does not describe the composed sections. A
+        // room prompt composed before the group directive existed is stamped
+        // `shared-group`, so the scope check alone retained it forever with no
+        // silence token. Verify the recorded section set against this run's
+        // composition and, for a room turn, that the retained prompt actually
+        // carries the group directive; unknown sets fail closed.
         if self.thread.config.shared_conversation {
             let prompt_scope = self
                 .thread
@@ -421,7 +529,26 @@ impl ExecutionLoop {
                 Some("shared-generic" | "shared") => !group_preamble_available,
                 _ => false,
             };
-            if !composed_for_available_variant {
+            let prompt_overlay_available =
+                crate::executor::prompt::extract_prompt_overlay(&system_docs, allow_self_modify)
+                    .is_some();
+            let expected_sections = PromptSections::for_thread(
+                &self.thread,
+                self.platform_info.is_some(),
+                prompt_overlay_available,
+            );
+            let sections_match = expected_sections.matches(
+                self.thread
+                    .metadata
+                    .get(SYSTEM_PROMPT_SECTIONS_METADATA_KEY),
+            );
+            let group_directive_present = !expected_sections.group_directive
+                || self.thread.messages.iter().any(|m| {
+                    m.role == crate::types::message::MessageRole::System
+                        && m.content
+                            .contains(crate::executor::prompt::GROUP_CHAT_SECTION_HEADING)
+                });
+            if !(composed_for_available_variant && sections_match && group_directive_present) {
                 let before = self.thread.messages.len();
                 self.thread
                     .messages
@@ -524,6 +651,11 @@ impl ExecutionLoop {
             // identity variant that composed this System message. A later run
             // can then retain shared-safe prompts while still upgrading the
             // generic persona to a newly available group preamble.
+            //
+            // WI#989: also record the composed section set. The scope alone
+            // cannot tell a room prompt that carries the group directive from
+            // one composed before it existed; the repair pass compares this
+            // set instead of trusting the variant stamp.
             let scope = if !self.thread.config.shared_conversation {
                 "direct"
             } else if identity_preamble.is_some() {
@@ -531,10 +663,20 @@ impl ExecutionLoop {
             } else {
                 "shared-generic"
             };
+            let sections = PromptSections::for_thread(
+                &self.thread,
+                self.platform_info.is_some(),
+                crate::executor::prompt::extract_prompt_overlay(&system_docs, allow_self_modify)
+                    .is_some(),
+            );
             if let Some(metadata) = self.thread.metadata.as_object_mut() {
                 metadata.insert(
                     SYSTEM_PROMPT_SCOPE_METADATA_KEY.into(),
                     serde_json::json!(scope),
+                );
+                metadata.insert(
+                    SYSTEM_PROMPT_SECTIONS_METADATA_KEY.into(),
+                    serde_json::json!(sections.section_ids()),
                 );
             }
         }
@@ -959,6 +1101,15 @@ mod tests {
             .content
     }
 
+    fn system_sections_of(exec: &ExecutionLoop) -> Vec<String> {
+        exec.thread.metadata[SYSTEM_PROMPT_SECTIONS_METADATA_KEY]
+            .as_array()
+            .expect("sections stamp must be an array")
+            .iter()
+            .map(|v| v.as_str().expect("section ids must be strings").to_string())
+            .collect()
+    }
+
     fn text_response(text: &str) -> LlmOutput {
         LlmOutput {
             response: LlmResponse::Text(text.into()),
@@ -1335,7 +1486,15 @@ mod tests {
             let (mut exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
             exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] =
                 serde_json::json!(stored_scope);
-            let stored_prompt = format!("EXISTING_SHARED_SAFE_PROMPT_{stored_scope}");
+            // WI#989: a retained room prompt must actually carry the group
+            // directive, and the recorded section set must describe it.
+            exec.thread.metadata[SYSTEM_PROMPT_SECTIONS_METADATA_KEY] =
+                serde_json::json!([PROMPT_SECTION_GROUP_DIRECTIVE]);
+            let stored_prompt = format!(
+                "EXISTING_SHARED_SAFE_PROMPT_{stored_scope}\n\n\
+                 ## Group Chat\n\
+                 respond with ONLY: NO_REPLY"
+            );
             exec.thread
                 .messages
                 .insert(0, ThreadMessage::system(stored_prompt.clone()));
@@ -1354,7 +1513,86 @@ mod tests {
                 exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
                 stored_scope
             );
+            assert_eq!(
+                system_sections_of(&exec),
+                vec![PROMPT_SECTION_GROUP_DIRECTIVE.to_string()]
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn room_prompt_without_group_directive_is_rebuilt_despite_group_scope() {
+        // WI#989: rooms composed between WI#973 and WI#953 are stamped
+        // `shared-group` but their prompt has no `## Group Chat` section, so
+        // the scope check alone retained them forever and they answered every
+        // line with no silence token. The recorded section set is unknown for
+        // that window, and the directive-content check catches a stamp that
+        // claims the section without the prompt carrying it.
+        for sections_stamp in [None, Some(serde_json::json!(["group-directive"]))] {
+            let config = ThreadConfig {
+                shared_conversation: true,
+                ..ThreadConfig::default()
+            };
+            let (exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
+            let mut exec = exec.with_group_identity_preamble("GROUP PREAMBLE".to_string());
+            exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] =
+                serde_json::json!("shared-group");
+            if let Some(stamp) = sections_stamp {
+                exec.thread.metadata[SYSTEM_PROMPT_SECTIONS_METADATA_KEY] = stamp;
+            }
+            exec.thread.messages.insert(
+                0,
+                ThreadMessage::system("DIRECTIVE_LESS_ROOM_PROMPT".to_string()),
+            );
+            exec.thread.goal = "ok".to_string();
+
+            exec.run().await.expect("run should complete");
+
+            let system = system_prompt_of(&exec);
+            assert!(
+                system.contains(crate::executor::prompt::GROUP_CHAT_SECTION_HEADING),
+                "a repaired room prompt must regain the group directive"
+            );
+            assert!(
+                system.contains(crate::executor::prompt::SILENT_REPLY_TOKEN),
+                "a repaired room prompt must regain the silence instruction"
+            );
+            assert!(!system.contains("DIRECTIVE_LESS_ROOM_PROMPT"));
+            assert!(system.contains("GROUP PREAMBLE"));
+            assert_eq!(
+                system_sections_of(&exec),
+                vec![PROMPT_SECTION_GROUP_DIRECTIVE.to_string()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_child_prompt_without_group_directive_is_retained() {
+        // WI#989(a): a shared child thread is composed from the group preamble
+        // but deliberately omits the room directive (WI#985). Its stamp must
+        // describe that composition, so a matching section set is retained and
+        // no directive is injected.
+        let config = ThreadConfig {
+            shared_conversation: true,
+            ..ThreadConfig::default()
+        };
+        let (exec, _tx) = make_loop(vec![text_response("ok")], Vec::new(), config).await;
+        let mut exec = exec.with_group_identity_preamble("GROUP PREAMBLE".to_string());
+        exec.thread.parent_id = Some(crate::types::thread::ThreadId::new());
+        exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] = serde_json::json!("shared-group");
+        exec.thread.metadata[SYSTEM_PROMPT_SECTIONS_METADATA_KEY] = serde_json::json!([]);
+        exec.thread.messages.insert(
+            0,
+            ThreadMessage::system("CHILD_PROMPT_WITHOUT_DIRECTIVE".to_string()),
+        );
+        exec.thread.goal = "ok".to_string();
+
+        exec.run().await.expect("run should complete");
+
+        let system = system_prompt_of(&exec);
+        assert!(system.contains("CHILD_PROMPT_WITHOUT_DIRECTIVE"));
+        assert!(!system.contains(crate::executor::prompt::GROUP_CHAT_SECTION_HEADING));
+        assert!(system_sections_of(&exec).is_empty());
     }
 
     #[tokio::test]

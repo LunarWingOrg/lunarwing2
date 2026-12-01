@@ -1,9 +1,11 @@
 //! Tool for retrieving durable cross-channel attachments.
 //!
 //! Attachments are persisted into the workspace under `attachments/` by the
-//! agent pipeline (see `crate::agent::attachment_store`). This tool lets the
-//! agent list and read them from any channel, so a file sent on one channel
-//! stays retrievable from all other channels and the WebUI.
+//! agent pipeline (see `crate::agent::attachment_store`). The store is
+//! channel-independent, so a file sent on one channel stays retrievable from
+//! all the owner's other channels and the WebUI. Because the store spans every
+//! channel, the tool is limited to direct conversations: a shared room must not
+//! be able to list or read the owner's DM attachments (WI#1000).
 
 use std::sync::Arc;
 
@@ -81,6 +83,10 @@ impl AttachmentStoreTool {
 impl Tool for AttachmentStoreTool {
     fn name(&self) -> &str {
         "attachment_store"
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {

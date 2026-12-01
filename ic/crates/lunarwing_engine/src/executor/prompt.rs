@@ -82,6 +82,12 @@ const CODEACT_POSTAMBLE: &str = include_str!("../../prompts/codeact_postamble.md
 /// Keep this value in sync with the host's `llm::SILENT_REPLY_TOKEN`.
 pub const SILENT_REPLY_TOKEN: &str = "NO_REPLY";
 
+/// Heading of the room directive section composed for top-level shared
+/// threads (`Thread::is_room_turn()`). The execution loop uses this marker to
+/// verify that a retained System message actually contains the directive it
+/// is stamped with (WI#989).
+pub const GROUP_CHAT_SECTION_HEADING: &str = "## Group Chat";
+
 /// Whether `text` is the silent reply token, tolerating trailing
 /// whitespace/punctuation up to four characters.
 ///

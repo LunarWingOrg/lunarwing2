@@ -264,15 +264,37 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
-### Memory tools in shared conversations (WI#975)
+### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001)
 
 `memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
-from `allows_shared_conversation()`. The v1 preflight and Engine V2 effect
-adapter therefore refuse every memory-tool call in a group chat or room before
-the tool resolves its user's workspace. This prevents tool reads from bypassing
-the group-prompt document gates and prevents room-originated writes from reaching
-files that later direct prompts load. Direct conversations keep the complete
-memory-tool surface.
+from `allows_shared_conversation()`, and so does `attachment_store` (WI#1000:
+the attachment store is channel-independent, so a room could otherwise list and
+read the owner's DM attachments from every other channel). The v1 preflight and
+Engine V2 effect adapter therefore refuse every such call in a group chat or
+room before the tool resolves its user's workspace. This prevents tool reads
+from bypassing the group-prompt document gates and prevents room-originated
+writes from reaching files that later direct prompts load. Direct conversations
+keep the complete memory-tool and attachment-store surface.
+
+The seven `knowledge_*` tools take the same contract (WI#1001):
+`knowledge_search`, `knowledge_get_topic`, `knowledge_submit_note`,
+`knowledge_list_stale`, `knowledge_stats`, `knowledge_list_topics`, and
+`knowledge_update_status` all return `false` from
+`allows_shared_conversation()`. They resolve the same `WorkspaceResolver` and
+serve the same workspace as the memory tools, and their `scope` defaults are
+the hazard: reads default to `all` (private + herd) and writes default to
+`private` (the owner's own scope). Without the gate a room turn could read the
+owner's private study notes, overwrite or retire them through
+`knowledge_submit_note`/`knowledge_update_status`, and plant content that a
+later direct prompt loads as trusted.
+
+This closes the herd scope to room turns as well as the private scope. That is
+deliberate: the per-scope alternative (deny only `private`, keep `shared`
+readable) cannot be expressed as an `allows_shared_conversation` override —
+the hook is parameterless — and would need a shared-conversation flag on
+`JobContext` threaded through every dispatcher and worker construction site,
+where a single missed site would fail open. Direct conversations keep the full
+knowledge-tool surface.
 
 ### MCP servers that act on the user's desktop
 
