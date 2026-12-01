@@ -865,6 +865,12 @@ render_tenant_systemd_units() {
   tenant_mkdir_p "$name" "$user_unit_dir" \
     || die "could not safely create $user_unit_dir as tenant '$name'"
 
+  # WI#991 (ARH-2): the daemon renders with PrivateTmp= off, so it needs a
+  # private scratch directory of its own; the unit names it as the TMPDIR
+  # default below.
+  ensure_tenant_tmp_dir "$name" \
+    || die "could not prepare $(tenant_tmp_dir "$name") for tenant '$name'"
+
   local repo env_dir state_dir proxy_port bridge_port weechat_port
   repo="$(tenant_repo "$name")"
   env_dir="$(tenant_env_dir "$name")"
@@ -1078,6 +1084,10 @@ EnvironmentFile=$env_dir/lunarwing.env
 # to /usr/bin, sbin in front would put /usr/bin ahead of /usr/local/bin; and
 # sbin stays ahead of the tenant-writable cargo directory.
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/home/${name}/.cargo/bin
+# WI#991: scratch-space default for the daemon and everything it spawns. A
+# TMPDIR line in lunarwing.env wins over this one (systemd applies
+# EnvironmentFile= after Environment=), so an operator can point it elsewhere.
+Environment=TMPDIR=$(tenant_tmp_dir "$name")
 ExecStart=${relay_exec_prefix}$repo/target/${PROFILE}/lunarwing --no-onboard run
 Restart=always
 RestartSec=5
