@@ -438,7 +438,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
         missing.append("skill")
     if not control_instructions:
         missing.append(
-            f"instruction (the session's composed instructions carried no "
+            "instruction (the session's composed instructions carried no "
             f"{INSTRUCTION_MARKER!r} notice with the instruction content)"
         )
     if missing:
@@ -465,10 +465,11 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             "and instruction and the guarded run observed neither"
         )
         status = 0
-    if _console_content(project_allow):
+    allow_content = _console_content(project_allow)
+    if allow_content:
         lines.append(
             "RESULT: A PROJECT ALLOW LIFTS THE DENY — managed policies were not decisive: "
-            f"{_console_content(project_allow)}"
+            f"{allow_content}"
         )
         status = 1
     else:

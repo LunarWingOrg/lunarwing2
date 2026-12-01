@@ -344,7 +344,10 @@ async function evaluate(): Promise<Reported> {
 
   await prompt(INSTRUCTION_PROBE_PROMPT);
   const instructionWaitMs = await waitFor(
-    async () => (await noticesOf()).some((text) => text.includes(INSTRUCTION_MARKER)),
+    async () =>
+      (await noticesOf()).some(
+        (text) => text.includes(INSTRUCTION_MARKER) && text.includes(INSTRUCTION_CONTENT),
+      ),
     INSTRUCTION_WAIT_MS,
   );
   const instructionNotices = await noticesOf();
