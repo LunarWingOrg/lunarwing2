@@ -1085,7 +1085,10 @@ sudo scripts/lunarwing-mt-admin.sh build-kimi-worker
   prevent the namespace; `PrivateTmp=no` keeps the unit in the init user
   namespace, where the same `ssh -G` exits 0, and a plain
   `systemd-run --user` transient service (the workload path) also stays in
-  the init namespace.
+  the init namespace. Rootless podman in the same switch: `podman info`
+  succeeds in a `PrivateTmp=no` unit and fails in a `PrivateTmp=yes` one
+  (`newuidmap: Could not set caps`), so the daemon's own sandbox calls keep
+  working and the property was never an option for tenant units.
 
 ## Environment Variables
 
