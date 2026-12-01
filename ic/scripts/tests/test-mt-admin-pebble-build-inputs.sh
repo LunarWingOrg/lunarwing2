@@ -224,6 +224,11 @@ sudo() { [[ "${1:-}" == "-u" ]] || return 64; shift 2; "$@"; }
 build_tenant fixture false true
 [[ "$effective_revision" == "$base_head" ]] \
   || fail 'build-tenant rejected an older ancestor with a detached operator checkout'
+# WI#970 (MR !2941 review ARZ-6): the real build_tenant records the bridge
+# build identity. CI runs this harness as root, so the record must land in the
+# fixture and never in production host state.
+[[ -f "$fixture_dir/xmpp-bridge-builds/fixture-xmpp-bridge-build" ]] \
+  || fail 'build-tenant did not record the bridge build identity inside the fixture'
 build_all false true
 [[ "$effective_revision" == "$base_head" ]] \
   || fail 'build-all rejected an older ancestor with a detached operator checkout'
