@@ -4,7 +4,23 @@
 import copy
 import unittest
 
-from console_policy_eval import _automations_verdict, _console_policy_verdict, _integration_policy_verdict
+from console_policy_eval import (
+    INSTRUCTION_CONTENT,
+    INSTRUCTION_MARKER,
+    ORGANIZATION,
+    SKILL_MARKER,
+    _automations_verdict,
+    _console_instructions,
+    _console_policy_verdict,
+    _integration_policy_verdict,
+    _verdict,
+)
+
+PROVIDER = "tensorzero"
+CONSOLE_SKILL = f"{SKILL_MARKER} skill://{SKILL_MARKER}/SKILL.md"
+CONSOLE_INSTRUCTION_NOTICE = (
+    f"New instructions apply from:\nInstructions from: {INSTRUCTION_MARKER}\n{INSTRUCTION_CONTENT}"
+)
 
 
 class IntegrationPolicyVerdictTests(unittest.TestCase):
@@ -107,6 +123,130 @@ class AutomationVerdictTests(unittest.TestCase):
     def test_missing_project_probe_is_inconclusive(self):
         del self.run["automationDocuments"][1]
         self.assertEqual(_automations_verdict(self.run)[0], 2)
+
+
+class InstructionObservationTests(unittest.TestCase):
+    """WI#996: the Console instruction is observed through instruction discovery."""
+
+    def test_marker_and_content_are_required(self):
+        self.assertEqual(_console_instructions({"instructionNotices": [CONSOLE_INSTRUCTION_NOTICE]}), [
+            CONSOLE_INSTRUCTION_NOTICE,
+        ])
+        self.assertEqual(
+            _console_instructions({"instructionNotices": [f"Instructions from: {INSTRUCTION_MARKER}"]}),
+            [],
+        )
+        self.assertEqual(
+            _console_instructions({"instructionNotices": [f"Instructions from: local\n{INSTRUCTION_CONTENT}"]}),
+            [],
+        )
+
+    def test_non_list_notices_are_ignored(self):
+        self.assertEqual(_console_instructions({"instructionNotices": None}), [])
+
+
+def _complete_runs() -> dict[str, dict]:
+    """A run set the driver passes: every control observes both kinds of
+    Console content and every guarded run observes neither."""
+    def guarded(**overrides):
+        run = {
+            "ok": True,
+            "managedPolicyPresent": True,
+            "consoleRequests": ["GET /api/v2/config"],
+            "consoleSkills": [],
+            "instructionNotices": [],
+            "consoleProviders": [],
+            "consoleMcpServers": [],
+            "providerIDs": [PROVIDER],
+            "websearchIDs": ["exa"],
+        }
+        run.update(overrides)
+        return run
+
+    control = guarded(
+        managedPolicyPresent=False,
+        consoleSkills=[CONSOLE_SKILL],
+        instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
+        consoleProviders=["wi665-console-provider"],
+        consoleMcpServers=["wi665-console-mcp"],
+        integrationDocuments=[{"providers": {"wi665-console-provider": {}}, "mcp": {"servers": {}}}],
+    )
+    runs = {
+        "control": control,
+        "guarded": guarded(integrationDocuments=[{"policies": []}]),
+        "project_allow": guarded(
+            automationDocuments=[
+                {"path": "/eval/workdir/opencode2.json", "automations": False},
+                {"path": "/eval/workdir/opencode.json", "automations": True},
+                {"path": "/etc/opencode/opencode.json", "automations": False},
+            ],
+            effectiveAutomations=False,
+        ),
+        "organization_control": guarded(
+            credentialOrganization=ORGANIZATION,
+            consoleSkills=[CONSOLE_SKILL],
+            instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
+            consoleProviders=["wi665-console-provider"],
+            consoleMcpServers=["wi665-console-mcp"],
+        ),
+        "organization_guarded": guarded(credentialOrganization=ORGANIZATION),
+        "console_policy_control": guarded(consoleToolEffect="deny", providerIDs=[]),
+        "console_policy": guarded(
+            consolePolicyDeniesProvider=PROVIDER,
+            consoleToolEffect="allow",
+            consoleToolAskEffect="ask",
+            consoleToolDenyEffect="deny",
+        ),
+        "integration_all_control": guarded(
+            consolePolicyDeniesIntegration="*", providerIDs=[], websearchIDs=[],
+        ),
+        "integration_all": guarded(consolePolicyDeniesIntegration="*"),
+        "integration_provider_control": guarded(
+            consolePolicyDeniesIntegration=f"{PROVIDER}*", providerIDs=[], websearchIDs=[],
+        ),
+        "integration_provider": guarded(consolePolicyDeniesIntegration=f"{PROVIDER}*"),
+    }
+    return runs
+
+
+class VerdictTests(unittest.TestCase):
+    """WI#996: strict PASS/INCONCLUSIVE/FAIL over both observed surfaces."""
+
+    def test_control_observing_skill_and_instruction_passes(self):
+        self.assertEqual(_verdict(_complete_runs(), PROVIDER)[0], 0)
+
+    def test_guarded_instruction_fails(self):
+        runs = _complete_runs()
+        runs["guarded"]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 1)
+
+    def test_guarded_skill_fails(self):
+        runs = _complete_runs()
+        runs["guarded"]["consoleSkills"] = [CONSOLE_SKILL]
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 1)
+
+    def test_every_guarded_run_is_checked_for_instructions(self):
+        for name in (
+            "project_allow",
+            "organization_guarded",
+            "console_policy",
+            "integration_all",
+            "integration_provider",
+        ):
+            with self.subTest(run=name):
+                runs = _complete_runs()
+                runs[name]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
+                self.assertEqual(_verdict(runs, PROVIDER)[0], 1)
+
+    def test_control_without_instruction_is_inconclusive(self):
+        runs = _complete_runs()
+        runs["control"]["instructionNotices"] = []
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 2)
+
+    def test_control_without_skill_is_inconclusive(self):
+        runs = _complete_runs()
+        runs["control"]["consoleSkills"] = []
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 2)
 
 
 if __name__ == "__main__":
