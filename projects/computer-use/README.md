@@ -151,8 +151,8 @@ only the connector:
 restrict,command="/home/desktop-user/.local/bin/lunarwing-computer" ssh-ed25519 AAAA... lunarwing-computer
 ```
 
-On the LunarWing host, configure an SSH alias (`my-desktop`) with the desktop
-user, that identity file and a verified known-hosts entry, then:
+On the LunarWing host, register the connector with every SSH option on the
+command line and the system ssh config skipped:
 
 ```bash
 lunarwing mcp add computer --transport stdio \
@@ -160,7 +160,11 @@ lunarwing mcp add computer --transport stdio \
   --arg=-F --arg=/dev/null \
   --arg=-T --arg=-o --arg=BatchMode=yes \
   --arg=-o --arg=StrictHostKeyChecking=yes \
-  --arg=my-desktop --arg=/home/desktop-user/.local/bin/lunarwing-computer \
+  --arg=-o --arg=IdentitiesOnly=yes \
+  --arg=-o --arg=UserKnownHostsFile=/home/<tenant>/.ssh/known_hosts_computer \
+  --arg=-i --arg=/home/<tenant>/.ssh/computer_key \
+  --arg=desktop-user@127.0.0.1 \
+  --arg=/home/desktop-user/.local/bin/lunarwing-computer \
   --interactive-only \
   --require-approval desktop_type_text \
   --require-approval desktop_key \
@@ -168,13 +172,20 @@ lunarwing mcp add computer --transport stdio \
   --require-approval desktop_drag
 ```
 
-`-F /dev/null` skips the system-wide ssh config. Every option this
-registration needs is explicit on the command line, and the flag keeps the
-server robust against host quirks such as the implied user namespace that
-systemd 258+ creates for tenant daemons: inside it, host-root-owned files such
-as `/etc/ssh/ssh_config.d/*` stat as `nobody:nobody` and OpenSSH's strict
-ownership check aborts ssh before it connects (WI#991). Use the same flag for
-any other ssh-based MCP registration.
+`-F /dev/null` skips BOTH the per-user and the system-wide ssh config, so the
+registration must carry the identity file, the known-hosts file and the target
+itself — as above, and as `lunarwing mcp add --help` shows. That independence
+is deliberate: a tenant daemon that requests any mount namespace is put into
+an implied user namespace, where host-root-owned files such as
+`/etc/ssh/ssh_config.d/*` stat as `nobody:nobody` and OpenSSH's strict
+ownership check aborts ssh before it connects (WI#991). Managed tenant daemons
+no longer request one (`PrivateTmp=` is off; see
+`docs/ops/MULTITENANCY-PRODUCTION.md`), but an ssh-based registration that
+names every file it needs keeps working even where that cannot be guaranteed.
+
+An `ssh` alias in the tenant's own `~/.ssh/config` also works — register
+without `-F /dev/null` then, and note that the system drop-ins are read from
+whatever context the daemon runs in.
 
 SSH provides authentication and encryption; the connector itself listens on
 nothing. LunarWing does not pass `SSH_AUTH_SOCK` to stdio servers, and
