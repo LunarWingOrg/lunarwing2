@@ -471,6 +471,19 @@ tenant_mkdir_p() {  # <tenant> <dir>
   "${drop[@]}" mkdir -p -- "$dir"
 }
 
+# WI#991 (ARH-2): the tenant daemon runs without PrivateTmp= (a mount
+# namespace would drag it into an implied user namespace), so give it a
+# private 0700 scratch directory instead of the host-wide /tmp. Created as the
+# tenant for the same reason tenant_mkdir_p exists: root must not create
+# directories through tenant-controlled components. Idempotent, so renders and
+# upgrades can call it unconditionally.
+ensure_tenant_tmp_dir() {  # <tenant>
+  local name="$1" dir
+  dir="$(tenant_tmp_dir "$name")"
+  tenant_mkdir_p "$name" "$dir" || return 1
+  tenant_chmod "$name" 0700 "$dir"
+}
+
 # Append complete lines (stdin) to a tenant-owned env file without root ever
 # opening the tenant-writable path (WI#390): the current content is staged out
 # (read as the tenant), the new lines land on the staged copy, and the result
@@ -1205,6 +1218,11 @@ write_tenant_lunarwing_env() {
   local state_dir run_dir
   state_dir="$(tenant_state_dir "$name")"
   run_dir="$(tenant_run_dir "$name")"
+  # WI#991 (ARH-2): the daemon has no PrivateTmp=, so it needs its own
+  # scratch directory; TMPDIR points every std::env::temp_dir() consumer
+  # (attachments, http save_to, the builder) at it.
+  ensure_tenant_tmp_dir "$name" \
+    || die "could not prepare $(tenant_tmp_dir "$name") for tenant '$name'"
 
   # WI#390 (review IG-1): every existing-value read below comes from ONE
   # root-private snapshot per file, taken as the tenant — never from root
@@ -1577,6 +1595,8 @@ write_tenant_lunarwing_env() {
   staged_env="$(mktemp)" || die "could not stage the env render for tenant '$name'"
   cat >"$staged_env" <<ENVEOF
 LUNARWING_BASE_DIR=$state_dir
+# WI#991: per-tenant scratch space (the daemon runs without PrivateTmp=)
+TMPDIR=$(tenant_tmp_dir "$name")
 LUNARWING_SOCKET=$run_dir/lunarwing.sock
 
 # Database
@@ -3205,6 +3225,23 @@ patch_tenant_env() {
   local env_path
   env_path="$(tenant_env_dir "$name")/lunarwing.env"
   [[ -f "$env_path" ]] || die "env file not found: $env_path"
+
+  # WI#991 (ARH-2): the daemon no longer runs with PrivateTmp=, so it writes
+  # into a per-tenant 0700 directory instead of the host-wide /tmp. Tenants
+  # created before this change get the directory and the TMPDIR line here on
+  # their next upgrade/re-render; an operator-set TMPDIR is left alone.
+  local tenant_tmp
+  tenant_tmp="$(tenant_tmp_dir "$name")"
+  ensure_tenant_tmp_dir "$name" || die "could not prepare $tenant_tmp for tenant '$name'"
+  if grep -qx "TMPDIR=$tenant_tmp" "$env_path"; then
+    say "TMPDIR already set in $env_path (skipping)"
+  elif grep -q '^TMPDIR=' "$env_path"; then
+    say "TMPDIR already set in $env_path to another value (skipping)"
+  else
+    printf '\n# WI#991: per-tenant scratch space (the daemon runs without PrivateTmp=)\nTMPDIR=%s\n' "$tenant_tmp" \
+      | _tenant_env_append "$name" "$env_path" || die "could not safely update $env_path"
+    say "added TMPDIR=$tenant_tmp to $env_path"
+  fi
 
   # LUNARWING_OWNER_ID: sets the daemon's DB-scoping owner_id so sessions,
   # memory, and settings are isolated per tenant. Without it the daemon
