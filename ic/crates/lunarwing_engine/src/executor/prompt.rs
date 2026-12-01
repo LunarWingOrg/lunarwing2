@@ -82,6 +82,46 @@ const CODEACT_POSTAMBLE: &str = include_str!("../../prompts/codeact_postamble.md
 /// Keep this value in sync with the host's `llm::SILENT_REPLY_TOKEN`.
 pub const SILENT_REPLY_TOKEN: &str = "NO_REPLY";
 
+/// Whether `text` is the silent reply token, tolerating trailing
+/// whitespace/punctuation up to four characters.
+///
+/// This is the single engine-side definition of the room silence check; the
+/// orchestrator outcome parser and the streaming delta gate both use it so a
+/// token can never be suppressed from one path and delivered by the other.
+pub fn is_silent_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed == SILENT_REPLY_TOKEN
+        || trimmed.starts_with(SILENT_REPLY_TOKEN)
+            && trimmed.len() <= SILENT_REPLY_TOKEN.len() + 4
+            && trimmed[SILENT_REPLY_TOKEN.len()..]
+                .chars()
+                .all(|c| c.is_whitespace() || c.is_ascii_punctuation())
+}
+
+/// Whether `text` could still become a silent reply if more text arrived.
+///
+/// Streaming consumers hold leading response text while this is true so a
+/// partial [`SILENT_REPLY_TOKEN`] is never rendered before the turn outcome is
+/// known, then release the held text once it can no longer be a silent reply.
+/// The acceptance window mirrors [`is_silent_reply`]: the token optionally
+/// followed by at most four whitespace/punctuation chars, surrounded by
+/// whitespace.
+pub fn is_silent_reply_prefix(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.strip_prefix(SILENT_REPLY_TOKEN) {
+        Some(rest) => {
+            rest.len() <= 4
+                && rest
+                    .chars()
+                    .all(|c| c.is_whitespace() || c.is_ascii_punctuation())
+        }
+        None => SILENT_REPLY_TOKEN.starts_with(trimmed),
+    }
+}
+
 /// Well-known title for the CodeAct preamble overlay.
 pub const PREAMBLE_OVERLAY_TITLE: &str = "prompt:codeact_preamble";
 
@@ -469,6 +509,54 @@ mod tests {
         assert!(prompt.contains("Do not share their private context"));
         assert!(prompt.contains("respond with ONLY: NO_REPLY"));
         assert!(prompt.contains("It must be your ENTIRE message"));
+    }
+
+    #[test]
+    fn silent_reply_accepts_the_token_with_bounded_punctuation() {
+        for text in [
+            "NO_REPLY",
+            " NO_REPLY\n",
+            "NO_REPLY...",
+            "NO_REPLY! ",
+            "\tNO_REPLY.",
+        ] {
+            assert!(is_silent_reply(text), "{text:?} should be a silent reply");
+        }
+        for text in ["NO_REPLY says hi", "NO_REPLY.....", "NO", "hello"] {
+            assert!(
+                !is_silent_reply(text),
+                "{text:?} should not be a silent reply"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_reply_prefix_holds_exactly_the_possible_token() {
+        // Partial and complete spellings of the token are prefixes; the first
+        // character that rules the token out releases the held text.
+        for text in [
+            "",
+            " ",
+            "N",
+            "NO",
+            "NO_",
+            "NO_RE",
+            "NO_REPL",
+            "NO_REPLY",
+            "NO_REPLY!",
+            "NO_REPLY...",
+        ] {
+            assert!(is_silent_reply_prefix(text), "{text:?} should be held");
+        }
+        for text in [
+            "X",
+            "NO_REPLY says hi",
+            "NO_REPLY.....",
+            "NO_REPLYX",
+            "not a reply",
+        ] {
+            assert!(!is_silent_reply_prefix(text), "{text:?} should stream");
+        }
     }
 
     #[test]

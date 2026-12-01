@@ -48,6 +48,7 @@ use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
 use crate::types::thread::{Thread, ThreadState, ThreadType};
 
 use super::llm_stream::{LlmStreamDelta, collect_llm_stream};
+use super::prompt::{is_silent_reply, is_silent_reply_prefix};
 use super::scripting::{
     execute_code_with_action_limit, json_to_monty, monty_to_json, monty_to_string,
 };
@@ -798,6 +799,7 @@ async fn handle_llm_complete(
     };
 
     let thread_id = thread.id;
+    let room_turn = thread.is_room_turn();
 
     // Acquire and collect the stream as one cancellable unit. Returning `None`
     // drops this future, which owns and drops the acquisition future or the
@@ -809,6 +811,13 @@ async fn handle_llm_complete(
                 Err(error) => return (Err(error), Vec::new(), false),
             };
             let mut emitted_text = false;
+            // A room turn that decides to stay quiet answers with the silent
+            // reply token, but the outcome parser only sees it after the whole
+            // turn finishes. Hold leading text while it could still be that
+            // token so a channel never renders `NO_REPLY` as a delta first
+            // (WI#990); release the hold on the first character that rules the
+            // token out, and let direct turns stream verbatim as before.
+            let mut held_text = room_turn.then(String::new);
             let collection = collect_llm_stream(stream, |delta| {
                 let Some(tx) = event_tx else {
                     if matches!(delta, LlmStreamDelta::Text(_)) {
@@ -817,12 +826,23 @@ async fn handle_llm_complete(
                     return;
                 };
                 let kind = match delta {
-                    LlmStreamDelta::Text(content) => {
-                        emitted_text = true;
-                        EventKind::ResponseDelta {
-                            content: content.to_string(),
+                    LlmStreamDelta::Text(content) => match held_text.take() {
+                        Some(mut held) => {
+                            held.push_str(content);
+                            if is_silent_reply_prefix(&held) {
+                                held_text = Some(held);
+                                return;
+                            }
+                            emitted_text = true;
+                            EventKind::ResponseDelta { content: held }
                         }
-                    }
+                        None => {
+                            emitted_text = true;
+                            EventKind::ResponseDelta {
+                                content: content.to_string(),
+                            }
+                        }
+                    },
                     LlmStreamDelta::Reasoning(content) => EventKind::ReasoningDelta {
                         content: content.to_string(),
                     },
@@ -830,6 +850,20 @@ async fn handle_llm_complete(
                 let _ = tx.send(ThreadEvent::new(thread_id, kind));
             })
             .await;
+            // A held tail that is not the token is real response text (for
+            // example a reply cut off at `NO_RE`); release it so the stream
+            // matches the outcome parser, which only suppresses the token.
+            if let Some(held) = held_text.take()
+                && !held.is_empty()
+                && !is_silent_reply(&held)
+                && let Some(tx) = event_tx
+            {
+                emitted_text = true;
+                let _ = tx.send(ThreadEvent::new(
+                    thread_id,
+                    EventKind::ResponseDelta { content: held },
+                ));
+            }
             (collection.result, collection.observations, emitted_text)
         })
         .await;
@@ -2793,18 +2827,6 @@ fn sync_visible_outcome(thread: &mut Thread, outcome: &ThreadOutcome) {
     }
 }
 
-fn is_silent_reply(text: &str) -> bool {
-    use crate::executor::prompt::SILENT_REPLY_TOKEN;
-
-    let trimmed = text.trim();
-    trimmed == SILENT_REPLY_TOKEN
-        || trimmed.starts_with(SILENT_REPLY_TOKEN)
-            && trimmed.len() <= SILENT_REPLY_TOKEN.len() + 4
-            && trimmed[SILENT_REPLY_TOKEN.len()..]
-                .chars()
-                .all(|c| c.is_whitespace() || c.is_ascii_punctuation())
-}
-
 /// Parse the orchestrator's return value into a ThreadOutcome.
 ///
 /// Fail-loud contract (WI#302): the `outcome` key is required and must be one
@@ -4692,6 +4714,149 @@ FINAL(ok)
         let outcome = parse_outcome(&result, child.is_room_turn());
         assert!(
             matches!(outcome, ThreadOutcome::Completed { response: Some(r) } if r == "NO_REPLY")
+        );
+    }
+
+    // ── Silent-token delta gating (WI#990) ──────────────────────
+
+    /// Streams one fixed reply as the given text deltas, then completes.
+    struct ScriptedReplyLlm {
+        deltas: Vec<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmBackend for ScriptedReplyLlm {
+        async fn complete(
+            &self,
+            _: &[ThreadMessage],
+            _: &[crate::types::capability::ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmOutput, EngineError> {
+            Err(EngineError::Llm {
+                kind: ModelFailureKind::Internal,
+                reason: "blocking completion must not be called".into(),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _: &[ThreadMessage],
+            _: &[crate::types::capability::ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmStream<'a>, EngineError> {
+            let mut chunks: Vec<Result<LlmStreamChunk, EngineError>> = self
+                .deltas
+                .iter()
+                .map(|delta| Ok(LlmStreamChunk::TextDelta(delta.to_string())))
+                .collect();
+            chunks.push(Ok(LlmStreamChunk::Done {
+                usage: None,
+                finish_reason: "stop".into(),
+            }));
+            Ok(futures::stream::iter(chunks).boxed())
+        }
+
+        fn model_name(&self) -> &str {
+            "scripted-reply"
+        }
+    }
+
+    /// Runs one scripted reply through the default orchestrator and returns
+    /// the outcome plus the `ResponseDelta` contents the turn emitted.
+    async fn run_scripted_reply(
+        deltas: Vec<&'static str>,
+        shared_conversation: bool,
+    ) -> (ThreadOutcome, Vec<String>) {
+        let mut thread = Thread::new(
+            "group conversation",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig {
+                shared_conversation,
+                ..ThreadConfig::default()
+            },
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+
+        let llm: Arc<dyn LlmBackend> = Arc::new(ScriptedReplyLlm { deltas });
+        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
+        let leases = Arc::new(LeaseManager::new());
+        let policy = Arc::new(PolicyEngine::new());
+        let (_signal_tx, mut signal_rx) = signal_channel(16);
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<ThreadEvent>(32);
+
+        let result = execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut thread,
+            &llm,
+            &effects,
+            &leases,
+            &policy,
+            &mut signal_rx,
+            &CancellationToken::new(),
+            Some(&event_tx),
+            None,
+            None,
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("orchestrator should complete");
+
+        let mut emitted = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let EventKind::ResponseDelta { content } = event.kind {
+                emitted.push(content);
+            }
+        }
+        (result.outcome, emitted)
+    }
+
+    #[tokio::test]
+    async fn room_silent_reply_never_streams_the_token_as_a_delta() {
+        // WI#990: the outcome parser already suppresses the token for room
+        // turns, but a channel rendering deltas would have printed the literal
+        // `NO_REPLY` before that parse ran. The delta sink must hold it.
+        let (outcome, emitted) = run_scripted_reply(vec!["NO", "_REPLY"], true).await;
+
+        assert!(
+            matches!(outcome, ThreadOutcome::Completed { response: None }),
+            "room silent reply must complete without response text"
+        );
+        assert!(
+            emitted.is_empty(),
+            "room silent reply must not stream any delta, got {emitted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn room_reply_that_starts_with_the_token_streams_once_it_continues() {
+        let (outcome, emitted) =
+            run_scripted_reply(vec!["NO_REPLY", " — here is the answer"], true).await;
+
+        assert!(
+            matches!(outcome, ThreadOutcome::Completed { response: Some(ref r) } if r == "NO_REPLY — here is the answer"),
+            "a continued reply is not silent and stays verbatim"
+        );
+        assert_eq!(
+            emitted,
+            vec!["NO_REPLY — here is the answer"],
+            "the held token is released with the text that rules it out"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_silent_token_streams_verbatim_as_before() {
+        let (outcome, emitted) = run_scripted_reply(vec!["NO", "_REPLY"], false).await;
+
+        assert!(
+            matches!(outcome, ThreadOutcome::Completed { response: Some(ref r) } if r == "NO_REPLY"),
+            "direct NO_REPLY stays verbatim visible text"
+        );
+        assert_eq!(
+            emitted,
+            vec!["NO", "_REPLY"],
+            "direct turns keep streaming every delta unchanged"
         );
     }
 
