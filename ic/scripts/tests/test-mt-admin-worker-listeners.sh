@@ -331,8 +331,8 @@ expect_finding "non-loopback IPv6 [::] listener flagged" "unexpected non-loopbac
 
 reset_fixtures
 assign_running kimi
-FIXTURE_LISTENERS[kimi/bridge]="  sl  local_address rem_address   st tx_queue
- 0: 00000000000000000000000001000000:1267 00000000000000000000000000000000:0000 0A 00"
+FIXTURE_LISTENERS[kimi/bridge]="$(listeners_with_wss kimi)
+ 3: 00000000000000000000000001000000:1267 00000000000000000000000000000000:0000 0A 00"
 mark_absent pebble
 mark_absent opencode
 mark_absent opencode2
@@ -341,6 +341,47 @@ if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" == *"worker listener audit: clean"* ]]; 
   pass "IPv6 ::1 listener is skipped"
 else
   fail "IPv6 ::1 listener is skipped (rc=$AUDIT_RC, output: $AUDIT_OUT)"
+fi
+
+# WI#994 ask #1: a bridge that is running and never bound its published port
+# used to audit clean. The published port must have a TCP listener.
+reset_fixtures
+assign_running kimi
+FIXTURE_LISTENERS[kimi/bridge]="$HDR
+ 0: 00000000:20FB 00000000:0000 0A 00"
+mark_absent pebble
+mark_absent opencode
+mark_absent opencode2
+run_audit
+expect_finding "a published WSS port with no listener is a finding (WI#994 ask #1)" \
+  "MISSING: published port 20014 has no TCP listener in the container"
+
+# ... and the published port must be reachable through the host forwarder,
+# which dials the container address, never the container's loopback.
+reset_fixtures
+assign_running kimi
+FIXTURE_LISTENERS[kimi/bridge]="$HDR
+ 0: 00000000:20FB 00000000:0000 0A 00
+ 1: 0100007F:4E2E 00000000:0000 0A 00"
+mark_absent pebble
+mark_absent opencode
+mark_absent opencode2
+run_audit
+expect_finding "a published port bound to container loopback only is a finding" \
+  "UNREACHABLE: published port 20014 is bound to container loopback only: 127.0.0.1:20014/tcp"
+
+# The audit names the published mapping so the host port can be confirmed
+# without reading the ports registry.
+reset_fixtures
+assign_running pebble
+mark_absent opencode
+mark_absent opencode2
+mark_absent kimi
+run_audit
+if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" == *"published: 127.0.0.1:8443 -> 8443/tcp (host loopback)"* ]]; then
+  pass "the audit prints the published host mapping"
+else
+  fail "the audit prints the published host mapping (rc=$AUDIT_RC, output: $AUDIT_OUT)"
 fi
 
 # 10. An unreadable netns is a finding, never a silent skip.

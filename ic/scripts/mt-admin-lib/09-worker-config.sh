@@ -3647,7 +3647,7 @@ worker_listeners() {  # <tenant>
   ensure_container_runtime
   require_cmd jq
 
-  local findings=0 lane container wss_port bindings bad listeners report rc
+  local findings=0 lane container wss_port bindings bad listeners report rc published
   local inspect_out state pid
   local health_port role
   local -a lanes=(pebble opencode opencode2 kimi lunardepth)
@@ -3706,6 +3706,17 @@ worker_listeners() {  # <tenant>
       elif [[ -n "$bad" ]]; then
         while IFS= read -r line; do say "  EXPOSURE: published mapping off host loopback: $line"; done <<< "$bad"
         findings=$((findings + 1))
+      fi
+      # WI#994 ask #1: name the mapping itself, so "is the tenant's port
+      # actually published to host loopback, and at which number?" is answered
+      # by this audit instead of by guessing from the registry.
+      published="$(printf '%s' "$bindings" | jq -r '
+        to_entries[] | .key as $port | .value[] |
+        (.HostIp // "") as $ip |
+        (if ($ip | test(":")) then "[\($ip)]" else $ip end) as $shown |
+        "  published: \($shown):\(.HostPort) -> \($port) (\(if $ip == "127.0.0.1" or $ip == "::1" then "host loopback" else "NOT loopback" end))"' 2>/dev/null || true)"
+      if [[ -n "$published" ]]; then
+        while IFS= read -r line; do say "$line"; done <<< "$published"
       else
         say "  published mappings: host loopback only"
       fi
@@ -3734,21 +3745,46 @@ worker_listeners() {  # <tenant>
         split($2, parts, ":")
         hex = parts[1]
         port = hex2dec(parts[2])
+        loopback = 0
         if (length(hex) == 8) {
-          if (hex == "0100007F") next                    # 127.0.0.1
-          host = (hex == "00000000") ? "0.0.0.0" : "ipv4-specific"
+          if (hex == "0100007F") { loopback = 1; host = "127.0.0.1" }
+          else host = (hex == "00000000") ? "0.0.0.0" : "ipv4-specific"
         } else {
-          if (hex == "00000000000000000000000001000000") next  # ::1
-          host = (hex == "00000000000000000000000000000000") ? "::" : "ipv6-specific"
+          if (hex == "00000000000000000000000001000000") { loopback = 1; host = "::1" }
+          else host = (hex == "00000000000000000000000000000000") ? "::" : "ipv6-specific"
         }
-        if ($4 == "0A" && (port == health || (wss != "" && port == wss))) {
+        # WI#994 ask #1: the published WSS port must be bound AND reachable
+        # through the host forwarder, which dials the container address, not
+        # the container loopback. Any TCP LISTEN proves the bind; a
+        # loopback-only bind cannot answer the host and is reported.
+        if (proto == "tcp" && wss != "" && port == wss) {
+          seen_wss = 1
+          if (loopback) {
+            printf "  UNREACHABLE: published port %d is bound to container loopback only: %s:%d/tcp\n", port, host, port
+            bad++
+          } else {
+            printf "  expected non-loopback bind (published on host loopback): %s:%d/%s\n", host, port, proto
+          }
+          next
+        }
+        if (loopback) next
+        if ($4 == "0A" && port == health) {
           printf "  expected non-loopback bind (published on host loopback): %s:%d/%s\n", host, port, proto
           next
         }
         printf "  EXPOSURE: unexpected non-loopback listener: %s:%d/%s\n", host, port, proto
         bad++
       }
-      END { exit (bad > 0 ? 1 : 0) }
+      END {
+        # WI#994 ask #1: "clean" used to mean "no unexpected listeners", so a
+        # bridge that is running and never bound its published port audited
+        # clean. A published port with no TCP listener is a finding.
+        if (wss != "" && !seen_wss) {
+          printf "  MISSING: published port %s has no TCP listener in the container (running bridge never bound it)\n", wss
+          bad++
+        }
+        exit (bad > 0 ? 1 : 0)
+      }
     ')" && rc=0 || rc=$?
     if [[ -n "$report" ]]; then
       while IFS= read -r line; do say "$line"; done <<< "$report"
