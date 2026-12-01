@@ -4212,7 +4212,10 @@ fn read_attachments(paths: &[String]) -> Result<Vec<wit_channel::Attachment>, St
 
     let mut attachments = Vec::with_capacity(paths.len());
     let mut total_bytes: u64 = 0;
-    let tmp_base = std::path::Path::new("/tmp");
+    // WI#991: the daemon runs without PrivateTmp=, so its temporary directory
+    // is the per-tenant 0700 scratch dir mt-admin points TMPDIR at; /tmp is
+    // only the fallback on an unmanaged host.
+    let tmp_base = std::env::temp_dir();
     let base_dir = crate::bootstrap::lunarwing_base_dir();
     // Legacy default base dir (`~/.ironclaw`) is still accepted so attachments
     // keep working on installs that predate the rename.
@@ -4221,16 +4224,18 @@ fn read_attachments(paths: &[String]) -> Result<Vec<wit_channel::Attachment>, St
         .unwrap_or_default();
 
     for path in paths {
-        // Validate paths are under /tmp/ or the base dir to prevent arbitrary file reads
-        let validated = crate::tools::builtin::path_utils::validate_path(path, Some(tmp_base))
+        // Validate paths are under the temporary directory or the base dir to
+        // prevent arbitrary file reads
+        let validated = crate::tools::builtin::path_utils::validate_path(path, Some(&tmp_base))
             .or_else(|_| crate::tools::builtin::path_utils::validate_path(path, Some(&base_dir)))
             .or_else(|_| {
                 crate::tools::builtin::path_utils::validate_path(path, Some(&legacy_home_base))
             });
         let validated = validated.map_err(|e| {
             format!(
-                "Invalid attachment path '{}': must be under /tmp/ or the LunarWing base directory ({}): {}",
+                "Invalid attachment path '{}': must be under {} or the LunarWing base directory ({}): {}",
                 path,
+                tmp_base.display(),
                 base_dir.display(),
                 e
             )
