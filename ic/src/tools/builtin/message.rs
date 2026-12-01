@@ -195,8 +195,8 @@ impl Tool for MessageTool {
         "Send a message to a channel. If channel/target omitted, uses the current conversation's \
          channel and sender/group. Use to proactively message users on any connected channel. \
          Supports file attachments: first download the file with the http tool using save_to \
-         (e.g., http GET https://picsum.photos/800/600 save_to=/tmp/photo.jpg; the path must \
-         stay inside the daemon's temporary directory, TMPDIR), then pass \
+         (e.g., http GET https://picsum.photos/800/600 save_to=<TMPDIR>/photo.jpg; the path must \
+         be absolute and stay inside the daemon's temporary directory, TMPDIR), then pass \
          the file path in the attachments array. Images are sent as photos on XMPP. \
          - Signal: target accepts E.164 (+1234567890) or group ID \
          - XMPP: target accepts username or chat ID \
