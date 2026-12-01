@@ -799,6 +799,27 @@ for launcher in pebble4lunarwing/entrypoint-split.sh kimicode4lunarwing/entrypoi
   fi
 done
 
+# WI#994: the runner socket lives in the named IPC volume, which survives
+# container recreate, so a crashed runner used to leave an entry that made every
+# later start refuse ("stale runner socket is foreign or not a socket") and the
+# lane never bound its port. The split-task entrypoint must clear that path
+# before it execs the runner. Exercise the real script as this uid (the value
+# PEBBLE_TASK_UID carries in the image), with a stale non-socket entry planted;
+# the exec of the runner binary fails on a dev host, which is fine — the pin is
+# the state of the path after the clear.
+stale_root="$(mktemp -d)"
+mkdir -p "$stale_root/runner"
+: >"$stale_root/runner/task-runner.sock"
+env LUNARWING_CONTAINER_ROLE=split-task PEBBLE_TASK_UID="$(id -u)" \
+  PEBBLE_TASK_RUNNER_SOCKET="$stale_root/runner/task-runner.sock" \
+  bash "$HARNESS_REPO_ROOT/pebble4lunarwing/entrypoint.sh" >/dev/null 2>&1 || true
+if [[ ! -e "$stale_root/runner/task-runner.sock" ]]; then
+  pass 'pebble split-task entrypoint clears a stale runner socket before exec (WI#994)'
+else
+  fail 'pebble split-task entrypoint leaves a stale runner socket in place (WI#994)'
+fi
+rm -rf "$stale_root"
+
 if [[ "$failures" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$failures"
   exit 1

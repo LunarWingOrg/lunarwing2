@@ -24,6 +24,21 @@ if [[ "${LUNARWING_CONTAINER_ROLE:-}" == "split-task" ]]; then
   export LUNARWING_TASK_RUNNER_REMOTE=1
   export LUNARWING_TASK_RUNNER_SOCKET="$TASK_RUNNER_SOCKET"
   export LUNARWING_TASK_RUNNER_STATE_FILE="${PEBBLE_TASK_RUNNER_STATE_FILE:-$(dirname "$TASK_RUNNER_SOCKET")/task-runner-state.json}"
+  # WI#994: the runner socket lives in the named IPC volume, which survives
+  # container recreate, so a crashed runner (or an image whose runner used a
+  # different uid) leaves an entry here that would wedge every later start: the
+  # runner refused it and the bridge then waited 120s for a socket that never
+  # appeared, which the daemon only ever saw as "Connection refused". Clear it
+  # before exec. rm never follows a symlink for the final component; a
+  # directory is refused rather than removed.
+  if [[ -e "$TASK_RUNNER_SOCKET" || -L "$TASK_RUNNER_SOCKET" ]]; then
+    if [[ -d "$TASK_RUNNER_SOCKET" && ! -L "$TASK_RUNNER_SOCKET" ]]; then
+      echo "[entrypoint] refusing to clear $TASK_RUNNER_SOCKET: it is a directory" >&2
+      exit 1
+    fi
+    rm -f -- "$TASK_RUNNER_SOCKET" \
+      || echo "[entrypoint] WARNING: could not clear stale runner socket $TASK_RUNNER_SOCKET" >&2
+  fi
   export LUNARWING_TOOL_PROXY_DIR="${LUNARWING_TOOL_PROXY_DIR:-/run/lunarwing-shared/tool-proxy}"
   export HOME=/home/pebbletask GOPATH=/home/pebbletask/go GOCACHE=/home/pebbletask/.cache/go-build
   export CARGO_HOME=/home/pebbletask/.cargo
