@@ -517,8 +517,14 @@ impl StdioMcpTransport {
         );
         match error {
             ToolError::ExternalService(message) => ToolError::ExternalService(format!(
-                "{message}\n[{}] child stderr (last {} bytes):\n{tail}",
-                self.server_name, MCP_STDERR_TAIL_BYTES
+                "{message}\n[{}] child stderr (last {} bytes):\n{}",
+                self.server_name,
+                MCP_STDERR_TAIL_BYTES,
+                // ARR-3 (WI#991 rework): callers log this error through
+                // Display (`extensions/manager.rs` does at WARN), so a raw
+                // newline in an untrusted child's stderr would start a fresh
+                // log line. Escape it; the content is still readable.
+                tail.escape_debug()
             )),
             other => other,
         }
@@ -678,6 +684,41 @@ mod tests {
         assert!(
             text.contains("Bad owner or permissions"),
             "error should carry the child's stderr: {text}"
+        );
+
+        transport.shutdown().await.expect("shutdown should succeed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_request_escapes_child_stderr_newlines() {
+        let env: HashMap<String, String> = HashMap::new();
+        let transport = StdioMcpTransport::spawn(
+            "test-stderr-escape",
+            "sh",
+            [
+                "-c",
+                "printf 'first line\\nsecond line\\n' >&2; exit 1",
+            ],
+            &env,
+            false,
+            None,
+        )
+        .await
+        .expect("spawn shell");
+
+        let error = transport
+            .send(&McpRequest::new(1, "initialize", None), &HashMap::new())
+            .await
+            .expect_err("child exits before answering");
+        let text = error.to_string();
+        assert!(
+            text.contains("first line\\nsecond line"),
+            "child stderr must be escaped into one log line: {text}"
+        );
+        assert!(
+            !text.contains("first line\nsecond line"),
+            "child stderr must not carry raw newlines: {text}"
         );
 
         transport.shutdown().await.expect("shutdown should succeed");
