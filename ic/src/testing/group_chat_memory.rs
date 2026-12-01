@@ -6,11 +6,18 @@ use async_trait::async_trait;
 use crate::db::Database;
 use crate::tools::ToolRegistry;
 use crate::tools::builtin::memory::WorkspaceResolver;
-use crate::tools::builtin::{MemoryReadTool, MemorySearchTool, MemoryTreeTool, MemoryWriteTool};
+use crate::tools::builtin::{
+    AttachmentStoreTool, MemoryReadTool, MemorySearchTool, MemoryTreeTool, MemoryWriteTool,
+};
 use crate::workspace::{Workspace, paths};
 
 pub const OWNER_SCOPE: &str = "wi975-owner";
 pub const GUEST_SCOPE: &str = "wi975-guest";
+
+/// Seeded attachment document path (one per workspace scope).
+pub fn attachment_probe_path() -> &'static str {
+    "attachments/seed/seed-1/probe.md"
+}
 
 #[derive(Clone, Copy)]
 pub struct RoomSender {
@@ -73,7 +80,8 @@ impl RoomMemoryHarness {
         registry.register_sync(Arc::new(MemorySearchTool::new(resolver.clone())));
         registry.register_sync(Arc::new(MemoryWriteTool::new(resolver.clone())));
         registry.register_sync(Arc::new(MemoryReadTool::new(resolver.clone())));
-        registry.register_sync(Arc::new(MemoryTreeTool::new(resolver)));
+        registry.register_sync(Arc::new(MemoryTreeTool::new(resolver.clone())));
+        registry.register_sync(Arc::new(AttachmentStoreTool::new(resolver)));
         registry
     }
 
@@ -130,6 +138,13 @@ async fn seed_workspaces(db: Arc<dyn Database>) -> HashMap<String, Arc<Workspace
                 .await
                 .expect("seed room-memory document"); // safety: cfg(test)-only harness, fresh temp DB
         }
+        workspace
+            .write(
+                attachment_probe_path(),
+                &format!("{scope_id} attachment sentinel"),
+            )
+            .await
+            .expect("seed attachment document"); // safety: cfg(test)-only harness, fresh temp DB
         workspaces.insert(scope_id.to_string(), workspace);
     }
     workspaces
@@ -147,6 +162,21 @@ pub fn memory_probe_calls(marker: &str) -> Vec<(&'static str, serde_json::Value)
         (
             "memory_write",
             serde_json::json!({"target": "daily_log", "content": format!("{marker}-daily")}),
+        ),
+    ]
+}
+
+/// WI#1000: a list and a read of the cross-channel attachment store. In a
+/// shared room both must be refused before the workspace resolver runs.
+pub fn attachment_probe_calls() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "attachment_store",
+            serde_json::json!({"action": "list"}),
+        ),
+        (
+            "attachment_store",
+            serde_json::json!({"action": "read", "path": attachment_probe_path()}),
         ),
     ]
 }
