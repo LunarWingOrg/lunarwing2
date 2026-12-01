@@ -49,9 +49,16 @@ For managed multi-tenant starts and upgrades, mt-admin additionally verifies
 that the sole process on the registered port is the managed service's bridge
 child (systemd `MainPID` or OpenRC `child_pid`), that its executable is the
 checkout's current binary rather than a `(deleted)` old one, and that
-`/v1/status` reports the checkout's just-built source commit. The check runs on
-both init systems and fails the start or upgrade with the listener/managed PIDs,
-executables, and expected/reported commits when an old process survives.
+`/v1/status` reports the commit recorded by the `build-tenant` run that
+compiled the bridge. The expected commit is what was built, not the checkout
+HEAD at start time, so the WI#527 recovery restart of the previous build
+verifies cleanly; the recovery also returns the clone to the previous commit
+first. A bridge built from a checkout that predates these fields reports no
+identity, and is verified by the pid and executable checks only. The check
+runs on both init systems and fails the start or upgrade with the
+listener/managed PIDs, executables, and expected/reported commits when an old
+process survives; on failure it also stops the tenant daemon so it cannot
+poll the unverified bridge.
 
 ## API
 

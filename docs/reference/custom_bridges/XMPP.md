@@ -279,17 +279,29 @@ check through its normal start path. The check requires all of the following:
   OpenRC's `child_pid` record rather than the supervisor PID file);
 - `/proc/<pid>/exe` resolves to the checkout's managed bridge binary, not a
   replaced/`(deleted)` executable or another tenant's binary;
-- authenticated `/v1/status` reports a nonempty version and the same source
-  commit as the checkout that was just built (including `-dirty` when applicable).
+- when the build reports identity, authenticated `/v1/status` reports a
+  nonempty version and the commit recorded by the `build-tenant` run that
+  produced the bridge (including `-dirty` when applicable).
+
+The expected commit is the one `build-tenant` recorded when it compiled the
+bridge, not whatever HEAD the checkout holds when `start-tenant` runs. That
+matters after an aborted upgrade: the WI#527 recovery restarts the previous
+build, and the checkout is returned to its previous commit first, so the
+binary, the units and the source agree. A bridge built from a checkout older
+than this verification carries no version or build commit at all, so it is
+verified by the pid and executable checks only rather than failing every
+start of a tenant on an earlier release.
 
 The check retries for up to 15 seconds while a service finishes starting. A
-surviving old listener, a deleted executable, a missing identity field, or a
-commit mismatch fails the start or upgrade with the listener and managed PIDs,
-executables, and expected/reported commits in the error. This deliberately does
-not assume why an old process survived the stop. The listener lookup uses `ss`
-when iproute2 is installed and otherwise maps the listening socket inode from
-`/proc/net/tcp{,6}` to its `/proc/<pid>/fd` owners, so the check does not depend
-on `ss` being present. `curl`, `jq`, and `/proc` are required.
+surviving old listener, a deleted executable, a missing identity field on a
+build that reports one, or a commit mismatch fails the start or upgrade with
+the listener and managed PIDs, executables, and expected/reported commits in
+the error. A failed check also stops the tenant's `lunarwing` daemon, so it
+cannot poll (and replay from) an unverified bridge. This deliberately does
+not assume why an old process survived the stop. The listener lookup uses
+`ss` when iproute2 is installed and otherwise maps the listening socket inode
+from `/proc/net/tcp{,6}` to its `/proc/<pid>/fd` owners, so the check does not
+depend on `ss` being present. `curl`, `jq`, and `/proc` are required.
 
 ## See also
 
