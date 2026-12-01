@@ -1100,10 +1100,7 @@ impl Tool for McpToolWrapper {
         // autonomous execution and interactive-only servers of shared
         // conversations, so no grant can reach those contexts.
         self.always_requires_approval()
-            || !matches!(
-                self.requires_approval(_params),
-                ApprovalRequirement::Always
-            )
+            || !matches!(self.requires_approval(_params), ApprovalRequirement::Always)
     }
 }
 
@@ -2653,14 +2650,10 @@ mod tests {
         let params = serde_json::json!({});
 
         let wrapper = |name: &str, pinned: &[&str], interactive_only: bool| {
-            let mut config = McpServerConfig::new_stdio(
-                "desktop",
-                "connector",
-                Vec::new(),
-                HashMap::new(),
-            )
-            .with_always_require_approval(pinned.iter().copied())
-            .with_interactive_only(interactive_only);
+            let mut config =
+                McpServerConfig::new_stdio("desktop", "connector", Vec::new(), HashMap::new())
+                    .with_always_require_approval(pinned.iter().copied())
+                    .with_interactive_only(interactive_only);
             config.name = format!("desktop-{name}");
             let mut client = McpClient::new("http://localhost:8080");
             client.server_config = Some(config);
