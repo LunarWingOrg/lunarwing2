@@ -179,6 +179,22 @@ where
 }
 
 fn prepare_listener(socket_path: &Path) -> RunnerResult<UnixListener> {
+    prepare_listener_for_uid(socket_path, tool_proxy::bridge_uid()?)
+}
+
+/// Bind the runner socket, clearing whatever a crashed runner left behind.
+///
+/// WI#994: the socket lives in a named volume (`lunarwing-<lane>-<tenant>-ipc-v2`)
+/// that survives container recreate, so one stale entry used to fail every later
+/// start with "stale runner socket is foreign or not a socket" and the lane never
+/// bound its port. The kimi and opencode runners have always unlinked the path
+/// before `listen()`; this runner now does the same for every entry it could
+/// legitimately inherit — a socket it owns (whose peer is gone) and any
+/// non-directory leftover (a partial file from a failed start, a FIFO, a
+/// symlink; unlinking never follows the final component). Only a socket owned
+/// by another uid stays refused: this lane's runner is never root, and a
+/// cross-uid entry is not something a crashed instance of this runner produces.
+fn prepare_listener_for_uid(socket_path: &Path, uid: u32) -> RunnerResult<UnixListener> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     let parent = socket_path
@@ -195,13 +211,26 @@ fn prepare_listener(socket_path: &Path) -> RunnerResult<UnixListener> {
     if std::env::var("LUNARWING_TASK_RUNNER_REMOTE").as_deref() == Ok("1") {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))?;
     }
-    if let Ok(metadata) = std::fs::symlink_metadata(socket_path) {
-        if !metadata.file_type().is_socket() || metadata.uid() != tool_proxy::bridge_uid()? {
-            return Err(runner_error(
-                "stale runner socket is foreign or not a socket",
-            ));
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_dir() {
+                return Err(runner_error(format!(
+                    "runner socket path {} is a directory",
+                    socket_path.display()
+                )));
+            }
+            if file_type.is_socket() && metadata.uid() != uid {
+                return Err(runner_error(format!(
+                    "runner socket {} belongs to uid {}, not this runner's uid {uid}",
+                    socket_path.display(),
+                    metadata.uid()
+                )));
+            }
+            std::fs::remove_file(socket_path)?;
         }
-        std::fs::remove_file(socket_path)?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Box::new(error)),
     }
     let listener = UnixListener::bind(socket_path)?;
     if std::env::var("LUNARWING_TASK_RUNNER_REMOTE").as_deref() == Ok("1") {
@@ -610,6 +639,82 @@ mod tests {
             let mut reader = bytes.as_slice();
             assert!(next_line(&mut reader, &mut Vec::new()).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_listener_clears_a_dead_socket_and_partial_files() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let root = std::env::temp_dir().join(format!("pbr-listen-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create listener root");
+        let socket = root.join("runner.sock");
+        let uid = tool_proxy::bridge_uid().expect("own uid");
+        let listener = UnixListener::bind(&socket).expect("bind stale listener");
+        drop(listener);
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .expect("stale socket")
+                .file_type()
+                .is_socket()
+        );
+        let replacement = prepare_listener_for_uid(&socket, uid).expect("replace a dead socket");
+        drop(replacement);
+
+        // A failed start can leave a non-socket entry at the path. The named
+        // IPC volume keeps it across container recreate, so the next start must
+        // clear it too (WI#994).
+        std::fs::remove_file(&socket).expect("remove socket");
+        std::fs::write(&socket, b"partial").expect("write partial entry");
+        let replacement = prepare_listener_for_uid(&socket, uid).expect("replace a non-socket");
+        drop(replacement);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn prepare_listener_refuses_foreign_sockets_and_directories() {
+        let root = std::env::temp_dir().join(format!("pbr-listen-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create listener root");
+        let socket = root.join("runner.sock");
+        let uid = tool_proxy::bridge_uid().expect("own uid");
+        let held = UnixListener::bind(&socket).expect("bind foreign listener");
+        let foreign = uid.wrapping_add(1);
+        if foreign != uid {
+            assert!(
+                prepare_listener_for_uid(&socket, foreign).is_err(),
+                "a socket owned by another uid stays refused"
+            );
+            assert!(
+                std::fs::symlink_metadata(&socket).is_ok(),
+                "a foreign socket must not be unlinked"
+            );
+        }
+        drop(held);
+        std::fs::remove_file(&socket).expect("remove socket");
+        std::fs::create_dir_all(&socket).expect("plant a directory");
+        assert!(
+            prepare_listener_for_uid(&socket, uid).is_err(),
+            "a directory at the socket path is refused"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn prepare_listener_unlinks_a_symlink_without_touching_its_target() {
+        let root = std::env::temp_dir().join(format!("pbr-listen-symlink-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create listener root");
+        let socket = root.join("runner.sock");
+        let target = root.join("target");
+        std::fs::write(&target, b"keep").expect("write symlink target");
+        std::os::unix::fs::symlink(&target, &socket).expect("plant symlink");
+        let listener = prepare_listener_for_uid(&socket, tool_proxy::bridge_uid().expect("own uid"))
+            .expect("replace a symlinked path");
+        drop(listener);
+        assert_eq!(
+            std::fs::read(&target).expect("target survives"),
+            b"keep",
+            "removing the stale path must unlink the symlink, not follow it"
+        );
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
