@@ -5725,6 +5725,16 @@ runs before the redirection slice was split out all passed (slowest file
 load. Before any split the same host took about 248 s at four loops for the
 single file, against 3.4 s for the next-slowest file.
 
+**Re-measured 2026-12-01 at `3d8b0f29f`, with the deadline-denial case added
+to the words slice.** Both in-image steps pass at eight busy loops on cores
+0-3: the full gate command is 355 tests, 352 pass, 0 fail, 3 skipped,
+186.6 s of test time (354 / 351 / 0 / 3 in 140.9 s before the new case), and
+`npx tsc` is clean. The two heaviest slices run alone under the same load:
+`_pipes_test.js` 109 s for 25 cases and `_words_test.js` 100 s for 37 cases,
+18% and 17% of the 600 s limit. The new case never enters the deadline path
+at the real 2 s budget; it passes a copy with a 1 ms budget and asserts the
+denial reason.
+
 **Files that move together.** A new guard test slice must join
 `kimicode4lunarwing/scripts/package.json`'s `test` script and the `kimi`
 `input_files` manifest in `.gitlab/scripts/build-worker-image.sh`;
