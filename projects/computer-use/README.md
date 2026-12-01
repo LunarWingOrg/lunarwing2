@@ -90,6 +90,15 @@ The examples name the server `computer`, so LunarWing shows the tools as
 MCP tool name (without the server prefix) and can be repeated. A listed tool
 asks for approval on every call in interactive turns and never runs in
 routines, background jobs or missions, where nobody can approve it.
+`--allow-always-approval` opts a pinned tool into the explicit **Always**
+approval option: approving it once stores the ordinary per-user
+`tool_permissions.<tool> = always_allow` setting, so later calls in that tool
+run without a prompt. It is per tool and per user, persists across sessions
+and daemon restarts, and is revoked by deleting that setting. Repeat the flag
+for every pinned tool you want to be able to grant — a pin without it keeps
+offering one-time approval only. Global auto-approve still cannot bypass a
+pin, and a stored grant does not apply if the tool is pinned without the
+opt-in.
 `--interactive-only` keeps the tools out of routines, background jobs,
 missions and shared conversations (group chats and rooms): they run only in a
 private turn you are watching. Both flags are recommended for desktop control;
@@ -116,7 +125,9 @@ lunarwing mcp add computer --transport stdio \
   --require-approval desktop_type_text \
   --require-approval desktop_key \
   --require-approval desktop_click \
-  --require-approval desktop_drag
+  --require-approval desktop_drag \
+  --allow-always-approval desktop_type_text \
+  --allow-always-approval desktop_key
 ```
 
 Add `--env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus` for the
@@ -164,7 +175,9 @@ lunarwing mcp add computer --transport stdio \
   --require-approval desktop_type_text \
   --require-approval desktop_key \
   --require-approval desktop_click \
-  --require-approval desktop_drag
+  --require-approval desktop_drag \
+  --allow-always-approval desktop_type_text \
+  --allow-always-approval desktop_key
 ```
 
 SSH provides authentication and encryption; the connector itself listens on
@@ -336,9 +349,14 @@ Hyprland wiki's permissions page for the syntax of your version.
   and results say so, but that does not stop a model from following them; keep
   approvals on for input tools and watch the session.
 - **Approvals.** Register with `--interactive-only` and `--require-approval`
-  for the input tools you want confirmed every time. On wlroots compositors
-  there is no compositor-side consent dialog, so LunarWing's approval is the
-  gate.
+  for the input tools you want confirmed every time, and add
+  `--allow-always-approval` for the ones where you want the persistent
+  **Always** option (`desktop_key` and `desktop_type_text` in the examples).
+  Always is stored per user as `tool_permissions.<tool>` and survives new
+  sessions and daemon restarts; delete that setting to revoke it. Pointer
+  tools may be opted in the same way, but each raw tool name is its own
+  grant. On wlroots compositors there is no compositor-side consent dialog,
+  so LunarWing's approval is the gate.
 - **No listener, no upload.** The connector speaks MCP on stdin/stdout only,
   connects to the local compositor socket and session bus, runs `grim` with an
   argument list (no shell) and reads its image from a pipe. Screenshots and
