@@ -1143,10 +1143,12 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
     say "ERROR: cannot determine the XMPP bridge build commit for tenant '$name'" >&2
     return 1
   }
-  # Only the checkout source decides whether the build reports identity, so an
-  # unreadable or symlinked main.rs (and a tenant with no build record) reads
-  # back as "no": such a bridge is held to the pid and executable checks only,
-  # not failed for missing identity fields (MR !2941 review ARZ-1).
+  # A recorded build says whether its bridge reports identity; without one the
+  # checkout's bridge source decides, and an unreadable or symlinked main.rs
+  # reads back as "no" — that bridge is held to the pid and executable checks
+  # only rather than failed for missing identity fields. The one path to `yes`
+  # is a checkout whose HEAD cannot be read at all: identity is then required,
+  # i.e. fail closed (MR !2941 review ARZ-1).
   identity_supported="$(_tenant_xmpp_expected_identity_support "$name")" || identity_supported=yes
   expected_exe="$(realpath -e -- "$(tenant_repo "$name")/bridges/xmpp-bridge/target/${PROFILE}/xmpp-bridge" 2>/dev/null)" || {
     say "ERROR: cannot resolve the managed XMPP bridge executable for tenant '$name'" >&2
