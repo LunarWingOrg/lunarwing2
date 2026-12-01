@@ -126,6 +126,20 @@
   `system_prompt_scope`, and a shared thread whose stamp does not match the
   available variant drops the `System` message and rebuilds it on the next
   turn. Conversation history is untouched.
+- **The repair pass checks the composed sections, not only the prompt variant
+  (WI#989).** A thread also records `system_prompt_sections`, the sorted
+  list of optional sections its retained `System` message contains:
+  `channel-constraints`, `group-directive`, `learned-rules`, `mission-memory`
+  and `platform`. The variant stamp answers only which identity preamble
+  composed the prompt, so a room prompt composed before the `## Group Chat`
+  directive existed could be stamped `shared-group` and be retained forever
+  with no silence token. The repair pass now rebuilds when the recorded set
+  does not match this run's composition, when the set is absent or malformed,
+  or — for a room turn — when the retained prompt does not carry the
+  `## Group Chat` heading. A rebuilt prompt is re-stamped with both keys. The
+  earlier `shared` stamps still get the one-time variant upgrade, and a
+  group-backed prompt is not rebuilt merely because the group preamble is
+  later unavailable.
 - **A room turn carries a directive and a silence token (WI#953, WI#990).**
   The group directive tells the model it is a participant rather than the
   user's proxy, not to share the owner's private context, and to answer with
@@ -137,11 +151,21 @@
   released on the first character that rules the token out, and a held tail
   that is not the token (for example a reply cut off at `NO_RE`) is released
   when the stream ends. A direct thread's `NO_REPLY` stays verbatim.
-- **Memory tools stay out of shared conversations (WI#975).** `memory_search`,
-  `memory_write`, `memory_read` and `memory_tree` report
-  `allows_shared_conversation() == false`, so a room thread is not offered
-  them. Before this, nothing on the tool path itself stopped a room turn from
-  using them.
+- **Memory, attachment and knowledge tools are refused in shared
+  conversations (WI#975, WI#1000, WI#1001).** `memory_search`, `memory_write`,
+  `memory_read` and `memory_tree` report `allows_shared_conversation() ==
+  false`; the same override was added to `attachment_store` (WI#1000) and to
+  all seven `knowledge_*` tools (WI#1001). The tools stay in a room's list —
+  the hook gates the call, not the listing — and both the v1 preflight
+  (`ic/src/agent/dispatcher.rs`) and the Engine V2 effect adapter
+  (`ic/src/bridge/effect_adapter.rs`) refuse a call in a shared conversation
+  before the tool resolves its user's workspace. `attachment_store` would
+  otherwise list and read the owner's DM attachments from every other channel,
+  and the knowledge tools default their reads to `all` (private plus herd) and
+  their writes to `private`. The `knowledge_*` gate closes the herd scope to
+  room turns as well; the hook takes no arguments, so a per-scope variant
+  would need a shared-conversation flag threaded through every dispatcher and
+  worker construction site. Direct conversations keep the full surface.
 - **A room thread retrieves in the room's scope (WI#955).** Context recall
   takes its scope from the thread's host-stamped `shared_conversation` flag,
   never from model input: a shared thread recalls shared documents only, and
