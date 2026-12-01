@@ -280,6 +280,25 @@
   executor still drops every task-supplied `KIMI_CODE_*` value that is not on
   its allowlist. The image must be rebuilt through the protected candidate,
   scan and promotion jobs.
+- **The Kimi worker image's test gate no longer fails a slow host's upgrade
+  (WI#977, WI#908).** `upgrade-tenant` builds the kimi worker image from the
+  release ref, so one in-image test failure or cancellation rolled the whole
+  upgrade back on a 4-core N150. Two budgets in that gate were sized for CI
+  runners: one guard case killed its own `node` process at a 2 s spawn limit,
+  and a single file carried all 144 guard cases against the 300 s per-file
+  limit. The 13 explicit 2 s spawn timeouts are gone, so `runGuard` uses its
+  10 s default (matching the CLI hook's own `timeout = 10`), while the
+  guard's internal 2 s `ANALYSIS_TIMEOUT_MS` still decides linearity and
+  denies with "command analysis exceeded its time budget" instead of a killed
+  process. `--test-timeout` rises to 600 s, and the guard suite is five
+  slices — `headless_command_guard_test.ts` plus the `_words`, `_deletion`,
+  `_pipes` and `_redirect` files — that `node --test` runs side by side; test
+  bodies are unchanged (all 144 cases were compared against the pre-split
+  file). Measured on this tree with `taskset -c 0-3` and eight busy loops on
+  the same cores: 354 tests, 351 pass, 0 fail, 3 skipped, 140.9 s of test
+  time, with the slowest slice well under a fifth of the 600 s limit. A
+  build of v2.2.2.0 still runs v2.2.2.0's tests, so only a release cut from
+  this tree carries the fix; the affected tenant upgrades to that release.
 - **OpenCode 2 moves to `v2.4.3` at `4e517ca4…` (WI#947, WI#976, WI#984).**
   `v2.4.3` was published 2026-11-29 19:38:33Z; its source was read at that
   commit after its own window closed, and the lane pins it. The wrapper pins
