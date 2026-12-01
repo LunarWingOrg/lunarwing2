@@ -299,18 +299,21 @@ memory-tool surface.
   Notes writer, whose write tools are pinned. `--interactive-only` is what
   also keeps a server's unpinned tools and shared conversations out.
 
-  Pinning a tool is also the operator's opt-in for the existing
-  per-session `Always` grant (WI#992, the same posture as built-in `ssh`):
+  Pinning a tool is also the operator's opt-in for the existing `Always`
+  grant (WI#992, the same posture as built-in `ssh`):
   `McpToolWrapper::allows_always_approval` returns `true`, so the approval
   prompt offers Always and one explicit grant stops further prompts for
-  that raw tool name in that session. Nothing widens silently — the
-  operator still names each tool, the requirement stays `Always` (global
-  auto-approve cannot bypass it), grants are per tool name, session-scoped
-  and revocable, and pinned tools remain excluded from autonomous runs and
-  from shared conversations on `--interactive-only` servers. Registering
-  the computer-use connector with `--require-approval desktop_key
-  desktop_type_text ...` lets a live desktop session type without approving
-  every keystroke; other pinned tools still prompt until granted.
+  that raw tool name, with the same lifetime as any other Always grant (the
+  v1 session cache plus the persisted `tool_permissions.<tool>` row, and
+  the Engine V2 persistent grant). Nothing widens silently — the operator
+  still names each tool, the requirement stays `Always` (global
+  auto-approve cannot bypass it), grants are per raw tool name and
+  revocable from the tool-permission UI, and pinned tools remain excluded
+  from autonomous runs and from shared conversations on
+  `--interactive-only` servers. Registering the computer-use connector with
+  `--require-approval desktop_key desktop_type_text ...` lets a live desktop
+  session type without approving every keystroke; other pinned tools still
+  prompt until granted.
 
 The Wayland computer-use connector in `projects/computer-use/` is the
 intended user of both; its README has the full registration commands.
