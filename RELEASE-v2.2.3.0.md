@@ -65,18 +65,18 @@
   supported line fails the gate rather than shipping an unpatched runtime. The
   trap classifier follows the new error type and keeps its structural
   classification.
-- **OpenCode 2 moves to `v2.4.3`, and Kimi Code stays at `2.8.1`, each with
-  its exposure controls re-read against the pinned source (WI#916, WI#947,
-  WI#976, WI#984).** The OpenCode 2 wrapper pins eight flags off —
-  `console_watches`, `artifacts`, `mcp_skills`, `machines`, `home_memory`,
-  `project_overlay`, `browser_stream_tunnel`, `codemode_agents` — and
-  `exposure_policy_assert.py` checks the pin against the v2.4.3 registry.
-  `mcp_events` and `automations` are not registry keys at this tag: the MCP
-  event path is closed by the compile-out, which rewrites the one production
-  connect call to `events: false` and refuses on any other shape, and managed
-  settings keep `automations` off. The Kimi lane was re-read at `2.8.1`: its
-  public subcommand list is unchanged, and the executor still drops every
-  task-supplied `KIMI_CODE_*` value that is not on its allowlist.
+- **OpenCode 2 moves to `v2.4.3`, and Kimi Code moves from `2.7.2` to
+  `2.8.1`, each with its exposure controls re-read against the pinned source
+  (WI#916, WI#947, WI#976, WI#984).** The OpenCode 2 wrapper pins eight flags
+  off — `console_watches`, `artifacts`, `mcp_skills`, `machines`,
+  `home_memory`, `project_overlay`, `browser_stream_tunnel`, `codemode_agents`
+  — and `exposure_policy_assert.py` checks the pin against the v2.4.3
+  registry. `mcp_events` and `automations` are not registry keys at this tag:
+  the MCP event path is closed by the compile-out, which rewrites the one
+  production connect call to `events: false` and refuses on any other shape,
+  and managed settings keep `automations` off. The Kimi lane was re-read at
+  `2.8.1`: its public subcommand list is unchanged, and the executor still
+  drops every task-supplied `KIMI_CODE_*` value that is not on its allowlist.
 - **The gateway refuses `GATEWAY_USER_TOKENS` instead of accepting a multi-user
   setting it never honoured (WI#921, WI#938).** The setting is rejected at
   configuration load with a message pointing at `GATEWAY_AUTH_TOKEN`, because
@@ -245,16 +245,17 @@
 
 ## Worker containers and external lanes
 
-- **Kimi Code stays at `2.8.1` (WI#916).** `2.8.0` was superseded by `2.8.1`
-  inside its own 24-hour window and was never pinned; this release carries the
-  `2.8.1` pin its Dockerfile `ARG KIMI_CODE_VERSION`, `kimi-cli/package.json`,
-  lockfile, `.env.example`, build script `source_ref`, contract tests and
-  `docs/ops/WORKER-CONTAINERS.md` entry already record. The lane's guard was
-  re-read against the pinned CLI: the public subcommand list is unchanged,
-  `2.8.1`'s hidden `server ensure-daemon` sits behind `server` and is already
-  denied, and the executor still drops every task-supplied `KIMI_CODE_*` value
-  that is not on its allowlist. The image must be rebuilt through the
-  protected candidate, scan and promotion jobs.
+- **Kimi Code moves from `2.7.2` to `2.8.1` (WI#916).** `2.8.1` was published
+  2026-11-26 11:55:36Z; `2.8.0` was superseded inside its own 24-hour window
+  and was never pinned. The pin is one value across the Dockerfile
+  `ARG KIMI_CODE_VERSION`, `kimi-cli/package.json`, the lockfile,
+  `.env.example`, the build script `source_ref`, the contract tests and the
+  `docs/ops/WORKER-CONTAINERS.md` entry. The lane's guard was re-read against
+  the pinned CLI: the public subcommand list is unchanged, `2.8.1`'s hidden
+  `server ensure-daemon` sits behind `server` and is already denied, and the
+  executor still drops every task-supplied `KIMI_CODE_*` value that is not on
+  its allowlist. The image must be rebuilt through the protected candidate,
+  scan and promotion jobs.
 - **OpenCode 2 moves to `v2.4.3` at `4e517ca4…` (WI#947, WI#976, WI#984).**
   `v2.4.3` was published 2026-11-29 19:38:33Z; its source was read at that
   commit after its own window closed, and the lane pins it. The wrapper pins
