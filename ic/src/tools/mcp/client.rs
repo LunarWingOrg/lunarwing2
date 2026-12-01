@@ -1108,6 +1108,29 @@ impl Tool for McpToolWrapper {
     }
 }
 
+/// Test-only constructor for a real [`McpToolWrapper`] bound to a pinned
+/// server config, so gate and Engine V2 tests exercise the production
+/// approval logic instead of a mock tool.
+#[cfg(test)]
+pub(crate) fn test_pinned_tool(pin: &[&str], opt_in: &[&str]) -> Arc<dyn Tool> {
+    let mut client = McpClient::new("http://localhost:8080");
+    client.server_config = Some(
+        McpServerConfig::new("desktop", "http://localhost:8080")
+            .with_always_require_approval(pin.iter().copied())
+            .with_allow_always_approval(opt_in.iter().copied()),
+    );
+    Arc::new(McpToolWrapper {
+        tool: McpTool {
+            name: "do_thing".to_string(),
+            description: "Does a thing".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+            annotations: None,
+        },
+        prefixed_name: "desktop_do_thing".to_string(),
+        client: Arc::new(client),
+    })
+}
+
 /// Remove top-level keys whose value is JSON null from an object.
 ///
 /// LLMs frequently emit `"field": null` for optional parameters.  Many MCP
@@ -2852,127 +2875,6 @@ mod tests {
             )
             .await,
             GateDecision::Deny { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_pinned_desktop_tool_engine_v2_offers_and_applies_always_grant() {
-        use crate::bridge::effect_adapter::EffectBridgeAdapter;
-        use crate::hooks::HookRegistry;
-        use lunarwing_engine::EffectExecutor;
-        use lunarwing_engine::{CapabilityLease, EngineError, ThreadExecutionContext};
-        use lunarwing_safety::{SafetyConfig, SafetyLayer};
-
-        async fn adapter_for(
-            pin: &[&str],
-            opt_in: &[&str],
-        ) -> (EffectBridgeAdapter, String, CapabilityLease) {
-            let wrapper = Arc::new(pinned_wrapper(pin, opt_in));
-            let tool_name = wrapper.name().to_string();
-            let registry = Arc::new(crate::tools::ToolRegistry::new());
-            registry.register(wrapper).await;
-            let adapter = EffectBridgeAdapter::new(
-                registry,
-                Arc::new(SafetyLayer::new(&SafetyConfig {
-                    max_output_length: 10_000,
-                    injection_check_enabled: false,
-                })),
-                Arc::new(HookRegistry::default()),
-            );
-            let lease = CapabilityLease {
-                id: lunarwing_engine::types::capability::LeaseId::new(),
-                thread_id: lunarwing_engine::ThreadId::new(),
-                capability_name: "tools".into(),
-                granted_actions: lunarwing_engine::GrantedActions::All,
-                granted_at: chrono::Utc::now(),
-                expires_at: None,
-                max_uses: None,
-                uses_remaining: None,
-                revoked: false,
-                revoked_reason: None,
-            };
-            (adapter, tool_name, lease)
-        }
-
-        fn context(
-            lease: &CapabilityLease,
-            shared: bool,
-        ) -> ThreadExecutionContext {
-            ThreadExecutionContext {
-                thread_id: lease.thread_id,
-                thread_type: lunarwing_engine::types::thread::ThreadType::Foreground,
-                project_id: lunarwing_engine::ProjectId::new(),
-                user_id: "test_user".to_string(),
-                step_id: lunarwing_engine::StepId::new(),
-                current_call_id: Some("call-1".to_string()),
-                source_channel: None,
-                supervised_mode: false,
-                shared_conversation: shared,
-                supervised_timeout_secs: 300,
-                prompt_context: Arc::from([]),
-            }
-        }
-
-        fn allow_always_of(result: Result<lunarwing_engine::ActionResult, EngineError>) -> bool {
-            match result {
-                Err(EngineError::GatePaused {
-                    resume_kind: lunarwing_engine::ResumeKind::Approval { allow_always },
-                    ..
-                }) => allow_always,
-                other => panic!("expected approval pause, got {other:?}"),
-            }
-        }
-
-        // Pin only: the prompt must not offer Always, and a stored Always
-        // row must not bypass the pin.
-        let (adapter, tool_name, lease) = adapter_for(&["do_thing"], &[]).await;
-        adapter.auto_approve_tool("test_user", &tool_name).await;
-        let params = serde_json::json!({});
-        let ctx = context(&lease, false);
-        assert!(!allow_always_of(
-            adapter
-                .execute_action(&tool_name, params.clone(), &lease, &ctx)
-                .await
-        ));
-        adapter.revoke_auto_approve("test_user", &tool_name).await;
-
-        // Opted in without a grant: prompt offers Always.
-        let (adapter, tool_name, lease) = adapter_for(&["do_thing"], &["do_thing"]).await;
-        let ctx = context(&lease, false);
-        assert!(allow_always_of(
-            adapter
-                .execute_action(&tool_name, params.clone(), &lease, &ctx)
-                .await
-        ));
-
-        // Opted in with a granted Always: the call runs without a prompt.
-        adapter.auto_approve_tool("test_user", &tool_name).await;
-        let executed = adapter
-            .execute_action(&tool_name, params.clone(), &lease, &ctx)
-            .await
-            .expect("granted Always should execute");
-        assert!(!executed.is_error);
-
-        // Shared conversations still refuse a pinned tool.
-        adapter.revoke_auto_approve("test_user", &tool_name).await;
-        let shared_ctx = context(&lease, true);
-        assert!(
-            !allow_always_of(
-                adapter
-                    .execute_action(&tool_name, params.clone(), &lease, &shared_ctx)
-                    .await
-            ),
-            "shared conversations must not offer a persistent grant"
-        );
-
-        // A background thread must still refuse the pinned tool.
-        let mut background_ctx = context(&lease, false);
-        background_ctx.thread_type = lunarwing_engine::types::thread::ThreadType::Research;
-        assert!(matches!(
-            adapter
-                .execute_action(&tool_name, params, &lease, &background_ctx)
-                .await,
-            Err(EngineError::LeaseDenied { .. })
         ));
     }
 

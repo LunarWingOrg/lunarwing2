@@ -55,6 +55,8 @@ pub(crate) use client::{InstructionCandidate, server_instruction_carriers};
 pub(crate) use client::{
     MAX_WORKER_MCP_TOOL_BYTES, MAX_WORKER_MCP_TOOLS, SERVER_INSTRUCTIONS_PREFIX,
 };
+#[cfg(test)]
+pub(crate) use client::test_pinned_tool;
 pub use config::{
     MarketplaceConfig, McpGatewayMode, McpPlacement, McpServerConfig, McpServersFile,
     McpTransportConfig, OAuthConfig,
