@@ -1075,6 +1075,18 @@ sudo scripts/lunarwing-mt-admin.sh build-kimi-worker
   `upgrade-tenant`; tenants created earlier pick the line up on their next
   `upgrade-tenant` (an operator-set `TMPDIR` is preserved).
 
+  Verified live on systemd 262 / OpenSSH 10.6p2 (the same implication
+  applies from 258 on, when `DelegateNamespaces=` was added): a
+  `systemd-run --user` unit with `PrivateTmp=yes` runs in a private user
+  namespace (`/proc/self/ns/user` differs from the init namespace), and
+  inside it `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` stats as
+  `nobody:nobody 777` while `ssh -G` exits 255 with `Bad owner or
+  permissions`. `PrivateUsers=no` and `DelegateNamespaces=` each fail to
+  prevent the namespace; `PrivateTmp=no` keeps the unit in the init user
+  namespace, where the same `ssh -G` exits 0, and a plain
+  `systemd-run --user` transient service (the workload path) also stays in
+  the init namespace.
+
 ## Environment Variables
 
 ### Tenant `lunarwing.env`
