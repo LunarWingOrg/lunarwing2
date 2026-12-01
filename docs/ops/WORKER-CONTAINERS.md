@@ -1516,9 +1516,11 @@ Enforced controls (opencode2 lane unless noted):
     if an enabled lane has no WSS port allocated or its port refuses or drops a
     loopback connection. Missing-port warnings name the registry slot to check.
     Unselected lanes and intentionally stopped OpenRC lanes are skipped. The
-    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `0`, one
-    probe per checked lane). Exit 0 means the checked ports answered, not that
-    a job can connect.
+    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `120`, the
+    lanes' own `TimeoutStartSec=120` start budget, so a split lane that is
+    still waiting for its task-runner socket is not reported dead while it
+    starts; set `0` for one immediate probe per checked lane). Exit 0 means the
+    checked ports answered, not that a job can connect.
 
     `mt-admin worker-failure-log <tenant> <lane> [lines]` prints the lane's
     container state plus a bounded tail of its bridge and task container logs
