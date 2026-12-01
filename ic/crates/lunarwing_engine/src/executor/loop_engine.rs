@@ -1623,11 +1623,11 @@ mod tests {
 
         let request = first_model_request(&llm);
         assert_repaired_prompt_is_the_model_input(&request);
-        assert!(
-            request
-                .iter()
-                .any(|m| m.role == MessageRole::User && m.content == "hello"),
-            "the rest of the internal transcript must survive the repair"
+        assert_eq!(request[0].role, MessageRole::System);
+        assert_eq!(request[1].role, MessageRole::User);
+        assert_eq!(
+            request[1].content, "hello",
+            "the rest of the internal transcript must keep its order after the repair"
         );
         assert!(system_prompt_of(&exec).contains("## Group Chat"));
     }
@@ -1667,11 +1667,11 @@ mod tests {
 
         let request = first_model_request(&llm);
         assert_repaired_prompt_is_the_model_input(&request);
-        assert!(
-            request
-                .iter()
-                .any(|m| m.role == MessageRole::User && m.content == "hello"),
-            "the rest of the checkpoint transcript must survive the repair"
+        assert_eq!(request[0].role, MessageRole::System);
+        assert_eq!(request[1].role, MessageRole::User);
+        assert_eq!(
+            request[1].content, "hello",
+            "the rest of the checkpoint transcript must keep its order after the repair"
         );
     }
 
