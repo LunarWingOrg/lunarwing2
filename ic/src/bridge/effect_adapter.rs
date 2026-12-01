@@ -3316,6 +3316,52 @@ FINAL(echoed + "|" + http_result["error"])"#,
         }
     }
 
+    /// Mirrors `McpToolWrapper` for a `--require-approval` pinned desktop
+    /// input tool after WI#992: Always tier, but the operator pin opts the
+    /// tool into the per-session `Always` grant, and it stays out of
+    /// autonomous runs.
+    struct PinnedDesktopInputTestTool {
+        name: &'static str,
+    }
+
+    #[async_trait]
+    impl Tool for PinnedDesktopInputTestTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "Pinned desktop input tool (MCP wrapper posture)"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &JobContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::success(
+                serde_json::json!({"ok": true}),
+                std::time::Duration::from_millis(1),
+            ))
+        }
+
+        fn requires_approval(&self, _params: &serde_json::Value) -> ApprovalRequirement {
+            ApprovalRequirement::Always
+        }
+
+        fn allows_always_approval(&self, _params: &serde_json::Value) -> bool {
+            true
+        }
+
+        fn allows_autonomous_execution(&self) -> bool {
+            false
+        }
+    }
+
     fn lease() -> lunarwing_engine::CapabilityLease {
         lunarwing_engine::CapabilityLease {
             id: lunarwing_engine::types::capability::LeaseId::new(),
@@ -3672,6 +3718,108 @@ FINAL(echoed + "|" + http_result["error"])"#,
                 .await,
             Err(EngineError::GatePaused { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn pinned_desktop_input_offers_and_honors_session_always_grant() {
+        // WI#992: registering the Wayland connector with `--require-approval`
+        // must offer Always on the approval prompt, and the grant must stop
+        // further prompts for that tool only — while global auto-approve
+        // alone still prompts and autonomous threads still refuse.
+        use lunarwing_engine::ThreadType;
+        use lunarwing_safety::SafetyConfig;
+
+        let tools = Arc::new(ToolRegistry::new());
+        tools
+            .register(Arc::new(PinnedDesktopInputTestTool {
+                name: "computer_desktop_key",
+            }))
+            .await;
+        tools
+            .register(Arc::new(PinnedDesktopInputTestTool {
+                name: "computer_desktop_click",
+            }))
+            .await;
+        let adapter = EffectBridgeAdapter::new(
+            tools,
+            Arc::new(SafetyLayer::new(&SafetyConfig {
+                max_output_length: 10_000,
+                injection_check_enabled: false,
+            })),
+            Arc::new(HookRegistry::default()),
+        )
+        .with_auto_approve_tools(true);
+        let name = "computer_desktop_key";
+        let parameters = serde_json::json!({"key": ["Return"]});
+
+        let paused = adapter
+            .execute_action(
+                name,
+                parameters.clone(),
+                &lease(),
+                &exec_ctx(lunarwing_engine::ThreadId::new(), Some("desktop-key-1")),
+            )
+            .await;
+        assert!(matches!(
+            paused,
+            Err(EngineError::GatePaused { resume_kind, .. })
+                if matches!(
+                    *resume_kind,
+                    lunarwing_engine::ResumeKind::Approval { allow_always: true }
+                )
+        ));
+
+        // An explicit per-session grant (the UI's Always, or `/always` in
+        // chat) stops prompting for this pinned tool.
+        adapter.auto_approve_tool("test_user", name).await;
+        let granted = adapter
+            .execute_action(
+                name,
+                parameters.clone(),
+                &lease(),
+                &exec_ctx(lunarwing_engine::ThreadId::new(), Some("desktop-key-2")),
+            )
+            .await;
+        assert!(matches!(
+            granted,
+            Ok(ActionResult {
+                is_error: false,
+                ..
+            })
+        ));
+
+        // The grant is per tool: another pinned tool keeps prompting.
+        let sibling = adapter
+            .execute_action(
+                "computer_desktop_click",
+                parameters.clone(),
+                &lease(),
+                &exec_ctx(lunarwing_engine::ThreadId::new(), Some("desktop-click-1")),
+            )
+            .await;
+        assert!(matches!(
+            sibling,
+            Err(EngineError::GatePaused { resume_kind, .. })
+                if matches!(
+                    *resume_kind,
+                    lunarwing_engine::ResumeKind::Approval { allow_always: true }
+                )
+        ));
+
+        // Autonomous threads refuse the pinned tool regardless of the grant.
+        let mission = adapter
+            .execute_action(
+                name,
+                parameters,
+                &lease(),
+                &exec_ctx_for_type(
+                    lunarwing_engine::ThreadId::new(),
+                    Some("desktop-key-3"),
+                    ThreadType::Mission,
+                ),
+            )
+            .await;
+        assert!(matches!(mission, Err(EngineError::LeaseDenied { .. })));
     }
 
     #[tokio::test]
