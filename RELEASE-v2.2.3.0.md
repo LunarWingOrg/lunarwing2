@@ -25,7 +25,7 @@
   room's tool list and are refused when called (WI#975); the same contract now
   covers `attachment_store` (WI#1000) and all seven `knowledge_*` tools
   (WI#1001), so a room turn can neither read the owner's cross-channel DM
-  attachments and private study notes nor write a note into the private scope.
+  attachments or private study notes nor write a note into the private scope.
   A retained room prompt is now rebuilt when its composed sections do not match
   this run's, so a room created before the group directive existed regains the
   directive and the silence token (WI#989). `WeeChat` stamps `chat_type` on
@@ -292,6 +292,20 @@
   production MCP connect call to `events: false` and fails closed on any other
   shape, and managed settings load last so a workspace cannot re-enable
   `automations`.
+- **The pebble task runner clears a stale socket it can legitimately inherit
+  (WI#994).** The runner socket lives in a named IPC volume that survives
+  container recreate, so one stale entry used to fail every later start with
+  `stale runner socket is foreign or not a socket`, the bridge then waited its
+  120 one-second attempts for a socket that never appeared, and the daemon saw
+  only `Connection refused` for the lane. The runner now unlinks a
+  non-directory entry before `listen()` — a dead socket it owns, a partial
+  file, a FIFO or a symlink (unlinking never follows the final component) —
+  and refuses only a directory at the path or a socket owned by another uid,
+  naming the path and uid. The split-task entrypoint clears the same path
+  before `exec`. A lane that still fails to start names both logs and the
+  command that reads them:
+  `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
+  port-binding failure itself is tracked in WI#994 and is not claimed fixed.
 - **OpenCode v1 stays at `v1.19.6` at `f4e363c8…`, Pebble keeps
   `2d0f3786…`, and LunarDepth stays at `ca905dfe5…`.** All three were
   re-resolved; none moved, and LunarDepth's pin is unchanged from v2.2.2.0.
@@ -300,19 +314,6 @@
 
 ## Operations and tenant lifecycle
 
-- **The pebble task runner clears a stale socket it can legitimately inherit
-  (WI#994).** The runner socket lives in a named IPC volume that survives
-  container recreate, so one stale entry used to fail every later start with
-  `stale runner socket is foreign or not a socket`, the bridge waited up to
-  120 s for a socket that never appeared, and the daemon saw only
-  `Connection refused` for the lane. The runner now unlinks a non-directory
-  entry before `listen()` — a dead socket it owns, a partial file, a FIFO or a
-  symlink (unlinking never follows the final component) — and refuses only a
-  directory at the path or a socket owned by another uid, naming the path and
-  uid. The split-task entrypoint clears the same path before `exec`. A lane
-  that still fails to start names both logs and the command that reads them:
-  `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
-  port-binding failure itself is tracked in WI#994 and is not claimed fixed.
 - **Tenant export and import carry the OpenCode 2 route (WI#861).**
   `import-tenant.sh` accepts `--with-opencode2`, `--opencode2-model` and
   `--opencode2-base-url`, and `OPENCODE2_MODEL`/`OPENCODE2_BASE_URL` are
