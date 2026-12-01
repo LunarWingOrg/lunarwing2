@@ -43,9 +43,9 @@ worker_quadlet_start_failed() {  # <tenant> <service> <lane>
   # WI#994: the bridge log carries only its wait for the task runner; the
   # actual refusal (for pebble, a stale runner socket in the IPC volume) is in
   # the task container. Name both halves, and point at the command that reads
-  # both without a hand-run docker/podman inspection.
-  say "WARNING: inspect the bridge: podman logs lunarwing-${lane}-${name}" >&2
-  say "WARNING: inspect the task runner: podman logs ${task_container}" >&2
+  # both without a hand-run docker/podman call.
+  say "WARNING: bridge log: podman logs lunarwing-${lane}-${name}" >&2
+  say "WARNING: task runner log: podman logs ${task_container}" >&2
   say "WARNING: or run: ic/scripts/lunarwing-mt-admin.sh worker-failure-log ${name} ${lane} 80" >&2
 }
 
