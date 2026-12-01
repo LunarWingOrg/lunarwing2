@@ -256,26 +256,6 @@ async function evaluate(): Promise<Reported> {
     if (!effect) throw new Error(`permission evaluate returned no effect: ${text}`);
     return effect;
   };
-  const toolEffect = await assertTool();
-  let toolAskEffect = "absent";
-  let toolDenyEffect = "absent";
-  if (EVAL_DENY_TOOL) {
-    const updated = await fetch(`${base}/api/session/${sessionID}`, {
-      method: "PATCH",
-      headers: { ...auth, "content-type": "application/json" },
-      body: JSON.stringify({ permissions: [{ action: EVAL_DENY_TOOL.split(":")[0], resource: "*", effect: "ask" }] }),
-    });
-    if (!updated.ok) throw new Error(`session ask seed failed: ${updated.status} ${await updated.text()}`);
-    toolAskEffect = await assertTool();
-    const denied = await fetch(`${base}/api/session/${sessionID}`, {
-      method: "PATCH",
-      headers: { ...auth, "content-type": "application/json" },
-      body: JSON.stringify({ permissions: [{ action: EVAL_DENY_TOOL.split(":")[0], resource: "*", effect: "deny" }] }),
-    });
-    if (!denied.ok) throw new Error(`session deny seed failed: ${denied.status} ${await denied.text()}`);
-    toolDenyEffect = await assertTool();
-  }
-
   // WI#996: instruction discovery is per Location and so is the Console
   // library. The server boots this session's Location before the credential
   // exists, so the plugin's first load there has no connection, and a
@@ -338,6 +318,30 @@ async function evaluate(): Promise<Reported> {
   const skills = (await get(`/api/skill?location[directory]=${location}`)) as {
     data?: { id?: string; name?: string; path?: string }[];
   };
+  // The Console document's own policies reach this Location on the same
+  // reload, so assert the Console `tool.use` deny only now: before the reload
+  // the integration is not applied here and the assertion reads `allow`
+  // (observed at the v2.4.3 pin).
+  const toolEffect = await assertTool();
+  let toolAskEffect = "absent";
+  let toolDenyEffect = "absent";
+  if (EVAL_DENY_TOOL) {
+    const updated = await fetch(`${base}/api/session/${sessionID}`, {
+      method: "PATCH",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ permissions: [{ action: EVAL_DENY_TOOL.split(":")[0], resource: "*", effect: "ask" }] }),
+    });
+    if (!updated.ok) throw new Error(`session ask seed failed: ${updated.status} ${await updated.text()}`);
+    toolAskEffect = await assertTool();
+    const denied = await fetch(`${base}/api/session/${sessionID}`, {
+      method: "PATCH",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ permissions: [{ action: EVAL_DENY_TOOL.split(":")[0], resource: "*", effect: "deny" }] }),
+    });
+    if (!denied.ok) throw new Error(`session deny seed failed: ${denied.status} ${await denied.text()}`);
+    toolDenyEffect = await assertTool();
+  }
+
   await prompt(INSTRUCTION_PROBE_PROMPT);
   const instructionWaitMs = await waitFor(
     async () => (await noticesOf()).some((text) => text.includes(INSTRUCTION_MARKER)),
