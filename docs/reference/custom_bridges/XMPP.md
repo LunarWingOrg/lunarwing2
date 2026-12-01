@@ -305,7 +305,8 @@ surviving old listener, a deleted executable, a missing identity field on a
 build that reports one, or a commit mismatch fails the start or upgrade with
 the listener and managed PIDs, executables, and expected/reported commits in
 the error. A failed check also stops the tenant's `lunarwing` daemon, so it
-cannot poll (and replay from) an unverified bridge. This deliberately does
+cannot poll (and replay from) an unverified bridge; that stop fires even when
+nothing is listening on the port (a crashed bridge). This deliberately does
 not assume why an old process survived the stop. The listener lookup uses
 `ss` when iproute2 is installed and otherwise maps the listening socket inode
 from `/proc/net/tcp{,6}` to its `/proc/<pid>/fd` owners, so the check does not

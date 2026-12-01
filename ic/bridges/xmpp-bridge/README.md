@@ -61,7 +61,8 @@ a checkout that predates these fields reports no identity, and is verified by
 the pid and executable checks only. The check runs on both init systems and
 fails the start or upgrade with the listener/managed PIDs, executables, and
 expected/reported commits when an old process survives; on failure it also
-stops the tenant daemon so it cannot poll the unverified bridge.
+stops the tenant daemon so it cannot poll the unverified bridge, and that stop
+fires even when nothing is listening on the port (a crashed bridge).
 
 ## API
 

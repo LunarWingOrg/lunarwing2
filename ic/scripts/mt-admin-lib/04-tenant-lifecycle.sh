@@ -910,6 +910,10 @@ remove_tenant() {
   # has already been through sanitize_name; the guard keeps an empty name
   # from resolving to the whole base directory.
   [[ -n "$name" ]] && rm -rf -- "$(_hash_dir "$name")"
+  # WI#970 (MR !2941 review ARZ-4): the bridge build record is per-tenant
+  # root-owned state. Leaving it behind would make a later tenant of the same
+  # name inherit a stale commit that wins over its checkout.
+  [[ -n "$name" ]] && rm -f -- "$(tenant_xmpp_bridge_build_file "$name")"
   say ""
 
   remove_tenant_user "$name" "$purge" || die "user removal failed for '$name'"
@@ -1139,8 +1143,10 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
     say "ERROR: cannot determine the XMPP bridge build commit for tenant '$name'" >&2
     return 1
   }
-  # Fail closed when the support flag cannot be read: a bridge that cannot
-  # prove its identity is only accepted when its source says it has none.
+  # Only the checkout source decides whether the build reports identity, so an
+  # unreadable or symlinked main.rs (and a tenant with no build record) reads
+  # back as "no": such a bridge is held to the pid and executable checks only,
+  # not failed for missing identity fields (MR !2941 review ARZ-1).
   identity_supported="$(_tenant_xmpp_expected_identity_support "$name")" || identity_supported=yes
   expected_exe="$(realpath -e -- "$(tenant_repo "$name")/bridges/xmpp-bridge/target/${PROFILE}/xmpp-bridge" 2>/dev/null)" || {
     say "ERROR: cannot resolve the managed XMPP bridge executable for tenant '$name'" >&2
