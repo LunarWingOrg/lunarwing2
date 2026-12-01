@@ -1766,6 +1766,12 @@ impl Tool for RoutineHistoryTool {
         "routine_history"
     }
 
+    /// WI#1004: `result_summary` is arbitrary agent output from a routine
+    /// run, so a room turn must not read the owner's run history.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "View the execution history of a routine. Shows recent runs with status, duration, and results. \
          Resolves both v1 routines and Engine V2 mission names (as shown by mission_list)."
