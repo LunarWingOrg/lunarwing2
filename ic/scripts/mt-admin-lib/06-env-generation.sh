@@ -1220,9 +1220,13 @@ write_tenant_lunarwing_env() {
   run_dir="$(tenant_run_dir "$name")"
   # WI#991 (ARH-2): the daemon has no PrivateTmp=, so it needs its own
   # scratch directory; TMPDIR points every std::env::temp_dir() consumer
-  # (attachments, http save_to, the builder) at it.
+  # (attachments, http save_to, the builder) at it. An operator override is
+  # preserved like every other tunable below; the directory is only created
+  # for the default location.
+  local tenant_tmp
+  tenant_tmp="$(tenant_tmp_dir "$name")"
   ensure_tenant_tmp_dir "$name" \
-    || die "could not prepare $(tenant_tmp_dir "$name") for tenant '$name'"
+    || die "could not prepare $tenant_tmp for tenant '$name'"
 
   # WI#390 (review IG-1): every existing-value read below comes from ONE
   # root-private snapshot per file, taken as the tenant — never from root
@@ -1246,6 +1250,12 @@ write_tenant_lunarwing_env() {
   _snapshot_tenant_env "$name" "$path" env_snapshot
   _snapshot_tenant_env "$name" "$(tenant_env_dir "$name")/vision.env" vision_snapshot
   _snapshot_tenant_env "$name" "$(tenant_env_dir "$name")/voice.env" voice_snapshot
+
+  # WI#991: keep an operator-chosen TMPDIR across re-renders (the default is
+  # the per-tenant scratch directory prepared above).
+  local tenant_tmp_effective
+  tenant_tmp_effective="$(_env_existing "$env_snapshot" TMPDIR)"
+  tenant_tmp_effective="${tenant_tmp_effective:-$tenant_tmp}"
 
   # Idempotent on re-run (F4-A/F4-B): PRESERVE existing secrets when lunarwing.env
   # already exists. Regenerating SECRETS_MASTER_KEY would permanently orphan the
@@ -1596,7 +1606,7 @@ write_tenant_lunarwing_env() {
   cat >"$staged_env" <<ENVEOF
 LUNARWING_BASE_DIR=$state_dir
 # WI#991: per-tenant scratch space (the daemon runs without PrivateTmp=)
-TMPDIR=$(tenant_tmp_dir "$name")
+TMPDIR=${tenant_tmp_effective}
 LUNARWING_SOCKET=$run_dir/lunarwing.sock
 
 # Database
