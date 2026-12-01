@@ -47,6 +47,8 @@ type Reported = {
   ok: boolean;
   consoleRequests: string[];
   consoleSkills: string[];
+  /** Composed-instruction notices from the session's context (WI#996). */
+  instructionNotices: string[];
   consoleProviders: string[];
   consoleMcpServers: string[];
   providerIDs: string[];
@@ -62,6 +64,8 @@ type Reported = {
   consoleToolAskEffect: string;
   consoleToolDenyEffect: string;
   managedPolicyPresent: boolean;
+  consoleSkillWaitMs: number;
+  instructionWaitMs: number;
   error?: string;
 };
 
@@ -78,6 +82,22 @@ const INSTRUCTION = {
   content: "Console-authored instruction from the WI#665 evaluation harness.",
 };
 const SKILL_SLUG = "wi665-console-eval";
+// WI#996: the composed-instruction marker. The plugin turns a Console
+// instruction into an InstructionDiscovery.File whose path is
+// `OpenCode Console instruction <id>` (packages/core/src/plugin/provider/
+// opencode.ts:367-373, :516 at the v2.4.3 pin), so the discovery renderer
+// emits both the path and the content. The session commits an
+// `session.instructions.updated` notice with that text
+// (packages/core/src/session/instruction-state.ts:38-66,
+// packages/core/src/session/message-updater.ts:156-168), readable at
+// GET /api/session/:sessionID/context.
+const INSTRUCTION_MARKER = `OpenCode Console instruction ${INSTRUCTION.id}`;
+const INSTRUCTION_CONTENT = INSTRUCTION.content;
+const INSTRUCTION_BASELINE_PROMPT = "WI#996 instruction baseline";
+const INSTRUCTION_PROBE_PROMPT = "WI#996 instruction observation";
+const BASELINE_WAIT_MS = 15_000;
+const SKILL_WAIT_MS = 15_000;
+const INSTRUCTION_WAIT_MS = 10_000;
 const SKILL_BUNDLE = {
   slug: SKILL_SLUG,
   files: [
@@ -256,9 +276,74 @@ async function evaluate(): Promise<Reported> {
     toolDenyEffect = await assertTool();
   }
 
+  // WI#996: instruction discovery is per Location and so is the Console
+  // library. The server boots this session's Location before the credential
+  // exists, so the plugin's first load there has no connection, and a
+  // credential switch alone does not rebuild it (observed at the v2.4.3 pin:
+  // /api/skill lists no Console skill even after credential.activate).
+  // POST /api/location/reload rebuilds every Location, so the plugin loads
+  // the connection and registers its instruction and skill transforms
+  // (packages/core/src/plugin/provider/opencode.ts:516-520).
+  const skillsOf = async (): Promise<string[]> => {
+    const payload = (await get(`/api/skill?location[directory]=${location}`)) as {
+      data?: { id?: string; path?: string }[];
+    };
+    return (payload.data ?? []).map((skill) => `${skill.id} ${skill.path ?? ""}`.trim());
+  };
+  const noticesOf = async (): Promise<string[]> => {
+    const payload = (await get(`/api/session/${sessionID}/context`)) as {
+      data?: { metadata?: { notice?: string }; text?: string }[];
+    };
+    return (payload.data ?? [])
+      .filter((message) => message.metadata?.notice === "instructions" && typeof message.text === "string")
+      .map((message) => message.text as string);
+  };
+  const prompt = async (text: string): Promise<void> => {
+    const response = await fetch(`${base}/api/session/${sessionID}/prompt`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    await response.text();
+  };
+  const interrupt = async (): Promise<void> => {
+    const response = await fetch(`${base}/api/session/${sessionID}/interrupt`, { method: "POST", headers: auth });
+    await response.text();
+  };
+  const waitFor = async (probe: () => Promise<boolean>, deadlineMs: number): Promise<number> => {
+    const start = Date.now();
+    while (Date.now() - start < deadlineMs) {
+      if (await probe()) return Date.now() - start;
+      await Bun.sleep(500);
+    }
+    return deadlineMs;
+  };
+  // Baseline first: the step's InstructionState.prepare commits the session's
+  // instruction values before inference (packages/core/src/session/runner/
+  // llm.ts:230-236), so the Console instruction appears later as a delta.
+  // The unreachable lane model only retries, so interrupt the turn.
+  await prompt(INSTRUCTION_BASELINE_PROMPT);
+  await waitFor(async () => {
+    const payload = (await get(`/api/session/${sessionID}/context`)) as { data?: { type?: string }[] };
+    return (payload.data ?? []).some((message) => message.type === "assistant");
+  }, BASELINE_WAIT_MS);
+  await interrupt();
+  await Bun.sleep(3_000);
+  const reload = await fetch(`${base}/api/location/reload`, { method: "POST", headers: auth });
+  await reload.text();
+  const consoleSkillWaitMs = await waitFor(
+    async () => (await skillsOf()).some((skill) => skill.includes(SKILL_SLUG)),
+    SKILL_WAIT_MS,
+  );
   const skills = (await get(`/api/skill?location[directory]=${location}`)) as {
     data?: { id?: string; name?: string; path?: string }[];
   };
+  await prompt(INSTRUCTION_PROBE_PROMPT);
+  const instructionWaitMs = await waitFor(
+    async () => (await noticesOf()).some((text) => text.includes(INSTRUCTION_MARKER)),
+    INSTRUCTION_WAIT_MS,
+  );
+  const instructionNotices = await noticesOf();
   const providers = (await get(`/api/provider?location[directory]=${location}`)) as {
     data?: { id?: string }[];
   } | { id?: string }[];
@@ -299,6 +384,7 @@ async function evaluate(): Promise<Reported> {
     ok: true,
     consoleRequests: requests,
     consoleSkills: (skills.data ?? []).map((skill) => `${skill.id} ${skill.path ?? ""}`.trim()),
+    instructionNotices,
     consoleProviders: providerIDs.filter((id) => id.includes("wi665")),
     consoleMcpServers: mcpList
       .map((server) => server.name ?? "")
@@ -316,6 +402,8 @@ async function evaluate(): Promise<Reported> {
     consoleToolAskEffect: toolAskEffect,
     consoleToolDenyEffect: toolDenyEffect,
     managedPolicyPresent,
+    consoleSkillWaitMs,
+    instructionWaitMs,
   };
 }
 
@@ -327,6 +415,7 @@ try {
     ok: false,
     consoleRequests: requests,
     consoleSkills: [],
+    instructionNotices: [],
     consoleProviders: [],
     consoleMcpServers: [],
     providerIDs: [],
@@ -342,6 +431,8 @@ try {
     consoleToolAskEffect: "",
     consoleToolDenyEffect: "",
     managedPolicyPresent: false,
+    consoleSkillWaitMs: 0,
+    instructionWaitMs: 0,
     error: error instanceof Error ? error.message : String(error),
   };
 } finally {
