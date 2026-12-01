@@ -851,6 +851,15 @@ render_tenant_openrc_units() {
   state_dir="$(tenant_state_dir "$name")"
   log_dir="$(tenant_log_dir "$name")"
   run_dir="$(tenant_run_dir "$name")"
+  # WI#991 (ARR-2): the init script's lunarwing_tmpdir default names the
+  # tenant's private 0700 scratch directory, and this renderer is the only
+  # thing a re-render runs on an existing tenant. Create it here, as the
+  # systemd renderer does, instead of leaving the daemon with a TMPDIR that
+  # nothing made until the next upgrade-tenant or patch-env.
+  ensure_tenant_tmp_dir "$name" || {
+    say "cannot render OpenRC units for $name: could not prepare $(tenant_tmp_dir "$name")" >&2
+    return 1
+  }
   install_openrc_env_exec
   mkdir -p "$OPENRC_INITD_DIR" "$OPENRC_CONFD_DIR"
 
