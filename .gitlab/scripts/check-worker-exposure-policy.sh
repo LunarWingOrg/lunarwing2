@@ -46,6 +46,8 @@ run_nested lunardepth4lunarwing/scripts/exposure_policy_assert.py \
     python3 "$lunardepth_lane/scripts/exposure_policy_assert.py" --source "$lunardepth_lane"
 run_nested lunardepth4lunarwing/scripts/exposure_policy_assert_test.py \
     python3 -u "$lunardepth_lane/scripts/exposure_policy_assert_test.py" -v
+run_nested lunardepth4lunarwing/scripts/assert_cross_spawn_fixed_test.py \
+    python3 -u "$lunardepth_lane/scripts/assert_cross_spawn_fixed_test.py" -v
 run_nested lunardepth4lunarwing/scripts/image_config_policy_test.py \
     python3 -u "$lunardepth_lane/scripts/image_config_policy_test.py" -v
 run_nested lunardepth4lunarwing/scripts/render_overlay_test.py \
