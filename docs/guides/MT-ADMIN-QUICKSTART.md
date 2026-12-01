@@ -201,7 +201,9 @@ If the tenant uses external workers, run `worker-readiness example-tenant` as
 a separate check. It exits nonzero if an enabled lane lacks a WSS port or the
 port does not answer. OpenRC lanes marked stopped are skipped. `start-tenant`
 reports those readiness failures as warnings. `LUNARWING_MT_WORKER_READY_WAIT_SECS`
-sets one polling window shared by the lanes. It defaults to `0` (one probe).
+sets one polling window shared by the lanes. It defaults to `120`, the lanes'
+own `TimeoutStartSec=120` start budget, so a split lane that legitimately takes
+time to bind is not reported dead; set `0` for one immediate probe.
 A successful result confirms the listener check only. Verify job connectivity
 with a disposable job on the configured lane.
 
