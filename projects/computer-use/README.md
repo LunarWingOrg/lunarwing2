@@ -357,8 +357,10 @@ Hyprland wiki's permissions page for the syntax of your version.
   for the input tools you want confirmed every time, and add
   `--allow-always-approval` for the ones where you want the persistent
   **Always** option (`desktop_key` and `desktop_type_text` in the examples).
-  Always is stored per user as `tool_permissions.<tool>` and survives new
-  sessions and daemon restarts; delete that setting to revoke it. Pointer
+  Always is stored per user as `tool_permissions.<server>_<tool>` (for
+  `computer_desktop_key`, `tool_permissions.computer_desktop_key`) and
+  survives new sessions and daemon restarts; delete that setting to revoke
+  it. Pointer
   tools may be opted in the same way, but each raw tool name is its own
   grant. On wlroots compositors there is no compositor-side consent dialog,
   so LunarWing's approval is the gate.
