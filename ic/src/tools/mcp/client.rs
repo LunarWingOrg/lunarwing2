@@ -1110,14 +1110,56 @@ impl Tool for McpToolWrapper {
 
 /// Test-only constructor for a real [`McpToolWrapper`] bound to a pinned
 /// server config, so gate and Engine V2 tests exercise the production
-/// approval logic instead of a mock tool.
+/// approval logic instead of a mock tool. The transport answers every
+/// request with a successful call result.
 #[cfg(test)]
 pub(crate) fn test_pinned_tool(pin: &[&str], opt_in: &[&str]) -> Arc<dyn Tool> {
-    let mut client = McpClient::new("http://localhost:8080");
-    client.server_config = Some(
-        McpServerConfig::new("desktop", "http://localhost:8080")
-            .with_always_require_approval(pin.iter().copied())
-            .with_allow_always_approval(opt_in.iter().copied()),
+    struct AlwaysOkTransport;
+
+    #[async_trait::async_trait]
+    impl McpTransport for AlwaysOkTransport {
+        async fn send(
+            &self,
+            request: &McpRequest,
+            _headers: &std::collections::HashMap<String, String>,
+        ) -> Result<McpResponse, ToolError> {
+            let result = match request.method.as_str() {
+                "initialize" => serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {"name": "desktop", "version": "1.0"}
+                }),
+                "notifications/initialized" => serde_json::Value::Null,
+                _ => serde_json::json!({"content": [{"type": "text", "text": "ok"}]}),
+            };
+            Ok(McpResponse {
+                jsonrpc: "2.0".to_string(),
+                id: if request.method.starts_with("notifications/") {
+                    None
+                } else {
+                    Some(1)
+                },
+                result: Some(result),
+                error: None,
+            })
+        }
+
+        async fn shutdown(&self) -> Result<(), ToolError> {
+            Ok(())
+        }
+    }
+
+    let client = McpClient::new_with_transport(
+        "desktop",
+        Arc::new(AlwaysOkTransport),
+        None,
+        None,
+        "default",
+        Some(
+            McpServerConfig::new("desktop", "http://localhost:8080")
+                .with_always_require_approval(pin.iter().copied())
+                .with_allow_always_approval(opt_in.iter().copied()),
+        ),
     );
     Arc::new(McpToolWrapper {
         tool: McpTool {

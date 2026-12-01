@@ -3924,7 +3924,9 @@ FINAL(echoed + "|" + http_result["error"])"#,
 
         let params = serde_json::json!({});
         let lease = lease();
-        let ctx = exec_ctx(lease.thread_id, Some("call-1"));
+        // The MCP wrapper is owned by the same user the client was built for.
+        let mut ctx = exec_ctx(lease.thread_id, Some("call-1"));
+        ctx.user_id = "default".to_string();
 
         // Pin only: the prompt must not offer Always, and a stored Always
         // row must not bypass the pin added later.
