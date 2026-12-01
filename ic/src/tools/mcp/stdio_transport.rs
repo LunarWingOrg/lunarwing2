@@ -22,9 +22,14 @@ use crate::tools::tool::ToolError;
 /// How much of a child's stderr to keep for activation diagnostics.
 const MCP_STDERR_TAIL_BYTES: usize = 2048;
 
-/// How long to let the stderr drain task finish after the child exited before
-/// snapshotting its tail.
+/// How long to wait for a failed request's child to become terminal, and then
+/// how long to let the stderr drain task finish, before snapshotting the tail.
 const MCP_STDERR_SETTLE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// How often to re-check whether the child has become terminal during that
+/// wait. An exiting child closes its pipes before it becomes waitable, so the
+/// first check can legitimately miss it.
+const MCP_STDERR_SETTLE_POLL: Duration = Duration::from_millis(10);
 
 const SAFE_INHERITED_ENV: &[&str] = &[
     "HOME",
@@ -478,13 +483,15 @@ impl StdioMcpTransport {
     }
 
     /// Snapshot the stderr tail after giving the drain task a bounded moment
-    /// to finish. A request fails either because the child exited or because
-    /// its stdout closed first, and in both cases the fatal line may still be
-    /// moving out of the stderr pipe. A live, still-answering server is never
-    /// waited on: its tail is whatever has arrived so far.
+    /// to finish. A request fails because the child exited, because its stdout
+    /// closed first, or because a write found the stdin pipe already closed;
+    /// in every case the fatal line may still be moving out of the stderr
+    /// pipe while the child is not yet waitable (ASA-5, WI#991). A live,
+    /// still-answering server is never waited on: its tail is whatever has
+    /// arrived so far.
     async fn settled_stderr_tail(&self) -> Option<String> {
-        let child_exited = matches!(self.exit_status().await, Ok(Some(_)));
-        if child_exited || self.reader_finished().await {
+        let deadline = tokio::time::Instant::now() + MCP_STDERR_SETTLE_TIMEOUT;
+        if self.await_terminal_child(deadline).await {
             let handle = self.stderr_handle.lock().await.take();
             if let Some(mut handle) = handle
                 && tokio::time::timeout(MCP_STDERR_SETTLE_TIMEOUT, &mut handle)
@@ -497,6 +504,26 @@ impl StdioMcpTransport {
             }
         }
         self.stderr_tail()
+    }
+
+    /// Wait, bounded by `deadline`, for the child or its stdout to finish.
+    ///
+    /// The exit is not immediately visible: an exiting child closes its pipes
+    /// before it becomes waitable, so a request write can fail with EPIPE in
+    /// that window and a single `try_wait` would still report a live child.
+    /// Polling covers it instead of snapshotting a tail that is about to be
+    /// filled. Returns whether the child, or its closed stdout, was observed.
+    async fn await_terminal_child(&self, deadline: tokio::time::Instant) -> bool {
+        loop {
+            if matches!(self.exit_status().await, Ok(Some(_))) || self.reader_finished().await {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until(deadline.min(now + MCP_STDERR_SETTLE_POLL)).await;
+        }
     }
 
     /// Attach the child's last stderr lines to a failed request. Credential
@@ -745,6 +772,34 @@ mod tests {
             "suppressed stderr must not reach the error: {error}"
         );
         assert_eq!(transport.stderr_tail(), None);
+
+        transport.shutdown().await.expect("shutdown should succeed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_wait_polls_through_the_exit_window() {
+        let env: HashMap<String, String> = HashMap::new();
+        let transport = StdioMcpTransport::spawn(
+            "test-stderr-exit-window",
+            "sh",
+            ["-c", "sleep 0.05; exit 1"],
+            &env,
+            false,
+            None,
+        )
+        .await
+        .expect("spawn shell");
+
+        // The child is still alive for the first check: that is the state a
+        // single try_wait sees inside the EPIPE window of an exiting child.
+        assert!(matches!(transport.exit_status().await, Ok(None)));
+
+        let deadline = tokio::time::Instant::now() + MCP_STDERR_SETTLE_TIMEOUT;
+        assert!(
+            transport.await_terminal_child(deadline).await,
+            "the wait must poll past the alive-at-first-check window"
+        );
 
         transport.shutdown().await.expect("shutdown should succeed");
     }
