@@ -174,7 +174,7 @@ lunarwing mcp add computer --transport stdio \
 
 `-F /dev/null` skips BOTH the per-user and the system-wide ssh config, so the
 registration must carry the identity file, the known-hosts file and the target
-itself — as above, and as `lunarwing mcp add --help` shows. That independence
+itself — as above. That independence
 is deliberate: a tenant daemon that requests any mount namespace is put into
 an implied user namespace, where host-root-owned files such as
 `/etc/ssh/ssh_config.d/*` stat as `nobody:nobody` and OpenSSH's strict
