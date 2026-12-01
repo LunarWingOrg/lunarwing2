@@ -52,7 +52,7 @@ def validate_config(document: dict) -> None:
     unexpected = set(env) - ALLOWED_ENV
     if unexpected:
         raise ValueError(f"unexpected image environment: {sorted(unexpected)}")
-    if env.get("LUNARDEPTH_IMAGE_REVISION") != "ca905dfe5e998ebcac29f5c57b5ea04108498468":
+    if env.get("LUNARDEPTH_IMAGE_REVISION") != "dee5896abe98f290c7ef5ba597c43a23675ceebd":
         raise ValueError("LunarDepth source revision drifted")
     if env.get("LUNARDEPTH_PROFILE_SCHEMA_VERSION") != "1":
         raise ValueError("profile schema metadata drifted")
