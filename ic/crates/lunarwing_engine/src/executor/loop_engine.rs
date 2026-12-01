@@ -400,6 +400,80 @@ impl ExecutionLoop {
         self.thread.updated_at = chrono::Utc::now();
     }
 
+    /// Replace the leading System message of a model-facing transcript with
+    /// the prompt this run stored on `thread.messages` (WI#998).
+    ///
+    /// The orchestrator reads `thread.internal_messages` whenever it is
+    /// non-empty, and a saved checkpoint's `working_messages` outranks both.
+    /// A repair that rewrites only `thread.messages` therefore leaves a resumed
+    /// thread reading the stale prompt. Only the System entry changes; every
+    /// other message keeps its order and exactly one System message remains.
+    fn replace_leading_system_message(messages: &mut Vec<ThreadMessage>, prompt: &str) {
+        let mut system_seen = false;
+        let mut kept = Vec::with_capacity(messages.len());
+        for message in messages.drain(..) {
+            if message.role == crate::types::message::MessageRole::System {
+                if system_seen {
+                    continue;
+                }
+                system_seen = true;
+                kept.push(ThreadMessage::system(prompt));
+            } else {
+                kept.push(message);
+            }
+        }
+        if !system_seen {
+            kept.insert(0, ThreadMessage::system(prompt));
+        }
+        *messages = kept;
+    }
+
+    /// Same repair for a saved orchestrator transcript
+    /// (`state["working_messages"]`).
+    fn replace_leading_system_in_state(state: &mut serde_json::Value, prompt: &str) {
+        let Some(array) = state
+            .get_mut("working_messages")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        if array.is_empty() {
+            return;
+        }
+        let mut system_seen = false;
+        let mut kept = Vec::with_capacity(array.len());
+        for item in array.drain(..) {
+            let role = item
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("User");
+            let is_system = crate::executor::orchestrator::classify_wire_role(&item, role)
+                == crate::types::message::MessageRole::System;
+            if is_system {
+                if system_seen {
+                    continue;
+                }
+                system_seen = true;
+                kept.push(serde_json::json!({
+                    "role": crate::types::message::MessageRole::System.wire_name(),
+                    "content": prompt,
+                }));
+            } else {
+                kept.push(item);
+            }
+        }
+        if !system_seen {
+            kept.insert(
+                0,
+                serde_json::json!({
+                    "role": crate::types::message::MessageRole::System.wire_name(),
+                    "content": prompt,
+                }),
+            );
+        }
+        *array = kept;
+    }
+
     async fn persist_runtime_state(
         &self,
         step: Option<&Step>,
@@ -645,7 +719,24 @@ impl ExecutionLoop {
 
             self.thread
                 .messages
-                .insert(0, ThreadMessage::system(system_prompt));
+                .insert(0, ThreadMessage::system(system_prompt.clone()));
+
+            // WI#998: the model reads `internal_messages` whenever it is
+            // non-empty, and a saved checkpoint's `working_messages` outranks
+            // both, so a repair that rewrites only `thread.messages` leaves a
+            // resumed thread reading the stale prompt. Bring the transcript
+            // the model will actually read in line with the prompt composed
+            // here, before the stamps below assert it is current.
+            if !self.thread.internal_messages.is_empty() {
+                Self::replace_leading_system_message(
+                    &mut self.thread.internal_messages,
+                    &system_prompt,
+                );
+            }
+            Self::replace_leading_system_in_state(
+                &mut checkpoint.persisted_state,
+                &system_prompt,
+            );
 
             // WI#940/WI#951/WI#973: record both the conversation scope and the
             // identity variant that composed this System message. A later run
@@ -1471,6 +1562,120 @@ mod tests {
                 "shared-group"
             );
         }
+    }
+
+    /// The first model request recorded by the mock, proving what the model
+    /// actually read rather than what `thread.messages` stores.
+    fn first_model_request(llm: &MockLlm) -> Vec<ThreadMessage> {
+        llm.requests()
+            .into_iter()
+            .next()
+            .expect("the model must be called")
+    }
+
+    fn assert_repaired_prompt_is_the_model_input(request: &[ThreadMessage]) {
+        let system_messages: Vec<_> = request
+            .iter()
+            .filter(|m| m.role == MessageRole::System)
+            .collect();
+        assert_eq!(system_messages.len(), 1, "exactly one System message");
+        assert!(
+            system_messages[0].content.contains("## Group Chat"),
+            "the request must carry the newly composed room prompt"
+        );
+        assert!(
+            !system_messages[0].content.contains("STALE_DIRECT_PROMPT"),
+            "the stale prompt must not reach the model"
+        );
+        assert!(
+            request
+                .iter()
+                .all(|m| !m.content.contains("STALE_DIRECT_PROMPT")),
+            "the stale prompt must appear nowhere in the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_thread_repairs_the_internal_transcript_the_model_reads() {
+        // WI#998: `inference_messages` prefers `internal_messages` whenever it
+        // is non-empty, so a repair that rewrites `thread.messages` alone
+        // leaves a resumed thread reading the stale prompt.
+        let config = ThreadConfig {
+            shared_conversation: true,
+            ..ThreadConfig::default()
+        };
+        let llm = Arc::new(MockLlm::new(vec![text_response("ok")]));
+        let (exec, _tx) = make_loop_with_llm(llm.clone(), Vec::new(), config).await;
+        let mut exec = exec.with_group_identity_preamble("GROUP PREAMBLE ONLY".to_string());
+        exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] = serde_json::json!("direct");
+        exec.thread
+            .messages
+            .insert(0, ThreadMessage::system("STALE_DIRECT_PROMPT".to_string()));
+        exec.thread
+            .messages
+            .push(ThreadMessage::user("hello".to_string()));
+        exec.thread
+            .internal_messages
+            .insert(0, ThreadMessage::system("STALE_DIRECT_PROMPT".to_string()));
+        exec.thread
+            .internal_messages
+            .push(ThreadMessage::user("hello".to_string()));
+        exec.thread.goal = "ok".to_string();
+
+        exec.run().await.expect("run should complete");
+
+        let request = first_model_request(&llm);
+        assert_repaired_prompt_is_the_model_input(&request);
+        assert!(
+            request
+                .iter()
+                .any(|m| m.role == MessageRole::User && m.content == "hello"),
+            "the rest of the internal transcript must survive the repair"
+        );
+        assert!(system_prompt_of(&exec).contains("## Group Chat"));
+    }
+
+    #[tokio::test]
+    async fn shared_thread_repairs_a_saved_checkpoint_transcript_the_model_reads() {
+        // WI#998: `ensure_working_messages` prefers a saved checkpoint's
+        // `working_messages` over the bootstrap context, so the repair must
+        // reach that copy too.
+        let config = ThreadConfig {
+            shared_conversation: true,
+            ..ThreadConfig::default()
+        };
+        let llm = Arc::new(MockLlm::new(vec![text_response("ok")]));
+        let (exec, _tx) = make_loop_with_llm(llm.clone(), Vec::new(), config).await;
+        let mut exec = exec.with_group_identity_preamble("GROUP PREAMBLE ONLY".to_string());
+        exec.thread.metadata = serde_json::json!({
+            RUNTIME_CHECKPOINT_METADATA_KEY: {
+                "persisted_state": {
+                    "working_messages": [
+                        {"role": "System", "content": "STALE_DIRECT_PROMPT"},
+                        {"role": "User", "content": "hello"}
+                    ]
+                }
+            }
+        });
+        exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY] = serde_json::json!("direct");
+        exec.thread
+            .messages
+            .insert(0, ThreadMessage::system("STALE_DIRECT_PROMPT".to_string()));
+        exec.thread
+            .messages
+            .push(ThreadMessage::user("hello".to_string()));
+        exec.thread.goal = "ok".to_string();
+
+        exec.run().await.expect("run should complete");
+
+        let request = first_model_request(&llm);
+        assert_repaired_prompt_is_the_model_input(&request);
+        assert!(
+            request
+                .iter()
+                .any(|m| m.role == MessageRole::User && m.content == "hello"),
+            "the rest of the checkpoint transcript must survive the repair"
+        );
     }
 
     #[tokio::test]
