@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { join } from "node:path"
 
@@ -102,6 +103,9 @@ export {
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
+  tmpdir,
+  spawnSync,
   join,
   fileURLToPath,
   type ListenerWord,

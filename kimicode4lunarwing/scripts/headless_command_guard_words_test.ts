@@ -11,9 +11,16 @@ import { test } from "node:test"
 import {
   assert,
   guardSyntax,
+  guardPath,
   runGuard,
   assertBlocked,
   assertAllowed,
+  readFileSync,
+  writeFileSync,
+  mkdtempSync,
+  tmpdir,
+  spawnSync,
+  join,
   rmSync,
 } from "./headless_command_guard_helpers.js"
 
@@ -383,6 +390,36 @@ test("a long command of repeated words is decided without rescanning", () => {
   assertAllowed("/a/b/c/d/e/f/g/h ".repeat(1000).slice(0, 16_384))
   assertAllowed("a/".repeat(8_000).slice(0, 16_384))
   assertAllowed("/usr/bin/node -e ".repeat(900).slice(0, 16_384))
+})
+
+test("a lowered analysis deadline refuses instead of being killed", () => {
+  // WI#977 acceptance box 2: linearity is bounded by the guard's own
+  // deadline, not by the test's spawn timeout. A copy with a 1 ms budget must
+  // deny the 16 KB brace command with its time-budget reason; being killed by
+  // `spawnSync` would show up as status null with empty stderr, which is the
+  // failure mode this item removed from the suite.
+  const source = readFileSync(guardPath, "utf8")
+  const lowered = source.replace("const ANALYSIS_TIMEOUT_MS = 2_000;", "const ANALYSIS_TIMEOUT_MS = 1;")
+  assert.notEqual(lowered, source, "the analysis deadline constant is still where the test expects it")
+  const root = mkdtempSync(join(tmpdir(), "kimi-slow-analysis-"))
+  try {
+    const copy = join(root, "headless_command_guard.mjs")
+    writeFileSync(copy, lowered)
+    const result = spawnSync(process.execPath, [copy], {
+      input: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: "session_test",
+        tool_name: "Bash",
+        tool_input: { command: "echo " + "{".repeat(8_000) + "}".repeat(8_000) },
+      }),
+      encoding: "utf8",
+      timeout: 10_000,
+    })
+    assert.equal(result.status, 2, `expected the deadline denial, got status ${result.status}: ${result.stderr}`)
+    assert.match(result.stderr, /command analysis exceeded its time budget/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test("a brace expansion past the cap is refused, not read as literal (ALP-1)", () => {
