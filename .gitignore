@@ -37,6 +37,16 @@ tests/fixtures/llm_traces/live/github_dev_workflow_full_loop.log
 /.ci-bin/
 /.ci-cache/
 
+# Cargo caches that inttest checkouts accumulate under the checkout's own
+# .cargo/ (CARGO_HOME=<checkout>/.cargo). Each of these is a git repository,
+# so a blanket `git add -A` staged them as embedded repositories (mode
+# 160000 gitlinks with no .gitmodules entry) in !2905 and !2920 (WI#997).
+# The tracked .cargo/config.toml must stay tracked, so only these three
+# directories are ignored.
+.cargo/advisory-dbs/
+.cargo/git/
+.cargo/registry/
+
 # Claude↔Codex orchestration
 **/.codex-runs/
 **/.codex-prompt.md

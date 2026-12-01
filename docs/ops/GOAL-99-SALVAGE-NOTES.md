@@ -88,8 +88,10 @@ images present. Nothing was reprovisioned or destroyed.
   **109 PASS** with the FAIL set byte-identical to the untouched target's (proved
   via a temporary worktree at `66e9433b1`). No Rust source changed.
 - **Do not `git add -A` on this repo root**: `.cargo/advisory-dbs/` (~7 MB) and
-  `.cargo/git/` (~271 MB) are untracked transient cargo caches that are *not*
-  gitignored and would be swept into the commit. Stage explicitly.
+  `.cargo/git/` (~271 MB) are untracked transient cargo caches that would be
+  swept into the commit. Stage explicitly. (Since WI#997 the root `.gitignore`
+  ignores `.cargo/{advisory-dbs,git,registry}/`; this note is kept because
+  `git add -A` also sweeps unrelated debris.)
 - A stale `.git/sequencer/` (an item-108 `no-commit` pick left by another
   session) blocked `git cherry-pick`; cleared with `git cherry-pick --quit`.
 - **Do not pin the MR head SHA inside the MR's own commits.** Every push that
