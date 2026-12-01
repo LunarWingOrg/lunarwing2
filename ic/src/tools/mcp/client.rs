@@ -2710,10 +2710,7 @@ mod tests {
         );
     }
 
-    fn pinned_wrapper(
-        pin: &[&str],
-        opt_in: &[&str],
-    ) -> McpToolWrapper {
+    fn pinned_wrapper(pin: &[&str], opt_in: &[&str]) -> McpToolWrapper {
         let mut client = McpClient::new("http://localhost:8080");
         client.server_config = Some(
             McpServerConfig::new("desktop", "http://localhost:8080")
@@ -2835,8 +2832,10 @@ mod tests {
                 requires_approval: true,
             };
             let params = serde_json::json!({});
-            let approved: HashSet<String> =
-                auto_approved.iter().map(|name| (*name).to_string()).collect();
+            let approved: HashSet<String> = auto_approved
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
             let ctx = GateContext {
                 user_id: "default",
                 thread_id: ThreadId::new(),
@@ -2889,7 +2888,7 @@ mod tests {
                 &["do_thing"],
                 &["do_thing"],
                 &[],
-                ExecutionMode::Interactive
+                ExecutionMode::Interactive,
             )
             .await,
             true,
