@@ -92,11 +92,13 @@ is needed.
 
 The [bridge discard controls](../reference/custom_bridges/XMPP.md#post-v1messagesdrain)
 are separate: status distinguishes pending entries from the retained replay
-ring; drain requires an explicit discard mode; opt-in expiry runs only after
+ring; drain requires an explicit discard mode; default-on expiry runs only after
 a long poll gap. Expiry and age-based drains discard only pending, never-served
 messages, so a still-buffered unacknowledged page can be replayed. An explicit
 full drain (`--all`) also discards that page and gives up its retry. None of
-these controls can protect acknowledged messages in the daemon queue.
+these controls can protect acknowledged messages in the daemon queue. WI#970
+independently drops old XEP-0203 delayed deliveries before agent processing and
+bounds MUC join history; those replay guards do not change the D3 conclusion.
 
 Manual discard is relevant only when the bridge survives a daemon-only stop
 (for example, on OpenRC), while polling is stopped and before it resumes.

@@ -112,7 +112,12 @@ backfill_tenant_worker_base_urls() { :; }
 tenant_proxy_enabled() { return 1; }
 backup_tenant_postgres() { :; }
 stop_tenant() { printf 'stop\n' >>"$events"; }
-start_tenant() { printf 'start\n' >>"$events"; }
+start_tenant() {
+  printf 'start\n' >>"$events"
+  # WI#970 (ARE-2): record the checkout the restart actually saw, so the
+  # pre-daemon convergence path can prove it started the previous build.
+  git -C "$fixture_repo" rev-parse HEAD >"$fixture/start-head"
+}
 render_tenant_units() { :; }
 patch_tenant_env() { :; }
 refresh_deployed_health_pipeline() { :; }
@@ -347,6 +352,8 @@ unset -f podman
 # The new daemon was not built, so the previous binary is still on disk and an
 # in-place restart is honest.
 : >"$events"; : >"$cand_events"
+previous_head="$(git -C "$fixture_repo" rev-parse HEAD)"
+rm -f "$fixture/start-head"
 build_tenant() {
   printf 'build\n' >>"$events"
   # The real build_tenant resets the stage marker on entry (start sentinel)
@@ -366,6 +373,15 @@ elif [[ "$output" == *'running its previous build'* ]]; then
   pass 'a pre-daemon post-stop failure restarts the previous build in place'
 else
   fail "pre-daemon convergence misreported: $output"
+fi
+# WI#970 (ARE-2): the restart must run on the previous checkout, not the
+# target one: otherwise the bridge check compares the previous binary with
+# the target commit, and every later start-tenant keeps failing.
+if [[ "$(git -C "$fixture_repo" rev-parse HEAD)" == "$previous_head" \
+    && "$(cat "$fixture/start-head" 2>/dev/null)" == "$previous_head" ]]; then
+  pass 'a pre-daemon restart runs on the restored previous checkout'
+else
+  fail "pre-daemon restart left HEAD at $(git -C "$fixture_repo" rev-parse HEAD), started $(cat "$fixture/start-head" 2>/dev/null) instead of $previous_head"
 fi
 
 # ── 4. post-stop failure AFTER the daemon stage: never start the new binary ──

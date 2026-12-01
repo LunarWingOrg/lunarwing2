@@ -47,10 +47,16 @@ The channel expects these setup fields:
 - `encrypted_rooms`
 - `allow_plaintext_fallback`
 - `max_messages_per_hour`
+- `max_delayed_message_age_secs`
+- `muc_history_max_stanzas`
 - `resource`
 - `device_id`
 - `omemo_store_dir`
 
 Use `lunarwing onboard`, the channel setup UI, or extension configuration flows
 to persist them. `max_messages_per_hour` caps outbound XMPP sends per bot
-instance; set it to `0` to disable the cap.
+instance; set it to `0` to disable the cap. `max_delayed_message_age_secs`
+defaults to `3600` and drops older XEP-0203 delayed deliveries instead of
+emitting them as new instructions; `0` allows any delay.
+`muc_history_max_stanzas` defaults to `0`, explicitly requesting no room history
+on every join; a positive value bounds the history the server may send.
