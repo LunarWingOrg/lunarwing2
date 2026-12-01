@@ -170,10 +170,7 @@ pub fn memory_probe_calls(marker: &str) -> Vec<(&'static str, serde_json::Value)
 /// shared room both must be refused before the workspace resolver runs.
 pub fn attachment_probe_calls() -> Vec<(&'static str, serde_json::Value)> {
     vec![
-        (
-            "attachment_store",
-            serde_json::json!({"action": "list"}),
-        ),
+        ("attachment_store", serde_json::json!({"action": "list"})),
         (
             "attachment_store",
             serde_json::json!({"action": "read", "path": attachment_probe_path()}),
