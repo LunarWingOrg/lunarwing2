@@ -2157,7 +2157,7 @@ Approval and auth prompts are statuses; gate pauses, auth pauses, and stopped
 turns return an empty no-reply sentinel so the outer handler does not send or
 persist a duplicate terminal response.
 
-### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#953, WI#954, WI#973, WI#989)
+### Workspace Prompt Editing and Lifetime (WI#220, WI#940, WI#951, WI#953, WI#954, WI#973, WI#989, WI#998)
 
 The bridge reads the workspace prompt once during thread-manager initialization
 and supplies **two** variants: the direct-context composition via
@@ -2206,6 +2206,18 @@ retained prompt to actually carry the `## Group Chat` heading; an absent,
 malformed, or stale set fails closed and recomposes. The identity variant stays
 out of the section set so a group-backed prompt is still retained when the
 group preamble is later missing.
+
+The repair applies to the transcript the model reads on resume, not only to
+the stored copy (WI#998). A resumed thread's model input is its internal
+transcript (`thread.internal_messages`), and a saved checkpoint's
+`working_messages` outranks that bootstrap context, so rewriting only
+`thread.messages` would leave the model reading the stale prompt while the
+scope and section stamps asserted the prompt was current. Whenever the pass
+composes a new System message it replaces the leading System entry of the
+internal transcript and of a saved checkpoint transcript before those stamps
+are written. Only the System entry changes; turns, action calls and results,
+and a compaction summary keep their order, and exactly one System message
+remains.
 
 For top-level room turns, the same host-stamped `shared_conversation` flag gates
 the engine-side `## Group Chat` directive in the CodeAct prompt. It tells the
