@@ -23,16 +23,15 @@
 //! Services, not scopes (WI#178/WI#181): a `--scope` forks the daemon and
 //! inherits its mount namespace and `NoNewPrivileges` context, which breaks
 //! podman's rootless user-namespace join from agent shells ("cannot re-exec
-//! process to join the existing user namespace"). Tenant daemons no longer
-//! request a private `/tmp` (WI#991), but the transient-service shape is
-//! retained: it keeps workloads in the manager's context rather than the
-//! daemon's. A transient service is forked by the user manager instead, so it
-//! gets the manager's context — the same context class as the tenant's
-//! Quadlet units, where podman demonstrably works. Environment and working
-//! directory are
-//! passed through `EnvironmentFile=` (mode 0600, deleted after the run) and
-//! `--working-directory=` rather than inherited, so the daemon's scrubbed
-//! environment stays scrubbed and nothing secret crosses argv.
+//! process to join the existing user namespace"). A transient service is
+//! forked by the user manager instead, so it gets the manager's context — the
+//! same context class as the tenant's Quadlet units, where podman
+//! demonstrably works. Tenant daemons no longer request a private `/tmp`
+//! (WI#991), but the transient-service shape is retained: it keeps workloads
+//! in the manager's context rather than the daemon's. Environment and working
+//! directory are passed through `EnvironmentFile=` (mode 0600, deleted after
+//! the run) and `--working-directory=` rather than inherited, so the daemon's
+//! scrubbed environment stays scrubbed and nothing secret crosses argv.
 //!
 //! Exact workload environment (WI#181): `EnvironmentFile=` only adds to the
 //! environment the user manager passes down, and `UnsetEnvironment=` takes
