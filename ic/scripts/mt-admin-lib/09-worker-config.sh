@@ -35,10 +35,18 @@ worker_ipc_volume_name() {
 # next dispatch. Status 5 continues the worker pass (one lane must not block the
 # others) but it is recorded as a failed lane, so start/upgrade report degraded.
 worker_quadlet_start_failed() {  # <tenant> <service> <lane>
-  local name="$1" service="$2" lane="$3"
+  local name="$1" service="$2" lane="$3" task_container
+  task_container="$(worker_task_container_name "$lane" "$name")"
   say "WARNING: $service failed to start" >&2
   _systemctl_user "$name" status "$service" --no-pager --full >&2 || true
-  say "WARNING: $lane worker never reached its listener; dispatch will fail with Connection refused until '$service' starts. Inspect: podman logs lunarwing-${lane}-${name}" >&2
+  say "WARNING: $lane worker never reached its listener; dispatch will fail with Connection refused until '$service' starts" >&2
+  # WI#994: the bridge log carries only its wait for the task runner; the
+  # actual refusal (for pebble, a stale runner socket in the IPC volume) is in
+  # the task container. Name both halves, and point at the command that reads
+  # both without a hand-run docker/podman inspection.
+  say "WARNING: inspect the bridge: podman logs lunarwing-${lane}-${name}" >&2
+  say "WARNING: inspect the task runner: podman logs ${task_container}" >&2
+  say "WARNING: or run: ic/scripts/lunarwing-mt-admin.sh worker-failure-log ${name} ${lane} 80" >&2
 }
 
 # WI#882: how long a connection to a lane's published port must stay open
