@@ -696,10 +696,7 @@ mod tests {
         let transport = StdioMcpTransport::spawn(
             "test-stderr-escape",
             "sh",
-            [
-                "-c",
-                "printf 'first line\\nsecond line\\n' >&2; exit 1",
-            ],
+            ["-c", "printf 'first line\\nsecond line\\n' >&2; exit 1"],
             &env,
             false,
             None,
