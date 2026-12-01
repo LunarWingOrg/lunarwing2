@@ -144,6 +144,17 @@ else
   fail "OpenRC TMPDIR default is the tenant scratch dir (rendered: $(grep -n 'lunarwing_tmpdir' "$openrc_unit" 2>/dev/null || echo 'missing'))"
 fi
 
+# ARR-2 (WI#991 rework): an OpenRC-only re-render is all that runs on an
+# existing tenant before the next upgrade-tenant or patch-env, so the renderer
+# itself must create the directory that its TMPDIR default names.
+rm -rf -- "$tenant_tmp"
+render_tenant_openrc_units render-test >/dev/null
+if [[ -d "$tenant_tmp" && "$(stat -c %a "$tenant_tmp")" == 700 ]]; then
+  pass "OpenRC render creates the tenant scratch dir"
+else
+  fail "OpenRC render creates the tenant scratch dir (missing or wrong mode: $tenant_tmp)"
+fi
+
 # ARH-1 (WI#991 rework): the unit body is written from an UNQUOTED heredoc, so
 # a backtick or $(...) in a comment or literal line is executed at render time
 # and its output lands in the unit as directives. Re-render with a stub
