@@ -52,7 +52,27 @@ stat() {
     *) command stat "$@" ;;
   esac
 }
-sudo() { [[ "${1:-}" == "-u" ]] || return 64; shift 2; "$@"; }
+sudo() {
+  case "${1:-}" in
+    -u) shift 2; "$@" ;;
+    -n) [[ "${2:-}" == "-u" ]] || return 64; shift 3; "$@" ;;
+    *) return 64 ;;
+  esac
+}
+# tenant_read_regular_file_bounded runs under `timeout`, which execs an external
+# `sudo`, not the shell function above; give it a real shim on PATH.
+mkdir -p "$fixture/bin"
+cat >"$fixture/bin/sudo" <<'SHIM'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -u) shift 2; exec "$@" ;;
+  -n) [[ "${2:-}" == "-u" ]] || exit 64; shift 3; exec "$@" ;;
+  *) exit 64 ;;
+esac
+SHIM
+chmod +x "$fixture/bin/sudo"
+PATH="$fixture/bin:$PATH"
+export PATH
 tenant_lw_root() { printf '%s/repo\n' "$fixture"; }
 tenant_repo() { printf '%s/repo/ic\n' "$fixture"; }
 tenant_env_dir() { printf '%s/env\n' "$fixture"; }
@@ -128,6 +148,34 @@ if [[ "$recorded_identity" == no ]]; then
   pass 'a pre-WI#970 build is marked as not reporting identity'
 else
   fail "pre-WI#970 build identity support read back as '$recorded_identity'"
+fi
+
+# WI#970 (MR !2926 review ARQ-2): the probe above keys on tokens in the
+# bridge's own source. If main.rs stops carrying them, every future build is
+# silently verified by the pid and executable checks only, so assert the
+# repository source keeps the markers the probe looks for.
+repo_bridge_source="$SCRIPT_DIR/../bridges/xmpp-bridge/src/main.rs"
+if grep -q 'build_commit:' "$repo_bridge_source" 2>/dev/null \
+    && grep -q 'build_info::COMMIT' "$repo_bridge_source" 2>/dev/null; then
+  pass 'the repository bridge source still reports build identity'
+else
+  fail "the repository bridge source lost the identity markers: $repo_bridge_source"
+fi
+
+# WI#970 (MR !2926 review ARQ-3): the probe reads a tenant-writable file, so a
+# symlink at the path must be refused rather than followed. No build record, so
+# the checkout fallback is what gets exercised.
+ln -s "$fixture/identity-bait" "$fixture/repo/ic/bridges/xmpp-bridge/src/main.rs"
+printf 'build_commit: lunarwing::build_info::COMMIT\n' >"$fixture/identity-bait"
+rm -f "$record_file"
+# shellcheck disable=SC2218
+symlinked_identity="$(_tenant_xmpp_expected_identity_support fixture)"
+rm -f "$fixture/repo/ic/bridges/xmpp-bridge/src/main.rs" "$fixture/identity-bait"
+printf 'commit=abc12345\nidentity=no\n' >"$record_file"
+if [[ "$symlinked_identity" == no ]]; then
+  pass 'a symlinked bridge source is not trusted for identity support'
+else
+  fail "a symlinked bridge source read back as '$symlinked_identity'"
 fi
 
 id() {

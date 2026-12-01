@@ -1023,11 +1023,19 @@ _tenant_xmpp_build_commit() {  # <tenant>; prints the short commit
 # Whether the bridge source in the tenant checkout reports version and build
 # commit on /v1/status (WI#970). A checkout that predates the fields builds a
 # bridge that cannot answer them, and must not be held to them (ARE-1).
+#
+# The source is tenant-writable, so it is read through
+# tenant_read_regular_file_bounded: a symlink, FIFO or device at the path is
+# refused as the tenant rather than followed by root (MR !2926 review ARQ-3).
+# The match is on the two tokens, not one exact formatted line, so rustfmt
+# churn or a rewrapped call does not silently downgrade a build that does
+# report its identity (ARQ-2).
 _tenant_xmpp_checkout_reports_identity() {  # <tenant>
-  local source
+  local source text
   source="$(tenant_repo "$1")/bridges/xmpp-bridge/src/main.rs"
-  [[ -r "$source" ]] || return 1
-  grep -q 'build_commit: lunarwing::build_info::COMMIT' "$source"
+  text="$(tenant_read_regular_file_bounded "$1" "$source" 4194304 5 2>/dev/null)" || return 1
+  grep -q 'build_commit:' <<<"$text" \
+    && grep -q 'build_info::COMMIT' <<<"$text"
 }
 
 # Record what the bridge build just embedded, right after it succeeds, while
