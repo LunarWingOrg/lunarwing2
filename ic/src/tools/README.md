@@ -326,14 +326,21 @@ knowledge-tool surface.
   Without it a pin offers one-time approval only — that is what keeps the
   managed Study Notes writer at approval-on-every-call. The opt-in is
   keyed by raw tool name and has no effect unless the same name is pinned,
-  so a `tool_permissions` row written while the tool was unpinned cannot
-  bypass a pin added later. Granting Always writes the ordinary per-user
-  `tool_permissions.<tool> = always_allow` setting: it is explicit,
-  audit-logged, and persists across chat sessions and daemon restarts.
-  Revoke it by deleting that setting (`DELETE /api/settings/<key>`) or
-  setting it back to `ask_each_time`. Global `auto_approve_tools` still
-  prompts for `Always`, and the autonomous and shared-conversation
-  refusals above are unchanged.
+  so a pin added without the opt-in ignores an `always_allow` row written
+  earlier. Once the opt-in is added, that row *is* honoured: it satisfies
+  the `Always` tier the pin created, so the first call after opting in can
+  run without a prompt. To force a fresh approval, delete the row first
+  (`DELETE /api/settings/<key>`) or set it back to `ask_each_time`.
+
+  Granting Always writes the ordinary per-user setting row under the
+  tool's prefixed action name:
+  `tool_permissions.<server>_<tool> = always_allow` (the `computer`
+  server's `desktop_key` is `tool_permissions.computer_desktop_key`, not
+  `tool_permissions.desktop_key`). That setting row is the record; it is
+  explicit and persists across chat sessions and daemon restarts. Revoke
+  it by deleting the row or setting it back to `ask_each_time`. Global
+  `auto_approve_tools` still prompts for `Always`, and the autonomous and
+  shared-conversation refusals above are unchanged.
 
 The Wayland computer-use connector in `projects/computer-use/` is the
 intended user of all three; its README has the full registration commands.
