@@ -454,8 +454,8 @@ impl Tool for HttpTool {
     fn description(&self) -> &str {
         "Make HTTP requests to external APIs. Supports GET, POST, PUT, DELETE methods. \
          Use save_to to download binary files (images, PDFs, etc.) to a local path, \
-         e.g. {\"method\":\"GET\",\"url\":\"https://picsum.photos/800/600\",\"save_to\":\"/tmp/photo.jpg\"}. \
-         The path must stay under the daemon's temporary directory (TMPDIR; /tmp on an unmanaged host)."
+         e.g. {\"method\":\"GET\",\"url\":\"https://picsum.photos/800/600\",\"save_to\":\"<TMPDIR>/photo.jpg\"}. \
+         The path must be absolute and stay under the daemon's temporary directory (TMPDIR; /tmp on an unmanaged host)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
