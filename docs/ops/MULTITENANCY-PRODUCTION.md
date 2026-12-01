@@ -1067,10 +1067,13 @@ sudo scripts/lunarwing-mt-admin.sh build-kimi-worker
   rejects `/etc/ssh/ssh_config.d/*` (WI#991). Tenants stay isolated by their
   own UID, and because the daemon no longer gets a private tmpfs, mt-admin
   gives each tenant a 0700 scratch directory (`<tenant_home>/lunarwing/tmp`)
-  and exports it as `TMPDIR` from `lunarwing.env`, so attachments, `http`
+  and points `TMPDIR` at it — as an `Environment=TMPDIR=` default in the
+  daemon unit (or the equivalent OpenRC default) and as a `TMPDIR=` line in
+  `lunarwing.env`, which wins over the unit default, so attachments, `http`
   `save_to` downloads and builder output never land in the host-wide `/tmp`.
-  The directory is created on `add-tenant` and on the next `upgrade-tenant` /
-  re-render for existing tenants.
+  The directory is created by `add-tenant`, by `render-tenant-units` and by
+  `upgrade-tenant`; tenants created earlier pick the line up on their next
+  `upgrade-tenant` (an operator-set `TMPDIR` is preserved).
 
 ## Environment Variables
 
