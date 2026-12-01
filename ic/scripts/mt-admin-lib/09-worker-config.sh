@@ -243,12 +243,18 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
 # report the dead ones, so a green start no longer hides a worker that does
 # not answer.
 #
-# The wait is opt-in and bounded: `LUNARWING_MT_WORKER_READY_WAIT_SECS`
-# (default 0) turns the single probe into a short poll, for a lane that is
-# known to bind slowly. A shared deadline keeps the cost to one window per
-# tenant, never one per lane. Report-only: a dead lane degrades the start, it
-# never aborts the other lanes.
-WORKER_READY_WAIT_DEFAULT=0
+# The wait is bounded and shared: `LUNARWING_MT_WORKER_READY_WAIT_SECS`
+# overrides it, an explicit 0 turns the poll back into a single probe. The
+# default is the lanes' own start budget, not 0 (WI#994 ask #2): every worker
+# bridge Quadlet carries `TimeoutStartSec=120` and a split launcher waits up to
+# 120s for the task-runner socket before the bridge is exec'd, so a probe that
+# fires immediately after `systemctl start` reports a healthy lane as
+# "not listening" — the same WARN→ERROR-at-+30s/+60s misreading the daemon's
+# boot probe had. A healthy lane answers on the first dial, so the window only
+# costs time on a lane that is genuinely slow or dead. A shared deadline keeps
+# the cost to one window per tenant, never one per lane. Report-only: a dead
+# lane degrades the start, it never aborts the other lanes.
+WORKER_READY_WAIT_DEFAULT=120
 
 _worker_ready_wait_secs() {
   local secs="${LUNARWING_MT_WORKER_READY_WAIT_SECS:-$WORKER_READY_WAIT_DEFAULT}"
