@@ -1024,16 +1024,42 @@ _wait_tenant_gateway() {
   return 0
 }
 
+# The bridge build identity recorded by build-tenant (see
+# _record_tenant_xmpp_bridge_build). Prints "commit identity" where identity
+# is yes/no. Falls back to the checkout for tenants whose bridge was built
+# before the record existed: commit from HEAD, identity from the bridge
+# source that checkout contains.
+_tenant_xmpp_bridge_build_record() {  # <tenant>
+  local name="$1" file commit="" identity="" fallback_identity=no
+  file="$(tenant_xmpp_bridge_build_file "$name")"
+  if [[ -r "$file" ]]; then
+    commit="$(sed -n 's/^commit=//p' "$file" 2>/dev/null | head -n 1)"
+    identity="$(sed -n 's/^identity=//p' "$file" 2>/dev/null | head -n 1)"
+  fi
+  if [[ "$commit" =~ ^[0-9a-f]{8,}(-dirty)?$ && ( "$identity" == yes || "$identity" == no ) ]]; then
+    printf '%s %s\n' "$commit" "$identity"
+    return 0
+  fi
+  commit="$(_tenant_xmpp_build_commit "$name")" || return 1
+  if _tenant_xmpp_checkout_reports_identity "$name"; then fallback_identity=yes; fi
+  printf '%s %s\n' "$commit" "$fallback_identity"
+}
+
 _tenant_xmpp_expected_build_commit() {  # <tenant>
-  local name="$1" repo revision dirty
-  repo="$(tenant_repo "$name")"
-  revision="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
-    -C "$repo" rev-parse --short=8 HEAD 2>/dev/null)" || return 1
-  [[ "$revision" =~ ^[0-9a-f]{8}$ ]] || return 1
-  dirty="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
-    -C "$repo" status --porcelain --untracked-files=no -- . 2>/dev/null)" || return 1
-  if [[ -n "$dirty" ]]; then revision+="-dirty"; fi
-  printf '%s\n' "$revision"
+  local commit identity
+  read -r commit identity <<<"$(_tenant_xmpp_bridge_build_record "$1")" || return 1
+  [[ -n "$commit" ]] || return 1
+  printf '%s\n' "$commit"
+}
+
+# yes when the build behind the running bridge reports version/build_commit.
+# A pre-WI#970 bridge cannot, and its start must not fail for the absence
+# (MR !2908 review ARE-1); the pid and executable checks still apply.
+_tenant_xmpp_expected_identity_support() {  # <tenant>
+  local commit identity
+  read -r commit identity <<<"$(_tenant_xmpp_bridge_build_record "$1")" || return 1
+  [[ -n "$commit" && ( "$identity" == yes || "$identity" == no ) ]] || return 1
+  printf '%s\n' "$identity"
 }
 
 _tenant_xmpp_managed_pid() {  # <tenant>; prints the init-owned bridge child PID
@@ -1104,7 +1130,7 @@ _tenant_xmpp_status() {  # <tenant>; authenticated status without exposing its t
 }
 
 verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new managed build
-  local name="$1" expected expected_exe response version reported
+  local name="$1" expected identity_supported expected_exe response version reported
   local listener_pids listener_pid listener_exes managed_pid managed_exe
   local attempt max_attempts="${LUNARWING_MT_XMPP_VERIFY_ATTEMPTS:-15}"
   local -a listener_pid_array=()
@@ -1113,6 +1139,9 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
     say "ERROR: cannot determine the XMPP bridge build commit for tenant '$name'" >&2
     return 1
   }
+  # Fail closed when the support flag cannot be read: a bridge that cannot
+  # prove its identity is only accepted when its source says it has none.
+  identity_supported="$(_tenant_xmpp_expected_identity_support "$name")" || identity_supported=yes
   expected_exe="$(realpath -e -- "$(tenant_repo "$name")/bridges/xmpp-bridge/target/${PROFILE}/xmpp-bridge" 2>/dev/null)" || {
     say "ERROR: cannot resolve the managed XMPP bridge executable for tenant '$name'" >&2
     return 1
@@ -1138,6 +1167,12 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
       managed_exe="$(readlink -- "/proc/$managed_pid/exe" 2>/dev/null)" || managed_exe="unreadable"
     fi
     if [[ -n "$listener_pid" && "$listener_pid" == "$managed_pid" && "$managed_exe" == "$expected_exe" ]]; then
+      if [[ "$identity_supported" == no ]]; then
+        # Pre-WI#970 bridge: it reports no version or commit, and requiring
+        # them would fail every start of a tenant on an earlier release.
+        say "verified xmpp-bridge-${name}: pid=${managed_pid}, executable=${managed_exe} (build reports no identity; pid and executable check only)"
+        return 0
+      fi
       response="$(_tenant_xmpp_status "$name")" || response=""
       if [[ -n "$response" ]]; then
         version="$(jq -r '.version // empty' <<<"$response" 2>/dev/null)" || version=""
@@ -1165,7 +1200,16 @@ _start_tenant_init_services() {
   else
     start_tenant_openrc "$name" || return 1
   fi
-  verify_tenant_xmpp_bridge "$name"
+  if ! verify_tenant_xmpp_bridge "$name"; then
+    # WI#970: the daemon is already polling whatever holds the bridge port. A
+    # surviving old bridge hands every queued message to it, which is exactly
+    # the replay the incident produced, so stop the daemon rather than leave
+    # it running against an unverified bridge (MR !2908 review ARE-3).
+    _stop_tenant_daemon "$name" \
+      && say "stopped lunarwing-${name}: it must not poll an unverified XMPP bridge" >&2 \
+      || say "WARNING: could not stop lunarwing-${name} after XMPP bridge verification failed; it may still poll the bridge" >&2
+    return 1
+  fi
 }
 
 # Restart ONLY the lunarwing daemon unit for a tenant (not the full stack).
@@ -1179,6 +1223,19 @@ _restart_tenant_daemon() {
     _systemctl_user "$name" restart "lunarwing-${name}.service"
   else
     _openrc_service "lunarwing-${name}" restart
+  fi
+}
+
+# Stop ONLY the lunarwing daemon unit for a tenant (not the full stack).
+# Used when the daemon must not keep polling an XMPP bridge that failed
+# post-start verification (WI#970).
+_stop_tenant_daemon() {
+  local name="$1"
+  ensure_init_system
+  if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+    _systemctl_user "$name" stop "lunarwing-${name}.service"
+  else
+    _openrc_service "lunarwing-${name}" stop
   fi
 }
 
@@ -1995,6 +2052,12 @@ upgrade_converge_after_failure() {  # <name> <lw_root> <previous_commit> <cause>
     # TD-4: restore any already-promoted worker/sandbox :latest tags before restarting.
     restore_promoted_workers "$name" \
       || say "WARNING: could not restore every worker/sandbox :latest tag; see the warnings above" >&2
+    # WI#970 (ARE-2): the daemon and bridge binaries on disk are the previous
+    # build, but the checkout is at the target. Return it to the previous
+    # commit before starting, so the units, the post-start bridge check and the
+    # source all describe the build that is actually running.
+    _upgrade_checkout "$name" "$lw_root" "$previous_commit" "$previous_commit" false \
+      || say "WARNING: could not return the clone to $previous_commit; the XMPP bridge check compares against the target commit" >&2
     set +e
     ( start_tenant "$name" )
     rc=$?
