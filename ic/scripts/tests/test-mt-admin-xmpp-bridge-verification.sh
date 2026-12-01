@@ -85,6 +85,41 @@ else
   fail "expected $expected_short, got $actual_expected"
 fi
 
+# WI#970 (MR !2908 review ARE-1/ARE-4): a recorded build identity wins over
+# the checkout, and a checkout without the status fields is not required to
+# report them.
+record_file="$fixture/xmpp-bridge-build"
+export LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE="$record_file"
+mkdir -p "$fixture/repo/ic/bridges/xmpp-bridge/src"
+printf 'let commit = lunarwing::build_info::COMMIT;\n' >"$fixture/repo/ic/bridges/xmpp-bridge/src/main.rs"
+printf '    build_commit: lunarwing::build_info::COMMIT.to_string(),\n' >>"$fixture/repo/ic/bridges/xmpp-bridge/src/main.rs"
+# shellcheck disable=SC2218  # exercise the real recorder, not a fixture stub
+_record_tenant_xmpp_bridge_build fixture
+if grep -qx "commit=$expected_short" "$record_file" && grep -qx 'identity=yes' "$record_file"; then
+  pass 'build_tenant records the commit and identity support it just built'
+else
+  fail "bridge build record is $(cat "$record_file" 2>/dev/null | paste -sd' ' -)"
+fi
+printf 'commit=abc12345\nidentity=yes\n' >"$record_file"
+# shellcheck disable=SC2218
+recorded_expected="$(_tenant_xmpp_expected_build_commit fixture)"
+# shellcheck disable=SC2218
+recorded_identity="$(_tenant_xmpp_expected_identity_support fixture)"
+if [[ "$recorded_expected" == abc12345 && "$recorded_identity" == yes ]]; then
+  pass 'the post-start check prefers the recorded build over the checkout HEAD'
+else
+  fail "recorded identity read back as '$recorded_expected/$recorded_identity'"
+fi
+rm -f "$fixture/repo/ic/bridges/xmpp-bridge/src/main.rs"
+printf 'commit=abc12345\nidentity=no\n' >"$record_file"
+# shellcheck disable=SC2218
+recorded_identity="$(_tenant_xmpp_expected_identity_support fixture)"
+if [[ "$recorded_identity" == no ]]; then
+  pass 'a pre-WI#970 build is marked as not reporting identity'
+else
+  fail "pre-WI#970 build identity support read back as '$recorded_identity'"
+fi
+
 id() {
   if [[ "${1:-}" == "-u" && "${2:-}" == fixture ]]; then
     command id -u
@@ -155,14 +190,23 @@ fi
 LISTENER_PID=4101
 MANAGED_PID=4202
 REPORTED_COMMIT=abc12345
+IDENTITY_SUPPORT=yes
 EXPECTED_EXE="$fixture/new-xmpp-bridge"
 OLD_EXE="$fixture/old-xmpp-bridge (deleted)"
 _tenant_xmpp_expected_build_commit() { printf '%s\n' "$REPORTED_COMMIT"; }
+_tenant_xmpp_expected_identity_support() { printf '%s\n' "$IDENTITY_SUPPORT"; }
 _tenant_xmpp_listener_pids() { printf '%s\n' "$LISTENER_PID"; }
 _tenant_xmpp_managed_pid() { printf '%s\n' "$MANAGED_PID"; }
 _tenant_xmpp_status() {
+  if [[ "${STATUS_FIELDS:-yes}" == no ]]; then
+    printf '{}\n'
+    return 0
+  fi
   printf '{"version":"2.2.3","build_commit":"%s"}\n' "$STATUS_COMMIT"
 }
+DAEMON_STOPS="$fixture/daemon-stops"
+: >"$DAEMON_STOPS"
+_stop_tenant_daemon() { printf '%s\n' "$1" >>"$DAEMON_STOPS"; }
 ports_get() { printf '18787\n'; }
 realpath() { printf '%s\n' "$EXPECTED_EXE"; }
 readlink() {
@@ -193,7 +237,7 @@ run_start() {
 }
 
 for INIT_SYSTEM in systemd openrc; do
-  STATUS_COMMIT=abc12345
+  STATUS_COMMIT=abc12345 IDENTITY_SUPPORT=yes STATUS_FIELDS=yes
   LISTENER_PID=4101 MANAGED_PID=4202 LISTENER_EXE="$EXPECTED_EXE"
   run_start
   if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *"listener pid=4101"* \
@@ -202,6 +246,12 @@ for INIT_SYSTEM in systemd openrc; do
   else
     fail "$INIT_SYSTEM stale-listener start (rc=$START_RC): $START_OUTPUT"
   fi
+  if [[ "$(cat "$DAEMON_STOPS")" == *fixture* ]]; then
+    pass "$INIT_SYSTEM failed verification stops the daemon instead of letting it poll"
+  else
+    fail "$INIT_SYSTEM failed verification left the daemon polling: $(cat "$DAEMON_STOPS")"
+  fi
+  : >"$DAEMON_STOPS"
 
   LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
   run_start
@@ -219,6 +269,17 @@ for INIT_SYSTEM in systemd openrc; do
     fail "$INIT_SYSTEM verified start (rc=$START_RC): $START_OUTPUT"
   fi
 
+  # WI#970 (ARE-1): a bridge built before the status fields existed cannot
+  # report them, and its start must not fail for that.
+  IDENTITY_SUPPORT=no STATUS_FIELDS=no
+  run_start
+  if [[ "$START_RC" -eq 0 && "$START_OUTPUT" == *'reports no identity'* ]]; then
+    pass "$INIT_SYSTEM start accepts a pre-WI#970 build without identity fields"
+  else
+    fail "$INIT_SYSTEM pre-WI#970 build start (rc=$START_RC): $START_OUTPUT"
+  fi
+  IDENTITY_SUPPORT=yes STATUS_FIELDS=yes
+
   STATUS_COMMIT=old00000
   run_start
   if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *'expected commit=abc12345, reported commit=old00000'* ]]; then
@@ -226,7 +287,7 @@ for INIT_SYSTEM in systemd openrc; do
   else
     fail "$INIT_SYSTEM commit mismatch (rc=$START_RC): $START_OUTPUT"
   fi
-
+  : >"$DAEMON_STOPS"
   LISTENER_PID=4101 MANAGED_PID=4202 STATUS_COMMIT=abc12345
   set +e
   UPGRADE_OUTPUT="$(upgrade_tenant_locked fixture "$target" '' false false 2>&1)"
