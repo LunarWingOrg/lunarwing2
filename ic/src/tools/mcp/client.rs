@@ -2641,6 +2641,79 @@ mod tests {
         );
     }
 
+    /// WI#992 end-to-end at the registry boundary: the tool object the
+    /// dispatcher/gate look up for a pinned desktop input tool carries the
+    /// `Always` tier and the explicit Always-grant opt-in, while staying out
+    /// of autonomous execution.
+    #[tokio::test]
+    async fn registry_exposes_pinned_desktop_tools_as_allow_always() {
+        let transport = Arc::new(MockTransport::new(
+            false,
+            vec![
+                successful_initialize_response(),
+                notification_ack(),
+                tools_page(
+                    serde_json::json!([
+                        {
+                            "name": "desktop_key",
+                            "description": "Press a chord.",
+                            "inputSchema": {},
+                            "annotations": {
+                                "readOnlyHint": false,
+                                "destructiveHint": true
+                            }
+                        },
+                        {
+                            "name": "desktop_screenshot",
+                            "description": "Capture the screen.",
+                            "inputSchema": {},
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "destructiveHint": false
+                            }
+                        }
+                    ]),
+                    None,
+                ),
+            ],
+        ));
+        let config =
+            McpServerConfig::new_stdio("computer", "connector", Vec::new(), HashMap::new())
+                .with_always_require_approval(["desktop_key", "desktop_type_text"])
+                .with_interactive_only(true);
+        let client = McpClient::new_with_transport(
+            "computer",
+            transport,
+            None,
+            None,
+            "default",
+            Some(config),
+        );
+        let tools = client.create_tools().await.expect("create tools");
+        let key = tools
+            .iter()
+            .find(|tool| tool.name() == "computer_desktop_key")
+            .expect("pinned key tool exposed");
+        let params = serde_json::json!({"key": ["Return"]});
+        assert_eq!(key.requires_approval(&params), ApprovalRequirement::Always);
+        assert!(key.allows_always_approval(&params));
+        assert!(!key.allows_autonomous_execution());
+        assert!(!key.allows_shared_conversation());
+
+        // Read-only siblings are untouched: no approval, still blocked from
+        // autonomous runs only because the operator chose interactive-only.
+        let screenshot = tools
+            .iter()
+            .find(|tool| tool.name() == "computer_desktop_screenshot")
+            .expect("screenshot tool exposed");
+        assert_eq!(
+            screenshot.requires_approval(&params),
+            ApprovalRequirement::Never
+        );
+        assert!(screenshot.allows_always_approval(&params));
+        assert!(!screenshot.allows_autonomous_execution());
+    }
+
     /// WI#992: a `--require-approval` pin is the operator's explicit opt-in
     /// for the existing per-session `Always` grant — the posture built-in
     /// `ssh` established. The pin is per tool name, so pointer tools the
