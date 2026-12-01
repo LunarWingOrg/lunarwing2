@@ -1777,7 +1777,8 @@ mod tests {
     }
 
     /// Baseline policy: `Always` hides the button unless a concrete tool
-    /// overrides `Tool::allows_always_approval` (built-in SSH does).
+    /// overrides `Tool::allows_always_approval` (built-in `ssh` and
+    /// `--require-approval`-pinned MCP tools do).
     #[test]
     fn test_default_allow_always_matches_approval_requirement() {
         use crate::tools::ApprovalRequirement;
