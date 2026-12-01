@@ -85,6 +85,16 @@ else
   fail "expected $expected_short, got $actual_expected"
 fi
 
+# WI#970 (MR !2908 review ARE-1): a checkout whose bridge has no identity
+# fields at all must not be expected to report them.
+# shellcheck disable=SC2218  # exercise the real helper, not a fixture stub
+fallback_identity="$(_tenant_xmpp_expected_identity_support fixture)"
+if [[ "$fallback_identity" == no ]]; then
+  pass 'a checkout without identity fields is not required to report them'
+else
+  fail "checkout without identity fields read back as '$fallback_identity'"
+fi
+
 # WI#970 (MR !2908 review ARE-1/ARE-4): a recorded build identity wins over
 # the checkout, and a checkout without the status fields is not required to
 # report them.
