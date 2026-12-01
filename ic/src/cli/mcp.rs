@@ -215,8 +215,9 @@ pub struct McpAddArgs {
     pub interactive_only: bool,
 
     /// Raw MCP tool name that must be approved on every call in interactive
-    /// turns, even when the session auto-approves tools; it never runs in
-    /// routines, background jobs or missions (can be repeated)
+    /// turns, even when the session auto-approves tools, until the user
+    /// grants Always for that tool; it never runs in routines, background
+    /// jobs or missions (can be repeated)
     #[arg(long = "require-approval", value_name = "TOOL")]
     pub require_approval: Vec<String>,
 }

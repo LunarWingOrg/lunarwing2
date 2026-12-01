@@ -168,7 +168,9 @@ pub struct McpServerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
-    /// Raw MCP tool names that always require explicit approval.
+    /// Raw MCP tool names that always require explicit approval. The pin is
+    /// also the operator opt-in for the user's explicit `Always` grant, so a
+    /// long interactive session does not prompt on every call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_require_approval: Vec<String>,
 
