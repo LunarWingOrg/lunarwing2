@@ -99,12 +99,13 @@ same name replaces the entry, so repeat them there.
 **Approving once (Always).** A pinned tool also accepts LunarWing's existing
 per-session `Always` grant, so you do not have to approve every keystroke
 during a typing test. The first prompt for `desktop_key` offers Always
-alongside Approve/Deny; choosing it (the button, or the chat reply `always`)
-stops further prompts for `desktop_key` in that session only. The grant is
-per raw tool name: `desktop_type_text`, `desktop_click` and `desktop_drag`
-keep prompting until each is granted too. Global auto-approve still does not
-apply to pinned tools, routines/jobs/missions still refuse them, and a new
-session starts unpinned.
+alongside Approve/Deny; choosing it (the button — a normal focusable button,
+so Tab/Enter works — or the chat reply `always` / `/always`) stops further
+prompts for `desktop_key` in that session only. The grant is per raw tool
+name: `desktop_type_text`, `desktop_click` and `desktop_drag` keep prompting
+until each is granted too. Global auto-approve still does not apply to pinned
+tools, routines/jobs/missions still refuse them, and a new session starts
+unpinned.
 
 How LunarWing shows the screenshots: each `image` block is validated and
 attached to a user-role message right after the tool results, for the model
