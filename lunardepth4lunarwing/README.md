@@ -2,7 +2,7 @@
 
 `lunardepth4lunarwing` runs the LunarDepth fork of DeepSeek Harness as an opt-in LunarWing external worker. The daemon uses `create_job(mode: "lunardepth")`; no daemon-specific Rust backend is added.
 
-The lane pins `https://git.lunarwing.org/lunarwing/lunardepth.git` at `ca905dfe5e998ebcac29f5c57b5ea04108498468` (source package `0.2.1-alpha.1`). The compatibility and TensorMoon routing ancestry gates are `17aef23e05cc074c8621d38d159d77d25cb348ca` and `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`. Branches, short SHAs, moving tags, and alternate repositories are not accepted build inputs.
+The lane pins `https://git.lunarwing.org/lunarwing/lunardepth.git` at `dee5896abe98f290c7ef5ba597c43a23675ceebd` (source package `0.2.1-alpha.1`). The compatibility and TensorMoon routing ancestry gates are `17aef23e05cc074c8621d38d159d77d25cb348ca` and `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`. Branches, short SHAs, moving tags, and alternate repositories are not accepted build inputs.
 
 ## Dispatch and identities
 
@@ -81,6 +81,8 @@ No tunnel, relay, pairing, public sharing, web UI, remote plugin installation, s
 ## Build and verification
 
 Use Node `22.23.4` and exactly pnpm `11.7.0`. The Debian snapshot is tied to the other workers. The build checks the source SHA and both ancestry markers, runs the source toolchain guard before installation, preserves the pnpm lock byte-for-byte, runs focused worker tests/typechecks, and materializes `dsh-python-runtime-closure` through `build-exe-for-python-sdk.ts --deploy-to`.
+
+The runtime stage deletes the base image's bundled npm, because npm 10.9.9 carries `cross-spawn` 7.0.6 (CVE-2026-137199) and nothing in the runtime roles installs packages; the build asserts that every remaining `cross-spawn` under `/opt/lunardepth`, `/app` and `/usr/local/lib/node_modules` is at least 7.1.1.
 
 The pinned script's legacy live-registry deploy is replaced by an exact-block, build-time transformation to pnpm's shared-lockfile deploy with frozen resolution, injected workspace packages, and strict release-age enforcement. The source `pnpm-workspace.yaml`, including `minimumReleaseAgeExclude`, must remain unchanged. After deployment, every installed external `name@version` must occur in `pnpm-lock.yaml`; workspace packages are checked against its importer manifests. The sorted inventory's SHA-256 is recorded as `LUNARDEPTH_DEPLOYED_PACKAGES_SHA256` in `worker-inputs.sha256`. Image hardening clears inherited write and set-ID bits before the final mode assertion.
 

@@ -2,7 +2,7 @@
 
 ## What This Is
 
-Opt-in LunarWing external worker for the LunarDepth fork of DeepSeek Harness. The pinned source is `lunarwing/lunardepth` at `ca905dfe5e998ebcac29f5c57b5ea04108498468`. The lane implements `docs/proposals/LUNARDEPTH_WORKER_LANE.md`; treat that design and `docs/ops/WORKER-CONTAINERS.md` as the security contract.
+Opt-in LunarWing external worker for the LunarDepth fork of DeepSeek Harness. The pinned source is `lunarwing/lunardepth` at `dee5896abe98f290c7ef5ba597c43a23675ceebd`. The lane implements `docs/proposals/LUNARDEPTH_WORKER_LANE.md`; treat that design and `docs/ops/WORKER-CONTAINERS.md` as the security contract.
 
 The daemon dispatches `create_job(mode: "lunardepth")` to a non-root bridge. The bridge delegates over the `-ipc-v2` Unix socket to the non-root task runner, which alone connects to LunarDepth on `127.0.0.1:19091/ws/agent` with `lunarwing-agent-v1`. Never connect the daemon directly to the harness or put the hub credential in the task container.
 
@@ -29,6 +29,8 @@ The daemon dispatches `create_job(mode: "lunardepth")` to a non-root bridge. The
 ## Build Notes
 
 Node is `22.23.4-bookworm-slim` at the same digest as `CI_NODE_IMAGE`; pnpm is exactly `11.7.0`. `DEBIAN_SNAPSHOT` moves with every other worker and `CI_DEBIAN_SNAPSHOT`. The Dockerfile and `.gitlab/scripts/build-worker-image.sh` must carry the same full source SHA and both ancestry markers. Branch names, short SHAs, moving tags, alternate repositories, and `latest` source pins fail closed.
+
+The runtime stage removes the image's bundled npm: `node:22.23.4` ships npm 10.9.9, whose `node_modules/cross-spawn` is 7.0.6 (CVE-2026-137199), and no runtime role invokes a package manager. `scripts/assert_cross_spawn_fixed.py` then fails the build on any `cross-spawn` below 7.1.1 (6.0.8 on the 6.x line) under `/opt/lunardepth`, `/app`, or `/usr/local/lib/node_modules`.
 
 The build runs the pinned toolchain guard before installation, uses `pnpm install --frozen-lockfile`, runs focused worker tests/typechecks, and deploys `dsh-python-runtime-closure` through `build-exe-for-python-sdk.ts --deploy-to`. Resolve both `@lunardepth/dsh-lunarwing-worker-app` and `@lunardepth/dsh-lunarwing-worker` from that materialized closure.
 
