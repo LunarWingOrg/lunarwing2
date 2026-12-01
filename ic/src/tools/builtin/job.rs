@@ -5314,4 +5314,26 @@ mod tests {
         assert!(!mode.is_external());
         assert_eq!(mode.to_string(), "harness");
     }
+
+    /// WI#1004: a job's event transcript, status metadata and the job list
+    /// are owner-scope content, so the query tools opt out of shared
+    /// conversations. A guest-steered room turn cannot reach them.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn job_query_tools_are_private_only_in_shared_conversations() {
+        let (store, _db_guard) = crate::testing::test_db().await;
+        let manager = Arc::new(ContextManager::new(1));
+        assert!(
+            !ListJobsTool::new(Arc::clone(&manager)).allows_shared_conversation(),
+            "list_jobs must not run in a shared conversation"
+        );
+        assert!(
+            !JobStatusTool::new(Arc::clone(&manager)).allows_shared_conversation(),
+            "job_status must not run in a shared conversation"
+        );
+        assert!(
+            !JobEventsTool::new(store, manager).allows_shared_conversation(),
+            "job_events must not run in a shared conversation"
+        );
+    }
 }

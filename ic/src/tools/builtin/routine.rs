@@ -2844,4 +2844,16 @@ mod tests {
             Ok(NormalizedTriggerRequest::Webhook { secret: None, .. })
         ));
     }
+
+    /// WI#1004: a routine run's `result_summary` is arbitrary owner-scope
+    /// agent output, so `routine_history` opts out of shared conversations.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn routine_history_is_private_only_in_shared_conversations() {
+        let (store, _db_guard) = crate::testing::test_db().await;
+        assert!(
+            !RoutineHistoryTool::new(store).allows_shared_conversation(),
+            "routine_history must not run in a shared conversation"
+        );
+    }
 }
