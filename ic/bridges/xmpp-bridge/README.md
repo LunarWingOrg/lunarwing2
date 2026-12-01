@@ -45,6 +45,21 @@ The main daemon unit declares `Wants=` / `After=` on `xmpp-bridge.service` so
 the bridge starts before `lunarwing run`. The bridge unit declares
 `PartOf=lunarwing.service` so service stops and restarts are coupled.
 
+For managed multi-tenant starts and upgrades, mt-admin additionally verifies
+that the sole process on the registered port is the managed service's bridge
+child (systemd `MainPID` or OpenRC `child_pid`), that its executable is the
+checkout's current binary rather than a `(deleted)` old one, and that
+`/v1/status` reports the commit recorded by the `build-tenant` run that
+compiled the bridge. The expected commit is what was built, not the checkout
+HEAD at start time, so the WI#527 recovery restart of the previous build
+verifies cleanly; the recovery also returns the clone to the previous commit
+first. A bridge built from a checkout that predates these fields reports no
+identity, and is verified by the pid and executable checks only. The check
+runs on both init systems and fails the start or upgrade with the
+listener/managed PIDs, executables, and expected/reported commits when an old
+process survives; on failure it also stops the tenant daemon so it cannot
+poll the unverified bridge.
+
 ## API
 
 - `POST /v1/configure`
@@ -95,7 +110,10 @@ OMEMO `device_id` and `fingerprint` so you can verify or trust the LunarWing
 device from clients like Gajim. It also reports the configured outbound XMPP
 hourly cap (`configured_max_messages_per_hour`), the live active cap
 (`active_max_messages_per_hour`), and how many outbound messages are still
-counted in the current rolling hour (`outbound_messages_last_hour`).
+counted in the current rolling hour (`outbound_messages_last_hour`). Build
+identity is available as `version` and `build_commit`; the drain helper's
+`status` command prints both, making an old pre-upgrade process visible without
+probing for routes it may not implement.
 
 `POST /v1/outbound-rate-limit` lets you change the active outbound XMPP hourly
 cap without restarting the bridge or LunarWing. Example:
@@ -109,6 +127,24 @@ curl -sS -X POST "$BASE/v1/outbound-rate-limit" \
 
 Set `reset_counter` to `true` if you want to clear the current rolling-hour
 usage at the same time.
+
+## Delayed deliveries and MUC history
+
+The channel's `max_delayed_message_age_secs` setting (also accepted by
+`ic/scripts/xmpp-configure.sh` as `XMPP_MAX_DELAYED_MESSAGE_AGE_SECS`) defaults
+to `3600`. An inbound stanza carrying an XEP-0203 `<delay stamp=…>` older than
+that age is dropped before pairing, decryption, attachment processing, or agent
+delivery, so server-redelivered offline messages and old room history cannot
+become new instructions merely because this bridge just received them. Set the
+value to `0` to allow delayed deliveries of any age. Future stamps are not old.
+
+The channel's `muc_history_max_stanzas` setting
+(`XMPP_MUC_HISTORY_MAX_STANZAS` in the configure helper) defaults to `0`.
+Configured-room joins and reconnect joins always include XEP-0045
+`<history maxstanzas=…>`, so the default requests no room history; a positive
+value requests at most that many stanzas. Both settings are forwarded in
+`POST /v1/configure`. Native XMPP configuration uses the same environment names,
+and native-to-WASM migration preserves them, including an explicit zero.
 
 ## Pending inbound messages and optional discard
 
@@ -142,16 +178,21 @@ The stock systemd `PartOf=lunarwing.service` coupling and a managed
 `upgrade-tenant` on either init stop the bridge, so its memory-only ring
 does not survive those stops.
 
-`XMPP_BRIDGE_STALE_QUEUE_SECS` defaults to `0` (off). A value of at least
-120 enables expiry on the first poll after a gap of at least that many
-seconds. Only never-served pending messages at least that old are dropped;
-a served but unacknowledged page remains available for retry.
-The first poll of a new bridge process and normal successive polls do not
-expire messages when their gap is below the threshold. If you opt in, choose a
+`XMPP_BRIDGE_STALE_QUEUE_SECS` defaults to `3600` (one hour); `0` disables
+expiry. A nonzero value of at least 120 enables expiry on the first poll after
+a gap of at least that many seconds. Only never-served pending messages at
+least that old are dropped; a served but unacknowledged page remains available
+for retry. The first poll of a new bridge process and normal successive polls
+do not expire messages when their gap is below the threshold. Choose a
 threshold above the configured poll interval and expected processing delays;
 a long processing stall is indistinguishable from poller downtime here.
-Invalid values warn and disable expiry. Managed bridge env
-re-renders preserve a configured numeric value.
+Missing values use the one-hour default; unreadable or invalid values also warn.
+A managed upgrade rewrites the historical generated default of `0` to `3600`
+(the old value is indistinguishable from an untended render); to keep expiry
+off, set `XMPP_BRIDGE_STALE_QUEUE_SECS=0` together with
+`XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1`, which re-renders preserve. Delay-stamp
+filtering is independent and also covers the first poll after a bridge restart,
+which queue-age expiry intentionally does not expire.
 
-Neither mechanism protects acknowledged messages already queued in the
-daemon at restart. That durability gap (WI#854 D3) remains open.
+Neither drains nor queue expiry protects acknowledged messages already queued
+in the daemon at restart. That durability gap (WI#854 D3) remains open.

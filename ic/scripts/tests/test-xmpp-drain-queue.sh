@@ -20,7 +20,7 @@ if [[ "${MOCK_HTTP_ERROR:-0}" == 1 ]]; then
   echo '{"error":"invalid bridge token"}'
   exit 22
 fi
-echo '{"queued_messages":5,"pending_messages":2,"oldest_queued_age_secs":20,"drained":2,"remaining":0}'
+echo '{"version":"2.2.3","build_commit":"abc12345","queued_messages":5,"pending_messages":2,"oldest_queued_age_secs":20,"drained":2,"remaining":0}'
 EOF
 chmod +x "$fixture/curl"
 export XMPP_BRIDGE_TOKEN=fixture-token
@@ -44,7 +44,7 @@ assert_exit 1 drain -1
 [[ ! -e "$CALLS" ]]
 
 assert_exit 0 status
-jq -e '.queued_messages == 5 and .pending_messages == 2' "$fixture/output" >/dev/null
+jq -e '.version == "2.2.3" and .build_commit == "abc12345" and .queued_messages == 5 and .pending_messages == 2' "$fixture/output" >/dev/null
 grep -Fx "$BASE/v1/status" "$CALLS"
 assert_exit 0 drain --all
 grep -Fx '{"all":true}' "$CALLS"
