@@ -48,6 +48,7 @@ use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
 use crate::types::thread::{Thread, ThreadState, ThreadType};
 
 use super::llm_stream::{LlmStreamDelta, collect_llm_stream};
+use super::prompt::{is_silent_reply, is_silent_reply_prefix};
 use super::scripting::{
     execute_code_with_action_limit, json_to_monty, monty_to_json, monty_to_string,
 };
@@ -798,6 +799,7 @@ async fn handle_llm_complete(
     };
 
     let thread_id = thread.id;
+    let room_turn = thread.is_room_turn();
 
     // Acquire and collect the stream as one cancellable unit. Returning `None`
     // drops this future, which owns and drops the acquisition future or the
@@ -809,6 +811,13 @@ async fn handle_llm_complete(
                 Err(error) => return (Err(error), Vec::new(), false),
             };
             let mut emitted_text = false;
+            // A room turn that decides to stay quiet answers with the silent
+            // reply token, but the outcome parser only sees it after the whole
+            // turn finishes. Hold leading text while it could still be that
+            // token so a channel never renders `NO_REPLY` as a delta first
+            // (WI#990); release the hold on the first character that rules the
+            // token out, and let direct turns stream verbatim as before.
+            let mut held_text = room_turn.then(String::new);
             let collection = collect_llm_stream(stream, |delta| {
                 let Some(tx) = event_tx else {
                     if matches!(delta, LlmStreamDelta::Text(_)) {
@@ -817,12 +826,23 @@ async fn handle_llm_complete(
                     return;
                 };
                 let kind = match delta {
-                    LlmStreamDelta::Text(content) => {
-                        emitted_text = true;
-                        EventKind::ResponseDelta {
-                            content: content.to_string(),
+                    LlmStreamDelta::Text(content) => match held_text.take() {
+                        Some(mut held) => {
+                            held.push_str(content);
+                            if is_silent_reply_prefix(&held) {
+                                held_text = Some(held);
+                                return;
+                            }
+                            emitted_text = true;
+                            EventKind::ResponseDelta { content: held }
                         }
-                    }
+                        None => {
+                            emitted_text = true;
+                            EventKind::ResponseDelta {
+                                content: content.to_string(),
+                            }
+                        }
+                    },
                     LlmStreamDelta::Reasoning(content) => EventKind::ReasoningDelta {
                         content: content.to_string(),
                     },
@@ -830,6 +850,20 @@ async fn handle_llm_complete(
                 let _ = tx.send(ThreadEvent::new(thread_id, kind));
             })
             .await;
+            // A held tail that is not the token is real response text (for
+            // example a reply cut off at `NO_RE`); release it so the stream
+            // matches the outcome parser, which only suppresses the token.
+            if let Some(held) = held_text.take()
+                && !held.is_empty()
+                && !is_silent_reply(&held)
+                && let Some(tx) = event_tx
+            {
+                emitted_text = true;
+                let _ = tx.send(ThreadEvent::new(
+                    thread_id,
+                    EventKind::ResponseDelta { content: held },
+                ));
+            }
             (collection.result, collection.observations, emitted_text)
         })
         .await;
@@ -2793,17 +2827,6 @@ fn sync_visible_outcome(thread: &mut Thread, outcome: &ThreadOutcome) {
     }
 }
 
-fn is_silent_reply(text: &str) -> bool {
-    use crate::executor::prompt::SILENT_REPLY_TOKEN;
-
-    let trimmed = text.trim();
-    trimmed == SILENT_REPLY_TOKEN
-        || trimmed.starts_with(SILENT_REPLY_TOKEN)
-            && trimmed.len() <= SILENT_REPLY_TOKEN.len() + 4
-            && trimmed[SILENT_REPLY_TOKEN.len()..]
-                .chars()
-                .all(|c| c.is_whitespace() || c.is_ascii_punctuation())
-}
 
 /// Parse the orchestrator's return value into a ThreadOutcome.
 ///
