@@ -295,10 +295,14 @@
   `_pipes` and `_redirect` files — that `node --test` runs side by side; test
   bodies are unchanged (all 144 cases were compared against the pre-split
   file). Measured on this tree with `taskset -c 0-3` and eight busy loops on
-  the same cores: 354 tests, 351 pass, 0 fail, 3 skipped, 140.9 s of test
-  time, with the slowest slice well under a fifth of the 600 s limit. A
-  build of v2.2.2.0 still runs v2.2.2.0's tests, so only a release cut from
-  this tree carries the fix; the affected tenant upgrades to that release.
+  the same cores: three consecutive runs of 355 tests pass, 352 pass, 0 fail,
+  3 skipped, in 186.6 / 183.8 / 177.2 s of test time, with the two heaviest
+  slices at 109 s and 100 s alone — well under a fifth of the 600 s limit. The
+  words slice also re-checks the guard's own deadline: a copy with a 1 ms
+  budget must deny the 16 KB brace command with "command analysis exceeded its
+  time budget" rather than be killed. A build of v2.2.2.0 still runs
+  v2.2.2.0's tests, so only a release cut from this tree carries the fix; the
+  affected tenant upgrades to that release.
 - **OpenCode 2 moves to `v2.4.3` at `4e517ca4…` (WI#947, WI#976, WI#984).**
   `v2.4.3` was published 2026-11-29 19:38:33Z; its source was read at that
   commit after its own window closed, and the lane pins it. The wrapper pins

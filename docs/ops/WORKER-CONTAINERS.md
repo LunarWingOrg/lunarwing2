@@ -5726,14 +5726,16 @@ load. Before any split the same host took about 248 s at four loops for the
 single file, against 3.4 s for the next-slowest file.
 
 **Re-measured 2026-12-01 at `3d8b0f29f`, with the deadline-denial case added
-to the words slice.** Both in-image steps pass at eight busy loops on cores
-0-3: the full gate command is 355 tests, 352 pass, 0 fail, 3 skipped,
-186.6 s of test time (354 / 351 / 0 / 3 in 140.9 s before the new case), and
-`npx tsc` is clean. The two heaviest slices run alone under the same load:
-`_pipes_test.js` 109 s for 25 cases and `_words_test.js` 100 s for 37 cases,
-18% and 17% of the 600 s limit. The new case never enters the deadline path
-at the real 2 s budget; it passes a copy with a 1 ms budget and asserts the
-denial reason.
+to the words slice.** Both in-image steps pass in three consecutive eight-loop
+runs on cores 0-3 — 186.6 / 183.8 / 177.2 s of test time, each 355 tests,
+352 pass, 0 fail, 3 skipped, with `npx tsc` clean. (The gate was
+354 / 351 / 0 / 3 in 140.9 s at the head before the new case.) The two
+heaviest slices run alone under the same load: `_pipes_test.js` 109 s for 25
+cases and `_words_test.js` 100 s for 37 cases, 18% and 17% of the 600 s
+limit. The new case never enters the deadline path at the real 2 s budget; it
+passes a copy with a 1 ms budget and asserts the denial reason, and the same
+16 KB input takes about 690 ms of analysis idle on this host, so the lowered
+budget cannot pass by accident.
 
 **Files that move together.** A new guard test slice must join
 `kimicode4lunarwing/scripts/package.json`'s `test` script and the `kimi`
