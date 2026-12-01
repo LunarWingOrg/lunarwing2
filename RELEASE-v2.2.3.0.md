@@ -306,11 +306,14 @@
   command that reads them:
   `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
   port-binding failure itself is tracked in WI#994 and is not claimed fixed.
-- **OpenCode v1 stays at `v1.19.6` at `f4e363c8…`, Pebble keeps
-  `2d0f3786…`, and LunarDepth stays at `ca905dfe5…`.** All three were
-  re-resolved; none moved, and LunarDepth's pin is unchanged from v2.2.2.0.
-  Base images, the Debian snapshot `20261105T082236Z`, Node `22.23.4`,
-  pnpm `11.7.0` and Bun `1.4.4` are unchanged.
+- **OpenCode v1 stays at `v1.19.6` at `f4e363c8…` and Pebble keeps
+  `2d0f3786…`.** Both were re-resolved and did not move. **LunarDepth moves to
+  `dee5896ab…`** (WI#1008): `cross-spawn` 7.0.6 failed the CRITICAL scan on
+  CVE-2026-137199, the app lockfile now resolves 7.1.2 (lunardepth!51), and the
+  runtime stage no longer carries the base image's bundled npm, whose own
+  `cross-spawn` was the second copy. Base images, the Debian snapshot
+  `20261105T082236Z`, Node `22.23.4`, pnpm `11.7.0` and Bun `1.4.4` are
+  unchanged.
 
 ## Operations and tenant lifecycle
 
@@ -383,7 +386,7 @@
 | WASM runtime | Wasmtime/WASI `48.0.10` pinned in `ic/Cargo.toml` and resolved in `ic/Cargo.lock`; `[bans]` denies `wasmtime` and `wasmtime-wasi` from `48.0.0` to `<48.0.10`; the `wasmtime-internal-cache` patch is rebased on the 48 line and keeps `zstd` 0.14 |
 | Channel registry | darkirc `0.1.19`, multica `0.1.23`, weechat `0.2.20`, xmpp `0.1.26` |
 | Tool registry | cavepony-tool `0.4.14`, gitlab `0.1.20`, gotify `0.1.10`, llm-context `0.1.12`, multica-bridge `0.1.13`, ssh `0.1.11`, vision-analyze `0.2.6`, voice-transcribe `0.1.11`, web-search `0.2.13` |
-| External workers | Kimi Code `2.8.1`, OpenCode `v1.19.6` (`f4e363c82…`), OpenCode 2 `v2.4.3` (`4e517ca4…`), Pebble `2d0f3786…`, LunarDepth `ca905dfe5…` |
+| External workers | Kimi Code `2.8.1`, OpenCode `v1.19.6` (`f4e363c82…`), OpenCode 2 `v2.4.3` (`4e517ca4…`), Pebble `2d0f3786…`, LunarDepth `dee5896ab…` |
 | Worker toolchain | Debian snapshot `20261105T082236Z`; Node `22.23.4` (Kimi, LunarDepth); pnpm `11.7.0` (LunarDepth); Bun `1.4.4` (OpenCode lanes) |
 | Sandbox | Linux default `proxy-enforced`; `tunnel` opt-in; optional version-1 `capability_manifest` that can only narrow host policy; one credential-free git grant (`git-remotes`) when `SANDBOX_GIT_REMOTES` is set; relay serves 32 live connections and reaps them |
 | Room conversations | Explicit `chat_type`/`xmpp_type` stamps only; no `-relay` suffix inference; group prompt omits `MEMORY.md`, daily logs, generated profile content, `BOOTSTRAP.md` and `TOOLS.md`; memory, attachment-store and `knowledge_*` tools are refused in shared conversations; silence token `NO_REPLY`, held back from response deltas; `system_prompt_scope` and `system_prompt_sections` recorded per thread |
