@@ -2703,9 +2703,46 @@ impl Workspace {
 
 const PROFILE_SECTION_BEGIN: &str = "<!-- BEGIN:profile-sync -->";
 const PROFILE_SECTION_END: &str = "<!-- END:profile-sync -->";
+const PROFILE_LEGACY_HEADER: &str = "<!-- Auto-generated from context/profile.json";
+const PROFILE_SUMMARY_HEADER: &str = "# User Profile";
 
-/// Strip generated profile sections, failing closed on an unterminated block.
+/// Strip a leading UTF-8 BOM so generated-profile detection is BOM tolerant.
+fn without_utf8_bom(content: &str) -> &str {
+    content.trim_start_matches('\u{feff}')
+}
+
+/// Whether `content` is the pre-delimiter generated profile that the merge
+/// path still migrates. BOM tolerant.
+fn is_legacy_generated_profile(content: &str) -> bool {
+    without_utf8_bom(content).starts_with(PROFILE_LEGACY_HEADER)
+}
+
+/// Whether `content` begins with an unwrapped generated `# User Profile`
+/// summary. The header must be the whole first line, so hand-written files
+/// such as `# User Profile notes` are not mistaken for generated content.
+fn starts_with_generated_profile_summary(content: &str) -> bool {
+    without_utf8_bom(content)
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim_end() == PROFILE_SUMMARY_HEADER)
+}
+
+/// Whether `content` is a whole generated profile document.
+fn is_generated_profile_document(content: &str) -> bool {
+    is_legacy_generated_profile(content) || starts_with_generated_profile_summary(content)
+}
+
+/// Strip generated profile content, failing closed on an unterminated block.
+///
+/// A USER.md that is entirely generated — the legacy auto-generated header or
+/// an unwrapped `# User Profile` summary — is dropped whole so the owner
+/// profile cannot reach group turns (WI#978).
 fn strip_profile_sections(content: &str) -> String {
+    let content = without_utf8_bom(content);
+    if is_generated_profile_document(content) {
+        return String::new();
+    }
+
     let mut remaining = content;
     let mut result = String::with_capacity(content.len());
     let mut found = false;
@@ -2738,14 +2775,26 @@ fn wrap_profile_section(content: &str) -> String {
 
 /// Merge auto-generated profile content into an existing USER.md.
 ///
-/// - If delimiters are found, replaces only the delimited block.
 /// - If the old-format auto-generated header is present, does a full replace.
+/// - If delimiters are found, replaces only the delimited block.
 /// - If the content matches the seed template, does a full replace.
 /// - Otherwise appends the delimited block (preserves user-authored content).
+///
+/// An unwrapped `# User Profile` summary is deliberately left in place: it is
+/// indistinguishable from a hand-written file with that title, so replacing it
+/// could delete user content. `strip_profile_sections` hides the whole file
+/// from group prompts instead, which fails closed on privacy.
 fn merge_profile_section(existing: &str, new_content: &str) -> String {
     let delimited = wrap_profile_section(new_content);
 
-    // Case 1: existing delimiters — replace the range.
+    // Case 1: old-format auto-generated header — full replace. A legacy file
+    // may also carry an appended delimited block, so check this before the
+    // delimiter range below.
+    if is_legacy_generated_profile(existing) {
+        return delimited;
+    }
+
+    // Case 2: existing delimiters — replace the range.
     // Search for END *after* BEGIN to avoid matching a stray END marker earlier in the file.
     if let Some(begin) = existing.find(PROFILE_SECTION_BEGIN)
         && let Some(end_offset) = existing[begin..].find(PROFILE_SECTION_END)
@@ -2757,11 +2806,6 @@ fn merge_profile_section(existing: &str, new_content: &str) -> String {
         result.push_str(&delimited);
         result.push_str(&existing[end..]);
         return result;
-    }
-
-    // Case 2: old-format auto-generated header — full replace.
-    if existing.starts_with("<!-- Auto-generated from context/profile.json") {
-        return delimited;
     }
 
     // Case 3: seed template — full replace.
@@ -2779,7 +2823,7 @@ fn merge_profile_section(existing: &str, new_content: &str) -> String {
 
 /// Check if content matches the seed template for USER.md.
 fn is_seed_template(content: &str) -> bool {
-    let trimmed = content.trim();
+    let trimmed = without_utf8_bom(content).trim();
     trimmed.starts_with("# User Context") && trimmed.contains("- **Name:**")
 }
 
@@ -3515,6 +3559,53 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_migrates_bom_legacy_profile_with_appended_block() {
+        let existing = format!(
+            "\u{feff}{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\n\
+             Old profile content here.\n\n{PROFILE_SECTION_BEGIN}\nstale block\n{PROFILE_SECTION_END}"
+        );
+        let result = merge_profile_section(&existing, "new profile");
+        assert!(result.contains(PROFILE_SECTION_BEGIN));
+        assert!(result.contains("new profile"));
+        assert!(!result.contains("Old profile content here."));
+        assert!(!result.contains("stale block"));
+        assert!(!result.contains('\u{feff}'));
+    }
+
+    #[test]
+    fn test_merge_preserves_hand_written_user_profile_sections() {
+        let existing = "# User Profile\n\nHand-written notes the owner wrote.\n\n## Preferences\n\nTea.";
+        let result = merge_profile_section(existing, "generated profile");
+        assert!(result.contains("Hand-written notes the owner wrote."));
+        assert!(result.contains("## Preferences"));
+        assert!(result.contains("Tea."));
+        assert!(result.contains("generated profile"));
+    }
+
+    #[test]
+    fn test_strip_removes_non_delimited_generated_profiles() {
+        let legacy = format!("{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\nprivate profile body");
+        let summary = format!("{PROFILE_SUMMARY_HEADER}\n\n**Name**: private profile body");
+        for content in [
+            legacy.clone(),
+            format!("\u{feff}{legacy}"),
+            summary.clone(),
+            format!("\u{feff}{summary}"),
+        ] {
+            assert!(
+                strip_profile_sections(&content).is_empty(),
+                "generated profile survived the strip: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_keeps_hand_written_user_profile_title() {
+        let content = "# User Profile notes\n\nHand-written notes.";
+        assert_eq!(strip_profile_sections(content), content);
+    }
+
+    #[test]
     fn test_merge_migrates_seed_template() {
         let existing = "# User Context\n\n- **Name:**\n- **Timezone:**\n- **Preferences:**\n\n\
             The agent will fill this in as it learns about you.";
@@ -4133,6 +4224,49 @@ mod runtime_index_tests {
         assert!(group.contains(manual_context));
         assert!(!group.contains(PROFILE_SECTION_BEGIN));
         assert!(!group.contains(PROFILE_SECTION_END));
+    }
+
+    #[tokio::test]
+    async fn group_chat_prompt_excludes_legacy_generated_profiles() {
+        let (workspace, _temp_dir) = create_test_workspace().await;
+        let private_fields = [
+            "OwnerPrivateLegacyName",
+            "OwnerPrivateLegacyGoal",
+            "OwnerPrivateLegacyPainPoint",
+        ];
+        let profile_body = "**Name**: OwnerPrivateLegacyName\n\
+                            **Goals**: OwnerPrivateLegacyGoal\n\
+                            **Pain points**: OwnerPrivateLegacyPainPoint";
+        let legacy = format!(
+            "{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\n{profile_body}"
+        );
+        let fixtures = [
+            legacy.clone(),
+            format!("\u{feff}{legacy}"),
+            format!("{PROFILE_SUMMARY_HEADER}\n\n{profile_body}"),
+        ];
+
+        for (index, fixture) in fixtures.into_iter().enumerate() {
+            workspace
+                .write(paths::USER, &fixture)
+                .await
+                .expect("write generated USER.md");
+            let direct = workspace
+                .system_prompt_for_context(false)
+                .await
+                .expect("direct prompt");
+            let group = workspace
+                .system_prompt_for_context(true)
+                .await
+                .expect("group prompt");
+            for field in private_fields {
+                assert!(direct.contains(field), "direct prompt omitted {field}");
+                assert!(
+                    !group.contains(field),
+                    "group prompt leaked {field} from fixture {index}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
