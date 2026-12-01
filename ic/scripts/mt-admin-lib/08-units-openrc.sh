@@ -1010,6 +1010,10 @@ description="LunarWing AI assistant ($name)"
 : "\${lunarwing_output_log:=\${lunarwing_log_dir}/lunarwing.log}"
 : "\${lunarwing_error_log:=\${lunarwing_log_dir}/lunarwing.err}"
 : "\${lunarwing_env_file:=$env_dir/lunarwing.env}"
+# WI#991: parity with the systemd daemon unit's scratch-space default. A
+# TMPDIR line in lunarwing.env still wins, because the env exec below is what
+# finally exports it.
+: "\${lunarwing_tmpdir:=$(tenant_tmp_dir "$name")}"
 : "\${lunarwing_openrc_env_exec:=$OPENRC_ENV_EXEC}"
 : "\${lunarwing_umask:=0077}"
 : "\${lunarwing_respawn_delay:=5}"
@@ -1209,6 +1213,7 @@ stop() {
 command="\${lunarwing_openrc_env_exec}"
 command_args="--env-file \${lunarwing_env_file} -- ${relay_exec_prefix}\${lunarwing_command} \${lunarwing_args}"
 command_user="\${lunarwing_user}:\${lunarwing_group}"
+export TMPDIR="\${lunarwing_tmpdir}"
 directory="\${lunarwing_workdir}"
 pidfile="\${lunarwing_pidfile}"
 supervisor="supervise-daemon"

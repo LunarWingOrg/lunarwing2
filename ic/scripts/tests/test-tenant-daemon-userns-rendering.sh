@@ -35,6 +35,7 @@ tenant_env_dir() { printf '%s/lunarwing/env' "$(tenant_home "$1")"; }
 tenant_state_dir() { printf '%s/lunarwing/state' "$(tenant_home "$1")"; }
 tenant_lw_root() { printf '%s/lunarwing' "$(tenant_home "$1")"; }
 tenant_mkdir_p() { mkdir -p "$2"; }
+tenant_chmod() { chmod "$2" -- "$3"; }
 tenant_weechat_enabled() { return 1; }
 tenant_proxy_enabled() { return 1; }
 tenant_darkirc_enabled() { return 1; }
@@ -89,6 +90,22 @@ if grep -qx 'NoNewPrivileges=true' "$unit"; then
   pass "daemon unit keeps NoNewPrivileges"
 else
   fail "daemon unit keeps NoNewPrivileges"
+fi
+
+# WI#991 (ARH-2): without PrivateTmp the daemon must not fall back to the
+# host-wide /tmp. The unit names the tenant's own 0700 scratch directory as the
+# TMPDIR default (a TMPDIR line in lunarwing.env overrides it).
+tenant_tmp="$(tenant_lw_root render-test)/tmp"
+if grep -qx "Environment=TMPDIR=$tenant_tmp" "$unit"; then
+  pass "daemon unit defaults TMPDIR to the tenant scratch dir"
+else
+  fail "daemon unit defaults TMPDIR to the tenant scratch dir (rendered: $(grep -n '^Environment=TMPDIR=' "$unit" || echo 'missing'))"
+fi
+
+if [[ -d "$tenant_tmp" && "$(stat -c %a "$tenant_tmp")" == 700 ]]; then
+  pass "tenant scratch dir is private"
+else
+  fail "tenant scratch dir is private (missing or wrong mode: $tenant_tmp)"
 fi
 
 # ARH-1 (WI#991 rework): the unit body is written from an UNQUOTED heredoc, so
