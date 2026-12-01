@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # WI#991: the tenant daemon unit must not request a mount namespace.
 #
-# systemd 258+ delegates namespaces to unprivileged user-scope units by
-# default; any mount namespace (PrivateTmp=, PrivateDevices=, ProtectSystem=,
-# ...) then makes systemd unshare an identity-mapped user namespace for the
-# daemon and all its children. In that namespace host-root-owned files stat as
-# nobody:nobody and OpenSSH's config ownership check rejects
-# /etc/ssh/ssh_config.d/*, which kills every ssh-based MCP server on
-# initialize. PrivateUsers=no and DelegateNamespaces= do not prevent it.
+# systemd puts an unprivileged user-scope unit that requests ANY mount
+# namespace (PrivateTmp=, PrivateDevices=, ProtectSystem=, ...) into an
+# identity-mapped user namespace for the daemon and all its children
+# (exec_context_need_unprivileged_private_users()); an explicit
+# DelegateNamespaces= implies the same on newer systemd. In that namespace
+# host-root-owned files stat as nobody:nobody and OpenSSH's config ownership
+# check rejects /etc/ssh/ssh_config.d/*, which kills every ssh-based MCP
+# server on initialize. PrivateUsers=no and DelegateNamespaces= do not prevent
+# it, so the only lever is not requesting the mount namespace.
 #
 # This harness renders the daemon unit with stubbed tenant helpers and asserts
 # the rendered [Service] block stays free of mount-namespace triggers.

@@ -226,12 +226,15 @@ pub(crate) fn runtime_probe_order(preferred: SandboxRuntime) -> [ContainerRuntim
 /// UID; its contents are irrelevant because it is empty by construction.
 ///
 /// Created under the same shared-location parent the proxy relay uses
-/// ([`crate::sandbox::proxy::relay::relay_parent_dir`]): the daemon may run
-/// with `PrivateTmp=true`, and the container CLI is spawned as a
+/// ([`crate::sandbox::proxy::relay::relay_parent_dir`]): a single-node daemon
+/// may run with `PrivateTmp=true`, and the container CLI is spawned as a
 /// manager-forked transient service in a different mount namespace — a mask
-/// dir under the daemon's private `/tmp` would not be resolvable at
-/// `podman run` time ("statfs …: no such file or directory"). `/run/user/<uid>`
-/// is shared across those namespaces; the process temp dir is the fallback.
+/// dir under a private `/tmp` would not be resolvable at `podman run` time
+/// ("statfs …: no such file or directory"). `/run/user/<uid>` is shared across
+/// those namespaces; the process temp dir is the fallback. Managed tenant
+/// daemons run without `PrivateTmp=` (WI#991) and with a per-tenant `TMPDIR`
+/// that the transient service does not inherit, so the shared parent matters
+/// there too.
 pub(crate) struct EmptyMaskDir {
     path: PathBuf,
 }
@@ -259,8 +262,9 @@ impl EmptyMaskDir {
 }
 
 /// Parent for bind-mount source paths that must stay resolvable from the
-/// container CLI's mount namespace (daemon + `PrivateTmp=true` + manager-
-/// forked service would hide `/tmp`). Same policy as the proxy relay.
+/// container CLI's mount namespace (a private `/tmp` — `PrivateTmp=true`
+/// daemon or a per-tenant `TMPDIR` — is not inherited by the manager-forked
+/// service). Same policy as the proxy relay.
 #[cfg(target_os = "linux")]
 pub(crate) fn shared_mount_source_parent() -> PathBuf {
     crate::sandbox::proxy::relay::relay_parent_dir().unwrap_or_else(|_| std::env::temp_dir())
@@ -1088,8 +1092,8 @@ impl CliRunner {
         // kill_on_drop + systemd transient-service isolation when available
         // (BUG-005, WI#178/WI#181). The service context is required for the
         // podman CLI: a daemon-forked child inherits the daemon's
-        // NoNewPrivileges/PrivateTmp context and cannot join the tenant's
-        // rootless user namespace.
+        // NoNewPrivileges context and cannot join the tenant's rootless user
+        // namespace.
         let spawner = crate::tools::process::workload_spawner().await;
         let mut cmd = Self::build_run_command(&spawner, self.runtime, args);
 
@@ -2411,9 +2415,10 @@ mod tests {
     fn empty_mask_dir_lives_in_the_shared_namespace_visible_parent() {
         // WI#205 fix (review of !1073): the mask source is bind-mounted by the
         // container CLI, which may run in a different mount namespace than the
-        // daemon (PrivateTmp=true + manager-forked transient service). The
-        // directory must therefore live under the same shared parent the proxy
-        // relay uses — never unconditionally under the process temp dir.
+        // daemon (a PrivateTmp=true single-node daemon, or a per-tenant TMPDIR
+        // — WI#991 — plus the manager-forked transient service). The directory
+        // must therefore live under the same shared parent the proxy relay
+        // uses — never unconditionally under the process temp dir.
         let mask = super::EmptyMaskDir::create().expect("mask dir created");
         let path = mask.path().to_path_buf();
         assert!(path.exists(), "mask dir must exist while armed");
