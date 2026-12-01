@@ -253,6 +253,8 @@ lunardepth4lunarwing/scripts/render_overlay.py
 lunardepth4lunarwing/scripts/render_overlay_test.py
 lunardepth4lunarwing/scripts/exposure_policy_assert.py
 lunardepth4lunarwing/scripts/exposure_policy_assert_test.py
+lunardepth4lunarwing/scripts/assert_cross_spawn_fixed.py
+lunardepth4lunarwing/scripts/assert_cross_spawn_fixed_test.py
 lunardepth4lunarwing/scripts/image_config_policy.py
 lunardepth4lunarwing/scripts/image_config_policy_test.py
 lunardepth4lunarwing/scripts/runtime_smoke.py
@@ -269,9 +271,9 @@ lunardepth4lunarwing/scripts/verify_deployed_closure_test.ts
 lunardepth4lunarwing/scripts/verify_exposure_out_of_band.py
 lunardepth4lunarwing/scripts/verify_exposure_out_of_band_test.py
 lunardepth4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=ca905dfe5e998ebcac29f5c57b5ea04108498468
+        source_ref=dee5896abe98f290c7ef5ba597c43a23675ceebd
         build_args="LUNARDEPTH_REPOSITORY=https://git.lunarwing.org/lunarwing/lunardepth.git
-LUNARDEPTH_REF=ca905dfe5e998ebcac29f5c57b5ea04108498468
+LUNARDEPTH_REF=dee5896abe98f290c7ef5ba597c43a23675ceebd
 LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca
 LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b
 LUNARDEPTH_PROFILE_SCHEMA_VERSION=1

@@ -31,6 +31,19 @@ class ExposurePolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "LUNARDEPTH_API_KEY"):
                 MODULE.source_policy(clone)
 
+    def test_runtime_stage_keeping_bundled_npm_fails(self):
+        root = Path(__file__).parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            clone = Path(directory) / "lane"
+            shutil.copytree(root, clone, ignore=shutil.ignore_patterns("node_modules", "*.js", "__pycache__"))
+            dockerfile = clone / "Dockerfile"
+            text = dockerfile.read_text(encoding="utf-8")
+            dockerfile.write_text(text.replace(
+                "rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx",
+                "true"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "npm"):
+                MODULE.source_policy(clone)
+
 
 if __name__ == "__main__":
     unittest.main()
