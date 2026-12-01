@@ -5684,7 +5684,10 @@ spawn timeouts so `runGuard` uses its 10 s default (matching the CLI hook's own
 `timeout = 10` in `config/config.toml`; the guard's internal
 `ANALYSIS_TIMEOUT_MS = 2_000` still decides linearity and fails closed with
 "command analysis exceeded its time budget" instead of a killed process), and
-raised `--test-timeout` from 120 s to 600 s. Both are in
+raised `--test-timeout` from 120 s to 600 s. That deadline denial is a case in
+the words slice: a temporary copy of the hook with a 1 ms budget must refuse
+the 16 KB brace command with that reason, so the item's second acceptance box
+is checked on every gate run instead of only in a one-off copy. Both are in
 `kimicode4lunarwing/scripts/package.json` and
 `kimicode4lunarwing/scripts/headless_command_guard_test.ts` at this revision.
 
