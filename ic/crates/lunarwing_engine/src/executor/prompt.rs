@@ -513,11 +513,20 @@ mod tests {
 
     #[test]
     fn silent_reply_accepts_the_token_with_bounded_punctuation() {
-        for text in ["NO_REPLY", " NO_REPLY\n", "NO_REPLY...", "NO_REPLY! ", "\tNO_REPLY."] {
+        for text in [
+            "NO_REPLY",
+            " NO_REPLY\n",
+            "NO_REPLY...",
+            "NO_REPLY! ",
+            "\tNO_REPLY.",
+        ] {
             assert!(is_silent_reply(text), "{text:?} should be a silent reply");
         }
-        for text in ["NO_REPLY says hi", "NO_REPLY....." , "NO", "hello"] {
-            assert!(!is_silent_reply(text), "{text:?} should not be a silent reply");
+        for text in ["NO_REPLY says hi", "NO_REPLY.....", "NO", "hello"] {
+            assert!(
+                !is_silent_reply(text),
+                "{text:?} should not be a silent reply"
+            );
         }
     }
 
@@ -525,10 +534,27 @@ mod tests {
     fn silent_reply_prefix_holds_exactly_the_possible_token() {
         // Partial and complete spellings of the token are prefixes; the first
         // character that rules the token out releases the held text.
-        for text in ["", " ", "N", "NO", "NO_", "NO_RE", "NO_REPL", "NO_REPLY", "NO_REPLY!", "NO_REPLY..."] {
+        for text in [
+            "",
+            " ",
+            "N",
+            "NO",
+            "NO_",
+            "NO_RE",
+            "NO_REPL",
+            "NO_REPLY",
+            "NO_REPLY!",
+            "NO_REPLY...",
+        ] {
             assert!(is_silent_reply_prefix(text), "{text:?} should be held");
         }
-        for text in ["X", "NO_REPLY says hi", "NO_REPLY....." , "NO_REPLYX", "not a reply"] {
+        for text in [
+            "X",
+            "NO_REPLY says hi",
+            "NO_REPLY.....",
+            "NO_REPLYX",
+            "not a reply",
+        ] {
             assert!(!is_silent_reply_prefix(text), "{text:?} should stream");
         }
     }
