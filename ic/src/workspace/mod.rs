@@ -3574,7 +3574,8 @@ mod tests {
 
     #[test]
     fn test_merge_preserves_hand_written_user_profile_sections() {
-        let existing = "# User Profile\n\nHand-written notes the owner wrote.\n\n## Preferences\n\nTea.";
+        let existing =
+            "# User Profile\n\nHand-written notes the owner wrote.\n\n## Preferences\n\nTea.";
         let result = merge_profile_section(existing, "generated profile");
         assert!(result.contains("Hand-written notes the owner wrote."));
         assert!(result.contains("## Preferences"));
@@ -3584,7 +3585,9 @@ mod tests {
 
     #[test]
     fn test_strip_removes_non_delimited_generated_profiles() {
-        let legacy = format!("{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\nprivate profile body");
+        let legacy = format!(
+            "{PROFILE_LEGACY_HEADER}. Manual edits may be overwritten. -->\n\nprivate profile body"
+        );
         let summary = format!("{PROFILE_SUMMARY_HEADER}\n\n**Name**: private profile body");
         for content in [
             legacy.clone(),
