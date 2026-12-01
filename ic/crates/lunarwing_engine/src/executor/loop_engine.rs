@@ -733,10 +733,7 @@ impl ExecutionLoop {
                     &system_prompt,
                 );
             }
-            Self::replace_leading_system_in_state(
-                &mut checkpoint.persisted_state,
-                &system_prompt,
-            );
+            Self::replace_leading_system_in_state(&mut checkpoint.persisted_state, &system_prompt);
 
             // WI#940/WI#951/WI#973: record both the conversation scope and the
             // identity variant that composed this System message. A later run
