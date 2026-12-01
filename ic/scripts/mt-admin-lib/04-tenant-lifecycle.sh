@@ -1046,8 +1046,8 @@ _tenant_xmpp_bridge_build_record() {  # <tenant>
 }
 
 _tenant_xmpp_expected_build_commit() {  # <tenant>
-  local commit identity
-  read -r commit identity <<<"$(_tenant_xmpp_bridge_build_record "$1")" || return 1
+  local commit
+  read -r commit _ <<<"$(_tenant_xmpp_bridge_build_record "$1")" || return 1
   [[ -n "$commit" ]] || return 1
   printf '%s\n' "$commit"
 }
@@ -1058,8 +1058,8 @@ _tenant_xmpp_expected_build_commit() {  # <tenant>
 _tenant_xmpp_expected_identity_support() {  # <tenant>
   local commit identity
   read -r commit identity <<<"$(_tenant_xmpp_bridge_build_record "$1")" || return 1
-  [[ -n "$commit" && ( "$identity" == yes || "$identity" == no ) ]] || return 1
-  printf '%s\n' "$identity"
+  [[ -n "$commit" ]] || return 1
+  printf '%s\n' "${identity:-yes}"
 }
 
 _tenant_xmpp_managed_pid() {  # <tenant>; prints the init-owned bridge child PID
