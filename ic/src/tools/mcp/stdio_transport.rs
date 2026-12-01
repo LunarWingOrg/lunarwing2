@@ -505,9 +505,14 @@ impl StdioMcpTransport {
         let Some(tail) = self.settled_stderr_tail().await else {
             return error;
         };
+        // ARH-4 (WI#991): the child is untrusted, and this log line is at WARN
+        // (default-visible). Log it through the Debug formatter so newlines and
+        // other control characters are escaped and a server cannot forge log
+        // lines; the (bounded) text still reaches the operator verbatim in the
+        // error below.
         tracing::warn!(
             server = %self.server_name,
-            stderr = %tail,
+            stderr = ?tail,
             "MCP server request failed; child stderr follows"
         );
         match error {
