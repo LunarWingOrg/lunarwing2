@@ -651,12 +651,10 @@ mod tests {
         let uid = tool_proxy::bridge_uid().expect("own uid");
         let listener = UnixListener::bind(&socket).expect("bind stale listener");
         drop(listener);
-        assert!(
-            std::fs::symlink_metadata(&socket)
-                .expect("stale socket")
-                .file_type()
-                .is_socket()
-        );
+        assert!(std::fs::symlink_metadata(&socket)
+            .expect("stale socket")
+            .file_type()
+            .is_socket());
         let replacement = prepare_listener_for_uid(&socket, uid).expect("replace a dead socket");
         drop(replacement);
 
@@ -706,8 +704,9 @@ mod tests {
         let target = root.join("target");
         std::fs::write(&target, b"keep").expect("write symlink target");
         std::os::unix::fs::symlink(&target, &socket).expect("plant symlink");
-        let listener = prepare_listener_for_uid(&socket, tool_proxy::bridge_uid().expect("own uid"))
-            .expect("replace a symlinked path");
+        let listener =
+            prepare_listener_for_uid(&socket, tool_proxy::bridge_uid().expect("own uid"))
+                .expect("replace a symlinked path");
         drop(listener);
         assert_eq!(
             std::fs::read(&target).expect("target survives"),
