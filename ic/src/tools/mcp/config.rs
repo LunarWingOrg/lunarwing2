@@ -1206,6 +1206,7 @@ fn validate_managed_study_notes_runtime_settings(
     let expected = study_notes_server_from_home(home, Some(state_home), true)?;
     if serde_json::to_value(&config.transport)? != serde_json::to_value(&expected.transport)?
         || config.always_require_approval != expected.always_require_approval
+        || config.allow_always_approval != expected.allow_always_approval
     {
         return Err(ConfigError::InvalidConfig {
             reason: "Persisted Study Notes writer does not match live code/state configuration"
