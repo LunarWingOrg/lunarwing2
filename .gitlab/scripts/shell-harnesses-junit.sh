@@ -21,6 +21,7 @@ harnesses=(
     ic/scripts/test-mt-admin-darkirc-flag.sh
     ic/scripts/test-mt-onboard.sh
     scripts/tests/test-build-lunarwing.sh
+    scripts/tests/test-gitignore-cargo-caches.sh
     ic-infrastructure-health-check/tests/run-all.sh
 )
 

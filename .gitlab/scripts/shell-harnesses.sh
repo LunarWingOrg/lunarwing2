@@ -11,4 +11,5 @@ done
 bash ic/scripts/test-mt-admin-darkirc-flag.sh
 bash ic/scripts/test-mt-onboard.sh
 bash scripts/tests/test-build-lunarwing.sh
+bash scripts/tests/test-gitignore-cargo-caches.sh
 bash ic-infrastructure-health-check/tests/run-all.sh
