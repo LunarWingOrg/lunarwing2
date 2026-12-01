@@ -279,6 +279,56 @@ key; re-run `configure-pebble` (or allow the host yourself with
 `configure-worker-egress <name> --allow nano-gpt.com:443`) before the next
 pebble start.
 
+### Split bridge/task containers (WI#454)
+
+On a systemd user manager with rootless podman, mt-admin renders **two**
+Quadlet containers per lane instead of one:
+
+| unit | image user | role |
+| --- | --- | --- |
+| `lunarwing-pebble-<t>.service` | `10104:10004` (`PEBBLE_BRIDGE_UID`) | bridge: binds the tenant's `pebble_wss` port, owns the hub credential |
+| `lunarwing-pebble-task-<t>.service` | `10004:10004` (`PEBBLE_CONTAINER_UID`) | task runner: executes tasks as the unprivileged task uid |
+
+The two halves share the named volume
+`lunarwing-pebble-<tenant>-ipc-v2` at `/run/lunarwing-shared`. Inside it:
+
+- `runner/task-runner.sock` — the task runner's Unix socket. The bridge
+  (`entrypoint-split.sh`) waits up to 120s for it and *then* execs the bridge
+  binary; nothing listens on `pebble_wss` until that socket exists.
+- `runner/task-runner-state.json` — the runner heartbeat.
+- `tool-proxy/` — the per-task tool-proxy sockets (WI#324).
+
+The bridge unit is `Requires=` the task unit and restarts on failure
+(`RestartSec=5`, `StartLimitBurst=5` / `StartLimitIntervalSec=300`), so a task
+runner that cannot bind its socket burns the burst in about ten minutes and
+leaves the lane failed.
+
+**The volume survives `podman rm`/recreate**, so anything wrong at that path
+outlives the container. Both halves therefore clear a stale runner socket
+before they start (WI#994): the `split-task` entrypoint removes it, and the
+runner itself unlinks the path before `bind()` — a dead socket it owns, a
+partial file, a FIFO or a symlink. Only a socket owned by a *different* uid
+and a directory at that path are still refused, and the refusal now names the
+path and the uid.
+
+If a lane refuses to start, `worker_quadlet_start_failed` names both
+containers, and one command shows the first-failure evidence for both halves:
+
+```bash
+sudo ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> pebble 80
+```
+
+The **task** container's log is the one that carries the runner's own error
+(the bridge log only shows its wait). A `stale runner socket` line there means
+the path could not be cleared — remove it from the volume:
+
+```bash
+sudo -u <tenant> podman volume inspect lunarwing-pebble-<tenant>-ipc-v2 \
+  --format '{{.Mountpoint}}'
+sudo -u <tenant> rm -f '<mountpoint>/runner/task-runner.sock'
+sudo ic/scripts/lunarwing-mt-admin.sh restart-worker <tenant> pebble
+```
+
 ### Status
 
 ```bash
@@ -321,3 +371,25 @@ container runtime. The bridge logs task start/completion and subprocess stderr.
 
 The same status command reports the allocated `pebble_wss` port and worker
 state. Check that `config.toml` points at that port.
+
+On a multi-tenant host, mt-admin writes the block itself with the tenant's
+published port — the single-instance `ws://localhost:9090/ws/agent` default
+above is the *in-image* port and is never what the daemon dials:
+
+```toml
+[[sandbox.external_workers]]
+name = "pebble"
+url = "ws://127.0.0.1:<pebble_wss>/ws/agent"
+```
+
+`Connection refused (os error 111)` from the daemon means nothing is listening
+behind that port. Do not chase the bridge first: on the split lane the bridge
+waits for the task runner's socket and binds only after it appears, so the
+error is normally in the task container. Start with:
+
+```bash
+sudo ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> pebble 80
+```
+
+then follow "Split bridge/task containers" above.
+
