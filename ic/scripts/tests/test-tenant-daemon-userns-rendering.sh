@@ -89,6 +89,36 @@ else
   fail "daemon unit keeps NoNewPrivileges"
 fi
 
+# ARH-1 (WI#991 rework): the unit body is written from an UNQUOTED heredoc, so
+# a backtick or $(...) in a comment or literal line is executed at render time
+# and its output lands in the unit as directives. Re-render with a stub
+# `systemctl` that prints a hostile Environment= line: the unit must come out
+# byte-identical to the first render, so no substitution can reach it.
+stub_bin="$fixture/stub-bin"
+mkdir -p "$stub_bin"
+cat >"$stub_bin/systemctl" <<'STUB'
+#!/bin/sh
+printf 'Version=999\nEnvironment=PATH=/injected/bin\n'
+STUB
+chmod +x "$stub_bin/systemctl"
+
+first_render="$fixture/unit-first-render"
+cp "$unit" "$first_render"
+PATH="$stub_bin:$PATH" render_tenant_systemd_units render-test
+if cmp -s "$first_render" "$unit"; then
+  pass "render does not execute substitutions from the unit body"
+else
+  fail "render does not execute substitutions from the unit body"
+  diff -u "$first_render" "$unit" | sed 's/^/        /' | head -40
+fi
+
+if grep -q 'injected' "$unit"; then
+  fail "no injected content reaches the daemon unit"
+  grep -n 'injected' "$unit" | sed 's/^/        /'
+else
+  pass "no injected content reaches the daemon unit"
+fi
+
 if [[ "$failures" -eq 0 ]]; then
   echo "✓ tenant daemon userns rendering checks passed"
   exit 0
