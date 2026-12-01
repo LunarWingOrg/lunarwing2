@@ -300,6 +300,19 @@
 
 ## Operations and tenant lifecycle
 
+- **The pebble task runner clears a stale socket it can legitimately inherit
+  (WI#994).** The runner socket lives in a named IPC volume that survives
+  container recreate, so one stale entry used to fail every later start with
+  `stale runner socket is foreign or not a socket`, the bridge waited up to
+  120 s for a socket that never appeared, and the daemon saw only
+  `Connection refused` for the lane. The runner now unlinks a non-directory
+  entry before `listen()` — a dead socket it owns, a partial file, a FIFO or a
+  symlink (unlinking never follows the final component) — and refuses only a
+  directory at the path or a socket owned by another uid, naming the path and
+  uid. The split-task entrypoint clears the same path before `exec`. A lane
+  that still fails to start names both logs and the command that reads them:
+  `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
+  port-binding failure itself is tracked in WI#994 and is not claimed fixed.
 - **Tenant export and import carry the OpenCode 2 route (WI#861).**
   `import-tenant.sh` accepts `--with-opencode2`, `--opencode2-model` and
   `--opencode2-base-url`, and `OPENCODE2_MODEL`/`OPENCODE2_BASE_URL` are
@@ -377,10 +390,9 @@
 | CI | `cargo-deny 0.20.2`, `cargo-audit 0.23.0`, 27 tracked non-vendor lock roots; `rust-test-wasm-channels` runs the darkirc, WeeChat relay, XMPP and multica channel unit tests; `standalone-sidecars-check` tests and lints the OCR and voice sidecars; the Unix-socket client is tested and linted in `rust-test-lib` |
 
 No database migration is added by this release, and no existing wire or
-database contract changes. The estimation routes are additive and read-only;
-the group prompt changes what is loaded into a room turn, not the stored
-conversation; the capability manifest stays opt-in per call; and the git grant
-stays off without `SANDBOX_GIT_REMOTES`.
+database contract changes. The group prompt changes what is loaded into a room
+turn, not the stored conversation; the capability manifest stays opt-in per
+call; and the git grant stays off without `SANDBOX_GIT_REMOTES`.
 
 Registry bumps require rebuilt WASM artifacts. Rebuild every enabled worker
 image through the protected candidate, scan and promotion path; local builds
