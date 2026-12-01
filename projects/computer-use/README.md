@@ -174,14 +174,14 @@ lunarwing mcp add computer --transport stdio \
 
 `-F /dev/null` skips BOTH the per-user and the system-wide ssh config, so the
 registration must carry the identity file, the known-hosts file and the target
-itself — as above. That independence
-is deliberate: a tenant daemon that requests any mount namespace is put into
-an implied user namespace, where host-root-owned files such as
-`/etc/ssh/ssh_config.d/*` stat as `nobody:nobody` and OpenSSH's strict
-ownership check aborts ssh before it connects (WI#991). Managed tenant daemons
-no longer request one (`PrivateTmp=` is off; see
-`docs/ops/MULTITENANCY-PRODUCTION.md`), but an ssh-based registration that
-names every file it needs keeps working even where that cannot be guaranteed.
+itself — as above. That independence is deliberate: a tenant daemon that
+requests any mount namespace is put into an implied user namespace, where
+host-root-owned files such as `/etc/ssh/ssh_config.d/*` stat as
+`nobody:nobody` and OpenSSH's strict ownership check aborts ssh before it
+connects (WI#991). Managed tenant daemons no longer request one
+(`PrivateTmp=` is off; see `docs/ops/MULTITENANCY-PRODUCTION.md`), but an
+ssh-based registration that names every file it needs keeps working even where
+that cannot be guaranteed.
 
 An `ssh` alias in the tenant's own `~/.ssh/config` also works — register
 without `-F /dev/null` then, and note that the system drop-ins are read from
