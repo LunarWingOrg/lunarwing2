@@ -560,6 +560,10 @@ impl Tool for MemorySearchTool {
         "memory_search"
     }
 
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "Search past memories, decisions, and context. MUST be called before answering \
          questions about prior work, decisions, dates, people, preferences, or todos. \
@@ -644,6 +648,10 @@ impl MemoryWriteTool {
 impl Tool for MemoryWriteTool {
     fn name(&self) -> &str {
         "memory_write"
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -941,6 +949,10 @@ impl MemoryReadTool {
 impl Tool for MemoryReadTool {
     fn name(&self) -> &str {
         "memory_read"
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -1278,6 +1290,10 @@ impl Tool for MemoryTreeTool {
         "memory_tree"
     }
 
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "View the workspace memory structure as a tree (database-backed storage). \
          Use memory_read to read files shown here, NOT read_file. \
@@ -1382,6 +1398,25 @@ mod tests {
         assert!(!looks_like_filesystem_path("MEMORY.md"));
         assert!(!looks_like_filesystem_path("daily/2026-03-11.md"));
         assert!(!looks_like_filesystem_path("projects/alpha/notes.md"));
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn memory_tools_are_private_only_in_shared_conversations() {
+        let harness = crate::testing::group_chat_memory::RoomMemoryHarness::new().await;
+        let registry = harness.registry();
+        for name in [
+            "memory_search",
+            "memory_write",
+            "memory_read",
+            "memory_tree",
+        ] {
+            let tool = registry.get(name).await.expect("registered memory tool");
+            assert!(
+                !tool.allows_shared_conversation(),
+                "{name} must not bypass group-prompt gating"
+            );
+        }
     }
 
     #[test]

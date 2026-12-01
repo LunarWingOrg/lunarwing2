@@ -2202,6 +2202,13 @@ owner's proxy, withhold private context, and return the engine-side
 final response matches that token with the v1 whitespace and punctuation
 tolerance completes without response text before visible-history
 synchronization, so the host's existing empty-response path delivers nothing.
+The suppression also runs at the delta sink, not only at outcome parse: while a
+room turn's response text could still become the token, the engine holds it
+back from `ResponseDelta` events and releases the hold on the first character
+that rules the token out, so a channel that renders deltas never prints the
+literal `NO_REPLY` before the turn is parsed (WI#990). A held tail that is not
+the token (for example a reply cut off at `NO_RE`) is released when the stream
+ends and stays verbatim.
 Shared child agents inherit the conversation scope for their preamble and
 retrieval, but receive neither the room directive nor silent-token suppression;
 their token response remains available to the parent agent. Direct threads also

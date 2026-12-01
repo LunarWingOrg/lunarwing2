@@ -949,6 +949,16 @@ mod tests {
 
     // ── Helpers ─────────────────────────────────────────────
 
+    fn system_prompt_of(exec: &ExecutionLoop) -> &str {
+        &exec
+            .thread
+            .messages
+            .iter()
+            .find(|m| m.role == crate::types::message::MessageRole::System)
+            .expect("system message must exist")
+            .content
+    }
+
     fn text_response(text: &str) -> LlmOutput {
         LlmOutput {
             response: LlmResponse::Text(text.into()),
@@ -1173,6 +1183,50 @@ mod tests {
         assert_eq!(
             exec.thread.metadata[SYSTEM_PROMPT_SCOPE_METADATA_KEY],
             "shared-group"
+        );
+    }
+
+    #[tokio::test]
+    async fn room_turn_prompt_gate_excludes_shared_child_threads() {
+        // WI#985: the `## Group Chat` directive and the NO_REPLY instruction
+        // are gated on `Thread::is_room_turn()` — a shared thread with no
+        // parent. A shared child (an `rlm_query` child inherits
+        // `shared_conversation`) must compose neither, or it speaks as a room
+        // participant and can claim the silence token mid-turn. Gating on
+        // `config.shared_conversation` alone would restore the directive for
+        // shared children without failing any prompt-builder test.
+        let room_config = ThreadConfig {
+            shared_conversation: true,
+            ..ThreadConfig::default()
+        };
+        let (mut room, _tx) =
+            make_loop(vec![text_response("ok")], Vec::new(), room_config.clone()).await;
+        room.thread.goal = "ok".to_string();
+        room.run().await.expect("run should complete");
+
+        let room_prompt = system_prompt_of(&room);
+        assert!(
+            room_prompt.contains("## Group Chat"),
+            "a top-level shared thread must receive the room directive"
+        );
+        assert!(
+            room_prompt.contains("respond with ONLY: NO_REPLY"),
+            "a top-level shared thread must receive the silence instruction"
+        );
+
+        let (mut child, _tx) = make_loop(vec![text_response("ok")], Vec::new(), room_config).await;
+        child.thread.parent_id = Some(room.thread.id);
+        child.thread.goal = "ok".to_string();
+        child.run().await.expect("run should complete");
+
+        let child_prompt = system_prompt_of(&child);
+        assert!(
+            !child_prompt.contains("## Group Chat"),
+            "a shared child thread must not receive the room directive"
+        );
+        assert!(
+            !child_prompt.contains("NO_REPLY"),
+            "a shared child thread must not receive the silence instruction"
         );
     }
 

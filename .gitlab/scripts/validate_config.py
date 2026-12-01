@@ -158,6 +158,13 @@ WASM_TOOL_PLAN_JOB = "wasm-tools-check"
 WASM_TOOL_PLAN_RUNNER = ".gitlab/scripts/wasm-tools-check.py"
 STANDALONE_SIDECAR_PLAN_JOB = "standalone-sidecars-check"
 STANDALONE_SIDECAR_PLAN_RUNNER = ".gitlab/scripts/standalone-sidecars-check.py"
+# WI#988: a production deliverable whose manifest lives here is a standalone
+# sidecar and must opt into the standalone-deliverables lane; dropping the
+# opt-in must not remove it from the compile gate.
+STANDALONE_SIDECAR_MANIFEST_ROOT = "projects"
+# WI#988: the WASM plan runner only builds registry tool crates, whose sources
+# live under ic/tools-src/ (some through the tracked gotify symlink).
+WASM_TOOL_SOURCE_ROOT = "tools-src"
 # WI#825: coverage must be a cargo invocation that compiles the crate, not the
 # crate's path appearing anywhere in the script text (an echo, a comment, a
 # lone `cd`). Only these cargo subcommands produce (or type-check) a build.
@@ -3097,7 +3104,12 @@ def validate_tool_compile_coverage(merged: dict, errors: list[str]) -> None:
 
 
 def validate_standalone_compile_coverage(merged: dict, errors: list[str]) -> None:
-    """Production crates in the standalone lane must have a compiling gate."""
+    """Production crates in the standalone lane must have a compiling gate.
+
+    A production sidecar (manifest under ``projects/``) that drops the
+    ``standalone-deliverables`` opt-in is an error, not a skip: otherwise a
+    config edit silently removes it from this gate (WI#988).
+    """
     if not DELIVERABLES.is_file():
         errors.append(".gitlab/deliverables.json missing")
         return
@@ -3109,12 +3121,19 @@ def validate_standalone_compile_coverage(merged: dict, errors: list[str]) -> Non
     for entry in data.get("deliverables", []):
         if not isinstance(entry, dict) or entry.get("status") != "production":
             continue
-        ci = entry.get("ci")
-        if not isinstance(ci, list) or "standalone-deliverables" not in ci:
-            continue
         name = entry.get("name", "<unnamed>")
         manifest = safe_relative_path(entry.get("manifest"))
         if manifest is None:
+            continue
+        sidecar_lane = is_standalone_sidecar_manifest(manifest)
+        ci = entry.get("ci")
+        if not isinstance(ci, list) or "standalone-deliverables" not in ci:
+            if sidecar_lane:
+                errors.append(
+                    f"production standalone sidecar {name!r} must name "
+                    f"'standalone-deliverables' in its ci list; without it the "
+                    "crate drops out of the compile gate"
+                )
             continue
         crate_dir = (ROOT / manifest).parent.relative_to(ROOT).as_posix()
         source_dir = posixpath.relpath(crate_dir, CARGO_CI_DIRECTORY)
@@ -3127,6 +3146,11 @@ def validate_standalone_compile_coverage(merged: dict, errors: list[str]) -> Non
                 f"production standalone deliverable {name!r} names no blocking CI job "
                 "that compiles it"
             )
+
+
+def is_standalone_sidecar_manifest(manifest: str) -> bool:
+    """True when the repository-relative manifest is in the sidecar lane."""
+    return pathlib.PurePosixPath(manifest).parts[:1] == (STANDALONE_SIDECAR_MANIFEST_ROOT,)
 
 
 def sidecar_plan_job_covers(job_name: str, merged: dict) -> bool:
@@ -3148,11 +3172,13 @@ def compiling_job_covers(job_name: str, source_dir: str, merged: dict) -> bool:
     A job covers a tool when its extends-resolved ``before_script`` or
     ``script`` runs a cargo compile of that crate — from inside the crate's
     directory or with ``--manifest-path`` naming its manifest, directly or
-    through ``cargo-ci.sh`` — or runs the WASM plan-driven runner. A path that
-    only appears in the text (an ``echo``, a comment, a lone ``cd``) is not
-    coverage (WI#825). Templates and missing jobs never count. The standalone
-    sidecar runner has its own exception in ``sidecar_plan_job_covers`` so it
-    cannot stand in for a tool's WASM build.
+    through ``cargo-ci.sh`` — or runs the WASM plan-driven runner, and only
+    for a source that runner builds (a registry tool under
+    ``ic/tools-src/``; WI#988). A path that only appears in the text (an
+    ``echo``, a comment, a lone ``cd``) is not coverage (WI#825). Templates
+    and missing jobs never count. The standalone sidecar runner has its own
+    exception in ``sidecar_plan_job_covers`` so it cannot stand in for a
+    tool's WASM build.
     """
     if job_name.startswith(".") or job_name not in merged:
         return False
@@ -3163,7 +3189,7 @@ def compiling_job_covers(job_name: str, source_dir: str, merged: dict) -> bool:
         _script_text(effective.get(key))
         for key in ("before_script", "script")
     )
-    if WASM_TOOL_PLAN_RUNNER in text:
+    if WASM_TOOL_PLAN_RUNNER in text and wasm_runner_covers_source(source_dir):
         return True
     crate_dir = posixpath.normpath(posixpath.join("ic", source_dir))
     cwd = ""
@@ -3176,6 +3202,47 @@ def compiling_job_covers(job_name: str, source_dir: str, merged: dict) -> bool:
             if _segment_compiles_crate(segment, cwd, crate_dir):
                 return True
     return False
+
+
+def wasm_runner_covers_source(source_dir: str) -> bool:
+    """True when the WASM plan runner builds the crate at ``source_dir``.
+
+    ``source_dir`` is relative to ``ic/``. The runner builds only registry
+    tool crates: a source under ``ic/tools-src/``, or one a registry entry
+    reaches through a tracked symlink (``tools-src/gotify`` points at
+    ``lunarwing-gotify-tool``). A sidecar or daemon crate never matches, so
+    naming ``wasm-tools-check`` cannot stand in for its compile (WI#988).
+    """
+    crate_dir = pathlib.Path(
+        posixpath.normpath(posixpath.join(CARGO_CI_DIRECTORY, source_dir))
+    )
+    resolved = (ROOT / crate_dir).resolve()
+    tool_root = (ROOT / CARGO_CI_DIRECTORY / WASM_TOOL_SOURCE_ROOT).resolve()
+    if resolved == tool_root or tool_root in resolved.parents:
+        return True
+    return resolved in wasm_tool_source_directories()
+
+
+def wasm_tool_source_directories() -> set[pathlib.Path]:
+    """Resolve every registry tool's source directory under ``ic/``.
+
+    Unreadable entries contribute nothing: the WASM runner itself refuses an
+    invalid registry, so a missing match only makes the coverage gate stricter.
+    """
+    directories: set[pathlib.Path] = set()
+    if not WASM_TOOL_REGISTRY.is_dir():
+        return directories
+    for path in sorted(WASM_TOOL_REGISTRY.glob("*.json")):
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        source = entry.get("source")
+        if isinstance(source, dict) and isinstance(source.get("dir"), str):
+            directories.add((ROOT / CARGO_CI_DIRECTORY / source["dir"]).resolve())
+    return directories
 
 
 def _shell_tokens(command: str) -> list[str]:

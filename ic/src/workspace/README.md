@@ -447,7 +447,7 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   confidence, studied timestamp, source commit, tags, staleness thresholds).
   The daemon atomically publishes `knowledge_seed_state.json` under the base
   directory after a pass without operational per-note failures, recording
-  seeded/skipped/failed counts. Only a valid completion marker suppresses
+  seeded/skipped/failed/collision counts. Only a valid completion marker suppresses
   bootstrap on later startups; complete markers from before schema versioning
   still count. Without a valid marker, the next enabled startup retries the
   import and skips already-imported notes. Deterministic source rejections are
@@ -463,8 +463,12 @@ Scopes: reads span the caller's private scope plus the shared herd scope
   collapse repeated dashes. The dot mapping recovers legacy names such as
   `main.rs.md` as `main-rs.md`. Eligible source paths are sorted before import;
   if normalization gives multiple sources the same workspace path, the first
-  source path wins. Every additional source emits a warning naming the target,
-  kept source, and discarded source, and increments `notes_collided`.
+  source path wins. Each pass with collisions emits one summary warning naming
+  the collision count, and increments `notes_collided`; per-source detail
+  (target path, kept source, discarded source) is logged at debug level so a
+  permanent corpus collision cannot repeat the same warning per source on
+  every additive refresh. The one-shot seed marker records `notes_collided`
+  (legacy markers without the field load as zero).
   `notes_found` still includes every eligible source file; colliding losers
   increment neither `notes_skipped_existing` nor `notes_failed`.
 
@@ -541,7 +545,7 @@ When a workspace has additional read scopes (via `with_additional_read_scopes`),
 
 **Design rule:** If you want shared identity across users, seed the same content into each user's scope at setup time. Don't rely on multi-scope fallback for identity files.
 
-### Group-Chat Prompt Gating (WI#941, WI#954, WI#960)
+### Group-Chat Prompt Gating (WI#941, WI#954, WI#960, WI#978)
 
 `system_prompt_for_context(true)` and `system_prompt_for_context_tz(true, tz)` build
 the prompt for a shared conversation. Because other participants read the agent's
@@ -550,10 +554,21 @@ and onboarding context: `MEMORY.md`, the last two `daily/*.md` logs (today and
 yesterday), `context/profile.json` (both tiers), profile onboarding and its schema,
 `context/assistant-directives.md`, `BOOTSTRAP.md`, and `TOOLS.md`. They also strip
 USER.md's generated `profile-sync` sections (WI#960), which would otherwise mirror
-the same psychographic profile. Hand-written USER.md sections and the other
-identity files (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`) remain injected. Daily logs
-were previously injected into every prompt regardless of `is_group_chat`; they
-follow `MEMORY.md` now.
+the same psychographic profile. A USER.md that is entirely generated — the legacy
+`<!-- Auto-generated from context/profile.json` document or an unwrapped
+`# User Profile` summary — is dropped whole, including UTF-8 BOM-prefixed copies
+(WI#978). Other hand-written USER.md sections and the other identity files
+(`AGENTS.md`, `SOUL.md`, `IDENTITY.md`) remain injected. Daily logs were previously
+injected into every prompt regardless of `is_group_chat`; they follow `MEMORY.md` now.
+
+The memory tools cannot bypass this boundary (WI#975). `memory_read`,
+`memory_search`, `memory_tree`, and `memory_write` are private-only tools: v1 and
+Engine V2 refuse them in shared conversations before they resolve a workspace.
+Consequently a room turn can neither read a group-withheld document through a
+tool nor write `MEMORY.md`, a daily log, or another file loaded by a later direct
+prompt. This deliberately refuses the whole tool surface instead of maintaining
+a second list of withheld paths that could drift from the prompt gates. Direct
+conversations retain full memory-tool behavior.
 
 ### Lorebooks
 

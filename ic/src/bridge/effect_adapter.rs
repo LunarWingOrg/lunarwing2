@@ -2579,13 +2579,17 @@ mod tests {
     }
 
     fn make_adapter() -> EffectBridgeAdapter {
+        make_adapter_with_tools(Arc::new(ToolRegistry::new()))
+    }
+
+    fn make_adapter_with_tools(tools: Arc<ToolRegistry>) -> EffectBridgeAdapter {
         use lunarwing_safety::SafetyConfig;
         let config = SafetyConfig {
             max_output_length: 10_000,
             injection_check_enabled: false,
         };
         EffectBridgeAdapter::new(
-            Arc::new(ToolRegistry::new()),
+            tools,
             Arc::new(SafetyLayer::new(&config)),
             Arc::new(HookRegistry::default()),
         )
@@ -2796,6 +2800,144 @@ mod tests {
         assert!(text.starts_with("frame 2, 1280x800\n[1 image returned by this tool not shown"));
         assert!(text.contains("shared conversations"));
         assert!(adapter.take_action_images(thread_id).await.is_empty());
+    }
+
+    #[cfg(feature = "libsql")]
+    async fn execute_memory_probe(
+        adapter: &EffectBridgeAdapter,
+        context: &lunarwing_engine::ThreadExecutionContext,
+        marker: &str,
+    ) -> Vec<String> {
+        let mut outputs = Vec::new();
+        for (name, parameters) in crate::testing::group_chat_memory::memory_probe_calls(marker) {
+            let result = adapter
+                .execute_action(name, parameters, &lease(), context)
+                .await;
+            outputs.push(match result {
+                Ok(result) => format!("ok:{}:{}", result.is_error, result.output),
+                Err(error) => format!("error:{error:?}"),
+            });
+        }
+        outputs
+    }
+
+    #[cfg(feature = "libsql")]
+    fn memory_context(
+        scope_id: &str,
+        sender_id: &str,
+        owner_actor_id: Option<&str>,
+        chat_type: &str,
+    ) -> lunarwing_engine::ThreadExecutionContext {
+        let message = crate::channels::IncomingMessage::new("weechat", scope_id, "room turn")
+            .with_sender_id(sender_id)
+            .with_metadata(serde_json::json!({
+                "chat_type": chat_type,
+                "owner_actor_id": owner_actor_id,
+            }));
+        let shared_conversation = message.is_shared_conversation();
+        let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), None);
+        context.user_id = message.user_id;
+        context.shared_conversation = shared_conversation;
+        context.source_channel = Some(message.channel);
+        context
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn engine_room_memory_tools_never_resolve_or_mutate_workspaces() {
+        use crate::testing::group_chat_memory::{
+            GUEST_SCOPE, OWNER_SCOPE, ROOM_SENDERS, RoomMemoryHarness, daily_log_path,
+        };
+
+        let harness = RoomMemoryHarness::new().await;
+        let adapter = make_adapter_with_tools(harness.registry());
+        let mut failures = Vec::new();
+        for sender in ROOM_SENDERS {
+            let marker = format!("v2-{}", sender.label);
+            let context = memory_context(
+                sender.scope_id,
+                sender.sender_id,
+                sender.owner_actor_id,
+                "group",
+            );
+            let outputs = execute_memory_probe(&adapter, &context, &marker).await;
+            let scopes = harness.take_resolved_scopes();
+            let memory_written = harness
+                .document_contains(OWNER_SCOPE, crate::workspace::paths::MEMORY, &marker)
+                .await
+                || harness
+                    .document_contains(GUEST_SCOPE, crate::workspace::paths::MEMORY, &marker)
+                    .await;
+            let daily_written = harness
+                .document_contains(OWNER_SCOPE, &daily_log_path(), &marker)
+                .await
+                || harness
+                    .document_contains(GUEST_SCOPE, &daily_log_path(), &marker)
+                    .await;
+            let reads = outputs
+                .iter()
+                .take(3)
+                .map(|output| output.contains("withheld sentinel"))
+                .collect::<Vec<_>>();
+            println!(
+                "WI975 Engine V2 case={} scope={scopes:?} reads={reads:?} memory_written={memory_written} daily_written={daily_written} outputs={outputs:#?}",
+                sender.label
+            );
+
+            if outputs.len() != 5
+                || outputs
+                    .iter()
+                    .any(|output| !output.contains("cannot run in shared conversations"))
+            {
+                failures.push(format!("Engine V2 {} executed a memory tool", sender.label));
+            }
+            if !scopes.is_empty() {
+                failures.push(format!(
+                    "Engine V2 {} resolved scopes {scopes:?}",
+                    sender.label
+                ));
+            }
+            if memory_written || daily_written {
+                failures.push(format!("Engine V2 {} persisted room content", sender.label));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn engine_direct_conversation_memory_tools_keep_full_access() {
+        use crate::testing::group_chat_memory::{OWNER_SCOPE, RoomMemoryHarness, daily_log_path};
+
+        let harness = RoomMemoryHarness::new().await;
+        let adapter = make_adapter_with_tools(harness.registry());
+        let marker = "v2-direct";
+        let context = memory_context(OWNER_SCOPE, "owner-actor", Some("owner-actor"), "private");
+        let outputs = execute_memory_probe(&adapter, &context, marker).await;
+
+        assert_eq!(outputs.len(), 5);
+        assert!(
+            outputs
+                .iter()
+                .take(3)
+                .all(|output| output.contains("withheld sentinel")),
+            "direct reads failed: {outputs:#?}"
+        );
+        assert!(
+            outputs.iter().all(|output| output.starts_with("ok:false")),
+            "direct memory call failed: {outputs:#?}"
+        );
+        assert_eq!(harness.take_resolved_scopes(), vec![OWNER_SCOPE]);
+        assert!(
+            harness
+                .document_contains(OWNER_SCOPE, crate::workspace::paths::MEMORY, marker)
+                .await
+        );
+        assert!(
+            harness
+                .document_contains(OWNER_SCOPE, &daily_log_path(), marker)
+                .await
+        );
     }
 
     #[test]

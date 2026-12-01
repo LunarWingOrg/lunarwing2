@@ -2089,14 +2089,18 @@ async fn execute_lightweight_with_tools(
                 total_output_tokens,
             );
         } else {
-            // Tool-enabled iteration
-            let tool_defs = ctx
+            // Tool-enabled iteration. The autonomous allow-list drops pinned
+            // and interactive-only tools per tool, which can be exactly the
+            // tool carrying its MCP server's instructions; re-attach them to
+            // the first tool of each server that survives the filter.
+            let mut tool_defs: Vec<_> = ctx
                 .tools
                 .tool_definitions_for_user(&routine.user_id)
                 .await
                 .into_iter()
                 .filter(|tool| allowed_tools.contains(&tool.name))
                 .collect();
+            ctx.tools.attach_server_instructions(&mut tool_defs).await;
 
             let request_messages = snapshot_messages_for_tool_iteration(&messages);
             let request = ToolCompletionRequest::new(request_messages, tool_defs)

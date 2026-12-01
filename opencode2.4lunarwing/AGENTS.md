@@ -3,7 +3,7 @@
 ## What This Is
 
 Persistent container worker for upstream OpenCode **2** (the `v2` line, pinned
-v2.4.2). This is a separate worker lane from `opencode4lunarwing/` (the proven
+v2.4.3). This is a separate worker lane from `opencode4lunarwing/` (the proven
 v1 worker, pinned v1.19.6) per
 `docs/plans/history/OPENCODE2_EXTERNAL_WORKER_PLAN.md`. Tenants opt in explicitly; v1
 stays the default until v2 earns trust. The WebSocket bridge is
@@ -17,7 +17,7 @@ internal opencode headless server.
 - `scripts/lunarwing_tool_plugin/index.ts` — WI#324 v2 serve-process plugin (directory plugin registered by absolute path in `config/opencode2.json`'s `plugins` array; v2 drops configured plugin *file* paths). Statically registers the phase-1 `lunarwing_*` tools via the v2 promise API (`{id, setup}` default export, `ctx.tool.transform`, `codemode: false`, plain JSON Schema inputs) and relays each call over the session's task socket. Dependency-free on purpose — the runtime image ships no `@opencode/plugin`/`effect` for it to import.
 - `scripts/opencode_task_executor.ts` — Task execution via the v2 client SDK. Controls session creation, permissions, event streaming.
 - `scripts/sdk_surface.ts` — Canonical list of the `@opencode/client` method paths the bridge calls and the event `type` literals it matches (WI#329). It drives the image-build gate (`scripts/sdk_surface_assert.ts`, run from the Dockerfile — asserts the method paths against the real pinned client and the event names against the pinned generated V2Event union, WI#369) and the executor self-test, which binds it to the injected mock, to the call sites/event literals extracted from every non-test `scripts/*.ts` source, and — via a recording Proxy over the mock — to every client leaf path the suite actually touches. ADD to this list whenever the bridge calls a new client method or matches a new event; never shrink it to force an assertion to pass.
-- `scripts/tsconfig.sdk-surface.json` — WI#369 compile-time gate: the Dockerfile builder stage runs `tsc --noEmit` (via the monorepo's pinned `@typescript/native` devDependency, `npm:typescript@7.1.0-beta` at the v2.4.2 pin — 7.0.2 at v2.1.2; v2.0.32's `@typescript/native-preview` shipped it as `tsgo`) over the SDK-facing scripts against the pinned generated client types, covering call argument and event payload shapes. The version comes from upstream's committed lock, never a separate fetch, and the binary path (`bin/tsc`) is what the Dockerfile invokes — re-check both on every bump (checklist item 7). Keep its `include` list covering every non-test script that imports `@opencode/client`. `scripts/gate-env.d.ts` carries the minimal runtime declarations the gate needs (the monorepo's bun install does not expose @types at a stable path); extend it when a gated script uses a new runtime API.
+- `scripts/tsconfig.sdk-surface.json` — WI#369 compile-time gate: the Dockerfile builder stage runs `tsc --noEmit` (via the monorepo's pinned `@typescript/native` devDependency, `npm:typescript@7.1.0-beta` at the v2.4.3 pin — 7.0.2 at v2.1.2; v2.0.32's `@typescript/native-preview` shipped it as `tsgo`) over the SDK-facing scripts against the pinned generated client types, covering call argument and event payload shapes. The version comes from upstream's committed lock, never a separate fetch, and the binary path (`bin/tsc`) is what the Dockerfile invokes — re-check both on every bump (checklist item 7). Keep its `include` list covering every non-test script that imports `@opencode/client`. `scripts/gate-env.d.ts` carries the minimal runtime declarations the gate needs (the monorepo's bun install does not expose @types at a stable path); extend it when a gated script uses a new runtime API.
 - `scripts/lunarwing_runtime.ts` — Shared types and envelope helpers. Keep in sync with `agent_comm_protocol.json`.
 - `entrypoint-split.sh` — WI#454 bridge uid 10103:10003, private token home `/home/opencode2-bridge`; task role stays in `entrypoint.sh` as uid 10003:10003 and owns loopback serve. Both use no-new-privileges and no capabilities, with role-owned sticky `-ipc-v2` IPC. Rootful starts pin the workspace device/inode before setup.
 - `scripts/task_runner.ts` / `scripts/task_runner_client.ts` — Bounded Unix task dispatch, cancellation and ping health. The task runner creates cron directories. Reject grants before delegation; jobs sharing this task container share authority. Keep the parser, image config and exported-source fixtures in sync with split identity ENV and boot files.
@@ -128,21 +128,22 @@ See checklist item 7 in `docs/ops/WORKER-CONTAINERS.md`.
 - Turn on the Console event watches (flag `console_watches`, WI#609): they let
   OpenCode Console, a hosted third party, steer a session, which is a second
   instruction channel into the worker (WI#609, decision on !2398 AAV-1). At
-  v2.4.2 the wrapper forces six negatives on every start:
-  `OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay`
-  (WI#947). The new MCP-skills, machine, home-memory and project-overlay
+  v2.4.3 the wrapper forces eight negatives on every start:
+  `OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents`
+  (WI#947, WI#984). The MCP-skills, machine, home-memory and project-overlay
   negatives close paths that a workspace's `experimental.all_flags` could
-  otherwise open. Upstream resolves the variable before every config document,
-  a project's own `opencode.json` included. Never remove or weaken that line,
-  never add a second way for the wrapper to start the binary, and never set a
-  pinned flag or `experimental.all_flags` in the lane config. The assert fails
-  a negative absent from the reviewed registry, so a deleted flag cannot pass
-  silently. `mcp_events` and `automations` are not flags at this pin: the
-  builder compiles the sole MCP connection to `events: false`, while managed
-  config pins `automations: false` above project config. The builder stage
-  checks the exact registry, resolver, watch and MCP anchors and fails on any
-  drift (`compile_out_remote_tunnel.py`). Re-read every new or removed surface
-  on each bump before touching `REVIEWED_FLAGS` or the digests.
+  otherwise open; the v2.4.3 negatives keep the browser-stream relay and Code
+  Mode agent fan-out off. Upstream resolves the variable before every config
+  document, a project's own `opencode.json` included. Never remove or weaken
+  that line, never add a second way for the wrapper to start the binary, and
+  never set a pinned flag or `experimental.all_flags` in the lane config. The
+  assert fails a negative absent from the reviewed registry, so a deleted flag
+  cannot pass silently. `mcp_events` and `automations` are not flags at this
+  pin: the builder compiles the sole MCP connection to `events: false`, while
+  managed config pins `automations: false` above project config. The builder
+  stage checks the exact registry, resolver, watch and MCP anchors and fails on
+  any drift (`compile_out_remote_tunnel.py`). Re-read every new or removed
+  surface on each bump before touching `REVIEWED_FLAGS` or the digests.
 - Give the worker an OpenCode Console credential (`OPENCODE_API_KEY` or a
   Console sign-in) without the maintainer's decision: with one, the worker
   takes Console-authored instructions and skills, and the Console's config
@@ -201,11 +202,11 @@ See checklist item 7 in `docs/ops/WORKER-CONTAINERS.md`.
 Workers must never self-expose; LunarWing owns every public path through the
 daemon's tunnel. See `docs/ops/WORKER-CONTAINERS.md` → "Worker exposure
 policy" for the full control set, the !1490 gate record, and the bump
-checklist. This lane pins v2.4.2 (the v2.0.26 boundary was crossed at
+checklist. This lane pins v2.4.3 (the v2.0.26 boundary was crossed at
 v2.0.32 under the maintainer-approved WI#427):
 v2.0.26 introduced OpenTunnel remote access (hosted relay, no self-host
 option). The compile-out guard stubs `remote-tunnel.ts` and disables MCP event
-negotiation at build time, re-verified against v2.4.2; CI and the build
+negotiation at build time, re-verified against v2.4.3; CI and the build
 assertions fail if either control drifts. Future bumps remain deliberate-only. WI#369's SDK-gate blind spots remain
 open; WI#424's egress allowlist is implemented (mt-admin `worker-egress`) and
 `scripts/runtime_smoke_entrypoint.sh` starts the real entrypoint for the

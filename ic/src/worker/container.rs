@@ -413,6 +413,9 @@ Work independently to complete this job. Report when done."#,
 
         // Load tool definitions
         reason_ctx.available_tools = self.tools.tool_definitions().await;
+        self.tools
+            .attach_server_instructions(&mut reason_ctx.available_tools)
+            .await;
 
         // Shared iteration tracker — read after the loop to report accurate counts.
         let iteration_tracker = Arc::new(Mutex::new(0u32));
@@ -699,6 +702,9 @@ impl LoopDelegate for ContainerDelegate {
 
         // Refresh tools (in case WASM tools were built)
         reason_ctx.available_tools = self.tools.tool_definitions().await;
+        self.tools
+            .attach_server_instructions(&mut reason_ctx.available_tools)
+            .await;
 
         None
     }

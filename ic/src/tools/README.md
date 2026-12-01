@@ -264,6 +264,16 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
+### Memory tools in shared conversations (WI#975)
+
+`memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
+from `allows_shared_conversation()`. The v1 preflight and Engine V2 effect
+adapter therefore refuse every memory-tool call in a group chat or room before
+the tool resolves its user's workspace. This prevents tool reads from bypassing
+the group-prompt document gates and prevents room-originated writes from reaching
+files that later direct prompts load. Direct conversations keep the complete
+memory-tool surface.
+
 ### MCP servers that act on the user's desktop
 
 `lunarwing mcp add` takes two operator safety flags (persisted in
@@ -433,7 +443,18 @@ documented in
 | Runtime placement | Host-local process, in-daemon WASM actor, remote HTTP, Unix, external dedicated/shared gateway, and core Docker job-worker placement are implemented. A bundled gateway control-plane service is not implemented. |
 | Reliability | Explicit lifecycle cleanup and whole-runtime stdio/WASM crash recovery are implemented. WASM traps stop and discard the actor before manager reconstruction; per-message deadlines and shutdown bounds are enforced. General configurable startup/request timeouts remain open. |
 
-Non-blank `initialize.instructions` are appended once to the lexicographically first discovered tool's description under an explicit untrusted-server-data, tool-usage-guidance-only label. This keeps server-level guidance on the existing model-facing tool-description paths without repeating it in every tool definition. Missing or blank instructions leave descriptions unchanged. The propagated text counts toward the discovery and worker-descriptor byte budgets, including on cached discovery and tools-list refreshes.
+Non-blank `initialize.instructions` are appended once per server under an explicit untrusted-server-data, tool-usage-guidance-only label. This keeps server-level guidance on the existing model-facing tool-description paths without repeating it in every tool definition. Missing or blank instructions leave descriptions unchanged. The propagated text counts toward the discovery and worker-descriptor byte budgets, including on cached discovery and tools-list refreshes.
+
+Discovery attaches the copy to the server's lexicographically first tool. Every model-facing tool set a context actually sends is then passed through `ToolRegistry::attach_server_instructions`, which moves the text to the lexicographically first tool of that server that survived the context's filters and skips a list that already carries it — so the model still sees exactly one copy when a filter drops the discovery carrier:
+
+- interactive chat turns, after skill attenuation (`ic/src/agent/dispatcher.rs`);
+- routines and other autonomous runs, after the `autonomous_allowed_tool_names` filter (`ic/src/agent/routine_engine.rs`) — the case a `--require-approval` pinned carrier creates;
+- embedded and container job workers (`ic/src/worker/job.rs`, `ic/src/worker/container.rs`);
+- the code-builder tool set is a fixed built-in list, so no MCP tool is exposed there.
+
+Engine V2 does not re-select tools per thread type: `registered_action_defs` publishes every registry tool as a `Stateful` action, so `LeasePlanner` grants MCP actions in foreground, research and mission threads alike and the discovery carrier survives in `available_actions`. A `--require-approval` pin there is an execution-time `LeaseDenied` in autonomous threads, not a list-time removal, so the instructions stay visible.
+
+External worker grants carry no MCP descriptions: `tool_allowlist` entries are filtered by the phase-1 proxy capability set (`PROXY_TOOL_ALLOWLIST` in `ic/src/orchestrator/external_worker.rs`), which contains only built-in `memory_*`, `knowledge_*` and `gitlab_tool` names, so no MCP tool is reachable through the proxied catalog. MCP tools a worker container discovers for itself go through its own registry, covered by the worker attach calls above.
 
 #### MCP-over-WASM servers
 

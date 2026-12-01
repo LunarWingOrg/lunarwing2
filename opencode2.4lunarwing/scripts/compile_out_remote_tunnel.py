@@ -10,7 +10,7 @@ style as prepare_reproducible_build.py, which fails the build on drift):
 - Tunnel present (v2.0.26+): packages/cli/src/services/remote-tunnel.ts is
   replaced with a stub that fails closed (run/ensure die; hostname reports
   no tunnel so pairing degrades gracefully). The stub mirrors the v2.0.26
-  export surface, re-verified against the real v2.4.2 tree
+  export surface, re-verified against the real v2.4.3 tree
   (importers still use exactly run/ensure/hostname); if importers start
   using anything beyond it, or the module
   moves/renames (references remain but the expected path is gone), the build
@@ -26,12 +26,12 @@ packages/*/package.json. The runtime-stage binary marker scan remains the
 backstop if upstream drifts past even this.
 
 Second job, same stage and same fail-closed style (WI#609, !2398 ABE-2;
-WI#947): the anchor for the wrapper's six-negative feature-flag pin. The pin
+WI#947): the anchor for the wrapper's eight-negative feature-flag pin. The pin
 is only as good as the pinned upstream source: an unknown OPENCODE_FLAGS entry
 is ignored without a word, and upstream ships a feature by deleting its flag.
 The build fails unless the parsed registry exactly equals REVIEWED_FLAGS, the
 registry, resolver facade and resolver implementation match their reviewed
-v2.4.2 digests, the removed aliases export/fallback stays absent, and the
+v2.4.3 digests, the removed aliases export/fallback stays absent, and the
 two-statement Console watch gate and wiring counts still hold. This remains a
 TEXT TRIPWIRE, necessary and not sufficient; the per-bump human re-read remains
 part of checklist item 7.
@@ -112,13 +112,15 @@ MCP_CLIENT = pathlib.Path("packages/core/src/mcp/client.ts")
 # watch surface, so the three files above must be where and what we expect.
 FLAG_SURFACE_MARKERS = ("OPENCODE_FLAGS", "console_watch")
 PINNED_OFF_FLAG = "console_watches"
-# The complete v2.4.2 registry, reviewed by hand at fc31a485. Keep identical
+# The complete v2.4.3 registry, reviewed by hand at 4e517ca4. Keep identical
 # to exposure_policy_assert.py; its suite and this suite both check the copy.
 # Removed flags (automations, mcp_events, video_generate) must not remain as
 # silent wrapper negatives. New instruction/machine/persistence flags are
 # pinned off; the rest keep their release-channel defaults.
 REVIEWED_FLAGS = (
     "artifacts",
+    "browser_stream_tunnel",
+    "codemode_agents",
     "compaction_jobs",
     "console_watches",
     "full_codemode",
@@ -144,9 +146,9 @@ REGISTRY_ALIAS_RE = re.compile(r"\bexport\s+const\s+aliases\b")
 # flag code (bump checklist item 7) remains the decision. Success means
 # "anchor text unchanged", nothing more.
 FLAG_FILE_DIGESTS = {
-    "packages/core/src/flag.ts": "d120f22d49a9625c080b9b0357b3cdcfe1ce72114a748ca7f050dd6f061aedf8",
+    "packages/core/src/flag.ts": "f1f55f452b3fd8975da765b05aa2ae253676d39c9dffeb84ef8b1465467540ed",
     "packages/core/src/flag/resolve.ts": "f1ac353f096591d6e23ea114dcb66e64a47f318198af589cecce9eec7cbe7c7e",
-    "packages/schema/src/config/flag.ts": "52197869419be0232ffbebeee604fab17f9652641fbb5bec1c33de38adac6d99",
+    "packages/schema/src/config/flag.ts": "9dccfb8c30c45eb4a0b7a56cee4b8271e60db3e99610e842d0a0bdd016d3cf62",
 }
 # The gate in the Console plugin: the first line computes `watching` from the
 # flag; the second line is its only use.
@@ -154,29 +156,26 @@ WATCH_GATE_LINES = (
     'const watching = allowed && next.remote?.watches === true && (yield* flags.enabled("console_watches"))',
     "yield* syncWatches(watching ? next.connection : undefined)",
 )
-# Counts of scanned files that name the watch wiring at v2.4.2: the Console
+# Counts of scanned files that name the watch wiring at v2.4.3: the Console
 # plugin, watches and artifacts files name `OpencodeWatches`. No scanned source
 # uses the literal `Flag.Overrides` access form; the facade re-export and the
 # resolver's "@opencode/Flag/Overrides" string are covered by their digests.
 WATCH_FILE_COUNTS = {"OpencodeWatches": 3, "Flag.Overrides": 0}
 
 MCP_CONNECT_BLOCK = '''\
-      const result = yield* McpClient.connect({
-        server: input.name,
-        config,
-        directory: input.directory,
-        authProvider,
-        elicitation: input.elicitation,
-        clientInfo: input.clientInfo,
-        roots: !input.shared,
-        events: true,
-        skills: input.skills,
-      }).pipe(
+      const opened = yield* McpClient.connect({
+              ...input.spec,
+              server: input.spec.name,
+              authProvider,
+              elicitation: input.elicitation,
+              roots: !input.shared,
+              events: true,
+            }).pipe(
 '''
 MCP_DISABLED_CONNECT_BLOCK = MCP_CONNECT_BLOCK.replace(
-    "        events: true,",
-    "        // LUNARWING WI#947: workers do not declare or subscribe to MCP events.\n"
-    "        events: false,",
+    "              events: true,",
+    "              // LUNARWING WI#947: workers do not declare or subscribe to MCP events.\n"
+    "              events: false,",
 )
 MCP_CLIENT_EVENT_ANCHORS = (
     "...(options.events ? { [EVENTS]: {} } : {})",
@@ -259,13 +258,13 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
         "ConfigFlag.aliases" in files[path].read_text(encoding="utf-8")
         for path in (FLAG_FACADE, FLAG_RESOLVER)
     ):
-        raise fail("v2.4.2 must not reintroduce the removed flag aliases export or resolver fallback")
+        raise fail("v2.4.3 must not reintroduce the removed flag aliases export or resolver fallback")
 
     for relative, expected in FLAG_FILE_DIGESTS.items():
         actual = hashlib.sha256((root / relative).read_bytes()).hexdigest()
         if actual != expected:
             raise fail(
-                f"{relative} differs from the reviewed v2.4.2 text — the wrapper's "
+                f"{relative} differs from the reviewed v2.4.3 text — the wrapper's "
                 "OPENCODE_FLAGS pin is unverified for this source; re-read the flag code and "
                 f"update this anchor in the same commit (checklist item 7). "
                 f"{_registry_diagnosis(files[FLAG_REGISTRY])}"
@@ -277,7 +276,7 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
     registry = tuple(sorted(REGISTRY_KEY_RE.findall(registry_block.group(1))))
     if registry != REVIEWED_FLAGS:
         raise fail(
-            f"parsed v2.4.2 registry {list(registry)} differs from REVIEWED_FLAGS "
+            f"parsed v2.4.3 registry {list(registry)} differs from REVIEWED_FLAGS "
             f"{list(REVIEWED_FLAGS)} — update both policy checkers only after review"
         )
     plugin_lines = [
@@ -312,11 +311,11 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
             + " — a new watches starter or overrides provider defeats the wrapper's pin (WI#609)"
         )
 
-    print("compile_out_remote_tunnel: v2.4.2 flag registry and pin anchors match")
+    print("compile_out_remote_tunnel: v2.4.3 flag registry and pin anchors match")
 
 
 def compile_out_mcp_events(root: pathlib.Path, sources: dict[pathlib.Path, str]) -> None:
-    """Disable the unconditional v2.4.2 MCP event extension, fail closed."""
+    """Disable the unconditional v2.4.3 MCP event extension, fail closed."""
     connection = root / MCP_CONNECTION
     client = root / MCP_CLIENT
     markers = ("McpEventTools", "events/stream", "McpClient.connect(")
@@ -333,7 +332,7 @@ def compile_out_mcp_events(root: pathlib.Path, sources: dict[pathlib.Path, str])
     event_enabled_calls = sum(text.count("events: true,") for text in sources.values())
     if event_enabled_calls != 1 or connection_text.count(MCP_CONNECT_BLOCK) != 1:
         raise fail(
-            f"{MCP_CONNECTION} no longer has the sole reviewed v2.4.2 event-enabled connect "
+            f"{MCP_CONNECTION} no longer has the sole reviewed v2.4.3 event-enabled connect "
             f"block (events=true calls: {event_enabled_calls}) — refusing to leave negotiation on"
         )
     drifted = [anchor for anchor in MCP_CLIENT_EVENT_ANCHORS if client_text.count(anchor) != 1]

@@ -1,5 +1,7 @@
 # Tenant Configuration Guide
 
+### TODO: unify some of the other guides in docs/guides and docs/ops and create a unified tenant configuration guide
+
 This guide covers how to customize a LunarWing multi-tenant instance after it has been created by `lunarwing-mt-admin.sh`. It is written for both operators (who manage the host) and tenant users (who want to adjust their own settings).
 
 ## File Layout
