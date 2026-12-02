@@ -500,6 +500,9 @@ darkirc_health_strict() {
   secret="$(read_tenant_env_value \
     "$name" "$env_path" DARKIRC_ADAPTER_SECRET 2>/dev/null)" || return 1
   [[ -n "$secret" ]] || return 1
+  # WI#1014: --header @- parses stdin by line, so a CR/LF in the tenant-owned
+  # token would add a header line to root's request. Refuse it.
+  header_value_is_single_line "Authorization: Bearer ${secret}" || return 1
   require_cmd curl
   require_cmd jq
 
@@ -1012,14 +1015,15 @@ _ssh_ready_summary() {
 
 # Poll the authenticated tenant gateway until reachable (up to ~30s).
 _wait_tenant_gateway() {
-  local name="$1" env_path gateway_port gateway_token auth_header i=0
+  local name="$1" env_path gateway_port gateway_token auth_header auth_config i=0
   env_path="$(tenant_env_dir "$name")/lunarwing.env"
   gateway_port="$(ports_get "$name" gateway)"
   gateway_token="$(read_tenant_env_value "$name" "$env_path" GATEWAY_AUTH_TOKEN)" || return 1
   [[ -n "$gateway_token" ]] || return 1
   auth_header="Authorization: Bearer ${gateway_token}"
+  auth_config="$(curl_config_escape "$auth_header")" || return 1
   while ! curl -sf --max-time 2 \
-    -K <(printf 'header = "%s"\n' "$auth_header") \
+    -K <(printf 'header = "%s"\n' "$auth_config") \
     "http://127.0.0.1:${gateway_port}/api/gateway/status" >/dev/null 2>&1; do
     i=$((i + 1))
     [[ $i -lt 15 ]] || return 1
@@ -1123,13 +1127,14 @@ _tenant_xmpp_listener_pids() {  # <bridge port>; prints a space-separated PID se
 }
 
 _tenant_xmpp_status() {  # <tenant>; authenticated status without exposing its token
-  local name="$1" port token env_path
+  local name="$1" port token env_path auth_config
   port="$(ports_get "$name" bridge)" || return 1
   env_path="$(tenant_env_dir "$name")/xmpp-bridge.env"
   token="$(read_tenant_env_value "$name" "$env_path" XMPP_BRIDGE_TOKEN)" || return 1
   [[ -n "$token" ]] || return 1
+  auth_config="$(curl_config_escape "Authorization: Bearer ${token}")" || return 1
   curl --disable --silent --show-error --fail --connect-timeout 2 --max-time 2 \
-    --noproxy '*' -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+    --noproxy '*' -K <(printf 'header = "%s"\n' "$auth_config") \
     "http://127.0.0.1:${port}/v1/status" 2>/dev/null
 }
 
@@ -2951,6 +2956,8 @@ _coord_doctor_bridge() {
   say ""
   if [[ -z "$bridge_token" || -z "$bridge_port" ]]; then
     _w "cannot query bridge status: missing bridge port or XMPP_BRIDGE_TOKEN"
+  elif ! header_value_is_single_line "Authorization: Bearer $bridge_token"; then
+    _w "cannot query bridge status: XMPP_BRIDGE_TOKEN is not a single header line"
   elif status="$(curl -sf --max-time 3 \
     -H "Authorization: Bearer $bridge_token" \
     "http://127.0.0.1:${bridge_port}/v1/status" 2>/dev/null)" && [[ -n "$status" ]]; then
@@ -3038,7 +3045,9 @@ coord_doctor() {
   admin_port="$(read_tenant_env_value "$name" "$daemon_env" COORD_ADMIN_PORT)" || admin_port=""
   admin_token="$(read_tenant_env_value "$name" "$daemon_env" COORD_ADMIN_TOKEN)" || admin_token=""
   say ""
-  if [[ -n "$admin_token" ]] && [[ -n "$admin_port" ]]; then
+  if [[ -n "$admin_token" ]] && ! header_value_is_single_line "Authorization: Bearer $admin_token"; then
+    say "  (skipping coord/knowledge: COORD_ADMIN_TOKEN is not a single header line)"
+  elif [[ -n "$admin_token" ]] && [[ -n "$admin_port" ]]; then
     local kstatus
     kstatus="$(curl -sf --max-time 3 \
       -H "Authorization: Bearer $admin_token" \
