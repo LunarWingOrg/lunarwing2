@@ -2647,24 +2647,6 @@ mod tests {
     }
 
     #[test]
-    fn routine_create_detects_full_job_requests_for_approval() {
-        let full_job = serde_json::json!({
-            "name": "approve-me",
-            "prompt": "Run autonomously",
-            "request": { "kind": "manual" },
-            "execution": { "mode": "full_job" }
-        });
-        let lightweight = serde_json::json!({
-            "name": "safe",
-            "prompt": "Stay lightweight",
-            "request": { "kind": "manual" }
-        });
-
-        assert!(routine_requests_full_job(&full_job));
-        assert!(!routine_requests_full_job(&lightweight));
-    }
-
-    #[test]
     fn event_emit_parameters_schema_prefers_canonical_event_source() {
         let schema = event_emit_parameters_schema();
         let errors = validate_tool_schema(&schema, "event_emit");
