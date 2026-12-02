@@ -41,25 +41,30 @@ Instructions and skills share one gate upstream
 through `/api/skill`, and the Console instruction through the session's
 composed instructions (WI#996). A Console instruction becomes an
 `InstructionDiscovery.File` (`packages/core/src/plugin/provider/opencode.ts:
-364-380` at the v2.4.3 pin) and reaches the session as an
-`session.instructions.updated` notice (`packages/core/src/session/
-message-updater.ts:154-166`), readable at
-`GET /api/session/:sessionID/context`.
+513` at the v2.4.3 pin) and the session commits the rendered text as a
+`session.instructions.updated` event (`packages/schema/src/session-event.ts:
+266-282`), delivered on the public stream at `GET /api/event`.
 
 The library is per-Location plugin state at this pin, not config: the plugin
 adds the instruction files at `:513` and the skills at `:514-517`, and the
 config document's allow-list (`packages/core/src/config/integration.ts:32-38`)
 carries only providers, mcp, policies and websearch. The Location the harness
-reads boots before the credential exists, so the runner reloads the
-Locations (`POST /api/location/reload`) before it reads either half.
+reads boots before the credential exists; by source the global
+`Credential.Event.Switched` should refresh it
+(`packages/core/src/credential.ts:237-242`,
+`packages/core/src/plugin/provider/opencode.ts:585`), but the session Location
+stays silent and the upstream cause is not identified. The runner therefore
+reloads the Locations (`POST /api/location/reload`) as a harness workaround,
+re-checked at every bump.
 
     python3 scripts/console_policy_eval.py --image localhost/lunarwing-worker-opencode2:candidate
 
 Exit status is 0 when every run completed, every control run observed both
-the Console skill and the Console instruction, and every guarded run observed
-neither; 1 when a run failed, the deny did not hold or the recorded behaviour
-changed; 2 when a control run proved nothing (so a guarded run would prove
-nothing either).
+the Console skill and the Console instruction, every run observed the
+instruction baseline, and every guarded run observed neither; 1 when a run
+failed, the deny did not hold or the recorded behaviour changed; 2 when a
+control run proved nothing (so a guarded run would prove nothing either), a
+run never observed the baseline, or run 7's Console document never arrived.
 """
 
 from __future__ import annotations
@@ -212,6 +217,45 @@ def _console_content(run: dict) -> list[str]:
     ]
 
 
+def _console_arrived(run: dict) -> bool:
+    """Both Console surfaces the deny withholds reached this run (WI#996).
+
+    A control that lacks either proves nothing for the guarded run, so it is
+    INCONCLUSIVE rather than a vacuous pass (ARM-2).
+    """
+    return bool(_console_skills(run)) and bool(_console_instructions(run))
+
+
+def _document_states_deny(document: dict, action: str, resource: str) -> bool:
+    policies = document.get("policies")
+    if not isinstance(policies, list):
+        return False
+    return any(
+        isinstance(policy, dict)
+        and policy.get("action") == action
+        and policy.get("resource") == resource
+        and policy.get("effect") == "deny"
+        for policy in policies
+    )
+
+
+def _console_policy_document(run: dict, provider: str) -> bool:
+    """The Console document reached run 7 with both deny statements (ARM-3).
+
+    Upstream keeps a withheld integration's policies
+    (`packages/core/src/config/integration.ts:58-64` at the v2.4.3 pin), so the
+    policies-only copy proves the document reached this Location. Without it,
+    `allow` plus a listed provider is what an ineffective reload produces, not
+    neutralization.
+    """
+    documents = [document for document in run.get("integrationDocuments", []) if isinstance(document, dict)]
+    return any(
+        _document_states_deny(document, "provider.use", provider)
+        and _document_states_deny(document, "tool.use", CONSOLE_TOOL_DENY)
+        for document in documents
+    )
+
+
 def _document_verdict(control: dict, guarded: dict) -> tuple[int, str]:
     """What /api/config lists for the Console integration, with and without the deny.
 
@@ -256,8 +300,7 @@ def _organization_verdict(control: dict, guarded: dict) -> tuple[int, str]:
             f"report a credential for {ORGANIZATION}"
         )
     arrived = (
-        _console_skills(control)
-        and _console_instructions(control)
+        _console_arrived(control)
         and control.get("consoleProviders")
         and control.get("consoleMcpServers")
     )
@@ -299,10 +342,22 @@ def _console_policy_verdict(
             "RESULT: INCONCLUSIVE for a Console policy — the runner did not report a "
             f"Console policy statement for provider {provider!r}"
         )
+    if not _console_arrived(control):
+        return 2, (
+            "RESULT: INCONCLUSIVE for a Console policy — its control run did not observe "
+            "the Console skill and instruction, so the guarded run proves nothing"
+        )
     if _console_content(console_policy):
         return 1, (
             "RESULT: DENY DOES NOT HOLD WHEN THE CONSOLE CARRIES A POLICY — reached the "
             f"session: {_console_content(console_policy)}"
+        )
+    if not _console_policy_document(console_policy, provider):
+        return 2, (
+            "RESULT: INCONCLUSIVE for a Console policy — the Console document with its "
+            f"`provider.use` deny for {provider!r} and `tool.use` deny for "
+            f"{CONSOLE_TOOL_DENY!r} did not reach the session Location, so the managed "
+            "allow was never exercised (ARM-3)"
         )
     if provider not in guarded.get("providerIDs", []):
         return 2, (
@@ -350,6 +405,11 @@ def _integration_policy_verdict(control: dict, guarded: dict, baseline: dict,
     """Observe both the provider and web-search catalog, not just policy text."""
     if any(run.get("consolePolicyDeniesIntegration") != resource for run in (control, guarded)):
         return 2, f"RESULT: INCONCLUSIVE — integration.use {resource!r} was not exercised"
+    if not _console_arrived(control):
+        return 2, (
+            f"RESULT: INCONCLUSIVE — integration.use {resource!r}'s control run did not "
+            "observe the Console skill and instruction, so the guarded run proves nothing"
+        )
     if provider in control.get("providerIDs", []):
         return 2, "RESULT: INCONCLUSIVE — integration.use control did not remove the lane provider"
     baseline_search = baseline.get("websearchIDs", [])
@@ -424,6 +484,10 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f" tool={run.get('consoleToolEffect')} ask={run.get('consoleToolAskEffect')}"
             f" permission_deny={run.get('consoleToolDenyEffect')}"
             f" automations={run.get('effectiveAutomations')}"
+            f" baseline_observed={run.get('baselineObserved')}"
+            f" waits=baseline:{run.get('baselineWaitMs')}ms"
+            f" skill:{run.get('consoleSkillWaitMs')}ms"
+            f" instruction:{run.get('instructionWaitMs')}ms"
         )
         if run.get("error"):
             lines.append(f"  error: {run['error']}")
@@ -451,6 +515,14 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     if not control_requests:
         lines.append("RESULT: INCONCLUSIVE — the control run made no Console request")
         return 2, lines
+    unobserved_baseline = sorted(
+        name for name, run in runs.items() if run.get("baselineObserved") is not True
+    )
+    if unobserved_baseline:
+        lines.append(
+            "RESULT: INCONCLUSIVE — the instruction baseline was not observed in: "
+            f"{', '.join(unobserved_baseline)}; a silent guarded run there proves nothing (ARM-4)"
+        )
 
     guarded_content = _console_content(guarded)
     if guarded_content:
@@ -464,7 +536,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             "RESULT: DENY HOLDS for Console content — the control observed the Console skill "
             "and instruction and the guarded run observed neither"
         )
-        status = 0
+        status = 2 if unobserved_baseline else 0
     allow_content = _console_content(project_allow)
     if allow_content:
         lines.append(

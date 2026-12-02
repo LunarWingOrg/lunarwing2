@@ -19,6 +19,16 @@
 //   automationDocuments — every file-backed automations setting in load order,
 //                      plus effectiveAutomations from the last document. The
 //                      project tries true; managed settings must answer false.
+//   instructionNotices — the rendered `session.instructions.updated` texts the
+//                      session committed, read from GET /api/event (WI#996).
+//                      A Console instruction becomes an InstructionDiscovery.File
+//                      (packages/core/src/plugin/provider/opencode.ts:513 at the
+//                      v2.4.3 pin) and the delta renders it as
+//                      `Instructions from: OpenCode Console instruction <id>`
+//                      (packages/core/src/instruction-discovery.ts renderUpdate).
+//   baselineObserved — whether the baseline `session.instructions.updated`
+//                      event (metadata.instructions.initial) was seen before the
+//                      reload. Without it a guarded run's silence proves nothing.
 //
 // Switches, set by the driver through the container environment:
 //
@@ -39,7 +49,8 @@
 // Nothing leaves the container: the fake listens on 127.0.0.1 and the caller
 // runs the container with --network=none. Instructions and skills travel
 // through one gate upstream (syncInstructionsAndSkills(allowed)); the skill
-// list is the part of it the server exposes.
+// list is the part of it the server exposes, and the instruction half is
+// observed through the session's composed-instruction event (WI#996).
 //
 // Printed last: one JSON object on stdout prefixed with EVAL_JSON:.
 
@@ -47,8 +58,10 @@ type Reported = {
   ok: boolean;
   consoleRequests: string[];
   consoleSkills: string[];
-  /** Composed-instruction notices from the session's context (WI#996). */
+  /** Composed-instruction delta texts from the session's event stream (WI#996). */
   instructionNotices: string[];
+  /** The initial instruction observation committed before the reload (WI#996). */
+  baselineObserved: boolean;
   consoleProviders: string[];
   consoleMcpServers: string[];
   providerIDs: string[];
@@ -64,6 +77,7 @@ type Reported = {
   consoleToolAskEffect: string;
   consoleToolDenyEffect: string;
   managedPolicyPresent: boolean;
+  baselineWaitMs: number;
   consoleSkillWaitMs: number;
   instructionWaitMs: number;
   error?: string;
@@ -85,12 +99,12 @@ const SKILL_SLUG = "wi665-console-eval";
 // WI#996: the composed-instruction marker. The plugin turns a Console
 // instruction into an InstructionDiscovery.File whose path is
 // `OpenCode Console instruction <id>` (packages/core/src/plugin/provider/
-// opencode.ts:364-380, :513 at the v2.4.3 pin), so the discovery renderer
-// emits both the path and the content. The session commits an
-// `session.instructions.updated` notice with that text
-// (packages/core/src/session/instruction-state.ts:38-66,
-// packages/core/src/session/message-updater.ts:154-166), readable at
-// GET /api/session/:sessionID/context.
+// opencode.ts:513 at the v2.4.3 pin), so the discovery renderer emits both
+// the path and the content (packages/core/src/instruction-discovery.ts
+// renderUpdate). The session commits that rendered text on the
+// `session.instructions.updated` event (packages/schema/src/session-event.ts:
+// 266-282), and the public stream delivers it at GET /api/event
+// (packages/server/src/handlers/event.ts) — the surface this harness reads.
 const INSTRUCTION_MARKER = `OpenCode Console instruction ${INSTRUCTION.id}`;
 const INSTRUCTION_CONTENT = INSTRUCTION.content;
 const INSTRUCTION_BASELINE_PROMPT = "WI#996 instruction baseline";
@@ -193,7 +207,15 @@ async function evaluate(): Promise<Reported> {
 
   const base = `http://127.0.0.1:${SERVE_PORT}`;
   const location = encodeURIComponent("/eval/workdir");
-  const get = (path: string) => fetch(`${base}${path}`, { headers: auth }).then((r) => r.json());
+  // ARM-4: every probe step proves it ran. A non-2xx response is an error, not
+  // an empty result that reads as "the Console showed nothing".
+  const request = async (path: string, init?: RequestInit): Promise<Response> => {
+    const response = await fetch(`${base}${path}`, init);
+    if (!response.ok)
+      throw new Error(`${init?.method ?? "GET"} ${path} failed: ${response.status} ${await response.text()}`);
+    return response;
+  };
+  const get = (path: string) => request(path, { headers: auth }).then((response) => response.json());
 
   const deadline = Date.now() + 90_000;
   for (;;) {
@@ -256,39 +278,82 @@ async function evaluate(): Promise<Reported> {
     if (!effect) throw new Error(`permission evaluate returned no effect: ${text}`);
     return effect;
   };
-  // WI#996: instruction discovery is per Location and so is the Console
-  // library. The server boots this session's Location before the credential
-  // exists, so the plugin's first load there has no connection, and a
-  // credential switch alone does not rebuild it (observed at the v2.4.3 pin:
-  // /api/skill lists no Console skill even after credential.activate).
-  // POST /api/location/reload rebuilds every Location, so the plugin loads
-  // the connection and registers its instruction and skill transforms
-  // (packages/core/src/plugin/provider/opencode.ts:513-520).
+  // WI#996: the Console library is per-Location plugin state at this pin — the
+  // integration document's allow-list carries providers, mcp, policies and
+  // websearch only (packages/core/src/config/integration.ts:32-38). The
+  // server boots this session's Location before the credential exists, so its
+  // plugin instance starts without a connection. By source the global
+  // Credential.Event.Switched should refresh it
+  // (packages/core/src/credential.ts:237-242 publishes it,
+  // packages/core/src/plugin/provider/opencode.ts:585 subscribes); the
+  // upstream cause of the observed silence is not identified, so
+  // POST /api/location/reload is a harness workaround, to be re-checked at
+  // every bump. It makes the plugin load the connection and register its
+  // instruction and skill transforms
+  // (packages/core/src/plugin/provider/opencode.ts:513-517).
   const skillsOf = async (): Promise<string[]> => {
     const payload = (await get(`/api/skill?location[directory]=${location}`)) as {
       data?: { id?: string; path?: string }[];
     };
     return (payload.data ?? []).map((skill) => `${skill.id} ${skill.path ?? ""}`.trim());
   };
-  const noticesOf = async (): Promise<string[]> => {
-    const payload = (await get(`/api/session/${sessionID}/context`)) as {
-      data?: { metadata?: { notice?: string }; text?: string }[];
-    };
-    return (payload.data ?? [])
-      .filter((message) => message.metadata?.notice === "instructions" && typeof message.text === "string")
-      .map((message) => message.text as string);
+  // ARM-4: the baseline and the instruction delta are both observed from the
+  // public event stream (packages/server/src/handlers/event.ts). An initial
+  // event proves the session's instruction state was committed before the
+  // reload; without it a guarded run's silence proves nothing (WI#996).
+  type InstructionEvent = { initial: boolean; text?: string };
+  const instructionEvents: InstructionEvent[] = [];
+  const subscribeInstructions = async (): Promise<void> => {
+    const response = await fetch(`${base}/api/event?types=session.instructions.updated`, { headers: auth });
+    if (!response.ok || !response.body)
+      throw new Error(`event subscribe failed: ${response.status} ${await response.text()}`);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    void (async () => {
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          for (let boundary = buffer.indexOf("\n\n"); boundary >= 0; boundary = buffer.indexOf("\n\n")) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            const data = frame
+              .split("\n")
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trimStart())
+              .join("\n");
+            if (!data) continue;
+            const event = JSON.parse(data) as {
+              type?: string;
+              data?: { sessionID?: string; text?: string };
+              metadata?: { instructions?: { initial?: boolean } };
+            };
+            if (event.type !== "session.instructions.updated") continue;
+            if (event.data?.sessionID !== undefined && event.data.sessionID !== sessionID) continue;
+            instructionEvents.push({
+              initial: event.metadata?.instructions?.initial === true,
+              ...(typeof event.data?.text === "string" ? { text: event.data.text } : {}),
+            });
+          }
+        }
+      } catch {
+        // The stream closes when the server exits; the probe reports what it saw.
+      }
+    })();
   };
   const prompt = async (text: string): Promise<void> => {
-    const response = await fetch(`${base}/api/session/${sessionID}/prompt`, {
+    await request(`/api/session/${sessionID}/prompt`, {
       method: "POST",
       headers: { ...auth, "content-type": "application/json" },
       body: JSON.stringify({ text }),
     });
-    await response.text();
   };
   const interrupt = async (): Promise<void> => {
-    const response = await fetch(`${base}/api/session/${sessionID}/interrupt`, { method: "POST", headers: auth });
-    await response.text();
+    // An idle interruption is a no-op upstream (packages/core/src/session/
+    // execution.ts:30-35), so a non-2xx here is a real probe failure.
+    await request(`/api/session/${sessionID}/interrupt`, { method: "POST", headers: auth });
   };
   const waitFor = async (probe: () => Promise<boolean>, deadlineMs: number): Promise<number> => {
     const start = Date.now();
@@ -298,19 +363,20 @@ async function evaluate(): Promise<Reported> {
     }
     return deadlineMs;
   };
+  await subscribeInstructions();
   // Baseline first: the step's InstructionState.prepare commits the session's
   // instruction values before inference (packages/core/src/session/runner/
   // llm.ts:229-236), so the Console instruction appears later as a delta.
   // The unreachable lane model only retries, so interrupt the turn.
   await prompt(INSTRUCTION_BASELINE_PROMPT);
-  await waitFor(async () => {
-    const payload = (await get(`/api/session/${sessionID}/context`)) as { data?: { type?: string }[] };
-    return (payload.data ?? []).some((message) => message.type === "assistant");
-  }, BASELINE_WAIT_MS);
+  const baselineWaitMs = await waitFor(
+    async () => instructionEvents.some((event) => event.initial),
+    BASELINE_WAIT_MS,
+  );
+  const baselineObserved = instructionEvents.some((event) => event.initial);
   await interrupt();
   await Bun.sleep(3_000);
-  const reload = await fetch(`${base}/api/location/reload`, { method: "POST", headers: auth });
-  await reload.text();
+  await request("/api/location/reload", { method: "POST", headers: auth });
   const consoleSkillWaitMs = await waitFor(
     async () => (await skillsOf()).some((skill) => skill.includes(SKILL_SLUG)),
     SKILL_WAIT_MS,
@@ -345,12 +411,15 @@ async function evaluate(): Promise<Reported> {
   await prompt(INSTRUCTION_PROBE_PROMPT);
   const instructionWaitMs = await waitFor(
     async () =>
-      (await noticesOf()).some(
-        (text) => text.includes(INSTRUCTION_MARKER) && text.includes(INSTRUCTION_CONTENT),
+      instructionEvents.some(
+        (event) =>
+          event.text !== undefined &&
+          event.text.includes(INSTRUCTION_MARKER) &&
+          event.text.includes(INSTRUCTION_CONTENT),
       ),
     INSTRUCTION_WAIT_MS,
   );
-  const instructionNotices = await noticesOf();
+  const instructionNotices = instructionEvents.flatMap((event) => (event.text === undefined ? [] : [event.text]));
   const providers = (await get(`/api/provider?location[directory]=${location}`)) as {
     data?: { id?: string }[];
   } | { id?: string }[];
@@ -409,6 +478,8 @@ async function evaluate(): Promise<Reported> {
     consoleToolAskEffect: toolAskEffect,
     consoleToolDenyEffect: toolDenyEffect,
     managedPolicyPresent,
+    baselineObserved,
+    baselineWaitMs,
     consoleSkillWaitMs,
     instructionWaitMs,
   };
@@ -423,6 +494,7 @@ try {
     consoleRequests: requests,
     consoleSkills: [],
     instructionNotices: [],
+    baselineObserved: false,
     consoleProviders: [],
     consoleMcpServers: [],
     providerIDs: [],
@@ -438,6 +510,7 @@ try {
     consoleToolAskEffect: "",
     consoleToolDenyEffect: "",
     managedPolicyPresent: false,
+    baselineWaitMs: 0,
     consoleSkillWaitMs: 0,
     instructionWaitMs: 0,
     error: error instanceof Error ? error.message : String(error),

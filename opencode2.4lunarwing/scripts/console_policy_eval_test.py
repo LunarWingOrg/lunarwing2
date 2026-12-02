@@ -28,6 +28,7 @@ class IntegrationPolicyVerdictTests(unittest.TestCase):
         self.baseline = {"providerIDs": ["tensorzero"], "websearchIDs": ["exa"]}
         self.control = {
             "consolePolicyDeniesIntegration": "*", "providerIDs": [], "websearchIDs": [],
+            "consoleSkills": [CONSOLE_SKILL], "instructionNotices": [CONSOLE_INSTRUCTION_NOTICE],
         }
         self.guarded = {**self.baseline, "consolePolicyDeniesIntegration": "*"}
 
@@ -72,15 +73,37 @@ class IntegrationPolicyVerdictTests(unittest.TestCase):
         self.baseline["websearchIDs"] = []
         self.assertEqual(self.verdict(), 2)
 
+    def test_control_without_instruction_is_inconclusive(self):
+        self.control["instructionNotices"] = []
+        self.assertEqual(self.verdict(), 2)
+
+    def test_control_without_skill_is_inconclusive(self):
+        self.control["consoleSkills"] = []
+        self.assertEqual(self.verdict(), 2)
+
+
+def _console_deny_document() -> list[dict]:
+    """Run 7's Console document, withheld to its policies (ARM-3)."""
+    return [{
+        "policies": [
+            {"action": "provider.use", "resource": PROVIDER, "effect": "deny"},
+            {"action": "tool.use", "resource": "shell:wi745-console-policy *", "effect": "deny"},
+        ],
+    }]
+
 
 class ToolPermissionVerdictTests(unittest.TestCase):
     def setUp(self):
-        self.control = {"consoleToolEffect": "deny", "providerIDs": []}
+        self.control = {
+            "consoleToolEffect": "deny", "providerIDs": [],
+            "consoleSkills": [CONSOLE_SKILL], "instructionNotices": [CONSOLE_INSTRUCTION_NOTICE],
+        }
         self.baseline = {"providerIDs": ["tensorzero"]}
         self.guarded = {
             "consolePolicyDeniesProvider": "tensorzero", "providerIDs": ["tensorzero"],
             "consoleToolEffect": "allow", "consoleToolAskEffect": "ask",
             "consoleToolDenyEffect": "deny",
+            "integrationDocuments": _console_deny_document(),
         }
 
     def verdict(self):
@@ -96,6 +119,22 @@ class ToolPermissionVerdictTests(unittest.TestCase):
     def test_lifting_ask_fails(self):
         self.guarded["consoleToolAskEffect"] = "allow"
         self.assertEqual(self.verdict(), 1)
+
+    def test_console_document_missing_from_guarded_run_is_inconclusive(self):
+        # Without the policies-only copy, a listed provider and `allow` are what
+        # an ineffective reload produces, not neutralization (ARM-3).
+        self.guarded["integrationDocuments"] = []
+        self.assertEqual(self.verdict(), 2)
+
+    def test_console_document_without_tool_deny_is_inconclusive(self):
+        self.guarded["integrationDocuments"] = [{
+            "policies": [{"action": "provider.use", "resource": PROVIDER, "effect": "deny"}],
+        }]
+        self.assertEqual(self.verdict(), 2)
+
+    def test_control_without_instruction_is_inconclusive(self):
+        self.control["instructionNotices"] = []
+        self.assertEqual(self.verdict(), 2)
 
 
 class AutomationVerdictTests(unittest.TestCase):
@@ -155,6 +194,7 @@ def _complete_runs() -> dict[str, dict]:
             "consoleRequests": ["GET /api/v2/config"],
             "consoleSkills": [],
             "instructionNotices": [],
+            "baselineObserved": True,
             "consoleProviders": [],
             "consoleMcpServers": [],
             "providerIDs": [PROVIDER],
@@ -190,19 +230,30 @@ def _complete_runs() -> dict[str, dict]:
             consoleMcpServers=["wi665-console-mcp"],
         ),
         "organization_guarded": guarded(credentialOrganization=ORGANIZATION),
-        "console_policy_control": guarded(consoleToolEffect="deny", providerIDs=[]),
+        "console_policy_control": guarded(
+            managedPolicyPresent=False,
+            consoleToolEffect="deny",
+            providerIDs=[],
+            consoleSkills=[CONSOLE_SKILL],
+            instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
+        ),
         "console_policy": guarded(
             consolePolicyDeniesProvider=PROVIDER,
             consoleToolEffect="allow",
             consoleToolAskEffect="ask",
             consoleToolDenyEffect="deny",
+            integrationDocuments=_console_deny_document(),
         ),
         "integration_all_control": guarded(
+            managedPolicyPresent=False,
             consolePolicyDeniesIntegration="*", providerIDs=[], websearchIDs=[],
+            consoleSkills=[CONSOLE_SKILL], instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
         ),
         "integration_all": guarded(consolePolicyDeniesIntegration="*"),
         "integration_provider_control": guarded(
+            managedPolicyPresent=False,
             consolePolicyDeniesIntegration=f"{PROVIDER}*", providerIDs=[], websearchIDs=[],
+            consoleSkills=[CONSOLE_SKILL], instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
         ),
         "integration_provider": guarded(consolePolicyDeniesIntegration=f"{PROVIDER}*"),
     }
@@ -247,6 +298,40 @@ class VerdictTests(unittest.TestCase):
         runs = _complete_runs()
         runs["control"]["consoleSkills"] = []
         self.assertEqual(_verdict(runs, PROVIDER)[0], 2)
+
+    def test_organization_control_without_instruction_is_inconclusive(self):
+        runs = _complete_runs()
+        runs["organization_control"]["instructionNotices"] = []
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 2)
+
+    def test_policy_control_without_instruction_is_inconclusive(self):
+        for name in ("console_policy_control", "integration_all_control", "integration_provider_control"):
+            with self.subTest(run=name):
+                runs = _complete_runs()
+                runs[name]["instructionNotices"] = []
+                self.assertEqual(_verdict(runs, PROVIDER)[0], 2)
+
+    def test_unrelated_instruction_notice_does_not_hide_a_leak(self):
+        # ARM-5: counting only when every notice matches would fail open.
+        runs = _complete_runs()
+        runs["guarded"]["instructionNotices"] = ["Unrelated instructions.", CONSOLE_INSTRUCTION_NOTICE]
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 1)
+
+    def test_console_policy_run_without_document_is_inconclusive(self):
+        runs = _complete_runs()
+        runs["console_policy"]["integrationDocuments"] = []
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 2)
+
+    def test_missing_baseline_is_inconclusive(self):
+        runs = _complete_runs()
+        runs["guarded"]["baselineObserved"] = False
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 2)
+
+    def test_missing_baseline_does_not_hide_a_leak(self):
+        runs = _complete_runs()
+        runs["project_allow"]["baselineObserved"] = False
+        runs["guarded"]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 1)
 
 
 if __name__ == "__main__":
