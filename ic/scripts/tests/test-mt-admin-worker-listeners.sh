@@ -469,7 +469,8 @@ else
 fi
 
 # ... while the same stopped lane on systemd (no desired-state concept) stays
-# an unconfirmed finding.
+# an unconfirmed finding. INIT_SYSTEM is read by the sourced worker_listeners.
+# shellcheck disable=SC2034
 INIT_SYSTEM=systemd
 run_audit
 expect_finding "a stopped lane is still unconfirmed on systemd (WI#994 ASM-3)" \

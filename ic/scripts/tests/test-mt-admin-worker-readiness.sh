@@ -457,6 +457,13 @@ LUNARWING_MT_WORKER_READY_WAIT_SECS=3
 # budget it has left. A bridge up longer than the budget is reported on the
 # first probe instead of holding the lifecycle lock (and every harness with a
 # stubbed dead port) for the full window.
+# WI#994 review AST-2: a single probe costs a few seconds here (each dial
+# holds for WORKER_PORT_HOLD_SECS; about 4 s for these cases on an idle
+# host), while waiting out a budget costs 30 s or more. A 5 s bound on
+# whole-second timing failed on a loaded runner (master 9166, "waited 5s"),
+# so the single-probe cases share one bound that still separates the two.
+SINGLE_PROBE_MAX_SECS=15
+
 gated_lane_age() {  # <dead lane> <age seconds> <wait> -> elapsed seconds
   local dead="$1" age="$2" wait="$3" start elapsed
   LANE_STATE=([pebble]=true [opencode]="" [opencode2]="" [lunardepth]="" [kimi]=true)
@@ -473,7 +480,7 @@ gated_lane_age() {  # <dead lane> <age seconds> <wait> -> elapsed seconds
 }
 
 elapsed="$(gated_lane_age kimi 3600 120)"
-if (( elapsed < 5 )); then
+if (( elapsed < SINGLE_PROBE_MAX_SECS )); then
   pass "a bridge older than its start budget is reported on the first probe"
 else
   fail "a bridge older than its start budget is reported on the first probe (waited ${elapsed}s)"
@@ -489,7 +496,7 @@ fi
 # An unreadable start time (docker's inspect template has no
 # .State.StartedAt.Unix) degrades to one probe, never the full window.
 elapsed="$(gated_lane_age kimi "" 120)"
-if (( elapsed < 5 )); then
+if (( elapsed < SINGLE_PROBE_MAX_SECS )); then
   pass "an undateable bridge degrades to a single probe"
 else
   fail "an undateable bridge degrades to a single probe (waited ${elapsed}s)"
@@ -506,7 +513,7 @@ LUNARWING_MT_WORKER_READY_WAIT_SECS=30
 start="$(date +%s)"
 check_tenant_worker_readiness alice >/dev/null 2>&1 || true
 elapsed=$(( $(date +%s) - start ))
-if (( elapsed < 5 )); then
+if (( elapsed < SINGLE_PROBE_MAX_SECS )); then
   pass "a lane without a WSS slot never waits out the start budget"
 else
   fail "a lane without a WSS slot never waits out the start budget (waited ${elapsed}s)"
