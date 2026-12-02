@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use lru::LruCache;
 use secrecy::ExposeSecret;
@@ -27,6 +28,7 @@ use tokio::sync::{RwLock, mpsc};
 use uuid::Uuid;
 use xmpp_parsers::caps::{self, Caps};
 use xmpp_parsers::data_forms::{DataForm, DataFormType, Field, FieldType};
+use xmpp_parsers::delay::Delay;
 use xmpp_parsers::disco::{
     DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult, Identity,
 };
@@ -575,12 +577,13 @@ fn default_muc_nick(bound_jid: &xmpp_parsers::jid::Jid) -> String {
 fn build_muc_join_presence(
     room_jid: &str,
     nick: &str,
+    history_max_stanzas: u32,
 ) -> Result<Presence, xmpp_parsers::jid::Error> {
     let room: xmpp_parsers::jid::BareJid = room_jid.parse()?;
     let occupant = room.with_resource_str(nick)?;
     Ok(Presence::available()
         .with_to(occupant)
-        .with_payload(Muc::new().with_history(History::new().with_maxstanzas(0))))
+        .with_payload(Muc::new().with_history(History::new().with_maxstanzas(history_max_stanzas))))
 }
 
 fn build_muc_affiliation_query(affiliation: &str) -> Result<Element, ChannelError> {
@@ -819,7 +822,7 @@ async fn join_configured_rooms(
             continue;
         }
 
-        match build_muc_join_presence(room, &nick) {
+        match build_muc_join_presence(room, &nick, config.muc_history_max_stanzas) {
             Ok(presence) => {
                 if let Err(err) = client
                     .send_stanza(tokio_xmpp::Stanza::Presence(presence))
@@ -1740,6 +1743,20 @@ async fn process_stanza(
     Ok(())
 }
 
+fn delayed_message_age_secs(
+    msg: &xmpp_parsers::message::Message,
+    now: DateTime<Utc>,
+) -> Option<u64> {
+    msg.payloads
+        .iter()
+        .filter_map(|payload| Delay::try_from(payload.clone()).ok())
+        .map(|delay| {
+            let stamp = delay.stamp.0.with_timezone(&Utc);
+            u64::try_from(now.signed_duration_since(stamp).num_seconds()).unwrap_or(0)
+        })
+        .max()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_message_stanza(
     msg: xmpp_parsers::message::Message,
@@ -1762,6 +1779,17 @@ async fn handle_message_stanza(
         Some(jid) => jid.to_string(),
         None => return Ok(()),
     };
+    if let Some(age_secs) = delayed_message_age_secs(&msg, Utc::now()).filter(|age| {
+        config.max_delayed_message_age_secs > 0 && *age > config.max_delayed_message_age_secs
+    }) {
+        tracing::warn!(
+            from = %from_jid,
+            age_secs,
+            max_delayed_message_age_secs = config.max_delayed_message_age_secs,
+            "Dropping old XMPP delayed-delivery message instead of emitting it as new"
+        );
+        return Ok(());
+    }
     let sender_bare = bare_jid(&from_jid).to_string();
 
     match msg_type {
@@ -4080,7 +4108,7 @@ mod tests {
 
     #[test]
     fn muc_join_presence_targets_room_nick_and_requests_no_history() {
-        let presence = build_muc_join_presence("room@conference.example.com", "lunarwing")
+        let presence = build_muc_join_presence("room@conference.example.com", "lunarwing", 0)
             .expect("valid room join presence");
 
         assert_eq!(presence.type_, PresenceType::None);
@@ -4099,6 +4127,21 @@ mod tests {
         .expect("payload parses as muc");
         assert_eq!(muc.password, None);
         assert_eq!(muc.history.and_then(|h| h.maxstanzas), Some(0));
+    }
+
+    #[test]
+    fn muc_join_presence_honors_configured_history_bound() {
+        let presence = build_muc_join_presence("room@conference.example.com", "lunarwing", 3)
+            .expect("valid room join presence");
+        let muc = Muc::try_from(
+            presence
+                .payloads
+                .first()
+                .cloned()
+                .expect("muc payload present"),
+        )
+        .expect("payload parses as muc");
+        assert_eq!(muc.history.and_then(|history| history.maxstanzas), Some(3));
     }
 
     #[test]
@@ -4718,6 +4761,8 @@ mod tests {
             omemo_store_dir,
             allow_plaintext_fallback: true,
             max_messages_per_hour: 0,
+            max_delayed_message_age_secs: 3600,
+            muc_history_max_stanzas: 0,
         }
     }
 
@@ -5518,6 +5563,53 @@ mod tests {
                 .get("room@conference.example.com")
                 .and_then(|state| state.self_nick.as_deref()),
             Some("ruffles")
+        );
+    }
+
+    #[tokio::test]
+    async fn old_delayed_delivery_is_not_emitted_as_a_new_message() {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        let mut config = test_config();
+        config.max_delayed_message_age_secs = 60;
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+        let mut msg = xmpp_parsers::message::Message::chat(
+            "bot@example.com".parse::<Jid>().expect("valid bot jid"),
+        )
+        .with_body(Lang::from(""), "replayed instruction".to_string());
+        msg.from = Some(
+            "alice@example.com/laptop"
+                .parse::<Jid>()
+                .expect("valid sender"),
+        );
+        msg.payloads.push(
+            "<delay xmlns='urn:xmpp:delay' stamp='2002-09-10T23:08:25Z'/>"
+                .parse::<Element>()
+                .expect("valid delay payload"),
+        );
+
+        handle_message_stanza(
+            msg,
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("delayed message handled");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "old delayed message must be dropped"
         );
     }
 

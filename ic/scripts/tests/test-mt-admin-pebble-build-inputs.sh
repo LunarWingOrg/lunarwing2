@@ -4,6 +4,8 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MT_ADMIN="$SCRIPT_DIR/../lunarwing-mt-admin.sh"
+# shellcheck source=tests/lib/harness-state.sh
+source "$SCRIPT_DIR/lib/harness-state.sh"
 # shellcheck source=../lunarwing-mt-admin.sh
 source "$MT_ADMIN"
 ensure_container_runtime() { :; }
@@ -142,6 +144,7 @@ smoke_should_fail=false
 # WI#539: tenant revisions select the image, but only operator-archived bytes build.
 fixture_dir="$(mktemp -d)"
 trap 'rm -rf "$fixture_dir"' EXIT
+harness_isolate_mt_state "$fixture_dir"
 git_fixture() { git -C "$1" -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "${@:2}"; }
 reviewed_root="$LUNARWING_ROOT"
 make_worker_checkout() {
@@ -221,6 +224,11 @@ sudo() { [[ "${1:-}" == "-u" ]] || return 64; shift 2; "$@"; }
 build_tenant fixture false true
 [[ "$effective_revision" == "$base_head" ]] \
   || fail 'build-tenant rejected an older ancestor with a detached operator checkout'
+# WI#970 (MR !2941 review ARZ-6): the real build_tenant records the bridge
+# build identity. CI runs this harness as root, so the record must land in the
+# fixture and never in production host state.
+[[ -f "$fixture_dir/xmpp-bridge-builds/fixture-xmpp-bridge-build" ]] \
+  || fail 'build-tenant did not record the bridge build identity inside the fixture'
 build_all false true
 [[ "$effective_revision" == "$base_head" ]] \
   || fail 'build-all rejected an older ancestor with a detached operator checkout'
