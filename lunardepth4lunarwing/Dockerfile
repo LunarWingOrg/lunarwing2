@@ -1,5 +1,5 @@
 ARG LUNARDEPTH_REPOSITORY=https://git.lunarwing.org/lunarwing/lunardepth.git
-ARG LUNARDEPTH_REF=ca905dfe5e998ebcac29f5c57b5ea04108498468
+ARG LUNARDEPTH_REF=30dd277ec10e23ef628b43742e9607f3b44989d5
 ARG LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca
 ARG LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b
 ARG LUNARDEPTH_PROFILE_SCHEMA_VERSION=1
@@ -200,6 +200,17 @@ RUN set -eu; \
     install -d -o root -g root -m 0555 /run/lunardepth-launch /run/lunardepth-config /home/lunardepth-home; \
     install -d -o lunardepth -g lunardepth -m 0700 /home/lunardepth/.dsh /run/lunardepth-state /workspace; \
     test -z "$(find -L /app /opt/lunardepth /opt/lunardepth-templates \( ! -uid 0 -o -perm /6222 \) -print)"
+
+# The runtime roles run built artifacts from /opt/lunardepth; nothing here
+# invokes a package manager. node:22.23.4 bundles npm 10.9.9, whose
+# node_modules/cross-spawn is 7.0.6 (CVE-2026-137199), so npm is removed
+# instead of upgraded. corepack ships no cross-spawn and stays.
+RUN set -eu; \
+    rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx; \
+    test ! -e /usr/local/lib/node_modules/npm; \
+    test ! -e /usr/local/bin/npm; \
+    test ! -e /usr/local/bin/npx; \
+    python3 /app/scripts/assert_cross_spawn_fixed.py /opt/lunardepth /app /usr/local/lib/node_modules
 
 ENV LUNARDEPTH_IMAGE_REVISION="${LUNARDEPTH_REF}" \
     LUNARDEPTH_IMAGE_VERSION="0.2.1-alpha.1" \
