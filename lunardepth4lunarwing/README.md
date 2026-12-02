@@ -2,7 +2,7 @@
 
 `lunardepth4lunarwing` runs the LunarDepth fork of DeepSeek Harness as an opt-in LunarWing external worker. The daemon uses `create_job(mode: "lunardepth")`; no daemon-specific Rust backend is added.
 
-The lane pins `https://git.lunarwing.org/lunarwing/lunardepth.git` at `dee5896abe98f290c7ef5ba597c43a23675ceebd` (source package `0.2.1-alpha.1`). The compatibility and TensorMoon routing ancestry gates are `17aef23e05cc074c8621d38d159d77d25cb348ca` and `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`. Branches, short SHAs, moving tags, and alternate repositories are not accepted build inputs.
+The lane pins `https://git.lunarwing.org/lunarwing/lunardepth.git` at `30dd277ec10e23ef628b43742e9607f3b44989d5` (source package `0.2.1-alpha.1`). The compatibility and TensorMoon routing ancestry gates are `17aef23e05cc074c8621d38d159d77d25cb348ca` and `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`. Branches, short SHAs, moving tags, and alternate repositories are not accepted build inputs.
 
 ## Dispatch and identities
 

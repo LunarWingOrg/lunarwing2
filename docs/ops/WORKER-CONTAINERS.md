@@ -1812,7 +1812,7 @@ the pin, the file and `OPENCODE_MODELS_DEV_BUILD_STEPS` unchanged.
 
 ### Provenance and image contents
 
-The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `dee5896abe98f290c7ef5ba597c43a23675ceebd` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
+The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `30dd277ec10e23ef628b43742e9607f3b44989d5` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
 
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
@@ -1919,7 +1919,7 @@ Local verification produced rootless candidate `sha256:5555282843d259037f5fee643
 
 These are source-review and local rootless results, not claims of protected publication or live gateway inference. The protected candidate/rebuild digest match, protected out-of-band exposure verification, CRITICAL scan, and disposable-tenant TensorZero smoke remain required on the exact head.
 
-### WI#1008 bump to dee5896ab (cross-spawn 7.1.2; npm removed from the runtime stage)
+### WI#1008 bump to 30dd277ec (cross-spawn 7.1.2; npm removed from the runtime stage)
 
 `worker-lunardepth-scan` failed its Trivy CRITICAL gate on CVE-2026-137199
 (`cross-spawn` 7.0.6, command injection on Windows when spawning batch files),
@@ -1932,7 +1932,8 @@ and the advisory was new, not the package. The image carried two copies:
 
 The floor is **7.1.1** (6.0.8 on the 6.x line): 7.1.0 fixes the CVE, but
 GHSA-w3gc-668g-rf8f bypasses that fix. The new pin is
-`dee5896abe98f290c7ef5ba597c43a23675ceebd` — upstream `master` plus the
+`30dd277ec10e23ef628b43742e9607f3b44989d5` — the merge commit of
+lunardepth!51 on upstream `master`, carrying the
 `cross-spawn: 7.1.2` override and its `minimumReleaseAgeExclude` entry, with a
 regenerated lockfile (one package, seven dependent edges; nothing else moved).
 Both required ancestry markers are ancestors of the new pin, the wi902 test
