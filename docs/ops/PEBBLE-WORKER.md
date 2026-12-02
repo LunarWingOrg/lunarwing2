@@ -417,8 +417,10 @@ in the container` when the bridge is running but never bound it,
 `UNREACHABLE: published port <n> is bound to container loopback only` when it
 bound the wrong address, `MISMATCH` when the registry port is not in the
 container's published mappings, and `UNCONFIRMED` when a selected lane has no
-running bridge to inspect at all. All are read-only; none starts or restarts
-anything.
+running bridge to inspect at all (an OpenRC lane deliberately stopped with
+`stop-worker` is skipped, and a running bridge whose container publishes no
+ports at all reports `MISMATCH` for its registry WSS port). All are read-only;
+none starts or restarts anything.
 
 The start-time readiness pass polls the remaining part of each lane's 120s
 start budget (WI#994): a split lane that is still waiting for its

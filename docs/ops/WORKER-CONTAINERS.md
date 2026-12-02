@@ -1522,8 +1522,11 @@ Enforced controls (opencode2 lane unless noted):
     starts; set `0` for one immediate probe per checked lane). Only the
     remaining part of the budget is polled: a bridge that has already been up
     longer than 120s, or whose start time the runtime cannot report, is probed
-    once instead of holding the lifecycle lock for the full window. A lane with
-    no WSS slot is reported on the first pass. Exit 0 means the
+    once instead of holding the lifecycle lock for the full window. At start,
+    restart or a recreating upgrade the bridge is seconds old, so a dead lane
+    still waits out nearly the whole budget inside that lock; the single-probe
+    path applies to a later `worker-readiness` against an older bridge. A lane
+    with no WSS slot is reported on the first pass. Exit 0 means the
     checked ports answered, not that a job can connect.
 
     `mt-admin worker-failure-log <tenant> <lane> [lines]` prints the lane's
@@ -4212,13 +4215,16 @@ run at start/upgrade and as `worker-readiness`) polls the **remaining part of
 each lane's 120-second start budget** (WI#994): every enabled lane's published
 loopback port must accept and hold a connection. A bridge that has already
 been up longer than the budget — or whose start time the runtime cannot report
-— is probed once and reported, so a dead lane costs a single dial rather than
-two minutes inside the tenant lifecycle lock. A lane with no registry WSS slot
-is reported on the first pass (waiting cannot allocate one). An explicit
-`LUNARWING_MT_WORKER_READY_WAIT_SECS=0` restores the old single immediate
-probe, and an explicit value still caps the wait. A healthy lane answers on
-the first dial. To answer "is this the right port and does anything inside
-bind it" from the host, after that window:
+— is probed once and reported, so a later `worker-readiness` costs a dead lane
+a single dial. The pass that runs at start, restart or a recreating upgrade is
+different: the bridge is seconds old and gets nearly the whole budget, so a
+lane that never binds still holds the tenant lifecycle lock for up to 120 s —
+that window is exactly what keeps a slow split lane from being reported dead.
+A lane with no registry WSS slot is reported on the first pass (waiting cannot
+allocate one). An explicit `LUNARWING_MT_WORKER_READY_WAIT_SECS=0` restores the
+old single immediate probe, and an explicit value still caps the wait. A
+healthy lane answers on the first dial. To answer "is this the right port and
+does anything inside bind it" from the host, after that window:
 `worker-listeners <tenant>` (published mapping + in-netns binds, with
 `MISSING`/`UNREACHABLE`/`MISMATCH`/`UNCONFIRMED` findings) and `status
 <tenant>` (per-lane `listening` / `dead (...)` verdict).

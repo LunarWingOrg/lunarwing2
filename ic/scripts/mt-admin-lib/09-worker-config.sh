@@ -3741,7 +3741,13 @@ worker_listeners() {  # <tenant>
     if ! bindings="$(_ctr_inspect "$name" -f '{{json .HostConfig.PortBindings}}' "$container" 2>/dev/null)"; then
       say "  INSPECT FAILED: could not read PortBindings for $container"
       findings=$((findings + 1))
-    elif [[ -n "$bindings" && "$bindings" != "null" ]]; then
+    elif [[ -n "$bindings" && "$bindings" != "null" ]] \
+      || [[ "$bindings" == "null" && "$role" == "bridge" && -n "$wss_port" ]]; then
+      # WI#994 review ASM-2: a running bridge whose container publishes no
+      # ports reports `null` bindings. With a registry WSS port that is the
+      # same quiet state as `{}` — nothing forwards the port — so audit it
+      # rather than let the null guard skip it.
+      [[ "$bindings" != "null" ]] || bindings='{}'
       bad="$(printf '%s' "$bindings" | jq -r '
         to_entries[] | .key as $port | .value[] |
         (.HostIp // "") as $ip |
@@ -3799,7 +3805,8 @@ worker_listeners() {  # <tenant>
     # /proc/<pid>/net (see _worker_listeners_read). State 0A is TCP LISTEN;
     # 07 is UDP UNCONN (the "listening" state for UDP). v4 hex is
     # little-endian (0100007F is 127.0.0.1); v6 loopback is ...01000000,
-    # unspecified all zeros.
+    # unspecified all zeros, and a v4-mapped loopback is
+    # 0000000000000000FFFF00000100007F (::ffff:127.0.0.1).
     listeners="$(_worker_listeners_read "$name" "$pid")"
     if [[ -z "$listeners" ]]; then
       say "  WARNING: could not read /proc/$pid/net/{tcp,tcp6,udp,udp6} for $container"
@@ -3824,6 +3831,7 @@ worker_listeners() {  # <tenant>
           else host = (hex == "00000000") ? "0.0.0.0" : "ipv4-specific"
         } else {
           if (hex == "00000000000000000000000001000000") { loopback = 1; host = "::1" }
+          else if (hex == "0000000000000000FFFF00000100007F") { loopback = 1; host = "::ffff:127.0.0.1" }
           else host = (hex == "00000000000000000000000000000000") ? "::" : "ipv6-specific"
         }
         # WI#994 ask #1: the published WSS port must be bound AND reachable
@@ -3872,6 +3880,14 @@ worker_listeners() {  # <tenant>
     # absent or stopped cannot confirm the bind, so it is a finding — a
     # crashed bridge read as clean otherwise, which is exactly the state this
     # item is diagnosing. An unselected lane has nothing to confirm.
+    # WI#994 review ASM-3: an OpenRC lane whose desired state is stopped is
+    # intentionally down (stop-worker), the same state the readiness pass
+    # skips — not an unconfirmed bind.
+    if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane" \
+      && [[ "${INIT_SYSTEM:-}" == "openrc" ]] && ! tenant_worker_desired_running "$name" "$lane"; then
+      say "$lane: intentionally stopped (OpenRC desired_running=false) — skipped"
+      continue
+    fi
     if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane"; then
       say "$lane: UNCONFIRMED: no running bridge container (lunarwing-${lane}-${name}) — cannot confirm the published WSS port is bound"
       findings=$((findings + 1))
