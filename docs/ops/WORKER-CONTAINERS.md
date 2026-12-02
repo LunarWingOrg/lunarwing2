@@ -5703,27 +5703,44 @@ baseline, or run 7's Console document never reached the Location with both of
 its deny statements. **FAIL (exit 1)** when a guarded run shows either
 surface or the policy neutralization regresses.
 
-**Run against the built v2.4.3 image (2026-12-01).** Image ID
-`a42bbd4223d35b1ed61453825cddaa25b385ed35061e88619654927da333dd7a` (the
-WI#984 candidate), 11 runs, `--network=none`, **exit 0**. All five control
-runs observed `console_skills=1 console_instructions=1`; all six guarded runs
+**Run against the built v2.4.3 image (2026-12-02, evaluator commit
+`1a0e922cb`).** Image
+`registry.git.lunarwing.org/lunarwing/lunarwing2/worker-opencode2:ef8f0340232aeacb64857c09f0f75546591d9c2e-9166-227165`
+(pipeline 9166 on master at `ef8f03402`, repo digest
+`sha256:e8933ea7853c275685d4e1f1d940ac6a7c713d6a090e4f8efb5315296167fce2`,
+`opencode v2.4.3`), 11 runs, `--network=none`, **exit 0**. All five control
+runs observed `console_skills=1 console_instructions=1
+baseline_observed=True policy_document_observed=True`; all six guarded runs
 (including the project allow, the organization credential, the Console
 policy, and both `integration.use` denies) observed `console_skills=0
-console_instructions=0` and no Console provider or MCP server. The Console
-document reduced to `[{}]` under the image policy, automations stayed
-`false`, the organization-credential deny held (`opencode#org_01`), the
-Console's own `provider.use` and `tool.use` statements were neutralized by
-the managed allows while an ordinary `ask` survived, and both
-`integration.use` denials left the lane provider and web search unchanged.
+console_instructions=0` with the same baseline and policy-document
+observations, and no Console provider or MCP server. The Console document
+reduced to `[{}]` under the image policy, automations stayed `false`, the
+organization-credential deny held (`opencode#org_01`), the Console's own
+`provider.use` and `tool.use` statements were neutralized by the managed
+allows while an ordinary `ask` survived (control `tool=deny`, guarded
+`tool=allow ask=ask permission_deny=deny`), and both `integration.use`
+denials left the lane provider and web search unchanged. The wait times are
+printed per run; the guarded runs report the full 15 s skill and 10 s
+instruction waits, which is the bounded absence the deny is meant to produce.
+
+An earlier run of this evaluator against the same image finished at exit 2
+because run 6's control read `tool=allow`: the Console policy document lands
+asynchronously after the skill on the same reload, so the assertion could run
+before the policy existed. The runner now waits (bounded) for the document
+carrying both statements and reports `policyDocumentObserved`; run 7 is
+INCONCLUSIVE (exit 2) if it is absent, so the neutralization PASS can no
+longer be vacuous (ARM-3).
+
 The run option that differs from the image's own policy is the same as
 WI#984's: this host's rootless `crun` cannot create its seccomp cache
 (`linkat: Operation not permitted`), so a host-side launcher added
 `--security-opt seccomp=unconfined` to each `podman run`; the image's policy,
 the fake Console and every evaluation option were unchanged, and no smoke or
-assertion was bypassed. The harness's own unit suite passes **22/22**
-(`console_policy_eval_test.py`). The Console content guard is now **closed**
-at v2.4.3; the earlier INCONCLUSIVE paragraph is replaced by this record.
-Everything else in the bump checklist above is recorded, and neither WI#976
-nor this item claims the CRITICAL scan, the protected rebuild-digest
-comparison, a post-merge master pipeline, a tenant rollout, or a live-model
-dispatch.
+assertion was bypassed. The harness's own unit suite passes **34/34**
+(`console_policy_eval_test.py`, `python3 -m unittest`). The Console content
+guard is now **closed** at v2.4.3; the earlier INCONCLUSIVE paragraph is
+replaced by this record. Everything else in the bump checklist above is
+recorded, and neither WI#976 nor this item claims the CRITICAL scan, the
+protected rebuild-digest comparison, a post-merge master pipeline, a tenant
+rollout, or a live-model dispatch.
