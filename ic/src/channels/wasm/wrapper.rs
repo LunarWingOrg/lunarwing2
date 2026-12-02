@@ -4212,34 +4212,18 @@ fn read_attachments(paths: &[String]) -> Result<Vec<wit_channel::Attachment>, St
 
     let mut attachments = Vec::with_capacity(paths.len());
     let mut total_bytes: u64 = 0;
-    // WI#991: the daemon runs without PrivateTmp=, so its temporary directory
-    // is the per-tenant 0700 scratch dir mt-admin points TMPDIR at; /tmp is
-    // only the fallback on an unmanaged host.
-    let tmp_base = std::env::temp_dir();
+    // WI#1003: attachments are readable only from `<base_dir>/workspace`,
+    // `<base_dir>/projects`, or the daemon temp dir (WI#991: a managed
+    // tenant's private scratch dir). The tenant state dir itself is not an
+    // attachment root, so `config.toml`, `.env` and the database cannot be
+    // read back out through a channel. MessageTool forwards canonical paths;
+    // the same shared check runs here for every other responder.
     let base_dir = crate::bootstrap::lunarwing_base_dir();
-    // Legacy default base dir (`~/.ironclaw`) is still accepted so attachments
-    // keep working on installs that predate the rename.
-    let legacy_home_base = dirs::home_dir()
-        .map(|h| h.join(".ironclaw"))
-        .unwrap_or_default();
 
     for path in paths {
-        // Validate paths are under the temporary directory or the base dir to
-        // prevent arbitrary file reads
-        let validated = crate::tools::builtin::path_utils::validate_path(path, Some(&tmp_base))
-            .or_else(|_| crate::tools::builtin::path_utils::validate_path(path, Some(&base_dir)))
-            .or_else(|_| {
-                crate::tools::builtin::path_utils::validate_path(path, Some(&legacy_home_base))
-            });
-        let validated = validated.map_err(|e| {
-            format!(
-                "Invalid attachment path '{}': must be under {} or the LunarWing base directory ({}): {}",
-                path,
-                tmp_base.display(),
-                base_dir.display(),
-                e
-            )
-        })?;
+        let validated =
+            crate::tools::builtin::path_utils::validate_attachment_path(path, &base_dir)
+                .map_err(|e| format!("Invalid attachment path '{}': {}", path, e))?;
 
         // Pre-check file size before reading into memory to avoid OOM
         let file_size = std::fs::metadata(&validated)

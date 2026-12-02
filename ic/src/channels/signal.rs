@@ -551,20 +551,24 @@ impl SignalChannel {
         }
     }
 
-    /// Validate that attachment paths are safe and within the sandbox.
-    /// Uses the shared path validation logic from path_utils to ensure:
-    /// - No path traversal attacks (../, URL-encoded, null bytes)
-    /// - Paths are canonicalized and symlinks resolved
-    /// - All paths are within ~/.lunarwing/ sandbox
+    /// Validate that attachment paths are safe and within the outbound
+    /// attachment roots (WI#1003).
+    ///
+    /// Uses the shared `path_utils::validate_attachment_path`, so the channel
+    /// applies the same roots as `MessageTool`: `<base_dir>/workspace`,
+    /// `<base_dir>/projects`, and the daemon temp dir. The tenant state
+    /// directory itself (where `config.toml`, `.env` and the database live) is
+    /// deliberately not a root, even though the message tool has already
+    /// applied this check before forwarding a canonical path.
     fn validate_attachment_paths(paths: &[String]) -> Result<(), ChannelError> {
         // Get the sandbox base directory (same as MessageTool uses)
         let base_dir = lunarwing_base_dir();
 
         for path in paths {
-            crate::tools::builtin::path_utils::validate_path(path, Some(&base_dir)).map_err(
+            crate::tools::builtin::path_utils::validate_attachment_path(path, &base_dir).map_err(
                 |e| {
                     ChannelError::InvalidMessage(format!(
-                        "Attachment path must be within {}: {}",
+                        "Attachment path must be within an outbound root under {}: {}",
                         base_dir.display(),
                         e
                     ))
@@ -2682,13 +2686,15 @@ mod tests {
     fn validate_attachment_paths_accepts_normal_paths() {
         use std::fs;
 
-        // Create test files in sandbox
+        // Create test files in the workspace attachment root (WI#1003: the
+        // tenant state dir itself is no longer an attachment root).
         let base_dir = crate::bootstrap::lunarwing_base_dir();
+        let workspace = base_dir.join("workspace");
 
-        // Create sandbox directory if it doesn't exist (needed for CI)
-        let _ = fs::create_dir_all(&base_dir);
+        // Create the workspace directory if it doesn't exist (needed for CI)
+        let _ = fs::create_dir_all(&workspace);
 
-        let temp_dir = tempfile::tempdir_in(&base_dir).unwrap();
+        let temp_dir = tempfile::tempdir_in(&workspace).unwrap();
         let file1 = temp_dir.path().join("file.txt");
         let file2 = temp_dir.path().join("report.pdf");
         fs::write(&file1, "test").unwrap();
@@ -2718,11 +2724,26 @@ mod tests {
 
     #[test]
     fn validate_attachment_paths_rejects_path_outside_sandbox() {
-        let paths = vec!["/tmp/evil.txt".to_string()];
+        let paths = vec!["/etc/passwd".to_string()];
         let result = SignalChannel::validate_attachment_paths(&paths);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("sandbox"));
+        assert!(err.contains("sandbox") || err.contains("must be within"));
+    }
+
+    #[test]
+    fn validate_attachment_paths_rejects_tenant_state_in_base_dir() {
+        // The state file is named, not written: validate_path does not require
+        // existence, and a test must never touch the real tenant config.
+        let base_dir = crate::bootstrap::lunarwing_base_dir();
+        for name in ["config.toml", ".env", "ironclaw.db", "pending-gates.json"] {
+            let path = base_dir.join(name).to_string_lossy().to_string();
+            let result = SignalChannel::validate_attachment_paths(&[path]);
+            assert!(
+                result.is_err(),
+                "{name} must not be an attachment root even on the DM path"
+            );
+        }
     }
 
     #[test]

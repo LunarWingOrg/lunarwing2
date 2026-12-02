@@ -125,6 +125,91 @@ pub fn validate_path(path_str: &str, base_dir: Option<&Path>) -> Result<PathBuf,
     Ok(resolved)
 }
 
+/// Directory names under the base dir from which outbound attachments may be
+/// read.
+///
+/// The message tool's `base_dir` is `LUNARWING_BASE_DIR`, which multi-tenant
+/// deployments set to the tenant state directory. That directory also holds
+/// `config.toml` (gateway bearer token, LLM API keys, external-worker
+/// `auth_token`s), `.env` (`SECRETS_MASTER_KEY`, `DATABASE_URL`), the libSQL
+/// database, and the pending-gate store, so it cannot be an attachment root
+/// (WI#1003).
+const OUTBOUND_ATTACHMENT_SUBDIRS: [&str; 2] = ["workspace", "projects"];
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| normalize_lexical(path))
+}
+
+/// Roots from which an outbound attachment may come (WI#1003):
+/// `<base_dir>/workspace`, `<base_dir>/projects`, and the daemon's temporary
+/// directory (`TMPDIR`; a managed tenant's private scratch dir per WI#991).
+///
+/// Everything else in the base dir is refused by construction, so
+/// `config.toml`, `.env`, database files, `pending-gates.json` and whatever
+/// secret-bearing file is written there next cannot leave the tenant.
+pub fn outbound_attachment_roots(base_dir: &Path) -> Vec<PathBuf> {
+    let base = canonical_or_lexical(base_dir);
+    let mut roots: Vec<PathBuf> = OUTBOUND_ATTACHMENT_SUBDIRS
+        .iter()
+        .map(|subdir| base.join(subdir))
+        .collect();
+    roots.push(std::env::temp_dir());
+    roots
+}
+
+/// Resolve an attachment path and require it to live under one of the
+/// outbound attachment roots.
+///
+/// Relative paths are resolved against `base_dir`, matching the message
+/// tool's previous semantics; the resolved path must then be under
+/// `<base_dir>/workspace`, `<base_dir>/projects`, or the temp dir. A path
+/// directly in the tenant state dir is refused even on a direct conversation
+/// or an autonomous run, where injected content can pick both the file and
+/// the channel target.
+///
+/// The returned path is canonical, so a caller forwards the same file the
+/// containment check approved.
+pub fn validate_attachment_path(path_str: &str, base_dir: &Path) -> Result<PathBuf, ToolError> {
+    let base = canonical_or_lexical(base_dir);
+    let roots = outbound_attachment_roots(&base);
+    validate_attachment_path_in_roots(path_str, &base, &roots)
+}
+
+fn validate_attachment_path_in_roots(
+    path_str: &str,
+    base_dir: &Path,
+    roots: &[PathBuf],
+) -> Result<PathBuf, ToolError> {
+    let path = Path::new(path_str);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    };
+    let candidate = candidate.to_string_lossy();
+
+    let mut last_error = None;
+    for root in roots {
+        match validate_path(&candidate, Some(root)) {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    let allowed = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ToolError::NotAuthorized(format!(
+        "Attachment path must be within one of: {allowed}: {path_str}{}",
+        last_error
+            .map(|error| format!(" ({error})"))
+            .unwrap_or_default()
+    )))
+}
+
 /// Read a file that must live under `base_dir`.
 ///
 /// This is the read-side counterpart to [`validate_path`] for tools that take
@@ -393,6 +478,134 @@ mod tests {
         assert!(
             matches!(result, Err(ToolError::NotAuthorized(_))),
             "relative path without a base must be refused, got: {result:?}"
+        );
+    }
+
+    /// Controlled roots so the real `/tmp` root cannot mask a base-dir
+    /// containment bug (WI#1003 ASI-4).
+    fn attachment_test_roots(base: &Path) -> Vec<PathBuf> {
+        vec![
+            base.join("workspace"),
+            base.join("projects"),
+            base.join("scratch-tmp"),
+        ]
+    }
+
+    fn attachment_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let base = tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("workspace")).unwrap();
+        std::fs::create_dir_all(base.path().join("projects")).unwrap();
+        std::fs::create_dir_all(base.path().join("scratch-tmp")).unwrap();
+        let file = base.path().join("workspace/report.txt");
+        std::fs::write(&file, "report").unwrap();
+        let base_path = base.path().to_path_buf();
+        (base, base_path, file)
+    }
+
+    #[test]
+    fn test_attachment_path_accepts_each_allowed_root() {
+        let (_base, base_path, workspace_file) = attachment_fixture();
+        let roots = attachment_test_roots(&base_path);
+
+        let resolved =
+            validate_attachment_path_in_roots(workspace_file.to_str().unwrap(), &base_path, &roots)
+                .expect("workspace file must be accepted");
+        assert!(resolved.starts_with(base_path.join("workspace")));
+
+        let project_file = base_path.join("projects/plan.md");
+        std::fs::write(&project_file, "plan").unwrap();
+        validate_attachment_path_in_roots(project_file.to_str().unwrap(), &base_path, &roots)
+            .expect("projects file must be accepted");
+
+        let tmp_file = base_path.join("scratch-tmp/photo.jpg");
+        std::fs::write(&tmp_file, "image").unwrap();
+        validate_attachment_path_in_roots(tmp_file.to_str().unwrap(), &base_path, &roots)
+            .expect("temp-root file must be accepted");
+    }
+
+    #[test]
+    fn test_attachment_path_accepts_relative_workspace_path() {
+        let (_base, base_path, _file) = attachment_fixture();
+        let roots = attachment_test_roots(&base_path);
+
+        let resolved =
+            validate_attachment_path_in_roots("workspace/report.txt", &base_path, &roots)
+                .expect("relative path under workspace must be accepted");
+        assert_eq!(resolved, base_path.join("workspace/report.txt"));
+    }
+
+    #[test]
+    fn test_attachment_path_rejects_tenant_state_in_base_dir() {
+        let (_base, base_path, _file) = attachment_fixture();
+        for name in ["config.toml", ".env", "ironclaw.db", "pending-gates.json"] {
+            std::fs::write(base_path.join(name), "secret").unwrap();
+        }
+        std::fs::create_dir_all(base_path.join("pending-gates")).unwrap();
+        std::fs::write(base_path.join("pending-gates/approval.json"), "secret").unwrap();
+        let roots = attachment_test_roots(&base_path);
+
+        for name in [
+            "config.toml",
+            ".env",
+            "ironclaw.db",
+            "pending-gates.json",
+            "pending-gates/approval.json",
+        ] {
+            let relative = validate_attachment_path_in_roots(name, &base_path, &roots);
+            assert!(
+                matches!(relative, Err(ToolError::NotAuthorized(_))),
+                "relative {name} must be refused, got: {relative:?}"
+            );
+
+            let absolute = base_path.join(name);
+            let absolute =
+                validate_attachment_path_in_roots(absolute.to_str().unwrap(), &base_path, &roots);
+            assert!(
+                matches!(absolute, Err(ToolError::NotAuthorized(_))),
+                "absolute {name} must be refused, got: {absolute:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_attachment_path_rejects_escape_and_outside_roots() {
+        let (_base, base_path, _file) = attachment_fixture();
+        let roots = attachment_test_roots(&base_path);
+
+        for path in [
+            "/etc/shadow",
+            "workspace/../config.toml",
+            "projects/../ironclaw.db",
+            "scratch-tmp/../../etc/passwd",
+        ] {
+            let result = validate_attachment_path_in_roots(path, &base_path, &roots);
+            assert!(
+                matches!(result, Err(ToolError::NotAuthorized(_))),
+                "{path} must be refused, got: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_attachment_path_rejects_symlink_out_of_workspace() {
+        let (_base, base_path, _file) = attachment_fixture();
+        std::fs::write(base_path.join("config.toml"), "secret").unwrap();
+        std::os::unix::fs::symlink(
+            base_path.join("config.toml"),
+            base_path.join("workspace/innocent.txt"),
+        )
+        .unwrap();
+        let roots = attachment_test_roots(&base_path);
+
+        let result = validate_attachment_path_in_roots(
+            base_path.join("workspace/innocent.txt").to_str().unwrap(),
+            &base_path,
+            &roots,
+        );
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "symlink to tenant state must be refused, got: {result:?}"
         );
     }
 }
