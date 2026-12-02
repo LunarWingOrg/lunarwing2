@@ -465,10 +465,12 @@ fn print_capabilities_summary(caps: &CapabilitiesFile) {
         parts.push(format!("secrets: {}", secrets.allowed_names.len()));
     }
 
-    if let Some(ref ws) = caps.workspace
-        && !ws.allowed_prefixes.is_empty()
-    {
-        parts.push("workspace: read".to_string());
+    if let Some(ref ws) = caps.workspace {
+        if ws.allowed_prefixes.is_empty() {
+            parts.push("workspace: read (all paths)".to_string());
+        } else {
+            parts.push("workspace: read".to_string());
+        }
     }
 
     if !parts.is_empty() {
@@ -523,12 +525,14 @@ fn print_capabilities_detail(caps: &CapabilitiesFile) {
         }
     }
 
-    if let Some(ref ws) = caps.workspace
-        && !ws.allowed_prefixes.is_empty()
-    {
-        println!("  Workspace read prefixes:");
-        for prefix in &ws.allowed_prefixes {
-            println!("    {}", prefix);
+    if let Some(ref ws) = caps.workspace {
+        if ws.allowed_prefixes.is_empty() {
+            println!("  Workspace read: all paths (no prefix restriction)");
+        } else {
+            println!("  Workspace read prefixes:");
+            for prefix in &ws.allowed_prefixes {
+                println!("    {}", prefix);
+            }
         }
     }
 }

@@ -574,6 +574,41 @@ mod tests {
         assert!(result.is_none());
     }
 
+    /// WI#1009: the shipped vision-analyze grant must refuse workspace identity
+    /// documents and still allow the image-bearing `attachments/` tree.
+    #[test]
+    fn vision_analyze_grant_refuses_identity_docs_and_allows_attachments() {
+        let json =
+            include_str!("../../../tools-src/vision-analyze/vision-analyze-tool.capabilities.json");
+        let file = crate::tools::wasm::capabilities_schema::CapabilitiesFile::from_json(json)
+            .expect("vision-analyze capability file should parse"); // safety: test code only
+        let mut capabilities = file.to_capabilities();
+        let reader = Arc::new(MockReader {
+            content: "base64-image-data".to_string(),
+        });
+        capabilities
+            .workspace_read
+            .as_mut()
+            .expect("vision-analyze workspace grant") // safety: test code only
+            .reader = Some(reader);
+        let state = HostState::new(capabilities);
+
+        for path in ["MEMORY.md", "IDENTITY.md", "SOUL.md", "notes/private.md"] {
+            assert!(
+                state.workspace_read(path).unwrap().is_none(),
+                "{path} must be refused by the vision-analyze grant"
+            );
+        }
+        assert!(
+            state
+                .workspace_read("attachments/xmpp/file-1/photo.png")
+                .unwrap()
+                .is_some(),
+            "a path inside the granted prefixes must still be readable"
+        );
+        assert!(state.workspace_read("../etc/passwd").is_err());
+    }
+
     #[test]
     fn test_path_validation_blocks_traversal() {
         assert!(validate_workspace_path("../etc/passwd").is_err());
