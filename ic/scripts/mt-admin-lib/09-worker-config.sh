@@ -3689,10 +3689,14 @@ worker_listeners() {  # <tenant>
   require_cmd jq
 
   local findings=0 lane container wss_port bindings bad listeners report rc published
-  local inspect_out state pid
+  local inspect_out state pid bridge_running
   local health_port role
   local -a lanes=(pebble opencode opencode2 kimi lunardepth)
   for lane in "${lanes[@]}"; do
+    # WI#994 review ASD-4: the audit's promise is "a published WSS port that
+    # nothing in the container binds is a failure", so a lane with no running
+    # bridge to inspect must be named unconfirmed — not read as clean.
+    bridge_running=false
     for role in bridge task; do
     container="lunarwing-${lane}-${name}"
     [[ "$role" != "task" ]] || container="$(worker_task_container_name "$lane" "$name")"
@@ -3723,6 +3727,7 @@ worker_listeners() {  # <tenant>
     wss_port=""
     health_port=0
     if [[ "$role" == "bridge" ]]; then
+      bridge_running=true
       wss_port="$(ports_get "$name" "${lane}_wss" 2>/dev/null || true)"
       health_port=8443
     fi
@@ -3763,6 +3768,28 @@ worker_listeners() {  # <tenant>
       else
         say "  WARNING: could not list published mappings for $container"
         findings=$((findings + 1))
+      fi
+      # WI#994 review ASD-5/ASD-6: the registry port and the container's
+      # published key can disagree (a stale container from an older port
+      # block), and a key with an empty binding list publishes nothing —
+      # neither may read as a confirmed loopback publish. Name the mismatch
+      # directly, and only audit a listener for a port that is really
+      # published; otherwise the report blames a bind for a port nobody
+      # forwards.
+      if [[ "$role" == "bridge" && -n "$wss_port" ]]; then
+        local published_keys wss_addrs
+        published_keys="$(printf '%s' "$bindings" | jq -r 'keys_unsorted[]' 2>/dev/null || true)"
+        wss_addrs="$(printf '%s' "$bindings" | jq -r --arg key "${wss_port}/tcp" \
+          '(.[$key] // [])[] | "\(.HostIp // ""):\(.HostPort // "")"' 2>/dev/null || true)"
+        if ! grep -qxF "${wss_port}/tcp" <<< "$published_keys"; then
+          say "  MISMATCH: registry ${lane}_wss ${wss_port} is not published by $container (published: ${published_keys//$'\n'/, })"
+          findings=$((findings + 1))
+          wss_port=""
+        elif [[ -z "$wss_addrs" ]]; then
+          say "  MISSING: published key ${wss_port}/tcp carries no host address (empty binding set) — nothing forwards this port"
+          findings=$((findings + 1))
+          wss_port=""
+        fi
       fi
     fi
 
@@ -3824,7 +3851,7 @@ worker_listeners() {  # <tenant>
         # bridge that is running and never bound its published port audited
         # clean. A published port with no TCP listener is a finding.
         if (wss != "" && !seen_wss) {
-          printf "  MISSING: published port %s has no TCP listener in the container (running bridge never bound it)\n", wss
+          printf "  MISSING: registry port %s (published on host loopback) has no TCP listener in the container (running bridge never bound it)\n", wss
           bad++
         }
         exit (bad > 0 ? 1 : 0)
@@ -3839,6 +3866,14 @@ worker_listeners() {  # <tenant>
       findings=$((findings + 1))
     fi
     done
+    # WI#994 review ASD-4: a lane the tenant has selected whose bridge is
+    # absent or stopped cannot confirm the bind, so it is a finding — a
+    # crashed bridge read as clean otherwise, which is exactly the state this
+    # item is diagnosing. An unselected lane has nothing to confirm.
+    if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane"; then
+      say "$lane: UNCONFIRMED: no running bridge container (lunarwing-${lane}-${name}) — cannot confirm the published WSS port is bound"
+      findings=$((findings + 1))
+    fi
   done
 
   if ((findings > 0)); then
