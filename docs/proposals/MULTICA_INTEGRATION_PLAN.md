@@ -101,8 +101,7 @@ A single WASM tool that exposes multiple operations via an `action` parameter. T
       "credentials": {
         "multica_api": {
           "secret_name": "multica_api_token",
-          "location": { "type": "header", "name": "Authorization" },
-          "format": "Bearer ${secret}",
+          "location": { "type": "bearer" },
           "host_patterns": ["${MULTICA_HOST}"]
         }
       }
