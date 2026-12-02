@@ -65,6 +65,11 @@ declare -A FIXTURE_STATE FIXTURE_BINDINGS FIXTURE_LISTENERS
 # those, so an unselected lane's absent container stays a plain skip.
 declare -A FIXTURE_ENABLED
 tenant_worker_enabled() { [[ -n "${FIXTURE_ENABLED[$2]:-}" ]]; }
+# WI#994 ASM-3: OpenRC lanes can be stopped on purpose (desired_running=false);
+# the audit must not report that state as an unconfirmed bind.
+declare -A FIXTURE_DESIRED_STOPPED
+tenant_worker_desired_running() { [[ -z "${FIXTURE_DESIRED_STOPPED[$2]:-}" ]]; }
+INIT_SYSTEM=systemd
 NEXT_PID=41000
 
 # Accept both the typed `_ctr_inspect` form (_ctr <name> container inspect -f <fmt> <container>)
@@ -167,7 +172,9 @@ reset_fixtures() {
   FIXTURE_BINDINGS=()
   FIXTURE_LISTENERS=()
   FIXTURE_ENABLED=()
+  FIXTURE_DESIRED_STOPPED=()
   PID_LANE=()
+  INIT_SYSTEM=systemd
 }
 
 assign_role_running() {  # <lane> <role> [listeners] [bindings]
@@ -429,6 +436,58 @@ mark_absent opencode2
 run_audit
 expect_finding "a registry port missing from the published mappings is named (WI#994 ASD-5)" \
   "MISMATCH: registry kimi_wss 20014 is not published"
+
+# WI#994 review ASM-2: a running bridge reporting `null` PortBindings (no
+# published ports at all) with a registry WSS port is the same quiet state as
+# an empty set — nothing forwards the port — so it must be a mismatch, not a
+# skipped audit.
+reset_fixtures
+assign_running kimi '' 'null'
+mark_absent pebble
+mark_absent opencode
+mark_absent opencode2
+run_audit
+expect_finding "null port bindings on a bridge with a registry port are a mismatch (WI#994 ASM-2)" \
+  "MISMATCH: registry kimi_wss 20014 is not published"
+
+# WI#994 review ASM-3: an OpenRC lane stopped on purpose (stop-worker) is not
+# an unconfirmed bind; the readiness pass already skips that desired state.
+reset_fixtures
+FIXTURE_ENABLED[pebble]=1
+FIXTURE_DESIRED_STOPPED[pebble]=1
+FIXTURE_STATE[pebble/bridge]=stopped
+INIT_SYSTEM=openrc
+mark_absent opencode
+mark_absent opencode2
+mark_absent kimi
+run_audit
+if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" != *UNCONFIRMED* \
+    && "$AUDIT_OUT" == *"intentionally stopped (OpenRC desired_running=false)"* ]]; then
+  pass "an intentionally stopped OpenRC lane is skipped, not unconfirmed (WI#994 ASM-3)"
+else
+  fail "an intentionally stopped OpenRC lane is skipped, not unconfirmed (rc=$AUDIT_RC, output: $AUDIT_OUT)"
+fi
+
+# ... while the same stopped lane on systemd (no desired-state concept) stays
+# an unconfirmed finding.
+INIT_SYSTEM=systemd
+run_audit
+expect_finding "a stopped lane is still unconfirmed on systemd (WI#994 ASM-3)" \
+  "UNCONFIRMED: no running bridge container"
+
+# WI#994 review ASM-5: a v4-mapped loopback bind (::ffff:127.0.0.1) is
+# loopback-only, not an arbitrary IPv6-specific address.
+reset_fixtures
+assign_running kimi
+FIXTURE_LISTENERS[kimi/bridge]="$HDR
+ 0: 00000000:20FB 00000000:0000 0A 00
+ 1: 0000000000000000FFFF00000100007F:4E2E 00000000000000000000000000000000:0000 0A 00"
+mark_absent pebble
+mark_absent opencode
+mark_absent opencode2
+run_audit
+expect_finding "a v4-mapped loopback bind is loopback-only (WI#994 ASM-5)" \
+  "UNREACHABLE: published port 20014 is bound to container loopback only: ::ffff:127.0.0.1:20014/tcp"
 
 # 10. An unreadable netns is a finding, never a silent skip.
 reset_fixtures
