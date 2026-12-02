@@ -149,7 +149,9 @@ fn validate_save_to_path_under(save_to: &str, tmp_base: &Path) -> Result<PathBuf
 /// Picks the first root the lexically normalized path falls under, then runs
 /// `path_utils::validate_path` with that root as the sandbox to catch
 /// traversal attacks like `<root>/../../etc/passwd` and symlink escapes.
-/// Creates parent directories only after validation succeeds.
+///
+/// The daemon-chosen download directory is created before validation; every
+/// other parent directory is created only after validation succeeds.
 fn validate_save_to_path_with_roots(
     save_to: &str,
     tmp_base: &Path,
@@ -179,7 +181,21 @@ fn validate_save_to_path_with_roots(
             None => format!("save_to path must be under {}/", tmp_base.display()),
         }));
     };
-    // Validate path BEFORE creating directories to prevent traversal-based
+    // The download directory is chosen by the daemon, not the model, so it is
+    // safe to create before validating the model-supplied tail. A missing
+    // `downloads/` otherwise makes `validate_path` compare the canonicalized
+    // nearest existing ancestor against the still-lexical root, refusing every
+    // download when a base-dir component is a symlink (WI#1012 ASS-1).
+    if save_to_dir == Some(root) {
+        std::fs::create_dir_all(root).map_err(|e| {
+            ToolError::ExecutionFailed(format!(
+                "failed to create download directory {}: {}",
+                root.display(),
+                e
+            ))
+        })?;
+    }
+    // Validate path BEFORE creating parent directories to prevent traversal-based
     // directory creation outside the base (e.g. `<base>/../../etc/passwd`).
     let validated = crate::tools::builtin::path_utils::validate_path(save_to, Some(root))?;
     // Only create parent directories for the validated (safe) path
@@ -1811,6 +1827,52 @@ mod tests {
             .read_image_bytes(&saved_to)
             .await
             .expect("image_edit must read the returned saved_to unchanged");
+        assert_eq!(bytes, b"png-bytes");
+    }
+
+    /// ASS-1 (WI#1012): when the base directory's path goes through a symlink
+    /// and `downloads/` does not exist yet, the download directory must be
+    /// created before validation. Otherwise `validate_path` compares the
+    /// canonicalized nearest existing ancestor against the still-lexical root
+    /// and refuses every download with "Path escapes sandbox".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_to_creates_missing_downloads_dir_under_symlinked_base() {
+        let root = tempfile::tempdir().expect("root tempdir");
+        let real_base = root.path().join("real");
+        std::fs::create_dir_all(&real_base).expect("create real base");
+        let link_base = root.path().join("link");
+        std::os::unix::fs::symlink(&real_base, &link_base).expect("create base symlink");
+
+        // The daemon names the directory through the symlinked base, so its
+        // lexical form differs from the canonical form.
+        let workspace = link_base.join("workspace");
+        let downloads = workspace.join("downloads");
+        assert!(!downloads.exists(), "the download directory starts missing");
+
+        let tmp_root = tempfile::tempdir().expect("temp root");
+        let target = downloads.join("photo.png");
+        let validated = validate_save_to_path_with_roots(
+            target.to_str().unwrap(),
+            tmp_root.path(),
+            Some(&downloads),
+        )
+        .expect("a save_to under a not-yet-created download directory is accepted");
+        assert!(downloads.exists(), "the download directory must be created");
+
+        std::fs::write(&validated, b"png-bytes").expect("write downloaded file");
+        let saved_to = validated.display().to_string();
+
+        let analyze = crate::tools::builtin::ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            Some(workspace.clone()),
+        );
+        let bytes = analyze
+            .read_image_bytes(&saved_to)
+            .await
+            .expect("image_analyze must read the returned saved_to through the symlinked base");
         assert_eq!(bytes, b"png-bytes");
     }
 
