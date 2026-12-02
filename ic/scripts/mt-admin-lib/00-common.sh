@@ -197,6 +197,31 @@ sanitize_display_value() {  # <value> [max_len=160]
   printf '%s' "$out"
 }
 
+# ── WI#1014: tenant-owned values in root's curl request text ────────────────
+# Root probes loopback services with a bearer read out of a tenant-owned env
+# file. curl config strings (`-K`) expand backslash escapes, and header text
+# read from a file or stdin (`--header @-`) is parsed line by line, so a value
+# carrying `\r`, `\n`, `"` or a trailing `\` could break the header line and
+# add a header — or a second request — on root's connection. A real CR also
+# survives `read -r` before the LF, so control characters are refused rather
+# than escaped; everything else is escaped for a double-quoted config value.
+# These are the one implementation: every site that builds curl request text
+# from a tenant-read credential goes through them.
+curl_config_escape() {  # <value>; print the value escaped for `header = "<value>"`
+  local value="$1" escaped
+  [[ "$value" != *[[:cntrl:]]* ]] || return 1
+  escaped="${value//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf '%s' "$escaped"
+}
+
+# True when <value> can travel as a single header value in request text that
+# curl parses by line (`-H` argv, `--header @-` stdin). A CR/LF here would
+# start a new header line, so no control character is allowed.
+header_value_is_single_line() {  # <value>
+  [[ "$1" != *[[:cntrl:]]* ]]
+}
+
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
