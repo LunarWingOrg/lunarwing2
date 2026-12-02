@@ -32,7 +32,7 @@
       }
     },
     "workspace": {
-      "read": true
+      "allowed_prefixes": ["attachments/"]
     }
   },
   "setup": {
