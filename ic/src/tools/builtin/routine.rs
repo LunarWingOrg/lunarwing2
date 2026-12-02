@@ -981,13 +981,6 @@ fn build_routine_action(
     }
 }
 
-fn routine_requests_full_job(params: &Value) -> bool {
-    matches!(
-        string_field(params, "execution", "mode", &["action_type"]).as_deref(),
-        Some("full_job")
-    )
-}
-
 fn event_emit_schema(include_source_alias: bool) -> Value {
     let mut schema = serde_json::json!({
         "type": "object",
@@ -1081,18 +1074,28 @@ impl Tool for RoutineCreateTool {
         "routine_create"
     }
 
+    /// WI#1010: a room turn must not plant autonomous owner-scoped work.
+    /// A created routine fires later as the owner, with the autonomous
+    /// allow-list in place of an approval prompt, so the shared-conversation
+    /// gate has to refuse it outright rather than rely on the approval arm.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "Create a new routine (scheduled or event-driven task). \
          Supports cron schedules, event pattern matching, system events, and manual triggers. \
          Use this when the user wants something to happen periodically or reactively."
     }
 
-    fn requires_approval(&self, params: &serde_json::Value) -> ApprovalRequirement {
-        if routine_requests_full_job(params) {
-            ApprovalRequirement::UnlessAutoApproved
-        } else {
-            ApprovalRequirement::Never
-        }
+    fn requires_approval(&self, _params: &serde_json::Value) -> ApprovalRequirement {
+        // WI#1010: creating any routine is a durable, owner-scoped side
+        // effect, not a read. The execution mode must not decide the tier:
+        // `lightweight` is the default when `execution` is absent, and it
+        // runs tools autonomously on the owner's identity. Gating both
+        // branches also makes the shared-channel approval arm a backstop if
+        // the conversation type is ever misclassified.
+        ApprovalRequirement::UnlessAutoApproved
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -1204,6 +1207,11 @@ impl Tool for RoutineListTool {
         "routine_list"
     }
 
+    /// WI#1002/WI#1010: lists the owner's routines and their schedules.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List all routines with their status, trigger info, and next fire time. When the Engine V2 \
          runtime is active, also lists its missions (e.g. self-improvement) read-only under \
@@ -1285,6 +1293,12 @@ impl RoutineUpdateTool {
 impl Tool for RoutineUpdateTool {
     fn name(&self) -> &str {
         "routine_update"
+    }
+
+    /// WI#1002/WI#1010: rewrites owner-owned routines, including the prompt
+    /// that runs autonomously.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -1457,6 +1471,11 @@ impl RoutineDeleteTool {
 impl Tool for RoutineDeleteTool {
     fn name(&self) -> &str {
         "routine_delete"
+    }
+
+    /// WI#1002/WI#1010: deletes owner-owned routines and their run history.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
