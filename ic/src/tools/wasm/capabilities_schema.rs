@@ -964,29 +964,36 @@ mod tests {
 
     #[tokio::test]
     async fn multica_sidecars_inject_bearer_authorization() {
-        for (label, json) in [
-            (
-                "multica-bridge",
-                include_str!("../../../tools-src/multica-bridge/multica-bridge.capabilities.json"),
-            ),
-            (
-                "multica",
-                include_str!("../../../channels-src/multica/multica.capabilities.json"),
-            ),
+        let tool_json =
+            include_str!("../../../tools-src/multica-bridge/multica-bridge.capabilities.json");
+        let tool_caps = CapabilitiesFile::from_json(tool_json)
+            .expect("multica-bridge capabilities should parse")
+            .to_capabilities();
+        let tool_mapping = tool_caps
+            .http
+            .expect("multica-bridge should declare http capabilities")
+            .credentials
+            .get("multica_api_token")
+            .expect("multica-bridge should declare the multica_api_token credential")
+            .clone();
+
+        let channel_json = include_str!("../../../channels-src/multica/multica.capabilities.json");
+        let channel_caps = ChannelCapabilitiesFile::from_json(channel_json)
+            .expect("multica channel capabilities should parse")
+            .to_capabilities();
+        let channel_mapping = channel_caps
+            .tool_capabilities
+            .http
+            .expect("multica channel should declare http capabilities")
+            .credentials
+            .get("multica_api_token")
+            .expect("multica channel should declare the multica_api_token credential")
+            .clone();
+
+        for (label, mapping) in [
+            ("multica-bridge", tool_mapping),
+            ("multica", channel_mapping),
         ] {
-            let file = CapabilitiesFile::from_json(json)
-                .unwrap_or_else(|e| panic!("{label} capabilities should parse: {e}"));
-            let http = file
-                .to_capabilities()
-                .http
-                .unwrap_or_else(|| panic!("{label} should declare http capabilities"));
-            let mapping = http
-                .credentials
-                .get("multica_api_token")
-                .unwrap_or_else(|| {
-                    panic!("{label} should declare the multica_api_token credential")
-                })
-                .clone();
             assert_eq!(
                 mapping.location,
                 CredentialLocation::AuthorizationBearer,
