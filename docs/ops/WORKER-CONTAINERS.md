@@ -5712,30 +5712,113 @@ per-tenant egress allowlist; this is not claimed to be a new boundary.
   `-exposure-verify` remain required on the target pipeline. None of the
   protected jobs is claimed here.
 
-### `console_policy_eval.py`: recorded INCONCLUSIVE, not a pass
+### `console_policy_eval.py`: repaired at v2.4.3 — PASS, exit 0 (WI#996)
 
-The 11-run evaluation completed against the candidate with no external
-network. The managed layer was observed: guarded runs read
-`automations=False` while the control read `automations=True` even with a
-project document setting `true`, so the managed `automations: false` still
-outranks the project layer at this pin. The Console-withholding verdict is
-**not proven**: the driver exited **2 (INCONCLUSIVE)** because the control run
-registered no Console-authored skill
-(`RESULT: INCONCLUSIVE — the control run registered no Console skill, so the
-guarded run could not distinguish a withheld skill from a broken harness`).
-A direct probe reproduced it with the same fake Console: the server fetched
-`/api/v2/config`, `/api/v2/instructions`, `/api/v2/skills` and the skill
-bundle, but neither the Console provider nor the Console skill appeared in
-`/api/config` or `/api/skill` even with an empty managed directory. That is a
-harness-versus-source drift at `4e517ca4` (the plugin's `allowed` path and the
-skill service were rewritten upstream), not evidence that the managed deny
-regressed — but it also cannot certify the deny on this pin. The Console
-content guard is therefore carried as an **open acceptance item**: the
-evaluator harness needs a follow-up fix so the control observes the Console
-skill again before this control is claimed at v2.4.3. Everything else in the
-bump checklist above is recorded, and neither WI#976 nor this item claims the
-CRITICAL scan, the protected rebuild-digest comparison, a post-merge master
-pipeline, a tenant rollout, or a live-model dispatch.
+**Why the v2.4.3 control registered no Console skill.** The managed deny was
+not the cause. The library was already per-Location plugin state at v2.4.2
+(`fc31a485`): `syncInstructionsAndSkills` (`:367`), `discovery.transform`
+(`:516`) and the `ProviderRefresh.onSwitch("opencode", …)` subscription
+(`:581`) all exist there too. At `4e517ca4` the integration document's
+allow-list carries only `providers`, `mcp`, `policies` and `websearch`
+(`packages/core/src/config/integration.ts:32-38`), while the plugin adds the
+Console instructions as `InstructionDiscovery.File`s through
+`discovery.transform` (`packages/core/src/plugin/provider/opencode.ts:513`)
+and the Console skills through the skill service's `transform` (`:514-517`),
+both gated by the same `allowed` value (`:336`, `:364`). Those transforms
+exist only in a Location whose plugin instance has loaded the connection, and
+the harness's session Location boots at server start, before the credential
+is created. By source the global `Credential.Event.Switched` should refresh
+it when the credential becomes active (`packages/core/src/credential.ts:
+237-242`; `:252` skips publishing for an already-active credential;
+`packages/core/src/plugin/provider/opencode.ts:585`), yet in this probe the
+session Location still listed nothing while the fake Console had served
+`/api/v2/config`, `/api/v2/instructions`, `/api/v2/skills` and the bundle to
+another Location. **The upstream cause is not identified.** The changes on
+this path from v2.4.2 to v2.4.3 are `allowed` coming from `config.integration`'s
+`Applied` result instead of a document comparison, and the plugin's re-check
+moving from 1 minute to 5 minutes plus up to 1 minute of jitter (`:38-39`,
+`:571-575`). `POST /api/location/reload` is a harness workaround that made the
+Console skill, provider and config document appear in the session Location;
+it must be re-checked at every bump. What the Console needs before it
+registers a skill at this pin: an allowed `integration.use` (the control's
+empty `/etc/opencode`), a plugin instance in the session's own Location that
+has loaded the credential (the reload), an `x-opencode-instructions-skills`
+header on `/api/v2/config`, an entry from `/api/v2/skills`, and a bundle
+whose `SKILL.md` parses
+(`packages/core/src/plugin/provider/opencode.ts:765-790`).
+
+**The evaluator changes (WI#996).** The runner now reloads the Locations
+after creating the credential, waits (bounded) for the Console skill, and
+observes **both** surfaces: the skill from `/api/skill`, and the Console
+instruction through instruction discovery. The instruction arrives as a
+discovery file (`Instructions from: OpenCode Console instruction
+wi665-eval-instruction`, `packages/core/src/instruction-discovery.ts
+renderUpdate`), and the session commits the rendered text on
+`session.instructions.updated` (`packages/schema/src/session-event.ts:266-282`),
+delivered on the public stream at `GET /api/event`. The probe subscribes to
+that stream, runs a baseline prompt before the reload (the step commits the
+instruction baseline before inference,
+`packages/core/src/session/runner/llm.ts:229-236`), interrupts the turn the
+unreachable lane model would retry forever, reloads, then runs a second
+prompt: the Console instruction is the delta. The Console `tool.use`
+assertion also moved after the reload, because the Console document's own
+policies reach this Location on the same reload. Even after the reload the
+document lands asynchronously, so the runner waits (bounded) for the document
+carrying the run's statements and reports `policyDocumentObserved`; the
+assertion runs only once it is listed.
+
+The verdicts are strict and the probes prove they ran: every `fetch` fails on
+a non-2xx response, each run reports `baselineObserved`, its wait times and
+the policy-document observation, and a run without the baseline is
+INCONCLUSIVE. **PASS (exit 0)** only when every control observes both the
+skill and the instruction, every run observes the baseline, and every guarded
+run observes neither. **INCONCLUSIVE (exit 2)** when a control lacks either
+surface, a run lacks the baseline, or run 7's Console document never reached
+the Location with both of its deny statements. **FAIL (exit 1)** when a
+guarded run shows either surface or the policy neutralization regresses.
+
+**Run against the built v2.4.3 image (2026-12-02, evaluator commit
+`1a0e922cb`).** Image
+`registry.git.lunarwing.org/lunarwing/lunarwing2/worker-opencode2:ef8f0340232aeacb64857c09f0f75546591d9c2e-9166-227165`
+(pipeline 9166 on master at `ef8f03402`, repo digest
+`sha256:e8933ea7853c275685d4e1f1d940ac6a7c713d6a090e4f8efb5315296167fce2`,
+`opencode v2.4.3`), 11 runs, `--network=none`, **exit 0**. All five control
+runs observed `console_skills=1 console_instructions=1
+baseline_observed=True policy_document_observed=True`; all six guarded runs
+(including the project allow, the organization credential, the Console
+policy, and both `integration.use` denies) observed `console_skills=0
+console_instructions=0` with the same baseline and policy-document
+observations, and no Console provider or MCP server. The Console document
+reduced to `[{}]` under the image policy, automations stayed `false`, the
+organization-credential deny held (`opencode#org_01`), the Console's own
+`provider.use` and `tool.use` statements were neutralized by the managed
+allows while an ordinary `ask` survived (control `tool=deny`, guarded
+`tool=allow ask=ask permission_deny=deny`), and both `integration.use`
+denials left the lane provider and web search unchanged. The wait times are
+printed per run; the guarded runs report the full 15 s skill and 10 s
+instruction waits, which is the bounded absence the deny is meant to produce.
+
+An earlier run of this evaluator against the same image finished at exit 2
+because run 6's control read `tool=allow`: the Console policy document lands
+asynchronously after the skill on the same reload, so the assertion could run
+before the policy existed. The runner now waits for the document carrying
+both statements and reports `policyDocumentObserved`; run 7 is INCONCLUSIVE
+(exit 2) if it is absent, so the neutralization PASS can no longer be vacuous
+(ARM-3).
+
+The run option that differs from the image's own policy is the same as
+WI#984's: this host's rootless `crun` cannot create its seccomp cache
+(`linkat: Operation not permitted`), so a host-side launcher added
+`--security-opt seccomp=unconfined` to each `podman run`; the image's policy,
+the fake Console and every evaluation option were unchanged, and no smoke or
+assertion was bypassed. The harness's own unit suite passes **34/34**
+(`console_policy_eval_test.py`, `python3 -m unittest`), and
+`.gitlab/scripts/check-worker-exposure-policy.sh` passes. The Console content
+guard is now **closed** at v2.4.3; the earlier INCONCLUSIVE paragraph is
+replaced by this record. Everything else in the bump checklist above is
+recorded, and neither WI#976 nor this item claims the CRITICAL scan, the
+protected rebuild-digest comparison, a post-merge master pipeline, a tenant
+rollout, or a live-model dispatch.
 
 ## Kimi guard suite split for slow hosts — WI#977 (2026-11-30)
 
