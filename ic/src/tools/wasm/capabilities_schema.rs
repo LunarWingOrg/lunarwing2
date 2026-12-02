@@ -378,7 +378,12 @@ impl EndpointPatternSchema {
 }
 
 /// Credential mapping schema.
+///
+/// Unknown keys fail the load: a misspelled or unsupported key (such as a
+/// `format` string) would otherwise be dropped silently and the credential
+/// injected without the intended header prefix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialMappingSchema {
     /// Name of the secret to inject.
     pub secret_name: String,
@@ -404,11 +409,16 @@ impl CredentialMappingSchema {
 }
 
 /// Credential injection location schema.
+///
+/// Unknown keys fail the load; see [`CredentialMappingSchema`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CredentialLocationSchema {
     /// Bearer token in Authorization header.
-    Bearer,
+    ///
+    /// Declared with an empty field set (rather than a unit variant) so that
+    /// `deny_unknown_fields` also rejects extra keys on this location.
+    Bearer {},
 
     /// Basic auth (password from secret, username in config).
     Basic { username: String },
@@ -431,7 +441,7 @@ pub enum CredentialLocationSchema {
 impl CredentialLocationSchema {
     fn to_credential_location(&self) -> CredentialLocation {
         match self {
-            CredentialLocationSchema::Bearer => CredentialLocation::AuthorizationBearer,
+            CredentialLocationSchema::Bearer {} => CredentialLocation::AuthorizationBearer,
             CredentialLocationSchema::Basic { username } => {
                 CredentialLocation::AuthorizationBasic {
                     username: username.clone(),
@@ -797,8 +807,14 @@ fn default_tool_setup_field_input_type() -> ToolSetupFieldInputType {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use crate::channels::wasm::ChannelCapabilitiesFile;
+    use crate::secrets::{CreateSecretParams, CredentialLocation, SecretsStore};
+    use crate::testing::credentials::test_secrets_store;
     use crate::tools::wasm::WasmApprovalPolicy;
     use crate::tools::wasm::capabilities_schema::{CapabilitiesFile, CredentialLocationSchema};
+    use crate::tools::wasm::credential_injector::CredentialInjector;
 
     #[test]
     fn test_parse_minimal() {
@@ -913,7 +929,7 @@ mod tests {
         assert_eq!(http.credentials.len(), 1);
         let cred = http.credentials.get("api_cred").unwrap();
         assert_eq!(cred.secret_name, "api_token");
-        assert!(matches!(cred.location, CredentialLocationSchema::Bearer));
+        assert!(matches!(cred.location, CredentialLocationSchema::Bearer {}));
         assert_eq!(cred.host_patterns, vec!["api.example.com", "*.example.com"]);
     }
 
@@ -942,6 +958,207 @@ mod tests {
             }
             _ => panic!("Expected Header location"),
         }
+    }
+
+    // ── Credential mapping strictness (WI#1015) ─────────────────────────
+
+    #[tokio::test]
+    async fn multica_sidecars_inject_bearer_authorization() {
+        for (label, json) in [
+            (
+                "multica-bridge",
+                include_str!("../../../tools-src/multica-bridge/multica-bridge.capabilities.json"),
+            ),
+            (
+                "multica",
+                include_str!("../../../channels-src/multica/multica.capabilities.json"),
+            ),
+        ] {
+            let file = CapabilitiesFile::from_json(json)
+                .unwrap_or_else(|e| panic!("{label} capabilities should parse: {e}"));
+            let http = file
+                .to_capabilities()
+                .http
+                .unwrap_or_else(|| panic!("{label} should declare http capabilities"));
+            let mapping = http
+                .credentials
+                .get("multica_api_token")
+                .unwrap_or_else(|| {
+                    panic!("{label} should declare the multica_api_token credential")
+                })
+                .clone();
+            assert_eq!(
+                mapping.location,
+                CredentialLocation::AuthorizationBearer,
+                "{label} must inject a bearer Authorization header"
+            );
+
+            let store = test_secrets_store();
+            store
+                .create(
+                    "user1",
+                    CreateSecretParams::new("multica_api_token", "mul_test_token"),
+                )
+                .await
+                .unwrap();
+            let injector = CredentialInjector::new(
+                HashMap::from([("multica_api".to_string(), mapping)]),
+                vec!["multica_api_token".to_string()],
+            );
+            let injected = injector
+                .inject("user1", "multica.example", &store)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                injected.headers.get("Authorization").map(String::as_str),
+                Some("Bearer mul_test_token"),
+                "{label} must send 'Authorization: Bearer <token>'"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_mapping_rejects_unknown_keys() {
+        let json = r#"{
+            "http": {
+                "credentials": {
+                    "multica_api": {
+                        "secret_name": "multica_api_token",
+                        "location": { "type": "bearer" },
+                        "format": "Bearer ${secret}",
+                        "host_patterns": ["*"]
+                    }
+                }
+            }
+        }"#;
+        let err = CapabilitiesFile::from_json(json)
+            .expect_err("an unknown credential mapping key must fail the load");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn credential_location_rejects_unknown_keys() {
+        for location in [
+            r#"{ "type": "header", "name": "Authorization", "format": "Bearer ${secret}" }"#,
+            r#"{ "type": "bearer", "prefix": "Bearer " }"#,
+            r#"{ "type": "query_param", "name": "token", "prefix": "Bearer " }"#,
+        ] {
+            let json = format!(
+                r#"{{
+                    "http": {{
+                        "credentials": {{
+                            "api_cred": {{
+                                "secret_name": "api_token",
+                                "location": {location},
+                                "host_patterns": ["api.example.com"]
+                            }}
+                        }}
+                    }}
+                }}"#
+            );
+            let err = CapabilitiesFile::from_json(&json)
+                .expect_err("an unknown credential location key must fail the load");
+            assert!(
+                err.to_string().contains("unknown field"),
+                "unexpected error for {location}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_tree_capability_files_still_parse() {
+        let tool_files: [(&str, &str); 8] = [
+            (
+                "cavepony",
+                include_str!("../../../tools-src/cavepony/cavepony-tool.capabilities.json"),
+            ),
+            (
+                "gitlab",
+                include_str!("../../../tools-src/gitlab/gitlab-tool.capabilities.json"),
+            ),
+            (
+                "gotify",
+                include_str!("../../../tools-src/gotify/gotify.capabilities.json"),
+            ),
+            (
+                "llm-context",
+                include_str!("../../../tools-src/llm-context/llm-context-tool.capabilities.json"),
+            ),
+            (
+                "vision-analyze",
+                include_str!(
+                    "../../../tools-src/vision-analyze/vision-analyze-tool.capabilities.json"
+                ),
+            ),
+            (
+                "web-search",
+                include_str!("../../../tools-src/web-search/web-search-tool.capabilities.json"),
+            ),
+            (
+                "multica-bridge",
+                include_str!("../../../tools-src/multica-bridge/multica-bridge.capabilities.json"),
+            ),
+            (
+                "lunarwing-gotify-tool",
+                include_str!("../../../lunarwing-gotify-tool/gotify.capabilities.json"),
+            ),
+        ];
+        for (label, json) in tool_files {
+            CapabilitiesFile::from_json(json)
+                .unwrap_or_else(|e| panic!("{label} capabilities should parse: {e}"));
+        }
+
+        let channel_files: [(&str, &str); 4] = [
+            (
+                "darkirc",
+                include_str!("../../../channels-src/darkirc/darkirc.capabilities.json"),
+            ),
+            (
+                "multica",
+                include_str!("../../../channels-src/multica/multica.capabilities.json"),
+            ),
+            (
+                "weechat",
+                include_str!("../../../channels-src/weechat/weechat.capabilities.json"),
+            ),
+            (
+                "xmpp",
+                include_str!("../../../channels-src/xmpp/xmpp.capabilities.json"),
+            ),
+        ];
+        for (label, json) in channel_files {
+            ChannelCapabilitiesFile::from_json(json)
+                .unwrap_or_else(|e| panic!("{label} channel capabilities should parse: {e}"));
+        }
+    }
+
+    #[test]
+    fn channel_credential_mapping_rejects_unknown_keys_through_flatten() {
+        let json = r#"{
+            "name": "test",
+            "capabilities": {
+                "http": {
+                    "credentials": {
+                        "api_cred": {
+                            "secret_name": "api_token",
+                            "location": { "type": "bearer" },
+                            "format": "Bearer ${secret}",
+                            "host_patterns": ["*"]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let err = ChannelCapabilitiesFile::from_json(json)
+            .expect_err("unknown keys must fail the channel capabilities load");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
