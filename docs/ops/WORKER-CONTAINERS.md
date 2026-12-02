@@ -5684,7 +5684,10 @@ spawn timeouts so `runGuard` uses its 10 s default (matching the CLI hook's own
 `timeout = 10` in `config/config.toml`; the guard's internal
 `ANALYSIS_TIMEOUT_MS = 2_000` still decides linearity and fails closed with
 "command analysis exceeded its time budget" instead of a killed process), and
-raised `--test-timeout` from 120 s to 600 s. Both are in
+raised `--test-timeout` from 120 s to 600 s. That deadline denial is a case in
+the words slice: a temporary copy of the hook with a 1 ms budget must refuse
+the 16 KB brace command with that reason, so the item's second acceptance box
+is checked on every gate run instead of only in a one-off copy. Both are in
 `kimicode4lunarwing/scripts/package.json` and
 `kimicode4lunarwing/scripts/headless_command_guard_test.ts` at this revision.
 
@@ -5721,6 +5724,18 @@ runs before the redirection slice was split out all passed (slowest file
 149.3 / 170.9 / 141.3 s); the five-slice shape was then measured once at each
 load. Before any split the same host took about 248 s at four loops for the
 single file, against 3.4 s for the next-slowest file.
+
+**Re-measured 2026-12-01 at `3d8b0f29f`, with the deadline-denial case added
+to the words slice.** Both in-image steps pass in three consecutive eight-loop
+runs on cores 0-3 — 186.6 / 183.8 / 177.2 s of test time, each 355 tests,
+352 pass, 0 fail, 3 skipped, with `npx tsc` clean. (The gate was
+354 / 351 / 0 / 3 in 140.9 s at the head before the new case.) The two
+heaviest slices run alone under the same load: `_pipes_test.js` 109 s for 25
+cases and `_words_test.js` 100 s for 37 cases, 18% and 17% of the 600 s
+limit. The new case never enters the deadline path at the real 2 s budget; it
+passes a copy with a 1 ms budget and asserts the denial reason, and the same
+16 KB input takes about 690 ms of analysis idle on this host, so the lowered
+budget cannot pass by accident.
 
 **Files that move together.** A new guard test slice must join
 `kimicode4lunarwing/scripts/package.json`'s `test` script and the `kimi`
