@@ -480,11 +480,15 @@ results without touching the screen.
 ## Live acceptance checklist
 
 Do these on a desktop you are prepared to have controlled, with nothing
-sensitive on screen. A first supervised pass on 2026-11-30 covered
-`desktop_status`/connect, output geometry, screenshots, clicking, Unicode text
-entry, key chords, saving and disconnect on Sway with the `wlr` backend; the
-multi-monitor, failure-path, portal and Hyprland-permission steps below remain
-to be run.
+sensitive on screen. A first supervised pass on 2026-11-30 (Sway, `wlr`
+backend; recorded on WI#927) covered parts of steps 2 to 4 only:
+`desktop_connect` with no dialog, a screenshot of the focused output, a click
+into a terminal editor, Unicode text entry with newlines (accented Latin,
+Greek, an emoji) verified byte for byte, `ctrl+s` with the file confirmed on
+disk, and a clean disconnect (`desktop_status` idle afterwards). Still to be
+run: step 1, the geometry match in step 2, the `region` zoom in step 3, the
+rest of step 4 (`ctrl+a`, Backspace, arrows, the browser `ctrl+shift+t`,
+scrolling and the drag), and steps 5 to 8.
 
 1. `desktop_status` before connecting: the probe shows the expected backend.
 2. `desktop_connect`, `desktop_list_outputs`: names and logical geometry match
