@@ -944,6 +944,22 @@ This audit covers the tenant-env-to-shell interpolation class. It relies on
 the existing admin trust boundary for registry/configuration and executable
 paths, and the public `render-units` path's tenant-name sanitization.
 
+**Sibling request-text audit (WI#1014):** root also builds curl request text
+from tenant-read credentials when it probes loopback endpoints (bridge
+`/v1/status`, the gateway readiness and TUI probes, and the SSH/DarkIRC/Brave
+secret uploads). curl expands backslash escapes in `-K` config strings and
+parses `-H`/`--header @-` text by line, so a value carrying a quote, a
+trailing backslash or a real CR/LF could add a header — or a second request —
+on root's connection. Every such site now routes the value through
+`curl_config_escape`, which escapes backslashes and double quotes and refuses
+control characters, and sites that hand the value to curl as header text
+refuse control characters via `header_value_is_single_line`. Both live in
+`mt-admin-lib/00-common.sh`; a new site must use them rather than
+interpolating the credential. Escaping keeps quotes working (a token with a
+double quote still authenticates), and
+`test-mt-admin-xmpp-bridge-verification.sh` asserts the single-request wire
+shape against a raw socket.
+
 `ic/scripts/tests/test-proxy-openrc-env-boundary.sh` renders and parses the
 actual init scripts with command-substitution, backtick and quote-breakout
 fixtures. It simulates OpenRC sourcing/argument handling using `/bin/sh`,

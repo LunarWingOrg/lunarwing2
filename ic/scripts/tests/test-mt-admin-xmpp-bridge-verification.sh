@@ -269,6 +269,158 @@ else
   printf 'SKIP: python3 unavailable; /proc listener fallback not exercised\n'
 fi
 
+# ── WI#1014: a tenant-owned bearer must stay inside one header line ─────────
+# The real _tenant_xmpp_status is exercised against a raw socket that records
+# the exact bytes curl puts on the wire. The tenant can rewrite its own
+# xmpp-bridge.env, so each case writes the token line a tenant could produce
+# and asserts one request, one Authorization line, and no injected header.
+# The helper is also checked statically: every -K header site in the library
+# must write the shared escaped value, never the raw credential.
+unescaped_sites="$(command grep -rnE -- '-K <\(printf .header = ' "$SCRIPT_DIR/../../mt-admin-lib" \
+  | command grep -v 'auth_config' || true)"
+if [[ -z "$unescaped_sites" ]]; then
+  pass 'every curl -K header site writes the shared escaped value'
+else
+  fail "curl -K site bypasses curl_config_escape: $unescaped_sites"
+fi
+
+if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+  mkdir -p "$fixture/env"
+  chmod 700 "$fixture/env"
+  cat >"$fixture/raw-listener.py" <<'PY'
+import socket
+import sys
+
+wire_path, port_path, expect = sys.argv[1], sys.argv[2], sys.argv[3]
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+with open(port_path, "w", encoding="utf-8") as handle:
+    handle.write(str(listener.getsockname()[1]))
+listener.settimeout(5)
+try:
+    conn, _ = listener.accept()
+except socket.timeout:
+    open(wire_path, "wb").close()
+    listener.close()
+    sys.exit(0)
+conn.settimeout(2)
+data = b""
+try:
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except socket.timeout:
+    pass
+with open(wire_path, "wb") as handle:
+    handle.write(data)
+if expect.encode("utf-8") in data:
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+else:
+    conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+conn.close()
+listener.close()
+PY
+
+  # <value> is the text between the quotes in the env file, exactly as the
+  # tenant would write it; the real reader's unescape runs on the way out.
+  write_bridge_env() {
+    printf 'XMPP_BRIDGE_TOKEN="%s"\n' "$1" >"$fixture/env/xmpp-bridge.env"
+    chmod 600 "$fixture/env/xmpp-bridge.env"
+  }
+
+  WIRE="" STATUS_RC=0
+  run_status_wire() {  # <expected Authorization header value>; sets WIRE, STATUS_RC
+    local expect="$1" port_file="$fixture/bridge-port" wire="$fixture/bridge-wire" listener_pid bridge_port
+    rm -f "$port_file" "$wire"
+    python3 "$fixture/raw-listener.py" "$wire" "$port_file" "Authorization: Bearer ${expect}" &
+    listener_pid=$!
+    for _ in $(seq 1 50); do
+      [[ -s "$port_file" ]] && break
+      sleep 0.1
+    done
+    bridge_port="$(cat -- "$port_file" 2>/dev/null || true)"
+    ports_get() { printf '%s\n' "$bridge_port"; }
+    set +e
+    _tenant_xmpp_status fixture >/dev/null 2>&1
+    STATUS_RC=$?
+    set -e
+    wait "$listener_pid" 2>/dev/null || true
+    WIRE="$(cat -- "$wire" 2>/dev/null || true)"
+  }
+
+  # A second (smuggled) request would start a line of its own; literal text
+  # inside the header value stays mid-line.
+  count_requests() { printf '%s' "$1" | command grep -cE $'^(GET|POST|PUT|DELETE|HEAD|PATCH) ' || true; }
+
+  write_bridge_env 'abc123'
+  run_status_wire 'abc123'
+  if [[ "$STATUS_RC" -eq 0 && "$WIRE" == *$'Authorization: Bearer abc123\r\n'* \
+      && "$(count_requests "$WIRE")" == 1 ]]; then
+    pass 'control: a plain token is sent as one header line'
+  else
+    fail "control token (rc=$STATUS_RC): $(printf '%s' "$WIRE" | od -An -c | head -6)"
+  fi
+
+  # File-level `\\r` / `\\n` (two backslashes) is the config escape that curl
+  # used to expand into a real CRLF and an injected header.
+  write_bridge_env 'abc\\r\\nX-Injected: yes'
+  run_status_wire 'abc\r\nX-Injected: yes'
+  if [[ "$STATUS_RC" -eq 0 && "$WIRE" == *$'Authorization: Bearer abc\\r\\nX-Injected: yes\r\n'* \
+      && "$WIRE" != *$'\r\nX-Injected:'* && "$(count_requests "$WIRE")" == 1 ]]; then
+    pass 'an escaped-CRLF token cannot add a header or a second request'
+  else
+    fail "CRLF token (rc=$STATUS_RC): $(printf '%s' "$WIRE" | od -An -c | head -6)"
+  fi
+
+  # The WI#1014 full exploit shape: a smuggled Content-Length plus a second
+  # request. With the value escaped it stays one Authorization line.
+  write_bridge_env 'abc\\r\\nContent-Length: 0\\r\\n\\r\\nGET //admin HTTP/1.1\\r\\nHost: x'
+  run_status_wire 'abc\r\nContent-Length: 0\r\n\r\nGET //admin HTTP/1.1\r\nHost: x'
+  if [[ "$STATUS_RC" -eq 0 && "$WIRE" != *$'\r\nContent-Length: 0\r\n\r\nGET /'* \
+      && "$(count_requests "$WIRE")" == 1 ]]; then
+    pass 'a smuggled Content-Length plus second request stays inside the header'
+  else
+    fail "smuggling token (rc=$STATUS_RC): $(printf '%s' "$WIRE" | od -An -c | head -8)"
+  fi
+
+  write_bridge_env 'abc\\'
+  run_status_wire 'abc\'
+  if [[ "$STATUS_RC" -eq 0 && "$WIRE" == *$'Authorization: Bearer abc\\\r\n'* \
+      && "$(count_requests "$WIRE")" == 1 ]]; then
+    pass 'a trailing backslash stays inside the header value'
+  else
+    fail "trailing-backslash token (rc=$STATUS_RC): $(printf '%s' "$WIRE" | od -An -c | head -6)"
+  fi
+
+  # Negative control: escaping must not reject or alter a token that carries a
+  # quote a real bridge would compare byte for byte.
+  write_bridge_env 'ab\"cd'
+  run_status_wire 'ab"cd'
+  if [[ "$STATUS_RC" -eq 0 && "$WIRE" == *$'Authorization: Bearer ab"cd\r\n'* \
+      && "$(count_requests "$WIRE")" == 1 ]]; then
+    pass 'a token with an embedded quote still authenticates'
+  else
+    fail "embedded-quote token (rc=$STATUS_RC): $(printf '%s' "$WIRE" | od -An -c | head -6)"
+  fi
+
+  if curl_config_escape $'abc\rdef' >/dev/null 2>&1; then
+    fail 'a real CR is not refused by curl_config_escape'
+  else
+    pass 'a real CR is refused rather than escaped'
+  fi
+  if header_value_is_single_line $'abc\ndef'; then
+    fail 'a real LF is not refused by header_value_is_single_line'
+  else
+    pass 'a real LF is refused for argv/stdin header text'
+  fi
+else
+  printf 'SKIP: python3/curl unavailable; WI#1014 wire cases not exercised\n'
+fi
+
 LISTENER_PID=4101
 MANAGED_PID=4202
 REPORTED_COMMIT=abc12345

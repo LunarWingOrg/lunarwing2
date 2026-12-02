@@ -2970,8 +2970,12 @@ upload_tenant_ssh_key() {
   fi
 
   # Keep the credential out of argv and process listings. curl reads this
-  # anonymous config FD for both readiness and upload requests.
+  # anonymous config FD for both readiness and upload requests. A value that
+  # cannot be a single header line is refused before any request is sent.
   local auth_header="Authorization: Bearer ${ssh_api_token}"
+  local auth_config
+  auth_config="$(curl_config_escape "$auth_header")" \
+    || { say "ERROR: SSH_API_TOKEN is not a single-line header value; staged key not uploaded" >&2; return 1; }
 
   # WI#423 (run-171 LS-2): the staged key sits in the tenant-writable env
   # dir, so root must not open it directly — a symlink planted there would
@@ -2995,7 +2999,7 @@ upload_tenant_ssh_key() {
   # Wait for the gateway to be reachable (it may still be starting up).
   local i=0
   while ! curl -sf --max-time 2 \
-      -K <(printf 'header = "%s"\n' "$auth_header") \
+      -K <(printf 'header = "%s"\n' "$auth_config") \
       "http://127.0.0.1:${http_port}/agent/status" >/dev/null 2>&1; do
     i=$((i + 1))
     [[ $i -lt 15 ]] || { rm -f -- "$key_snapshot"; say "WARNING: authenticated SSH API not reachable on port $http_port after repeated probes; SSH key not uploaded" >&2; return 1; }
@@ -3007,7 +3011,7 @@ upload_tenant_ssh_key() {
   upload_result="$(jq -n --rawfile key "$key_snapshot" '{key_data: $key}' | \
     curl -sf -X POST "http://127.0.0.1:${http_port}/hosts/${ssh_host}/key" \
       -H "Content-Type: application/json" \
-      -K <(printf 'header = "%s"\n' "$auth_header") \
+      -K <(printf 'header = "%s"\n' "$auth_config") \
       -d @- 2>/dev/null)" || upload_rc=$?
   rm -f -- "$key_snapshot"
   if [[ "$upload_rc" -ne 0 ]]; then
@@ -3069,11 +3073,14 @@ upload_tenant_darkirc_secret() {
   # reading an anonymous process-substitution FD (never argv) so neither
   # credential appears in /proc/<pid>/cmdline or shell history.
   local auth_header="Authorization: Bearer ${gateway_token}"
+  local auth_config
+  auth_config="$(curl_config_escape "$auth_header")" \
+    || { say "WARNING: GATEWAY_AUTH_TOKEN is not a single-line header value; DarkIRC adapter secret not uploaded" >&2; return 1; }
   upload_result="$(jq -n --arg secret "$darkirc_adapter_secret" \
     '{secrets:{darkirc_adapter_secret:$secret},fields:{}}' | \
     curl -sf -X POST "http://127.0.0.1:${gateway_port}/api/extensions/darkirc/setup" \
       -H "Content-Type: application/json" \
-      -K <(printf 'header = \"%s\"\\n' "$auth_header") \
+      -K <(printf 'header = "%s"\n' "$auth_config") \
       -d @- 2>&1)" || true
 
   if echo "$upload_result" | jq -e '.success == true' >/dev/null 2>&1; then
@@ -3120,11 +3127,14 @@ upload_tenant_brave_search_secret() {
   fi
 
   local auth_header="Authorization: Bearer $gateway_token"
+  local auth_config
+  auth_config="$(curl_config_escape "$auth_header")" \
+    || { say "WARNING: GATEWAY_AUTH_TOKEN is not a single-line header value; Brave key not uploaded" >&2; return 1; }
   upload_result="$(jq -n --arg secret "$brave_key" \
     '{secrets:{brave_api_key:$secret},fields:{}}' | \
     curl -sf -X POST "http://127.0.0.1:${gateway_port}/api/extensions/web-search/setup" \
       -H "Content-Type: application/json" \
-      -K <(printf 'header = \"%s\"\n' "$auth_header") \
+      -K <(printf 'header = "%s"\n' "$auth_config") \
       -d @- 2>&1)" || true
 
   if echo "$upload_result" | jq -e '.success == true' >/dev/null 2>&1; then

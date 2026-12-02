@@ -774,7 +774,7 @@ _tui_http_code() {  # <url> [extra curl args...]
 
 # Returns 0 (verified, or skipped with a warning) or 2 (token rejected).
 _tui_gateway_probe() {  # <tenant> <url> <token>
-  local tenant="$1" url="$2" token="$3" code hostport host port tenant_uid owner try last=""
+  local tenant="$1" url="$2" token="$3" code hostport host port tenant_uid owner try last="" auth_config
   code="$(_tui_http_code "$url/api/health")"
   if [[ "$code" != 200 ]]; then
     say "  verify:  gateway not reachable now (GET /api/health -> $code); files kept, the token works once the daemon serves"
@@ -787,6 +787,7 @@ _tui_gateway_probe() {  # <tenant> <url> <token>
     say "  verify:  authenticated probe skipped (non-loopback URL; the token is not sent off-host)"
     return 0
   fi
+  auth_config="$(curl_config_escape "Authorization: Bearer ${token}")" || return 2
   tenant_uid="$(id -u "$tenant" 2>/dev/null)" || tenant_uid=""
   for ((try = 1; try <= 4; try++)); do
     # Re-checked before every try: the listener can change during the ~8 s.
@@ -797,7 +798,7 @@ _tui_gateway_probe() {  # <tenant> <url> <token>
       return 0
     fi
     last="$(_tui_http_code "$url/api/gateway/status" \
-      -K <(printf 'header = "Authorization: Bearer %s"\n' "$token"))"
+      -K <(printf 'header = "%s"\n' "$auth_config"))"
     if [[ "$last" == 200 ]]; then
       say "  verify:  ok (GET /api/gateway/status -> 200)"
       return 0
@@ -831,7 +832,7 @@ _tui_http_body() {  # <url> <file> [extra curl args...]
 # master token unreadable); TUI_SUPPORT_REASON says why. The body never
 # reaches stdout; the master token travels only in the curl -K config.
 _tui_client_tokens_supported() {  # <tenant> <env_path> <url>
-  local tenant="$1" env_path="$2" url="$3" code hostport host port tenant_uid owner token="" body features rc=3
+  local tenant="$1" env_path="$2" url="$3" code hostport host port tenant_uid owner token="" body features rc=3 auth_config
   TUI_SUPPORT_REASON=""
   code="$(_tui_http_code "$url/api/health")"
   if [[ "$code" != 200 ]]; then
@@ -858,9 +859,11 @@ _tui_client_tokens_supported() {  # <tenant> <env_path> <url>
     TUI_SUPPORT_REASON="GATEWAY_AUTH_TOKEN of the tenant could not be read or is malformed"
     return 3
   fi
+  auth_config="$(curl_config_escape "Authorization: Bearer ${token}")" \
+    || { token=""; TUI_SUPPORT_REASON="GATEWAY_AUTH_TOKEN is not a single header line"; return 3; }
   body="$(mktemp)" || { token=""; TUI_SUPPORT_REASON="could not create a temporary file"; return 3; }
   code="$(_tui_http_body "$url/api/chat/capabilities" "$body" \
-    -K <(printf 'header = "Authorization: Bearer %s"\n' "$token"))"
+    -K <(printf 'header = "%s"\n' "$auth_config"))"
   token=""
   case "$code" in
     200)
