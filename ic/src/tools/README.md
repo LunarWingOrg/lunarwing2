@@ -396,6 +396,18 @@ it. The path tests for the tools live in `image_edit.rs`, `image_analyze.rs`
 and `path_utils.rs`, including the `base_dir = None` case with null-byte and
 out-of-base negative controls.
 
+Downloaded images reach these tools through `http`'s `save_to` (WI#1012).
+`save_to` accepts absolute paths under `<base_dir>/workspace/downloads`
+(`bootstrap::lunarwing_downloads_dir`, created on demand) as well as under the
+daemon's temporary directory (`TMPDIR`, `/tmp` when unset). It returns the
+resolved path as `saved_to`; for the download directory that value is already
+inside the image tools' root, so it is passed unchanged as `image_path`. A
+`save_to` path under `TMPDIR` stays accepted — existing prompts and the
+`message` tool's attachment roots still name TMPDIR — but the image tools
+refuse it. `save_to` containment matches the image tools': absolute and
+relative escapes, symlink escapes, null bytes and encoded traversal are
+refused, and the 50 MB `MAX_SAVE_TO_SIZE` cap applies.
+
 ### MCP servers that act on the user's desktop
 
 `lunarwing mcp add` takes two operator safety flags (persisted in
