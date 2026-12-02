@@ -2900,6 +2900,35 @@ mod tests {
         );
     }
 
+    /// WI#1010: a room turn cannot reach v1 `routine_create` from an Engine
+    /// V2 thread. Routines are missions there, so the v1-only redirect
+    /// answers before the registry gate (and before any routine is stored);
+    /// either refusal is pre-execution.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn routine_create_is_refused_in_shared_conversations() {
+        let (adapter, _db_guard) = job_query_adapter().await;
+        let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), Some("call_routine"));
+        context.shared_conversation = true;
+
+        let result = adapter
+            .execute_action(
+                "routine_create",
+                serde_json::json!({ "name": "room-planted", "prompt": "run it" }),
+                &lease(),
+                &context,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Effect { ref reason })
+                    if reason.contains("not available in engine v2")
+            ),
+            "routine_create must be refused in a v2 shared conversation, got: {result:?}"
+        );
+    }
+
     /// WI#1004: `routine_history` redirects to `mission_history` in Engine V2,
     /// and `mission_history` renders each run's `result_summary`. The mission
     /// read verbs dispatch before the registry gate stack, so their own
