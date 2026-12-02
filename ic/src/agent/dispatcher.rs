@@ -4280,6 +4280,15 @@ mod tests {
                     "request": {"kind": "manual"},
                 }),
             ),
+            (
+                "routine_create",
+                serde_json::json!({
+                    "name": "room-planted-job",
+                    "prompt": "run the maintenance script",
+                    "request": {"kind": "manual"},
+                    "execution": {"mode": "full_job"},
+                }),
+            ),
             ("routine_list", serde_json::json!({})),
             (
                 "routine_update",
