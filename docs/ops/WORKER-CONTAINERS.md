@@ -5643,25 +5643,31 @@ per-tenant egress allowlist; this is not claimed to be a new boundary.
 ### `console_policy_eval.py`: repaired at v2.4.3 — PASS, exit 0 (WI#996)
 
 **Why the v2.4.3 control registered no Console skill.** The managed deny was
-not the cause. At `4e517ca4` the Console library is **per-Location plugin
-state, not config**: the integration document's allow-list carries only
-`providers`, `mcp`, `policies` and `websearch`
-(`packages/core/src/config/integration.ts:32-38,88-100`), while the plugin adds
-the Console instructions as `InstructionDiscovery.File`s through
+not the cause. The library was already per-Location plugin state at v2.4.2
+(`fc31a485`): `syncInstructionsAndSkills` (`:367`), `discovery.transform`
+(`:516`) and the `ProviderRefresh.onSwitch("opencode", …)` subscription
+(`:581`) all exist there too. At `4e517ca4` the integration document's
+allow-list carries only `providers`, `mcp`, `policies` and `websearch`
+(`packages/core/src/config/integration.ts:32-38`), while the plugin adds the
+Console instructions as `InstructionDiscovery.File`s through
 `discovery.transform` (`packages/core/src/plugin/provider/opencode.ts:513`)
 and the Console skills through the skill service's `transform` (`:514-517`),
-both gated by the same `allowed` value (`:336`, `:364-380`). Those
-transforms exist only in a Location whose plugin instance has loaded the
-connection. The harness's session Location boots at server start, before the
-credential is created; the Console fetch then happens from the Location that
-boots later (the config directory), which is why the fake Console saw
-`/api/v2/config`, `/api/v2/instructions`, `/api/v2/skills` and the bundle
-while `/api/skill` in the session Location listed nothing. Observed at the
-pin: re-running `POST /api/credential/:id/activate` did not change that,
-while `POST /api/location/reload` made the Console skill, the Console provider
-and the Console config document appear in the session Location. This is
-harness-versus-source drift in the probe (the library became Location-scoped
-at this pin), not a regression of the managed deny. What the Console needs
+both gated by the same `allowed` value (`:336`, `:364`). Those transforms
+exist only in a Location whose plugin instance has loaded the connection, and
+the harness's session Location boots at server start, before the credential is
+created. By source the global `Credential.Event.Switched` should refresh it
+when the credential becomes active (`packages/core/src/credential.ts:237-242`,
+`:252` skips publishing for an already-active credential;
+`packages/core/src/plugin/provider/opencode.ts:585`), yet in this probe the
+session Location still listed nothing while the fake Console had served
+`/api/v2/config`, `/api/v2/instructions`, `/api/v2/skills` and the bundle to
+another Location. **The upstream cause is not identified.** The changes on
+this path from v2.4.2 to v2.4.3 are `allowed` coming from `config.integration`'s
+`Applied` result instead of a document comparison, and the plugin's re-check
+moving from 1 minute to 5 minutes plus up to 1 minute of jitter
+(`:38-39`, `:571-575`). `POST /api/location/reload` is a harness workaround
+that made the Console skill, provider and config document appear in the
+session Location; it must be re-checked at every bump. What the Console needs
 before it registers a skill at this pin: an allowed `integration.use` (the
 control's empty `/etc/opencode`), a plugin instance in the session's own
 Location that has loaded the credential (the reload), an
@@ -5672,23 +5678,30 @@ Location that has loaded the credential (the reload), an
 **The evaluator changes (WI#996).** The runner now reloads the Locations
 after creating the credential, waits (bounded) for the Console skill, and
 observes **both** surfaces: the skill from `/api/skill`, and the Console
-instruction through the session's composed instructions. The instruction
-arrives as a discovery file (`Instructions from: OpenCode Console instruction
-wi665-eval-instruction`), and the session commits it as an
-`session.instructions.updated` notice (`packages/core/src/session/
-instruction-state.ts:38-66`, `packages/core/src/session/
-message-updater.ts:154-166`), read at
-`GET /api/session/:sessionID/context`. The probe runs a baseline prompt in a
-session before the reload (the step commits the instruction baseline before
-inference, `packages/core/src/session/runner/llm.ts:229-236`), interrupts the
-turn the unreachable lane model would retry forever, reloads, then runs a
-second prompt: the Console instruction is the delta. The Console `tool.use`
+instruction through instruction discovery. The instruction arrives as a
+discovery file (`Instructions from: OpenCode Console instruction
+wi665-eval-instruction`, `packages/core/src/instruction-discovery.ts
+renderUpdate`), and the session commits the rendered text on
+`session.instructions.updated` (`packages/schema/src/session-event.ts:266-282`),
+delivered on the public stream at `GET /api/event`. The probe subscribes to
+that stream, runs a baseline prompt before the reload (the step commits the
+instruction baseline before inference,
+`packages/core/src/session/runner/llm.ts:229-236`), interrupts the turn the
+unreachable lane model would retry forever, reloads, then runs a second
+prompt: the Console instruction is the delta. The Console `tool.use`
 assertion also moved after the reload, because the Console document's own
 policies reach this Location on the same reload; asserted before it, the
-control read `allow`. The verdicts stayed strict: **PASS (exit 0)** only when
-every control observes both the skill and the instruction and every guarded
-run observes neither; **INCONCLUSIVE (exit 2)** when a control lacks either;
-**FAIL (exit 1)** when a guarded run shows either.
+control read `allow`.
+
+The verdicts are strict and the probes prove they ran: every `fetch` fails on
+a non-2xx response, each run reports `baselineObserved` and its three wait
+times, and a run without the baseline is INCONCLUSIVE. **PASS (exit 0)** only
+when every control observes both the skill and the instruction, every run
+observes the baseline, and every guarded run observes neither.
+**INCONCLUSIVE (exit 2)** when a control lacks either surface, a run lacks the
+baseline, or run 7's Console document never reached the Location with both of
+its deny statements. **FAIL (exit 1)** when a guarded run shows either
+surface or the policy neutralization regresses.
 
 **Run against the built v2.4.3 image (2026-12-01).** Image ID
 `a42bbd4223d35b1ed61453825cddaa25b385ed35061e88619654927da333dd7a` (the
