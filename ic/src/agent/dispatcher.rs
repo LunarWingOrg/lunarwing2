@@ -4228,6 +4228,128 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// WI#1010: build the routine lifecycle tools the way the daemon
+    /// registers them (they need a live engine), with a disposable test
+    /// database.
+    #[cfg(feature = "libsql")]
+    async fn routine_tools() -> (Arc<ToolRegistry>, tempfile::TempDir) {
+        use crate::agent::routine_engine::{RoutineEngine, SandboxReadiness};
+        use crate::config::RoutineConfig;
+        use crate::workspace::Workspace;
+
+        let (store, db_guard) = crate::testing::test_db().await;
+        let tools = Arc::new(ToolRegistry::new());
+        let workspace = Arc::new(Workspace::new_with_db(
+            "dispatcher-room",
+            Arc::clone(&store),
+        ));
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::channel(1);
+        let engine = Arc::new(RoutineEngine::new(
+            RoutineConfig::default(),
+            Arc::clone(&store),
+            Arc::new(crate::testing::StubLlm::new("dispatcher-room")),
+            workspace,
+            notify_tx,
+            None,
+            None,
+            Arc::clone(&tools),
+            Arc::new(SafetyLayer::new(&SafetyConfig {
+                max_output_length: 1_000,
+                injection_check_enabled: false,
+            })),
+            SandboxReadiness::DisabledByConfig,
+        ));
+        tools.register_routine_tools(store, engine);
+        (tools, db_guard)
+    }
+
+    /// WI#1010: a room turn must not plant, list, rewrite or delete routines
+    /// that fire autonomously on the owner's identity. The v1 preflight
+    /// refuses the whole lifecycle family before any tool body runs.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn room_routine_tools_are_denied() {
+        let (tools, _db_guard) = routine_tools().await;
+        let mut failures = Vec::new();
+        for (name, arguments) in [
+            (
+                "routine_create",
+                serde_json::json!({
+                    "name": "room-planted",
+                    "prompt": "run the maintenance script",
+                    "request": {"kind": "manual"},
+                }),
+            ),
+            (
+                "routine_create",
+                serde_json::json!({
+                    "name": "room-planted-job",
+                    "prompt": "run the maintenance script",
+                    "request": {"kind": "manual"},
+                    "execution": {"mode": "full_job"},
+                }),
+            ),
+            ("routine_list", serde_json::json!({})),
+            (
+                "routine_update",
+                serde_json::json!({"name": "room-planted", "enabled": false}),
+            ),
+            (
+                "routine_delete",
+                serde_json::json!({"name": "room-planted"}),
+            ),
+        ] {
+            let tool = tools.get(name).await.expect("registered routine tool");
+            if tool.allows_shared_conversation() {
+                failures.push(format!("{name} is not private-only"));
+            }
+            let call = ToolCall {
+                id: crate::llm::generate_tool_call_id(0, 0),
+                name: name.to_string(),
+                arguments,
+                reasoning: None,
+            };
+            let outputs =
+                run_memory_batch_turn(weechat_message(false), vec![call], Arc::clone(&tools)).await;
+            match outputs.first() {
+                Some(output) if output.contains("cannot run in shared channels") => {}
+                other => failures.push(format!(
+                    "{name} was not refused before execution: {other:?}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// WI#1010 control: the same create call in a direct conversation reaches
+    /// the tool body and stores the routine under the calling identity.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn direct_conversation_routine_create_still_succeeds() {
+        let (tools, _db_guard) = routine_tools().await;
+        let call = ToolCall {
+            id: crate::llm::generate_tool_call_id(0, 0),
+            name: "routine_create".to_string(),
+            arguments: serde_json::json!({
+                "name": "dm-created",
+                "prompt": "summarize the inbox",
+                "request": {"kind": "manual"},
+            }),
+            reasoning: None,
+        };
+        let outputs =
+            run_memory_batch_turn(weechat_message(true), vec![call], Arc::clone(&tools)).await;
+        let output = outputs.first().expect("routine_create output");
+        assert!(
+            !output.contains("cannot run in shared channels"),
+            "a direct conversation must not hit the shared gate: {output}"
+        );
+        assert!(
+            output.contains("created"),
+            "routine_create must execute in a direct conversation: {output}"
+        );
+    }
+
     /// WI#1004: a direct conversation keeps full access to the same four
     /// tools; they execute instead of being refused by the shared gate.
     #[cfg(feature = "libsql")]
@@ -4265,6 +4387,35 @@ mod tests {
         assert!(
             outputs[0].contains("\"returned\""),
             "list_jobs did not execute in a direct turn: {outputs:#?}"
+        );
+    }
+
+    /// WI#1003: `message` is the outbound-egress tool and is refused in a
+    /// room before it can attach or deliver tenant state.
+    #[tokio::test]
+    async fn message_tool_is_denied_in_weechat_group_buffers() {
+        use crate::llm::Role;
+
+        let provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "message",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register_sync(Arc::new(crate::tools::builtin::MessageTool::new(Arc::new(
+            crate::channels::ChannelManager::new(),
+        ))));
+        run_loop_turn(weechat_message(false), provider.clone(), tools).await;
+
+        let requests = provider.requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(requests.len(), 2, "tool turn + answer turn");
+        let denied = requests[1]
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("tool result");
+        assert!(
+            denied.content.contains("cannot run in shared channels"),
+            "message must be denied in a WeeChat room: {}",
+            denied.content
         );
     }
 

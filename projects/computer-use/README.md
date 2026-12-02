@@ -8,14 +8,20 @@ network listener, starts no relay and uploads nothing to third parties (the
 only outbound connection is the optional, operator-configured LunarVision
 endpoint described below).
 
-Status: **not yet tested against a real compositor.** The automated suite
-drives every layer (MCP framing, frame guard, coordinate mapping, the Wayland
-wire protocol, keymap generation, grim invocation, the portal D-Bus sequence)
+Status: **live-tested under human supervision on Sway (`wlr` backend); the
+`portal` backend still awaits live acceptance.** The automated suite drives
+every layer (MCP framing, frame guard, coordinate mapping, the Wayland wire
+protocol, keymap generation, grim invocation, the portal D-Bus sequence)
 against fakes: a fake compositor on a socket pair, a fake `grim` runner and
 fake D-Bus/GStreamer objects. The opcode tables were checked against the
 protocol XML and against Hyprland 0.57.2's generated interface tables, and the
-generated keymaps compile with libxkbcommon 1.13, but no input has been sent
-to a live session. Run the acceptance checklist at the end before relying on it.
+generated keymaps compile with libxkbcommon 1.13. On 2026-11-30 a
+human-supervised pass on a live Sway session connected over the `wlr` backend,
+captured a monitor, clicked into a text editor, typed ASCII, accented Latin,
+Greek and emoji text exactly, sent a save chord, verified the file on disk and
+disconnected cleanly. The `portal` backend (GNOME, KDE Plasma, COSMIC) and the
+failure-path steps of the acceptance checklist below have not been run; run
+the checklist before relying on them.
 
 ## Supported desktops
 
@@ -416,7 +422,8 @@ connector forgets the token and deletes the file, so the next
 
 ## Limitations
 
-- Not verified on a live compositor (see Status).
+- Live-verified only on Sway with the `wlr` backend; the `portal` backend and
+  the failure-path checklist steps have not been exercised (see Status).
 - Monitors only: no window capture, no clipboard, no accessibility tree, no
   cursor-position query.
 - The locked screen and the login greeter are out of reach.
@@ -473,7 +480,15 @@ results without touching the screen.
 ## Live acceptance checklist
 
 Do these on a desktop you are prepared to have controlled, with nothing
-sensitive on screen:
+sensitive on screen. A first supervised pass on 2026-11-30 (Sway, `wlr`
+backend; recorded on WI#927) covered parts of steps 2 to 4 only:
+`desktop_connect` with no dialog, a screenshot of the focused output, a click
+into a terminal editor, Unicode text entry with newlines (accented Latin,
+Greek, an emoji) verified byte for byte, `ctrl+s` with the file confirmed on
+disk, and a clean disconnect (`desktop_status` idle afterwards). Still to be
+run: step 1, the geometry match in step 2, the `region` zoom in step 3, the
+rest of step 4 (`ctrl+a`, Backspace, arrows, the browser `ctrl+shift+t`,
+scrolling and the drag), and steps 5 to 8.
 
 1. `desktop_status` before connecting: the probe shows the expected backend.
 2. `desktop_connect`, `desktop_list_outputs`: names and logical geometry match

@@ -59,7 +59,10 @@ impl ImageAnalyzeTool {
     /// (WI#1002/WI#1005). A tool built without a base directory fails closed.
     /// The file must be a regular file of at most [`MAX_IMAGE_SOURCE_BYTES`],
     /// so a directory, device, or oversized file is never read.
-    async fn read_image_bytes(&self, image_path: &str) -> Result<Vec<u8>, ToolError> {
+    ///
+    /// `pub(crate)` so the WI#1012 regression test can feed it the `saved_to`
+    /// path `http` returns for a workspace download.
+    pub(crate) async fn read_image_bytes(&self, image_path: &str) -> Result<Vec<u8>, ToolError> {
         read_file_within_base(image_path, self.base_dir.as_deref(), MAX_IMAGE_SOURCE_BYTES).await
     }
 }
@@ -75,12 +78,24 @@ impl Tool for ImageAnalyzeTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let image_path_description = match &self.base_dir {
+            Some(dir) => format!(
+                "Absolute path to the image file inside the on-disk workspace {workspace} \
+                 (for example '{workspace}/downloads/photo.jpg'), or a path relative to that \
+                 workspace (for example 'downloads/photo.jpg'). The `http` tool's save_to \
+                 returns a path here as `saved_to`; pass it unchanged.",
+                workspace = dir.display()
+            ),
+            None => "Path to the image file under the on-disk workspace \
+                     (for example 'downloads/photo.jpg')"
+                .to_string(),
+        };
         serde_json::json!({
             "type": "object",
             "properties": {
                 "image_path": {
                     "type": "string",
-                    "description": "Path to the image file in the workspace (e.g., 'images/photo.jpg')"
+                    "description": image_path_description
                 },
                 "question": {
                     "type": "string",
@@ -351,6 +366,28 @@ mod tests {
         assert!(
             !tool.allows_shared_conversation(),
             "image_analyze sends host file bytes to a provider and must not run in shared conversations"
+        );
+    }
+
+    /// WI#1012: a downloaded file under TMPDIR is not in the image tools'
+    /// root, so the path is refused even though `http`'s save_to accepts it.
+    #[tokio::test]
+    async fn test_read_image_bytes_refuses_tmp_path_outside_workspace() {
+        let workspace = TempDir::new().unwrap();
+        let tmp_file = std::env::temp_dir().join("lunarwing-wi1012-image-analyze.png");
+        std::fs::write(&tmp_file, b"png-bytes").unwrap();
+        let tool = ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            Some(workspace.path().to_path_buf()),
+        );
+
+        let result = tool.read_image_bytes(tmp_file.to_str().unwrap()).await;
+        let _ = std::fs::remove_file(&tmp_file);
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "a TMPDIR path must be refused by image_analyze, got: {result:?}"
         );
     }
 }

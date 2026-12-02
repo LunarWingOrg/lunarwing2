@@ -38,10 +38,14 @@
   drags, scrolling, key chords and text entry through either the wlroots
   virtual-pointer/virtual-keyboard protocols or the XDG RemoteDesktop portal.
   It opens no listener and uploads nothing; the only outbound connection is
-  the optional operator-configured LunarVision endpoint. **It has not been
-  tested against a real compositor**: the suite drives every layer against
-  fakes and the README's acceptance checklist is the gate before relying on
-  it. A connector screenshot is now resized inside the connector's own
+  the optional operator-configured LunarVision endpoint. **A human-supervised
+  pass on a live Sway session (`wlr` backend) exercised it end to end on
+  2026-11-30**: connect, monitor screenshot, click, Unicode text entry (ASCII,
+  accented Latin, Greek and emoji), key chords, save and disconnect all
+  worked, with the file verified on disk (WI#927). The `portal` backend
+  (GNOME, KDE Plasma, COSMIC) and the failure-path acceptance steps still
+  await a live run; the README's acceptance checklist covers them. A connector
+  screenshot is now resized inside the connector's own
   budget instead of failing the daemon's stdio line cap, and the engine stashes
   an action image only for effects that carry one, so a room turn cannot
   accumulate owner-screen bytes the result said were omitted.
@@ -329,11 +333,14 @@
   command that reads them:
   `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
   port-binding failure itself is tracked in WI#994 and is not claimed fixed.
-- **OpenCode v1 stays at `v1.19.6` at `f4e363c8…`, Pebble keeps
-  `2d0f3786…`, and LunarDepth stays at `ca905dfe5…`.** All three were
-  re-resolved; none moved, and LunarDepth's pin is unchanged from v2.2.2.0.
-  Base images, the Debian snapshot `20261105T082236Z`, Node `22.23.4`,
-  pnpm `11.7.0` and Bun `1.4.4` are unchanged.
+- **OpenCode v1 stays at `v1.19.6` at `f4e363c8…` and Pebble keeps
+  `2d0f3786…`.** Both were re-resolved and did not move. **LunarDepth moves to
+  `30dd277ec…`** (WI#1008): `cross-spawn` 7.0.6 failed the CRITICAL scan on
+  CVE-2026-137199, the app lockfile now resolves 7.1.2 (lunardepth!51), and the
+  runtime stage no longer carries the base image's bundled npm, whose own
+  `cross-spawn` was the second copy. Base images, the Debian snapshot
+  `20261105T082236Z`, Node `22.23.4`, pnpm `11.7.0` and Bun `1.4.4` are
+  unchanged.
 
 ## Operations and tenant lifecycle
 
@@ -404,14 +411,14 @@
 |---|---|
 | Owned packages / core Rust | Eleven packages at `2.2.3` (daemon, five workspace crates, XMPP bridge, four WASM channels); Rust 2024, MSRV `1.96.1` |
 | WASM runtime | Wasmtime/WASI `48.0.10` pinned in `ic/Cargo.toml` and resolved in `ic/Cargo.lock`; `[bans]` denies `wasmtime` and `wasmtime-wasi` from `48.0.0` to `<48.0.10`; the `wasmtime-internal-cache` patch is rebased on the 48 line and keeps `zstd` 0.14 |
-| Channel registry | darkirc `0.1.19`, multica `0.1.23`, weechat `0.2.20`, xmpp `0.1.26` |
-| Tool registry | cavepony-tool `0.4.14`, gitlab `0.1.20`, gotify `0.1.10`, llm-context `0.1.12`, multica-bridge `0.1.13`, ssh `0.1.11`, vision-analyze `0.2.6`, voice-transcribe `0.1.11`, web-search `0.2.13` |
-| External workers | Kimi Code `2.8.1`, OpenCode `v1.19.6` (`f4e363c82…`), OpenCode 2 `v2.4.3` (`4e517ca4…`), Pebble `2d0f3786…`, LunarDepth `ca905dfe5…` |
+| Channel registry | darkirc `0.1.19`, multica `0.1.24`, weechat `0.2.20`, xmpp `0.1.26` |
+| Tool registry | cavepony-tool `0.4.15`, gitlab `0.1.21`, gotify `0.1.10`, llm-context `0.1.13`, multica-bridge `0.1.14`, ssh `0.1.12`, vision-analyze `0.2.8`, voice-transcribe `0.1.12`, web-search `0.2.14` |
+| External workers | Kimi Code `2.8.1`, OpenCode `v1.19.6` (`f4e363c82…`), OpenCode 2 `v2.4.3` (`4e517ca4…`), Pebble `2d0f3786…`, LunarDepth `30dd277ec…` |
 | Worker toolchain | Debian snapshot `20261105T082236Z`; Node `22.23.4` (Kimi, LunarDepth); pnpm `11.7.0` (LunarDepth); Bun `1.4.4` (OpenCode lanes) |
 | Sandbox | Linux default `proxy-enforced`; `tunnel` opt-in; optional version-1 `capability_manifest` that can only narrow host policy; one credential-free git grant (`git-remotes`) when `SANDBOX_GIT_REMOTES` is set; relay serves 32 live connections and reaps them |
 | Room conversations | Explicit `chat_type`/`xmpp_type` stamps only; no `-relay` suffix inference; group prompt omits `MEMORY.md`, daily logs, generated profile content, `BOOTSTRAP.md` and `TOOLS.md`; memory, attachment-store and `knowledge_*` tools are refused in shared conversations; silence token `NO_REPLY`, held back from response deltas; `system_prompt_scope` and `system_prompt_sections` recorded per thread |
 | Runtime estimation | Observe by default; approval hints need `LUNARWING_TOOL_ESTIMATES=1`; tool models per-user, per-tool; LLM call timing daemon-wide (`LUNARWING_LLM_TIMINGS=0` disables); A4 evaluation carries `gate_pass`; all in memory, lost on restart |
-| Computer use | Optional stdio MCP server under `projects/computer-use/`; Python 3.10+; `wlr` and `portal` backends; no listener; not yet tested against a real compositor |
+| Computer use | Optional stdio MCP server under `projects/computer-use/`; Python 3.10+; `wlr` and `portal` backends; no listener; live-tested under human supervision on Sway (`wlr` backend) on 2026-11-30, `portal` backend not yet live-tested |
 | Terminal client / local REPL | Wingtip `0.1.0` over HTTP/SSE; TUI history recovery covers the daemon's 2,530 s longest late window while the legacy `unanswered` seal stays at 610 s; daemon Unix socket supports protocol 1 and legacy compatibility responses |
 | Advisory baseline | Standing acceptances in `ic/deny.toml` (14 accepted IDs); no Wasmtime ignore on the 48 line — the patched floor is enforced by `[bans]`; `curve25519-dalek` resolves at 5.1.0 and `sha2` 0.11.3 is locked alongside the 0.10.9 line |
 | CI | `cargo-deny 0.20.2`, `cargo-audit 0.23.0`, 27 tracked non-vendor lock roots; `rust-test-wasm-channels` runs the darkirc, WeeChat relay, XMPP and multica channel unit tests; `standalone-sidecars-check` tests and lints the OCR and voice sidecars; the Unix-socket client is tested and linted in `rust-test-lib` |
@@ -428,10 +435,10 @@ do not replace those gates.
 ## Upgrade Notes
 
 1. **Rebuild the daemon and every extension.** The channel registry moved to
-   darkirc `0.1.19`, multica `0.1.23`, weechat `0.2.20` and xmpp `0.1.26`; the
-   tool registry moved to cavepony-tool `0.4.14`, gitlab `0.1.20`, gotify
-   `0.1.10`, llm-context `0.1.12`, multica-bridge `0.1.13`, ssh `0.1.11`,
-   vision-analyze `0.2.6`, voice-transcribe `0.1.11` and web-search `0.2.13`.
+   darkirc `0.1.19`, multica `0.1.24`, weechat `0.2.20` and xmpp `0.1.26`; the
+   tool registry moved to cavepony-tool `0.4.15`, gitlab `0.1.21`, gotify
+   `0.1.10`, llm-context `0.1.13`, multica-bridge `0.1.14`, ssh `0.1.12`,
+   vision-analyze `0.2.8`, voice-transcribe `0.1.12` and web-search `0.2.14`.
    ```bash
    ./ic/scripts/build-wasm-extensions.sh
    ```
@@ -504,11 +511,15 @@ do not replace those gates.
   is a heuristic EMA labelled `low` or `moderate`, not a probability, a
   percentile or an SLA. Cost calibration has no production baseline yet, so
   production cost remains unknown.
-- **Computer use is untested against a real compositor.** The automated suite
-  drives every layer against fakes; Hyprland's permission model and the
-  desktop's portal dialog are the operator's gate, and the acceptance
-  checklist in [`projects/computer-use/README.md`](projects/computer-use/README.md)
-  must be run before relying on it. The connector's `wlr` backend needs
+- **Computer use has been live-tested only on Sway with the `wlr` backend.**
+  A human-supervised pass on 2026-11-30 connected, captured a monitor,
+  clicked, typed ASCII, accented Latin, Greek and emoji text, sent a save
+  chord, verified the file and disconnected cleanly (WI#927). The `portal`
+  backend (GNOME, KDE Plasma, COSMIC) and the failure-path steps — frame
+  reuse, monitor hotplug, dialog denial and revoke — have not been run; the
+  acceptance checklist in [`projects/computer-use/README.md`](projects/computer-use/README.md)
+  covers them. Asynchronous dialogs can race input: wait for the prompt frame
+  before confirming. The connector's `wlr` backend needs
   `grim`; the `portal` backend needs PyGObject and GStreamer's `pipewiresrc`.
 - **Room silence is a prompt instruction, not an enforced filter.** A model
   that emits text other than `NO_REPLY` is delivered to the room; only the

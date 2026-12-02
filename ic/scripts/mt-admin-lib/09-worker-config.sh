@@ -243,17 +243,47 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
 # report the dead ones, so a green start no longer hides a worker that does
 # not answer.
 #
-# The wait is opt-in and bounded: `LUNARWING_MT_WORKER_READY_WAIT_SECS`
-# (default 0) turns the single probe into a short poll, for a lane that is
-# known to bind slowly. A shared deadline keeps the cost to one window per
-# tenant, never one per lane. Report-only: a dead lane degrades the start, it
-# never aborts the other lanes.
-WORKER_READY_WAIT_DEFAULT=0
+# The wait is capped by the lane's own start age: `LUNARWING_MT_WORKER_READY_WAIT_SECS`
+# overrides the budget, an explicit 0 turns the poll back into a single probe.
+# The default is the lanes' own start budget, not 0 (WI#994 ask #2): every
+# worker bridge Quadlet carries `TimeoutStartSec=120` and a split launcher
+# waits up to 120s for the task-runner socket before the bridge is exec'd, so
+# a probe that fires immediately after `systemctl start` can report a lane
+# that is still starting as "not listening". The probe cannot distinguish a
+# lane that binds late from one that never binds (the same statement the
+# daemon's boot probe comment makes); it only has to avoid asserting a fault
+# inside the start budget.
+#
+# WI#994 review ASD-1: the window only covers the part of that budget the lane
+# has left. A bridge container that has already been up longer than the budget
+# cannot still be starting, so it is reported on the first probe; waiting on it
+# would only hold the tenant lifecycle lock (and every harness that stubs a
+# dead port) for two minutes per start. A healthy lane also answers on the
+# first dial. A lane whose start time cannot be read (docker's inspect template
+# has no `.State.StartedAt.Unix`, or the container is absent) is treated as not
+# fresh: one probe, then the report. Report-only: a dead lane degrades the
+# start, it never aborts the other lanes.
+WORKER_READY_WAIT_DEFAULT=120
 
 _worker_ready_wait_secs() {
   local secs="${LUNARWING_MT_WORKER_READY_WAIT_SECS:-$WORKER_READY_WAIT_DEFAULT}"
   [[ "$secs" =~ ^[0-9]+$ ]] || secs=$WORKER_READY_WAIT_DEFAULT
   printf '%s' "$secs"
+}
+
+# WI#994 review ASD-1: seconds since the lane's bridge container started, or
+# nothing when that cannot be read. Only podman exposes `.State.StartedAt` as a
+# time with a `Unix` method; anything else degrades to a single probe rather
+# than spending the full window on an undateable container.
+_worker_lane_start_age_secs() {  # <tenant> <container>
+  local name="$1" container="$2" started now age
+  started="$(_ctr_inspect "$name" -f '{{.State.StartedAt.Unix}}' "$container" 2>/dev/null)" || return 1
+  started="${started%%$'\n'*}"
+  [[ "$started" =~ ^[0-9]+$ ]] || return 1
+  printf -v now '%(%s)T' -1
+  age=$((now - started))
+  (( age >= 0 )) || age=0
+  printf '%s' "$age"
 }
 
 # WI#882: one enabled lane's readiness verdict, as `"<lane> <port> <state>"`.
@@ -272,10 +302,10 @@ _worker_lane_readiness() {  # <tenant> <lane> <wss slot>
 # WI#882: returns non-zero if an enabled lane has no WSS port allocated or
 # its port does not answer. Never stops or restarts a lane itself.
 check_tenant_worker_readiness() {  # <tenant>
-  local name="$1" wait_secs deadline lane port verdict
-  local -a pending=()
+  local name="$1" wait_secs lane port verdict age remaining
+  local -a pending=() reported=()
+  local -A lane_deadline=()
   wait_secs="$(_worker_ready_wait_secs)"
-  deadline=$((SECONDS + wait_secs))
 
   for lane in pebble opencode kimi opencode2 lunardepth; do
     tenant_worker_enabled "$name" "$lane" || continue
@@ -283,22 +313,41 @@ check_tenant_worker_readiness() {  # <tenant>
       continue
     fi
     pending+=("$lane")
+    # WI#994 review ASD-1: only the remainder of the lane's own start budget.
+    # An old or undateable container gets deadline "now": one probe, no wait.
+    remaining=$wait_secs
+    if age="$(_worker_lane_start_age_secs "$name" "lunarwing-${lane}-${name}")"; then
+      remaining=$((wait_secs - age))
+    else
+      # WI#994 review ASD-1: an unreadable start time cannot prove the lane is
+      # still inside its budget, so it gets one probe, never the full window.
+      remaining=0
+    fi
+    (( remaining > 0 )) || remaining=0
+    lane_deadline["$lane"]=$((SECONDS + remaining))
   done
   [[ "${#pending[@]}" -ne 0 ]] || return 0
 
-  # One shared deadline: a slow lane consumes the polling window for everyone.
   while :; do
     local -a still=()
     for lane in "${pending[@]}"; do
       verdict="$(_worker_lane_readiness "$name" "$lane" "${lane}_wss")"
-      [[ "$verdict" == *" listening" ]] || still+=("$lane")
+      if [[ "$verdict" == *" listening" ]]; then
+        continue
+      fi
+      # WI#994 review ASD-3: a missing registry slot cannot appear by waiting.
+      if [[ "$verdict" == *" no-port" ]] || (( SECONDS >= lane_deadline["$lane"] )); then
+        reported+=("$lane")
+      else
+        still+=("$lane")
+      fi
     done
     pending=("${still[@]}")
-    [[ "${#pending[@]}" -eq 0 || "$SECONDS" -ge "$deadline" ]] && break
+    [[ "${#pending[@]}" -eq 0 ]] && break
     sleep 1
   done
 
-  for lane in "${pending[@]}"; do
+  for lane in "${reported[@]}"; do
     port="$(ports_get "$name" "${lane}_wss" 2>/dev/null || true)"
     if [[ -z "$port" ]]; then
       say "WARNING: $lane worker for $name has no WSS port allocated (${lane}_wss in the ports registry)." >&2
@@ -306,7 +355,7 @@ check_tenant_worker_readiness() {  # <tenant>
       say "WARNING: $lane worker for $name is not listening on 127.0.0.1:$port. Inspect: $0 worker-failure-log $name $lane" >&2
     fi
   done
-  [[ "${#pending[@]}" -eq 0 ]]
+  [[ "${#reported[@]}" -eq 0 ]]
 }
 
 # WI#882: the daemon dials whatever `[[sandbox.external_workers]]` blocks its
@@ -3641,11 +3690,15 @@ worker_listeners() {  # <tenant>
   ensure_container_runtime
   require_cmd jq
 
-  local findings=0 lane container wss_port bindings bad listeners report rc
-  local inspect_out state pid
+  local findings=0 lane container wss_port bindings bad listeners report rc published
+  local inspect_out state pid bridge_running
   local health_port role
   local -a lanes=(pebble opencode opencode2 kimi lunardepth)
   for lane in "${lanes[@]}"; do
+    # WI#994 review ASD-4: the audit's promise is "a published WSS port that
+    # nothing in the container binds is a failure", so a lane with no running
+    # bridge to inspect must be named unconfirmed — not read as clean.
+    bridge_running=false
     for role in bridge task; do
     container="lunarwing-${lane}-${name}"
     [[ "$role" != "task" ]] || container="$(worker_task_container_name "$lane" "$name")"
@@ -3676,6 +3729,7 @@ worker_listeners() {  # <tenant>
     wss_port=""
     health_port=0
     if [[ "$role" == "bridge" ]]; then
+      bridge_running=true
       wss_port="$(ports_get "$name" "${lane}_wss" 2>/dev/null || true)"
       health_port=8443
     fi
@@ -3700,8 +3754,44 @@ worker_listeners() {  # <tenant>
       elif [[ -n "$bad" ]]; then
         while IFS= read -r line; do say "  EXPOSURE: published mapping off host loopback: $line"; done <<< "$bad"
         findings=$((findings + 1))
+      fi
+      # WI#994 ask #1: name the mapping itself, so "is the tenant's port
+      # actually published to host loopback, and at which number?" is answered
+      # by this audit instead of by guessing from the registry.
+      published="$(printf '%s' "$bindings" | jq -r '
+        to_entries[] | .key as $port | .value[] |
+        (.HostIp // "") as $ip |
+        (if ($ip | test(":")) then "[\($ip)]" else $ip end) as $shown |
+        "  published: \($shown):\(.HostPort) -> \($port) (\(if $ip == "127.0.0.1" or $ip == "::1" then "host loopback" else "NOT loopback" end))"' 2>/dev/null || true)"
+      if [[ -n "$published" ]]; then
+        while IFS= read -r line; do say "$line"; done <<< "$published"
+      elif [[ "$bindings" == "{}" ]]; then
+        say "  published mappings: none"
       else
-        say "  published mappings: host loopback only"
+        say "  WARNING: could not list published mappings for $container"
+        findings=$((findings + 1))
+      fi
+      # WI#994 review ASD-5/ASD-6: the registry port and the container's
+      # published key can disagree (a stale container from an older port
+      # block), and a key with an empty binding list publishes nothing —
+      # neither may read as a confirmed loopback publish. Name the mismatch
+      # directly, and only audit a listener for a port that is really
+      # published; otherwise the report blames a bind for a port nobody
+      # forwards.
+      if [[ "$role" == "bridge" && -n "$wss_port" ]]; then
+        local published_keys wss_addrs
+        published_keys="$(printf '%s' "$bindings" | jq -r 'keys_unsorted[]' 2>/dev/null || true)"
+        wss_addrs="$(printf '%s' "$bindings" | jq -r --arg key "${wss_port}/tcp" \
+          '(.[$key] // [])[] | "\(.HostIp // ""):\(.HostPort // "")"' 2>/dev/null || true)"
+        if ! grep -qxF "${wss_port}/tcp" <<< "$published_keys"; then
+          say "  MISMATCH: registry ${lane}_wss ${wss_port} is not published by $container (published: ${published_keys//$'\n'/, })"
+          findings=$((findings + 1))
+          wss_port=""
+        elif [[ -z "$wss_addrs" ]]; then
+          say "  MISSING: published key ${wss_port}/tcp carries no host address (empty binding set) — nothing forwards this port"
+          findings=$((findings + 1))
+          wss_port=""
+        fi
       fi
     fi
 
@@ -3728,21 +3818,46 @@ worker_listeners() {  # <tenant>
         split($2, parts, ":")
         hex = parts[1]
         port = hex2dec(parts[2])
+        loopback = 0
         if (length(hex) == 8) {
-          if (hex == "0100007F") next                    # 127.0.0.1
-          host = (hex == "00000000") ? "0.0.0.0" : "ipv4-specific"
+          if (hex == "0100007F") { loopback = 1; host = "127.0.0.1" }
+          else host = (hex == "00000000") ? "0.0.0.0" : "ipv4-specific"
         } else {
-          if (hex == "00000000000000000000000001000000") next  # ::1
-          host = (hex == "00000000000000000000000000000000") ? "::" : "ipv6-specific"
+          if (hex == "00000000000000000000000001000000") { loopback = 1; host = "::1" }
+          else host = (hex == "00000000000000000000000000000000") ? "::" : "ipv6-specific"
         }
-        if ($4 == "0A" && (port == health || (wss != "" && port == wss))) {
+        # WI#994 ask #1: the published WSS port must be bound AND reachable
+        # through the host forwarder, which dials the container address, not
+        # the container loopback. Any TCP LISTEN proves the bind; a
+        # loopback-only bind cannot answer the host and is reported.
+        if (proto == "tcp" && wss != "" && port == wss) {
+          seen_wss = 1
+          if (loopback) {
+            printf "  UNREACHABLE: published port %d is bound to container loopback only: %s:%d/tcp\n", port, host, port
+            bad++
+          } else {
+            printf "  expected non-loopback bind (published on host loopback): %s:%d/%s\n", host, port, proto
+          }
+          next
+        }
+        if (loopback) next
+        if ($4 == "0A" && port == health) {
           printf "  expected non-loopback bind (published on host loopback): %s:%d/%s\n", host, port, proto
           next
         }
         printf "  EXPOSURE: unexpected non-loopback listener: %s:%d/%s\n", host, port, proto
         bad++
       }
-      END { exit (bad > 0 ? 1 : 0) }
+      END {
+        # WI#994 ask #1: "clean" used to mean "no unexpected listeners", so a
+        # bridge that is running and never bound its published port audited
+        # clean. A published port with no TCP listener is a finding.
+        if (wss != "" && !seen_wss) {
+          printf "  MISSING: registry port %s (published on host loopback) has no TCP listener in the container (running bridge never bound it)\n", wss
+          bad++
+        }
+        exit (bad > 0 ? 1 : 0)
+      }
     ')" && rc=0 || rc=$?
     if [[ -n "$report" ]]; then
       while IFS= read -r line; do say "$line"; done <<< "$report"
@@ -3753,6 +3868,14 @@ worker_listeners() {  # <tenant>
       findings=$((findings + 1))
     fi
     done
+    # WI#994 review ASD-4: a lane the tenant has selected whose bridge is
+    # absent or stopped cannot confirm the bind, so it is a finding — a
+    # crashed bridge read as clean otherwise, which is exactly the state this
+    # item is diagnosing. An unselected lane has nothing to confirm.
+    if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane"; then
+      say "$lane: UNCONFIRMED: no running bridge container (lunarwing-${lane}-${name}) — cannot confirm the published WSS port is bound"
+      findings=$((findings + 1))
+    fi
   done
 
   if ((findings > 0)); then

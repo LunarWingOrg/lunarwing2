@@ -113,8 +113,9 @@ line cap.
 - A provider that rejects an image (for example one that validates pixels
   more strictly than the structural check) fails that request; there is no
   automatic retry without images yet.
-- Not tested against a real compositor yet: see the connector README's
-  acceptance steps.
+- Live-tested under human supervision on Sway with the `wlr` backend; the
+  `portal` backend and the failure-path steps have not been exercised. See the
+  connector README's acceptance steps.
 - Context-size estimators ignore images (true for user attachments too);
   retention keeps the cost bounded.
 - Engine V2 drops images on gate resume and restart. v1 drops them on

@@ -1465,7 +1465,15 @@ Enforced controls (opencode2 lane unless noted):
    Docker/Podman missing-object/container diagnostic naming that exact
    container; account/runtime-directory errors are findings. Warning lines
    before a valid state line are tolerated, and a failed PortBindings inspect
-   is also a finding. Re-run against the `scootaloo` tenant on
+   is also a finding. Since WI#994 it also prints each **published host
+   mapping** and positively confirms the bind: a published WSS port with no
+   TCP listener in the container is reported as
+   `MISSING: published port <n> has no TCP listener in the container`, and a
+   published port bound to the container's loopback only (unreachable through
+   the host forwarder, which dials the container address) as
+   `UNREACHABLE: ...`. Before that, "clean" meant only "no unexpected
+   listeners", so a lane that never bound its published port audited clean.
+   Re-run against the `scootaloo` tenant on
    2026-10-13 (rootless podman, after the run-79 EI-6 hardening):
    **clean** — all four lanes showed exactly the expected bridge-WS + 8443
    binds, all mappings host-loopback only.
@@ -1508,9 +1516,15 @@ Enforced controls (opencode2 lane unless noted):
     if an enabled lane has no WSS port allocated or its port refuses or drops a
     loopback connection. Missing-port warnings name the registry slot to check.
     Unselected lanes and intentionally stopped OpenRC lanes are skipped. The
-    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `0`, one
-    probe per checked lane). Exit 0 means the checked ports answered, not that
-    a job can connect.
+    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `120`, the
+    lanes' own `TimeoutStartSec=120` start budget, so a split lane that is
+    still waiting for its task-runner socket is not reported dead while it
+    starts; set `0` for one immediate probe per checked lane). Only the
+    remaining part of the budget is polled: a bridge that has already been up
+    longer than 120s, or whose start time the runtime cannot report, is probed
+    once instead of holding the lifecycle lock for the full window. A lane with
+    no WSS slot is reported on the first pass. Exit 0 means the
+    checked ports answered, not that a job can connect.
 
     `mt-admin worker-failure-log <tenant> <lane> [lines]` prints the lane's
     container state plus a bounded tail of its bridge and task container logs
@@ -1812,7 +1826,7 @@ the pin, the file and `OPENCODE_MODELS_DEV_BUILD_STEPS` unchanged.
 
 ### Provenance and image contents
 
-The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `ca905dfe5e998ebcac29f5c57b5ea04108498468` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
+The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `30dd277ec10e23ef628b43742e9607f3b44989d5` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
 
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
@@ -1918,6 +1932,38 @@ The full `da06c33b2091546dc38c61b95452ce27a4ce32d5..0472d115e5297093f249c2226394
 Local verification produced rootless candidate `sha256:5555282843d259037f5fee643ab1b5601dbe211b1ee3fd9e6af2e69e438da209`. Its pinned toolchain and frozen-lock checks, 35 focused upstream worker tests, schema-v1 template generation, three-point manifest gates, and network-isolated split-role smoke passed. The generated template declares schema `1` with manifest SHA-256 `826442644989efd99c074be91906710e3eb7f1c1d0a3c18f909014ef87387721`; image-config and exported-rootfs verification passed. Two further real restarts discarded a planted future-schema manifest, writer-lock/takeover/temp files, a hostile `.env` and module, preserved session data, and left the runtime manifest byte-identical to that template.
 
 These are source-review and local rootless results, not claims of protected publication or live gateway inference. The protected candidate/rebuild digest match, protected out-of-band exposure verification, CRITICAL scan, and disposable-tenant TensorZero smoke remain required on the exact head.
+
+### WI#1008 bump to 30dd277ec (cross-spawn 7.1.2; npm removed from the runtime stage)
+
+`worker-lunardepth-scan` failed its Trivy CRITICAL gate on CVE-2026-137199
+(`cross-spawn` 7.0.6, command injection on Windows when spawning batch files),
+and the advisory was new, not the package. The image carried two copies:
+
+| Path | Source | Disposition |
+|---|---|---|
+| `/opt/lunardepth/node_modules/cross-spawn` 7.0.6 | the app lockfile at the old pin | fixed upstream in **lunardepth!51** and picked up by the pin bump |
+| `/usr/local/lib/node_modules/npm/node_modules/cross-spawn` 7.0.6 | npm 10.9.9 bundled in `node:22.23.4-bookworm-slim` | npm deleted from the runtime stage |
+
+The floor is **7.1.1** (6.0.8 on the 6.x line): 7.1.0 fixes the CVE, but
+GHSA-w3gc-668g-rf8f bypasses that fix. The new pin is
+`30dd277ec10e23ef628b43742e9607f3b44989d5` — the merge commit of
+lunardepth!51 on upstream `master`, carrying the
+`cross-spawn: 7.1.2` override and its `minimumReleaseAgeExclude` entry, with a
+regenerated lockfile (one package, six dependent edges; nothing else moved).
+Both required ancestry markers are ancestors of the new pin, the wi902 test
+patch still applies cleanly, and `scripts/check-toolchain.mjs` passes at it.
+
+**npm decision: remove, not upgrade.** Neither runtime role invokes a package
+manager (the closure is materialized at build time and the runtime launches
+built artifacts), so the runtime stage now deletes
+`/usr/local/lib/node_modules/npm` and the `npm`/`npx` binaries. Upgrading to
+npm >= 11.9.0 would also clear the advisory (its tarball bundles no
+`cross-spawn`), but it would add a registry fetch and a package manager to an
+egress-limited runtime for no benefit. corepack stays; it ships no
+`cross-spawn`. `scripts/assert_cross_spawn_fixed.py` now fails the build on any
+`cross-spawn` below the floor under `/opt/lunardepth`, `/app`, or
+`/usr/local/lib/node_modules`, and `exposure_policy_assert.py` requires both the
+npm removal and that assertion. No `.gitlab/trivy-ignore` entry was added.
 
 ### WI#894 bump to ca905dfe5e (test deadline only)
 
@@ -4160,6 +4206,22 @@ per dead endpoint; when the worker is still usable through another endpoint
 the line is `WARN ... endpoint <host>:<port> is unreachable (worker reachable
 via another endpoint)`. A healthy fleet logs one summary line,
 `INFO External worker liveness probe: all N worker(s) reachable`.
+
+The start-time readiness pass in mt-admin (`check_tenant_worker_readiness`,
+run at start/upgrade and as `worker-readiness`) polls the **remaining part of
+each lane's 120-second start budget** (WI#994): every enabled lane's published
+loopback port must accept and hold a connection. A bridge that has already
+been up longer than the budget — or whose start time the runtime cannot report
+— is probed once and reported, so a dead lane costs a single dial rather than
+two minutes inside the tenant lifecycle lock. A lane with no registry WSS slot
+is reported on the first pass (waiting cannot allocate one). An explicit
+`LUNARWING_MT_WORKER_READY_WAIT_SECS=0` restores the old single immediate
+probe, and an explicit value still caps the wait. A healthy lane answers on
+the first dial. To answer "is this the right port and does anything inside
+bind it" from the host, after that window:
+`worker-listeners <tenant>` (published mapping + in-netns binds, with
+`MISSING`/`UNREACHABLE`/`MISMATCH`/`UNCONFIRMED` findings) and `status
+<tenant>` (per-lane `listening` / `dead (...)` verdict).
 
 The probe never sends job content, never logs the bearer token, never fails
 boot, never disables a worker, and never changes dispatch: a dead configured

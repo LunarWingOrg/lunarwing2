@@ -264,7 +264,7 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
-### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001, WI#1004)
+### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001, WI#1003, WI#1004)
 
 `memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
 from `allows_shared_conversation()`, and so does `attachment_store` (WI#1000:
@@ -296,6 +296,41 @@ the hook is parameterless — and would need a shared-conversation flag on
 where a single missed site would fail open. Direct conversations keep the full
 knowledge-tool surface.
 
+`message` is the outbound instance of the same boundary (WI#1003). It sends
+caller-chosen content and file attachments to a caller-chosen channel target,
+so it returns `false` from `allows_shared_conversation()`, and the v1 preflight
+and Engine V2 effect adapter refuse it in a group chat or room before the
+attachment roots are resolved. A room turn replies in place through the normal
+channel response path; proactive cross-channel sends are an owner capability
+(direct conversations and autonomous runs). The one indirect room path that
+remained — a room turn creating a lightweight routine that later calls
+`message` — is closed by WI#1010: the routine lifecycle tools are private-only
+too (below).
+
+The gate is not the whole fix, because a direct conversation or autonomous run
+can be steered by injected content too. `MessageTool::base_dir` is
+`LUNARWING_BASE_DIR`, which multi-tenant deployments set to the tenant state
+directory, and that directory holds `config.toml` (gateway bearer token, LLM
+API keys, external-worker `auth_token`s), `.env` (`SECRETS_MASTER_KEY`,
+`DATABASE_URL`), the libSQL database and `pending-gates.json`. Attachments are
+therefore accepted only from an allow-list of roots:
+
+- `<base_dir>/workspace`
+- `<base_dir>/projects`
+- the daemon temp dir (`TMPDIR`; a managed tenant's private scratch dir)
+
+Everything else directly in the state dir is refused by construction, so
+`config.toml`, a `config.toml.*` rollback copy, `.env`, `*.db` and
+`pending-gates.json` are all out without a name list. The check is
+`path_utils::validate_attachment_path`, it canonicalizes the path first (so a
+symlink in `workspace/` cannot point at state), and it is shared with the WASM
+channel's `read_attachments`, which re-checks every path before reading bytes.
+`message` forwards the canonical path it validated, so the channel re-reads the
+same file instead of resolving the caller's relative string under `TMPDIR`.
+
+The cost, accepted by the maintainer: an owner can no longer attach other
+files directly in the base dir.
+
 The job and routine query tools take the same contract for content **produced
 by other turns** rather than stored documents (WI#1004). `job_events`,
 `job_status`, `list_jobs` and `routine_history` return `false` from
@@ -307,6 +342,21 @@ owner DM content. The job ownership checks separate users, not rooms, and a
 room turn runs under the owner's `user_id`, so without the gate a
 guest-steered turn reads "another user's job" that is in fact the owner's.
 Direct conversations keep the complete job and routine query surface.
+
+The routine lifecycle tools are private-only for the same reason, on the write
+side (WI#1002, WI#1010). `routine_create`, `routine_list`, `routine_update` and
+`routine_delete` return `false` from `allows_shared_conversation()`.
+`routine_create` also returns `UnlessAutoApproved` from `requires_approval()`
+for **every** invocation, not only `execution.mode == "full_job"`: the mode
+defaults to `lightweight`, which runs tools autonomously on the routine
+owner's `user_id` (`routine_engine.rs` builds the lightweight job context from
+`routine.user_id`), with the autonomous allow-list in place of an approval
+prompt. A room guest omitting `execution` could therefore plant a routine that
+later runs `shell` — which is not on `AUTONOMOUS_TOOL_DENYLIST` — as the owner,
+and choose the delivery target. The shared-conversation gate closes that path
+outright; the delivery-target, webhook-trigger and `context_paths` validation
+legs noted on WI#1010 remain defense-in-depth for direct-conversation turns.
+Direct conversations keep the full routine lifecycle surface.
 
 The gate is a census, not a hand-kept list: `src/tools/gate_census.rs`
 registers the dependency-free tool families plus the job and routine tools,
@@ -345,6 +395,18 @@ The gate is not the whole fix. Both tools are registered with
 it. The path tests for the tools live in `image_edit.rs`, `image_analyze.rs`
 and `path_utils.rs`, including the `base_dir = None` case with null-byte and
 out-of-base negative controls.
+
+Downloaded images reach these tools through `http`'s `save_to` (WI#1012).
+`save_to` accepts absolute paths under `<base_dir>/workspace/downloads`
+(`bootstrap::lunarwing_downloads_dir`, created on demand) as well as under the
+daemon's temporary directory (`TMPDIR`, `/tmp` when unset). It returns the
+resolved path as `saved_to`; for the download directory that value is already
+inside the image tools' root, so it is passed unchanged as `image_path`. A
+`save_to` path under `TMPDIR` stays accepted — existing prompts and the
+`message` tool's attachment roots still name TMPDIR — but the image tools
+refuse it. `save_to` containment matches the image tools': absolute and
+relative escapes, symlink escapes, null bytes and encoded traversal are
+refused, and the 50 MB `MAX_SAVE_TO_SIZE` cap applies.
 
 ### MCP servers that act on the user's desktop
 

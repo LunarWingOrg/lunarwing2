@@ -21,14 +21,18 @@ from helpers import (
 )
 
 
-async def _send_and_get_response(
+async def _send_and_approve_in_web(
     page,
     message: str,
     *,
     expected_fragment: str,
     timeout: int = 30000,
 ) -> str:
-    """Send a chat message and return the newest assistant response text."""
+    """Send a chat message, approve the routine_create gate, return the reply.
+
+    WI#1010: creating a routine is ``UnlessAutoApproved`` on every branch, so
+    a harness with auto-approve off pauses here once before the tool runs.
+    """
     chat_input = page.locator(SEL["chat_input"])
     await chat_input.wait_for(state="visible", timeout=5000)
 
@@ -38,23 +42,43 @@ async def _send_and_get_response(
     await chat_input.fill(message)
     await chat_input.press("Enter")
 
+    card = page.locator(SEL["approval_card"])
+    await card.wait_for(state="visible", timeout=15000)
+    tool_name = await card.locator(SEL["approval_tool_name"]).inner_text()
+    # The card renders humanizeToolName(): "routine_create" shows as "routine create".
+    assert "routine create" in tool_name.lower(), tool_name
+    await card.locator(SEL["approval_approve_btn"]).click()
+
     expected = before_count + 1
+    await _wait_for_new_assistant_text(page, assistant_sel, expected, expected_fragment, timeout)
+
+    return await page.locator(assistant_sel).last.inner_text()
+
+
+async def _wait_for_new_assistant_text(
+    page,
+    assistant_sel: str,
+    expected_count: int,
+    expected_fragment: str,
+    timeout: int,
+) -> None:
+    """Wait for the newest assistant bubble to contain ``expected_fragment``."""
     await page.wait_for_function(
-        """({ assistantSelector, expectedCount, expectedFragment }) => {
+        """
+        ({ assistantSelector, expectedCount, expectedFragment }) => {
             const messages = document.querySelectorAll(assistantSelector);
             if (messages.length < expectedCount) return false;
             const text = (messages[messages.length - 1].innerText || '').trim().toLowerCase();
             return text.includes(expectedFragment.toLowerCase());
-        }""",
+        }
+        """,
         arg={
             "assistantSelector": assistant_sel,
-            "expectedCount": expected,
+            "expectedCount": expected_count,
             "expectedFragment": expected_fragment,
         },
         timeout=timeout,
     )
-
-    return await page.locator(assistant_sel).last.inner_text()
 
 
 async def _post_http_webhook(
@@ -185,16 +209,29 @@ async def test_http_channel_created_routine_is_visible_in_web_routines_tab(
     lunarwing_server,
     http_channel_server,
 ):
-    """A routine created from the HTTP channel is visible in the web owner UI."""
+    """A routine created from the HTTP channel is visible in the web owner UI.
+
+    WI#1010: the lightweight (default) branch is approval-gated too, so the
+    webhook returns before the tool runs and the owner approves it here.
+    """
     routine_name = f"owner-http-{uuid.uuid4().hex[:8]}"
 
-    response_text = await _post_http_webhook(
+    await _post_http_webhook(
         http_channel_server,
         content=f"create lightweight owner routine {routine_name}",
         sender_id="external-sender-alpha",
         thread_id="http-owner-routine-thread",
+        wait_for_response=False,
     )
-    assert routine_name in response_text
+
+    thread_id = await _wait_for_http_thread(lunarwing_server, routine_name)
+    pending = await _wait_for_pending_approval(lunarwing_server, thread_id)
+    assert pending["tool_name"] == "routine_create"
+    await _approve_pending_request(
+        lunarwing_server,
+        thread_id,
+        pending["request_id"],
+    )
 
     await _wait_for_routine(lunarwing_server, routine_name)
 
@@ -210,10 +247,14 @@ async def test_web_created_routine_is_listed_from_http_channel_across_senders(
     lunarwing_server,
     http_channel_server,
 ):
-    """Routines created in web chat remain owner-global across HTTP senders/threads."""
+    """Routines created in web chat remain owner-global across HTTP senders/threads.
+
+    WI#1010: the create pauses on the approval gate, so the scenario approves
+    the card before checking cross-sender visibility.
+    """
     routine_name = f"owner-web-{uuid.uuid4().hex[:8]}"
 
-    assistant_text = await _send_and_get_response(
+    assistant_text = await _send_and_approve_in_web(
         page,
         f"create lightweight owner routine {routine_name}",
         expected_fragment=routine_name,

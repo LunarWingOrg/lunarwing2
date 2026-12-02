@@ -54,11 +54,16 @@ import tomllib
 # requires form_urlencoded ^1.2.3, so form_urlencoded 1.2.2 -> 1.2.3 moves
 # with it; both keep their dependency edges, so only their version/checksum
 # lines change.
+# 2026-12-02: pin-project-lite 0.2.16-0.2.18 are yanked (0.2.19 fixes macro
+# parsing that accepted project_replace together with PinnedDrop, breaking
+# the drop guarantee). Upstream pins 0.2.17; 0.2.19 has the same (empty)
+# normal dependency set, so only its version/checksum lines change.
 ALLOWED_PACKAGES = {
     "chacha20",
     "clipboard-win",
     "fd-lock",
     "form_urlencoded",
+    "pin-project-lite",
     "pulldown-cmark",
     "quinn",
     "quinn-proto",

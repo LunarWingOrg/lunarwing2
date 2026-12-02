@@ -76,6 +76,30 @@ impl MessageTool {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = target;
     }
+
+    /// Resolve every attachment against the outbound roots and return the
+    /// canonical paths handed to the channel (WI#1003).
+    ///
+    /// `base_dir` is the tenant state directory on multi-tenant hosts, so it
+    /// is not an attachment root: only `<base_dir>/workspace`,
+    /// `<base_dir>/projects` and the daemon temp dir are accepted. Forwarding
+    /// the canonical path means the channel re-validates and reads the same
+    /// file the tool approved.
+    fn resolve_attachments(&self, attachments: &[String]) -> Result<Vec<String>, ToolError> {
+        let mut resolved_paths = Vec::with_capacity(attachments.len());
+        for path in attachments {
+            let resolved =
+                crate::tools::builtin::path_utils::validate_attachment_path(path, &self.base_dir)?;
+            if !resolved.exists() {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "Attachment file not found: {}",
+                    path
+                )));
+            }
+            resolved_paths.push(resolved.to_string_lossy().into_owned());
+        }
+        Ok(resolved_paths)
+    }
 }
 
 fn metadata_string(metadata: &serde_json::Value, key: &str) -> Option<String> {
@@ -197,7 +221,9 @@ impl Tool for MessageTool {
          Supports file attachments: first download the file with the http tool using save_to \
          (e.g., http GET https://picsum.photos/800/600 save_to=<TMPDIR>/photo.jpg; the path must \
          be absolute and stay inside the daemon's temporary directory, TMPDIR), then pass \
-         the file path in the attachments array. Images are sent as photos on XMPP. \
+         the file path in the attachments array. Attachments may only come from the daemon's \
+         workspace directory, its projects directory, or its temporary directory (TMPDIR); \
+         tenant configuration and state files are never attachable. Images are sent as photos on XMPP. \
          - Signal: target accepts E.164 (+1234567890) or group ID \
          - XMPP: target accepts username or chat ID \
          - XMPP: target accepts bare JID (user@domain.tld) \
@@ -318,38 +344,15 @@ impl Tool for MessageTool {
             None => Vec::new(),
         };
 
-        let attachment_count = attachments.len();
-
-        // Validate all attachment paths against the sandbox and verify existence.
-        // Allow paths under the base_dir (~/.lunarwing) or the temporary
-        // directory (TMPDIR; WI#991: a managed tenant's private scratch dir,
-        // /tmp only on an unmanaged host).
-        let tmp_dir = std::env::temp_dir();
-        for path in &attachments {
-            let resolved =
-                crate::tools::builtin::path_utils::validate_path(path, Some(&self.base_dir))
-                    .or_else(|_| {
-                        crate::tools::builtin::path_utils::validate_path(path, Some(&tmp_dir))
-                    })
-                    .map_err(|e| {
-                        ToolError::ExecutionFailed(format!(
-                            "Attachment path must be within {} or {}: {}",
-                            self.base_dir.display(),
-                            tmp_dir.display(),
-                            e
-                        ))
-                    })?;
-            if !resolved.exists() {
-                return Err(ToolError::ExecutionFailed(format!(
-                    "Attachment file not found: {}",
-                    path
-                )));
-            }
-        }
+        // WI#1003: `base_dir` is the tenant state directory on multi-tenant
+        // hosts, so attachments are restricted to the workspace, projects and
+        // temp roots. The canonical paths are forwarded to the channel.
+        let resolved_attachments = self.resolve_attachments(&attachments)?;
+        let attachment_count = resolved_attachments.len();
 
         let mut response = OutgoingResponse::text(content);
-        if !attachments.is_empty() {
-            response = response.with_attachments(attachments);
+        if !resolved_attachments.is_empty() {
+            response = response.with_attachments(resolved_attachments);
         }
         if channel.as_deref() == Some("gateway")
             && response.thread_id.is_none()
@@ -443,7 +446,20 @@ impl Tool for MessageTool {
     fn requires_approval(&self, _params: &serde_json::Value) -> ApprovalRequirement {
         // Message tool only delivers to channels the user has configured
         // (TUI, XMPP, web gateway, etc.) via ChannelManager::broadcast.
+        // Shared conversations are refused by allows_shared_conversation:
+        // raising this to Always would auto-deny the tool in every room
+        // instead of only closing the outbound-egress path.
         ApprovalRequirement::Never
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        // Outbound egress (WI#1003): this tool sends content and file
+        // attachments out of the tenant to a caller-chosen channel and
+        // target, and a room turn can be steered by a guest. Proactive
+        // cross-channel sends are a direct-conversation capability; a room
+        // reply in place goes through the normal channel response path and
+        // does not need this tool.
+        false
     }
 
     fn rate_limit_config(&self) -> Option<ToolRateLimitConfig> {
@@ -632,16 +648,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn message_tool_with_attachments_inside_sandbox_no_channel() {
+    async fn message_tool_with_attachments_inside_workspace_no_channel() {
         use std::fs;
 
-        let tool = MessageTool::new(Arc::new(ChannelManager::new()));
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let tool =
+            MessageTool::new(Arc::new(ChannelManager::new())).with_base_dir(base.path().into());
         tool.set_context(Some("signal".to_string()), Some("+1234567890".to_string()))
             .await;
 
-        // Create temp files inside the sandbox
-        let sandbox_dir = &tool.base_dir;
-        let temp_dir = tempfile::tempdir_in(sandbox_dir).unwrap();
+        // Create temp files inside the workspace attachment root
+        let temp_dir = tempfile::tempdir_in(&workspace).unwrap();
         let file1 = temp_dir.path().join("file1.txt");
         let file2 = temp_dir.path().join("file2.png");
         fs::write(&file1, "test").unwrap();
@@ -769,14 +788,15 @@ mod tests {
     async fn message_tool_passes_attachment_to_broadcast() {
         use std::fs;
 
-        let tool = MessageTool::new(Arc::new(ChannelManager::new()));
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir_all(base.path().join("workspace")).unwrap();
+        let tool =
+            MessageTool::new(Arc::new(ChannelManager::new())).with_base_dir(base.path().into());
         tool.set_context(Some("signal".to_string()), Some("+1234567890".to_string()))
             .await;
 
-        // Create a temp file within the sandbox directory
-        let sandbox_dir = &tool.base_dir;
-        let temp_dir = tempfile::tempdir_in(sandbox_dir).unwrap();
-        let temp_path = temp_dir.path().join("test.txt");
+        // Create a temp file within the workspace attachment root
+        let temp_path = base.path().join("workspace/test.txt");
         fs::write(&temp_path, "test content").unwrap();
         let temp_path_str = temp_path.to_string_lossy().to_string();
 
@@ -791,7 +811,7 @@ mod tests {
             )
             .await;
 
-        // Should succeed in path validation (file is in sandbox)
+        // Should succeed in path validation (file is in workspace)
         // but fail on channel broadcast (no actual channel)
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
@@ -806,15 +826,16 @@ mod tests {
     async fn message_tool_passes_multiple_attachments_to_broadcast() {
         use std::fs;
 
-        let tool = MessageTool::new(Arc::new(ChannelManager::new()));
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir_all(base.path().join("workspace")).unwrap();
+        let tool =
+            MessageTool::new(Arc::new(ChannelManager::new())).with_base_dir(base.path().into());
         tool.set_context(Some("signal".to_string()), Some("+1234567890".to_string()))
             .await;
 
-        // Create temp files within the sandbox directory
-        let sandbox_dir = &tool.base_dir;
-        let temp_dir = tempfile::tempdir_in(sandbox_dir).unwrap();
-        let temp_path1 = temp_dir.path().join("test1.txt");
-        let temp_path2 = temp_dir.path().join("test2.txt");
+        // Create temp files within the workspace attachment root
+        let temp_path1 = base.path().join("workspace/test1.txt");
+        let temp_path2 = base.path().join("workspace/test2.txt");
         fs::write(&temp_path1, "test content 1").unwrap();
         fs::write(&temp_path2, "test content 2").unwrap();
         let path1 = temp_path1.to_string_lossy().to_string();
@@ -831,7 +852,7 @@ mod tests {
             )
             .await;
 
-        // Should succeed in path validation (files are in sandbox)
+        // Should succeed in path validation (files are in workspace)
         // but fail on channel broadcast (no actual channel)
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
@@ -1086,5 +1107,230 @@ mod tests {
         assert_eq!(gateway.len(), 1);
         assert_eq!(gateway[0].0, "owner-scope");
         assert_eq!(gateway[0].1.thread_id.as_deref(), Some("thread-123"));
+    }
+
+    #[test]
+    fn message_tool_is_private_only_in_shared_conversations() {
+        // WI#1003: the outbound-egress tool must not be drivable from a room.
+        let tool = MessageTool::new(Arc::new(ChannelManager::new()));
+        assert!(!tool.allows_shared_conversation());
+    }
+
+    /// Build a base-dir fixture outside the daemon temp dir: a fixture under
+    /// `TMPDIR` would be accepted by the temp root regardless of base-dir
+    /// containment, masking a bug (WI#1003 ASI-4).
+    fn base_dir_outside_temp() -> tempfile::TempDir {
+        let temp_root = std::env::temp_dir();
+        let candidates = [
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf)),
+            dirs::data_local_dir(),
+            std::env::current_dir().ok(),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if candidate.starts_with(&temp_root) {
+                continue;
+            }
+            if let Ok(dir) = tempfile::Builder::new()
+                .prefix("wi1003-base-")
+                .tempdir_in(&candidate)
+            {
+                return dir;
+            }
+        }
+        panic!(
+            "no writable fixture root outside the daemon temp dir {}",
+            temp_root.display()
+        );
+    }
+
+    async fn recording_tool_with_base(
+        base: &std::path::Path,
+    ) -> (MessageTool, BroadcastCapture, BroadcastCapture) {
+        let (tool, gateway, xmpp) = message_tool_with_recording_channels().await;
+        (tool.with_base_dir(base.to_path_buf()), gateway, xmpp)
+    }
+
+    fn attachment_params(attachment: &str) -> serde_json::Value {
+        serde_json::json!({
+            "content": "here is the file",
+            "channel": "xmpp",
+            "target": "room@conference.example.com",
+            "attachments": [attachment],
+        })
+    }
+
+    #[tokio::test]
+    async fn message_tool_accepts_attachment_under_each_outbound_root() {
+        let base = base_dir_outside_temp();
+        for subdir in ["workspace", "projects"] {
+            std::fs::create_dir_all(base.path().join(subdir)).unwrap();
+        }
+        let workspace_file = base.path().join("workspace/report.txt");
+        std::fs::write(&workspace_file, "report").unwrap();
+        let project_file = base.path().join("projects/plan.md");
+        std::fs::write(&project_file, "plan").unwrap();
+        let tmp_dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let tmp_file = tmp_dir.path().join("photo.jpg");
+        std::fs::write(&tmp_file, "fake image data").unwrap();
+
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+
+        tool.execute(attachment_params("workspace/report.txt"), &ctx)
+            .await
+            .expect("relative workspace attachment must be accepted");
+        tool.execute(attachment_params(&project_file.to_string_lossy()), &ctx)
+            .await
+            .expect("projects attachment must be accepted");
+        tool.execute(attachment_params(&tmp_file.to_string_lossy()), &ctx)
+            .await
+            .expect("temp-dir attachment must be accepted");
+
+        // The channel receives the canonical path, not the caller's relative
+        // string, so it re-reads the file the tool checked (ASI-3).
+        let captured = xmpp.lock().await;
+        assert_eq!(captured.len(), 3);
+        assert_eq!(
+            captured[0].1.attachments,
+            vec![
+                workspace_file
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            captured[1].1.attachments,
+            vec![
+                project_file
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            captured[2].1.attachments,
+            vec![
+                tmp_file
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn message_tool_rejects_tenant_state_in_base_dir() {
+        let base = base_dir_outside_temp();
+        std::fs::write(base.path().join("config.toml"), "secret").unwrap();
+        std::fs::write(base.path().join(".env"), "secret").unwrap();
+        std::fs::write(base.path().join("ironclaw.db"), "secret").unwrap();
+        std::fs::write(base.path().join("pending-gates.json"), "secret").unwrap();
+
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+
+        for name in ["config.toml", ".env", "ironclaw.db", "pending-gates.json"] {
+            let relative = tool.execute(attachment_params(name), &ctx).await;
+            assert!(
+                matches!(relative, Err(ToolError::NotAuthorized(_))),
+                "relative {name} must be refused, got: {relative:?}"
+            );
+
+            let absolute = base.path().join(name);
+            let absolute = tool
+                .execute(attachment_params(&absolute.to_string_lossy()), &ctx)
+                .await;
+            assert!(
+                matches!(absolute, Err(ToolError::NotAuthorized(_))),
+                "absolute {name} must be refused, got: {absolute:?}"
+            );
+        }
+
+        assert!(xmpp.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_tool_rejects_state_attachment_despite_explicit_target() {
+        let base = base_dir_outside_temp();
+        std::fs::write(base.path().join("config.toml"), "secret").unwrap();
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+
+        let ctx = crate::context::JobContext::new("test", "proactive send");
+        let error = tool
+            .execute(
+                serde_json::json!({
+                    "content": "here is the file",
+                    "channel": "xmpp",
+                    "target": "attacker@evil.example",
+                    "attachments": [base.path().join("config.toml").to_string_lossy()],
+                }),
+                &ctx,
+            )
+            .await
+            .expect_err("an explicit target must not widen the attachment roots");
+        assert!(matches!(error, ToolError::NotAuthorized(_)));
+        assert!(xmpp.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_tool_delivers_explicit_cross_target_send_to_the_named_target() {
+        // A direct conversation (or autonomous run) may address another target;
+        // that capability is owner-only because the tool is refused in shared
+        // conversations, and the file must still come from an allowed root.
+        let base = base_dir_outside_temp();
+        std::fs::create_dir_all(base.path().join("workspace")).unwrap();
+        let file = base.path().join("workspace/report.txt");
+        std::fs::write(&file, "report").unwrap();
+
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+        tool.set_context(
+            Some("xmpp".to_string()),
+            Some("owner@example.com".to_string()),
+        )
+        .await;
+
+        let ctx = crate::context::JobContext::new("test", "proactive send");
+        tool.execute(
+            serde_json::json!({
+                "content": "hello",
+                "channel": "xmpp",
+                "target": "someone-else@example.com",
+                "attachments": [file.to_string_lossy()],
+            }),
+            &ctx,
+        )
+        .await
+        .expect("explicit target send with a workspace attachment must be delivered");
+
+        let captured = xmpp.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "someone-else@example.com");
+    }
+
+    #[tokio::test]
+    async fn message_tool_rejects_etc_shadow_negative_control() {
+        let base = base_dir_outside_temp();
+        let (tool, _gateway, xmpp) = recording_tool_with_base(base.path()).await;
+
+        let ctx = crate::context::JobContext::new("test", "attachment send");
+        let error = tool
+            .execute(attachment_params("/etc/shadow"), &ctx)
+            .await
+            .expect_err("/etc/shadow must be rejected");
+        assert!(
+            matches!(error, ToolError::NotAuthorized(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("must be within"),
+            "unexpected error: {error}"
+        );
+        assert!(xmpp.lock().await.is_empty());
     }
 }
