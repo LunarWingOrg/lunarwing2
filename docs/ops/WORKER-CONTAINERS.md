@@ -1465,7 +1465,15 @@ Enforced controls (opencode2 lane unless noted):
    Docker/Podman missing-object/container diagnostic naming that exact
    container; account/runtime-directory errors are findings. Warning lines
    before a valid state line are tolerated, and a failed PortBindings inspect
-   is also a finding. Re-run against the `scootaloo` tenant on
+   is also a finding. Since WI#994 it also prints each **published host
+   mapping** and positively confirms the bind: a published WSS port with no
+   TCP listener in the container is reported as
+   `MISSING: published port <n> has no TCP listener in the container`, and a
+   published port bound to the container's loopback only (unreachable through
+   the host forwarder, which dials the container address) as
+   `UNREACHABLE: ...`. Before that, "clean" meant only "no unexpected
+   listeners", so a lane that never bound its published port audited clean.
+   Re-run against the `scootaloo` tenant on
    2026-10-13 (rootless podman, after the run-79 EI-6 hardening):
    **clean** — all four lanes showed exactly the expected bridge-WS + 8443
    binds, all mappings host-loopback only.
@@ -1508,9 +1516,15 @@ Enforced controls (opencode2 lane unless noted):
     if an enabled lane has no WSS port allocated or its port refuses or drops a
     loopback connection. Missing-port warnings name the registry slot to check.
     Unselected lanes and intentionally stopped OpenRC lanes are skipped. The
-    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `0`, one
-    probe per checked lane). Exit 0 means the checked ports answered, not that
-    a job can connect.
+    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `120`, the
+    lanes' own `TimeoutStartSec=120` start budget, so a split lane that is
+    still waiting for its task-runner socket is not reported dead while it
+    starts; set `0` for one immediate probe per checked lane). Only the
+    remaining part of the budget is polled: a bridge that has already been up
+    longer than 120s, or whose start time the runtime cannot report, is probed
+    once instead of holding the lifecycle lock for the full window. A lane with
+    no WSS slot is reported on the first pass. Exit 0 means the
+    checked ports answered, not that a job can connect.
 
     `mt-admin worker-failure-log <tenant> <lane> [lines]` prints the lane's
     container state plus a bounded tail of its bridge and task container logs
@@ -1812,7 +1826,7 @@ the pin, the file and `OPENCODE_MODELS_DEV_BUILD_STEPS` unchanged.
 
 ### Provenance and image contents
 
-The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `ca905dfe5e998ebcac29f5c57b5ea04108498468` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
+The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `30dd277ec10e23ef628b43742e9607f3b44989d5` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
 
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
@@ -1918,6 +1932,38 @@ The full `da06c33b2091546dc38c61b95452ce27a4ce32d5..0472d115e5297093f249c2226394
 Local verification produced rootless candidate `sha256:5555282843d259037f5fee643ab1b5601dbe211b1ee3fd9e6af2e69e438da209`. Its pinned toolchain and frozen-lock checks, 35 focused upstream worker tests, schema-v1 template generation, three-point manifest gates, and network-isolated split-role smoke passed. The generated template declares schema `1` with manifest SHA-256 `826442644989efd99c074be91906710e3eb7f1c1d0a3c18f909014ef87387721`; image-config and exported-rootfs verification passed. Two further real restarts discarded a planted future-schema manifest, writer-lock/takeover/temp files, a hostile `.env` and module, preserved session data, and left the runtime manifest byte-identical to that template.
 
 These are source-review and local rootless results, not claims of protected publication or live gateway inference. The protected candidate/rebuild digest match, protected out-of-band exposure verification, CRITICAL scan, and disposable-tenant TensorZero smoke remain required on the exact head.
+
+### WI#1008 bump to 30dd277ec (cross-spawn 7.1.2; npm removed from the runtime stage)
+
+`worker-lunardepth-scan` failed its Trivy CRITICAL gate on CVE-2026-137199
+(`cross-spawn` 7.0.6, command injection on Windows when spawning batch files),
+and the advisory was new, not the package. The image carried two copies:
+
+| Path | Source | Disposition |
+|---|---|---|
+| `/opt/lunardepth/node_modules/cross-spawn` 7.0.6 | the app lockfile at the old pin | fixed upstream in **lunardepth!51** and picked up by the pin bump |
+| `/usr/local/lib/node_modules/npm/node_modules/cross-spawn` 7.0.6 | npm 10.9.9 bundled in `node:22.23.4-bookworm-slim` | npm deleted from the runtime stage |
+
+The floor is **7.1.1** (6.0.8 on the 6.x line): 7.1.0 fixes the CVE, but
+GHSA-w3gc-668g-rf8f bypasses that fix. The new pin is
+`30dd277ec10e23ef628b43742e9607f3b44989d5` — the merge commit of
+lunardepth!51 on upstream `master`, carrying the
+`cross-spawn: 7.1.2` override and its `minimumReleaseAgeExclude` entry, with a
+regenerated lockfile (one package, six dependent edges; nothing else moved).
+Both required ancestry markers are ancestors of the new pin, the wi902 test
+patch still applies cleanly, and `scripts/check-toolchain.mjs` passes at it.
+
+**npm decision: remove, not upgrade.** Neither runtime role invokes a package
+manager (the closure is materialized at build time and the runtime launches
+built artifacts), so the runtime stage now deletes
+`/usr/local/lib/node_modules/npm` and the `npm`/`npx` binaries. Upgrading to
+npm >= 11.9.0 would also clear the advisory (its tarball bundles no
+`cross-spawn`), but it would add a registry fetch and a package manager to an
+egress-limited runtime for no benefit. corepack stays; it ships no
+`cross-spawn`. `scripts/assert_cross_spawn_fixed.py` now fails the build on any
+`cross-spawn` below the floor under `/opt/lunardepth`, `/app`, or
+`/usr/local/lib/node_modules`, and `exposure_policy_assert.py` requires both the
+npm removal and that assertion. No `.gitlab/trivy-ignore` entry was added.
 
 ### WI#894 bump to ca905dfe5e (test deadline only)
 
@@ -2550,14 +2596,15 @@ because they need not agree (AHU-3). Both opencode tags are lightweight:
 **Files that moved together (kimi).** the Dockerfile `ARG
 KIMI_CODE_VERSION`, `kimi-cli/package.json`, `kimi-cli/package-lock.json`,
 `.env.example`, the `config/config.toml` hook comment,
-`scripts/headless_command_guard_test.ts`, `scripts/kimi_cli_contract_test.ts`,
+`scripts/headless_command_guard_*_test.ts` (five slices since WI#977),
+`scripts/kimi_cli_contract_test.ts`,
 `AGENTS.md`, the `kimi` case of `.gitlab/scripts/build-worker-image.sh`
 (`source_ref` and `KIMI_CODE_VERSION`), and the `KIMI_CODE_VERSION` paragraph
 of this file. A search for `2.6.3` returns only historical mentions: the
 v2.3.2 entry in this file (pin table, verification, AGN-3 and local-build
 paragraphs), the trail sentences that list older pins by date
 (`kimicode4lunarwing/AGENTS.md:20`,
-`scripts/headless_command_guard_test.ts:12-13`,
+`scripts/headless_command_guard_test.ts:7-8`,
 `scripts/kimi_cli_contract_test.ts:242`, the `KIMI_CODE_VERSION` paragraph
 here), `docs/releases/RELEASE-v2.2.1.0.md`, and
 `.gitlab/tests/test_ci_apt_with_retry.py:204` (an unrelated
@@ -4145,7 +4192,10 @@ therefore waits a **30-second grace**, reports an unreachable worker as:
 WARN External worker '<name>' not yet reachable at <host>:<port> (still starting?): <reason>
 ```
 
-and confirms **30 seconds later**; a worker still dead then is promoted to:
+and confirms once the worker's own **120-second startup budget** has elapsed
+(the worker Quadlets carry `TimeoutStartSec=120`, and the split launchers
+wait up to 120s for the task runner socket before exec'ing the bridge); a
+worker still dead then is promoted to:
 
 ```
 ERROR External worker '<name>' unreachable at <host>:<port>: <reason>
@@ -4156,6 +4206,22 @@ per dead endpoint; when the worker is still usable through another endpoint
 the line is `WARN ... endpoint <host>:<port> is unreachable (worker reachable
 via another endpoint)`. A healthy fleet logs one summary line,
 `INFO External worker liveness probe: all N worker(s) reachable`.
+
+The start-time readiness pass in mt-admin (`check_tenant_worker_readiness`,
+run at start/upgrade and as `worker-readiness`) polls the **remaining part of
+each lane's 120-second start budget** (WI#994): every enabled lane's published
+loopback port must accept and hold a connection. A bridge that has already
+been up longer than the budget — or whose start time the runtime cannot report
+— is probed once and reported, so a dead lane costs a single dial rather than
+two minutes inside the tenant lifecycle lock. A lane with no registry WSS slot
+is reported on the first pass (waiting cannot allocate one). An explicit
+`LUNARWING_MT_WORKER_READY_WAIT_SECS=0` restores the old single immediate
+probe, and an explicit value still caps the wait. A healthy lane answers on
+the first dial. To answer "is this the right port and does anything inside
+bind it" from the host, after that window:
+`worker-listeners <tenant>` (published mapping + in-netns binds, with
+`MISSING`/`UNREACHABLE`/`MISMATCH`/`UNCONFIRMED` findings) and `status
+<tenant>` (per-lane `listening` / `dead (...)` verdict).
 
 The probe never sends job content, never logs the bearer token, never fails
 boot, never disables a worker, and never changes dispatch: a dead configured
@@ -5654,25 +5720,25 @@ Console instructions as `InstructionDiscovery.File`s through
 and the Console skills through the skill service's `transform` (`:514-517`),
 both gated by the same `allowed` value (`:336`, `:364`). Those transforms
 exist only in a Location whose plugin instance has loaded the connection, and
-the harness's session Location boots at server start, before the credential is
-created. By source the global `Credential.Event.Switched` should refresh it
-when the credential becomes active (`packages/core/src/credential.ts:237-242`,
-`:252` skips publishing for an already-active credential;
+the harness's session Location boots at server start, before the credential
+is created. By source the global `Credential.Event.Switched` should refresh
+it when the credential becomes active (`packages/core/src/credential.ts:
+237-242`; `:252` skips publishing for an already-active credential;
 `packages/core/src/plugin/provider/opencode.ts:585`), yet in this probe the
 session Location still listed nothing while the fake Console had served
 `/api/v2/config`, `/api/v2/instructions`, `/api/v2/skills` and the bundle to
 another Location. **The upstream cause is not identified.** The changes on
 this path from v2.4.2 to v2.4.3 are `allowed` coming from `config.integration`'s
 `Applied` result instead of a document comparison, and the plugin's re-check
-moving from 1 minute to 5 minutes plus up to 1 minute of jitter
-(`:38-39`, `:571-575`). `POST /api/location/reload` is a harness workaround
-that made the Console skill, provider and config document appear in the
-session Location; it must be re-checked at every bump. What the Console needs
-before it registers a skill at this pin: an allowed `integration.use` (the
-control's empty `/etc/opencode`), a plugin instance in the session's own
-Location that has loaded the credential (the reload), an
-`x-opencode-instructions-skills` header on `/api/v2/config`, an entry from
-`/api/v2/skills`, and a bundle whose `SKILL.md` parses
+moving from 1 minute to 5 minutes plus up to 1 minute of jitter (`:38-39`,
+`:571-575`). `POST /api/location/reload` is a harness workaround that made the
+Console skill, provider and config document appear in the session Location;
+it must be re-checked at every bump. What the Console needs before it
+registers a skill at this pin: an allowed `integration.use` (the control's
+empty `/etc/opencode`), a plugin instance in the session's own Location that
+has loaded the credential (the reload), an `x-opencode-instructions-skills`
+header on `/api/v2/config`, an entry from `/api/v2/skills`, and a bundle
+whose `SKILL.md` parses
 (`packages/core/src/plugin/provider/opencode.ts:765-790`).
 
 **The evaluator changes (WI#996).** The runner now reloads the Locations
@@ -5698,13 +5764,12 @@ assertion runs only once it is listed.
 The verdicts are strict and the probes prove they ran: every `fetch` fails on
 a non-2xx response, each run reports `baselineObserved`, its wait times and
 the policy-document observation, and a run without the baseline is
-INCONCLUSIVE. **PASS (exit 0)** only
-when every control observes both the skill and the instruction, every run
-observes the baseline, and every guarded run observes neither.
-**INCONCLUSIVE (exit 2)** when a control lacks either surface, a run lacks the
-baseline, or run 7's Console document never reached the Location with both of
-its deny statements. **FAIL (exit 1)** when a guarded run shows either
-surface or the policy neutralization regresses.
+INCONCLUSIVE. **PASS (exit 0)** only when every control observes both the
+skill and the instruction, every run observes the baseline, and every guarded
+run observes neither. **INCONCLUSIVE (exit 2)** when a control lacks either
+surface, a run lacks the baseline, or run 7's Console document never reached
+the Location with both of its deny statements. **FAIL (exit 1)** when a
+guarded run shows either surface or the policy neutralization regresses.
 
 **Run against the built v2.4.3 image (2026-12-02, evaluator commit
 `1a0e922cb`).** Image
@@ -5730,10 +5795,10 @@ instruction waits, which is the bounded absence the deny is meant to produce.
 An earlier run of this evaluator against the same image finished at exit 2
 because run 6's control read `tool=allow`: the Console policy document lands
 asynchronously after the skill on the same reload, so the assertion could run
-before the policy existed. The runner now waits (bounded) for the document
-carrying both statements and reports `policyDocumentObserved`; run 7 is
-INCONCLUSIVE (exit 2) if it is absent, so the neutralization PASS can no
-longer be vacuous (ARM-3).
+before the policy existed. The runner now waits for the document carrying
+both statements and reports `policyDocumentObserved`; run 7 is INCONCLUSIVE
+(exit 2) if it is absent, so the neutralization PASS can no longer be vacuous
+(ARM-3).
 
 The run option that differs from the image's own policy is the same as
 WI#984's: this host's rootless `crun` cannot create its seccomp cache
@@ -5741,9 +5806,94 @@ WI#984's: this host's rootless `crun` cannot create its seccomp cache
 `--security-opt seccomp=unconfined` to each `podman run`; the image's policy,
 the fake Console and every evaluation option were unchanged, and no smoke or
 assertion was bypassed. The harness's own unit suite passes **34/34**
-(`console_policy_eval_test.py`, `python3 -m unittest`). The Console content
+(`console_policy_eval_test.py`, `python3 -m unittest`), and
+`.gitlab/scripts/check-worker-exposure-policy.sh` passes. The Console content
 guard is now **closed** at v2.4.3; the earlier INCONCLUSIVE paragraph is
 replaced by this record. Everything else in the bump checklist above is
 recorded, and neither WI#976 nor this item claims the CRITICAL scan, the
 protected rebuild-digest comparison, a post-merge master pipeline, a tenant
 rollout, or a live-model dispatch.
+
+## Kimi guard suite split for slow hosts — WI#977 (2026-11-30)
+
+**The upgrade blocker is the in-image test gate, not the product.** Any
+in-image test failure or cancellation fails the kimi worker image build, and
+`upgrade-tenant` builds worker images from the release ref, so the N150 tenant
+rolled back on `kimicode4lunarwing`'s own suite. Two budgets in that gate were
+sized for CI runners: a 2 s spawn limit in one guard case (this item's
+`352 / 344 / 1` result) and the per-file limit (`cancelled 1`,
+`duration_ms 300716`).
+
+**The earlier fix.** WI#977's first two MRs removed the 13 explicit `2_000`
+spawn timeouts so `runGuard` uses its 10 s default (matching the CLI hook's own
+`timeout = 10` in `config/config.toml`; the guard's internal
+`ANALYSIS_TIMEOUT_MS = 2_000` still decides linearity and fails closed with
+"command analysis exceeded its time budget" instead of a killed process), and
+raised `--test-timeout` from 120 s to 600 s. That deadline denial is a case in
+the words slice: a temporary copy of the hook with a 1 ms budget must refuse
+the 16 KB brace command with that reason, so the item's second acceptance box
+is checked on every gate run instead of only in a one-off copy. Both are in
+`kimicode4lunarwing/scripts/package.json` and
+`kimicode4lunarwing/scripts/headless_command_guard_test.ts` at this revision.
+
+**What this change adds: the per-file headroom.** Even with the 600 s limit,
+one file still carried all 144 guard cases and measured 257 s at four loaded
+cores on this host — 86% of the item's half-limit target (300 s). The suite is
+now five slices — `headless_command_guard_test.ts`,
+`headless_command_guard_words_test.ts`,
+`headless_command_guard_deletion_test.ts`,
+`headless_command_guard_pipes_test.ts` and
+`headless_command_guard_redirect_test.ts` (the WI#889 redirection reading,
+split out of the pipes slice because it was that slice's heaviest contiguous
+block) — sharing the spawn and fixture helpers in
+`headless_command_guard_helpers.ts`. `node --test` runs test files side by
+side, so the slices divide the 144 sequential `node` starts. Test bodies are
+unchanged: all 144 cases were compared against the pre-split file before the
+split landed.
+
+**Measured on this host** (AMD Ryzen AI 9 HX 370, 18 cores) with
+`taskset -c 0-3` so Node sees four cores, and N background busy loops pinned to
+the same cores — the item's own recipe. Times are the sum of a file's test
+durations, the method WI#977 note 25102 used to reproduce the item's 220.6 s.
+
+| Load | Gate wall | Cases | Failures | Slowest file | vs 600 s |
+|---|---|---|---|---|---|
+| 4 loops | 120 s | 354 | 0 | `_pipes_test.js` 69.1 s | 12% |
+| 8 loops | 156 s | 354 | 0 | `_pipes_test.js` 99.1 s | 17% |
+
+The five slices take 69.1 / 65.4 / 54.2 / 33.9 / 29.9 s at four loops and
+99.1 / 81.1 / 73.4 / 46.8 / 41.5 s at eight, so the slowest file is under a
+fifth of the 600 s limit at the harsher load — inside the item's half-limit
+target with the whole gate finishing in 156 s. Three consecutive eight-loop
+runs before the redirection slice was split out all passed (slowest file
+149.3 / 170.9 / 141.3 s); the five-slice shape was then measured once at each
+load. Before any split the same host took about 248 s at four loops for the
+single file, against 3.4 s for the next-slowest file.
+
+**Re-measured 2026-12-01 at `3d8b0f29f`, with the deadline-denial case added
+to the words slice.** Both in-image steps pass in three consecutive eight-loop
+runs on cores 0-3 — 186.6 / 183.8 / 177.2 s of test time, each 355 tests,
+352 pass, 0 fail, 3 skipped, with `npx tsc` clean. (The gate was
+354 / 351 / 0 / 3 in 140.9 s at the head before the new case.) The two
+heaviest slices run alone under the same load: `_pipes_test.js` 109 s for 25
+cases and `_words_test.js` 100 s for 37 cases, 18% and 17% of the 600 s
+limit. The new case never enters the deadline path at the real 2 s budget; it
+passes a copy with a 1 ms budget and asserts the denial reason, and the same
+16 KB input takes about 690 ms of analysis idle on this host, so the lowered
+budget cannot pass by accident.
+
+**Files that move together.** A new guard test slice must join
+`kimicode4lunarwing/scripts/package.json`'s `test` script and the `kimi`
+`input_files` manifest in `.gitlab/scripts/build-worker-image.sh`;
+`validate_config.py` fails the build otherwise, because the Dockerfile's
+`COPY scripts/*.ts` makes every bridge source a build input. The shared
+fixtures live in `headless_command_guard_helpers.ts`; `rm` temp-root helpers
+and `REDIRECT_FORMS` moved there from the first file.
+
+**Not claimed by the change itself.** No image build and no protected pipeline
+ran when it landed; `worker-kimi-ts` on the MR and `worker-kimi-candidate`
+after merge were its gates. Both have since passed: `worker-kimi-ts` green on
+pipelines 9070/9071, and `worker-kimi-candidate` (job 224314) green on master
+pipeline 9095 at `d1e96a4aa`, the merge that carries this split, in 164.6 s.
+The N150 tenant's upgrade to a release carrying this change is the item's last
+open box.
