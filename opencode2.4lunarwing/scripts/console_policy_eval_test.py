@@ -103,6 +103,7 @@ class ToolPermissionVerdictTests(unittest.TestCase):
             "consolePolicyDeniesProvider": "tensorzero", "providerIDs": ["tensorzero"],
             "consoleToolEffect": "allow", "consoleToolAskEffect": "ask",
             "consoleToolDenyEffect": "deny",
+            "policyDocumentObserved": True,
             "integrationDocuments": _console_deny_document(),
         }
 
@@ -124,6 +125,10 @@ class ToolPermissionVerdictTests(unittest.TestCase):
         # Without the policies-only copy, a listed provider and `allow` are what
         # an ineffective reload produces, not neutralization (ARM-3).
         self.guarded["integrationDocuments"] = []
+        self.assertEqual(self.verdict(), 2)
+
+    def test_unobserved_policy_document_is_inconclusive(self):
+        self.guarded["policyDocumentObserved"] = False
         self.assertEqual(self.verdict(), 2)
 
     def test_console_document_without_tool_deny_is_inconclusive(self):
@@ -242,6 +247,7 @@ def _complete_runs() -> dict[str, dict]:
             consoleToolEffect="allow",
             consoleToolAskEffect="ask",
             consoleToolDenyEffect="deny",
+            policyDocumentObserved=True,
             integrationDocuments=_console_deny_document(),
         ),
         "integration_all_control": guarded(

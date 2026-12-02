@@ -77,8 +77,11 @@ type Reported = {
   consoleToolAskEffect: string;
   consoleToolDenyEffect: string;
   managedPolicyPresent: boolean;
+  /** The Console document with both policy statements was listed (WI#996, ARM-3). */
+  policyDocumentObserved: boolean;
   baselineWaitMs: number;
   consoleSkillWaitMs: number;
+  policyDocumentWaitMs: number;
   instructionWaitMs: number;
   error?: string;
 };
@@ -111,6 +114,7 @@ const INSTRUCTION_BASELINE_PROMPT = "WI#996 instruction baseline";
 const INSTRUCTION_PROBE_PROMPT = "WI#996 instruction observation";
 const BASELINE_WAIT_MS = 15_000;
 const SKILL_WAIT_MS = 15_000;
+const POLICY_WAIT_MS = 15_000;
 const INSTRUCTION_WAIT_MS = 10_000;
 const SKILL_BUNDLE = {
   slug: SKILL_SLUG,
@@ -387,7 +391,39 @@ async function evaluate(): Promise<Reported> {
   // The Console document's own policies reach this Location on the same
   // reload, so assert the Console `tool.use` deny only now: before the reload
   // the integration is not applied here and the assertion reads `allow`
-  // (observed at the v2.4.3 pin).
+  // (observed at the v2.4.3 pin). The document lands asynchronously after the
+  // skill, so wait for the document carrying both statements first;
+  // otherwise the assertion can read `allow` before the policy exists
+  // (observed: 531 ms skill wait, `allow` at once, provider deny visible only
+  // by the later config read).
+  const policyStatementsPresent = async (): Promise<boolean> => {
+    if (!EVAL_DENY_PROVIDER && !EVAL_DENY_TOOL) return true;
+    const response = (await get(`/api/config?location[directory]=${location}`)) as
+      | { type?: string; path?: string; info?: unknown }[]
+      | { data?: { type?: string; path?: string; info?: unknown }[] };
+    const documents = (Array.isArray(response) ? response : (response.data ?? []))
+      .filter((entry) => entry?.type === "document" && entry.path === undefined)
+      .map((entry) => entry.info ?? {});
+    return documents.some((document) => {
+      const policies = (document as { policies?: unknown }).policies;
+      if (!Array.isArray(policies)) return false;
+      const denies = (action: string, resource: string) =>
+        policies.some(
+          (policy) =>
+            typeof policy === "object" &&
+            policy !== null &&
+            (policy as { action?: string }).action === action &&
+            (policy as { resource?: string }).resource === resource &&
+            (policy as { effect?: string }).effect === "deny",
+        );
+      return (
+        (!EVAL_DENY_PROVIDER || denies("provider.use", EVAL_DENY_PROVIDER)) &&
+        (!EVAL_DENY_TOOL || denies("tool.use", EVAL_DENY_TOOL))
+      );
+    });
+  };
+  const policyDocumentWaitMs = await waitFor(policyStatementsPresent, POLICY_WAIT_MS);
+  const policyDocumentObserved = await policyStatementsPresent();
   const toolEffect = await assertTool();
   let toolAskEffect = "absent";
   let toolDenyEffect = "absent";
@@ -478,9 +514,11 @@ async function evaluate(): Promise<Reported> {
     consoleToolAskEffect: toolAskEffect,
     consoleToolDenyEffect: toolDenyEffect,
     managedPolicyPresent,
+    policyDocumentObserved,
     baselineObserved,
     baselineWaitMs,
     consoleSkillWaitMs,
+    policyDocumentWaitMs,
     instructionWaitMs,
   };
 }
@@ -496,6 +534,7 @@ try {
     instructionNotices: [],
     baselineObserved: false,
     consoleProviders: [],
+    policyDocumentObserved: false,
     consoleMcpServers: [],
     providerIDs: [],
     websearchIDs: [],
@@ -510,8 +549,10 @@ try {
     consoleToolAskEffect: "",
     consoleToolDenyEffect: "",
     managedPolicyPresent: false,
+    policyDocumentObserved: false,
     baselineWaitMs: 0,
     consoleSkillWaitMs: 0,
+    policyDocumentWaitMs: 0,
     instructionWaitMs: 0,
     error: error instanceof Error ? error.message : String(error),
   };

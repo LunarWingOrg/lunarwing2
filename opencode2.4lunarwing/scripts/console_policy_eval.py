@@ -352,7 +352,9 @@ def _console_policy_verdict(
             "RESULT: DENY DOES NOT HOLD WHEN THE CONSOLE CARRIES A POLICY — reached the "
             f"session: {_console_content(console_policy)}"
         )
-    if not _console_policy_document(console_policy, provider):
+    if console_policy.get("policyDocumentObserved") is not True or not _console_policy_document(
+        console_policy, provider
+    ):
         return 2, (
             "RESULT: INCONCLUSIVE for a Console policy — the Console document with its "
             f"`provider.use` deny for {provider!r} and `tool.use` deny for "
@@ -485,8 +487,10 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f" permission_deny={run.get('consoleToolDenyEffect')}"
             f" automations={run.get('effectiveAutomations')}"
             f" baseline_observed={run.get('baselineObserved')}"
+            f" policy_document_observed={run.get('policyDocumentObserved')}"
             f" waits=baseline:{run.get('baselineWaitMs')}ms"
             f" skill:{run.get('consoleSkillWaitMs')}ms"
+            f" policy:{run.get('policyDocumentWaitMs')}ms"
             f" instruction:{run.get('instructionWaitMs')}ms"
         )
         if run.get("error"):
