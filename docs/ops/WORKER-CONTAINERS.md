@@ -1935,7 +1935,7 @@ GHSA-w3gc-668g-rf8f bypasses that fix. The new pin is
 `30dd277ec10e23ef628b43742e9607f3b44989d5` — the merge commit of
 lunardepth!51 on upstream `master`, carrying the
 `cross-spawn: 7.1.2` override and its `minimumReleaseAgeExclude` entry, with a
-regenerated lockfile (one package, seven dependent edges; nothing else moved).
+regenerated lockfile (one package, six dependent edges; nothing else moved).
 Both required ancestry markers are ancestors of the new pin, the wi902 test
 patch still applies cleanly, and `scripts/check-toolchain.mjs` passes at it.
 
