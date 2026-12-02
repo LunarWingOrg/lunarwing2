@@ -243,23 +243,45 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
 # report the dead ones, so a green start no longer hides a worker that does
 # not answer.
 #
-# The wait is bounded and shared: `LUNARWING_MT_WORKER_READY_WAIT_SECS`
-# overrides it, an explicit 0 turns the poll back into a single probe. The
-# default is the lanes' own start budget, not 0 (WI#994 ask #2): every worker
-# bridge Quadlet carries `TimeoutStartSec=120` and a split launcher waits up to
-# 120s for the task-runner socket before the bridge is exec'd, so a probe that
-# fires immediately after `systemctl start` reports a healthy lane as
-# "not listening" — the same WARN→ERROR-at-+30s/+60s misreading the daemon's
-# boot probe had. A healthy lane answers on the first dial, so the window only
-# costs time on a lane that is genuinely slow or dead. A shared deadline keeps
-# the cost to one window per tenant, never one per lane. Report-only: a dead
-# lane degrades the start, it never aborts the other lanes.
+# The wait is capped by the lane's own start age: `LUNARWING_MT_WORKER_READY_WAIT_SECS`
+# overrides the budget, an explicit 0 turns the poll back into a single probe.
+# The default is the lanes' own start budget, not 0 (WI#994 ask #2): every
+# worker bridge Quadlet carries `TimeoutStartSec=120` and a split launcher
+# waits up to 120s for the task-runner socket before the bridge is exec'd, so
+# a probe that fires immediately after `systemctl start` reports a healthy
+# lane as "not listening" — the same WARN→ERROR-at-+30s/+60s misreading the
+# daemon's boot probe had.
+#
+# WI#994 review ASD-1: the window only covers the part of that budget the lane
+# has left. A bridge container that has already been up longer than the budget
+# cannot still be starting, so it is reported on the first probe; waiting on it
+# would only hold the tenant lifecycle lock (and every harness that stubs a
+# dead port) for two minutes per start. A healthy lane also answers on the
+# first dial. A lane whose start time cannot be read (docker's inspect template
+# has no `.State.StartedAt.Unix`, or the container is absent) is treated as not
+# fresh: one probe, then the report. Report-only: a dead lane degrades the
+# start, it never aborts the other lanes.
 WORKER_READY_WAIT_DEFAULT=120
 
 _worker_ready_wait_secs() {
   local secs="${LUNARWING_MT_WORKER_READY_WAIT_SECS:-$WORKER_READY_WAIT_DEFAULT}"
   [[ "$secs" =~ ^[0-9]+$ ]] || secs=$WORKER_READY_WAIT_DEFAULT
   printf '%s' "$secs"
+}
+
+# WI#994 review ASD-1: seconds since the lane's bridge container started, or
+# nothing when that cannot be read. Only podman exposes `.State.StartedAt` as a
+# time with a `Unix` method; anything else degrades to a single probe rather
+# than spending the full window on an undateable container.
+_worker_lane_start_age_secs() {  # <tenant> <container>
+  local name="$1" container="$2" started now age
+  started="$(_ctr_inspect "$name" -f '{{.State.StartedAt.Unix}}' "$container" 2>/dev/null)" || return 1
+  started="${started%%$'\n'*}"
+  [[ "$started" =~ ^[0-9]+$ ]] || return 1
+  printf -v now '%(%s)T' -1
+  age=$((now - started))
+  (( age >= 0 )) || age=0
+  printf '%s' "$age"
 }
 
 # WI#882: one enabled lane's readiness verdict, as `"<lane> <port> <state>"`.
@@ -278,10 +300,10 @@ _worker_lane_readiness() {  # <tenant> <lane> <wss slot>
 # WI#882: returns non-zero if an enabled lane has no WSS port allocated or
 # its port does not answer. Never stops or restarts a lane itself.
 check_tenant_worker_readiness() {  # <tenant>
-  local name="$1" wait_secs deadline lane port verdict
-  local -a pending=()
+  local name="$1" wait_secs lane port verdict age remaining
+  local -a pending=() reported=()
+  local -A lane_deadline=()
   wait_secs="$(_worker_ready_wait_secs)"
-  deadline=$((SECONDS + wait_secs))
 
   for lane in pebble opencode kimi opencode2 lunardepth; do
     tenant_worker_enabled "$name" "$lane" || continue
@@ -289,22 +311,37 @@ check_tenant_worker_readiness() {  # <tenant>
       continue
     fi
     pending+=("$lane")
+    # WI#994 review ASD-1: only the remainder of the lane's own start budget.
+    # An old or undateable container gets deadline "now": one probe, no wait.
+    remaining=$wait_secs
+    if age="$(_worker_lane_start_age_secs "$name" "lunarwing-${lane}-${name}")"; then
+      remaining=$((wait_secs - age))
+    fi
+    (( remaining > 0 )) || remaining=0
+    lane_deadline["$lane"]=$((SECONDS + remaining))
   done
   [[ "${#pending[@]}" -ne 0 ]] || return 0
 
-  # One shared deadline: a slow lane consumes the polling window for everyone.
   while :; do
     local -a still=()
     for lane in "${pending[@]}"; do
       verdict="$(_worker_lane_readiness "$name" "$lane" "${lane}_wss")"
-      [[ "$verdict" == *" listening" ]] || still+=("$lane")
+      if [[ "$verdict" == *" listening" ]]; then
+        continue
+      fi
+      # WI#994 review ASD-3: a missing registry slot cannot appear by waiting.
+      if [[ "$verdict" == *" no-port" ]] || (( SECONDS >= lane_deadline["$lane"] )); then
+        reported+=("$lane")
+      else
+        still+=("$lane")
+      fi
     done
     pending=("${still[@]}")
-    [[ "${#pending[@]}" -eq 0 || "$SECONDS" -ge "$deadline" ]] && break
+    [[ "${#pending[@]}" -eq 0 ]] && break
     sleep 1
   done
 
-  for lane in "${pending[@]}"; do
+  for lane in "${reported[@]}"; do
     port="$(ports_get "$name" "${lane}_wss" 2>/dev/null || true)"
     if [[ -z "$port" ]]; then
       say "WARNING: $lane worker for $name has no WSS port allocated (${lane}_wss in the ports registry)." >&2
@@ -312,7 +349,7 @@ check_tenant_worker_readiness() {  # <tenant>
       say "WARNING: $lane worker for $name is not listening on 127.0.0.1:$port. Inspect: $0 worker-failure-log $name $lane" >&2
     fi
   done
-  [[ "${#pending[@]}" -eq 0 ]]
+  [[ "${#reported[@]}" -eq 0 ]]
 }
 
 # WI#882: the daemon dials whatever `[[sandbox.external_workers]]` blocks its

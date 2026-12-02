@@ -158,6 +158,9 @@ ports_get() {  # <tenant> <slot>
   esac
 }
 declare -A LANE_STATE=([pebble]=true [opencode]=true [opencode2]=true [lunardepth]="" [kimi]=true)
+# WI#994 review ASD-1: bridge start age per lane, seconds before "now"; empty
+# means the runtime cannot report it (the docker-shaped degradation).
+declare -A LANE_START_AGE=()
 _ctr() {  # <tenant> [container] <verb> ... — mirrors the real typed wrapper
   local name="$1"; shift
   if [[ "${1:-}" == container ]]; then shift; fi
@@ -166,7 +169,18 @@ _ctr() {  # <tenant> [container] <verb> ... — mirrors the real typed wrapper
       # _ctr_inspect <name> -f <fmt> <container>  |  _ctr_inspect <name> <container>
       local fmt="" container="" lane
       if [[ "${2:-}" == "-f" ]]; then fmt="${3:-}"; container="${4:-}"; else container="${2:-}"; fi
-      [[ "$fmt" == *State.Running* || -z "$fmt" ]] || return 1
+      [[ "$fmt" == *State.Running* || -z "$fmt" ]] || {
+        # WI#994: the readiness window is capped by the bridge's start age.
+        if [[ "$fmt" == *State.StartedAt* ]]; then
+          lane="${container#lunarwing-}"; lane="${lane%%-*}"
+          local age="${LANE_START_AGE[$lane]:-}"
+          [[ -n "$age" ]] || return 1
+          printf -v now '%(%s)T' -1
+          printf '%s\n' "$((now - age))"
+          return 0
+        fi
+        return 1
+      }
       lane="${container#lunarwing-}"; lane="${lane%%-*}"
       local state="${LANE_STATE[$lane]:-}"
       [[ -n "$state" ]] || return 1
@@ -438,6 +452,66 @@ LUNARWING_MT_WORKER_READY_WAIT_SECS=3
 [[ "$(_worker_ready_wait_secs)" == "3" ]] \
   && pass "an explicit readiness wait is honoured" \
   || fail "an explicit readiness wait is honoured"
+
+# WI#994 review ASD-1: the window covers only the part of the lane's start
+# budget it has left. A bridge up longer than the budget is reported on the
+# first probe instead of holding the lifecycle lock (and every harness with a
+# stubbed dead port) for the full window.
+gated_lane_age() {  # <dead lane> <age seconds> <wait> -> elapsed seconds
+  local dead="$1" age="$2" wait="$3" start elapsed
+  LANE_STATE=([pebble]=true [opencode]="" [opencode2]="" [lunardepth]="" [kimi]=true)
+  LANE_START_AGE=()
+  [[ -z "$age" ]] || LANE_START_AGE=([pebble]="$age")
+  tenant_worker_enabled() { [[ "$2" == pebble || "$2" == "$dead" ]]; }
+  INIT_SYSTEM=systemd
+  GATE_PORT="$DEAD_PORT"
+  LUNARWING_MT_WORKER_READY_WAIT_SECS="$wait"
+  start="$(date +%s)"
+  check_tenant_worker_readiness alice >/dev/null 2>&1 || true
+  elapsed=$(( $(date +%s) - start ))
+  printf '%s' "$elapsed"
+}
+
+elapsed="$(gated_lane_age kimi 3600 120)"
+if (( elapsed < 5 )); then
+  pass "a bridge older than its start budget is reported on the first probe"
+else
+  fail "a bridge older than its start budget is reported on the first probe (waited ${elapsed}s)"
+fi
+
+elapsed="$(gated_lane_age kimi 1 6)"
+if (( elapsed >= 1 && elapsed <= 12 )); then
+  pass "a freshly started bridge is still given its remaining start budget"
+else
+  fail "a freshly started bridge is still given its remaining start budget (waited ${elapsed}s)"
+fi
+
+# An unreadable start time (docker's inspect template has no
+# .State.StartedAt.Unix) degrades to one probe, never the full window.
+elapsed="$(gated_lane_age kimi "" 120)"
+if (( elapsed < 5 )); then
+  pass "an undateable bridge degrades to a single probe"
+else
+  fail "an undateable bridge degrades to a single probe (waited ${elapsed}s)"
+fi
+
+# WI#994 review ASD-3: a lane with no registry slot cannot start answering by
+# waiting, and never consumes the polling window.
+LANE_STATE=([pebble]=true [opencode]="" [opencode2]="" [lunardepth]="" [kimi]=true)
+LANE_START_AGE=([pebble]=1)
+tenant_worker_enabled() { return 0; }
+tenant_worker_desired_running() { return 0; }
+INIT_SYSTEM=systemd
+LUNARWING_MT_WORKER_READY_WAIT_SECS=30
+start="$(date +%s)"
+check_tenant_worker_readiness alice >/dev/null 2>&1 || true
+elapsed=$(( $(date +%s) - start ))
+if (( elapsed < 5 )); then
+  pass "a lane without a WSS slot never waits out the start budget"
+else
+  fail "a lane without a WSS slot never waits out the start budget (waited ${elapsed}s)"
+fi
+unset LUNARWING_MT_WORKER_READY_WAIT_SECS
 
 (( failures == 0 )) || exit 1
 printf 'ALL TESTS PASSED\n'
