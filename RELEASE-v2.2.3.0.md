@@ -412,7 +412,7 @@
 | Owned packages / core Rust | Eleven packages at `2.2.3` (daemon, five workspace crates, XMPP bridge, four WASM channels); Rust 2024, MSRV `1.96.1` |
 | WASM runtime | Wasmtime/WASI `48.0.10` pinned in `ic/Cargo.toml` and resolved in `ic/Cargo.lock`; `[bans]` denies `wasmtime` and `wasmtime-wasi` from `48.0.0` to `<48.0.10`; the `wasmtime-internal-cache` patch is rebased on the 48 line and keeps `zstd` 0.14 |
 | Channel registry | darkirc `0.1.19`, multica `0.1.23`, weechat `0.2.20`, xmpp `0.1.26` |
-| Tool registry | cavepony-tool `0.4.14`, gitlab `0.1.20`, gotify `0.1.10`, llm-context `0.1.12`, multica-bridge `0.1.13`, ssh `0.1.11`, vision-analyze `0.2.6`, voice-transcribe `0.1.11`, web-search `0.2.13` |
+| Tool registry | cavepony-tool `0.4.14`, gitlab `0.1.20`, gotify `0.1.10`, llm-context `0.1.12`, multica-bridge `0.1.13`, ssh `0.1.11`, vision-analyze `0.2.7`, voice-transcribe `0.1.11`, web-search `0.2.13` |
 | External workers | Kimi Code `2.8.1`, OpenCode `v1.19.6` (`f4e363c82…`), OpenCode 2 `v2.4.3` (`4e517ca4…`), Pebble `2d0f3786…`, LunarDepth `30dd277ec…` |
 | Worker toolchain | Debian snapshot `20261105T082236Z`; Node `22.23.4` (Kimi, LunarDepth); pnpm `11.7.0` (LunarDepth); Bun `1.4.4` (OpenCode lanes) |
 | Sandbox | Linux default `proxy-enforced`; `tunnel` opt-in; optional version-1 `capability_manifest` that can only narrow host policy; one credential-free git grant (`git-remotes`) when `SANDBOX_GIT_REMOTES` is set; relay serves 32 live connections and reaps them |
@@ -438,7 +438,7 @@ do not replace those gates.
    darkirc `0.1.19`, multica `0.1.23`, weechat `0.2.20` and xmpp `0.1.26`; the
    tool registry moved to cavepony-tool `0.4.14`, gitlab `0.1.20`, gotify
    `0.1.10`, llm-context `0.1.12`, multica-bridge `0.1.13`, ssh `0.1.11`,
-   vision-analyze `0.2.6`, voice-transcribe `0.1.11` and web-search `0.2.13`.
+   vision-analyze `0.2.7`, voice-transcribe `0.1.11` and web-search `0.2.13`.
    ```bash
    ./ic/scripts/build-wasm-extensions.sh
    ```
