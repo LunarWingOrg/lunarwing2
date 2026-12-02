@@ -13,6 +13,13 @@
 //! Each allowlist entry states what the tool can reach and why a room may use
 //! it. A tool added later without a decision therefore fails the census
 //! instead of silently inheriting the permissive defaults.
+//!
+//! WI#1013: the registry is built through every registration entrypoint the
+//! daemon uses (builtin, tool_info, dev, image, vision, job, memory, routine,
+//! secrets, knowledge, extension, skill, SSH, builder, sandboxed shell and
+//! message). A test asserts each family is represented and that the tool count
+//! has not drifted, so dropping a registration call fails instead of shrinking
+//! the census.
 
 #![cfg(all(test, feature = "libsql"))]
 
@@ -87,11 +94,20 @@ const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
     ),
 ];
 
-/// Build the registry the census inspects, through the same registration
-/// entrypoints the daemon uses for the dependency-free tools plus direct
-/// construction where a registration path needs an LLM or engine.
+/// Build the registry the census inspects, through every registration
+/// entrypoint `app.rs`, `main.rs` and `agent_loop.rs` use. WI#1013: this
+/// previously covered 9 of the daemon's 17 entrypoints, so the secrets,
+/// knowledge, extension, skill, SSH, builder and message families were never
+/// classified and the census only checked a subset of the real registry.
 async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
+    use crate::bridge::ssh::{NullAuditLogger, SSHBridge};
+    use crate::secrets::{InMemorySecretsStore, SecretsCrypto, SecretsStore};
+    use crate::tools::builtin::memory::{FixedWorkspaceResolver, WorkspaceResolver};
+    use crate::tools::mcp::process::McpProcessManager;
+    use crate::tools::mcp::session::McpSessionManager;
+
     let (store, db_guard) = crate::testing::test_db().await;
+    let temp = tempfile::tempdir().expect("census temp dir");
     let registry = Arc::new(ToolRegistry::new());
     registry.register_builtin_tools();
     registry.register_tool_info();
@@ -110,6 +126,12 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
         None,
     );
 
+    let key = secrecy::SecretString::from(crate::secrets::keychain::generate_master_key_hex());
+    let crypto = Arc::new(SecretsCrypto::new(key).expect("census crypto"));
+    let secrets: Arc<dyn SecretsStore + Send + Sync> =
+        Arc::new(InMemorySecretsStore::new(crypto));
+    registry.register_secrets_tools(Arc::clone(&secrets));
+
     let context_manager = Arc::new(ContextManager::new(1));
     registry.register_job_tools(
         Arc::clone(&context_manager),
@@ -126,6 +148,10 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
 
     let workspace = Arc::new(Workspace::new_with_db("census", Arc::clone(&store)));
     registry.register_memory_tools(Arc::clone(&workspace));
+    let resolver: Arc<dyn WorkspaceResolver> =
+        Arc::new(FixedWorkspaceResolver::new(Arc::clone(&workspace)));
+    registry.register_knowledge_tools_with_resolver(resolver);
+
     let (notify_tx, _notify_rx) = tokio::sync::mpsc::channel(1);
     let engine = Arc::new(crate::agent::routine_engine::RoutineEngine::new(
         RoutineConfig::default(),
@@ -142,9 +168,71 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
         })),
         SandboxReadiness::DisabledByConfig,
     ));
-    registry.register_routine_tools(store, engine);
+    registry.register_routine_tools(Arc::clone(&store), engine);
 
-    (registry, vec![db_guard])
+    // Extension management family (WI#1013). The manager only needs a
+    // registry, secrets store, MCP managers and empty directories for
+    // construction; activation is never executed in this census.
+    let manager = Arc::new(crate::extensions::ExtensionManager::new(
+        Arc::new(McpSessionManager::new()),
+        Arc::new(McpProcessManager::new()),
+        Arc::clone(&secrets),
+        Arc::clone(&registry),
+        None,
+        None,
+        temp.path().join("wasm-tools"),
+        temp.path().join("wasm-channels"),
+        None,
+        "census".to_string(),
+        Some(Arc::clone(&store)),
+        Vec::new(),
+    ));
+    registry.register_extension_tools(manager);
+
+    // Skill management family (WI#1013).
+    let skill_registry = Arc::new(std::sync::RwLock::new(crate::skills::SkillRegistry::new(
+        temp.path().join("skills"),
+    )));
+    registry.register_skill_tools(skill_registry, crate::skills::catalog::shared_catalog());
+
+    // SSH family (WI#1013). An empty host map is still the same registration
+    // path; both tools are approval-gated regardless of reach.
+    let ssh_bridge = SSHBridge::new(
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"census"),
+        "census".to_string(),
+        std::collections::HashMap::new(),
+        Arc::clone(&secrets),
+        Arc::new(NullAuditLogger),
+    )
+    .await
+    .expect("census ssh bridge");
+    let ssh_bridge = Arc::new(tokio::sync::RwLock::new(ssh_bridge));
+    registry.register_ssh_tool(Arc::clone(&ssh_bridge));
+    registry.register_ssh_git_tool(Arc::clone(&ssh_bridge), temp.path().join("ssh-git"));
+
+    // Builder tool (WI#1013); also registers the dev tools, so it must run
+    // before the sandboxed shell replaces the plain shell.
+    registry
+        .register_builder_tool(Arc::new(crate::testing::StubLlm::new("census")), None)
+        .await;
+
+    // Sandboxed shell replaces the plain `shell` (daemon production path).
+    let sandbox = Arc::new(crate::sandbox::SandboxManager::new(
+        crate::sandbox::SandboxConfig::default(),
+    ));
+    let policy = sandbox.config().policy;
+    registry.register_sandboxed_shell(sandbox, policy);
+
+    // Message tool (main.rs, WI#1013).
+    registry
+        .register_message_tools_with_coordination(
+            Arc::new(crate::channels::ChannelManager::new()),
+            None,
+            None,
+        )
+        .await;
+
+    (registry, vec![db_guard, temp])
 }
 
 /// The three-way classification of every registered tool.
@@ -267,6 +355,99 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
             ),
         }
     }
+}
+
+/// WI#1013: the census must cover the daemon's whole registration surface.
+/// The previous census called 9 of 17 entrypoints, so the secrets, knowledge,
+/// extension, skill, SSH, builder and message families were invisible. Each
+/// name below is registered through a different entrypoint `app.rs`,
+/// `main.rs` or `agent_loop.rs` uses; if one disappears from the census, a
+/// registration call was dropped and the census silently shrank again.
+#[tokio::test]
+async fn census_covers_every_daemon_registration_family() {
+    let (registry, _guards) = census_registry().await;
+    let census = run_census(&registry).await;
+    let mut classified: BTreeSet<&str> = BTreeSet::new();
+    classified.extend(census.gated.iter().map(String::as_str));
+    classified.extend(census.approval_gated.iter().map(String::as_str));
+    classified.extend(census.ungated.iter().map(String::as_str));
+
+    for (entrypoint, name) in [
+        ("register_builtin_tools", "echo"),
+        ("register_tool_info", "tool_info"),
+        ("register_dev_tools", "read_file"),
+        ("register_image_tools", "image_generate"),
+        ("register_vision_tools", "image_analyze"),
+        ("register_job_tools", "create_job"),
+        ("register_memory_tools", "memory_read"),
+        ("register_knowledge_tools_with_resolver", "knowledge_search"),
+        ("register_routine_tools", "routine_create"),
+        ("register_secrets_tools", "secret_list"),
+        ("register_extension_tools", "tool_list"),
+        ("register_skill_tools", "skill_list"),
+        ("register_ssh_tool", "ssh"),
+        ("register_ssh_git_tool", "ssh_git"),
+        ("register_builder_tool", "build_software"),
+        ("register_sandboxed_shell", "shell"),
+        ("register_message_tools_with_coordination", "message"),
+    ] {
+        assert!(
+            classified.contains(name),
+            "{name} is registered by the daemon through {entrypoint} but absent from the \
+             census; census_registry() must call that entrypoint.\ngated={:?}\n\
+             approval_gated={:?}\nungated={:?}",
+            census.gated,
+            census.approval_gated,
+            census.ungated
+        );
+    }
+
+    // Drift guard: the census registers the maximal daemon set (image/vision,
+    // builder and sandbox branches included). A tool added to any family
+    // without updating this count fails here.
+    assert_eq!(
+        registry.count(),
+        57,
+        "the daemon registration set changed; update census_registry() and review every \
+         newly registered tool's shared-conversation gate"
+    );
+}
+
+/// WI#1013 negative controls: the seven tools that were fully ungated before
+/// this item must now be classified as private-only, and every daemon-only
+/// tool must be visible to the census rather than silently absent.
+#[tokio::test]
+async fn daemon_only_tools_are_classified_and_private_only() {
+    let (registry, _guards) = census_registry().await;
+    let census = run_census(&registry).await;
+
+    for name in [
+        "secret_list",
+        "tool_activate",
+        "tool_list",
+        "tool_search",
+        "extension_info",
+        "skill_list",
+        "skill_search",
+    ] {
+        assert!(
+            census.gated.contains(name),
+            "{name} must be refused in shared conversations (WI#1013): gated={:?}",
+            census.gated
+        );
+        assert!(
+            !census.ungated.contains(name),
+            "{name} is still fully ungated: ungated={:?}",
+            census.ungated
+        );
+    }
+
+    // The daemon-only tool from the original report is visible to the census
+    // at all; before WI#1013 it was missing from every classification set.
+    assert!(
+        census.gated.contains("secret_list"),
+        "secret_list must appear in the census classification"
+    );
 }
 
 /// WI#1010: `routine_create` must be gated on the branch an attacker reaches
