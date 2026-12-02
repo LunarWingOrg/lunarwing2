@@ -190,7 +190,9 @@ pub async fn read_file_within_base(
 }
 
 fn file_too_large(len: u64, max_bytes: u64) -> ToolError {
-    ToolError::ExecutionFailed(format!("File is {len} bytes; the limit is {max_bytes} bytes"))
+    ToolError::ExecutionFailed(format!(
+        "File is {len} bytes; the limit is {max_bytes} bytes"
+    ))
 }
 
 /// Basic path safety check without requiring a base directory.
