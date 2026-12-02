@@ -253,7 +253,12 @@ impl CapabilitiesFile {
             });
         }
 
-        if let Some(workspace) = &self.workspace {
+        if let Some(workspace) = &self.workspace
+            && !workspace.allowed_prefixes.is_empty()
+        {
+            // An empty list is treated as "no workspace capability" here so the
+            // file loader matches the DB loader; never widen an empty grant to
+            // the whole workspace.
             caps.workspace_read = Some(WorkspaceCapability {
                 allowed_prefixes: workspace.allowed_prefixes.clone(),
                 reader: None, // Injected at runtime
@@ -496,10 +501,14 @@ pub struct ToolInvokeCapabilitySchema {
 }
 
 /// Workspace read capability schema.
+///
+/// The prefix list is required whenever a `workspace` block is present: an
+/// absent or misspelled key must fail the load instead of deserializing to an
+/// empty list, which the runtime treats as "every path allowed".
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceCapabilitySchema {
     /// Allowed path prefixes (e.g., ["context/", "daily/"]).
-    #[serde(default)]
     pub allowed_prefixes: Vec<String>,
 }
 
@@ -1013,6 +1022,95 @@ mod tests {
         let caps = CapabilitiesFile::from_json(json).unwrap();
         let workspace = caps.workspace.unwrap();
         assert_eq!(workspace.allowed_prefixes, vec!["context/", "daily/"]);
+    }
+
+    #[test]
+    fn workspace_capability_rejects_unknown_keys() {
+        let json = r#"{"workspace": {"read": true}}"#;
+        let err = CapabilitiesFile::from_json(json)
+            .expect_err("unknown workspace keys must fail the load");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn workspace_capability_requires_allowed_prefixes() {
+        let json = r#"{"workspace": {}}"#;
+        let err = CapabilitiesFile::from_json(json)
+            .expect_err("a workspace block without allowed_prefixes must fail the load");
+        assert!(
+            err.to_string().contains("allowed_prefixes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_workspace_prefixes_yield_no_runtime_grant() {
+        // Both load paths agree: an empty list grants nothing, never everything.
+        let json = r#"{"workspace": {"allowed_prefixes": []}}"#;
+        let caps = CapabilitiesFile::from_json(json).unwrap().to_capabilities();
+        assert!(caps.workspace_read.is_none());
+    }
+
+    #[test]
+    fn vision_analyze_sidecar_pins_non_empty_workspace_prefixes() {
+        let json =
+            include_str!("../../../tools-src/vision-analyze/vision-analyze-tool.capabilities.json");
+        let file = CapabilitiesFile::from_json(json).expect("vision-analyze sidecar should parse");
+        let workspace = file
+            .workspace
+            .as_ref()
+            .expect("vision-analyze workspace capability");
+        assert!(
+            !workspace.allowed_prefixes.is_empty(),
+            "vision-analyze must name its workspace prefixes"
+        );
+        assert_eq!(workspace.allowed_prefixes, vec!["attachments/".to_string()]);
+
+        let caps = file.to_capabilities();
+        let workspace = caps
+            .workspace_read
+            .expect("vision-analyze runtime workspace capability");
+        assert!(!workspace.allowed_prefixes.is_empty());
+        assert!(
+            workspace
+                .allowed_prefixes
+                .iter()
+                .any(|p| "attachments/xmpp/file-1/photo.png".starts_with(p))
+        );
+        assert!(
+            !workspace
+                .allowed_prefixes
+                .iter()
+                .any(|p| "MEMORY.md".starts_with(p))
+        );
+    }
+
+    #[test]
+    fn gitlab_sidecar_workspace_grant_is_unchanged() {
+        let json = include_str!("../../../tools-src/gitlab/gitlab-tool.capabilities.json");
+        let caps = CapabilitiesFile::from_json(json)
+            .expect("GitLab sidecar should parse")
+            .to_capabilities();
+        let workspace = caps.workspace_read.expect("GitLab workspace capability");
+        assert_eq!(
+            workspace.allowed_prefixes,
+            vec!["config/gitlab.json".to_string()]
+        );
+        assert!(
+            workspace
+                .allowed_prefixes
+                .iter()
+                .any(|p| "config/gitlab.json".starts_with(p))
+        );
+        assert!(
+            !workspace
+                .allowed_prefixes
+                .iter()
+                .any(|p| "MEMORY.md".starts_with(p))
+        );
     }
 
     #[test]
