@@ -4268,6 +4268,35 @@ mod tests {
         );
     }
 
+    /// WI#1003: `message` is the outbound-egress tool and is refused in a
+    /// room before it can attach or deliver tenant state.
+    #[tokio::test]
+    async fn message_tool_is_denied_in_weechat_group_buffers() {
+        use crate::llm::Role;
+
+        let provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "message",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register_sync(Arc::new(crate::tools::builtin::MessageTool::new(Arc::new(
+            crate::channels::ChannelManager::new(),
+        ))));
+        run_loop_turn(weechat_message(false), provider.clone(), tools).await;
+
+        let requests = provider.requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(requests.len(), 2, "tool turn + answer turn");
+        let denied = requests[1]
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("tool result");
+        assert!(
+            denied.content.contains("cannot run in shared channels"),
+            "message must be denied in a WeeChat room: {}",
+            denied.content
+        );
+    }
+
     /// WI#933: the WeeChat guest now stamps `chat_type`, so an
     /// `--interactive-only` (private-only) tool is denied in an IRC room and
     /// allowed in a DM.

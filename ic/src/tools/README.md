@@ -264,7 +264,7 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
-### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001, WI#1004)
+### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001, WI#1003, WI#1004)
 
 `memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
 from `allows_shared_conversation()`, and so does `attachment_store` (WI#1000:
@@ -295,6 +295,40 @@ the hook is parameterless — and would need a shared-conversation flag on
 `JobContext` threaded through every dispatcher and worker construction site,
 where a single missed site would fail open. Direct conversations keep the full
 knowledge-tool surface.
+
+`message` is the outbound instance of the same boundary (WI#1003). It sends
+caller-chosen content and file attachments to a caller-chosen channel target,
+so it returns `false` from `allows_shared_conversation()`, and the v1 preflight
+and Engine V2 effect adapter refuse it in a group chat or room before the
+attachment roots are resolved. A room turn replies in place through the normal
+channel response path; proactive cross-channel sends are an owner capability
+(direct conversations and autonomous runs). The one indirect room path that
+remains — a room turn creating a lightweight routine that later calls
+`message` — is tracked as WI#1010.
+
+The gate is not the whole fix, because a direct conversation or autonomous run
+can be steered by injected content too. `MessageTool::base_dir` is
+`LUNARWING_BASE_DIR`, which multi-tenant deployments set to the tenant state
+directory, and that directory holds `config.toml` (gateway bearer token, LLM
+API keys, external-worker `auth_token`s), `.env` (`SECRETS_MASTER_KEY`,
+`DATABASE_URL`), the libSQL database and `pending-gates.json`. Attachments are
+therefore accepted only from an allow-list of roots:
+
+- `<base_dir>/workspace`
+- `<base_dir>/projects`
+- the daemon temp dir (`TMPDIR`; a managed tenant's private scratch dir)
+
+Everything else directly in the state dir is refused by construction, so
+`config.toml`, a `config.toml.*` rollback copy, `.env`, `*.db` and
+`pending-gates.json` are all out without a name list. The check is
+`path_utils::validate_attachment_path`, it canonicalizes the path first (so a
+symlink in `workspace/` cannot point at state), and it is shared with the WASM
+channel's `read_attachments`, which re-checks every path before reading bytes.
+`message` forwards the canonical path it validated, so the channel re-reads the
+same file instead of resolving the caller's relative string under `TMPDIR`.
+
+The cost, accepted by the maintainer: an owner can no longer attach other
+files directly in the base dir.
 
 The job and routine query tools take the same contract for content **produced
 by other turns** rather than stored documents (WI#1004). `job_events`,
