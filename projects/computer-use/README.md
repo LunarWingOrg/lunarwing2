@@ -91,14 +91,19 @@ MCP tool name (without the server prefix) and can be repeated. A listed tool
 asks for approval on every call in interactive turns and never runs in
 routines, background jobs or missions, where nobody can approve it.
 `--allow-always-approval` opts a pinned tool into the explicit **Always**
-approval option: approving it once stores the ordinary per-user
-`tool_permissions.<tool> = always_allow` setting, so later calls in that tool
-run without a prompt. It is per tool and per user, persists across sessions
-and daemon restarts, and is revoked by deleting that setting. Repeat the flag
-for every pinned tool you want to be able to grant — a pin without it keeps
-offering one-time approval only. Global auto-approve still cannot bypass a
-pin, and a stored grant does not apply if the tool is pinned without the
-opt-in.
+approval option: approving it once stores the ordinary per-user setting
+`tool_permissions.<server>_<tool> = always_allow` under the tool's prefixed
+name (the `computer` server's `desktop_key` is
+`tool_permissions.computer_desktop_key`, not `tool_permissions.desktop_key`),
+and later calls to that tool run without a prompt. It is per tool and per
+user, persists across sessions and daemon restarts, and is revoked by
+deleting that row or setting it to `ask_each_time`. Repeat the flag for every
+pinned tool you want to be able to grant — a pin without it keeps offering
+one-time approval only and ignores a stored row. Once you add the opt-in, an
+existing row (including one written while the tool was unpinned) is honoured,
+so the first call can run unprompted; to force a fresh approval, delete the
+row or set it to `ask_each_time` before adding the opt-in. Global
+auto-approve still cannot bypass a pin.
 `--interactive-only` keeps the tools out of routines, background jobs,
 missions and shared conversations (group chats and rooms): they run only in a
 private turn you are watching. Both flags are recommended for desktop control;
@@ -352,8 +357,10 @@ Hyprland wiki's permissions page for the syntax of your version.
   for the input tools you want confirmed every time, and add
   `--allow-always-approval` for the ones where you want the persistent
   **Always** option (`desktop_key` and `desktop_type_text` in the examples).
-  Always is stored per user as `tool_permissions.<tool>` and survives new
-  sessions and daemon restarts; delete that setting to revoke it. Pointer
+  Always is stored per user as `tool_permissions.<server>_<tool>` (for
+  `computer_desktop_key`, `tool_permissions.computer_desktop_key`) and
+  survives new sessions and daemon restarts; delete that setting to revoke
+  it. Pointer
   tools may be opted in the same way, but each raw tool name is its own
   grant. On wlroots compositors there is no compositor-side consent dialog,
   so LunarWing's approval is the gate.
