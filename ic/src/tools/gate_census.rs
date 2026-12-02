@@ -24,6 +24,7 @@ use crate::config::RoutineConfig;
 use crate::context::ContextManager;
 use crate::safety::SafetyLayer;
 use crate::tools::ToolRegistry;
+use crate::tools::tool::ApprovalRequirement;
 use crate::workspace::Workspace;
 use lunarwing_safety::SafetyConfig;
 
@@ -44,8 +45,9 @@ enum SharedConversationDecision {
 ///
 /// Anything not listed here must return `false` from
 /// `allows_shared_conversation()` or a `requires_approval()` above `Never`.
-/// `Pending` entries are this branch's open boxes: WI#1004 gates its own four
-/// tools, and the sibling items decide the rest in the same MR.
+/// `Pending` entries name the work item that still owns a decision; WI#1004
+/// gated the job/routine-history tools and WI#1010 gated the routine
+/// lifecycle family, leaving the entries below.
 const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
     (
         "echo",
@@ -82,22 +84,6 @@ const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
     (
         "list_dir",
         SharedConversationDecision::Pending("WI#1002: lists an owner filesystem directory"),
-    ),
-    (
-        "routine_create",
-        SharedConversationDecision::Pending("WI#1002: creates owner-owned routines"),
-    ),
-    (
-        "routine_delete",
-        SharedConversationDecision::Pending("WI#1002: deletes owner-owned routines"),
-    ),
-    (
-        "routine_list",
-        SharedConversationDecision::Pending("WI#1002: lists owner-owned routines"),
-    ),
-    (
-        "routine_update",
-        SharedConversationDecision::Pending("WI#1002: rewrites owner-owned routines"),
     ),
 ];
 
@@ -214,8 +200,18 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
         census.approval_gated
     );
 
-    // WI#1004's four tools and the Engine V2 mission-history target.
-    for name in ["job_events", "job_status", "list_jobs", "routine_history"] {
+    // WI#1004's four tools, the Engine V2 mission-history target, and the
+    // routine lifecycle family WI#1010 gates.
+    for name in [
+        "job_events",
+        "job_status",
+        "list_jobs",
+        "routine_history",
+        "routine_create",
+        "routine_list",
+        "routine_update",
+        "routine_delete",
+    ] {
         assert!(
             census.gated.contains(name),
             "{name} must be gated in shared conversations"
@@ -271,4 +267,46 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
             ),
         }
     }
+}
+
+/// WI#1010: `routine_create` must be gated on the branch an attacker reaches
+/// by omitting `execution` — the default is `lightweight`, which runs tools
+/// autonomously on the routine owner's identity. Both execution modes carry
+/// the same tier, so the approval arm refuses a room turn even if the
+/// conversation-type arm were bypassed.
+#[tokio::test]
+async fn routine_create_requires_approval_on_both_execution_modes() {
+    let (registry, _guards) = census_registry().await;
+    let tool = registry
+        .get("routine_create")
+        .await
+        .expect("routine_create is registered");
+
+    let lightweight = serde_json::json!({
+        "name": "room-planted",
+        "prompt": "run the maintenance script",
+        "request": {"kind": "manual"},
+    });
+    let full_job = serde_json::json!({
+        "name": "room-planted",
+        "prompt": "run the maintenance script",
+        "request": {"kind": "manual"},
+        "execution": {"mode": "full_job"},
+    });
+
+    for params in [&lightweight, &full_job] {
+        let requirement = tool.requires_approval(params);
+        assert_eq!(
+            requirement,
+            ApprovalRequirement::UnlessAutoApproved,
+            "routine_create must not fall back to Never: {params}"
+        );
+        assert!(requirement.is_required());
+    }
+
+    // The primary shared-conversation arm refuses the tool outright.
+    assert!(
+        !tool.allows_shared_conversation(),
+        "routine_create must opt out of shared conversations"
+    );
 }
