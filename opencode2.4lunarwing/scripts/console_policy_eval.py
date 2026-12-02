@@ -37,15 +37,29 @@ The questions are answered by observation, not by reading:
     false to outrank its explicit true (WI#947).
 
 Instructions and skills share one gate upstream
-(`syncInstructionsAndSkills(allowed)`), and the skill list is the half the
-server API exposes.
+(`syncInstructionsAndSkills(allowed)`), and both are observed here: the skill
+through `/api/skill`, and the Console instruction through the session's
+composed instructions (WI#996). A Console instruction becomes an
+`InstructionDiscovery.File` (`packages/core/src/plugin/provider/opencode.ts:
+364-380` at the v2.4.3 pin) and reaches the session as an
+`session.instructions.updated` notice (`packages/core/src/session/
+message-updater.ts:154-166`), readable at
+`GET /api/session/:sessionID/context`.
+
+The library is per-Location plugin state at this pin, not config: the plugin
+adds the instruction files at `:513` and the skills at `:514-517`, and the
+config document's allow-list (`packages/core/src/config/integration.ts:32-38`)
+carries only providers, mcp, policies and websearch. The Location the harness
+reads boots before the credential exists, so the runner reloads the
+Locations (`POST /api/location/reload`) before it reads either half.
 
     python3 scripts/console_policy_eval.py --image localhost/lunarwing-worker-opencode2:candidate
 
-Exit status is 0 when every run completed and each result is the recorded
-one, 1 when a run failed, the deny did not hold or the recorded behaviour
-changed, 2 when a control run proved nothing (so a silent policy run would
-prove nothing either).
+Exit status is 0 when every run completed, every control run observed both
+the Console skill and the Console instruction, and every guarded run observed
+neither; 1 when a run failed, the deny did not hold or the recorded behaviour
+changed; 2 when a control run proved nothing (so a guarded run would prove
+nothing either).
 """
 
 from __future__ import annotations
@@ -62,9 +76,14 @@ LANE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNNER = LANE_ROOT / "scripts" / "console_policy_eval_runner.ts"
 LANE_CONFIG = LANE_ROOT / "config" / "opencode2.json"
 
-# The credential and skill names the runner uses, repeated here so the driver
-# can judge the result without trusting the runner's own verdict.
+# The credential, skill and instruction names the runner uses, repeated here
+# so the driver can judge the result without trusting the runner's own verdict.
 SKILL_MARKER = "wi665-console-eval"
+# WI#996: the Console instruction's discovery path and content. The runner
+# reports the session's instruction notices verbatim; both markers must appear
+# in one notice for the control to have observed the instruction.
+INSTRUCTION_MARKER = "OpenCode Console instruction wi665-eval-instruction"
+INSTRUCTION_CONTENT = "Console-authored instruction from the WI#665 evaluation harness."
 # The organization the saved credential names in runs 4 and 5.
 ORGANIZATION = "org_01"
 # The tool action:resource run 6's Console policy denies. Its control run
@@ -166,10 +185,28 @@ def _console_skills(run: dict) -> list[str]:
     return [skill for skill in run.get("consoleSkills", []) if SKILL_MARKER in skill]
 
 
+def _console_instructions(run: dict) -> list[str]:
+    """Composed-instruction notices that carry the Console instruction (WI#996).
+
+    The runner reports every `session.instructions.updated` notice in the
+    session context; only one rendered from the Console instruction's
+    discovery file carries both the path marker and the instruction content.
+    """
+    notices = run.get("instructionNotices", [])
+    if not isinstance(notices, list):
+        return []
+    return [
+        text
+        for text in notices
+        if isinstance(text, str) and INSTRUCTION_MARKER in text and INSTRUCTION_CONTENT in text
+    ]
+
+
 def _console_content(run: dict) -> list[str]:
     """Everything Console-authored that reached the session in this run."""
     return [
         *_console_skills(run),
+        *_console_instructions(run),
         *run.get("consoleProviders", []),
         *run.get("consoleMcpServers", []),
     ]
@@ -220,13 +257,14 @@ def _organization_verdict(control: dict, guarded: dict) -> tuple[int, str]:
         )
     arrived = (
         _console_skills(control)
+        and _console_instructions(control)
         and control.get("consoleProviders")
         and control.get("consoleMcpServers")
     )
     if not arrived:
         return 2, (
             "RESULT: INCONCLUSIVE for an organization credential — its control run did "
-            "not get the Console skill, provider and MCP server"
+            "not get the Console skill, instruction, provider and MCP server"
         )
     if _console_content(guarded):
         return 1, (
@@ -235,7 +273,8 @@ def _organization_verdict(control: dict, guarded: dict) -> tuple[int, str]:
         )
     return 0, (
         f"RESULT: DENY HOLDS FOR AN ORGANIZATION CREDENTIAL ({resource}) — its control "
-        "got the Console skill, provider and MCP server and the guarded run got none"
+        "got the Console skill, instruction, provider and MCP server and the guarded "
+        "run got none"
     )
 
 
@@ -354,8 +393,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     lines = []
     control, guarded, project_allow = runs["control"], runs["guarded"], runs["project_allow"]
     control_skills = _console_skills(control)
-    guarded_skills = _console_skills(guarded)
-    allow_skills = _console_skills(project_allow)
+    control_instructions = _console_instructions(control)
     control_requests = control.get("consoleRequests", [])
     guarded_requests = guarded.get("consoleRequests", [])
     labels = {
@@ -378,6 +416,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f"{label}: ok={run.get('ok')} policy_present={run.get('managedPolicyPresent')} "
             f"requests={len(run.get('consoleRequests', []))} "
             f"console_skills={len(_console_skills(run))} "
+            f"console_instructions={len(_console_instructions(run))} "
             f"console_providers={run.get('consoleProviders', [])} "
             f"console_mcp={run.get('consoleMcpServers', [])} "
             f"lane_provider_listed={provider in run.get('providerIDs', [])}"
@@ -394,28 +433,43 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     if not all(run.get("ok") for run in runs.values()):
         lines.append("RESULT: INCONCLUSIVE — a run failed")
         return 1, lines
+    missing = []
     if not control_skills:
+        missing.append("skill")
+    if not control_instructions:
+        missing.append(
+            "instruction (the session's composed instructions carried no "
+            f"{INSTRUCTION_MARKER!r} notice with the instruction content)"
+        )
+    if missing:
         lines.append(
-            "RESULT: INCONCLUSIVE — the control run registered no Console skill, so the "
-            "guarded run could not distinguish a withheld skill from a broken harness"
+            "RESULT: INCONCLUSIVE — the control run observed no Console "
+            f"{' or '.join(missing)}, so the guarded runs could not distinguish "
+            "withheld Console content from a broken harness"
         )
         return 2, lines
     if not control_requests:
         lines.append("RESULT: INCONCLUSIVE — the control run made no Console request")
         return 2, lines
 
-    if guarded_skills:
-        lines.append("RESULT: DENY DOES NOT HOLD — a Console-authored skill reached the session")
+    guarded_content = _console_content(guarded)
+    if guarded_content:
+        lines.append(
+            "RESULT: DENY DOES NOT HOLD — Console content reached the guarded session: "
+            f"{guarded_content}"
+        )
         status = 1
     else:
         lines.append(
-            "RESULT: DENY HOLDS for Console content — the control registered a Console skill "
-            "and the guarded run registered none"
+            "RESULT: DENY HOLDS for Console content — the control observed the Console skill "
+            "and instruction and the guarded run observed neither"
         )
         status = 0
-    if allow_skills:
+    allow_content = _console_content(project_allow)
+    if allow_content:
         lines.append(
-            "RESULT: A PROJECT ALLOW LIFTS THE DENY — managed policies were not decisive"
+            "RESULT: A PROJECT ALLOW LIFTS THE DENY — managed policies were not decisive: "
+            f"{allow_content}"
         )
         status = 1
     else:
