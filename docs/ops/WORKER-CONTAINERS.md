@@ -1465,7 +1465,15 @@ Enforced controls (opencode2 lane unless noted):
    Docker/Podman missing-object/container diagnostic naming that exact
    container; account/runtime-directory errors are findings. Warning lines
    before a valid state line are tolerated, and a failed PortBindings inspect
-   is also a finding. Re-run against the `scootaloo` tenant on
+   is also a finding. Since WI#994 it also prints each **published host
+   mapping** and positively confirms the bind: a published WSS port with no
+   TCP listener in the container is reported as
+   `MISSING: published port <n> has no TCP listener in the container`, and a
+   published port bound to the container's loopback only (unreachable through
+   the host forwarder, which dials the container address) as
+   `UNREACHABLE: ...`. Before that, "clean" meant only "no unexpected
+   listeners", so a lane that never bound its published port audited clean.
+   Re-run against the `scootaloo` tenant on
    2026-10-13 (rootless podman, after the run-79 EI-6 hardening):
    **clean** — all four lanes showed exactly the expected bridge-WS + 8443
    binds, all mappings host-loopback only.
@@ -1508,9 +1516,15 @@ Enforced controls (opencode2 lane unless noted):
     if an enabled lane has no WSS port allocated or its port refuses or drops a
     loopback connection. Missing-port warnings name the registry slot to check.
     Unselected lanes and intentionally stopped OpenRC lanes are skipped. The
-    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `0`, one
-    probe per checked lane). Exit 0 means the checked ports answered, not that
-    a job can connect.
+    polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `120`, the
+    lanes' own `TimeoutStartSec=120` start budget, so a split lane that is
+    still waiting for its task-runner socket is not reported dead while it
+    starts; set `0` for one immediate probe per checked lane). Only the
+    remaining part of the budget is polled: a bridge that has already been up
+    longer than 120s, or whose start time the runtime cannot report, is probed
+    once instead of holding the lifecycle lock for the full window. A lane with
+    no WSS slot is reported on the first pass. Exit 0 means the
+    checked ports answered, not that a job can connect.
 
     `mt-admin worker-failure-log <tenant> <lane> [lines]` prints the lane's
     container state plus a bounded tail of its bridge and task container logs
@@ -4192,6 +4206,22 @@ per dead endpoint; when the worker is still usable through another endpoint
 the line is `WARN ... endpoint <host>:<port> is unreachable (worker reachable
 via another endpoint)`. A healthy fleet logs one summary line,
 `INFO External worker liveness probe: all N worker(s) reachable`.
+
+The start-time readiness pass in mt-admin (`check_tenant_worker_readiness`,
+run at start/upgrade and as `worker-readiness`) polls the **remaining part of
+each lane's 120-second start budget** (WI#994): every enabled lane's published
+loopback port must accept and hold a connection. A bridge that has already
+been up longer than the budget — or whose start time the runtime cannot report
+— is probed once and reported, so a dead lane costs a single dial rather than
+two minutes inside the tenant lifecycle lock. A lane with no registry WSS slot
+is reported on the first pass (waiting cannot allocate one). An explicit
+`LUNARWING_MT_WORKER_READY_WAIT_SECS=0` restores the old single immediate
+probe, and an explicit value still caps the wait. A healthy lane answers on
+the first dial. To answer "is this the right port and does anything inside
+bind it" from the host, after that window:
+`worker-listeners <tenant>` (published mapping + in-netns binds, with
+`MISSING`/`UNREACHABLE`/`MISMATCH`/`UNCONFIRMED` findings) and `status
+<tenant>` (per-lane `listening` / `dead (...)` verdict).
 
 The probe never sends job content, never logs the bearer token, never fails
 boot, never disables a worker, and never changes dispatch: a dead configured

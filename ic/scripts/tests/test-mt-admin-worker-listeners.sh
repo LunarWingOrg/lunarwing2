@@ -61,6 +61,10 @@ ports_get() {  # <tenant> <slot>
 # Fixture tables: lane/role -> state / port bindings / netns dump.
 declare -A FIXTURE_STATE FIXTURE_BINDINGS FIXTURE_LISTENERS
  declare -A PID_LANE
+# Lanes the tenant has selected; the ASD-4 unconfirmed verdict is scoped to
+# those, so an unselected lane's absent container stays a plain skip.
+declare -A FIXTURE_ENABLED
+tenant_worker_enabled() { [[ -n "${FIXTURE_ENABLED[$2]:-}" ]]; }
 NEXT_PID=41000
 
 # Accept both the typed `_ctr_inspect` form (_ctr <name> container inspect -f <fmt> <container>)
@@ -125,6 +129,19 @@ _worker_listeners_read() {  # <tenant> <pid> -> fixture netns dump by lane/role
 # 0A = TCP LISTEN, 07 = UDP UNCONN. 8443 = 0x20FB; wss ports 20011..20014
 # = 0x4E2B..0x4E2E; 4711 = 0x1267; 5353 = 0x14E9.
 CLEAN_BINDINGS='{"8443/tcp":[{"HostIp":"127.0.0.1","HostPort":"8443"}]}'
+# WI#994 ASD-5: the registry WSS port must also be published, or the audit
+# reports a registry/mapping mismatch.
+clean_bindings() {  # <lane>
+  local wss
+  case "$1" in
+    pebble) wss=20011 ;;
+    opencode) wss=20012 ;;
+    opencode2) wss=20013 ;;
+    kimi) wss=20014 ;;
+    *) printf '%s' "$CLEAN_BINDINGS"; return 0 ;;
+  esac
+  printf '{"8443/tcp":[{"HostIp":"127.0.0.1","HostPort":"8443"}],"%s/tcp":[{"HostIp":"127.0.0.1","HostPort":"%s"}]}' "$wss" "$wss"
+}
 HDR="  sl  local_address rem_address   st tx_queue"
 lane_wss_hex() {
   case "$1" in
@@ -149,11 +166,13 @@ reset_fixtures() {
   FIXTURE_STATE=()
   FIXTURE_BINDINGS=()
   FIXTURE_LISTENERS=()
+  FIXTURE_ENABLED=()
   PID_LANE=()
 }
 
 assign_role_running() {  # <lane> <role> [listeners] [bindings]
   local lane="$1" role="$2" key="$1/$2" listeners="${3-}" bindings="${4-null}"
+  [[ "$role" != "bridge" ]] || FIXTURE_ENABLED[$lane]=1
   NEXT_PID=$((NEXT_PID + 1))
   FIXTURE_STATE[$key]="running:$NEXT_PID"
   PID_LANE[$NEXT_PID]="$key"
@@ -167,7 +186,7 @@ assign_role_running() {  # <lane> <role> [listeners] [bindings]
 
 assign_running() {  # <lane> - bridge running with clean published listeners
   local lane="$1"
-  assign_role_running "$lane" bridge "${2-}" "$CLEAN_BINDINGS"
+  assign_role_running "$lane" bridge "${2-}" "${3-$(clean_bindings "$lane")}"
   assign_role_running "$lane" task
 }
 
@@ -256,30 +275,35 @@ mark_absent kimi
 run_audit
 expect_finding "inspect failure is a finding" "INSPECT FAILED"
 
-# 6. Absent container is skipped (not a finding) — alone, verdict is clean.
+# 6. Absent container is unconfirmed, never a clean verdict (WI#994 ASD-4):
+#    a crashed bridge cannot prove its published port is bound.
 reset_fixtures
 mark_absent pebble
 mark_absent opencode
 mark_absent opencode2
 mark_absent kimi
+FIXTURE_ENABLED=([pebble]=1 [opencode]=1 [opencode2]=1 [kimi]=1)
 run_audit
-if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" == *"not present"* && "$AUDIT_OUT" == *"worker listener audit: clean"* ]]; then
-  pass "absent containers are skipped, verdict clean"
+if [[ "$AUDIT_RC" -ne 0 && "$AUDIT_OUT" == *"not present"* \
+    && "$AUDIT_OUT" == *"UNCONFIRMED: no running bridge container"* ]]; then
+  pass "absent containers are unconfirmed findings (WI#994 ASD-4)"
 else
-  fail "absent containers are skipped, verdict clean (rc=$AUDIT_RC, output: $AUDIT_OUT)"
+  fail "absent containers are unconfirmed findings (rc=$AUDIT_RC, output: $AUDIT_OUT)"
 fi
 
-# 7. Stopped container is skipped (present, not running).
+# 7. Stopped container is likewise unconfirmed.
 reset_fixtures
 FIXTURE_STATE[pebble/bridge]=stopped
+FIXTURE_ENABLED[pebble]=1
 mark_absent opencode
 mark_absent opencode2
 mark_absent kimi
 run_audit
-if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" == *"not running"* && "$AUDIT_OUT" == *"worker listener audit: clean"* ]]; then
-  pass "stopped container is skipped"
+if [[ "$AUDIT_RC" -ne 0 && "$AUDIT_OUT" == *"not running"* \
+    && "$AUDIT_OUT" == *"UNCONFIRMED: no running bridge container"* ]]; then
+  pass "stopped containers are unconfirmed findings (WI#994 ASD-4)"
 else
-  fail "stopped container is skipped (rc=$AUDIT_RC, output: $AUDIT_OUT)"
+  fail "stopped containers are unconfirmed findings (rc=$AUDIT_RC, output: $AUDIT_OUT)"
 fi
 
 # 8. Unexpected non-loopback TCP listener is an exposure finding.
@@ -331,8 +355,8 @@ expect_finding "non-loopback IPv6 [::] listener flagged" "unexpected non-loopbac
 
 reset_fixtures
 assign_running kimi
-FIXTURE_LISTENERS[kimi/bridge]="  sl  local_address rem_address   st tx_queue
- 0: 00000000000000000000000001000000:1267 00000000000000000000000000000000:0000 0A 00"
+FIXTURE_LISTENERS[kimi/bridge]="$(listeners_with_wss kimi)
+ 3: 00000000000000000000000001000000:1267 00000000000000000000000000000000:0000 0A 00"
 mark_absent pebble
 mark_absent opencode
 mark_absent opencode2
@@ -342,6 +366,69 @@ if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" == *"worker listener audit: clean"* ]]; 
 else
   fail "IPv6 ::1 listener is skipped (rc=$AUDIT_RC, output: $AUDIT_OUT)"
 fi
+
+# WI#994 ask #1: a bridge that is running and never bound its published port
+# used to audit clean. The published port must have a TCP listener.
+reset_fixtures
+assign_running kimi
+FIXTURE_LISTENERS[kimi/bridge]="$HDR
+ 0: 00000000:20FB 00000000:0000 0A 00"
+mark_absent pebble
+mark_absent opencode
+mark_absent opencode2
+run_audit
+expect_finding "a published WSS port with no listener is a finding (WI#994 ask #1)" \
+  "MISSING: registry port 20014 (published on host loopback) has no TCP listener in the container"
+
+# ... and the published port must be reachable through the host forwarder,
+# which dials the container address, never the container's loopback.
+reset_fixtures
+assign_running kimi
+FIXTURE_LISTENERS[kimi/bridge]="$HDR
+ 0: 00000000:20FB 00000000:0000 0A 00
+ 1: 0100007F:4E2E 00000000:0000 0A 00"
+mark_absent pebble
+mark_absent opencode
+mark_absent opencode2
+run_audit
+expect_finding "a published port bound to container loopback only is a finding" \
+  "UNREACHABLE: published port 20014 is bound to container loopback only: 127.0.0.1:20014/tcp"
+
+# The audit names the published mapping so the host port can be confirmed
+# without reading the ports registry.
+reset_fixtures
+assign_running pebble
+mark_absent opencode
+mark_absent opencode2
+mark_absent kimi
+run_audit
+if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" == *"published: 127.0.0.1:8443 -> 8443/tcp (host loopback)"* ]]; then
+  pass "the audit prints the published host mapping"
+else
+  fail "the audit prints the published host mapping (rc=$AUDIT_RC, output: $AUDIT_OUT)"
+fi
+
+# WI#994 review ASD-6: an empty-list binding set is a parse result, not a
+# host-loopback publish ({"8443/tcp":[]} used to read as clean).
+reset_fixtures
+assign_running pebble '' '{"8443/tcp":[],"20011/tcp":[]}'
+mark_absent opencode
+mark_absent opencode2
+mark_absent kimi
+run_audit
+expect_finding "an empty-list binding set is a finding, not host loopback (WI#994 ASD-6)" \
+  "MISSING: published key 20011/tcp carries no host address (empty binding set)"
+
+# WI#994 review ASD-5: registry and container disagreeing on the port is named
+# as a mismatch, with the published keys, rather than blaming a bind.
+reset_fixtures
+assign_running kimi '' '{"8443/tcp":[{"HostIp":"127.0.0.1","HostPort":"8443"}],"29999/tcp":[{"HostIp":"127.0.0.1","HostPort":"29999"}]}'
+mark_absent pebble
+mark_absent opencode
+mark_absent opencode2
+run_audit
+expect_finding "a registry port missing from the published mappings is named (WI#994 ASD-5)" \
+  "MISMATCH: registry kimi_wss 20014 is not published"
 
 # 10. An unreadable netns is a finding, never a silent skip.
 reset_fixtures

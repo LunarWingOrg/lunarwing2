@@ -400,3 +400,29 @@ sudo ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> pebble 80
 
 then follow "Split bridge/task containers" above.
 
+To answer the two questions the error leaves open — *is this the right port*,
+and *does anything inside the container bind it* — run, in this order, after
+the lane's 120s start window has elapsed:
+
+```bash
+sudo ic/scripts/lunarwing-mt-admin.sh status <tenant>          # port + "listening"/"dead (...)"
+sudo ic/scripts/lunarwing-mt-admin.sh worker-listeners <tenant> # published mapping + in-netns binds
+```
+
+`status` reports the lane's allocated `pebble_wss` port and whether that
+published loopback port answers. `worker-listeners` prints the published host
+mapping and the container's own listening sockets, and now fails with
+`MISSING: registry port <n> (published on host loopback) has no TCP listener
+in the container` when the bridge is running but never bound it,
+`UNREACHABLE: published port <n> is bound to container loopback only` when it
+bound the wrong address, `MISMATCH` when the registry port is not in the
+container's published mappings, and `UNCONFIRMED` when a selected lane has no
+running bridge to inspect at all. All are read-only; none starts or restarts
+anything.
+
+The start-time readiness pass polls the remaining part of each lane's 120s
+start budget (WI#994): a split lane that is still waiting for its
+task-runner socket is not reported as `not listening`, while a bridge that has
+already been up longer than the budget is probed once. Set
+`LUNARWING_MT_WORKER_READY_WAIT_SECS=0` to force the old single immediate probe.
+
