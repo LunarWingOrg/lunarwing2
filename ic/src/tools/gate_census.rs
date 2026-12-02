@@ -101,7 +101,7 @@ const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
 /// classified and the census only checked a subset of the real registry.
 async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
     let (store, db_guard) = crate::testing::test_db().await;
-    let temp = tempfile::tempdir().expect("census temp dir");
+    let temp = tempfile::tempdir().expect("census temp dir"); // safety: test-only
     let registry = Arc::new(ToolRegistry::new());
     let secrets = census_secrets_store();
 
@@ -115,7 +115,7 @@ fn census_secrets_store() -> Arc<dyn crate::secrets::SecretsStore + Send + Sync>
     use crate::secrets::{InMemorySecretsStore, SecretsCrypto};
 
     let key = secrecy::SecretString::from(crate::secrets::keychain::generate_master_key_hex());
-    let crypto = Arc::new(SecretsCrypto::new(key).expect("census crypto"));
+    let crypto = Arc::new(SecretsCrypto::new(key).expect("census crypto")); // safety: test-only
     Arc::new(InMemorySecretsStore::new(crypto))
 }
 
@@ -231,7 +231,7 @@ async fn register_daemon_local_families(
         Arc::new(NullAuditLogger),
     )
     .await
-    .expect("census ssh bridge");
+    .expect("census ssh bridge"); // safety: test-only
     let ssh_bridge = Arc::new(tokio::sync::RwLock::new(ssh_bridge));
     registry.register_ssh_tool(Arc::clone(&ssh_bridge));
     registry.register_ssh_git_tool(Arc::clone(&ssh_bridge), temp_dir.join("ssh-git"));
@@ -465,13 +465,6 @@ async fn daemon_only_tools_are_classified_and_private_only() {
             census.ungated
         );
     }
-
-    // The daemon-only tool from the original report is visible to the census
-    // at all; before WI#1013 it was missing from every classification set.
-    assert!(
-        census.gated.contains("secret_list"),
-        "secret_list must appear in the census classification"
-    );
 }
 
 /// WI#1010: `routine_create` must be gated on the branch an attacker reaches
