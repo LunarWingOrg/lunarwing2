@@ -28,7 +28,8 @@ async def _send_chat_message(page, message: str, *, approve_routine_create: bool
         card = page.locator(SEL["approval_card"])
         await card.wait_for(state="visible", timeout=15000)
         tool_name = await card.locator(SEL["approval_tool_name"]).inner_text()
-        assert "routine_create" in tool_name.lower(), tool_name
+        # The card renders humanizeToolName(): "routine_create" shows as "routine create".
+        assert "routine create" in tool_name.lower(), tool_name
         await card.locator(SEL["approval_approve_btn"]).click()
 
     await page.wait_for_function(

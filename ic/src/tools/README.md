@@ -303,8 +303,9 @@ and Engine V2 effect adapter refuse it in a group chat or room before the
 attachment roots are resolved. A room turn replies in place through the normal
 channel response path; proactive cross-channel sends are an owner capability
 (direct conversations and autonomous runs). The one indirect room path that
-remains — a room turn creating a lightweight routine that later calls
-`message` — is tracked as WI#1010.
+remained — a room turn creating a lightweight routine that later calls
+`message` — is closed by WI#1010: the routine lifecycle tools are private-only
+too (below).
 
 The gate is not the whole fix, because a direct conversation or autonomous run
 can be steered by injected content too. `MessageTool::base_dir` is
