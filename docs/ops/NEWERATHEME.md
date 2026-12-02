@@ -2,6 +2,8 @@
 
 ## Context
 
+### Can bring some of these ideas back for the next era
+
 The armor era is complete: Tatara smelted the steel (1.1.8) and the forge-armor line ran unbroken through Kiyome, Togishi, Sashiko, Odoshi, Yoroi, Ō-Yoroi, to Kabuto — the helm that crowned the suit. **Bungei Fukkō (文芸復興, 2.1.5.0) is the epilogue**: the renaissance after the war, the town alive again, armor hung up, everypony out in the square at night under a full moon. The art itself says the era ended.
 
 Dad's call: 2.1.6.0 through 2.2.0.0 opens a **new era**. Three candidates below, SweetieBot-ordered.
