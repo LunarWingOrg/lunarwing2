@@ -2330,6 +2330,12 @@ impl Tool for ListJobsTool {
         "list_jobs"
     }
 
+    /// WI#1004: job titles quote owner DM content, so a room turn must not
+    /// enumerate the owner's jobs.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List up to 100 recent jobs or filter by status. Shows job IDs, titles, and current \
          status. Cron-mission tick jobs are hidden by default so ordinary jobs stay \
@@ -2563,6 +2569,12 @@ impl JobStatusTool {
 impl Tool for JobStatusTool {
     fn name(&self) -> &str {
         "job_status"
+    }
+
+    /// WI#1004: returns owner job metadata, `partial_output`,
+    /// `fallback_deliverable` and `failure_reason`; direct conversations only.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -2981,6 +2993,12 @@ impl JobEventsTool {
 impl Tool for JobEventsTool {
     fn name(&self) -> &str {
         "job_events"
+    }
+
+    /// WI#1004: event `data` carries the worker's `tool_result` output text
+    /// verbatim, so a room turn must not read a job transcript.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -5295,5 +5313,27 @@ mod tests {
         assert_eq!(JobMode::from_db_value("harness"), JobMode::Harness);
         assert!(!mode.is_external());
         assert_eq!(mode.to_string(), "harness");
+    }
+
+    /// WI#1004: a job's event transcript, status metadata and the job list
+    /// are owner-scope content, so the query tools opt out of shared
+    /// conversations. A guest-steered room turn cannot reach them.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn job_query_tools_are_private_only_in_shared_conversations() {
+        let (store, _db_guard) = crate::testing::test_db().await;
+        let manager = Arc::new(ContextManager::new(1));
+        assert!(
+            !ListJobsTool::new(Arc::clone(&manager)).allows_shared_conversation(),
+            "list_jobs must not run in a shared conversation"
+        );
+        assert!(
+            !JobStatusTool::new(Arc::clone(&manager)).allows_shared_conversation(),
+            "job_status must not run in a shared conversation"
+        );
+        assert!(
+            !JobEventsTool::new(store, manager).allows_shared_conversation(),
+            "job_events must not run in a shared conversation"
+        );
     }
 }

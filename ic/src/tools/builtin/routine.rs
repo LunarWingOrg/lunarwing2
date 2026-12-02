@@ -1766,6 +1766,12 @@ impl Tool for RoutineHistoryTool {
         "routine_history"
     }
 
+    /// WI#1004: `result_summary` is arbitrary agent output from a routine
+    /// run, so a room turn must not read the owner's run history.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "View the execution history of a routine. Shows recent runs with status, duration, and results. \
          Resolves both v1 routines and Engine V2 mission names (as shown by mission_list)."
@@ -2837,5 +2843,17 @@ mod tests {
             parse_routine_trigger(&params),
             Ok(NormalizedTriggerRequest::Webhook { secret: None, .. })
         ));
+    }
+
+    /// WI#1004: a routine run's `result_summary` is arbitrary owner-scope
+    /// agent output, so `routine_history` opts out of shared conversations.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn routine_history_is_private_only_in_shared_conversations() {
+        let (store, _db_guard) = crate::testing::test_db().await;
+        assert!(
+            !RoutineHistoryTool::new(store).allows_shared_conversation(),
+            "routine_history must not run in a shared conversation"
+        );
     }
 }

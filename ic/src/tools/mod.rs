@@ -12,6 +12,8 @@ pub mod builder;
 pub mod builtin;
 mod coercion;
 pub mod execute;
+#[cfg(all(test, feature = "libsql"))]
+mod gate_census;
 pub mod images;
 pub mod mcp;
 pub mod permissions;

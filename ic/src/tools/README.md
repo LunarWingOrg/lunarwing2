@@ -264,7 +264,7 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
-### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001)
+### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001, WI#1004)
 
 `memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
 from `allows_shared_conversation()`, and so does `attachment_store` (WI#1000:
@@ -295,6 +295,28 @@ the hook is parameterless — and would need a shared-conversation flag on
 `JobContext` threaded through every dispatcher and worker construction site,
 where a single missed site would fail open. Direct conversations keep the full
 knowledge-tool surface.
+
+The job and routine query tools take the same contract for content **produced
+by other turns** rather than stored documents (WI#1004). `job_events`,
+`job_status`, `list_jobs` and `routine_history` return `false` from
+`allows_shared_conversation()`. `job_events` returns the worker's
+`tool_result` output text verbatim, `job_status` returns `partial_output`,
+`fallback_deliverable` and `failure_reason`, and `routine_history` returns each
+run's `result_summary`. `list_jobs` is metadata-shaped, but job titles quote
+owner DM content. The job ownership checks separate users, not rooms, and a
+room turn runs under the owner's `user_id`, so without the gate a
+guest-steered turn reads "another user's job" that is in fact the owner's.
+Direct conversations keep the complete job and routine query surface.
+
+The gate is a census, not a hand-kept list: `src/tools/gate_census.rs`
+registers the dependency-free tool families plus the job and routine tools,
+classifies every registered tool as gated (private only), approval-gated, or
+ungated, and fails when an ungated tool has no entry in its
+`SHARED_CONVERSATION_ALLOWLIST`. Each entry either justifies why a room may
+use the tool or names the work item that still owns its gate, so a newly
+registered tool cannot inherit the permissive defaults unnoticed. The test
+also carries the negative controls (`memory_read` must classify as gated,
+`shell` as approval-gated) and fails on a stale allowlist entry.
 
 ### MCP servers that act on the user's desktop
 
