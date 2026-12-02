@@ -688,6 +688,12 @@ tenant_quadlet_dir() { printf '%s/.config/containers/systemd' "$(tenant_home "$1
 tenant_state_dir() { printf '%s/state' "$(tenant_lw_root "$1")"; }
 tenant_log_dir() { printf '%s/logs' "$(tenant_lw_root "$1")"; }
 tenant_run_dir() { printf '%s/run' "$(tenant_lw_root "$1")"; }
+# WI#991 (ARH-2): per-tenant scratch space. The tenant daemon no longer runs
+# with PrivateTmp= (that would put it in an implied user namespace), so
+# without this every tenant shares the host /tmp. Exported as TMPDIR through
+# lunarwing.env so systemd (EnvironmentFile=), OpenRC (the env exec) and the
+# weechat relay all agree on it.
+tenant_tmp_dir() { printf '%s/tmp' "$(tenant_lw_root "$1")"; }
 # ── Container config-hash tracking ────────────────────────────────────────────
 #
 # Quadlet and imperative `podman run` both create a container with config

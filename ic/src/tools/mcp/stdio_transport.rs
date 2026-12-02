@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,6 +18,18 @@ use tokio::task::JoinHandle;
 use crate::tools::mcp::protocol::{McpRequest, McpResponse};
 use crate::tools::mcp::transport::{McpTransport, spawn_jsonrpc_reader, stream_transport_send};
 use crate::tools::tool::ToolError;
+
+/// How much of a child's stderr to keep for activation diagnostics.
+const MCP_STDERR_TAIL_BYTES: usize = 2048;
+
+/// How long to wait for a failed request's child to become terminal, and then
+/// how long to let the stderr drain task finish, before snapshotting the tail.
+const MCP_STDERR_SETTLE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// How often to re-check whether the child has become terminal during that
+/// wait. An exiting child closes its pipes before it becomes waitable, so the
+/// first check can legitimately miss it.
+const MCP_STDERR_SETTLE_POLL: Duration = Duration::from_millis(10);
 
 const SAFE_INHERITED_ENV: &[&str] = &[
     "HOME",
@@ -211,7 +224,9 @@ fn safe_process_environment() -> Vec<(OsString, OsString)> {
 /// The child process is spawned with piped stdin/stdout/stderr. Requests are
 /// written as newline-delimited JSON to stdin, and responses are read from
 /// stdout by a background reader task. Stderr is drained in bounded chunks;
-/// content is suppressed when credentials were injected.
+/// content is suppressed when credentials were injected. A bounded tail of
+/// non-suppressed stderr is kept so failed requests (including activation's
+/// `initialize`) can carry the child's own fatal line.
 pub struct StdioMcpTransport {
     server_name: String,
     stdin: Arc<Mutex<tokio::process::ChildStdin>>,
@@ -219,10 +234,48 @@ pub struct StdioMcpTransport {
     notifications: Arc<crate::tools::mcp::transport::McpNotificationState>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     stderr_handle: Mutex<Option<JoinHandle<()>>>,
+    stderr_tail: Arc<StdMutex<StderrTail>>,
     child: Arc<Mutex<Child>>,
     /// Shutdown SIGKILLs the child's whole process group (sandboxed servers
     /// run as group leaders so grandchildren cannot outlive the server).
     kill_process_group: bool,
+}
+
+/// Bounded tail of a child's stderr, kept for activation diagnostics.
+///
+/// Nothing is stored when stderr is suppressed (credentials were injected);
+/// the drain task simply does not push into it then.
+#[derive(Default)]
+struct StderrTail {
+    text: String,
+    truncated: bool,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.text.push_str(&String::from_utf8_lossy(chunk));
+        if self.text.len() <= MCP_STDERR_TAIL_BYTES {
+            return;
+        }
+        let mut cut = self.text.len() - MCP_STDERR_TAIL_BYTES;
+        while cut < self.text.len() && !self.text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        self.text.drain(..cut);
+        self.truncated = true;
+    }
+
+    fn render(&self) -> Option<String> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if self.truncated {
+            Some(format!("...{text}"))
+        } else {
+            Some(text.to_string())
+        }
+    }
 }
 
 impl StdioMcpTransport {
@@ -360,6 +413,8 @@ impl StdioMcpTransport {
         );
 
         let stderr_name = server_name.clone();
+        let stderr_tail = Arc::new(StdMutex::new(StderrTail::default()));
+        let stderr_tail_task = Arc::clone(&stderr_tail);
         let stderr_handle = tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
 
@@ -376,6 +431,9 @@ impl StdioMcpTransport {
                                 "MCP server emitted stderr output; content suppressed"
                             );
                         } else {
+                            if let Ok(mut tail) = stderr_tail_task.lock() {
+                                tail.push(&buffer[..bytes]);
+                            }
                             tracing::debug!(
                                 server = %stderr_name,
                                 stderr = %String::from_utf8_lossy(&buffer[..bytes]),
@@ -394,6 +452,7 @@ impl StdioMcpTransport {
             notifications,
             reader_handle: Mutex::new(Some(reader_handle)),
             stderr_handle: Mutex::new(Some(stderr_handle)),
+            stderr_tail,
             child: Arc::new(Mutex::new(child)),
             kill_process_group: crate::tools::mcp::sandbox::kills_process_group(sandbox),
         })
@@ -417,6 +476,86 @@ impl StdioMcpTransport {
             .as_ref()
             .is_none_or(tokio::task::JoinHandle::is_finished)
     }
+
+    /// Last non-suppressed stderr output from the child, if any.
+    pub fn stderr_tail(&self) -> Option<String> {
+        self.stderr_tail.lock().ok().and_then(|tail| tail.render())
+    }
+
+    /// Snapshot the stderr tail after giving the drain task a bounded moment
+    /// to finish. A request fails because the child exited, because its stdout
+    /// closed first, or because a write found the stdin pipe already closed;
+    /// in every case the fatal line may still be moving out of the stderr
+    /// pipe while the child is not yet waitable (ASA-5, WI#991). A live,
+    /// still-answering server is never waited on: its tail is whatever has
+    /// arrived so far.
+    async fn settled_stderr_tail(&self) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + MCP_STDERR_SETTLE_TIMEOUT;
+        if self.await_terminal_child(deadline).await {
+            let handle = self.stderr_handle.lock().await.take();
+            if let Some(mut handle) = handle
+                && tokio::time::timeout(MCP_STDERR_SETTLE_TIMEOUT, &mut handle)
+                    .await
+                    .is_err()
+            {
+                // A pipe still open after the child is gone belongs to a
+                // grandchild; stop the drain instead of leaking the task.
+                handle.abort();
+            }
+        }
+        self.stderr_tail()
+    }
+
+    /// Wait, bounded by `deadline`, for the child or its stdout to finish.
+    ///
+    /// The exit is not immediately visible: an exiting child closes its pipes
+    /// before it becomes waitable, so a request write can fail with EPIPE in
+    /// that window and a single `try_wait` would still report a live child.
+    /// Polling covers it instead of snapshotting a tail that is about to be
+    /// filled. Returns whether the child, or its closed stdout, was observed.
+    async fn await_terminal_child(&self, deadline: tokio::time::Instant) -> bool {
+        loop {
+            if matches!(self.exit_status().await, Ok(Some(_))) || self.reader_finished().await {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until(deadline.min(now + MCP_STDERR_SETTLE_POLL)).await;
+        }
+    }
+
+    /// Attach the child's last stderr lines to a failed request. Credential
+    /// injection already forces `suppress_stderr`, which keeps the tail empty.
+    async fn with_stderr_context(&self, error: ToolError) -> ToolError {
+        let Some(tail) = self.settled_stderr_tail().await else {
+            return error;
+        };
+        // ARH-4 (WI#991): the child is untrusted, and this log line is at WARN
+        // (default-visible). Log it through the Debug formatter so newlines and
+        // other control characters are escaped and a server cannot forge log
+        // lines. The error text gets the same treatment below (ARR-3): callers
+        // log it through Display, which does not escape.
+        tracing::warn!(
+            server = %self.server_name,
+            stderr = ?tail,
+            "MCP server request failed; child stderr follows"
+        );
+        match error {
+            ToolError::ExternalService(message) => ToolError::ExternalService(format!(
+                "{message}\n[{}] child stderr (last {} bytes):\n{}",
+                self.server_name,
+                MCP_STDERR_TAIL_BYTES,
+                // ARR-3 (WI#991 rework): callers log this error through
+                // Display (`extensions/manager.rs` does at WARN), so a raw
+                // newline in an untrusted child's stderr would start a fresh
+                // log line. Escape it; the content is still readable.
+                tail.escape_debug()
+            )),
+            other => other,
+        }
+    }
 }
 
 #[async_trait]
@@ -426,7 +565,7 @@ impl McpTransport for StdioMcpTransport {
         request: &McpRequest,
         _headers: &HashMap<String, String>,
     ) -> Result<McpResponse, ToolError> {
-        stream_transport_send(
+        match stream_transport_send(
             &self.stdin,
             &self.pending,
             request,
@@ -434,6 +573,10 @@ impl McpTransport for StdioMcpTransport {
             Duration::from_secs(30),
         )
         .await
+        {
+            Ok(response) => Ok(response),
+            Err(error) => Err(self.with_stderr_context(error).await),
+        }
     }
 
     async fn shutdown(&self) -> Result<(), ToolError> {
@@ -519,6 +662,146 @@ mod tests {
             "Error should mention spawn failure: {}",
             err
         );
+    }
+
+    #[test]
+    fn stderr_tail_keeps_only_the_bounded_tail() {
+        let mut tail = StderrTail::default();
+        tail.push(b"first-line\n");
+        assert_eq!(tail.render().as_deref(), Some("first-line"));
+
+        tail.push(&[b'x'; MCP_STDERR_TAIL_BYTES + 10]);
+        let rendered = tail.render().expect("tail should survive truncation");
+        let body = rendered.trim_start_matches('.');
+        assert!(rendered.starts_with("..."), "truncation marker: {rendered}");
+        assert_eq!(body.len(), MCP_STDERR_TAIL_BYTES);
+    }
+
+    #[test]
+    fn stderr_tail_ignores_whitespace_only_output() {
+        let mut tail = StderrTail::default();
+        tail.push(b" \n\t ");
+        assert_eq!(tail.render(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_request_includes_child_stderr() {
+        let env: HashMap<String, String> = HashMap::new();
+        let transport = StdioMcpTransport::spawn(
+            "test-stderr",
+            "sh",
+            [
+                "-c",
+                "echo 'fatal: Bad owner or permissions on \
+                 /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf' >&2; exit 1",
+            ],
+            &env,
+            false,
+            None,
+        )
+        .await
+        .expect("spawn shell");
+
+        let error = transport
+            .send(&McpRequest::new(1, "initialize", None), &HashMap::new())
+            .await
+            .expect_err("child exits before answering");
+        let text = error.to_string();
+        assert!(
+            text.contains("Bad owner or permissions"),
+            "error should carry the child's stderr: {text}"
+        );
+
+        transport.shutdown().await.expect("shutdown should succeed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_request_escapes_child_stderr_newlines() {
+        let env: HashMap<String, String> = HashMap::new();
+        let transport = StdioMcpTransport::spawn(
+            "test-stderr-escape",
+            "sh",
+            ["-c", "printf 'first line\\nsecond line\\n' >&2; exit 1"],
+            &env,
+            false,
+            None,
+        )
+        .await
+        .expect("spawn shell");
+
+        let error = transport
+            .send(&McpRequest::new(1, "initialize", None), &HashMap::new())
+            .await
+            .expect_err("child exits before answering");
+        let text = error.to_string();
+        assert!(
+            text.contains("first line\\nsecond line"),
+            "child stderr must be escaped into one log line: {text}"
+        );
+        assert!(
+            !text.contains("first line\nsecond line"),
+            "child stderr must not carry raw newlines: {text}"
+        );
+
+        transport.shutdown().await.expect("shutdown should succeed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn suppressed_stderr_is_not_retained() {
+        let env: HashMap<String, String> = HashMap::new();
+        let transport = StdioMcpTransport::spawn(
+            "test-stderr-suppressed",
+            "sh",
+            ["-c", "echo 'super-secret-stderr' >&2; exit 1"],
+            &env,
+            true,
+            None,
+        )
+        .await
+        .expect("spawn shell");
+
+        let error = transport
+            .send(&McpRequest::new(1, "initialize", None), &HashMap::new())
+            .await
+            .expect_err("child exits before answering");
+        assert!(
+            !error.to_string().contains("super-secret-stderr"),
+            "suppressed stderr must not reach the error: {error}"
+        );
+        assert_eq!(transport.stderr_tail(), None);
+
+        transport.shutdown().await.expect("shutdown should succeed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_wait_polls_through_the_exit_window() {
+        let env: HashMap<String, String> = HashMap::new();
+        let transport = StdioMcpTransport::spawn(
+            "test-stderr-exit-window",
+            "sh",
+            ["-c", "sleep 0.05; exit 1"],
+            &env,
+            false,
+            None,
+        )
+        .await
+        .expect("spawn shell");
+
+        // The child is still alive for the first check: that is the state a
+        // single try_wait sees inside the EPIPE window of an exiting child.
+        assert!(matches!(transport.exit_status().await, Ok(None)));
+
+        let deadline = tokio::time::Instant::now() + MCP_STDERR_SETTLE_TIMEOUT;
+        assert!(
+            transport.await_terminal_child(deadline).await,
+            "the wait must poll past the alive-at-first-check window"
+        );
+
+        transport.shutdown().await.expect("shutdown should succeed");
     }
 
     #[test]

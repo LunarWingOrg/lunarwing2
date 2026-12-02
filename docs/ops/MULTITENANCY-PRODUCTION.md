@@ -1059,7 +1059,36 @@ sudo scripts/lunarwing-mt-admin.sh build-kimi-worker
 - Each tenant runs in its own user scope (cgroup on systemd)
 - PostgreSQL containers bind to `127.0.0.1` only
 - All HTTP services bind to `127.0.0.1` by default
-- Systemd units include `NoNewPrivileges=true` and `PrivateTmp=true`
+- Systemd units include `NoNewPrivileges=true`. Tenant daemons render
+  `PrivateTmp=false` deliberately: systemd runs an unprivileged user-scope
+  unit that requests any mount-namespace sandboxing (`PrivateTmp=` among
+  others) in an identity-mapped user namespace with `PrivateUsers=self`
+  forced, and there host-root-owned files stat as `nobody:nobody`, so OpenSSH
+  rejects `/etc/ssh/ssh_config.d/*` (WI#991). Tenants stay isolated by their
+  own UID, and because the daemon no longer gets a private tmpfs, mt-admin
+  gives each tenant a 0700 scratch directory (`<tenant_home>/lunarwing/tmp`)
+  and points `TMPDIR` at it — as an `Environment=TMPDIR=` default in the
+  daemon unit (or the equivalent OpenRC default) and as a `TMPDIR=` line in
+  `lunarwing.env`, which wins over the unit default, so attachments, `http`
+  `save_to` downloads and builder output never land in the host-wide `/tmp`.
+  The directory is created by `add-tenant`, by `render-tenant-units` and by
+  `upgrade-tenant`; tenants created earlier pick the line up on their next
+  `upgrade-tenant` (an operator-set `TMPDIR` is preserved).
+
+  Verified live on systemd 262 / OpenSSH 10.6p2 (the same implication
+  applies from 258 on, when `DelegateNamespaces=` was added): a
+  `systemd-run --user` unit with `PrivateTmp=yes` runs in a private user
+  namespace (`/proc/self/ns/user` differs from the init namespace), and
+  inside it `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` stats as
+  `nobody:nobody 777` while `ssh -G` exits 255 with `Bad owner or
+  permissions`. `PrivateUsers=no` and `DelegateNamespaces=` each fail to
+  prevent the namespace; `PrivateTmp=no` keeps the unit in the init user
+  namespace, where the same `ssh -G` exits 0, and a plain
+  `systemd-run --user` transient service (the workload path) also stays in
+  the init namespace. Rootless podman in the same switch: `podman info`
+  succeeds in a `PrivateTmp=no` unit and fails in a `PrivateTmp=yes` one
+  (`newuidmap: Could not set caps`), so the daemon's own sandbox calls keep
+  working and the property was never an option for tenant units.
 
 ## Environment Variables
 
