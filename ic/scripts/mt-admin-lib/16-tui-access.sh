@@ -780,7 +780,6 @@ _tui_gateway_probe() {  # <tenant> <url> <token>
     say "  verify:  gateway not reachable now (GET /api/health -> $code); files kept, the token works once the daemon serves"
     return 0
   fi
-  auth_config="$(curl_config_escape "Authorization: Bearer ${token}")" || return 2
   hostport="${url#http://}"
   host="${hostport%:*}"
   port="${hostport##*:}"
@@ -788,6 +787,7 @@ _tui_gateway_probe() {  # <tenant> <url> <token>
     say "  verify:  authenticated probe skipped (non-loopback URL; the token is not sent off-host)"
     return 0
   fi
+  auth_config="$(curl_config_escape "Authorization: Bearer ${token}")" || return 2
   tenant_uid="$(id -u "$tenant" 2>/dev/null)" || tenant_uid=""
   for ((try = 1; try <= 4; try++)); do
     # Re-checked before every try: the listener can change during the ~8 s.

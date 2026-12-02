@@ -352,7 +352,9 @@ PY
     WIRE="$(cat -- "$wire" 2>/dev/null || true)"
   }
 
-  count_requests() { printf '%s' "$1" | command grep -c ' HTTP/1\.1' || true; }
+  # A second (smuggled) request would start a line of its own; literal text
+  # inside the header value stays mid-line.
+  count_requests() { printf '%s' "$1" | command grep -cE $'^(GET|POST|PUT|DELETE|HEAD|PATCH) ' || true; }
 
   write_bridge_env 'abc123'
   run_status_wire 'abc123'
@@ -372,6 +374,17 @@ PY
     pass 'an escaped-CRLF token cannot add a header or a second request'
   else
     fail "CRLF token (rc=$STATUS_RC): $(printf '%s' "$WIRE" | od -An -c | head -6)"
+  fi
+
+  # The WI#1014 full exploit shape: a smuggled Content-Length plus a second
+  # request. With the value escaped it stays one Authorization line.
+  write_bridge_env 'abc\\r\\nContent-Length: 0\\r\\n\\r\\nGET //admin HTTP/1.1\\r\\nHost: x'
+  run_status_wire 'abc\r\nContent-Length: 0\r\n\r\nGET //admin HTTP/1.1\r\nHost: x'
+  if [[ "$STATUS_RC" -eq 0 && "$WIRE" != *$'\r\nContent-Length: 0\r\n\r\nGET /'* \
+      && "$(count_requests "$WIRE")" == 1 ]]; then
+    pass 'a smuggled Content-Length plus second request stays inside the header'
+  else
+    fail "smuggling token (rc=$STATUS_RC): $(printf '%s' "$WIRE" | od -An -c | head -8)"
   fi
 
   write_bridge_env 'abc\\'
