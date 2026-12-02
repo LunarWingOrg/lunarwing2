@@ -5690,12 +5690,15 @@ instruction baseline before inference,
 unreachable lane model would retry forever, reloads, then runs a second
 prompt: the Console instruction is the delta. The Console `tool.use`
 assertion also moved after the reload, because the Console document's own
-policies reach this Location on the same reload; asserted before it, the
-control read `allow`.
+policies reach this Location on the same reload. Even after the reload the
+document lands asynchronously, so the runner waits (bounded) for the document
+carrying the run's statements and reports `policyDocumentObserved`; the
+assertion runs only once it is listed.
 
 The verdicts are strict and the probes prove they ran: every `fetch` fails on
-a non-2xx response, each run reports `baselineObserved` and its three wait
-times, and a run without the baseline is INCONCLUSIVE. **PASS (exit 0)** only
+a non-2xx response, each run reports `baselineObserved`, its wait times and
+the policy-document observation, and a run without the baseline is
+INCONCLUSIVE. **PASS (exit 0)** only
 when every control observes both the skill and the instruction, every run
 observes the baseline, and every guarded run observes neither.
 **INCONCLUSIVE (exit 2)** when a control lacks either surface, a run lacks the
