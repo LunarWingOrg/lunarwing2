@@ -74,14 +74,6 @@ const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
         ),
     ),
     (
-        "image_analyze",
-        SharedConversationDecision::Pending("WI#1002: reads an owner-supplied image path"),
-    ),
-    (
-        "image_edit",
-        SharedConversationDecision::Pending("WI#1005: reads and writes owner-supplied image paths"),
-    ),
-    (
         "image_generate",
         SharedConversationDecision::Pending(
             "WI#1002: writes generated images into the owner's base dir",
