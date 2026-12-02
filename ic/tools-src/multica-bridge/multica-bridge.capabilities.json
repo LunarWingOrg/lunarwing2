@@ -132,10 +132,8 @@
         "multica_api": {
           "secret_name": "multica_api_token",
           "location": {
-            "type": "header",
-            "name": "Authorization"
+            "type": "bearer"
           },
-          "format": "Bearer ${secret}",
           "host_patterns": ["*"]
         }
       }
