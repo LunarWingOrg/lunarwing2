@@ -471,6 +471,19 @@ tenant_mkdir_p() {  # <tenant> <dir>
   "${drop[@]}" mkdir -p -- "$dir"
 }
 
+# WI#991 (ARH-2): the tenant daemon runs without PrivateTmp= (a mount
+# namespace would drag it into an implied user namespace), so give it a
+# private 0700 scratch directory instead of the host-wide /tmp. Created as the
+# tenant for the same reason tenant_mkdir_p exists: root must not create
+# directories through tenant-controlled components. Idempotent, so renders and
+# upgrades can call it unconditionally.
+ensure_tenant_tmp_dir() {  # <tenant>
+  local name="$1" dir
+  dir="$(tenant_tmp_dir "$name")"
+  tenant_mkdir_p "$name" "$dir" || return 1
+  tenant_chmod "$name" 0700 "$dir"
+}
+
 # Append complete lines (stdin) to a tenant-owned env file without root ever
 # opening the tenant-writable path (WI#390): the current content is staged out
 # (read as the tenant), the new lines land on the staged copy, and the result
@@ -1205,6 +1218,15 @@ write_tenant_lunarwing_env() {
   local state_dir run_dir
   state_dir="$(tenant_state_dir "$name")"
   run_dir="$(tenant_run_dir "$name")"
+  # WI#991 (ARH-2): the daemon has no PrivateTmp=, so it needs its own
+  # scratch directory; TMPDIR points every std::env::temp_dir() consumer
+  # (attachments, http save_to, the builder) at it. An operator override is
+  # preserved like every other tunable below; the directory is only created
+  # for the default location.
+  local tenant_tmp
+  tenant_tmp="$(tenant_tmp_dir "$name")"
+  ensure_tenant_tmp_dir "$name" \
+    || die "could not prepare $tenant_tmp for tenant '$name'"
 
   # WI#390 (review IG-1): every existing-value read below comes from ONE
   # root-private snapshot per file, taken as the tenant — never from root
@@ -1228,6 +1250,12 @@ write_tenant_lunarwing_env() {
   _snapshot_tenant_env "$name" "$path" env_snapshot
   _snapshot_tenant_env "$name" "$(tenant_env_dir "$name")/vision.env" vision_snapshot
   _snapshot_tenant_env "$name" "$(tenant_env_dir "$name")/voice.env" voice_snapshot
+
+  # WI#991: keep an operator-chosen TMPDIR across re-renders (the default is
+  # the per-tenant scratch directory prepared above).
+  local tenant_tmp_effective
+  tenant_tmp_effective="$(_env_existing "$env_snapshot" TMPDIR)"
+  tenant_tmp_effective="${tenant_tmp_effective:-$tenant_tmp}"
 
   # Idempotent on re-run (F4-A/F4-B): PRESERVE existing secrets when lunarwing.env
   # already exists. Regenerating SECRETS_MASTER_KEY would permanently orphan the
@@ -1383,6 +1411,11 @@ write_tenant_lunarwing_env() {
     xmpp_allow_from_effective="$(_env_existing "$env_snapshot" XMPP_ALLOW_FROM)"
     xmpp_allow_from_effective="${xmpp_allow_from_effective:-user@xmpp.localhost}"
   fi
+  local xmpp_max_delayed_age xmpp_muc_history
+  xmpp_max_delayed_age="$(_env_existing "$env_snapshot" XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)"
+  xmpp_max_delayed_age="${xmpp_max_delayed_age:-3600}"
+  xmpp_muc_history="$(_env_existing "$env_snapshot" XMPP_MUC_HISTORY_MAX_STANZAS)"
+  xmpp_muc_history="${xmpp_muc_history:-0}"
 
   # Engine V2 rollout (v2.0.6.0): V2 engine channels ON by default for all
   # tenants. An existing ENGINE_V2 / ENGINE_V2_CHANNELS value is preserved
@@ -1577,6 +1610,8 @@ write_tenant_lunarwing_env() {
   staged_env="$(mktemp)" || die "could not stage the env render for tenant '$name'"
   cat >"$staged_env" <<ENVEOF
 LUNARWING_BASE_DIR=$state_dir
+# WI#991: per-tenant scratch space (the daemon runs without PrivateTmp=)
+TMPDIR=${tenant_tmp_effective}
 LUNARWING_SOCKET=$run_dir/lunarwing.sock
 
 # Database
@@ -1640,6 +1675,8 @@ XMPP_ENCRYPTED_ROOMS=
 XMPP_OMEMO_DEVICE_ID=0
 XMPP_OMEMO_STORE_DIR=$state_dir/xmpp
 XMPP_ALLOW_PLAINTEXT_FALLBACK=true
+XMPP_MAX_DELAYED_MESSAGE_AGE_SECS=$xmpp_max_delayed_age
+XMPP_MUC_HISTORY_MAX_STANZAS=$xmpp_muc_history
 XMPP_RESOURCE=$name
 
 # WASM
@@ -1997,13 +2034,27 @@ write_tenant_bridge_env() {
   fi
 
   rm -f -- "$lunarwing_snapshot"
-  local bridge_snapshot stale_queue_secs
+  local bridge_snapshot stale_queue_secs stale_queue_pinned
   _snapshot_tenant_env "$name" "$path" bridge_snapshot
   stale_queue_secs="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
+  stale_queue_pinned="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
   rm -f -- "$bridge_snapshot"
   if [[ -n "$stale_queue_secs" && ! "$stale_queue_secs" =~ ^[0-9]+$ ]]; then
-    warn_err "invalid XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'; rendering expiry disabled"
-    stale_queue_secs=0
+    warn_err "invalid XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'; using the default expiry"
+    stale_queue_secs=3600
+  fi
+  # WI#970: every pre-WI#970 render wrote 0 ("expiry off") because that was the
+  # shipped default, so a preserved 0 is indistinguishable from an operator
+  # opt-out. Migrate it once to the new default; an operator who wants expiry
+  # off sets XMPP_BRIDGE_STALE_QUEUE_SECS=0 together with the pin below, which
+  # this writer preserves verbatim.
+  if [[ "$stale_queue_secs" == 0 && "$stale_queue_pinned" != 1 ]]; then
+    stale_queue_secs=3600
+    say "migrated XMPP_BRIDGE_STALE_QUEUE_SECS for '$name' from the historical 0 default to 3600 (pin 0 to keep expiry off)"
+  fi
+  local stale_queue_pin_line=""
+  if [[ "$stale_queue_pinned" == 1 ]]; then
+    stale_queue_pin_line=$'\nXMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1'
   fi
 
   # WI#390: write as the tenant through the atomic writer — root never opens
@@ -2015,7 +2066,7 @@ IRONCLAW_BASE_DIR=$state_dir
 XMPP_BRIDGE_BIND=127.0.0.1:${bridge_port}
 XMPP_BRIDGE_TOKEN=$bridge_token
 XMPP_BRIDGE_MAX_MESSAGES=256
-XMPP_BRIDGE_STALE_QUEUE_SECS=${stale_queue_secs:-0}
+XMPP_BRIDGE_STALE_QUEUE_SECS=${stale_queue_secs:-3600}${stale_queue_pin_line}
 RUST_LOG=xmpp_bridge=info,info
 
 XMPP_JID=$xmpp_jid
@@ -2031,6 +2082,26 @@ XMPP_RESOURCE=$name
 XMPP_BRIDGE_WAIT_SECONDS=15
 ENVEOF
   say "wrote: $path"
+}
+
+# WI#970: an existing bridge env carries the historical default of 0 ("expiry
+# off") that pre-WI#970 renders wrote, so upgrades must migrate it. A literal
+# 0 is indistinguishable from an operator opt-out, so the pin line opts out:
+# set XMPP_BRIDGE_STALE_QUEUE_SECS=0 and XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1.
+migrate_tenant_xmpp_bridge_replay_defaults() {  # <tenant>
+  # Not named `snapshot`: _snapshot_tenant_env declares a local of that name,
+  # which would capture its own nameref instead of this caller's variable.
+  local name="$1" path bridge_snapshot value pinned
+  path="$(tenant_env_dir "$name")/xmpp-bridge.env"
+  [[ -e "$path" || -L "$path" ]] || return 0
+  _snapshot_tenant_env "$name" "$path" bridge_snapshot
+  value="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
+  pinned="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
+  rm -f -- "$bridge_snapshot"
+  [[ "$value" == 0 && "$pinned" != 1 ]] || return 0
+  _tenant_env_replace "$name" "$path" XMPP_BRIDGE_STALE_QUEUE_SECS 3600 \
+    || die "could not migrate XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'"
+  say "migrated XMPP_BRIDGE_STALE_QUEUE_SECS for '$name' from the historical 0 default to 3600 (pin 0 to keep expiry off)"
 }
 
 write_tenant_proxy_env() {
@@ -3205,6 +3276,23 @@ patch_tenant_env() {
   local env_path
   env_path="$(tenant_env_dir "$name")/lunarwing.env"
   [[ -f "$env_path" ]] || die "env file not found: $env_path"
+
+  # WI#991 (ARH-2): the daemon no longer runs with PrivateTmp=, so it writes
+  # into a per-tenant 0700 directory instead of the host-wide /tmp. Tenants
+  # created before this change get the directory and the TMPDIR line here on
+  # their next upgrade/re-render; an operator-set TMPDIR is left alone.
+  local tenant_tmp
+  tenant_tmp="$(tenant_tmp_dir "$name")"
+  ensure_tenant_tmp_dir "$name" || die "could not prepare $tenant_tmp for tenant '$name'"
+  if grep -qx "TMPDIR=$tenant_tmp" "$env_path"; then
+    say "TMPDIR already set in $env_path (skipping)"
+  elif grep -q '^TMPDIR=' "$env_path"; then
+    say "TMPDIR already set in $env_path to another value (skipping)"
+  else
+    printf '\n# WI#991: per-tenant scratch space (the daemon runs without PrivateTmp=)\nTMPDIR=%s\n' "$tenant_tmp" \
+      | _tenant_env_append "$name" "$env_path" || die "could not safely update $env_path"
+    say "added TMPDIR=$tenant_tmp to $env_path"
+  fi
 
   # LUNARWING_OWNER_ID: sets the daemon's DB-scoping owner_id so sessions,
   # memory, and settings are isolated per tenant. Without it the daemon

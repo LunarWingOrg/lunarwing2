@@ -150,6 +150,10 @@ envval() {  # <key> — extract DECODED value from the last-written fixture env
 # Case 1: defaults (no flags) on first write
 out="$(run_writer fixture-tenant)"
 assert_eq "default LLM_MODEL" "$(envval LLM_MODEL)" "tensorzero::function_name::lunarwing"
+# WI#991 (ARH-2): the daemon renders without PrivateTmp=, so the env must point
+# TMPDIR at the tenant's own 0700 scratch directory.
+assert_eq "per-tenant TMPDIR" "$(envval TMPDIR)" "$MT_FIXTURE/tmp"
+assert_eq "tenant TMPDIR is private" "$(stat -c %a "$MT_FIXTURE/tmp")" "700"
 assert_eq "default GATEWAY_HOST" "$(envval GATEWAY_HOST)" "127.0.0.1"
 assert_eq "default MASCOT_ENABLED" "$(envval MASCOT_ENABLED)" "false"
 # WI#205: the sandbox must be told which tenant directories hold credentials.
@@ -1540,10 +1544,46 @@ bridgeval() {  # <key>
 # Case 1: no extras and no daemon allowlist → local user
 out="$(run_bridge_writer "")"
 assert_eq "bridge json defaults to local user" "$(bridgeval XMPP_ALLOW_FROM_JSON)" '["user@xmpp.localhost"]'
-assert_eq "bridge stale queue expiry defaults off" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 0
+assert_eq "bridge stale queue expiry defaults on" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
+# WI#970 (MR !2926 review ARQ-6): the delay limit and history bound are the
+# daemon's channel settings, read from lunarwing.env and sent over
+# /v1/configure. The bridge never reads them from its own env, so the bridge
+# env must not carry them (a copy there only invites an operator to set a
+# value that does nothing).
+assert_eq "bridge env omits the daemon-only delay limit" "$(bridgeval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" ""
+assert_eq "bridge env omits the daemon-only MUC history bound" "$(bridgeval XMPP_MUC_HISTORY_MAX_STANZAS)" ""
+# They are rendered into the daemon env instead, where the channel reads them.
+run_writer fixture-tenant >/dev/null
+assert_eq "daemon env carries the delay limit" "$(envval XMPP_MAX_DELAYED_MESSAGE_AGE_SECS)" 3600
+assert_eq "daemon env carries the MUC history bound" "$(envval XMPP_MUC_HISTORY_MAX_STANZAS)" 0
 printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="600"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
 write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost"
 assert_eq "bridge re-render preserves stale queue policy" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 600
+
+# WI#970: the 0 that pre-WI#970 renders wrote is migrated on re-render, unless
+# the operator pins the opt-out (AQK-1).
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="0"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost" >/dev/null
+assert_eq "bridge re-render migrates the historical 0 default" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS="0"\nXMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+write_tenant_bridge_env fixture-tenant "fixture-tenant@xmpp.localhost" >/dev/null
+assert_eq "bridge re-render keeps a pinned expiry opt-out" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 0
+assert_eq "bridge re-render preserves the expiry pin marker" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)" 1
+
+# The upgrade path edits the existing bridge env in place, so pin the migrator
+# separately from the renderer.
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS=0\n' >"$MT_FIXTURE/env/xmpp-bridge.env"
+chmod 600 "$MT_FIXTURE/env/xmpp-bridge.env"
+migrate_tenant_xmpp_bridge_replay_defaults fixture-tenant >/dev/null
+assert_eq "bridge upgrade migrates the historical 0 default" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS=0\nXMPP_BRIDGE_STALE_QUEUE_SECS_PINNED=1\n' >"$MT_FIXTURE/env/xmpp-bridge.env"
+chmod 600 "$MT_FIXTURE/env/xmpp-bridge.env"
+migrate_tenant_xmpp_bridge_replay_defaults fixture-tenant >/dev/null
+assert_eq "bridge upgrade respects a pinned expiry opt-out" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 0
+printf 'XMPP_BRIDGE_STALE_QUEUE_SECS=600\n' >"$MT_FIXTURE/env/xmpp-bridge.env"
+chmod 600 "$MT_FIXTURE/env/xmpp-bridge.env"
+migrate_tenant_xmpp_bridge_replay_defaults fixture-tenant >/dev/null
+assert_eq "bridge upgrade leaves an explicit threshold alone" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 600
 
 # A daemon allowlist with no owner must not gain one in the bridge env.
 printf 'XMPP_ALLOW_FROM=user@xmpp.localhost\n' >>"$MT_FIXTURE/env/lunarwing.env"

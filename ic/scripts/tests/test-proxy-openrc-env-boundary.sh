@@ -57,6 +57,12 @@ if [[ "$EUID" -eq 0 ]]; then
   # WI#446: unit renders create ~/.config tenant-side, so the fixture home
   # must be the tenant's, as on a real host.
   chown "$TENANT:$(id -gn "$TENANT")" "$(tenant_home)"
+  # WI#991 (ARR-1): a render also prepares the tenant's private scratch
+  # directory (<lunarwing root>/tmp) as the tenant. Both systemd and OpenRC
+  # renderers do that before touching proxy.env, so a root-owned fixture
+  # lunarwing/ would fail the render before it could reach the unsafe-env
+  # refusal this harness proves. Hand the root over, as a real tenant owns it.
+  chown "$TENANT:$(id -gn "$TENANT")" "$(tenant_lw_root)"
 fi
 chmod 0700 "$env_dir"
 cp "$TEST_REPO_ROOT/ic/scripts/lunarwing-openrc-env-exec.sh" "$OPENRC_ENV_EXEC"

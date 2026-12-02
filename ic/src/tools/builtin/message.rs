@@ -195,7 +195,8 @@ impl Tool for MessageTool {
         "Send a message to a channel. If channel/target omitted, uses the current conversation's \
          channel and sender/group. Use to proactively message users on any connected channel. \
          Supports file attachments: first download the file with the http tool using save_to \
-         (e.g., http GET https://picsum.photos/800/600 save_to=/tmp/photo.jpg), then pass \
+         (e.g., http GET https://picsum.photos/800/600 save_to=<TMPDIR>/photo.jpg; the path must \
+         be absolute and stay inside the daemon's temporary directory, TMPDIR), then pass \
          the file path in the attachments array. Images are sent as photos on XMPP. \
          - Signal: target accepts E.164 (+1234567890) or group ID \
          - XMPP: target accepts username or chat ID \
@@ -320,9 +321,11 @@ impl Tool for MessageTool {
         let attachment_count = attachments.len();
 
         // Validate all attachment paths against the sandbox and verify existence.
-        // Allow paths under the base_dir (~/.lunarwing) or /tmp/.
+        // Allow paths under the base_dir (~/.lunarwing) or the temporary
+        // directory (TMPDIR; WI#991: a managed tenant's private scratch dir,
+        // /tmp only on an unmanaged host).
+        let tmp_dir = std::env::temp_dir();
         for path in &attachments {
-            let tmp_dir = PathBuf::from("/tmp");
             let resolved =
                 crate::tools::builtin::path_utils::validate_path(path, Some(&self.base_dir))
                     .or_else(|_| {
@@ -330,8 +333,9 @@ impl Tool for MessageTool {
                     })
                     .map_err(|e| {
                         ToolError::ExecutionFailed(format!(
-                            "Attachment path must be within {} or /tmp/: {}",
+                            "Attachment path must be within {} or {}: {}",
                             self.base_dir.display(),
+                            tmp_dir.display(),
                             e
                         ))
                     })?;
@@ -606,7 +610,8 @@ mod tests {
         tool.set_context(Some("signal".to_string()), Some("+1234567890".to_string()))
             .await;
 
-        // Execute with attachments outside both sandbox (~/.lunarwing) and /tmp/
+        // Execute with attachments outside both the sandbox (~/.lunarwing) and
+        // the temporary directory
         let ctx = crate::context::JobContext::new("test", "test description");
         let result = tool
             .execute(
@@ -667,8 +672,9 @@ mod tests {
         tool.set_context(Some("xmpp".to_string()), Some("12345".to_string()))
             .await;
 
-        // Create temp files under /tmp (allowed as secondary attachment dir)
-        let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
+        // Create temp files under the daemon's temp directory (the secondary
+        // attachment dir; WI#991: TMPDIR, so this must not hardcode /tmp)
+        let temp_dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
         let file1 = temp_dir.path().join("photo.jpg");
         let file2 = temp_dir.path().join("doc.pdf");
         fs::write(&file1, "fake image data").unwrap();
@@ -685,7 +691,7 @@ mod tests {
             )
             .await;
 
-        // Path validation passes for /tmp paths, fails at channel send (no real channel)
+        // Path validation passes, fails at channel send (no real channel)
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(

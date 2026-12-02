@@ -85,6 +85,11 @@ OPENRC_PROXY_BACKUP_DIR="${LUNARWING_MT_OPENRC_PROXY_BACKUP_DIR:-/var/lib/lunarw
 # chain (root writes there followed tenant-planted symlinks; and tenant-side
 # sidecars written by an older mt-admin were root-owned and unupdatable).
 CONTAINER_HASH_DIR="${LUNARWING_MT_CONTAINER_HASH_DIR:-/var/lib/lunarwing/container-hashes}"
+# WI#970 (MR !2926 review ARQ-1): what the last xmpp-bridge build embedded.
+# Root-owned persistent host state, like the config hashes above: the post-start
+# check must still know what was built after a reboot, not fall back to the
+# checkout HEAD (the lock-tree markers are on tmpfs).
+XMPP_BRIDGE_BUILD_DIR="${LUNARWING_MT_XMPP_BRIDGE_BUILD_DIR:-/var/lib/lunarwing/xmpp-bridge-builds}"
 # WI#688: each tenant's uid and subordinate uid ranges, recorded in root-owned
 # host state while the account exists, so a removal after the account is gone
 # can prove from the process table and cgroup v2 membership that nothing remains.

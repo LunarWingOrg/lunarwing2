@@ -264,7 +264,7 @@ previews, transcripts and every persistence sink keep seeing text only.
 - **Switch**: `TOOL_RESULT_IMAGES=false` (or `0`/`off`) stops forwarding
   for models without vision; the note is added instead. Default: on.
 
-### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001)
+### Memory and knowledge tools in shared conversations (WI#975, WI#1000, WI#1001, WI#1004)
 
 `memory_read`, `memory_search`, `memory_tree`, and `memory_write` return `false`
 from `allows_shared_conversation()`, and so does `attachment_store` (WI#1000:
@@ -296,6 +296,56 @@ the hook is parameterless — and would need a shared-conversation flag on
 where a single missed site would fail open. Direct conversations keep the full
 knowledge-tool surface.
 
+The job and routine query tools take the same contract for content **produced
+by other turns** rather than stored documents (WI#1004). `job_events`,
+`job_status`, `list_jobs` and `routine_history` return `false` from
+`allows_shared_conversation()`. `job_events` returns the worker's
+`tool_result` output text verbatim, `job_status` returns `partial_output`,
+`fallback_deliverable` and `failure_reason`, and `routine_history` returns each
+run's `result_summary`. `list_jobs` is metadata-shaped, but job titles quote
+owner DM content. The job ownership checks separate users, not rooms, and a
+room turn runs under the owner's `user_id`, so without the gate a
+guest-steered turn reads "another user's job" that is in fact the owner's.
+Direct conversations keep the complete job and routine query surface.
+
+The gate is a census, not a hand-kept list: `src/tools/gate_census.rs`
+registers the dependency-free tool families plus the job and routine tools,
+classifies every registered tool as gated (private only), approval-gated, or
+ungated, and fails when an ungated tool has no entry in its
+`SHARED_CONVERSATION_ALLOWLIST`. Each entry either justifies why a room may
+use the tool or names the work item that still owns its gate, so a newly
+registered tool cannot inherit the permissive defaults unnoticed. The test
+also carries the negative controls (`memory_read` must classify as gated,
+`shell` as approval-gated) and fails on a stale allowlist entry.
+
+### Image tools: host-file reads and shared conversations (WI#1002, WI#1005)
+
+`image_edit` and `image_analyze` (and, for consistency, every later file-read
+tool that sends bytes off-host) return `false` from
+`allows_shared_conversation()`. Both take a model-supplied path, read the
+file, and send the bytes to the LLM provider; in a room that is an
+exfiltration channel from any participant to the owner's filesystem, and the
+provider's response (including error text) comes back to the room.
+
+The gate is not the whole fix. Both tools are registered with
+`Some(lunarwing_workspace_dir())` (`<base_dir>/workspace`) as their
+`base_dir` (`app.rs`), and their reads go through
+`path_utils::read_file_within_base`, which:
+
+- refuses every path when `base_dir` is `None` — a tool built without a root
+  fails closed instead of reading the host;
+- rejects absolute paths outside the base, relative escapes, symlinks out of
+  the base, null bytes and encoded traversal via `validate_path`;
+- requires a regular file (no directories or devices) and enforces
+  `MAX_IMAGE_SOURCE_BYTES` (20 MiB) on the opened handle, so a swap between
+  the stat and the read cannot exceed the cap.
+
+`<base_dir>/workspace` is deliberately narrower than the base dir itself:
+`config.toml`, `.env`, the database and key material live beside it, not in
+it. The path tests for the tools live in `image_edit.rs`, `image_analyze.rs`
+and `path_utils.rs`, including the `base_dir = None` case with null-byte and
+out-of-base negative controls.
+
 ### MCP servers that act on the user's desktop
 
 `lunarwing mcp add` takes two operator safety flags (persisted in
@@ -326,14 +376,21 @@ knowledge-tool surface.
   Without it a pin offers one-time approval only — that is what keeps the
   managed Study Notes writer at approval-on-every-call. The opt-in is
   keyed by raw tool name and has no effect unless the same name is pinned,
-  so a `tool_permissions` row written while the tool was unpinned cannot
-  bypass a pin added later. Granting Always writes the ordinary per-user
-  `tool_permissions.<tool> = always_allow` setting: it is explicit,
-  audit-logged, and persists across chat sessions and daemon restarts.
-  Revoke it by deleting that setting (`DELETE /api/settings/<key>`) or
-  setting it back to `ask_each_time`. Global `auto_approve_tools` still
-  prompts for `Always`, and the autonomous and shared-conversation
-  refusals above are unchanged.
+  so a pin added without the opt-in ignores an `always_allow` row written
+  earlier. Once the opt-in is added, that row *is* honoured: it satisfies
+  the `Always` tier the pin created, so the first call after opting in can
+  run without a prompt. To force a fresh approval, delete the row first
+  (`DELETE /api/settings/<key>`) or set it back to `ask_each_time`.
+
+  Granting Always writes the ordinary per-user setting row under the
+  tool's prefixed action name:
+  `tool_permissions.<server>_<tool> = always_allow` (the `computer`
+  server's `desktop_key` is `tool_permissions.computer_desktop_key`, not
+  `tool_permissions.desktop_key`). That setting row is the record; it is
+  explicit and persists across chat sessions and daemon restarts. Revoke
+  it by deleting the row or setting it back to `ask_each_time`. Global
+  `auto_approve_tools` still prompts for `Always`, and the autonomous and
+  shared-conversation refusals above are unchanged.
 
 The Wayland computer-use connector in `projects/computer-use/` is the
 intended user of all three; its README has the full registration commands.
@@ -599,6 +656,10 @@ values remain visible to the trusted child and potentially to other processes wi
 the same OS privileges; use WASM tools when host-side credential injection is
 required. When `env_secrets` is non-empty, LunarWing suppresses raw MCP child
 stderr content to avoid copying an accidentally printed secret into daemon logs.
+For servers without injected credentials the stdio transport retains the last
+2 KiB of child stderr; a failed request — including activation's `initialize` —
+carries those lines in the returned error and logs them at WARN, so a child that
+dies at startup reports its own fatal line instead of only `closed connection`.
 
 If an active managed stdio child exits or an MCP-over-WASM actor traps,
 `ExtensionManager` removes its dead wrappers, re-reads the owner's enabled config,

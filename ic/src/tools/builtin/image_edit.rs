@@ -6,8 +6,15 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::context::JobContext;
-use crate::tools::builtin::path_utils::validate_path;
+use crate::tools::builtin::path_utils::read_file_within_base;
 use crate::tools::tool::{Tool, ToolError, ToolOutput};
+
+/// Maximum bytes of a source image accepted for upload (20 MiB).
+///
+/// Bounds both the in-memory read and the multipart body sent to the provider.
+/// Below `http`'s 50 MB `save_to` cap and large enough for typical
+/// high-resolution PNG/JPEG sources.
+const MAX_IMAGE_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Tool for editing images using an AI image editing API.
 pub struct ImageEditTool {
@@ -44,16 +51,15 @@ impl ImageEditTool {
         }
     }
 
-    /// Read binary image bytes from filesystem.
+    /// Read source image bytes from the filesystem.
     ///
-    /// Validates the path against the base directory sandbox to prevent
-    /// path traversal attacks, then reads the file bytes.
+    /// The path must resolve under the configured base directory; an absolute
+    /// path outside it, a relative escape, and encoded traversal are refused
+    /// (WI#1005). A tool built without a base directory fails closed. The file
+    /// must be a regular file of at most [`MAX_IMAGE_SOURCE_BYTES`], so a
+    /// directory, device, or oversized file is never read.
     async fn read_image_bytes(&self, image_path: &str) -> Result<Vec<u8>, ToolError> {
-        let resolved = validate_path(image_path, self.base_dir.as_deref())?;
-
-        tokio::fs::read(&resolved)
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("Failed to read image file: {e}")))
+        read_file_within_base(image_path, self.base_dir.as_deref(), MAX_IMAGE_SOURCE_BYTES).await
     }
 }
 
@@ -86,6 +92,15 @@ impl Tool for ImageEditTool {
     }
 
     fn requires_sanitization(&self) -> bool {
+        false
+    }
+
+    /// The tool reads a host file and uploads its bytes to the LLM provider.
+    ///
+    /// In a shared conversation that turns any room participant into a file
+    /// exfiltration channel, so the v1 preflight and Engine V2 effect adapter
+    /// refuse the call before execution (WI#1005).
+    fn allows_shared_conversation(&self) -> bool {
         false
     }
 
@@ -308,6 +323,123 @@ mod tests {
             result.is_err(),
             "Should reject absolute path outside sandbox, got: {:?}",
             result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_allows_file_inside_base_dir() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("images")).unwrap();
+        std::fs::write(dir.path().join("images/photo.png"), b"png-bytes").unwrap();
+        let tool = ImageEditTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "flux-1".to_string(),
+            Some(dir.path().to_path_buf()),
+        );
+
+        let bytes = tool
+            .read_image_bytes("images/photo.png")
+            .await
+            .expect("file inside the base should be readable");
+        assert_eq!(bytes, b"png-bytes");
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_without_base_dir_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("photo.png");
+        std::fs::write(&file, b"png-bytes").unwrap();
+        let tool = ImageEditTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "flux-1".to_string(),
+            None,
+        );
+
+        // `None` means no containment root is configured. The tool must refuse
+        // every path rather than read the host filesystem.
+        let absolute = tool.read_image_bytes(file.to_str().unwrap()).await;
+        assert!(
+            matches!(absolute, Err(ToolError::NotAuthorized(_))),
+            "absolute path without a base must be refused, got: {absolute:?}"
+        );
+
+        let relative = tool.read_image_bytes("photo.png").await;
+        assert!(
+            matches!(relative, Err(ToolError::NotAuthorized(_))),
+            "relative path without a base must be refused, got: {relative:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_rejects_null_byte() {
+        let dir = TempDir::new().unwrap();
+        let tool = ImageEditTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "flux-1".to_string(),
+            Some(dir.path().to_path_buf()),
+        );
+
+        let result = tool.read_image_bytes("images/a\0b.png").await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "null byte must be refused, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_rejects_directory() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("images")).unwrap();
+        let tool = ImageEditTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "flux-1".to_string(),
+            Some(dir.path().to_path_buf()),
+        );
+
+        let result = tool.read_image_bytes("images").await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "a directory is not a regular file, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_rejects_file_over_cap() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("huge.png");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_IMAGE_SOURCE_BYTES + 1)
+            .unwrap();
+        let tool = ImageEditTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "flux-1".to_string(),
+            Some(dir.path().to_path_buf()),
+        );
+
+        let result = tool.read_image_bytes("huge.png").await;
+        assert!(
+            matches!(result, Err(ToolError::ExecutionFailed(ref message)) if message.contains("limit")),
+            "oversized file must be refused, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_allows_shared_conversation_returns_false() {
+        let tool = ImageEditTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "flux-1".to_string(),
+            None,
+        );
+        assert!(
+            !tool.allows_shared_conversation(),
+            "image_edit uploads host file bytes and must not run in shared conversations"
         );
     }
 }

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { join } from "node:path"
 
 /**
  * Shared fixture for the headless command guard suites.
  *
- * WI#977: the regression coverage lives in four `headless_command_guard_*_test.ts`
+ * WI#977: the regression coverage lives in five `headless_command_guard_*_test.ts`
  * suites so node --test can run the slices side by side. Before the split one
  * file carried all 144 cases and took about 257 s at four loaded cores, 86% of
  * the half-limit target the work item sets for slow hardware.
@@ -102,6 +103,9 @@ export {
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
+  tmpdir,
+  spawnSync,
   join,
   fileURLToPath,
   type ListenerWord,

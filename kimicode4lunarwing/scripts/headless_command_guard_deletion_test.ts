@@ -3,7 +3,7 @@ import { test } from "node:test"
 /**
  * WI#206 regression coverage for hooks/headless_command_guard.mjs: deletion rules, interpreter one-liners and raw-shape views.
  *
- * WI#977: one of four slices of the guard suite, so node --test runs
+ * WI#977: one of five slices of the guard suite, so node --test runs
  * them side by side; shared fixtures live in
  * `headless_command_guard_helpers.ts`.
  */

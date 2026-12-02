@@ -80,21 +80,45 @@ impl HttpTool {
     }
 }
 
-/// Validate and resolve a `save_to` path, ensuring it stays under `/tmp/`.
+/// Validate and resolve a `save_to` path, ensuring it stays under the
+/// process's temporary directory (`TMPDIR`, `/tmp` when unset).
 ///
-/// Uses `path_utils::validate_path` with `/tmp` as the base directory to catch
-/// traversal attacks like `/tmp/../../etc/passwd` and symlink escapes.
-/// Creates parent directories only after validation succeeds.
+/// The base comes from [`std::env::temp_dir`], not a hardcoded `/tmp`: a
+/// multi-tenant daemon runs without `PrivateTmp=`, and mt-admin points
+/// `TMPDIR` at a per-tenant 0700 directory (WI#991).
 fn validate_save_to_path(save_to: &str) -> Result<std::path::PathBuf, ToolError> {
-    // Quick prefix check before doing any fs work
-    if !save_to.starts_with("/tmp/") {
-        return Err(ToolError::InvalidParameters(
-            "save_to path must be under /tmp/".to_string(),
-        ));
+    validate_save_to_path_under(save_to, &std::env::temp_dir())
+}
+
+/// [`validate_save_to_path`] against an explicit base, for callers that must
+/// pin the directory and for tests.
+///
+/// Uses `path_utils::validate_path` with the base as the sandbox to catch
+/// traversal attacks like `<base>/../../etc/passwd` and symlink escapes.
+/// Creates parent directories only after validation succeeds.
+fn validate_save_to_path_under(
+    save_to: &str,
+    tmp_base: &std::path::Path,
+) -> Result<std::path::PathBuf, ToolError> {
+    if !tmp_base.is_absolute() {
+        return Err(ToolError::ExecutionFailed(format!(
+            "temporary directory is not absolute: {}",
+            tmp_base.display()
+        )));
+    }
+    // Resolve `.`/`..` lexically BEFORE touching the filesystem: a quick
+    // containment check that also rejects the bare base directory itself
+    // (save_to names a file, not a directory).
+    let normalized =
+        crate::tools::builtin::path_utils::normalize_lexical(std::path::Path::new(save_to));
+    if normalized == tmp_base || !normalized.starts_with(tmp_base) {
+        return Err(ToolError::InvalidParameters(format!(
+            "save_to path must be under {}/",
+            tmp_base.display()
+        )));
     }
     // Validate path BEFORE creating directories to prevent traversal-based
-    // directory creation outside /tmp (e.g. `/tmp/../../etc/passwd`).
-    let tmp_base = std::path::Path::new("/tmp");
+    // directory creation outside the base (e.g. `<base>/../../etc/passwd`).
     let validated = crate::tools::builtin::path_utils::validate_path(save_to, Some(tmp_base))?;
     // Only create parent directories for the validated (safe) path
     if let Some(parent) = validated.parent() {
@@ -430,7 +454,8 @@ impl Tool for HttpTool {
     fn description(&self) -> &str {
         "Make HTTP requests to external APIs. Supports GET, POST, PUT, DELETE methods. \
          Use save_to to download binary files (images, PDFs, etc.) to a local path, \
-         e.g. {\"method\":\"GET\",\"url\":\"https://picsum.photos/800/600\",\"save_to\":\"/tmp/photo.jpg\"}."
+         e.g. {\"method\":\"GET\",\"url\":\"https://picsum.photos/800/600\",\"save_to\":\"<TMPDIR>/photo.jpg\"}. \
+         The path must be absolute and stay under the daemon's temporary directory (TMPDIR; /tmp on an unmanaged host)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -468,7 +493,7 @@ impl Tool for HttpTool {
                 },
                 "save_to": {
                     "type": "string",
-                    "description": "Save response body as raw bytes to this file path instead of returning it. Use for binary downloads (images, PDFs, etc.). The path must be under /tmp/."
+                    "description": "Save response body as raw bytes to this file path instead of returning it. Use for binary downloads (images, PDFs, etc.). The path must be under the daemon's temporary directory (TMPDIR; /tmp when unset)."
                 }
             },
             "required": ["url"]
@@ -1565,25 +1590,33 @@ mod tests {
     }
 
     // ── save_to path validation tests ─────────────────────────────────────
+    //
+    // WI#991: the base is TMPDIR (the tenant's private scratch directory on a
+    // managed host), so every case pins `/tmp` explicitly instead of relying
+    // on the harness's own TMPDIR.
+
+    fn tmp_base() -> &'static std::path::Path {
+        std::path::Path::new("/tmp")
+    }
 
     #[test]
     fn test_save_to_rejects_path_outside_tmp() {
-        let err = validate_save_to_path("/etc/passwd").unwrap_err();
+        let err = validate_save_to_path_under("/etc/passwd", tmp_base()).unwrap_err();
         assert!(err.to_string().contains("must be under /tmp/"));
     }
 
     #[test]
     fn test_save_to_rejects_home_dir() {
-        let err = validate_save_to_path("/home/user/file.txt").unwrap_err();
+        let err = validate_save_to_path_under("/home/user/file.txt", tmp_base()).unwrap_err();
         assert!(err.to_string().contains("must be under /tmp/"));
     }
 
     #[test]
     fn test_save_to_rejects_traversal_via_dotdot() {
-        let err = validate_save_to_path("/tmp/../../etc/passwd").unwrap_err();
+        let err = validate_save_to_path_under("/tmp/../../etc/passwd", tmp_base()).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("escapes") || msg.contains("resolves outside"),
+            msg.contains("escapes") || msg.contains("resolves outside") || msg.contains("must be"),
             "expected path traversal rejection, got: {}",
             msg
         );
@@ -1591,10 +1624,11 @@ mod tests {
 
     #[test]
     fn test_save_to_rejects_deep_traversal() {
-        let err = validate_save_to_path("/tmp/a/b/../../../../etc/shadow").unwrap_err();
+        let err =
+            validate_save_to_path_under("/tmp/a/b/../../../../etc/shadow", tmp_base()).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("escapes") || msg.contains("resolves outside"),
+            msg.contains("escapes") || msg.contains("resolves outside") || msg.contains("must be"),
             "expected path traversal rejection, got: {}",
             msg
         );
@@ -1602,22 +1636,45 @@ mod tests {
 
     #[test]
     fn test_save_to_accepts_simple_tmp_path() {
-        let path = validate_save_to_path("/tmp/test_lunarwing_photo.jpg").unwrap();
+        let path =
+            validate_save_to_path_under("/tmp/test_lunarwing_photo.jpg", tmp_base()).unwrap();
         assert!(path.starts_with("/tmp"));
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn test_save_to_accepts_nested_tmp_path() {
-        let path = validate_save_to_path("/tmp/lunarwing_test_subdir/nested/file.png").unwrap();
+        let path =
+            validate_save_to_path_under("/tmp/lunarwing_test_subdir/nested/file.png", tmp_base())
+                .unwrap();
         assert!(path.starts_with("/tmp"));
         let _ = std::fs::remove_dir_all("/tmp/lunarwing_test_subdir");
     }
 
     #[test]
     fn test_save_to_rejects_bare_tmp() {
-        let err = validate_save_to_path("/tmp").unwrap_err();
+        let err = validate_save_to_path_under("/tmp", tmp_base()).unwrap_err();
         assert!(err.to_string().contains("must be under /tmp/"));
+    }
+
+    #[test]
+    fn test_save_to_follows_the_configured_tmpdir() {
+        let private = std::env::temp_dir().join("lunarwing-tenant-tmp-test");
+        std::fs::create_dir_all(&private).expect("create private temp dir");
+
+        let path =
+            validate_save_to_path_under(&format!("{}/photo.jpg", private.display()), &private)
+                .expect("a path under the configured temp dir is accepted");
+        assert!(path.starts_with(&private));
+        let _ = std::fs::remove_dir_all(&private);
+
+        // The literal /tmp is not a trust anchor any more: a daemon with its
+        // own TMPDIR must not read or write the host-wide directory.
+        let err = validate_save_to_path_under("/tmp/photo.jpg", &private).unwrap_err();
+        assert!(
+            err.to_string().contains("must be under"),
+            "expected containment rejection, got: {err}"
+        );
     }
 
     #[test]

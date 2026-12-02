@@ -541,8 +541,11 @@ public-only validating proxy:
 
 - relay placement: `$XDG_RUNTIME_DIR` when it exists and belongs to our euid
   (fallback: process temp dir). This keeps the socket resolvable across mount
-  namespaces: a `PrivateTmp` daemon and a manager-forked transient-service
-  workload namespace both share `/run/user/<uid>`.
+  namespaces: a `PrivateTmp` single-node daemon and a manager-forked
+  transient-service workload namespace both share `/run/user/<uid>`. Managed
+  tenant daemons run without `PrivateTmp=` (WI#991) but with a per-tenant
+  `TMPDIR` that the transient service does not inherit, so the shared parent
+  is still the only safe choice.
 - relay interior: Python-in-container `--network none` runs a loopback-only
   socket server bound to `127.0.0.1:3128` and forwards to the host-side proxy.
   Only the socket directory is bind-mounted (read-only), Python runs in isolated

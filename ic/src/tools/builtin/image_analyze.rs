@@ -7,8 +7,15 @@ use base64::Engine;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::context::JobContext;
-use crate::tools::builtin::path_utils::validate_path;
+use crate::tools::builtin::path_utils::read_file_within_base;
 use crate::tools::tool::{Tool, ToolError, ToolOutput};
+
+/// Maximum bytes of a source image accepted for analysis (20 MiB).
+///
+/// Bounds both the in-memory read and the base64 data URL sent to the vision
+/// provider. Below `http`'s 50 MB `save_to` cap and large enough for typical
+/// high-resolution PNG/JPEG sources.
+const MAX_IMAGE_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Tool for analyzing images using a vision-capable model.
 pub struct ImageAnalyzeTool {
@@ -45,16 +52,15 @@ impl ImageAnalyzeTool {
         }
     }
 
-    /// Read binary image bytes from filesystem.
+    /// Read source image bytes from the filesystem.
     ///
-    /// Validates the path against the base directory sandbox to prevent
-    /// path traversal attacks, then reads the file bytes.
+    /// The path must resolve under the configured base directory; an absolute
+    /// path outside it, a relative escape, and encoded traversal are refused
+    /// (WI#1002/WI#1005). A tool built without a base directory fails closed.
+    /// The file must be a regular file of at most [`MAX_IMAGE_SOURCE_BYTES`],
+    /// so a directory, device, or oversized file is never read.
     async fn read_image_bytes(&self, image_path: &str) -> Result<Vec<u8>, ToolError> {
-        let resolved = validate_path(image_path, self.base_dir.as_deref())?;
-
-        tokio::fs::read(&resolved)
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("Failed to read image file: {e}")))
+        read_file_within_base(image_path, self.base_dir.as_deref(), MAX_IMAGE_SOURCE_BYTES).await
     }
 }
 
@@ -88,6 +94,15 @@ impl Tool for ImageAnalyzeTool {
 
     fn requires_sanitization(&self) -> bool {
         true
+    }
+
+    /// The tool reads a host file and sends its bytes to the vision provider.
+    ///
+    /// In a shared conversation that lets any room participant read the
+    /// owner's files through the model's description, so the v1 preflight and
+    /// Engine V2 effect adapter refuse the call before execution (WI#1002).
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     async fn execute(
@@ -239,6 +254,103 @@ mod tests {
             result.is_err(),
             "Should reject absolute path outside sandbox, got: {:?}",
             result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_allows_file_inside_base_dir() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("images")).unwrap();
+        std::fs::write(dir.path().join("images/photo.png"), b"png-bytes").unwrap();
+        let tool = ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            Some(dir.path().to_path_buf()),
+        );
+
+        let bytes = tool
+            .read_image_bytes("images/photo.png")
+            .await
+            .expect("file inside the base should be readable");
+        assert_eq!(bytes, b"png-bytes");
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_without_base_dir_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("photo.png");
+        std::fs::write(&file, b"png-bytes").unwrap();
+        let tool = ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            None,
+        );
+
+        let absolute = tool.read_image_bytes(file.to_str().unwrap()).await;
+        assert!(
+            matches!(absolute, Err(ToolError::NotAuthorized(_))),
+            "absolute path without a base must be refused, got: {absolute:?}"
+        );
+
+        let relative = tool.read_image_bytes("photo.png").await;
+        assert!(
+            matches!(relative, Err(ToolError::NotAuthorized(_))),
+            "relative path without a base must be refused, got: {relative:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_rejects_null_byte() {
+        let dir = TempDir::new().unwrap();
+        let tool = ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            Some(dir.path().to_path_buf()),
+        );
+
+        let result = tool.read_image_bytes("images/a\0b.png").await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "null byte must be refused, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_bytes_rejects_file_over_cap() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("huge.png");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_IMAGE_SOURCE_BYTES + 1)
+            .unwrap();
+        let tool = ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            Some(dir.path().to_path_buf()),
+        );
+
+        let result = tool.read_image_bytes("huge.png").await;
+        assert!(
+            matches!(result, Err(ToolError::ExecutionFailed(ref message)) if message.contains("limit")),
+            "oversized file must be refused, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_allows_shared_conversation_returns_false() {
+        let tool = ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            None,
+        );
+        assert!(
+            !tool.allows_shared_conversation(),
+            "image_analyze sends host file bytes to a provider and must not run in shared conversations"
         );
     }
 }

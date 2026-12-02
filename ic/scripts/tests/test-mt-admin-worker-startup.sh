@@ -51,6 +51,7 @@ start_tenant_vision() { :; }
 start_tenant_voice() { :; }
 start_tenant_systemd() { record daemon:systemd; }
 start_tenant_openrc() { record daemon:openrc; }
+verify_tenant_xmpp_bridge() { :; }
 warn_if_sshd_unreachable() { :; }
 upload_tenant_darkirc_secret() { :; }
 upload_tenant_brave_search_secret() { :; }

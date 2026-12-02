@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use tokio::io::AsyncReadExt;
+
 use crate::tools::tool::ToolError;
 
 /// Normalize a path by resolving `.` and `..` components lexically (no filesystem access).
@@ -123,6 +125,76 @@ pub fn validate_path(path_str: &str, base_dir: Option<&Path>) -> Result<PathBuf,
     Ok(resolved)
 }
 
+/// Read a file that must live under `base_dir`.
+///
+/// This is the read-side counterpart to [`validate_path`] for tools that take
+/// a file path from model output and send the bytes somewhere else (for
+/// example the image tools, which upload them to an LLM provider).
+///
+/// Fails closed when `base_dir` is `None`: without a containment root there is
+/// no reliable way to tell a workspace file from an arbitrary host path, so no
+/// read is attempted. Otherwise [`validate_path`] refuses a path that escapes
+/// the base in absolute or relative form (including through symlinks), a null
+/// byte, and encoded traversal. The resolved path must be a regular file of at
+/// most `max_bytes`, and both checks are repeated on the opened handle so a
+/// swap between validation and open cannot bypass them.
+pub async fn read_file_within_base(
+    path_str: &str,
+    base_dir: Option<&Path>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ToolError> {
+    let base = base_dir.ok_or_else(|| {
+        ToolError::NotAuthorized(
+            "no base directory configured; refusing to read host files".to_string(),
+        )
+    })?;
+    let resolved = validate_path(path_str, Some(base))?;
+
+    let metadata = tokio::fs::symlink_metadata(&resolved)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Failed to stat file: {e}")))?;
+    if !metadata.file_type().is_file() {
+        return Err(ToolError::NotAuthorized(format!(
+            "Path is not a regular file: {path_str}"
+        )));
+    }
+    if metadata.len() > max_bytes {
+        return Err(file_too_large(metadata.len(), max_bytes));
+    }
+
+    let file = tokio::fs::File::open(&resolved)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Failed to open file: {e}")))?;
+    let opened = file
+        .metadata()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Failed to stat file: {e}")))?;
+    if !opened.is_file() {
+        return Err(ToolError::NotAuthorized(format!(
+            "Path is not a regular file: {path_str}"
+        )));
+    }
+    if opened.len() > max_bytes {
+        return Err(file_too_large(opened.len(), max_bytes));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Failed to read file: {e}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(file_too_large(bytes.len() as u64, max_bytes));
+    }
+    Ok(bytes)
+}
+
+fn file_too_large(len: u64, max_bytes: u64) -> ToolError {
+    ToolError::ExecutionFailed(format!(
+        "File is {len} bytes; the limit is {max_bytes} bytes"
+    ))
+}
+
 /// Basic path safety check without requiring a base directory.
 ///
 /// This is a fallback check that blocks obvious traversal attempts:
@@ -235,5 +307,92 @@ mod tests {
         // This should be allowed as it stays within the sandbox
         let result = validate_path("a/b/../c.txt", Some(dir.path()));
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_file_within_base_allows_file_inside_base() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("images")).unwrap();
+        std::fs::write(dir.path().join("images/photo.png"), b"png-bytes").unwrap();
+
+        let bytes = read_file_within_base("images/photo.png", Some(dir.path()), 1024)
+            .await
+            .expect("file inside the base should be readable");
+        assert_eq!(bytes, b"png-bytes");
+    }
+
+    #[tokio::test]
+    async fn test_read_file_within_base_rejects_absolute_path_outside_base() {
+        let dir = tempdir().unwrap();
+        let result = read_file_within_base("/etc/hostname", Some(dir.path()), 1024).await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "out-of-base absolute path must be refused, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_file_within_base_rejects_relative_traversal() {
+        let dir = tempdir().unwrap();
+        let result = read_file_within_base("../../etc/passwd", Some(dir.path()), 1024).await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "relative escape must be refused, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_file_within_base_rejects_null_byte() {
+        let dir = tempdir().unwrap();
+        let result = read_file_within_base("images/a\0b.png", Some(dir.path()), 1024).await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "null byte must be refused, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_file_within_base_rejects_directory() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("images")).unwrap();
+
+        let result = read_file_within_base("images", Some(dir.path()), 1024).await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "a directory is not a regular file, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_file_within_base_rejects_file_over_cap() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("big.bin"), b"12345678").unwrap();
+
+        let result = read_file_within_base("big.bin", Some(dir.path()), 4).await;
+        assert!(
+            matches!(result, Err(ToolError::ExecutionFailed(ref message)) if message.contains("limit")),
+            "oversized file must be refused, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_file_within_base_fails_closed_without_base() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("photo.png"), b"png-bytes").unwrap();
+        let absolute = dir.path().join("photo.png");
+
+        // `None` means the tool has no filesystem root to contain reads
+        // against, so every path is refused rather than read from the host.
+        let result = read_file_within_base(absolute.to_str().unwrap(), None, 1024).await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "absolute path without a base must be refused, got: {result:?}"
+        );
+
+        let result = read_file_within_base("photo.png", None, 1024).await;
+        assert!(
+            matches!(result, Err(ToolError::NotAuthorized(_))),
+            "relative path without a base must be refused, got: {result:?}"
+        );
     }
 }

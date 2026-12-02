@@ -4,9 +4,12 @@ set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADMIN_SCRIPT="$TEST_DIR/../lunarwing-mt-admin.sh"
 BUILD_SCRIPT="$TEST_DIR/../build-wasm-extensions.sh"
+# shellcheck source=tests/lib/harness-state.sh
+source "$TEST_DIR/lib/harness-state.sh"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
+harness_isolate_mt_state "$fixture"
 failures=0
 
 pass() { printf 'PASS: %s\n' "$1"; }
@@ -130,10 +133,21 @@ sudo() {
   return 0
 }
 
+# WI#970 (MR !2941 review ARZ-3): build_tenant deletes any earlier bridge
+# build record before compiling, so a build or record step that fails cannot
+# leave a stale commit that wins over the checkout at the next start.
+mkdir -p "$fixture/xmpp-bridge-builds"
+printf 'commit=deadbeef\nidentity=yes\n' \
+  >"$fixture/xmpp-bridge-builds/fixture-xmpp-bridge-build"
 if output="$(build_tenant fixture true false false false false true 2>&1)"; then
   fail 'strict tenant build should fail after WASM build error'
 else
   pass 'strict tenant build fails after WASM build error'
+fi
+if [[ ! -e "$fixture/xmpp-bridge-builds/fixture-xmpp-bridge-build" ]]; then
+  pass 'build_tenant drops the previous bridge build record before it builds'
+else
+  fail 'build_tenant left the previous bridge build record in place'
 fi
 if [[ "$output" == *'refusing to install stale artifacts'* ]] && [[ ! -e "$fixture/installed" ]]; then
   pass 'strict tenant build blocks stale WASM install'

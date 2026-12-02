@@ -4173,6 +4173,101 @@ mod tests {
         );
     }
 
+    /// WI#1004: build the four owner-scope job/routine query tools the way
+    /// the daemon registers them, with a disposable test database.
+    #[cfg(feature = "libsql")]
+    async fn job_query_tools() -> (Arc<ToolRegistry>, tempfile::TempDir) {
+        use crate::tools::builtin::{
+            JobEventsTool, JobStatusTool, ListJobsTool, RoutineHistoryTool,
+        };
+
+        let (store, db_guard) = crate::testing::test_db().await;
+        let manager = Arc::new(crate::context::ContextManager::new(1));
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register_sync(Arc::new(ListJobsTool::new(Arc::clone(&manager))));
+        tools.register_sync(Arc::new(JobStatusTool::new(Arc::clone(&manager))));
+        tools.register_sync(Arc::new(JobEventsTool::new(Arc::clone(&store), manager)));
+        tools.register_sync(Arc::new(RoutineHistoryTool::new(store)));
+        (tools, db_guard)
+    }
+
+    /// WI#1004: a room turn must not read the owner's job transcripts, job
+    /// status, job list or routine run summaries. The v1 preflight refuses
+    /// every probe before the tool body runs.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn room_job_and_routine_history_tools_are_denied() {
+        use crate::llm::Role;
+
+        let (tools, _db_guard) = job_query_tools().await;
+        let mut failures = Vec::new();
+        for name in ["list_jobs", "job_status", "job_events", "routine_history"] {
+            let tool = tools.get(name).await.expect("registered job query tool");
+            if tool.allows_shared_conversation() {
+                failures.push(format!("{name} is not private-only"));
+            }
+            let provider = Arc::new(PrivateOnlyLoopProvider {
+                tool_name: name,
+                requests: std::sync::Mutex::new(Vec::new()),
+            });
+            run_loop_turn(weechat_message(false), provider.clone(), Arc::clone(&tools)).await;
+            let requests = provider
+                .requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let denied = requests
+                .get(1)
+                .and_then(|messages| messages.iter().find(|message| message.role == Role::Tool));
+            match denied {
+                Some(message) if message.content.contains("cannot run in shared channels") => {}
+                other => failures.push(format!(
+                    "{name} was not refused before execution: {other:?}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// WI#1004: a direct conversation keeps full access to the same four
+    /// tools; they execute instead of being refused by the shared gate.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn direct_conversation_job_and_routine_history_tools_keep_full_access() {
+        let (tools, _db_guard) = job_query_tools().await;
+        let job_id = "00000000-0000-0000-0000-000000000000";
+        let calls = [
+            ("list_jobs", serde_json::json!({})),
+            ("job_status", serde_json::json!({ "job_id": job_id })),
+            ("job_events", serde_json::json!({ "job_id": job_id })),
+            (
+                "routine_history",
+                serde_json::json!({ "name": "no-such-routine" }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| ToolCall {
+            id: crate::llm::generate_tool_call_id(0, index),
+            name: name.to_string(),
+            arguments,
+            reasoning: None,
+        })
+        .collect();
+        let outputs = run_memory_batch_turn(weechat_message(true), calls, tools).await;
+
+        assert_eq!(outputs.len(), 4, "{outputs:#?}");
+        assert!(
+            outputs
+                .iter()
+                .all(|output| !output.contains("cannot run in shared channels")),
+            "a direct turn was denied a job query tool: {outputs:#?}"
+        );
+        assert!(
+            outputs[0].contains("\"returned\""),
+            "list_jobs did not execute in a direct turn: {outputs:#?}"
+        );
+    }
+
     /// WI#933: the WeeChat guest now stamps `chat_type`, so an
     /// `--interactive-only` (private-only) tool is denied in an IRC room and
     /// allowed in a DM.

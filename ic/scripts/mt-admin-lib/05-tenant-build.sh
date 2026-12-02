@@ -994,6 +994,72 @@ tenant_sandbox_image_status_file() {
   printf '%s' "${LUNARWING_MT_SANDBOX_IMAGE_STATUS_FILE:-$(_tenant_marker_dir)/$1-sandbox-image-status}"
 }
 
+tenant_xmpp_bridge_build_file() {
+  if [[ -n "${LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE:-}" ]]; then
+    printf '%s' "$LUNARWING_MT_XMPP_BRIDGE_BUILD_FILE"
+    return 0
+  fi
+  # Read the directory override live rather than through the global mt-admin
+  # computed at source time: harnesses export it after sourcing mt-admin, and a
+  # root harness run must never write the real host record directory (MR !2941
+  # review ARZ-6).
+  printf '%s/%s-xmpp-bridge-build' \
+    "${LUNARWING_MT_XMPP_BRIDGE_BUILD_DIR:-${XMPP_BRIDGE_BUILD_DIR:-/var/lib/lunarwing/xmpp-bridge-builds}}" "$1"
+}
+
+# WI#970: the commit string a bridge build from the tenant checkout embeds.
+# `ic/build.rs` derives it the same way (short HEAD, `-dirty` when tracked
+# files under ic/ differ), so recording it beside a successful build lets the
+# post-start check compare against what was built instead of whatever HEAD
+# happens to be when the tenant is started (ARE-2/ARE-4, MR !2908 review).
+_tenant_xmpp_build_commit() {  # <tenant>; prints the short commit
+  local name="$1" repo revision dirty
+  repo="$(tenant_repo "$name")"
+  revision="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
+    -C "$repo" rev-parse --short=8 HEAD 2>/dev/null)" || return 1
+  [[ "$revision" =~ ^[0-9a-f]{8,}$ ]] || return 1
+  dirty="$(sudo -u "$name" git -c safe.directory="$(tenant_lw_root "$name")" \
+    -C "$repo" status --porcelain --untracked-files=no -- . 2>/dev/null)" || return 1
+  if [[ -n "$dirty" ]]; then revision+="-dirty"; fi
+  printf '%s\n' "$revision"
+}
+
+# Whether the bridge source in the tenant checkout reports version and build
+# commit on /v1/status (WI#970). A checkout that predates the fields builds a
+# bridge that cannot answer them, and must not be held to them (ARE-1).
+#
+# The source is tenant-writable, so it is read through
+# tenant_read_regular_file_bounded: a symlink, FIFO or device at the path is
+# refused as the tenant rather than followed by root (MR !2926 review ARQ-3).
+# The match is on the two tokens, not one exact formatted line, so rustfmt
+# churn or a rewrapped call does not silently downgrade a build that does
+# report its identity (ARQ-2).
+_tenant_xmpp_checkout_reports_identity() {  # <tenant>
+  local source text
+  source="$(tenant_repo "$1")/bridges/xmpp-bridge/src/main.rs"
+  text="$(tenant_read_regular_file_bounded "$1" "$source" 4194304 5 2>/dev/null)" || return 1
+  grep -q 'build_commit:' <<<"$text" \
+    && grep -q 'build_info::COMMIT' <<<"$text"
+}
+
+# Record what the bridge build just embedded, right after it succeeds, while
+# the checkout still matches the build. The post-start verification reads this
+# instead of re-deriving the expected commit from a checkout that an upgrade
+# may already have moved. The record is root-owned in persistent host state
+# (umask 077, directory 0700), so a reboot does not lose it (ARQ-1).
+_record_tenant_xmpp_bridge_build() {  # <tenant>
+  local name="$1" commit identity=no file dir
+  commit="$(_tenant_xmpp_build_commit "$name")" || return 1
+  if _tenant_xmpp_checkout_reports_identity "$name"; then identity=yes; fi
+  file="$(tenant_xmpp_bridge_build_file "$name")"
+  dir="$(dirname -- "$file")"
+  # mkdir -p stays outside umask 077: a 0700 /var/lib/lunarwing would block
+  # tenants from reaching the 0755 voice-models tree below it (see
+  # _store_container_hash in 00-common.sh).
+  mkdir -p -- "$dir" 2>/dev/null && chmod 0700 -- "$dir" 2>/dev/null || return 1
+  (umask 077 && printf 'commit=%s\nidentity=%s\n' "$commit" "$identity" >"$file") 2>/dev/null
+}
+
 _record_sandbox_image_status() {  # <tenant> <status>
   _ensure_marker_dir
   printf '%s\n' "$2" >"$(tenant_sandbox_image_status_file "$1")"
@@ -1132,10 +1198,18 @@ build_tenant() {
       || die "lunarwing build failed for $name"
     _record_build_stage "$name" daemon
 
+    # WI#970 (MR !2926 review ARQ-1): delete any record from an earlier build
+    # before this one starts. A removed record cannot outlive the binary it
+    # described when the build or the record step fails, and the post-start
+    # check then falls back to the checkout HEAD instead of trusting a stale
+    # commit.
+    rm -f -- "$(tenant_xmpp_bridge_build_file "$name")"
     say "building xmpp-bridge for $name ..."
     _run_tenant_build "$name" "$cargo_env $(_vendor_guarded_cargo_build "$repo" "$repo/bridges/xmpp-bridge")" \
       || die "xmpp-bridge build failed for $name"
     _record_build_stage "$name" bridge
+    _record_tenant_xmpp_bridge_build "$name" \
+      || say "WARNING: could not record the xmpp-bridge build identity for '$name'; start-tenant will compare against the checkout HEAD instead" >&2
 
     if [[ "$with_wasm" == "true" ]]; then
       if ensure_tenant_wasm_toolchain "$name"; then

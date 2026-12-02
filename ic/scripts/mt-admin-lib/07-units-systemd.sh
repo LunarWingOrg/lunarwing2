@@ -517,11 +517,12 @@ render_worker_quadlet() {
 
   # SSH agent socket: the gateway creates an SSH agent server at startup,
   # with its socket at <tenant_home>/lunarwing/run/ssh-agent/ssh-agent.sock
-  # (NOT /tmp, because the daemon runs with PrivateTmp=true — a /tmp socket
-  # would be invisible to podman containers; and in a dedicated run/ssh-agent/
-  # subdir so mounting the directory exposes ONLY the agent — run/ also holds
-  # the daemon's REPL control socket lunarwing.sock, which workers must not
-  # reach). Non-kimi workers always include the DIRECTORY mount + env var in
+  # (NOT /tmp: podman workers can only see a bind-mounted path, and the
+  # daemon's /tmp is not a durable host location shared with containers; and
+  # in a dedicated run/ssh-agent/ subdir so mounting the directory exposes
+  # ONLY the agent — run/ also holds the daemon's REPL control socket
+  # lunarwing.sock, which workers must not reach). Non-kimi workers always
+  # include the DIRECTORY mount + env var in
   # the quadlet, even if the socket doesn't exist yet at render time — the
   # daemon creates it before the worker needs it (workers only use SSH when a
   # create_job with SSH commands is invoked, well after startup). Workers
@@ -864,6 +865,12 @@ render_tenant_systemd_units() {
   tenant_mkdir_p "$name" "$user_unit_dir" \
     || die "could not safely create $user_unit_dir as tenant '$name'"
 
+  # WI#991 (ARH-2): the daemon renders with PrivateTmp= off, so it needs a
+  # private scratch directory of its own; the unit names it as the TMPDIR
+  # default below.
+  ensure_tenant_tmp_dir "$name" \
+    || die "could not prepare $(tenant_tmp_dir "$name") for tenant '$name'"
+
   local repo env_dir state_dir proxy_port bridge_port weechat_port
   repo="$(tenant_repo "$name")"
   env_dir="$(tenant_env_dir "$name")"
@@ -1053,7 +1060,10 @@ EOF
     weechat_sd_wants=" lunarwing-weechat-${name}.service lunarwing-weechat-adapter-${name}.service"
   fi
 
-  # Main daemon unit
+  # Main daemon unit.
+  # NOTE: unit bodies below are UNQUOTED heredocs, so `$var` expands and
+  # backticks or `$(...)` are executed. Do not put either in a comment or text
+  # that should reach the unit verbatim; write command names plainly instead.
   _write_systemd_unit "$name" "$user_unit_dir/lunarwing-${name}.service" 644 <<EOF \
     || return 1
 [Unit]
@@ -1074,6 +1084,10 @@ EnvironmentFile=$env_dir/lunarwing.env
 # to /usr/bin, sbin in front would put /usr/bin ahead of /usr/local/bin; and
 # sbin stays ahead of the tenant-writable cargo directory.
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/home/${name}/.cargo/bin
+# WI#991: scratch-space default for the daemon and everything it spawns. A
+# TMPDIR line in lunarwing.env wins over this one (systemd applies
+# EnvironmentFile= after Environment=), so an operator can point it elsewhere.
+Environment=TMPDIR=$(tenant_tmp_dir "$name")
 ExecStart=${relay_exec_prefix}$repo/target/${PROFILE}/lunarwing --no-onboard run
 Restart=always
 RestartSec=5
@@ -1082,7 +1096,25 @@ TimeoutStopSec=30
 KillSignal=SIGTERM
 UMask=0077
 NoNewPrivileges=true
-PrivateTmp=true
+# WI#991: PrivateTmp stays OFF for the tenant daemon. systemd puts an
+# unprivileged user-scope unit that requests ANY mount-namespace sandboxing
+# (PrivateTmp= among others) into an identity-mapped user namespace, forcing
+# PrivateUsers=self even when the unit says PrivateUsers=no — see
+# exec_context_need_unprivileged_private_users() in exec-invoke.c, which has
+# done this since before 258; on 258+ an explicit DelegateNamespaces= implies
+# PrivateUsers=self as well. Inside that namespace files owned by host root
+# stat as nobody:nobody, so OpenSSH's strict config ownership check fatally
+# rejects /etc/ssh/ssh_config.d/* and every ssh-based MCP server dies on
+# initialize. The DelegateNamespaces value that systemctl-show prints on such
+# units, 18446744073709551615, is the unset sentinel (ULONG_MAX), not a
+# configured default; and explicit PrivateUsers=no / DelegateNamespaces= do
+# NOT prevent the implied namespace (verified on systemd 262: both still run
+# the unit in a private userns). The mount namespace is the trigger, so the
+# daemon must not request one. Without it the daemon shares the host tmpfs,
+# so mt-admin gives every tenant its own 0700 TMPDIR
+# (<tenant_home>/lunarwing/tmp) instead; the daemon's own sockets live under
+# <tenant_home>/lunarwing/run either way.
+PrivateTmp=false
 # BUG-005/WI#181: the daemon is capped separately from its transient workloads;
 # shell/compile jobs run as transient services under lunarwing-workloads.slice
 # (see ic/src/tools/process.rs), so their memory never lands here.

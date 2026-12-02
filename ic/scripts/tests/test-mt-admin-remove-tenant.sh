@@ -375,6 +375,15 @@ seed_identity() {
   printf 'UID=61000\nSUBUID=231072:65536\n' >"$TENANT_IDENTITY_DIR/alpha"
 }
 
+# WI#970 (MR !2941 review ARZ-4): the bridge build record is per-tenant
+# root-owned state; a removal must not leave it behind for a later tenant of
+# the same name.
+seed_xmpp_bridge_build_record() {
+  mkdir -p "$LUNARWING_MT_XMPP_BRIDGE_BUILD_DIR"
+  printf 'commit=deadbeef\nidentity=yes\n' \
+    >"$(tenant_xmpp_bridge_build_file alpha)"
+}
+
 seed_unit() {
   local svc="$1"
   if [[ "$INIT_SYSTEM" == openrc ]]; then
@@ -404,6 +413,7 @@ setup_case() {
   CONTAINER_HASH_DIR="$CASE_DIR/hashes"
   WORKER_EGRESS_DIR="$CASE_DIR/egress"
   TENANT_IDENTITY_DIR="$CASE_DIR/identity"
+  LUNARWING_MT_XMPP_BRIDGE_BUILD_DIR="$CASE_DIR/xmpp-bridge-builds"
   TENANT_SUBUID_FILE="$CASE_DIR/subuid"
   TENANT_PROC_ROOT="$CASE_DIR/proc"
   TENANT_CGROUP_ROOT="$CASE_DIR/cgroup"
@@ -553,12 +563,18 @@ assert_teardown_order() {
 run_success_case() {
   local init="$1" purge="$2" rc=0 lane unit_line reload_line first_rm
   setup_case "$init" "$purge"
+  seed_xmpp_bridge_build_record
   (remove_tenant alpha "$purge") >"$CASE_DIR/remove.out" 2>&1 || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     fail "$init purge=$purge remove-tenant failed: $(command cat "$CASE_DIR/remove.out")"
     return
   fi
   pass "$init purge=$purge remove-tenant succeeds"
+  if [[ ! -e "$(tenant_xmpp_bridge_build_file alpha)" ]]; then
+    pass "$init purge=$purge removal deletes the bridge build record"
+  else
+    fail "$init purge=$purge removal left the bridge build record"
+  fi
   if [[ ! -e "$TENANT_IDENTITY_DIR/alpha" ]] && grep -q "^remove-user:alpha:$purge\$" "$CALL_LOG"; then
     pass "$init purge=$purge removal with the account deletes the identity record it wrote"
   else

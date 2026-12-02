@@ -27,6 +27,7 @@ use tokio::sync::RwLock;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 const DEFAULT_MAX_MESSAGES: usize = 2048;
+const DEFAULT_STALE_QUEUE_SECS: u64 = 3600;
 
 /// Number of messages a `/v1/messages` page returns when the caller does not
 /// ask for a size.
@@ -73,13 +74,15 @@ struct NormalizedConfig {
     omemo_store_dir: PathBuf,
     allow_plaintext_fallback: bool,
     max_messages_per_hour: u32,
+    max_delayed_message_age_secs: u64,
+    muc_history_max_stanzas: u32,
 }
 
 #[derive(Debug, Clone)]
 struct QueuedMessage {
     cursor: u64,
     /// When this process queued the message. Used for the queue-age report
-    /// and the opt-in stale-queue policy (WI#854).
+    /// and the stale-queue policy (WI#854, WI#970).
     queued_at: Instant,
     /// Included in a poll response, even if the poller hasn't acknowledged it.
     served: bool,
@@ -123,7 +126,7 @@ struct AppState {
     inner: Arc<RwLock<BridgeInner>>,
     expected_token: Option<String>,
     max_messages: usize,
-    /// Minimum poll gap and unserved message age for opt-in expiry; 0 disables it.
+    /// Minimum poll gap and unserved message age for expiry; 0 disables it.
     stale_queue_secs: u64,
 }
 
@@ -188,15 +191,19 @@ fn stale_queue_policy(value: Result<String, std::env::VarError>) -> u64 {
             _ => {
                 tracing::warn!(
                     MIN_IDLE_SECS,
-                    "Invalid XMPP_BRIDGE_STALE_QUEUE_SECS; expected 0 or an integer at or above the minimum"
+                    DEFAULT_STALE_QUEUE_SECS,
+                    "Invalid XMPP_BRIDGE_STALE_QUEUE_SECS; expected 0 or an integer at or above the minimum; using the default expiry"
                 );
-                0
+                DEFAULT_STALE_QUEUE_SECS
             }
         },
-        Err(std::env::VarError::NotPresent) => 0,
+        Err(std::env::VarError::NotPresent) => DEFAULT_STALE_QUEUE_SECS,
         Err(_) => {
-            tracing::warn!("Unreadable XMPP_BRIDGE_STALE_QUEUE_SECS; expiry disabled");
-            0
+            tracing::warn!(
+                DEFAULT_STALE_QUEUE_SECS,
+                "Unreadable XMPP_BRIDGE_STALE_QUEUE_SECS; using the default expiry"
+            );
+            DEFAULT_STALE_QUEUE_SECS
         }
     }
 }
@@ -438,6 +445,8 @@ async fn status_handler(
         .unwrap_or(0);
 
     Ok(Json(BridgeStatusResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build_commit: lunarwing::build_info::COMMIT.to_string(),
         configured,
         running,
         current_cursor,
@@ -865,6 +874,8 @@ fn normalize_config(request: &ConfigureRequest) -> Result<NormalizedConfig, Brid
         omemo_store_dir,
         allow_plaintext_fallback: request.allow_plaintext_fallback,
         max_messages_per_hour: request.max_messages_per_hour,
+        max_delayed_message_age_secs: request.max_delayed_message_age_secs,
+        muc_history_max_stanzas: request.muc_history_max_stanzas,
     })
 }
 
@@ -880,6 +891,8 @@ fn to_native_config(config: &NormalizedConfig) -> XmppConfig {
         omemo_store_dir: config.omemo_store_dir.clone(),
         allow_plaintext_fallback: config.allow_plaintext_fallback,
         max_messages_per_hour: config.max_messages_per_hour,
+        max_delayed_message_age_secs: config.max_delayed_message_age_secs,
+        muc_history_max_stanzas: config.muc_history_max_stanzas,
     }
 }
 
@@ -1434,6 +1447,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reports_bridge_version_and_build_commit() {
+        let body = get_body(build_router(test_state()), "/v1/status").await;
+        let status: BridgeStatusResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(status.build_commit, lunarwing::build_info::COMMIT);
+        assert!(!status.build_commit.is_empty());
+    }
+
+    #[tokio::test]
     async fn invalid_or_unauthorized_drain_leaves_pending_messages() {
         let state = AppState {
             expected_token: Some("bridge-token".into()),
@@ -1618,17 +1640,22 @@ mod tests {
 
     #[test]
     fn stale_queue_policy_requires_zero_or_at_least_120_seconds() {
-        for value in ["", "60s", " 120", "-1", "119", "0"] {
-            assert_eq!(stale_queue_policy(Ok(value.into())), 0);
+        for value in ["", "60s", " 120", "-1", "119"] {
+            assert_eq!(
+                stale_queue_policy(Ok(value.into())),
+                DEFAULT_STALE_QUEUE_SECS
+            );
         }
+        assert_eq!(stale_queue_policy(Ok("0".into())), 0);
         assert_eq!(stale_queue_policy(Ok("120".into())), 120);
-        assert_eq!(stale_queue_policy(Err(std::env::VarError::NotPresent)), 0);
+        assert_eq!(
+            stale_queue_policy(Err(std::env::VarError::NotPresent)),
+            DEFAULT_STALE_QUEUE_SECS
+        );
     }
 
     #[tokio::test]
-    async fn stale_queue_policy_is_off_by_default() {
-        // Preserve the pre-WI#854 behavior unless an operator opts in: an old
-        // backlog is still delivered rather than silently dropped.
+    async fn stale_queue_policy_can_be_disabled_explicitly() {
         let state = state_with_backlog(3);
         backdate_backlog(&state, 86_400).await;
         let page = get_messages(build_router(state), "/v1/messages?cursor=0").await;
