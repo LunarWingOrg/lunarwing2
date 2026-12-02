@@ -479,7 +479,8 @@ impl ToolRegistry {
         self.register_sync(Arc::new(TimeTool));
         self.register_sync(Arc::new(JsonTool));
 
-        let mut http = HttpTool::new();
+        let mut http =
+            HttpTool::new().with_save_to_dir(crate::bootstrap::lunarwing_downloads_dir());
         if let (Some(cr), Some(ss)) = (&self.credential_registry, &self.secrets_store) {
             http = http.with_credentials(Arc::clone(cr), Arc::clone(ss));
         }

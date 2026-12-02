@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +58,12 @@ const USER_AGENT: &str = concat!(
 pub struct HttpTool {
     credential_registry: Option<Arc<SharedCredentialRegistry>>,
     secrets_store: Option<Arc<dyn SecretsStore + Send + Sync>>,
+    /// Download directory inside the on-disk workspace
+    /// (`<base_dir>/workspace/downloads`, WI#1012). `None` leaves only the
+    /// daemon's temporary directory.
+    save_to_dir: Option<PathBuf>,
+    /// Tool description, rendered with the resolved download directory.
+    description: String,
 }
 
 impl HttpTool {
@@ -65,7 +72,22 @@ impl HttpTool {
         Self {
             credential_registry: None,
             secrets_store: None,
+            save_to_dir: None,
+            description: http_tool_description(None),
         }
+    }
+
+    /// Accept `save_to` paths under `dir` in addition to the daemon's
+    /// temporary directory.
+    ///
+    /// The daemon passes [`crate::bootstrap::lunarwing_downloads_dir`]
+    /// (`<base_dir>/workspace/downloads`) so a downloaded image can be read by
+    /// `image_analyze`/`image_edit`, which are confined to `<base_dir>/workspace`
+    /// (WI#1012).
+    pub fn with_save_to_dir(mut self, dir: PathBuf) -> Self {
+        self.description = http_tool_description(Some(&dir));
+        self.save_to_dir = Some(dir);
+        self
     }
 
     /// Attach a credential registry and secrets store for auto-injection.
@@ -80,46 +102,86 @@ impl HttpTool {
     }
 }
 
-/// Validate and resolve a `save_to` path, ensuring it stays under the
-/// process's temporary directory (`TMPDIR`, `/tmp` when unset).
-///
-/// The base comes from [`std::env::temp_dir`], not a hardcoded `/tmp`: a
-/// multi-tenant daemon runs without `PrivateTmp=`, and mt-admin points
-/// `TMPDIR` at a per-tenant 0700 directory (WI#991).
-fn validate_save_to_path(save_to: &str) -> Result<std::path::PathBuf, ToolError> {
-    validate_save_to_path_under(save_to, &std::env::temp_dir())
+/// Description for the `http` tool, naming the resolved download directory
+/// when one is configured (WI#1012).
+fn http_tool_description(save_to_dir: Option<&Path>) -> String {
+    match save_to_dir {
+        Some(dir) => format!(
+            "Make HTTP requests to external APIs. Supports GET, POST, PUT, DELETE methods. \
+             Use save_to to download binary files (images, PDFs, etc.) into the daemon's \
+             download directory, e.g. \
+             {{\"method\":\"GET\",\"url\":\"https://picsum.photos/800/600\",\"save_to\":\"{dir}/photo.jpg\"}}. \
+             The returned saved_to can be passed unchanged as image_path to image_analyze \
+             or image_edit. The path must be absolute and stay under {dir}/ or under the \
+             daemon's temporary directory (TMPDIR; /tmp on an unmanaged host); the image \
+             tools do not read TMPDIR.",
+            dir = dir.display()
+        ),
+        None => "Make HTTP requests to external APIs. Supports GET, POST, PUT, DELETE methods. \
+                 Use save_to to download binary files (images, PDFs, etc.) to a local path, \
+                 e.g. {\"method\":\"GET\",\"url\":\"https://picsum.photos/800/600\",\"save_to\":\"<downloads>/photo.jpg\"}. \
+                 The path must be absolute and stay under the daemon's download directory \
+                 (<base_dir>/workspace/downloads) or its temporary directory (TMPDIR; /tmp on an unmanaged host)."
+            .to_string(),
+    }
 }
 
-/// [`validate_save_to_path`] against an explicit base, for callers that must
-/// pin the directory and for tests.
+/// Validate and resolve a `save_to` path.
 ///
-/// Uses `path_utils::validate_path` with the base as the sandbox to catch
-/// traversal attacks like `<base>/../../etc/passwd` and symlink escapes.
+/// Accepted roots are the process's temporary directory (`TMPDIR`, `/tmp`
+/// when unset) and, when configured, the on-disk workspace download directory
+/// (WI#1012). The base comes from [`std::env::temp_dir`], not a hardcoded
+/// `/tmp`: a multi-tenant daemon runs without `PrivateTmp=`, and mt-admin
+/// points `TMPDIR` at a per-tenant 0700 directory (WI#991).
+fn validate_save_to_path(save_to: &str, save_to_dir: Option<&Path>) -> Result<PathBuf, ToolError> {
+    validate_save_to_path_with_roots(save_to, &std::env::temp_dir(), save_to_dir)
+}
+
+/// [`validate_save_to_path`] against an explicit temporary base, for tests.
+#[cfg(test)]
+fn validate_save_to_path_under(save_to: &str, tmp_base: &Path) -> Result<PathBuf, ToolError> {
+    validate_save_to_path_with_roots(save_to, tmp_base, None)
+}
+
+/// [`validate_save_to_path`] with explicit roots, for callers that must pin
+/// the directories and for tests.
+///
+/// Picks the first root the lexically normalized path falls under, then runs
+/// `path_utils::validate_path` with that root as the sandbox to catch
+/// traversal attacks like `<root>/../../etc/passwd` and symlink escapes.
 /// Creates parent directories only after validation succeeds.
-fn validate_save_to_path_under(
+fn validate_save_to_path_with_roots(
     save_to: &str,
-    tmp_base: &std::path::Path,
-) -> Result<std::path::PathBuf, ToolError> {
+    tmp_base: &Path,
+    save_to_dir: Option<&Path>,
+) -> Result<PathBuf, ToolError> {
     if !tmp_base.is_absolute() {
         return Err(ToolError::ExecutionFailed(format!(
             "temporary directory is not absolute: {}",
             tmp_base.display()
         )));
     }
+    let downloads = save_to_dir.filter(|dir| dir.is_absolute());
     // Resolve `.`/`..` lexically BEFORE touching the filesystem: a quick
-    // containment check that also rejects the bare base directory itself
+    // containment check that also rejects the bare root directory itself
     // (save_to names a file, not a directory).
-    let normalized =
-        crate::tools::builtin::path_utils::normalize_lexical(std::path::Path::new(save_to));
-    if normalized == tmp_base || !normalized.starts_with(tmp_base) {
-        return Err(ToolError::InvalidParameters(format!(
-            "save_to path must be under {}/",
-            tmp_base.display()
-        )));
-    }
+    let normalized = crate::tools::builtin::path_utils::normalize_lexical(Path::new(save_to));
+    let root = std::iter::once(tmp_base)
+        .chain(downloads)
+        .find(|base| normalized.as_path() != *base && normalized.starts_with(*base));
+    let Some(root) = root else {
+        return Err(ToolError::InvalidParameters(match downloads {
+            Some(dir) => format!(
+                "save_to path must be under {}/ or {}/",
+                tmp_base.display(),
+                dir.display()
+            ),
+            None => format!("save_to path must be under {}/", tmp_base.display()),
+        }));
+    };
     // Validate path BEFORE creating directories to prevent traversal-based
     // directory creation outside the base (e.g. `<base>/../../etc/passwd`).
-    let validated = crate::tools::builtin::path_utils::validate_path(save_to, Some(tmp_base))?;
+    let validated = crate::tools::builtin::path_utils::validate_path(save_to, Some(root))?;
     // Only create parent directories for the validated (safe) path
     if let Some(parent) = validated.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -452,13 +514,26 @@ impl Tool for HttpTool {
     }
 
     fn description(&self) -> &str {
-        "Make HTTP requests to external APIs. Supports GET, POST, PUT, DELETE methods. \
-         Use save_to to download binary files (images, PDFs, etc.) to a local path, \
-         e.g. {\"method\":\"GET\",\"url\":\"https://picsum.photos/800/600\",\"save_to\":\"<TMPDIR>/photo.jpg\"}. \
-         The path must be absolute and stay under the daemon's temporary directory (TMPDIR; /tmp on an unmanaged host)."
+        &self.description
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let save_to_description = match &self.save_to_dir {
+            Some(dir) => format!(
+                "Save response body as raw bytes to this file path instead of returning it. \
+                 Use for binary downloads (images, PDFs, etc.). The path must be absolute and \
+                 stay under the daemon's download directory {}/ (e.g. '{}/photo.jpg'), whose \
+                 files image_analyze and image_edit can read, or under the daemon's temporary \
+                 directory (TMPDIR; /tmp when unset), whose files they do not read.",
+                dir.display(),
+                dir.display()
+            ),
+            None => "Save response body as raw bytes to this file path instead of returning it. \
+                     Use for binary downloads (images, PDFs, etc.). The path must be absolute and \
+                     stay under the daemon's download directory (<base_dir>/workspace/downloads) \
+                     or its temporary directory (TMPDIR; /tmp when unset)."
+                .to_string(),
+        };
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -493,7 +568,7 @@ impl Tool for HttpTool {
                 },
                 "save_to": {
                     "type": "string",
-                    "description": "Save response body as raw bytes to this file path instead of returning it. Use for binary downloads (images, PDFs, etc.). The path must be under the daemon's temporary directory (TMPDIR; /tmp when unset)."
+                    "description": save_to_description
                 }
             },
             "required": ["url"]
@@ -826,10 +901,10 @@ impl Tool for HttpTool {
 
         // If save_to is specified, write raw bytes to file and return metadata.
         if let Some(save_to) = save_to {
-            let saved_to = save_to.clone();
+            let save_to_dir = self.save_to_dir.clone();
             let bytes_clone = body_bytes.clone();
-            tokio::task::spawn_blocking(move || {
-                let canonical = validate_save_to_path(&save_to)?;
+            let canonical = tokio::task::spawn_blocking(move || {
+                let canonical = validate_save_to_path(&save_to, save_to_dir.as_deref())?;
                 std::fs::write(&canonical, &bytes_clone).map_err(|e| {
                     ToolError::ExecutionFailed(format!("failed to write file: {}", e))
                 })?;
@@ -838,6 +913,10 @@ impl Tool for HttpTool {
             .await
             .map_err(|e| ToolError::ExecutionFailed(format!("spawn_blocking failed: {}", e)))?
             .map_err(|e: ToolError| e)?;
+            // Return the resolved path, not the request string: an absolute
+            // path under the workspace download directory must work unchanged
+            // as `image_path` for image_analyze/image_edit (WI#1012).
+            let saved_to = canonical.display().to_string();
             let result = serde_json::json!({
                 "status": status,
                 "saved_to": saved_to,
@@ -1688,5 +1767,141 @@ mod tests {
         ]);
 
         assert_eq!(deduped.len(), 2);
+    }
+
+    // ── WI#1012: downloads into the on-disk workspace ─────────────────────
+
+    /// A `save_to` under the workspace download directory must write there
+    /// and return a `saved_to` that both image tools read unchanged.
+    #[tokio::test]
+    async fn test_save_to_downloads_dir_is_readable_as_image_path() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        // A distinct temp root, so the path is accepted because of the
+        // download directory, not because TMPDIR also covers it.
+        let tmp_root = tempfile::tempdir().expect("temp root");
+        let downloads = workspace.path().join("downloads");
+        let target = downloads.join("photo.png");
+        let target_str = target.to_str().expect("utf-8 target path");
+
+        let validated =
+            validate_save_to_path_with_roots(target_str, tmp_root.path(), Some(&downloads))
+                .expect("a path under the workspace download directory is accepted");
+        std::fs::write(&validated, b"png-bytes").expect("write downloaded file");
+        let saved_to = validated.display().to_string();
+
+        let analyze = crate::tools::builtin::ImageAnalyzeTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            Some(workspace.path().to_path_buf()),
+        );
+        let bytes = analyze
+            .read_image_bytes(&saved_to)
+            .await
+            .expect("image_analyze must read the returned saved_to unchanged");
+        assert_eq!(bytes, b"png-bytes");
+
+        let edit = crate::tools::builtin::ImageEditTool::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "gpt-4o".to_string(),
+            Some(workspace.path().to_path_buf()),
+        );
+        let bytes = edit
+            .read_image_bytes(&saved_to)
+            .await
+            .expect("image_edit must read the returned saved_to unchanged");
+        assert_eq!(bytes, b"png-bytes");
+    }
+
+    #[test]
+    fn test_save_to_rejects_escape_from_downloads_dir() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let tmp_root = tempfile::tempdir().expect("temp root");
+        let downloads = workspace.path().join("downloads");
+        std::fs::create_dir_all(&downloads).expect("create downloads");
+
+        // `..` escapes the download directory but stays inside the workspace:
+        // still refused, because only the download directory is a save root.
+        let escaped = downloads.join("..").join("escaped.png");
+        let err = validate_save_to_path_with_roots(
+            escaped.to_str().unwrap(),
+            tmp_root.path(),
+            Some(&downloads),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("must be under"),
+            "expected containment rejection, got: {err}"
+        );
+
+        let err =
+            validate_save_to_path_with_roots("/etc/passwd", tmp_root.path(), Some(&downloads))
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("must be under"),
+            "expected containment rejection, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_to_rejects_symlink_escape_from_downloads_dir() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let tmp_root = tempfile::tempdir().expect("temp root");
+        let downloads = workspace.path().join("downloads");
+        std::fs::create_dir_all(&downloads).expect("create downloads");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::os::unix::fs::symlink(outside.path(), downloads.join("link"))
+            .expect("create escaping symlink");
+
+        let via_link = downloads.join("link").join("evil.png");
+        let err = validate_save_to_path_with_roots(
+            via_link.to_str().unwrap(),
+            tmp_root.path(),
+            Some(&downloads),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ToolError::NotAuthorized(_)),
+            "expected a symlink escape rejection, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_save_to_still_accepts_tmp_path_with_downloads_dir() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let downloads = workspace.path().join("downloads");
+
+        // /tmp stays a root: existing prompts and the message tool's
+        // attachment flow still name TMPDIR paths.
+        let validated =
+            validate_save_to_path_with_roots("/tmp/wi1012-photo.jpg", tmp_base(), Some(&downloads))
+                .expect("a TMPDIR path stays accepted");
+        assert!(validated.starts_with("/tmp"));
+        let _ = std::fs::remove_file(&validated);
+    }
+
+    #[test]
+    fn test_http_description_names_downloads_dir() {
+        let dir = PathBuf::from("/srv/lunarwing/workspace/downloads");
+        let tool = HttpTool::new().with_save_to_dir(dir.clone());
+        assert!(
+            tool.description().contains(dir.to_str().unwrap()),
+            "the http description must name the real download directory: {}",
+            tool.description()
+        );
+        let schema = tool.parameters_schema();
+        let save_to = schema["properties"]["save_to"]["description"]
+            .as_str()
+            .expect("save_to description");
+        assert!(
+            save_to.contains(dir.to_str().unwrap()),
+            "the save_to schema must name the real download directory: {save_to}"
+        );
+        assert!(
+            save_to.contains("image_analyze"),
+            "the save_to schema must point at the image tools: {save_to}"
+        );
     }
 }
