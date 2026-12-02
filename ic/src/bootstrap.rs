@@ -192,6 +192,17 @@ pub fn lunarwing_workspace_template_dir() -> PathBuf {
     lunarwing_base_dir().join("workspace-template")
 }
 
+/// On-disk workspace area: `<base_dir>/workspace`.
+///
+/// Holds host-provisioned workspace config (`config/`), health reports
+/// (`reports/`), and other files an operator or the daemon places where tools
+/// may see them. It is deliberately a child of the base dir rather than the
+/// base dir itself: the base dir also contains `config.toml`, `.env`, the
+/// database and key material, which tools must never reach (WI#1005).
+pub fn lunarwing_workspace_dir() -> PathBuf {
+    lunarwing_base_dir().join("workspace")
+}
+
 /// Load env vars from `<base_dir>/.env` (in addition to the standard `.env`).
 ///
 /// Call this **after** `dotenvy::dotenv()` so that the standard `./.env`
