@@ -207,9 +207,11 @@ pub fn lunarwing_workspace_dir() -> PathBuf {
 ///
 /// `http`'s `save_to` accepts paths here so a downloaded image can be passed
 /// unchanged to `image_analyze`/`image_edit`, which read only under
-/// `<base_dir>/workspace` (WI#1012). The directory is created on demand by
-/// the first download; it also sits inside the attachment roots the `message`
-/// tool allows, so a downloaded file stays attachable.
+/// `<base_dir>/workspace` (WI#1012). The directory is created on demand,
+/// before the `save_to` path is validated, so a base directory reached
+/// through a symlink still accepts downloads; it also sits inside the
+/// attachment roots the `message` tool allows, so a downloaded file stays
+/// attachable.
 pub fn lunarwing_downloads_dir() -> PathBuf {
     lunarwing_workspace_dir().join("downloads")
 }

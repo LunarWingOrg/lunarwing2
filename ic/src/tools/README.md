@@ -398,7 +398,9 @@ out-of-base negative controls.
 
 Downloaded images reach these tools through `http`'s `save_to` (WI#1012).
 `save_to` accepts absolute paths under `<base_dir>/workspace/downloads`
-(`bootstrap::lunarwing_downloads_dir`, created on demand) as well as under the
+(`bootstrap::lunarwing_downloads_dir`, created on demand before the path is
+validated, so a base directory reached through a symlink still accepts
+downloads) as well as under the
 daemon's temporary directory (`TMPDIR`, `/tmp` when unset). It returns the
 resolved path as `saved_to`; for the download directory that value is already
 inside the image tools' root, so it is passed unchanged as `image_path`. A
