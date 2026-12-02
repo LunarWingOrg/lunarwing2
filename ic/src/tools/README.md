@@ -308,6 +308,21 @@ room turn runs under the owner's `user_id`, so without the gate a
 guest-steered turn reads "another user's job" that is in fact the owner's.
 Direct conversations keep the complete job and routine query surface.
 
+The routine lifecycle tools are private-only for the same reason, on the write
+side (WI#1002, WI#1010). `routine_create`, `routine_list`, `routine_update` and
+`routine_delete` return `false` from `allows_shared_conversation()`.
+`routine_create` also returns `UnlessAutoApproved` from `requires_approval()`
+for **every** invocation, not only `execution.mode == "full_job"`: the mode
+defaults to `lightweight`, which runs tools autonomously on the routine
+owner's `user_id` (`routine_engine.rs` builds the lightweight job context from
+`routine.user_id`), with the autonomous allow-list in place of an approval
+prompt. A room guest omitting `execution` could therefore plant a routine that
+later runs `shell` — which is not on `AUTONOMOUS_TOOL_DENYLIST` — as the owner,
+and choose the delivery target. The shared-conversation gate closes that path
+outright; the delivery-target, webhook-trigger and `context_paths` validation
+legs noted on WI#1010 remain defense-in-depth for direct-conversation turns.
+Direct conversations keep the full routine lifecycle surface.
+
 The gate is a census, not a hand-kept list: `src/tools/gate_census.rs`
 registers the dependency-free tool families plus the job and routine tools,
 classifies every registered tool as gated (private only), approval-gated, or
