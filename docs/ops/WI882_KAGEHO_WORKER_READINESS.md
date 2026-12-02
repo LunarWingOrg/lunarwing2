@@ -104,7 +104,8 @@ on this tree before this change:
    The missing-port warning names the registry slot. Unselected lanes and
    intentionally stopped OpenRC lanes are skipped. Poll window:
    `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `120`, the lanes'
-   `TimeoutStartSec=120` start budget; `0` restores the single probe). Exit 0
+   `TimeoutStartSec=120` start budget; only the remainder of a bridge's budget
+   is polled, and `0` restores the single probe). Exit 0
    means the checked ports answered, not that a job can connect. Onboarding
    also rejects selected lanes whose status reports a missing or dead WSS
    port.

@@ -248,9 +248,11 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
 # The default is the lanes' own start budget, not 0 (WI#994 ask #2): every
 # worker bridge Quadlet carries `TimeoutStartSec=120` and a split launcher
 # waits up to 120s for the task-runner socket before the bridge is exec'd, so
-# a probe that fires immediately after `systemctl start` reports a healthy
-# lane as "not listening" — the same WARN→ERROR-at-+30s/+60s misreading the
-# daemon's boot probe had.
+# a probe that fires immediately after `systemctl start` can report a lane
+# that is still starting as "not listening". The probe cannot distinguish a
+# lane that binds late from one that never binds (the same statement the
+# daemon's boot probe comment makes); it only has to avoid asserting a fault
+# inside the start budget.
 #
 # WI#994 review ASD-1: the window only covers the part of that budget the lane
 # has left. A bridge container that has already been up longer than the budget

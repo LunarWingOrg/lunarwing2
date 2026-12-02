@@ -412,14 +412,17 @@ sudo ic/scripts/lunarwing-mt-admin.sh worker-listeners <tenant> # published mapp
 `status` reports the lane's allocated `pebble_wss` port and whether that
 published loopback port answers. `worker-listeners` prints the published host
 mapping and the container's own listening sockets, and now fails with
-`MISSING: published port <n> has no TCP listener in the container` when the
-bridge is running but never bound it, or
+`MISSING: registry port <n> (published on host loopback) has no TCP listener
+in the container` when the bridge is running but never bound it,
 `UNREACHABLE: published port <n> is bound to container loopback only` when it
-bound the wrong address. Both are read-only; neither starts or restarts
+bound the wrong address, `MISMATCH` when the registry port is not in the
+container's published mappings, and `UNCONFIRMED` when a selected lane has no
+running bridge to inspect at all. All are read-only; none starts or restarts
 anything.
 
-The start-time readiness pass uses the same 120s window (WI#994): a split lane
-that is still waiting for its task-runner socket is no longer reported as
-`not listening`. Set `LUNARWING_MT_WORKER_READY_WAIT_SECS=0` to force the old
-single immediate probe.
+The start-time readiness pass polls the remaining part of each lane's 120s
+start budget (WI#994): a split lane that is still waiting for its
+task-runner socket is not reported as `not listening`, while a bridge that has
+already been up longer than the budget is probed once. Set
+`LUNARWING_MT_WORKER_READY_WAIT_SECS=0` to force the old single immediate probe.
 

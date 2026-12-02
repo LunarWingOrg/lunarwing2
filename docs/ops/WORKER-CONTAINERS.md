@@ -1519,7 +1519,11 @@ Enforced controls (opencode2 lane unless noted):
     polling window is `LUNARWING_MT_WORKER_READY_WAIT_SECS` (default `120`, the
     lanes' own `TimeoutStartSec=120` start budget, so a split lane that is
     still waiting for its task-runner socket is not reported dead while it
-    starts; set `0` for one immediate probe per checked lane). Exit 0 means the
+    starts; set `0` for one immediate probe per checked lane). Only the
+    remaining part of the budget is polled: a bridge that has already been up
+    longer than 120s, or whose start time the runtime cannot report, is probed
+    once instead of holding the lifecycle lock for the full window. A lane with
+    no WSS slot is reported on the first pass. Exit 0 means the
     checked ports answered, not that a job can connect.
 
     `mt-admin worker-failure-log <tenant> <lane> [lines]` prints the lane's
@@ -4172,16 +4176,20 @@ via another endpoint)`. A healthy fleet logs one summary line,
 `INFO External worker liveness probe: all N worker(s) reachable`.
 
 The start-time readiness pass in mt-admin (`check_tenant_worker_readiness`,
-run at start/upgrade and as `worker-readiness`) uses the **same 120-second
-window** (WI#994): it polls until every enabled lane's published loopback port
-accepts and holds a connection, and an explicit
+run at start/upgrade and as `worker-readiness`) polls the **remaining part of
+each lane's 120-second start budget** (WI#994): every enabled lane's published
+loopback port must accept and hold a connection. A bridge that has already
+been up longer than the budget — or whose start time the runtime cannot report
+— is probed once and reported, so a dead lane costs a single dial rather than
+two minutes inside the tenant lifecycle lock. A lane with no registry WSS slot
+is reported on the first pass (waiting cannot allocate one). An explicit
 `LUNARWING_MT_WORKER_READY_WAIT_SECS=0` restores the old single immediate
-probe. A healthy lane answers on the first dial, so the window only costs time
-on a lane that is genuinely slow or dead. To answer "is this the right port
-and does anything inside bind it" from the host, after that window:
+probe, and an explicit value still caps the wait. A healthy lane answers on
+the first dial. To answer "is this the right port and does anything inside
+bind it" from the host, after that window:
 `worker-listeners <tenant>` (published mapping + in-netns binds, with
-`MISSING`/`UNREACHABLE` findings) and `status <tenant>` (per-lane
-`listening` / `dead (...)` verdict).
+`MISSING`/`UNREACHABLE`/`MISMATCH`/`UNCONFIRMED` findings) and `status
+<tenant>` (per-lane `listening` / `dead (...)` verdict).
 
 The probe never sends job content, never logs the bearer token, never fails
 boot, never disables a worker, and never changes dispatch: a dead configured

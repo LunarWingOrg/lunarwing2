@@ -741,8 +741,11 @@ Commands:
                                    host mappings and listening sockets inside
                                    the tenant's running worker containers; fail
                                    on any bind or published mapping outside the
-                                   loopback contract, or on a published WSS port
-                                   that nothing in the container binds (WI#994)
+                                   loopback contract, on a published WSS port
+                                   that nothing in the container binds, on a
+                                   registry port missing from the published
+                                   mappings, or on a selected lane with no
+                                   running bridge to confirm its bind (WI#994)
   worker-egress <name>             WI#424 control 1: report the worker egress
                                    allowlist read host-side (network, container
                                    attachment, live nftables chain); exit 1
