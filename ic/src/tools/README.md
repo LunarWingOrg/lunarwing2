@@ -359,14 +359,23 @@ legs noted on WI#1010 remain defense-in-depth for direct-conversation turns.
 Direct conversations keep the full routine lifecycle surface.
 
 The gate is a census, not a hand-kept list: `src/tools/gate_census.rs`
-registers the dependency-free tool families plus the job and routine tools,
-classifies every registered tool as gated (private only), approval-gated, or
+registers the same tool families the daemon does — builtin, tool_info, dev,
+image, vision, job, memory, knowledge, routine, secrets, extension, skill,
+SSH, builder, sandboxed shell and message — classifies every registered tool
+as gated (private only), approval-gated, or
 ungated, and fails when an ungated tool has no entry in its
 `SHARED_CONVERSATION_ALLOWLIST`. Each entry either justifies why a room may
 use the tool or names the work item that still owns its gate, so a newly
 registered tool cannot inherit the permissive defaults unnoticed. The test
 also carries the negative controls (`memory_read` must classify as gated,
-`shell` as approval-gated) and fails on a stale allowlist entry.
+`shell` as approval-gated), fails on a stale allowlist entry, and pins both
+the family coverage and the registered-tool count so dropping a registration
+entrypoint (the WI#1013 gap) fails instead of silently shrinking the census.
+WI#1013 gated the secrets, extension and skill inspection tools
+(`secret_list`, `tool_list`, `tool_search`, `tool_activate`,
+`extension_info`, `skill_list`, `skill_search`); the WASM and MCP wrappers are
+still outside the census because they are registered at runtime, not through a
+registry entrypoint.
 
 ### Image tools: host-file reads and shared conversations (WI#1002, WI#1005)
 
