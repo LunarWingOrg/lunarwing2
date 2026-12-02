@@ -100,15 +100,31 @@ const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
 /// knowledge, extension, skill, SSH, builder and message families were never
 /// classified and the census only checked a subset of the real registry.
 async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
-    use crate::bridge::ssh::{NullAuditLogger, SSHBridge};
-    use crate::secrets::{InMemorySecretsStore, SecretsCrypto, SecretsStore};
-    use crate::tools::builtin::memory::{FixedWorkspaceResolver, WorkspaceResolver};
-    use crate::tools::mcp::process::McpProcessManager;
-    use crate::tools::mcp::session::McpSessionManager;
-
     let (store, db_guard) = crate::testing::test_db().await;
     let temp = tempfile::tempdir().expect("census temp dir");
     let registry = Arc::new(ToolRegistry::new());
+    let secrets = census_secrets_store();
+
+    register_core_families(&registry, &store);
+    register_daemon_local_families(&registry, Arc::clone(&store), &secrets, temp.path()).await;
+
+    (registry, vec![db_guard, temp])
+}
+
+fn census_secrets_store() -> Arc<dyn crate::secrets::SecretsStore + Send + Sync> {
+    use crate::secrets::{InMemorySecretsStore, SecretsCrypto};
+
+    let key = secrecy::SecretString::from(crate::secrets::keychain::generate_master_key_hex());
+    let crypto = Arc::new(SecretsCrypto::new(key).expect("census crypto"));
+    Arc::new(InMemorySecretsStore::new(crypto))
+}
+
+/// Families the daemon registers unconditionally from `app.rs` and
+/// `agent_loop.rs`: builtin/tool_info/dev/image/vision/job/memory/knowledge/
+/// routine.
+fn register_core_families(registry: &Arc<ToolRegistry>, store: &Arc<dyn crate::db::Database>) {
+    use crate::tools::builtin::memory::{FixedWorkspaceResolver, WorkspaceResolver};
+
     registry.register_builtin_tools();
     registry.register_tool_info();
     registry.register_orchestrator_tools();
@@ -126,19 +142,13 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
         None,
     );
 
-    let key = secrecy::SecretString::from(crate::secrets::keychain::generate_master_key_hex());
-    let crypto = Arc::new(SecretsCrypto::new(key).expect("census crypto"));
-    let secrets: Arc<dyn SecretsStore + Send + Sync> =
-        Arc::new(InMemorySecretsStore::new(crypto));
-    registry.register_secrets_tools(Arc::clone(&secrets));
-
     let context_manager = Arc::new(ContextManager::new(1));
     registry.register_job_tools(
         Arc::clone(&context_manager),
         None,
         None,
         None,
-        Some(Arc::clone(&store)),
+        Some(Arc::clone(store)),
         None,
         None,
         None,
@@ -146,7 +156,7 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
         None,
     );
 
-    let workspace = Arc::new(Workspace::new_with_db("census", Arc::clone(&store)));
+    let workspace = Arc::new(Workspace::new_with_db("census", Arc::clone(store)));
     registry.register_memory_tools(Arc::clone(&workspace));
     let resolver: Arc<dyn WorkspaceResolver> =
         Arc::new(FixedWorkspaceResolver::new(Arc::clone(&workspace)));
@@ -155,20 +165,36 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
     let (notify_tx, _notify_rx) = tokio::sync::mpsc::channel(1);
     let engine = Arc::new(crate::agent::routine_engine::RoutineEngine::new(
         RoutineConfig::default(),
-        Arc::clone(&store),
+        Arc::clone(store),
         Arc::new(crate::testing::StubLlm::new("census")),
         workspace,
         notify_tx,
         None,
         None,
-        Arc::clone(&registry),
+        Arc::clone(registry),
         Arc::new(SafetyLayer::new(&SafetyConfig {
             max_output_length: 1_000,
             injection_check_enabled: false,
         })),
         SandboxReadiness::DisabledByConfig,
     ));
-    registry.register_routine_tools(Arc::clone(&store), engine);
+    registry.register_routine_tools(Arc::clone(store), engine);
+}
+
+/// Families the daemon registers once its secrets store, extension manager,
+/// skill registry, SSH config and channel manager exist: secrets, extension,
+/// skill, SSH, builder, sandboxed shell and message.
+async fn register_daemon_local_families(
+    registry: &Arc<ToolRegistry>,
+    store: Arc<dyn crate::db::Database>,
+    secrets: &Arc<dyn crate::secrets::SecretsStore + Send + Sync>,
+    temp_dir: &std::path::Path,
+) {
+    use crate::bridge::ssh::{NullAuditLogger, SSHBridge};
+    use crate::tools::mcp::process::McpProcessManager;
+    use crate::tools::mcp::session::McpSessionManager;
+
+    registry.register_secrets_tools(Arc::clone(secrets));
 
     // Extension management family (WI#1013). The manager only needs a
     // registry, secrets store, MCP managers and empty directories for
@@ -176,22 +202,22 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
     let manager = Arc::new(crate::extensions::ExtensionManager::new(
         Arc::new(McpSessionManager::new()),
         Arc::new(McpProcessManager::new()),
-        Arc::clone(&secrets),
-        Arc::clone(&registry),
+        Arc::clone(secrets),
+        Arc::clone(registry),
         None,
         None,
-        temp.path().join("wasm-tools"),
-        temp.path().join("wasm-channels"),
+        temp_dir.join("wasm-tools"),
+        temp_dir.join("wasm-channels"),
         None,
         "census".to_string(),
-        Some(Arc::clone(&store)),
+        Some(store),
         Vec::new(),
     ));
     registry.register_extension_tools(manager);
 
     // Skill management family (WI#1013).
     let skill_registry = Arc::new(std::sync::RwLock::new(crate::skills::SkillRegistry::new(
-        temp.path().join("skills"),
+        temp_dir.join("skills"),
     )));
     registry.register_skill_tools(skill_registry, crate::skills::catalog::shared_catalog());
 
@@ -201,14 +227,14 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"census"),
         "census".to_string(),
         std::collections::HashMap::new(),
-        Arc::clone(&secrets),
+        Arc::clone(secrets),
         Arc::new(NullAuditLogger),
     )
     .await
     .expect("census ssh bridge");
     let ssh_bridge = Arc::new(tokio::sync::RwLock::new(ssh_bridge));
     registry.register_ssh_tool(Arc::clone(&ssh_bridge));
-    registry.register_ssh_git_tool(Arc::clone(&ssh_bridge), temp.path().join("ssh-git"));
+    registry.register_ssh_git_tool(Arc::clone(&ssh_bridge), temp_dir.join("ssh-git"));
 
     // Builder tool (WI#1013); also registers the dev tools, so it must run
     // before the sandboxed shell replaces the plain shell.
@@ -231,8 +257,6 @@ async fn census_registry() -> (Arc<ToolRegistry>, Vec<tempfile::TempDir>) {
             None,
         )
         .await;
-
-    (registry, vec![db_guard, temp])
 }
 
 /// The three-way classification of every registered tool.
