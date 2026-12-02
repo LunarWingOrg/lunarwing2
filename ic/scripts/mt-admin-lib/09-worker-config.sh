@@ -316,6 +316,10 @@ check_tenant_worker_readiness() {  # <tenant>
     remaining=$wait_secs
     if age="$(_worker_lane_start_age_secs "$name" "lunarwing-${lane}-${name}")"; then
       remaining=$((wait_secs - age))
+    else
+      # WI#994 review ASD-1: an unreadable start time cannot prove the lane is
+      # still inside its budget, so it gets one probe, never the full window.
+      remaining=0
     fi
     (( remaining > 0 )) || remaining=0
     lane_deadline["$lane"]=$((SECONDS + remaining))
