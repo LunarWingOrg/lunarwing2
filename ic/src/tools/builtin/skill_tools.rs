@@ -30,6 +30,11 @@ impl Tool for SkillListTool {
         "skill_list"
     }
 
+    /// WI#1013: the installed-skill inventory is owner-scope.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List registry-loaded skills with their trust level, source, and activation keywords. Engine V2 extracted skills are stored and selected separately as MemoryDocs."
     }
@@ -129,6 +134,12 @@ impl SkillSearchTool {
 impl Tool for SkillSearchTool {
     fn name(&self) -> &str {
         "skill_search"
+    }
+
+    /// WI#1013: catalog search runs on the owner's behalf and reveals what
+    /// the owner has installed; shared conversations get no reach.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {

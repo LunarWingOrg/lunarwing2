@@ -37,6 +37,12 @@ impl Tool for SecretListTool {
         "secret_list"
     }
 
+    /// WI#1013: the inventory of stored credential names is owner-scope
+    /// reconnaissance and must never be readable from a shared conversation.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List all stored secrets by name. Never returns values — only names and \
          optional provider metadata. Use this to check what credentials are available \

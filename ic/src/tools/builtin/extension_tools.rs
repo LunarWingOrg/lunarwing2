@@ -191,6 +191,12 @@ impl Tool for ToolSearchTool {
         "tool_search"
     }
 
+    /// WI#1013: marketplace search runs on the owner's behalf and reveals
+    /// the owner's extension interests; shared conversations get no reach.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "Search for available extensions to add new capabilities. Extensions include \
          channels (XMPP — for messaging), tools, and MCP servers. \
@@ -610,6 +616,12 @@ impl ToolActivateTool {
 impl Tool for ToolActivateTool {
     fn name(&self) -> &str {
         "tool_activate"
+    }
+
+    /// WI#1013: activation starts a host MCP process with no approval prompt.
+    /// A room turn must never reach host-process control.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
@@ -1344,6 +1356,11 @@ impl Tool for ToolListTool {
         "tool_list"
     }
 
+    /// WI#1013: the installed-extension inventory is owner-scope.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List extensions with their authentication and activation status. \
          Set include_available:true to also show registry entries not yet installed. \
@@ -1642,6 +1659,11 @@ impl ExtensionInfoTool {
 impl Tool for ExtensionInfoTool {
     fn name(&self) -> &str {
         "extension_info"
+    }
+
+    /// WI#1013: per-extension metadata (version, auth state) is owner-scope.
+    fn allows_shared_conversation(&self) -> bool {
+        false
     }
 
     fn description(&self) -> &str {
