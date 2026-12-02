@@ -70,12 +70,15 @@ RUN git -C /build/pebble apply --check /tmp/wi477-request-events.patch && \
 # 2026-11-11 (WI#610): rustix 1.1.4 -> 1.1.6 (RUSTSEC-2026-0486, unsound
 # xattr functions with a zero-length buffer; affected >= 1.0.0, < 1.1.6),
 # which also re-points fd-lock's rustix edge.
+# 2026-12-02: pin-project-lite 0.2.17 -> 0.2.19 (0.2.16-0.2.18 yanked on
+# crates.io; 0.2.19 fixes macro parsing that broke the drop guarantee).
+# Only its version/checksum lines change.
 # The build fails if the checked-out lock or the pinned digest drift from the
 # reviewed inputs, keeping the locked/reproducible-build guarantee.
 COPY pebble4lunarwing/upstream/Cargo.lock /tmp/pebble-upstream-Cargo.lock
 COPY pebble4lunarwing/scripts/verify_upstream_lock.py /tmp/verify-pebble-lock.py
 # Canonical reviewed pin also covers mt-admin, Compose and plain docker builds.
-ARG PEBBLE_LOCK_SHA256=064d47e44c84b29f5ceb4bc8085951c128a7908beab0047589d488dfab8e269d
+ARG PEBBLE_LOCK_SHA256=9187a51e8c2f9b90c3eeeb29c9e605f63a035eddd5d1a887c6ac5df855714578
 RUN python3 /tmp/verify-pebble-lock.py pebble/Cargo.lock \
     /tmp/pebble-upstream-Cargo.lock "${PEBBLE_LOCK_SHA256}"
 RUN cp /tmp/pebble-upstream-Cargo.lock pebble/Cargo.lock && \
