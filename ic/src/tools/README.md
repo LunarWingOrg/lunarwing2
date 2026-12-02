@@ -318,6 +318,34 @@ registered tool cannot inherit the permissive defaults unnoticed. The test
 also carries the negative controls (`memory_read` must classify as gated,
 `shell` as approval-gated) and fails on a stale allowlist entry.
 
+### Image tools: host-file reads and shared conversations (WI#1002, WI#1005)
+
+`image_edit` and `image_analyze` (and, for consistency, every later file-read
+tool that sends bytes off-host) return `false` from
+`allows_shared_conversation()`. Both take a model-supplied path, read the
+file, and send the bytes to the LLM provider; in a room that is an
+exfiltration channel from any participant to the owner's filesystem, and the
+provider's response (including error text) comes back to the room.
+
+The gate is not the whole fix. Both tools are registered with
+`Some(lunarwing_workspace_dir())` (`<base_dir>/workspace`) as their
+`base_dir` (`app.rs`), and their reads go through
+`path_utils::read_file_within_base`, which:
+
+- refuses every path when `base_dir` is `None` — a tool built without a root
+  fails closed instead of reading the host;
+- rejects absolute paths outside the base, relative escapes, symlinks out of
+  the base, null bytes and encoded traversal via `validate_path`;
+- requires a regular file (no directories or devices) and enforces
+  `MAX_IMAGE_SOURCE_BYTES` (20 MiB) on the opened handle, so a swap between
+  the stat and the read cannot exceed the cap.
+
+`<base_dir>/workspace` is deliberately narrower than the base dir itself:
+`config.toml`, `.env`, the database and key material live beside it, not in
+it. The path tests for the tools live in `image_edit.rs`, `image_analyze.rs`
+and `path_utils.rs`, including the `base_dir = None` case with null-byte and
+out-of-base negative controls.
+
 ### MCP servers that act on the user's desktop
 
 `lunarwing mcp add` takes two operator safety flags (persisted in
