@@ -2,6 +2,8 @@
 
 ## Codename: Metsuke (目付) — "Inspector."
 
+### This is a draft. It needs many more further changes.
+
 **Release Date:** 2026-12-XX (Edit prior to release tag)
 
 ## Highlights
