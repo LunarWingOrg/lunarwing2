@@ -401,10 +401,15 @@ counts every note it cannot take.
   file, a FIFO or a symlink (unlinking never follows the final component) —
   and refuses only a directory at the path or a socket owned by another uid,
   naming the path and uid. The split-task entrypoint clears the same path
-  before `exec`. A lane that still fails to start names both logs and the
+  before `exec`. The readiness window is capped at each lane's remaining start
+  budget, and a lane that still fails to start names both logs and the
   command that reads them:
   `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
-  port-binding failure itself is tracked in WI#994 and is not claimed fixed.
+  lane recovered on the first build carrying the fix after a nine-build
+  `os error 111` streak, though it bound later than the boot probe's window
+  and the periodic re-probe is what recorded the recovery; the boot probe
+  still logs an ERROR before the lane listens, so the slow-bind shape is not
+  claimed root-caused.
 - **The inttest pre-smoke image re-distribute stops inheriting the wrong home
   (WI#999).** The `sudo -u` load path picked up the invoking user's working
   directory, so the guard's manual image load failed on four runs across three
