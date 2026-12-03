@@ -399,14 +399,29 @@ Hyprland wiki's permissions page for the syntax of your version.
 - **Approvals.** Register with `--interactive-only` and `--require-approval`
   for the input tools you want confirmed every time, and add
   `--allow-always-approval` for the ones where you want the persistent
-  **Always** option (`desktop_key` and `desktop_type_text` in the examples).
-  Always is stored per user as `tool_permissions.<server>_<tool>` (for
-  `computer_desktop_key`, `tool_permissions.computer_desktop_key`) and
-  survives new sessions and daemon restarts; delete that setting to revoke
-  it. Pointer
+  **Always** option (`desktop_key`, `desktop_type_text` and `desktop_click` in
+  the examples; `desktop_drag`/`desktop_scroll` stay one-time by default —
+  see the registration notes for why). Always is stored per user as
+  `tool_permissions.<server>_<tool>` (for `computer_desktop_click`,
+  `tool_permissions.computer_desktop_click`) and survives new sessions and
+  daemon restarts; delete that setting to revoke it. Pointer
   tools may be opted in the same way, but each raw tool name is its own
   grant. On wlroots compositors there is no compositor-side consent dialog,
   so LunarWing's approval is the gate.
+- **A click grant is wider than a keyboard grant.** Once `desktop_click` has
+  Always, no prompt stands between the model and a click **anywhere on your
+  desktop**, and clicks reach destructive UI: a dialog's default button, a
+  window close box, a web app's send or delete. Keystrokes at least land in
+  whatever holds focus and can be cancelled mid-word; a stray click commits.
+  The grant is still fenced: it is explicit (you press Always once), per user,
+  per tool (`desktop_key` Always does not widen `desktop_click`), and revoked
+  by deleting the row or setting `tool_permissions.computer_desktop_click` to
+  `ask_each_time`. `--interactive-only` still keeps every pinned tool out of
+  routines, jobs, missions and shared conversations, so a grant only applies
+  in a private turn you are watching, and global auto-approve still cannot
+  bypass the pin — the explicit grant is required either way. Grant click
+  Always for a supervised session and revoke the row when the session ends;
+  leave the keyboard grants if typing is the main work.
 - **No listener, no upload.** The connector speaks MCP on stdin/stdout only,
   connects to the local compositor socket and session bus, runs `grim` with an
   argument list (no shell) and reads its image from a pipe. Screenshots and
