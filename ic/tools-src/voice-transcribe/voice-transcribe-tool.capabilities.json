@@ -3,7 +3,7 @@
   "wit_version": "0.3.0",
   "description": "Transcribe audio with a loopback LunarVoice sidecar. Host injects the tenant URL and a scoped bearer credential.",
   "capabilities": {
-    "shared_conversation": false,
+    "shared_conversation": true,
     "http": {
       "allowlist": [
         {

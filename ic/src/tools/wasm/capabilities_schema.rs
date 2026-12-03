@@ -164,14 +164,19 @@ impl CapabilitiesFile {
     fn reject_unknown_keys(value: &serde_json::Value) -> Result<(), serde_json::Error> {
         use serde::de::Error as _;
 
-        // Legacy manifest metadata is accepted on channel-style files and
-        // ignored by the runtime; capability grants themselves are strict.
+        // Legacy manifest metadata and channel-entry fields are accepted on
+        // channel-style files and ignored by the tool runtime; capability
+        // grants themselves are strict.
         const MANIFEST_METADATA_KEYS: &[&str] = &[
             "name",
             "display_name",
             "tools",
             "license",
             "license_notice",
+            // Channel entry fields (ChannelCapabilitiesFile parses these
+            // itself; this keeps the documented cross-parse working).
+            "type",
+            "config",
         ];
 
         let mut object = value.as_object().ok_or_else(|| {
@@ -199,7 +204,9 @@ impl CapabilitiesFile {
                 serde_json::Error::custom("\"capabilities\" must be a JSON object")
             })?;
             for key in nested.keys() {
-                if !CAPABILITY_KEYS.contains(&key.as_str()) {
+                // `channel` is the channel-specific grant block; channels are
+                // registered through their own wrapper, never this one.
+                if !CAPABILITY_KEYS.contains(&key.as_str()) && key != "channel" {
                     return Err(serde_json::Error::custom(format!(
                         "unknown capabilities key '{key}' inside \"capabilities\"; \
                          expected one of {CAPABILITY_KEYS:?}"
@@ -2035,7 +2042,8 @@ mod tests {
     }
 
     /// WI#1024: legacy manifest metadata (name/display_name/tools/license)
-    /// stays accepted so the shipped bundled sidecars keep loading.
+    /// stays accepted so the shipped bundled sidecars keep loading, and a
+    /// channel-style file still cross-parses as documented.
     #[test]
     fn test_legacy_manifest_metadata_still_parses() {
         let caps = CapabilitiesFile::from_json(
@@ -2052,5 +2060,19 @@ mod tests {
         .unwrap();
         assert_eq!(caps.description.as_deref(), Some("send pushes"));
         assert!(caps.http.is_some());
+
+        let channel_style = CapabilitiesFile::from_json(
+            r#"{
+                "type": "channel",
+                "name": "weechat",
+                "config": {},
+                "capabilities": {
+                    "http": {},
+                    "channel": { "allowed_paths": ["/webhook/weechat"] }
+                }
+            }"#,
+        )
+        .expect("channel-style capabilities still cross-parse");
+        assert!(channel_style.http.is_some());
     }
 }
