@@ -6,7 +6,7 @@
 * catch up on web gateway features
 * catch up on web provisioning tool features and ensure it still works fine
 * start dev of tensormoon up again
-* MCafe 4SIGM ORDA
 * CUA Standard
 * CU WASM tool
 * catch up on mobile/desktop development
+* create list of components to perform security audit on
