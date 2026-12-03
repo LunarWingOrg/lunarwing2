@@ -10,11 +10,20 @@
 
 Shinobi endured, Kuran built the connections and the clan house, and a clan house in good order appoints its own inspector.
 
-**Metsuke is that inspector: the eyes stationed within, whose duty is to see and to report.** This release is shaped by that responsibility. Rooms learn to keep the owner's private context out of a shared conversation, seven tool families are brought under the room gate, and a census of the daemon's own registry now fails when a family is left ungated. MCP servers become private-only in rooms until an operator opts one in. The desktop connector gains an approval envelope a person can hold and revoke, and the whole feature is exercised end to end by a human supervisor.
+**Metsuke is that inspector: the eyes stationed within, whose duty is to see and to report.**
+This release is shaped by that responsibility.
+Rooms learn to keep the owner's private context out of a shared
+conversation, seven tool families are brought under the room gate, and a census of the
+daemon's own registry now fails when a family is left ungated. MCP servers become
+private-only in rooms until an operator opts one in. The desktop connector gains an
+approval envelope a person can hold and revoke, and the whole feature is exercised
+end to end by a human supervisor.
 
-Beyond this watch, the vendor tree enables offline builds, the worker lanes move to reviewed pins with their exposure controls re-read against the pinned source, and a knowledge import counts every note it cannot take.
+Beyond this watch, the vendor tree enables offline builds, the worker lanes
+move to reviewed pins with their exposure controls re-read against the pinned
+source, and a knowledge import counts every note it cannot take.
 
-**Release Date:** 2026-12-04
+**Release Date:** 2026-12-03
 
 ## Highlights
 
@@ -104,7 +113,7 @@ Beyond this watch, the vendor tree enables offline builds, the worker lanes move
   the gateway only ever installed the owner token. `GATEWAY_USER_ID` is no
   longer read and can be deleted; `MEMORY_LAYERS` and `WORKSPACE_READ_SCOPES`
   are still parsed and still gate workspace behaviour, so a tenant that sets
-  them keeps them.
+  them keeps them
 
 ## Room and group conversations
 
