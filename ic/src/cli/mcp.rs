@@ -269,7 +269,9 @@ pub struct McpUpdateArgs {
     /// Replace the raw MCP tool names that may offer a persistent "Always"
     /// approval option while pinned by --require-approval (can be repeated;
     /// has no effect without the matching pin). Pass the flag with no values
-    /// to clear the list; omission keeps the stored opt-ins.
+    /// to clear the list; omission keeps the stored opt-ins. An existing
+    /// always_allow grant is honoured: clear tool_permissions.<server>_<tool>
+    /// to force a fresh approval.
     #[arg(long = "allow-always-approval", value_name = "TOOL", num_args = 0..)]
     pub allow_always_approval: Option<Vec<String>>,
 
