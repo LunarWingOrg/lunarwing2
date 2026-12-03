@@ -288,6 +288,23 @@ fn channel_auth_instructions(secret: &crate::channels::wasm::SecretSetupSchema) 
     secret.prompt.clone()
 }
 
+/// Explicit approval-policy changes for
+/// [`ExtensionManager::update_mcp_with_approval`].
+///
+/// Every field is optional so a caller that carries no approval fields (the
+/// web gateway and the conversational update tool) keeps the stored policy,
+/// while the CLI can replace a list — including replacing it with an empty
+/// one.
+#[derive(Debug, Clone, Default)]
+pub struct McpApprovalPolicyUpdate {
+    /// Replacement for `always_require_approval`; `None` keeps the stored pins.
+    pub always_require_approval: Option<Vec<String>>,
+    /// Replacement for `allow_always_approval`; `None` keeps the stored opt-ins.
+    pub allow_always_approval: Option<Vec<String>>,
+    /// Replacement for `interactive_only`; `None` keeps the stored setting.
+    pub interactive_only: Option<bool>,
+}
+
 /// Central manager for extension lifecycle operations.
 pub struct ExtensionManager {
     registry: ExtensionRegistry,
@@ -3072,10 +3089,35 @@ impl ExtensionManager {
     /// Preserves enabled state, description, approval policy, and package provenance.
     /// Host credentials and sandbox policy remain host-only. Active host runtimes
     /// restart only for host-to-host updates.
+    ///
+    /// Approval policy is preserved; callers that can change it use
+    /// [`Self::update_mcp_with_approval`].
     pub async fn update_mcp(
         &self,
         name: &str,
+        new_config: McpServerConfig,
+        user_id: &str,
+    ) -> Result<String, ExtensionError> {
+        self.update_mcp_with_approval(
+            name,
+            new_config,
+            McpApprovalPolicyUpdate::default(),
+            user_id,
+        )
+        .await
+    }
+
+    /// Update an installed MCP server's configuration in-place, replacing the
+    /// approval policy fields the caller names in `policy`.
+    ///
+    /// Fields left `None` keep the stored value, so existing callers that do
+    /// not carry approval policy cannot silently re-enable autonomous use of
+    /// the server's tools.
+    pub async fn update_mcp_with_approval(
+        &self,
+        name: &str,
         mut new_config: McpServerConfig,
+        policy: McpApprovalPolicyUpdate,
         user_id: &str,
     ) -> Result<String, ExtensionError> {
         Self::validate_existing_extension_name(name)?;
@@ -3103,11 +3145,16 @@ impl ExtensionManager {
         if new_config.description.is_none() {
             new_config.description = existing.description.clone();
         }
-        new_config.always_require_approval = existing.always_require_approval.clone();
-        new_config.allow_always_approval = existing.allow_always_approval.clone();
-        // Operator safety setting: an update must not silently re-enable
-        // autonomous use of the server's tools.
-        new_config.interactive_only = existing.interactive_only;
+        new_config.always_require_approval = policy
+            .always_require_approval
+            .unwrap_or_else(|| existing.always_require_approval.clone());
+        new_config.allow_always_approval = policy
+            .allow_always_approval
+            .unwrap_or_else(|| existing.allow_always_approval.clone());
+        // Operator safety setting: unless the caller explicitly changes it, an
+        // update must not silently re-enable autonomous use of the server's
+        // tools.
+        new_config.interactive_only = policy.interactive_only.unwrap_or(existing.interactive_only);
         if new_config.provenance.is_none() {
             new_config.provenance = existing.provenance.clone();
         }
@@ -6544,10 +6591,10 @@ mod tests {
     use crate::context::JobContext;
     use crate::extensions::ExtensionManager;
     use crate::extensions::manager::{
-        ActiveMcpServer, FallbackDecision, MAX_EXTENSION_NAME_BYTES, McpRecoveryCandidate,
-        McpRecoveryClaim, McpRuntimeHealth, build_wasm_channel_runtime_config_updates,
-        combine_install_errors, fallback_decision, infer_kind_from_url, join_or_abort_tasks,
-        normalize_hosted_callback_url,
+        ActiveMcpServer, FallbackDecision, MAX_EXTENSION_NAME_BYTES, McpApprovalPolicyUpdate,
+        McpRecoveryCandidate, McpRecoveryClaim, McpRuntimeHealth,
+        build_wasm_channel_runtime_config_updates, combine_install_errors, fallback_decision,
+        infer_kind_from_url, join_or_abort_tasks, normalize_hosted_callback_url,
     };
     use crate::extensions::{
         ExtensionError, ExtensionKind, ExtensionSource, InstallResult, InstalledExtension,
@@ -7784,6 +7831,88 @@ done
             } if command == "new-command"
                 && env_secrets.get("NEW_TOKEN").map(String::as_str) == Some("new_token")
         ));
+    }
+
+    #[tokio::test]
+    async fn update_mcp_with_approval_replaces_and_clears_policy() {
+        use crate::tools::mcp::config::McpServerConfig;
+
+        let (store, dir) = make_test_store().await;
+        let manager = make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(Arc::clone(&store)),
+        );
+        let original = McpServerConfig::new_stdio_with_secrets(
+            "secure-server",
+            "connector",
+            vec![],
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )
+        .with_always_require_approval(["desktop_key"])
+        .with_allow_always_approval(["desktop_key"])
+        .with_interactive_only(true);
+        manager
+            .install_mcp_config(original, "test")
+            .await
+            .expect("install MCP config");
+
+        let replacement = McpServerConfig::new_stdio_with_secrets(
+            "secure-server",
+            "connector",
+            vec![],
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
+        manager
+            .update_mcp_with_approval(
+                "secure-server",
+                replacement,
+                McpApprovalPolicyUpdate {
+                    always_require_approval: Some(vec!["desktop_click".to_string()]),
+                    allow_always_approval: Some(vec![]),
+                    interactive_only: Some(false),
+                },
+                "test",
+            )
+            .await
+            .expect("update with approval policy");
+
+        let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store.as_ref(), "test")
+            .await
+            .expect("load MCP config");
+        let updated = stored.get("secure-server").expect("updated server");
+        assert_eq!(
+            updated.always_require_approval,
+            vec!["desktop_click".to_string()]
+        );
+        assert!(updated.allow_always_approval.is_empty());
+        assert!(!updated.interactive_only);
+
+        let unsaved = McpServerConfig::new_stdio_with_secrets(
+            "secure-server",
+            "connector",
+            vec![],
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
+        let rejected = manager
+            .update_mcp_with_approval(
+                "secure-server",
+                unsaved,
+                McpApprovalPolicyUpdate {
+                    always_require_approval: Some(vec![String::new()]),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await;
+        assert!(
+            matches!(rejected, Err(ExtensionError::Config(_))),
+            "an empty replacement pin must surface a config error, got {rejected:?}"
+        );
     }
 
     #[tokio::test]
