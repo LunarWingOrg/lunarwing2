@@ -171,6 +171,10 @@ impl CapabilitiesFile {
             "name",
             "display_name",
             "tools",
+            // Pre-schema manifests carried the parameter block inline; the
+            // WASM export superseded it and it grants nothing (issue test:
+            // `test_parameters_field_silently_ignored`).
+            "parameters",
             "license",
             "license_notice",
             // Channel entry fields (ChannelCapabilitiesFile parses these
