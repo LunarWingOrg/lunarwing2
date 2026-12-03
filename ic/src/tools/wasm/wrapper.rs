@@ -5802,8 +5802,65 @@ mod tests {
         }
     }
 
-    fn mock_gotify_capabilities(sidecar: &str, base_url: &str) -> Capabilities {
-        use crate::tools::wasm::{CapabilitiesFile, EndpointPattern};
+    /// WI#1024: the shipped sidecars must declare their room use explicitly.
+    /// Egress sinks stay private-only; the tools that touch no owner state
+    /// opt in. This pins the declarations against an accidental flip.
+    #[test]
+    fn shipped_capability_files_declare_room_use_explicitly() {
+        use crate::tools::wasm::CapabilitiesFile;
+
+        for (path, json, expected) in [
+            (
+                "tools-src/gotify",
+                include_str!("../../../tools-src/gotify/gotify.capabilities.json"),
+                false,
+            ),
+            (
+                "tools-src/multica-bridge",
+                include_str!("../../../tools-src/multica-bridge/multica-bridge.capabilities.json"),
+                false,
+            ),
+            (
+                "tools-src/vision-analyze",
+                include_str!(
+                    "../../../tools-src/vision-analyze/vision-analyze-tool.capabilities.json"
+                ),
+                false,
+            ),
+            (
+                "tools-src/web-search",
+                include_str!("../../../tools-src/web-search/web-search-tool.capabilities.json"),
+                true,
+            ),
+            (
+                "tools-src/llm-context",
+                include_str!("../../../tools-src/llm-context/llm-context-tool.capabilities.json"),
+                true,
+            ),
+            (
+                "tools-src/voice-transcribe",
+                include_str!(
+                    "../../../tools-src/voice-transcribe/voice-transcribe-tool.capabilities.json"
+                ),
+                true,
+            ),
+            (
+                "tools-src/cavepony",
+                include_str!("../../../tools-src/cavepony/cavepony-tool.capabilities.json"),
+                true,
+            ),
+        ] {
+            let caps = CapabilitiesFile::from_json(json)
+                .unwrap_or_else(|error| panic!("{path} capability file must parse: {error}"));
+            assert_eq!(
+                caps.to_capabilities().shared_conversation,
+                expected,
+                "{path} declares the wrong room policy"
+            );
+        }
+    }
+
+    fn mock_gotify_capabilities(sidecar: &str, base_url: &str) -> Capabilities {        use crate::tools::wasm::{CapabilitiesFile, EndpointPattern};
 
         let mut caps = CapabilitiesFile::from_json(sidecar)
             .expect("parse Gotify capabilities")
