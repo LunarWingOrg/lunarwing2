@@ -337,6 +337,7 @@ mod tests {
             ApprovalRequirement::Never
         );
 
+        let schema = tool.parameters_schema();
         assert!(
             schema["properties"]["prompt"].is_object(),
             "prompt parameter must be advertised"
