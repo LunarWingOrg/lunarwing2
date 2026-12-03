@@ -473,6 +473,15 @@ fn print_capabilities_summary(caps: &CapabilitiesFile) {
         }
     }
 
+    parts.push(
+        if caps.to_capabilities().shared_conversation {
+            "rooms: allowed"
+        } else {
+            "rooms: private-only"
+        }
+        .to_string(),
+    );
+
     if !parts.is_empty() {
         println!("    Perms: {}", parts.join(", "));
     }
@@ -480,6 +489,15 @@ fn print_capabilities_summary(caps: &CapabilitiesFile) {
 
 /// Print detailed capabilities.
 fn print_capabilities_detail(caps: &CapabilitiesFile) {
+    println!(
+        "  Shared conversations: {}",
+        if caps.to_capabilities().shared_conversation {
+            "allowed (group chats and rooms)"
+        } else {
+            "private-only (scripts, rooms and group chats refused)"
+        }
+    );
+
     if let Some(ref http) = caps.http {
         println!("  HTTP:");
         for endpoint in &http.allowlist {
