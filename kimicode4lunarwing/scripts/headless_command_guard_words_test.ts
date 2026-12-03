@@ -383,6 +383,10 @@ test("a long command of repeated words is decided without rescanning", () => {
   // own reason, not the deadline) instead of being read as literal text
   // (run-530 ALP-1).
   assertBlocked("{a,b}".repeat(2000).slice(0, 16_384), "brace expansion this large")
+  // WI#1018: this 16 KB brace word is the most expensive row in the slice
+  // (about 0.55 s of analysis idle, 2.8 s pinned to one core beside four busy
+  // loops). It decides well inside ANALYSIS_TIMEOUT_MS = 5_000; at the old
+  // 2 s budget a loaded runner denied it instead.
   assertAllowed("echo " + "{".repeat(8_000) + "}".repeat(8_000))
   assertBlocked("echo " + "{x,".repeat(4_000) + "y" + "}".repeat(4_000), "brace expansion this large")
   // WI#890 reads the interpreter name as the last part of a path of any
@@ -397,9 +401,11 @@ test("a lowered analysis deadline refuses instead of being killed", () => {
   // deadline, not by the test's spawn timeout. A copy with a 1 ms budget must
   // deny the 16 KB brace command with its time-budget reason; being killed by
   // `spawnSync` would show up as status null with empty stderr, which is the
-  // failure mode this item removed from the suite.
+  // failure mode this item removed from the suite. WI#1018 raised the real
+  // budget to 5 s; this case lowers whatever value the constant carries, so
+  // the deny-on-timeout path stays covered independently of it.
   const source = readFileSync(guardPath, "utf8")
-  const lowered = source.replace("const ANALYSIS_TIMEOUT_MS = 2_000;", "const ANALYSIS_TIMEOUT_MS = 1;")
+  const lowered = source.replace(/const ANALYSIS_TIMEOUT_MS = [\d_]+;/, "const ANALYSIS_TIMEOUT_MS = 1;")
   assert.notEqual(lowered, source, "the analysis deadline constant is still where the test expects it")
   const root = mkdtempSync(join(tmpdir(), "kimi-slow-analysis-"))
   try {
