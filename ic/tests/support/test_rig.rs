@@ -103,16 +103,12 @@ impl TestRig {
         self.channel.wait_for_responses(n, timeout).await
     }
 
-    /// Wait until `matches` accepts the captured status events, or `timeout` elapses.
-    pub async fn wait_for_status_matching<F>(
-        &self,
-        timeout: Duration,
-        matches: F,
-    ) -> Vec<StatusUpdate>
+    /// Wait until `ready` accepts the captured deliveries, or `timeout` elapses.
+    pub async fn wait_for_delivery<F>(&self, timeout: Duration, ready: F) -> bool
     where
-        F: FnMut(&[StatusUpdate]) -> bool,
+        F: FnMut(&[OutgoingResponse], &[StatusUpdate]) -> bool,
     {
-        self.channel.wait_for_status_matching(timeout, matches).await
+        self.channel.wait_for_delivery(timeout, ready).await
     }
 
     /// Return a snapshot of all captured responses.

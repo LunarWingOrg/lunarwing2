@@ -163,60 +163,47 @@ impl TestChannel {
     /// or the timeout expires. Wakes on delivery, so the wait itself does not
     /// add polling load to a busy runner.
     pub async fn wait_for_responses(&self, n: usize, timeout: Duration) -> Vec<OutgoingResponse> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.delivery_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let guard = self.responses.lock().await;
-                if guard.len() >= n {
-                    return guard.clone();
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return self.responses.lock().await.clone();
-            }
-            tokio::select! {
-                () = notified => {}
-                () = tokio::time::sleep_until(deadline) => {
-                    return self.responses.lock().await.clone();
-                }
-            }
-        }
+        self.wait_for_delivery(timeout, |responses, _| responses.len() >= n)
+            .await;
+        self.responses.lock().await.clone()
     }
 
-    /// Wait until `matches` accepts the captured status events, or `timeout` elapses.
+    /// Wait until `ready` accepts the captured deliveries, or `timeout` elapses.
     ///
-    /// Returns the status events captured when the condition was met or the
-    /// deadline passed. Wakes on delivery, so a loaded runner is not polled.
-    pub async fn wait_for_status_matching<F>(
-        &self,
-        timeout: Duration,
-        mut matches: F,
-    ) -> Vec<StatusUpdate>
+    /// Wakes on every response and status delivery instead of polling, so a
+    /// loaded runner is not polled by the test itself. Returns whether `ready`
+    /// was satisfied before the deadline.
+    pub async fn wait_for_delivery<F>(&self, timeout: Duration, mut ready: F) -> bool
     where
-        F: FnMut(&[StatusUpdate]) -> bool,
+        F: FnMut(&[OutgoingResponse], &[StatusUpdate]) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
         loop {
+            // Register before checking, so a delivery that lands between the
+            // check and the select still wakes this waiter.
             let notified = self.delivery_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let guard = self.status_events.lock().await;
-                if matches(&guard) {
-                    return guard.clone();
+                let responses = self.responses.lock().await;
+                let statuses = self.status_events.lock().await;
+                if ready(&responses, &statuses) {
+                    if started.elapsed() > Duration::from_secs(2) {
+                        eprintln!(
+                            "[wi1016-latency] delivery ready after {:?}",
+                            started.elapsed()
+                        );
+                    }
+                    return true;
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return self.captured_status_events();
+                return false;
             }
             tokio::select! {
                 () = notified => {}
-                () = tokio::time::sleep_until(deadline) => {
-                    return self.captured_status_events();
-                }
+                () = tokio::time::sleep_until(deadline) => return false,
             }
         }
     }
