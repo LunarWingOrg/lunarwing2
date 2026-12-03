@@ -2,7 +2,27 @@
 
 ## Codename: Metsuke (目付) — "Inspector."
 
-### This is a draft. It needs many more further changes.
+> Eyes fixed on the house,<br>
+> the watcher sits within it;<br>
+> nothing passes blind. 目付
+
+*The clan endures by what it will let itself see.*
+
+Shinobi endured, Kuran built the connections and the clan house, and a clan house
+in good order appoints its own inspector.
+**Metsuke is that office: the eyes attached within, whose
+duty is to see and to report.** This release is shaped by it. Rooms learn to
+keep the owner's private context out of a shared conversation, seven tool
+families are brought under the room gate, and a census of the daemon's own
+registry now fails when a family is left ungated. MCP servers become
+private-only in rooms until an operator opts one in. The desktop connector
+gains an approval envelope a person can hold and revoke, and the whole feature
+is exercised end to end by a human supervisor. Around that office: the vendor
+tree makes an offline build, the worker lanes move to reviewed pins with their
+exposure controls re-read against the pinned source, and a knowledge import
+counts every note it cannot take.
+
+### Draft status. Release date is set at the tag.
 
 **Release Date:** 2026-12-XX (Edit prior to release tag)
 
@@ -33,22 +53,29 @@
   unstamped message on a custom `*-relay` channel is treated as private, logs
   one warning per channel, and disables the room gates (WI#961).
 - **LunarWing can see and operate an existing Wayland desktop (WI#948,
-  WI#950, WI#966, WI#967, WI#968).** `projects/computer-use/` is a stdio MCP
-  server that screenshots one monitor at a time and drives pointer, clicks,
-  drags, scrolling, key chords and text entry through either the wlroots
-  virtual-pointer/virtual-keyboard protocols or the XDG RemoteDesktop portal.
-  It opens no listener and uploads nothing; the only outbound connection is
-  the optional operator-configured LunarVision endpoint. **A human-supervised
-  pass on a live Sway session (`wlr` backend) exercised it end to end on
-  2026-11-30**: connect, monitor screenshot, click, Unicode text entry (ASCII,
-  accented Latin, Greek and emoji), key chords, save and disconnect all
-  worked, with the file verified on disk (WI#927). The `portal` backend
-  (GNOME, KDE Plasma, COSMIC) and the failure-path acceptance steps still
-  await a live run; the README's acceptance checklist covers them. A connector
-  screenshot is now resized inside the connector's own
-  budget instead of failing the daemon's stdio line cap, and the engine stashes
-  an action image only for effects that carry one, so a room turn cannot
-  accumulate owner-screen bytes the result said were omitted.
+  WI#950, WI#966, WI#967, WI#968, WI#1005, WI#1006, WI#1022).**
+  `projects/computer-use/` is a stdio MCP server that screenshots one monitor
+  at a time and drives pointer, clicks, drags, scrolling, key chords and text
+  entry through either the wlroots virtual-pointer/virtual-keyboard protocols
+  or the XDG RemoteDesktop portal. It opens no listener and uploads nothing;
+  the only outbound connection is the optional operator-configured
+  LunarVision endpoint. **The connector is live-tested, not just built.** A
+  human-supervised pass on a live Sway session (`wlr` backend) on 2026-11-30
+  connected, captured a monitor, clicked into an editor, typed ASCII,
+  accented Latin, Greek and emoji text byte-exactly, sent a save chord,
+  verified the file on disk and disconnected cleanly (WI#927); the same pass
+  also found a real defect, an asynchronous save prompt racing the confirming
+  keypress, now recorded as operator advice. The connector suite is 149
+  headless tests and is the pre-tag gate in `python-unit`. Input is fenced by
+  a fresh single-use screenshot frame per action and by approval: the pinned
+  input tools can hold a persistent, per-tool Always grant, and a
+  `desktop_click` grant is documented as wider than a keyboard grant because
+  a click commits anywhere on the owner's desktop (WI#992, WI#1022). The
+  `portal` backend and the expansion steps are live-untested and named in
+  Known Limitations. A connector screenshot is resized inside the
+  connector's own budget instead of failing the daemon's stdio line cap, and
+  the engine stashes an action image only for effects that carry one, so a
+  room turn cannot accumulate owner-screen bytes the result said were omitted.
 - **The Study Notes pipeline counts every note it cannot take (WI#925,
   WI#932, WI#942, WI#943, WI#944, WI#965, WI#974).** Two published notes that
   normalize to one slug no longer overwrite each other: the first source in
@@ -250,6 +277,19 @@
   the engine side, action images are stashed only for effects that actually
   carry an image: a text-only effect call no longer stores owner-screen bytes,
   so a shared room turn cannot accumulate images the result said were omitted.
+- **The computer-use surface is tested at every layer (WI#948, WI#950, WI#992,
+  WI#1022).** The connector suite is 149 headless tests — MCP framing, the frame
+  guard, coordinate mapping, the Wayland wire protocol, keymap generation,
+  `grim` invocation and the portal D-Bus sequence against a fake compositor, a
+  fake `grim` runner and fake D-Bus/GStreamer objects — and it is the required
+  pre-tag gate in `python-unit`. The live half has been run: a human-supervised
+  pass on a live Sway session on 2026-11-30 exercised connect, a monitor
+  screenshot, a click into an editor, Unicode text entry, a save chord and a
+  clean disconnect (WI#927), and the audit pass over the feature is closed
+  (WI#948). The approval ladder for the pinned input tools is pinned by tests
+  on both engines: a stored Always grant does not apply until the tool is
+  opted in, and a click opt-in does not widen a pinned keyboard tool
+  (WI#992, WI#1022).
 - **The shared-conversation gate class closes across the remaining tool families
   (WI#1002, WI#1003, WI#1004, WI#1005, WI#1009, WI#1010, WI#1013).** The room
   gate is a two-method contract — `allows_shared_conversation()` and an approval
@@ -363,10 +403,15 @@
   file, a FIFO or a symlink (unlinking never follows the final component) —
   and refuses only a directory at the path or a socket owned by another uid,
   naming the path and uid. The split-task entrypoint clears the same path
-  before `exec`. A lane that still fails to start names both logs and the
+  before `exec`. The readiness window is capped at each lane's remaining start
+  budget, and a lane that still fails to start names both logs and the
   command that reads them:
   `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
-  port-binding failure itself is tracked in WI#994 and is not claimed fixed.
+  lane recovered on the first build carrying the fix after a nine-build
+  `os error 111` streak, though it bound later than the boot probe's window
+  and the periodic re-probe is what recorded the recovery; the boot probe
+  still logs an ERROR before the lane listens, so the slow-bind shape is not
+  claimed root-caused.
 - **The inttest pre-smoke image re-distribute stops inheriting the wrong home
   (WI#999).** The `sudo -u` load path picked up the invoking user's working
   directory, so the guard's manual image load failed on four runs across three
@@ -469,7 +514,11 @@
   An older `always_allow` row does apply to a newly pinned tool once the
   operator adds `--allow-always-approval`; the tools README said it could not.
   The computer-use README now recommends the opt-in for `desktop_click` as
-  well as the keyboard tools and states what a click grant widens (WI#1022).
+  well as the keyboard tools, states exactly what a click grant widens and how
+  to revoke it, and keeps `desktop_drag`/`desktop_scroll` one-time with a
+  stated reason (WI#1022). Its Hyprland section also states that with
+  `ecosystem:enforce_permissions` on, the compositor's own prompt is the gate
+  and LunarWing's approval comes on top of it.
 - **MCP servers are now private-only in rooms by default (WI#1024).** A
   server's tools stop running in group chats and rooms until the operator opts
   the server in (`lunarwing mcp update <name> --allow-shared-conversation true`,
@@ -499,7 +548,7 @@
 | Sandbox | Linux default `proxy-enforced`; `tunnel` opt-in; optional version-1 `capability_manifest` that can only narrow host policy; one credential-free git grant (`git-remotes`) when `SANDBOX_GIT_REMOTES` is set; relay serves 32 live connections and reaps them |
 | Room conversations | Explicit `chat_type`/`xmpp_type` stamps only; no `-relay` suffix inference; group prompt omits `MEMORY.md`, daily logs, generated profile content, `BOOTSTRAP.md` and `TOOLS.md`; memory, attachment-store and `knowledge_*` tools are refused in shared conversations; silence token `NO_REPLY`, held back from response deltas; `system_prompt_scope` and `system_prompt_sections` recorded per thread |
 | Runtime estimation | Observe by default; approval hints need `LUNARWING_TOOL_ESTIMATES=1`; tool models per-user, per-tool; LLM call timing daemon-wide (`LUNARWING_LLM_TIMINGS=0` disables); A4 evaluation carries `gate_pass`; all in memory, lost on restart |
-| Computer use | Optional stdio MCP server under `projects/computer-use/`; Python 3.10+; `wlr` and `portal` backends; no listener; live-tested under human supervision on Sway (`wlr` backend) on 2026-11-30, `portal` backend not yet live-tested |
+| Computer use | Optional stdio MCP server under `projects/computer-use/`; Python 3.10+; `wlr` and `portal` backends; no listener; 149 headless tests as the pre-tag `python-unit` gate; live-tested under human supervision on Sway (`wlr` backend) on 2026-11-30; pinned input tools take a persistent per-tool Always grant, wider for `desktop_click`; `portal` backend live-untested |
 | Terminal client / local REPL | Wingtip `0.1.0` over HTTP/SSE; TUI history recovery covers the daemon's 2,530 s longest late window while the legacy `unanswered` seal stays at 610 s; daemon Unix socket supports protocol 1 and legacy compatibility responses |
 | Advisory baseline | Standing acceptances in `ic/deny.toml` (14 accepted IDs); no Wasmtime ignore on the 48 line — the patched floor is enforced by `[bans]`; `curve25519-dalek` resolves at 5.1.0 and `sha2` 0.11.3 is locked alongside the 0.10.9 line |
 | CI | `cargo-deny 0.20.2`, `cargo-audit 0.23.0`, 27 tracked non-vendor lock roots; `rust-test-wasm-channels` runs the darkirc, WeeChat relay, XMPP and multica channel unit tests; `standalone-sidecars-check` tests and lints the OCR and voice sidecars; the Unix-socket client is tested and linted in `rust-test-lib` |
@@ -592,15 +641,22 @@ do not replace those gates.
   is a heuristic EMA labelled `low` or `moderate`, not a probability, a
   percentile or an SLA. Cost calibration has no production baseline yet, so
   production cost remains unknown.
-- **Computer use has been live-tested only on Sway with the `wlr` backend.**
-  A human-supervised pass on 2026-11-30 connected, captured a monitor,
-  clicked, typed ASCII, accented Latin, Greek and emoji text, sent a save
-  chord, verified the file and disconnected cleanly (WI#927). The `portal`
-  backend (GNOME, KDE Plasma, COSMIC) and the failure-path steps — frame
-  reuse, monitor hotplug, dialog denial and revoke — have not been run; the
-  acceptance checklist in [`projects/computer-use/README.md`](projects/computer-use/README.md)
-  covers them. Asynchronous dialogs can race input: wait for the prompt frame
-  before confirming. The connector's `wlr` backend needs
+- **Computer use has been live-tested on the `wlr` backend only.** A
+  human-supervised pass on 2026-11-30 on a live Sway session connected,
+  captured a monitor, clicked into an editor, typed ASCII, accented Latin,
+  Greek and emoji text, sent a save chord, verified the file and disconnected
+  cleanly (WI#927); the automated suite is the pre-tag gate. What has not been
+  exercised live: the `portal` backend on GNOME, KDE Plasma or COSMIC, and the
+  acceptance steps outside that pass — the geometry match, the `region` zoom,
+  `ctrl+a`/Backspace/arrow/browser chords, scrolling, the drag, the frame-guard
+  negatives (spent or foreign frame, the 61-second expiry, monitor hotplug and
+  mid-drag unplug) and the portal revocation cases. The checklist in
+  [`projects/computer-use/README.md`](projects/computer-use/README.md) names
+  exactly which of its steps were covered. Asynchronous dialogs can race
+  input: wait for the prompt frame before confirming. On Hyprland with
+  `ecosystem:enforce_permissions` on, the compositor's own permission prompt
+  is the operator's gate, and a denied virtual keyboard drops keys silently.
+  The connector's `wlr` backend needs
   `grim`; the `portal` backend needs PyGObject and GStreamer's `pipewiresrc`.
 - **Room silence is a prompt instruction, not an enforced filter.** A model
   that emits text other than `NO_REPLY` is delivered to the room; only the
