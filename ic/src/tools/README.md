@@ -364,8 +364,9 @@ image, vision, job, memory, knowledge, routine, secrets, extension, skill,
 SSH, builder, sandboxed shell and message — classifies every registered tool
 as gated (private only), approval-gated, or
 ungated, and fails when an ungated tool has no entry in its
-`SHARED_CONVERSATION_ALLOWLIST`. Each entry either justifies why a room may
-use the tool or names the work item that still owns its gate, so a newly
+`SHARED_CONVERSATION_ALLOWLIST`. Each entry states what that tool can reach
+and why a room may use it; after WI#1002 the allowlist is only `echo`,
+`time`, `json` and `tool_info`, none of which touch owner state, so a newly
 registered tool cannot inherit the permissive defaults unnoticed. The test
 also carries the negative controls (`memory_read` must classify as gated,
 `shell` as approval-gated), fails on a stale allowlist entry, and pins both
@@ -377,6 +378,26 @@ WI#1013 gated the secrets, extension and skill inspection tools
 still outside the census because they are registered at runtime, not through a
 registry entrypoint.
 
+Capability actions are not `Tool` impls and cannot appear in the census. The
+Engine V2 `mission_*` verbs dispatch from `handle_mission_call` *before* the
+registry gate stack, so WI#1002 put the room refusal in `gate_mission_call`
+itself, before the permission read and the supervision pause: every verb —
+including `mission_list` and `mission_history` — is refused in a shared
+conversation, no approval prompt is raised, and no stored `always_allow` row
+can grant it. `bridge::effect_adapter`'s
+`mission_verbs_are_refused_in_shared_conversations` enumerates the advertised
+`missions` action defs, so a new verb cannot skip the refusal. Direct
+conversations keep the full mission surface.
+
+The remaining host-reach tools take the same contract (WI#1002). `list_dir`
+enumerates any directory the daemon can read and is registered with no base
+dir; `http` is wired with the credential registry and secrets store, so a room
+turn could drive the owner's injected credentials at allowlisted hosts (and,
+with `ALLOW_PRIVATE_IPS`, the private network) and read the responses back;
+`image_generate` spends the owner's image-API credits even though a room never
+hands tool-result images to the engine. All three return `false` from
+`allows_shared_conversation()`.
+
 ### Image tools: host-file reads and shared conversations (WI#1002, WI#1005)
 
 `image_edit` and `image_analyze` (and, for consistency, every later file-read
@@ -385,6 +406,11 @@ tool that sends bytes off-host) return `false` from
 file, and send the bytes to the LLM provider; in a room that is an
 exfiltration channel from any participant to the owner's filesystem, and the
 provider's response (including error text) comes back to the room.
+
+`image_generate` is private-only for a different reason (WI#1002): it reads no
+host file, but a shared conversation never hands tool-result images to the
+engine (the dispatcher replaces them with an omitted-images note), so the only
+effect of a room call is spending the owner's image-API credits.
 
 The gate is not the whole fix. Both tools are registered with
 `Some(lunarwing_workspace_dir())` (`<base_dir>/workspace`) as their
