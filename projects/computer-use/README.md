@@ -112,9 +112,24 @@ row or set it to `ask_each_time` before adding the opt-in. Global
 auto-approve still cannot bypass a pin.
 `--interactive-only` keeps the tools out of routines, background jobs,
 missions and shared conversations (group chats and rooms): they run only in a
-private turn you are watching. Both flags are recommended for desktop control;
-`lunarwing mcp update` keeps them, but re-running `lunarwing mcp add` for the
-same name replaces the entry, so repeat them there.
+private turn you are watching. Both flags are recommended for desktop control.
+
+The examples opt in `desktop_click` as well as the keyboard tools, because
+clicking is the other high-frequency activity in a real session and a
+stored click grant only lasts until you revoke it (see **Safety** for what
+that widens). `desktop_drag` and `desktop_scroll` are left one-time on
+purpose: both are usually a step or two inside a larger supervised action,
+they are harder to attribute when reviewing the transcript afterwards, and a
+mis-scrolled or mis-dragged window is more disruptive to undo than a
+keystroke. Opt them in too if a session really is drag-heavy, with the same
+flag; each raw tool name is its own grant.
+
+`lunarwing mcp update` keeps the flags, but changing them (or adding a new
+one later) is not supported yet (WI#1021): re-running `lunarwing mcp add` for
+the same name replaces the whole entry, so repeat every flag. The complete
+re-add command is the registration block below, with the new
+`--allow-always-approval` line added; a stored `always_allow` row survives
+the re-add and is honoured immediately.
 
 How LunarWing shows the screenshots: each `image` block is validated and
 attached to a user-role message right after the tool results, for the model
@@ -138,7 +153,8 @@ lunarwing mcp add computer --transport stdio \
   --require-approval desktop_click \
   --require-approval desktop_drag \
   --allow-always-approval desktop_type_text \
-  --allow-always-approval desktop_key
+  --allow-always-approval desktop_key \
+  --allow-always-approval desktop_click
 ```
 
 Add `--env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus` for the
@@ -193,7 +209,8 @@ lunarwing mcp add computer --transport stdio \
   --require-approval desktop_click \
   --require-approval desktop_drag \
   --allow-always-approval desktop_type_text \
-  --allow-always-approval desktop_key
+  --allow-always-approval desktop_key \
+  --allow-always-approval desktop_click
 ```
 
 `-F /dev/null` skips BOTH the per-user and the system-wide ssh config, so the
