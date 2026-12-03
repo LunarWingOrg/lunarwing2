@@ -7890,6 +7890,29 @@ done
         );
         assert!(updated.allow_always_approval.is_empty());
         assert!(!updated.interactive_only);
+
+        let unsaved = McpServerConfig::new_stdio_with_secrets(
+            "secure-server",
+            "connector",
+            vec![],
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
+        let rejected = manager
+            .update_mcp_with_approval(
+                "secure-server",
+                unsaved,
+                McpApprovalPolicyUpdate {
+                    always_require_approval: Some(vec![String::new()]),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await;
+        assert!(
+            matches!(rejected, Err(ExtensionError::Config(_))),
+            "an empty replacement pin must surface a config error, got {rejected:?}"
+        );
     }
 
     #[tokio::test]
