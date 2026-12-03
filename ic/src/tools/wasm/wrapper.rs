@@ -1810,10 +1810,25 @@ pub(super) fn extract_wasm_metadata(
     Ok((description, schema))
 }
 
+/// Build a real `WasmToolWrapper` whose metadata is populated but whose
+/// component is never instantiated.
+///
+/// The gate census and the wrapper's own gate tests need the actual `Tool`
+/// impl without compiling a tool component; `metadata_only` supplies the
+/// minimal valid component.
+#[cfg(test)]
+pub(crate) fn test_wrapper_with_capabilities(
+    name: &str,
+    capabilities: Capabilities,
+) -> Result<WasmToolWrapper, WasmError> {
+    let runtime = Arc::new(WasmToolRuntime::new(WasmRuntimeConfig::for_testing())?);
+    let prepared = Arc::new(PreparedModule::metadata_only(&runtime, name)?);
+    Ok(WasmToolWrapper::new(runtime, prepared, capabilities))
+}
+
 fn approval_requirement_for(
     capabilities: &Capabilities,
-) -> crate::tools::tool::ApprovalRequirement {
-    if capabilities.ssh.is_some() {
+) -> crate::tools::tool::ApprovalRequirement {    if capabilities.ssh.is_some() {
         return crate::tools::tool::ApprovalRequirement::Always;
     }
     match capabilities.approval {
@@ -2024,6 +2039,14 @@ impl Tool for WasmToolWrapper {
         // A WASM tool granted the SSH capability can run remote commands —
         // exclude it from autonomous jobs/routines, matching ssh/ssh_git.
         self.capabilities.ssh.is_none()
+    }
+
+    fn allows_shared_conversation(&self) -> bool {
+        // WI#1024: fail closed. A WASM tool runs in a group chat or room only
+        // when its capabilities file opts in with `shared_conversation: true`,
+        // and never when it can run remote commands (the `ssh` capability),
+        // matching the ssh/ssh_git room gate.
+        self.capabilities.shared_conversation && self.capabilities.ssh.is_none()
     }
 
     fn requires_sanitization(&self) -> bool {
@@ -2619,6 +2642,38 @@ mod tests {
         assert_eq!(
             super::approval_requirement_for(&capabilities),
             ApprovalRequirement::Always
+        );
+    }
+
+    /// WI#1024: a WASM tool inherits the private-only room default unless its
+    /// capabilities opt in, and the SSH capability is refused in rooms even
+    /// when the declaration opts in.
+    #[test]
+    fn wasm_tool_shared_conversation_requires_explicit_opt_in() {
+        let private = super::test_wrapper_with_capabilities(
+            "census_wasm_private",
+            Capabilities::default(),
+        )
+        .unwrap();
+        assert!(
+            !private.allows_shared_conversation(),
+            "a capability file without the room knob must be refused in a room"
+        );
+
+        let opted_in = super::test_wrapper_with_capabilities(
+            "census_wasm_shared",
+            Capabilities::default().with_shared_conversation(true),
+        )
+        .unwrap();
+        assert!(opted_in.allows_shared_conversation());
+
+        let mut ssh_caps = Capabilities::default().with_shared_conversation(true);
+        ssh_caps.ssh = Some(crate::tools::wasm::SshCapability::default());
+        let ssh_tool =
+            super::test_wrapper_with_capabilities("census_wasm_ssh", ssh_caps).unwrap();
+        assert!(
+            !ssh_tool.allows_shared_conversation(),
+            "the ssh capability must stay private-only whatever the opt-in says"
         );
     }
 

@@ -1123,5 +1123,8 @@ mod tests {
             stored.to_capabilities().approval,
             WasmApprovalPolicy::Always
         );
+        // WI#1024: the DB capability record carries no room opt-in, so a
+        // storage-loaded tool is private-only until it declares one.
+        assert!(!stored.to_capabilities().shared_conversation);
     }
 }

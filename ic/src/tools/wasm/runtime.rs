@@ -140,6 +140,31 @@ impl PreparedModule {
     }
 }
 
+#[cfg(test)]
+impl PreparedModule {
+    /// Build a metadata-only module for tests that need a real
+    /// `WasmToolWrapper` without compiling a tool component.
+    ///
+    /// The empty component (valid header, no sections) has no exports; these
+    /// tests only query the wrapper's gate decisions, never instantiate it.
+    pub(crate) fn metadata_only(
+        runtime: &WasmToolRuntime,
+        name: &str,
+    ) -> Result<Self, WasmError> {
+        // Component binary header: magic `\0asm`, version 0x000d, layer 0x0001.
+        const EMPTY_COMPONENT: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        let component = wasmtime::component::Component::new(runtime.engine(), EMPTY_COMPONENT)
+            .map_err(|e| WasmError::CompilationFailed(e.to_string()))?;
+        Ok(Self {
+            name: name.to_string(),
+            description: format!("{name} (metadata-only test fixture)"),
+            schema: serde_json::json!({"type": "object", "properties": {}}),
+            component,
+            limits: ResourceLimits::default(),
+        })
+    }
+}
+
 impl std::fmt::Debug for PreparedModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedModule")
