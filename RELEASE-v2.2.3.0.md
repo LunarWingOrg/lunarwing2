@@ -275,6 +275,19 @@ counts every note it cannot take.
   the engine side, action images are stashed only for effects that actually
   carry an image: a text-only effect call no longer stores owner-screen bytes,
   so a shared room turn cannot accumulate images the result said were omitted.
+- **The computer-use surface is tested at every layer (WI#948, WI#950, WI#992,
+  WI#1022).** The connector suite is 149 headless tests — MCP framing, the frame
+  guard, coordinate mapping, the Wayland wire protocol, keymap generation,
+  `grim` invocation and the portal D-Bus sequence against a fake compositor, a
+  fake `grim` runner and fake D-Bus/GStreamer objects — and it is the required
+  pre-tag gate in `python-unit`. The live half has been run: a human-supervised
+  pass on a live Sway session on 2026-11-30 exercised connect, a monitor
+  screenshot, a click into an editor, Unicode text entry, a save chord and a
+  clean disconnect (WI#927), and the audit pass over the feature is closed
+  (WI#948). The approval ladder for the pinned input tools is pinned by tests
+  on both engines: a stored Always grant does not apply until the tool is
+  opted in, and a click opt-in does not widen a pinned keyboard tool
+  (WI#992, WI#1022).
 - **The shared-conversation gate class closes across the remaining tool families
   (WI#1002, WI#1003, WI#1004, WI#1005, WI#1009, WI#1010, WI#1013).** The room
   gate is a two-method contract — `allows_shared_conversation()` and an approval
