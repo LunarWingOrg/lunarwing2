@@ -38,7 +38,7 @@ use crate::config::RoutineConfig;
 use crate::context::ContextManager;
 use crate::safety::SafetyLayer;
 use crate::tools::ToolRegistry;
-use crate::tools::tool::ApprovalRequirement;
+use crate::tools::tool::{ApprovalRequirement, Tool};
 use crate::workspace::Workspace;
 use lunarwing_safety::SafetyConfig;
 
@@ -246,6 +246,21 @@ async fn register_daemon_local_families(
             None,
         )
         .await;
+
+    // Runtime wrappers (WI#1024). WASM and MCP tools are registered after
+    // startup, not by a daemon family, so neither wrapper was visible to the
+    // census and a regression in their room gate could not fail it. Both
+    // representatives are real wrapper instances with shipped defaults: a
+    // metadata-only WASM tool and an MCP server that never opted in.
+    let wasm_private = crate::tools::wasm::wrapper::test_wrapper_with_capabilities(
+        "census_wasm_private",
+        crate::tools::wasm::Capabilities::default(),
+    )
+    .expect("census wasm wrapper"); // safety: test-only
+    registry.register(Arc::new(wasm_private)).await;
+    registry
+        .register(crate::tools::mcp::test_pinned_tool(&[], &[]))
+        .await;
 }
 
 /// The three-way classification of every registered tool.
@@ -300,6 +315,39 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
         "the census must see shell as approval-gated: {:?}",
         census.approval_gated
     );
+
+    // WI#1024 negative controls: the WASM and MCP runtime wrappers must be
+    // classified by the census on their shipped defaults. Without these a
+    // wrapper regression (both room arms inherited as permissive) would stay
+    // invisible, which is how the gap survived WI#1002 and WI#1013.
+    for name in ["census_wasm_private", "desktop_do_thing"] {
+        assert!(
+            census.gated.contains(name),
+            "{name} must be refused in shared conversations by default: {:?}",
+            census.gated
+        );
+        assert!(
+            !census.ungated.contains(name),
+            "{name} is still fully ungated: {:?}",
+            census.ungated
+        );
+    }
+
+    // Positive controls: the same wrappers become room-usable only when the
+    // declaration opts in, so the gate is not hardwired to refuse.
+    let wasm_opted_in = crate::tools::wasm::wrapper::test_wrapper_with_capabilities(
+        "census_wasm_shared_probe",
+        crate::tools::wasm::Capabilities::default().with_shared_conversation(true),
+    )
+    .expect("census wasm opt-in probe"); // safety: test-only
+    assert!(wasm_opted_in.allows_shared_conversation());
+
+    let mcp_opted_in = crate::tools::mcp::test_tool_with_config(
+        "do_thing",
+        crate::tools::mcp::config::McpServerConfig::new("desktop", "http://localhost:8080")
+            .with_allow_shared_conversation(true),
+    );
+    assert!(mcp_opted_in.allows_shared_conversation());
 
     // WI#1004's four tools, the Engine V2 mission-history target, the
     // routine lifecycle family WI#1010 gates, and the host-reach tools
@@ -405,6 +453,8 @@ async fn census_covers_every_daemon_registration_family() {
         ("register_builder_tool", "build_software"),
         ("register_sandboxed_shell", "shell"),
         ("register_message_tools_with_coordination", "message"),
+        ("register_wasm (runtime)", "census_wasm_private"),
+        ("register_mcp (runtime)", "desktop_do_thing"),
     ] {
         assert!(
             classified.contains(name),
@@ -422,7 +472,7 @@ async fn census_covers_every_daemon_registration_family() {
     // without updating this count fails here.
     assert_eq!(
         registry.count(),
-        57,
+        59,
         "the daemon registration set changed; update census_registry() and review every \
          newly registered tool's shared-conversation gate"
     );

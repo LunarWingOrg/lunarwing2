@@ -2907,6 +2907,39 @@ mod tests {
         );
     }
 
+    /// WI#1024: the Engine V2 effect adapter refuses a real `WasmToolWrapper`
+    /// whose capability file omits the room opt-in, before execution.
+    #[tokio::test]
+    async fn wasm_tool_without_room_opt_in_is_refused_in_shared_conversations() {
+        let adapter = make_adapter();
+        let wrapper = crate::tools::wasm::wrapper::test_wrapper_with_capabilities(
+            "census_wasm_room_probe",
+            crate::tools::wasm::Capabilities::default(),
+        )
+        .expect("metadata-only wasm wrapper"); // safety: test-only
+        adapter.tools.register(Arc::new(wrapper)).await;
+
+        let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), Some("call_wasm"));
+        context.shared_conversation = true;
+
+        let result = adapter
+            .execute_action(
+                "census_wasm_room_probe",
+                serde_json::json!({}),
+                &lease(),
+                &context,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::LeaseDenied { ref reason })
+                    if reason.contains("shared conversations")
+            ),
+            "a WASM tool without the room opt-in must be refused in Engine V2, got: {result:?}"
+        );
+    }
+
     /// WI#1010: a room turn cannot reach v1 `routine_create` from an Engine
     /// V2 thread. Routines are missions there, so the v1-only redirect
     /// answers before the registry gate (and before any routine is stored);

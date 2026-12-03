@@ -198,6 +198,15 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub interactive_only: bool,
 
+    /// Whether this server's tools may run in a shared conversation (a group
+    /// chat or room where people other than the owner read the replies).
+    ///
+    /// Defaults to `false`: a third-party server's silence must not be read as
+    /// consent for room use (WI#1024). Operators opt in per server with
+    /// `--allow-shared-conversation`; `interactive_only` always wins.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_shared_conversation: bool,
+
     /// Package provenance record (identity, trust state, runtime artifact digest).
     /// Absent means unverified legacy behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +266,7 @@ impl McpServerConfig {
             always_require_approval: Vec::new(),
             allow_always_approval: Vec::new(),
             interactive_only: false,
+            allow_shared_conversation: false,
             provenance: None,
             sandbox: None,
         }
@@ -300,6 +310,7 @@ impl McpServerConfig {
             always_require_approval: Vec::new(),
             allow_always_approval: Vec::new(),
             interactive_only: false,
+            allow_shared_conversation: false,
             provenance: None,
             sandbox: None,
         }
@@ -324,6 +335,7 @@ impl McpServerConfig {
             always_require_approval: Vec::new(),
             allow_always_approval: Vec::new(),
             interactive_only: false,
+            allow_shared_conversation: false,
             provenance: None,
             sandbox: None,
         }
@@ -351,6 +363,7 @@ impl McpServerConfig {
             always_require_approval: Vec::new(),
             allow_always_approval: Vec::new(),
             interactive_only: false,
+            allow_shared_conversation: false,
             provenance: None,
             sandbox: None,
         }
@@ -461,6 +474,14 @@ impl McpServerConfig {
     /// Keep this server's tools out of autonomous contexts.
     pub fn with_interactive_only(mut self, interactive_only: bool) -> Self {
         self.interactive_only = interactive_only;
+        self
+    }
+
+    /// Allow this server's tools in shared conversations (group chats, rooms).
+    ///
+    /// Off by default; `interactive_only` still refuses them in rooms.
+    pub fn with_allow_shared_conversation(mut self, allowed: bool) -> Self {
+        self.allow_shared_conversation = allowed;
         self
     }
 

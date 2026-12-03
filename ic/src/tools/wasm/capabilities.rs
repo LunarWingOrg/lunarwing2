@@ -26,6 +26,13 @@ use crate::secrets::CredentialMapping;
 pub struct Capabilities {
     /// Approval policy applied before invoking this tool.
     pub approval: WasmApprovalPolicy,
+    /// Whether this tool may run in a shared conversation (a group chat or a
+    /// room where people other than the owner read the replies).
+    ///
+    /// Defaults to `false`: a WASM tool is private-only unless its
+    /// capabilities file opts in. The `ssh` capability overrides this to
+    /// `false` regardless of the declaration.
+    pub shared_conversation: bool,
     /// Read files from workspace.
     pub workspace_read: Option<WorkspaceCapability>,
     /// Make HTTP requests.
@@ -116,6 +123,12 @@ impl Capabilities {
     /// Enable SSH command execution with the given allowed host aliases.
     pub fn with_ssh(mut self, allowed_hosts: Vec<String>) -> Self {
         self.ssh = Some(SshCapability { allowed_hosts });
+        self
+    }
+
+    /// Allow or refuse this tool in shared conversations.
+    pub fn with_shared_conversation(mut self, allowed: bool) -> Self {
+        self.shared_conversation = allowed;
         self
     }
 
