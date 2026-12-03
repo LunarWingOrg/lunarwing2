@@ -5903,3 +5903,40 @@ pipelines 9070/9071, and `worker-kimi-candidate` (job 224314) green on master
 pipeline 9095 at `d1e96a4aa`, the merge that carries this split, in 164.6 s.
 The N150 tenant's upgrade to a release carrying this change is the item's last
 open box.
+
+## Kimi guard analysis budget — WI#1018 (2026-12-03)
+
+The guard's synchronous classifier runs in `vm.runInNewContext(..., {
+timeout: ANALYSIS_TIMEOUT_MS })`, and the timeout denies with "command
+analysis exceeded its time budget; use simpler commands". That constant was
+2 s (WI#977), and on a loaded runner it denied a command the classifier can
+decide: the words slice's 16 KB brace command (`echo ` + `{`×8000 + `}`×8000)
+tripped the budget in two CI sightings on runner 17 (jobs 226834 and 227861,
+both green on retry with no code change), and the failing assertion reported
+exit 2 with exactly that message.
+
+**Reproduction and which lever applies.** The item offered raising the budget
+or making the repeated-words path decide without rescanning. The path already
+does not rescan — WI#977 measured the linear scans — so the lever is budget
+margin. On this host (AMD Ryzen AI 9 HX 370, 18 cores) an instrumented copy
+with the budget raised to 60 s measured the brace command's analysis at
+547.9 / 547.3 / 547.4 ms idle, and 2807.8 / 2806.0 / 2777.9 ms pinned to one
+core beside four busy loops. End to end, the words slice's named test at the
+old 2 s budget failed under that load with exit 2 and the CI stderr at
+`headless_command_guard_words_test.js:350:5` (test duration 7.98 s). So the
+denial is a genuine slow-but-deciding analysis, not a spurious vm timeout.
+
+**Fix.** `ANALYSIS_TIMEOUT_MS` is 5_000: still half the CLI hook's own 10 s
+deadline, so a timeout here keeps the guard's message ahead of the CLI's, and
+it has ~1.8x margin over the measured saturated cost. A saturated figure is
+recorded in the constant's comment so the budget is not lowered again on a
+fast host. The 1 ms lowered-budget case now lowers whatever value the
+constant carries (a regex replacement instead of a literal `2_000` match), so
+it still pins the deny path independently of the real value.
+
+**Evidence.** The two affected words-slice cases were run three times on one
+core beside four busy loops with the fix: `a long command of repeated words is
+decided without rescanning` and `a lowered analysis deadline refuses instead of
+being killed` passed in each run (12.0 / 12.1 / 12.0 s and 181 / 184 / 181 ms;
+the slice spawns ten guard processes, hence the longer loaded duration). The
+full `worker-kimi-ts` gate (355 tests, 0 failures) is the MR pipeline's check.
