@@ -4,7 +4,7 @@
 
 **Release Date:** Pending maintainer decision — set at the release tag
 
-*Draft status: third draft, 2026-12-01, checked against `6681a9f04`.*
+*Draft status: fourth draft, 2026-12-03, checked against `2be2a882e` (229 commits on from the third draft's `6681a9f04`).*
 
 ## Highlights
 
@@ -185,6 +185,18 @@
   instead of reaching for an unleased tool. The runtime-advertised list is
   what `tool_list` shows; `tool_info("mission_update")` reports whether the
   current thread holds a lease as `callable`.
+- **The Engine V2 prompt repair reaches what the model actually reads
+  (WI#998).** The repair replaces the stored System prompt in
+  `thread.messages` only, while a resumed thread's model input comes from its
+  internal transcript — so the stored copy was fixed and the model kept reading
+  the old one. The single System-message drop in `ExecutionLoop::run` now
+  applies to both.
+- **Shared child threads are covered by the room prompt gate (WI#985).** The
+  `## Group Chat` directive and the `NO_REPLY` suppression gate on
+  `Thread::is_room_turn()`, which is true only for a shared thread with no
+  parent, so `rlm_query` children — which inherit `shared_conversation` — got
+  neither. The suppression half is pinned by tests that fail when the parent
+  check is removed.
 - **A boot record family that cannot be read is no longer reported as an
   empty one (WI#930, WI#963, WI#964, WI#979).** The loader behind projects,
   conversations, threads, steps, events and leases counted only parse
@@ -238,6 +250,25 @@
   the engine side, action images are stashed only for effects that actually
   carry an image: a text-only effect call no longer stores owner-screen bytes,
   so a shared room turn cannot accumulate images the result said were omitted.
+- **The shared-conversation gate class closes across the remaining tool families
+  (WI#1002, WI#1003, WI#1004, WI#1005, WI#1009, WI#1010, WI#1013).** The room
+  gate is a two-method contract — `allows_shared_conversation()` and an approval
+  tier above `Never` — and seven families had overridden neither half. `message`
+  was the worst: the one tool that sends files out of the tenant, with its
+  attachment root at the workspace top. `job_events`, `job_status`, `list_jobs`
+  and `routine_history` returned content produced by other turns into a room.
+  `image_edit` and `image_analyze` were registered with `base_dir = None`, so a
+  room turn could hand them any absolute host path and have those bytes uploaded
+  to the LLM provider. `routine_create` defaulted to the `Never` tier on its
+  lightweight branch, letting a room turn create a routine on the owner's
+  account that later runs `shell` autonomously — a persistence path that
+  outlives the turn. `vision-analyze` declared a `workspace` capability block
+  the host schema does not understand, and the mismatch failed **open**, granting
+  the whole owner workspace instead of the narrow slice the file appeared to
+  grant. `ic/src/tools/gate_census.rs` enumerates the tools a daemon actually
+  registers and fails when one overrides neither half without an entry in
+  `SHARED_CONVERSATION_ALLOWLIST`; its `census_registry()` covered 9 of the
+  daemon's 17 tool families, so the census itself is widened to the full set.
 - **The channel runtime's guest timeout actually fires (WI#903).** A WASM
   channel engine enables epoch interruption with a coarse epoch deadline, but
   no ticker advanced the epoch, so a runaway guest's `epoch_deadline_trap`
@@ -319,6 +350,9 @@
   production MCP connect call to `events: false` and fails closed on any other
   shape, and managed settings load last so a workspace cannot re-enable
   `automations`.
+- **The Engine V2 channel delivery matrix stops polling on loaded runners
+  (WI#1016).** The test missed its ten-second waits twice on master and passed
+  on retry; the waits are event-driven now instead of polled.
 - **The pebble task runner clears a stale socket it can legitimately inherit
   (WI#994).** The runner socket lives in a named IPC volume that survives
   container recreate, so one stale entry used to fail every later start with
@@ -333,6 +367,16 @@
   command that reads them:
   `ic/scripts/lunarwing-mt-admin.sh worker-failure-log <tenant> <lane>`. The
   port-binding failure itself is tracked in WI#994 and is not claimed fixed.
+- **The inttest pre-smoke image re-distribute stops inheriting the wrong home
+  (WI#999).** The `sudo -u` load path picked up the invoking user's working
+  directory, so the guard's manual image load failed on four runs across three
+  worker images while `start-worker` recovered the lane anyway.
+- **Multica credential mappings use the schema's own vocabulary (WI#1015).**
+  Both multica capability files declared `"format": "Bearer ${secret}"`, a key
+  the capability schema does not have, so the header went out unformatted. The
+  mappings now declare the bearer location the schema actually defines, and
+  unknown credential-mapping and location keys are rejected rather than ignored.
+  The multica channel crate moves to `2.2.4` and `multica-bridge` to `0.1.15`.
 - **OpenCode v1 stays at `v1.19.6` at `f4e363c8…` and Pebble keeps
   `2d0f3786…`.** Both were re-resolved and did not move. **LunarDepth moves to
   `30dd277ec…`** (WI#1008): `cross-spawn` 7.0.6 failed the CRITICAL scan on
@@ -370,6 +414,31 @@
   `(tenant was not stopped)`, and the tenant-side git invocation trusts both
   the tenant root and `$LUNARWING_ROOT`, so a local-path origin resolves.
   `upgrade-tenant` still stops a tenant only after that resolution succeeds.
+- **An XMPP upgrade can no longer leave the old bridge running (WI#970).** A
+  tenant whose checkout was the `v2.2.2.0` tag replayed about a month of old
+  XMPP messages after its upgrade and its agent acted on them again, relabelling
+  33 work items in a fourteen-second window. The upgrade now checks for and
+  retires a running bridge before the new one starts, and stale expiry state is
+  cleared.
+- **`mt-admin` stops interpolating a tenant-owned value into root's curl config
+  (WI#1014).** `_tenant_xmpp_status()` built a curl config with `printf` and
+  spliced `XMPP_BRIDGE_TOKEN` in unescaped, so a token carrying a quote or
+  newline could inject config directives into a file root's curl then read.
+- **Tenant daemons on systemd 258+ keep working (WI#991).** Those hosts run
+  services in an implied identity-mapped user namespace, where root-owned files
+  appear as `nobody:nobody` and OpenSSH's strict config-ownership check fatally
+  rejects the ssh config drop-ins — breaking every ssh-based MCP server.
+- **`http` can write where the image tools read (WI#1012).** After the
+  `base_dir` tightening in WI#1005, `image_analyze` and `image_edit` read only
+  under `<base_dir>/workspace`, but `http`'s `save_to` accepted only `/tmp/`
+  paths while its own description recommended exactly that for binary files.
+  `save_to` now writes under the workspace, so a downloaded image reaches the
+  image tools.
+- **`validate_standalone_compile_coverage` no longer fails open (WI#988).** Two
+  holes let a sidecar escape coverage entirely; both are closed.
+- **Inttest carrier commits stop picking up cargo cache gitlinks (WI#997).**
+  Two carrier MRs committed `.cargo/{advisory-db,registry}` as embedded git
+  repositories with no `.gitmodules` entry; they are ignored now.
 - **`coord-doctor` reads live room presence before it reports a room missing
   (WI#922).** The read-only check takes `configured_rooms` and
   `rooms_with_presence` from the bridge's `/v1/status`, passes a configured
@@ -396,6 +465,9 @@
   all seven `knowledge_*` tools, and how MCP server instructions are
   re-attached per context. `docs/architecture/ENGINE-V2.md` documents the
   `system_prompt_sections` stamp and the repair rule.
+- **The pinned-tool Always grant is documented as the code behaves (WI#1006).**
+  An older `always_allow` row does apply to a newly pinned tool once the
+  operator adds `--allow-always-approval`; the tools README said it could not.
 - **New operator material.**
   [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
   carries the Kimi `2.8.1` and OpenCode 2 `v2.4.3` bump records, the v2.4.3
@@ -409,10 +481,10 @@
 
 | Area | v2.2.3.0 |
 |---|---|
-| Owned packages / core Rust | Eleven packages at `2.2.3` (daemon, five workspace crates, XMPP bridge, four WASM channels); Rust 2024, MSRV `1.96.1` |
+| Owned packages / core Rust | Eleven packages: ten at `2.2.3` (daemon, five workspace crates, XMPP bridge, three WASM channels) and the multica channel at `2.2.4` (WI#1015); Rust 2024, MSRV `1.96.1` |
 | WASM runtime | Wasmtime/WASI `48.0.10` pinned in `ic/Cargo.toml` and resolved in `ic/Cargo.lock`; `[bans]` denies `wasmtime` and `wasmtime-wasi` from `48.0.0` to `<48.0.10`; the `wasmtime-internal-cache` patch is rebased on the 48 line and keeps `zstd` 0.14 |
-| Channel registry | darkirc `0.1.19`, multica `0.1.24`, weechat `0.2.20`, xmpp `0.1.26` |
-| Tool registry | cavepony-tool `0.4.15`, gitlab `0.1.21`, gotify `0.1.10`, llm-context `0.1.13`, multica-bridge `0.1.14`, ssh `0.1.12`, vision-analyze `0.2.8`, voice-transcribe `0.1.12`, web-search `0.2.14` |
+| Channel registry | darkirc `0.1.19`, multica `0.1.25`, weechat `0.2.20`, xmpp `0.1.27` |
+| Tool registry | cavepony-tool `0.4.15`, gitlab `0.1.21`, gotify `0.1.10`, llm-context `0.1.13`, multica-bridge `0.1.15`, ssh `0.1.12`, vision-analyze `0.2.8`, voice-transcribe `0.1.12`, web-search `0.2.14` |
 | External workers | Kimi Code `2.8.1`, OpenCode `v1.19.6` (`f4e363c82…`), OpenCode 2 `v2.4.3` (`4e517ca4…`), Pebble `2d0f3786…`, LunarDepth `30dd277ec…` |
 | Worker toolchain | Debian snapshot `20261105T082236Z`; Node `22.23.4` (Kimi, LunarDepth); pnpm `11.7.0` (LunarDepth); Bun `1.4.4` (OpenCode lanes) |
 | Sandbox | Linux default `proxy-enforced`; `tunnel` opt-in; optional version-1 `capability_manifest` that can only narrow host policy; one credential-free git grant (`git-remotes`) when `SANDBOX_GIT_REMOTES` is set; relay serves 32 live connections and reaps them |
@@ -435,9 +507,9 @@ do not replace those gates.
 ## Upgrade Notes
 
 1. **Rebuild the daemon and every extension.** The channel registry moved to
-   darkirc `0.1.19`, multica `0.1.24`, weechat `0.2.20` and xmpp `0.1.26`; the
+   darkirc `0.1.19`, multica `0.1.25`, weechat `0.2.20` and xmpp `0.1.27`; the
    tool registry moved to cavepony-tool `0.4.15`, gitlab `0.1.21`, gotify
-   `0.1.10`, llm-context `0.1.13`, multica-bridge `0.1.14`, ssh `0.1.12`,
+   `0.1.10`, llm-context `0.1.13`, multica-bridge `0.1.15`, ssh `0.1.12`,
    vision-analyze `0.2.8`, voice-transcribe `0.1.12` and web-search `0.2.14`.
    ```bash
    ./ic/scripts/build-wasm-extensions.sh
