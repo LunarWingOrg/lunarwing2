@@ -529,6 +529,15 @@ impl Tool for HttpTool {
         "http"
     }
 
+    /// WI#1002: the daemon wires `http` with the credential registry and
+    /// secrets store, so a room turn can drive the owner's injected
+    /// credentials at allowlisted hosts (and, with `ALLOW_PRIVATE_IPS`,
+    /// at the owner's private network) and read the responses back into the
+    /// room. Outbound fetches stay a direct-conversation capability.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         &self.description
     }
@@ -1031,6 +1040,18 @@ mod tests {
         let tool = HttpTool::new();
         let schema = tool.parameters_schema();
         assert_eq!(schema["properties"]["headers"]["type"], "array");
+    }
+
+    /// WI#1002: the daemon wires `http` with the credential registry and
+    /// secrets store, so a room turn could drive the owner's injected
+    /// credentials at allowlisted hosts and read the responses.
+    #[test]
+    fn test_http_tool_is_private_only() {
+        let tool = HttpTool::new().with_credentials(
+            Arc::new(SharedCredentialRegistry::new()),
+            Arc::new(test_secrets_store()),
+        );
+        assert!(!tool.allows_shared_conversation());
     }
 
     /// FZ-1 / WI#395: log URLs never carry the query (where injected

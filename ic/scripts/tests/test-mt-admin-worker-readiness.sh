@@ -457,18 +457,27 @@ LUNARWING_MT_WORKER_READY_WAIT_SECS=3
 # budget it has left. A bridge up longer than the budget is reported on the
 # first probe instead of holding the lifecycle lock (and every harness with a
 # stubbed dead port) for the full window.
-# WI#994 review AST-2: a single probe costs a few seconds here (each dial
-# holds for WORKER_PORT_HOLD_SECS; about 4 s for these cases on an idle
-# host), while waiting out a budget costs 30 s or more. A 5 s bound on
+# WI#994 review AST-2: a single probe costs one to a few seconds here (each
+# live dial holds for WORKER_PORT_HOLD_SECS: about 1 s for the two cases where
+# only the live lane is dialed, about 4 s for the no-slot case, which makes
+# four), while waiting out a budget costs 30 s or more. A 5 s bound on
 # whole-second timing failed on a loaded runner (master 9166, "waited 5s"),
 # so the single-probe cases share one bound that still separates the two.
 SINGLE_PROBE_MAX_SECS=15
+# WI#994 review (note 26409): the "fresh bridge" case has to show the wait
+# happened, not just that it finished. With a 6 s budget and a bridge 1 s old,
+# about 5 s remain; a fresh lane that is never given its remaining budget
+# reports on the first pass (about 1 s, the live lane's dial alone).
+FRESH_WAIT_MIN_SECS=4
 
 gated_lane_age() {  # <dead lane> <age seconds> <wait> -> elapsed seconds
   local dead="$1" age="$2" wait="$3" start elapsed
   LANE_STATE=([pebble]=true [opencode]="" [opencode2]="" [lunardepth]="" [kimi]=true)
   LANE_START_AGE=()
-  [[ -z "$age" ]] || LANE_START_AGE=([pebble]="$age")
+  # WI#994 review (note 26409): the age belongs on the dead lane. Dated on the
+  # live lane, the dead lane is undateable and takes case 3's single-probe
+  # path, so the case cannot fail when the age cap is removed.
+  [[ -z "$age" ]] || LANE_START_AGE=([$dead]="$age")
   tenant_worker_enabled() { [[ "$2" == pebble || "$2" == "$dead" ]]; }
   INIT_SYSTEM=systemd
   GATE_PORT="$DEAD_PORT"
@@ -487,7 +496,7 @@ else
 fi
 
 elapsed="$(gated_lane_age kimi 1 6)"
-if (( elapsed >= 1 && elapsed <= 12 )); then
+if (( elapsed >= FRESH_WAIT_MIN_SECS && elapsed <= 12 )); then
   pass "a freshly started bridge is still given its remaining start budget"
 else
   fail "a freshly started bridge is still given its remaining start budget (waited ${elapsed}s)"
@@ -503,9 +512,12 @@ else
 fi
 
 # WI#994 review ASD-3: a lane with no registry slot cannot start answering by
-# waiting, and never consumes the polling window.
+# waiting, and never consumes the polling window. WI#994 review (note 26409,
+# AST-5): the no-slot lane must also carry a start age, or it is undateable
+# and reported on the first pass whatever the fixture does; with an age, a
+# removed no-port shortcut waits out the 30 s budget and fails the bound.
 LANE_STATE=([pebble]=true [opencode]="" [opencode2]="" [lunardepth]="" [kimi]=true)
-LANE_START_AGE=([pebble]=1)
+LANE_START_AGE=([pebble]=1 [lunardepth]=1)
 tenant_worker_enabled() { return 0; }
 tenant_worker_desired_running() { return 0; }
 INIT_SYSTEM=systemd

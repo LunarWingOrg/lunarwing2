@@ -317,6 +317,13 @@ impl Tool for ListDirTool {
         "list_dir"
     }
 
+    /// WI#1002: a directory listing names the owner's host filesystem
+    /// contents. The daemon registers this tool without a base dir, so a
+    /// room turn could enumerate any path the process can read.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "List contents of a directory on the LOCAL FILESYSTEM. NOT for workspace memory \
          (use memory_tree for that). Shows files and subdirectories with their sizes."
@@ -787,6 +794,19 @@ mod tests {
 
         let entries = result.result.get("entries").unwrap().as_array().unwrap();
         assert!(entries.len() >= 2);
+    }
+
+    /// WI#1002: `list_dir` enumerates host filesystem paths; the daemon
+    /// registers it with no base dir, so a shared conversation must refuse it.
+    #[test]
+    fn test_list_dir_is_private_only() {
+        let tool = ListDirTool::new();
+        assert!(!tool.allows_shared_conversation());
+        assert!(
+            !ListDirTool::new()
+                .with_base_dir(PathBuf::from("/tmp"))
+                .allows_shared_conversation()
+        );
     }
 
     #[test]
