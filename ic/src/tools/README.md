@@ -457,8 +457,9 @@ refused, and the 50 MB `MAX_SAVE_TO_SIZE` cap applies.
   `Tool::allows_shared_conversation` return `false`; every autonomous path
   already checks the first, and the v1 preflight and the Engine V2 effect
   adapter refuse the second in shared conversations before approval is
-  considered. `lunarwing mcp update` and extension reinstalls keep the
-  setting; `lunarwing mcp add` for an existing name replaces the whole
+  considered. `lunarwing mcp update --interactive-only true|false` changes
+  the setting; updates and extension reinstalls that omit it keep the stored
+  value, while `lunarwing mcp add` for an existing name replaces the whole
   entry, so repeat the flag there.
 - `--require-approval <TOOL>` (repeatable, `always_require_approval`): the
   raw MCP tool must be approved on every call in interactive turns, even
@@ -491,8 +492,25 @@ refused, and the 50 MB `MAX_SAVE_TO_SIZE` cap applies.
   `auto_approve_tools` still prompts for `Always`, and the autonomous and
   shared-conversation refusals above are unchanged.
 
+`lunarwing mcp update` accepts the same approval flags and changes the stored
+policy without a re-add. `--require-approval` and `--allow-always-approval`
+replace their list when given (repeat the flag for each tool); pass the flag
+with no values to clear that list. `--interactive-only` takes an explicit
+`true` or `false` so it can also be lifted. Omitting a flag keeps the stored
+value. Approval-policy changes are persisted immediately, but a running server
+keeps its previous policy until LunarWing restarts or the server is toggled
+off and on; `mcp update` says so when it detects a policy change. Opt-ins still
+honour an existing `always_allow` row, so clear
+`tool_permissions.<server>_<tool>` first for a forced fresh approval.
+
 The Wayland computer-use connector in `projects/computer-use/` is the
 intended user of all three; its README has the full registration commands.
+Its recommended set opts in the keyboard tools and `desktop_click`, not the
+pointer-drag/scroll pair: a click grant means the model can activate anything
+under the pointer without a prompt, so it is worth revoking after a
+supervised session, while drag and scroll stay one-time because they are
+usually interior steps of a larger confirmed action. Each raw tool name is a
+separate grant, so opting in one pointer tool does not widen another.
 
 ### What Goes in Tools (capabilities.json)
 

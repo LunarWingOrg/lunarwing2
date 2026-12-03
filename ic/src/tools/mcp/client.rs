@@ -1114,6 +1114,17 @@ impl Tool for McpToolWrapper {
 /// request with a successful call result.
 #[cfg(test)]
 pub(crate) fn test_pinned_tool(pin: &[&str], opt_in: &[&str]) -> Arc<dyn Tool> {
+    test_pinned_tool_named("do_thing", pin, opt_in)
+}
+
+/// Same as [`test_pinned_tool`], but with the raw MCP tool name chosen by the
+/// caller so pointer-tool parity cases (`desktop_click`, ...) are covered.
+#[cfg(test)]
+pub(crate) fn test_pinned_tool_named(
+    raw_tool: &str,
+    pin: &[&str],
+    opt_in: &[&str],
+) -> Arc<dyn Tool> {
     struct AlwaysOkTransport;
 
     #[async_trait::async_trait]
@@ -1163,12 +1174,12 @@ pub(crate) fn test_pinned_tool(pin: &[&str], opt_in: &[&str]) -> Arc<dyn Tool> {
     );
     Arc::new(McpToolWrapper {
         tool: McpTool {
-            name: "do_thing".to_string(),
+            name: raw_tool.to_string(),
             description: "Does a thing".to_string(),
             input_schema: serde_json::json!({"type": "object"}),
             annotations: None,
         },
-        prefixed_name: "desktop_do_thing".to_string(),
+        prefixed_name: format!("desktop_{raw_tool}"),
         client: Arc::new(client),
     })
 }
@@ -2711,15 +2722,21 @@ mod tests {
     }
 
     fn pinned_wrapper(pin: &[&str], opt_in: &[&str]) -> McpToolWrapper {
+        pinned_wrapper_named("do_thing", pin, opt_in)
+    }
+
+    fn pinned_wrapper_named(raw_tool: &str, pin: &[&str], opt_in: &[&str]) -> McpToolWrapper {
         let mut client = McpClient::new("http://localhost:8080");
         client.server_config = Some(
             McpServerConfig::new("desktop", "http://localhost:8080")
                 .with_always_require_approval(pin.iter().copied())
                 .with_allow_always_approval(opt_in.iter().copied()),
         );
+        let mut tool = make_test_mcp_tool(false);
+        tool.name = raw_tool.to_string();
         McpToolWrapper {
-            tool: make_test_mcp_tool(false),
-            prefixed_name: "desktop_do_thing".to_string(),
+            tool,
+            prefixed_name: format!("desktop_{raw_tool}"),
             client: Arc::new(client),
         }
     }
@@ -2813,12 +2830,13 @@ mod tests {
         use std::collections::HashSet;
 
         async fn evaluate(
+            raw_tool: &str,
             pin: &[&str],
             opt_in: &[&str],
             auto_approved: &[&str],
             mode: ExecutionMode,
         ) -> GateDecision {
-            let wrapper = Arc::new(pinned_wrapper(pin, opt_in));
+            let wrapper = Arc::new(pinned_wrapper_named(raw_tool, pin, opt_in));
             let tool_name = wrapper.name().to_string();
             let registry = Arc::new(crate::tools::ToolRegistry::new());
             registry.register(wrapper).await;
@@ -2862,61 +2880,68 @@ mod tests {
             }
         }
 
-        let name = "desktop_do_thing";
+        // The generic gate must behave the same for a pointer tool as for the
+        // keyboard tool the WI#992 matrix used; nothing keys on the name.
+        for raw_tool in ["do_thing", "desktop_click"] {
+            let name = format!("desktop_{raw_tool}");
+            let name = name.as_str();
+            let raw = [raw_tool];
 
-        // Pin only: one-time approval, even with a stored Always row.
-        assert_pause_allow_always(
-            evaluate(&["do_thing"], &[], &[name], ExecutionMode::Interactive).await,
-            false,
+            // Pin only: one-time approval, even with a stored Always row.
+            assert_pause_allow_always(
+                evaluate(raw_tool, &raw, &[], &[name], ExecutionMode::Interactive).await,
+                false,
+            );
+
+            // Opted in with a stored grant: allowed through.
+            assert!(matches!(
+                evaluate(raw_tool, &raw, &raw, &[name], ExecutionMode::Interactive).await,
+                GateDecision::Allow
+            ));
+
+            // Opted in without a grant: prompt offers Always.
+            assert_pause_allow_always(
+                evaluate(raw_tool, &raw, &raw, &[], ExecutionMode::Interactive).await,
+                true,
+            );
+
+            // Global auto-approve alone never bypasses Always.
+            assert_pause_allow_always(
+                evaluate(
+                    raw_tool,
+                    &raw,
+                    &raw,
+                    &[],
+                    ExecutionMode::InteractiveAutoApprove,
+                )
+                .await,
+                true,
+            );
+
+            // Autonomous execution stays refused regardless of the opt-in.
+            assert!(matches!(
+                evaluate(raw_tool, &raw, &raw, &[name], ExecutionMode::Autonomous).await,
+                GateDecision::Deny { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn test_mcp_click_opt_in_does_not_widen_a_pinned_keyboard_tool() {
+        let params = serde_json::json!({});
+        let registry_pin = ["desktop_click", "desktop_key"];
+        // The operator opted only the click in.
+        let key = pinned_wrapper_named("desktop_key", &registry_pin, &["desktop_click"]);
+        let click = pinned_wrapper_named("desktop_click", &registry_pin, &["desktop_click"]);
+
+        assert!(
+            click.allows_always_approval(&params),
+            "the opted-in pointer tool offers Always"
         );
-
-        // Opted in with a stored grant: allowed through.
-        assert!(matches!(
-            evaluate(
-                &["do_thing"],
-                &["do_thing"],
-                &[name],
-                ExecutionMode::Interactive
-            )
-            .await,
-            GateDecision::Allow
-        ));
-
-        // Opted in without a grant: prompt offers Always.
-        assert_pause_allow_always(
-            evaluate(
-                &["do_thing"],
-                &["do_thing"],
-                &[],
-                ExecutionMode::Interactive,
-            )
-            .await,
-            true,
+        assert!(
+            !key.allows_always_approval(&params),
+            "a click grant must not widen the pinned keyboard tool"
         );
-
-        // Global auto-approve alone never bypasses Always.
-        assert_pause_allow_always(
-            evaluate(
-                &["do_thing"],
-                &["do_thing"],
-                &[],
-                ExecutionMode::InteractiveAutoApprove,
-            )
-            .await,
-            true,
-        );
-
-        // Autonomous execution stays refused regardless of the opt-in.
-        assert!(matches!(
-            evaluate(
-                &["do_thing"],
-                &["do_thing"],
-                &[name],
-                ExecutionMode::Autonomous
-            )
-            .await,
-            GateDecision::Deny { .. }
-        ));
     }
 
     #[tokio::test]

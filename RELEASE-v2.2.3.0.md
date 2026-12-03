@@ -468,6 +468,8 @@
 - **The pinned-tool Always grant is documented as the code behaves (WI#1006).**
   An older `always_allow` row does apply to a newly pinned tool once the
   operator adds `--allow-always-approval`; the tools README said it could not.
+  The computer-use README now recommends the opt-in for `desktop_click` as
+  well as the keyboard tools and states what a click grant widens (WI#1022).
 - **New operator material.**
   [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
   carries the Kimi `2.8.1` and OpenCode 2 `v2.4.3` bump records, the v2.4.3

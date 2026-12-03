@@ -5839,7 +5839,14 @@ function checkSameLineLink(command) {
 
 // The CLI can allow a hook that misses its 10 s deadline. Interrupt our own
 // synchronous classifier much earlier, including any legacy regex checks.
-const ANALYSIS_TIMEOUT_MS = 2_000;
+// Keep this at half the hook deadline at most, so a timeout here denies with
+// the message below instead of the CLI killing the hook. WI#1018: a failing
+// CI run measured 2.8 s on this classifier for the 16 KB brace command when
+// pinned to one core beside four busy loops, while the same input takes about
+// 0.55 s idle; the old 2 s budget therefore denied a command the classifier
+// can decide on a loaded runner. The saturated figure is the floor: do not
+// lower the budget below twice it.
+const ANALYSIS_TIMEOUT_MS = 5_000;
 
 function classify(command, depth = 0) {
   const denial = evaluate(command) ?? checkRmAssembly(command) ?? checkSameLineLink(command);
