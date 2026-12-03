@@ -1821,7 +1821,9 @@ pub(crate) fn test_wrapper_with_capabilities(
     name: &str,
     capabilities: Capabilities,
 ) -> Result<WasmToolWrapper, WasmError> {
-    let runtime = Arc::new(WasmToolRuntime::new(WasmRuntimeConfig::for_testing())?);
+    let runtime = Arc::new(WasmToolRuntime::new(
+        crate::tools::wasm::WasmRuntimeConfig::for_testing(),
+    )?);
     let prepared = Arc::new(PreparedModule::metadata_only(&runtime, name)?);
     Ok(WasmToolWrapper::new(runtime, prepared, capabilities))
 }

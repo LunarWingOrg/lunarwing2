@@ -259,7 +259,7 @@ async fn register_daemon_local_families(
     .expect("census wasm wrapper"); // safety: test-only
     registry.register(Arc::new(wasm_private)).await;
     registry
-        .register(crate::tools::mcp::client::test_pinned_tool(&[], &[]))
+        .register(crate::tools::mcp::test_pinned_tool(&[], &[]))
         .await;
 }
 
@@ -342,7 +342,7 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
     .expect("census wasm opt-in probe"); // safety: test-only
     assert!(wasm_opted_in.allows_shared_conversation());
 
-    let mcp_opted_in = crate::tools::mcp::client::test_tool_with_config(
+    let mcp_opted_in = crate::tools::mcp::test_tool_with_config(
         "do_thing",
         crate::tools::mcp::config::McpServerConfig::new("desktop", "http://localhost:8080")
             .with_allow_shared_conversation(true),
