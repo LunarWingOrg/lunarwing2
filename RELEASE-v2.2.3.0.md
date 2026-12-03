@@ -52,28 +52,29 @@ counts every note it cannot take.
   unstamped message on a custom `*-relay` channel is treated as private, logs
   one warning per channel, and disables the room gates (WI#961).
 - **LunarWing can see and operate an existing Wayland desktop (WI#948,
-  WI#950, WI#966, WI#967, WI#968, WI#1005, WI#1006, WI#1022).** `projects/computer-use/` is a stdio MCP
-  server that screenshots one monitor at a time and drives pointer, clicks,
-  drags, scrolling, key chords and text entry through either the wlroots
-  virtual-pointer/virtual-keyboard protocols or the XDG RemoteDesktop portal.
-  It opens no listener and uploads nothing; the only outbound connection is
-  the optional operator-configured LunarVision endpoint. **The connector is
-  live-tested, not just built.** A human-supervised pass on a live Sway
-  session (`wlr` backend) on 2026-11-30 connected, captured a monitor,
-  clicked into an editor, typed ASCII, accented Latin, Greek and emoji text
-  byte-exactly, sent a save chord, verified the file on disk and disconnected
-  cleanly (WI#927); the same pass also found a real defect, an asynchronous
-  save prompt racing the confirming keypress, now recorded as operator advice.
-  The connector suite is 149 headless tests and is the pre-tag gate in
-  `python-unit`. Input is fenced by a fresh single-use screenshot frame per
-  action and by approval: the pinned input tools can hold a persistent,
-  per-tool Always grant, and a `desktop_click` grant is documented as wider
-  than a keyboard grant because a click commits anywhere on the owner's
-  desktop (WI#992, WI#1022). A connector
-  screenshot is resized inside the connector's own
-  budget instead of failing the daemon's stdio line cap, and the engine stashes
-  an action image only for effects that carry one, so a room turn cannot
-  accumulate owner-screen bytes the result said were omitted.
+  WI#950, WI#966, WI#967, WI#968, WI#1005, WI#1006, WI#1022).**
+  `projects/computer-use/` is a stdio MCP server that screenshots one monitor
+  at a time and drives pointer, clicks, drags, scrolling, key chords and text
+  entry through either the wlroots virtual-pointer/virtual-keyboard protocols
+  or the XDG RemoteDesktop portal. It opens no listener and uploads nothing;
+  the only outbound connection is the optional operator-configured
+  LunarVision endpoint. **The connector is live-tested, not just built.** A
+  human-supervised pass on a live Sway session (`wlr` backend) on 2026-11-30
+  connected, captured a monitor, clicked into an editor, typed ASCII,
+  accented Latin, Greek and emoji text byte-exactly, sent a save chord,
+  verified the file on disk and disconnected cleanly (WI#927); the same pass
+  also found a real defect, an asynchronous save prompt racing the confirming
+  keypress, now recorded as operator advice. The connector suite is 149
+  headless tests and is the pre-tag gate in `python-unit`. Input is fenced by
+  a fresh single-use screenshot frame per action and by approval: the pinned
+  input tools can hold a persistent, per-tool Always grant, and a
+  `desktop_click` grant is documented as wider than a keyboard grant because
+  a click commits anywhere on the owner's desktop (WI#992, WI#1022). The
+  `portal` backend and the expansion steps are live-untested and named in
+  Known Limitations. A connector screenshot is resized inside the
+  connector's own budget instead of failing the daemon's stdio line cap, and
+  the engine stashes an action image only for effects that carry one, so a
+  room turn cannot accumulate owner-screen bytes the result said were omitted.
 - **The Study Notes pipeline counts every note it cannot take (WI#925,
   WI#932, WI#942, WI#943, WI#944, WI#965, WI#974).** Two published notes that
   normalize to one slug no longer overwrite each other: the first source in
