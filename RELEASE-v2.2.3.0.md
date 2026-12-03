@@ -630,15 +630,22 @@ do not replace those gates.
   is a heuristic EMA labelled `low` or `moderate`, not a probability, a
   percentile or an SLA. Cost calibration has no production baseline yet, so
   production cost remains unknown.
-- **Computer use has been live-tested only on Sway with the `wlr` backend.**
-  A human-supervised pass on 2026-11-30 connected, captured a monitor,
-  clicked, typed ASCII, accented Latin, Greek and emoji text, sent a save
-  chord, verified the file and disconnected cleanly (WI#927). The `portal`
-  backend (GNOME, KDE Plasma, COSMIC) and the failure-path steps — frame
-  reuse, monitor hotplug, dialog denial and revoke — have not been run; the
-  acceptance checklist in [`projects/computer-use/README.md`](projects/computer-use/README.md)
-  covers them. Asynchronous dialogs can race input: wait for the prompt frame
-  before confirming. The connector's `wlr` backend needs
+- **Computer use has been live-tested on the `wlr` backend only.** A
+  human-supervised pass on 2026-11-30 on a live Sway session connected,
+  captured a monitor, clicked into an editor, typed ASCII, accented Latin,
+  Greek and emoji text, sent a save chord, verified the file and disconnected
+  cleanly (WI#927); the automated suite is the pre-tag gate. What has not been
+  exercised live: the `portal` backend on GNOME, KDE Plasma or COSMIC, and the
+  acceptance steps outside that pass — the geometry match, the `region` zoom,
+  `ctrl+a`/Backspace/arrow/browser chords, scrolling, the drag, the frame-guard
+  negatives (spent or foreign frame, the 61-second expiry, monitor hotplug and
+  mid-drag unplug) and the portal revocation cases. The checklist in
+  [`projects/computer-use/README.md`](projects/computer-use/README.md) names
+  exactly which of its steps were covered. Asynchronous dialogs can race
+  input: wait for the prompt frame before confirming. On Hyprland with
+  `ecosystem:enforce_permissions` on, the compositor's own permission prompt
+  and the portal dialog remain the operator's gate, and a denied virtual
+  keyboard drops keys silently. The connector's `wlr` backend needs
   `grim`; the `portal` backend needs PyGObject and GStreamer's `pipewiresrc`.
 - **Room silence is a prompt instruction, not an enforced filter.** A model
   that emits text other than `NO_REPLY` is delivered to the room; only the
