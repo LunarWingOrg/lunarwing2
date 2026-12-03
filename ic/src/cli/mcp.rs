@@ -214,6 +214,12 @@ pub struct McpAddArgs {
     #[arg(long)]
     pub interactive_only: bool,
 
+    /// Allow this server's tools in shared conversations (group chats,
+    /// rooms). Off by default: a third-party server is private-only until
+    /// the operator opts in. --interactive-only still wins.
+    #[arg(long)]
+    pub allow_shared_conversation: bool,
+
     /// Raw MCP tool name that must be approved on every call in interactive
     /// turns, even when the session auto-approves tools; it never runs in
     /// routines, background jobs or missions (can be repeated)
@@ -280,6 +286,12 @@ pub struct McpUpdateArgs {
     /// or shared conversations. Omission keeps the stored setting.
     #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
     pub interactive_only: Option<bool>,
+
+    /// Set (or with `false`, lift) whether this server's tools may run in
+    /// shared conversations (group chats, rooms). Omission keeps the stored
+    /// setting; tools are private-only until this is set.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub allow_shared_conversation: Option<bool>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -677,6 +689,9 @@ fn apply_add_metadata(
     }
     if args.interactive_only {
         config = config.with_interactive_only(true);
+    }
+    if args.allow_shared_conversation {
+        config = config.with_allow_shared_conversation(true);
     }
     if !args.require_approval.is_empty() {
         config = config.with_always_require_approval(
@@ -1213,7 +1228,8 @@ async fn update_server(
     let approval_policy_changed = new_config.always_require_approval
         != existing.always_require_approval
         || new_config.allow_always_approval != existing.allow_always_approval
-        || new_config.interactive_only != existing.interactive_only;
+        || new_config.interactive_only != existing.interactive_only
+        || new_config.allow_shared_conversation != existing.allow_shared_conversation;
 
     if let Some(db) = db.as_ref() {
         crate::tools::mcp::config::persist_mcp_server_db(
@@ -1404,6 +1420,8 @@ fn build_update_config(
     // shared-conversation use of the server's tools unless the operator
     // explicitly asks for it.
     config.interactive_only = args.interactive_only.unwrap_or(existing.interactive_only);
+    config.allow_shared_conversation =
+        args.allow_shared_conversation.unwrap_or(existing.allow_shared_conversation);
     // Retain only the pin associated with the selected local runtime.
     config.provenance = existing.provenance.clone().map(|mut provenance| {
         match config.effective_transport() {
@@ -2346,6 +2364,7 @@ mod tests {
             "--command",
             "/usr/bin/python3",
             "--interactive-only",
+            "--allow-shared-conversation",
             "--require-approval",
             "desktop_type_text",
             "--require-approval",
@@ -2366,6 +2385,7 @@ mod tests {
         )
         .expect("config builds");
         assert!(config.interactive_only);
+        assert!(config.allow_shared_conversation);
         assert_eq!(
             config.always_require_approval,
             vec!["desktop_type_text".to_string(), "desktop_key".to_string()]
@@ -2377,6 +2397,7 @@ mod tests {
 
         let json = serde_json::to_value(&config).expect("serialize");
         assert_eq!(json["interactive_only"], true);
+        assert_eq!(json["allow_shared_conversation"], true);
         assert_eq!(
             json["allow_always_approval"],
             serde_json::json!(["desktop_type_text", "desktop_key"])
@@ -2607,6 +2628,7 @@ mod tests {
             require_approval: None,
             allow_always_approval: None,
             interactive_only: None,
+            allow_shared_conversation: None,
         };
         let updated = build_update_config(&args, &existing).expect("build update config");
         let provenance = updated.provenance.expect("provenance retained");
@@ -2640,6 +2662,7 @@ mod tests {
                 require_approval: None,
                 allow_always_approval: None,
                 interactive_only: None,
+                allow_shared_conversation: None,
             };
             let updated = build_update_config(&args, existing).expect("build update config");
             assert!(
@@ -2669,6 +2692,7 @@ mod tests {
             require_approval: None,
             allow_always_approval: None,
             interactive_only: None,
+            allow_shared_conversation: None,
         };
         let updated = build_update_config(&args, &existing).expect("build update config");
         updated

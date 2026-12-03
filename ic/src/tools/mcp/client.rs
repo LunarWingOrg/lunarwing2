@@ -992,6 +992,15 @@ impl McpToolWrapper {
             .is_some_and(|config| config.interactive_only)
     }
 
+    /// WI#1024: the operator explicitly opted this server in for shared
+    /// conversations. A server that declares nothing is private-only.
+    fn shared_conversation_opted_in(&self) -> bool {
+        self.client
+            .server_config
+            .as_ref()
+            .is_some_and(|config| config.allow_shared_conversation)
+    }
+
     /// The operator pinned this raw tool name with `--require-approval`.
     fn always_requires_approval(&self) -> bool {
         self.client.server_config.as_ref().is_some_and(|config| {
@@ -1071,9 +1080,11 @@ impl Tool for McpToolWrapper {
     }
 
     fn allows_shared_conversation(&self) -> bool {
-        // Interactive-only means "only in a private turn the owner is
-        // watching": never in a group chat or room either.
-        !self.interactive_only()
+        // WI#1024: fail closed. A third-party server's silence must not become
+        // consent for room use: the tool runs in a group chat or room only
+        // when the operator opted the server in. Interactive-only means "only
+        // in a private turn the owner is watching" and always wins.
+        self.shared_conversation_opted_in() && !self.interactive_only()
     }
 
     fn server_instructions(&self) -> Option<(&str, &str)> {
@@ -1125,6 +1136,22 @@ pub(crate) fn test_pinned_tool_named(
     pin: &[&str],
     opt_in: &[&str],
 ) -> Arc<dyn Tool> {
+    test_tool_with_config(
+        raw_tool,
+        McpServerConfig::new("desktop", "http://localhost:8080")
+            .with_always_require_approval(pin.iter().copied())
+            .with_allow_always_approval(opt_in.iter().copied()),
+    )
+}
+
+/// Test-only constructor for a real [`McpToolWrapper`] bound to an arbitrary
+/// server config, so gate tests can exercise the production room and approval
+/// logic (including the shared-conversation opt-in) end to end.
+#[cfg(test)]
+pub(crate) fn test_tool_with_config(
+    raw_tool: &str,
+    config: McpServerConfig,
+) -> Arc<dyn Tool> {
     struct AlwaysOkTransport;
 
     #[async_trait::async_trait]
@@ -1160,17 +1187,14 @@ pub(crate) fn test_pinned_tool_named(
         }
     }
 
+    let server_name = config.name.clone();
     let client = McpClient::new_with_transport(
-        "desktop",
+        server_name.clone(),
         Arc::new(AlwaysOkTransport),
         None,
         None,
         "default",
-        Some(
-            McpServerConfig::new("desktop", "http://localhost:8080")
-                .with_always_require_approval(pin.iter().copied())
-                .with_allow_always_approval(opt_in.iter().copied()),
-        ),
+        Some(config),
     );
     Arc::new(McpToolWrapper {
         tool: McpTool {
@@ -1179,7 +1203,7 @@ pub(crate) fn test_pinned_tool_named(
             input_schema: serde_json::json!({"type": "object"}),
             annotations: None,
         },
-        prefixed_name: format!("desktop_{raw_tool}"),
+        prefixed_name: format!("{server_name}_{raw_tool}"),
         client: Arc::new(client),
     })
 }
@@ -2564,7 +2588,50 @@ mod tests {
             )),
         );
         assert!(default.allows_autonomous_execution());
-        assert!(default.allows_shared_conversation());
+        assert!(
+            !default.allows_shared_conversation(),
+            "WI#1024: a server that never opted in is private-only in rooms"
+        );
+    }
+
+    /// WI#1024: MCP room use is operator opt-in; a server that declares
+    /// nothing is refused, and `interactive_only` overrides the opt-in.
+    #[test]
+    fn mcp_tools_are_private_only_in_shared_conversations_unless_opted_in() {
+        let default = wrapper_with_call_result(
+            serde_json::json!({"content": []}),
+            Some(McpServerConfig::new_stdio(
+                "files",
+                "connector",
+                Vec::new(),
+                HashMap::new(),
+            )),
+        );
+        assert!(!default.allows_shared_conversation());
+
+        let opted_in = wrapper_with_call_result(
+            serde_json::json!({"content": []}),
+            Some(
+                McpServerConfig::new_stdio("files", "connector", Vec::new(), HashMap::new())
+                    .with_allow_shared_conversation(true),
+            ),
+        );
+        assert!(opted_in.allows_shared_conversation());
+
+        let both = wrapper_with_call_result(
+            serde_json::json!({"content": []}),
+            Some(
+                McpServerConfig::new_stdio("files", "connector", Vec::new(), HashMap::new())
+                    .with_allow_shared_conversation(true)
+                    .with_interactive_only(true),
+            ),
+        );
+        assert!(!both.allows_shared_conversation());
+
+        // A tool with no server config at all (programmatic client) also
+        // fails closed.
+        let bare = wrapper_with_call_result(serde_json::json!({"content": []}), None);
+        assert!(!bare.allows_shared_conversation());
     }
 
     #[test]
@@ -2585,7 +2652,10 @@ mod tests {
             ApprovalRequirement::Always
         );
         assert!(!pinned.allows_autonomous_execution());
-        assert!(pinned.allows_shared_conversation());
+        assert!(
+            !pinned.allows_shared_conversation(),
+            "WI#1024: a pinned server without a room opt-in stays private-only"
+        );
 
         // The pin is per tool: the server's other tools are unaffected.
         let sibling = wrapper_with_call_result(
