@@ -8,8 +8,9 @@
 
 *The clan endures by what it will let itself see.*
 
-Shinobi endured, Kuran built the house, and a house in good order appoints
-its own inspector. **Metsuke is that office: the eyes attached within, whose
+Shinobi endured, Kuran built the connections and the clan house, and a clan house
+in good order appoints its own inspector.
+**Metsuke is that office: the eyes attached within, whose
 duty is to see and to report.** This release is shaped by it. Rooms learn to
 keep the owner's private context out of a shared conversation, seven tool
 families are brought under the room gate, and a census of the daemon's own
