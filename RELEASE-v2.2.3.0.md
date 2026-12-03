@@ -21,7 +21,7 @@ tree makes an offline build, the worker lanes move to reviewed pins with their
 exposure controls re-read against the pinned source, and a knowledge import
 counts every note it cannot take.
 
-### This is a draft. It needs many more further changes.
+### Draft status. Release date is set at the tag.
 
 **Release Date:** 2026-12-XX (Edit prior to release tag)
 
