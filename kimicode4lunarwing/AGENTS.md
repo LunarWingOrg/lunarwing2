@@ -199,6 +199,15 @@ routes and discovery. The bundled gateway cannot read
 Unreviewed bundle hashes fail the build. Review both feedback paths at the next
 pin and re-run the offline real-CLI gate, including the loopback KAP probe.
 
+The KAP probe (`does not register KAP feedback routes`) starts a real `kimi web`
+and reads its first stdout line, so its deadlines track a cold `node` start of
+the whole bundle rather than a fixed model call: startup gets 60 s and the HTTP
+requests 30 s on their own signal, under a 120 s test timeout, so a slow loaded
+builder reports the child's stderr instead of aborting the file. It measured
+1.4 s idle, 6.0 s at 16 busy loops and 12.4 s at 48 (WI#1025, after a 20 s
+deadline aborted at 20.1 s on a loaded builder and failed the candidate build);
+the startup budget is the one to re-measure when the pin or the probe changes.
+
 The in-image `npm test` runs as root inside rootless BuildKit, which grants no `CAP_SYS_PTRACE`. The root `worker-kimi-ts` lane passed such reads in master pipeline 6308 while the image build failed on them, so only the protected candidate build catches this. A root test therefore cannot read another uid's `/proc/<pid>/{exe,environ,fd}`. Tests that inspect the dropped runner read those entries through a capability-free probe on the runner's own uid (`runnerProc` in `entrypoint_config_test.ts` and `task_runner_client_test.ts`). The world-readable `/proc/<pid>/stat` and `status` need no probe. To reproduce the gate's shape on a host, run the suite under `podman unshare setpriv --bounding-set=-sys_ptrace --`.
 
 ## Do Not
