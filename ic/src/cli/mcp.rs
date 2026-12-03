@@ -1420,8 +1420,9 @@ fn build_update_config(
     // shared-conversation use of the server's tools unless the operator
     // explicitly asks for it.
     config.interactive_only = args.interactive_only.unwrap_or(existing.interactive_only);
-    config.allow_shared_conversation =
-        args.allow_shared_conversation.unwrap_or(existing.allow_shared_conversation);
+    config.allow_shared_conversation = args
+        .allow_shared_conversation
+        .unwrap_or(existing.allow_shared_conversation);
     // Retain only the pin associated with the selected local runtime.
     config.provenance = existing.provenance.clone().map(|mut provenance| {
         match config.effective_transport() {

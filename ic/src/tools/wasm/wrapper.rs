@@ -1830,7 +1830,8 @@ pub(crate) fn test_wrapper_with_capabilities(
 
 fn approval_requirement_for(
     capabilities: &Capabilities,
-) -> crate::tools::tool::ApprovalRequirement {    if capabilities.ssh.is_some() {
+) -> crate::tools::tool::ApprovalRequirement {
+    if capabilities.ssh.is_some() {
         return crate::tools::tool::ApprovalRequirement::Always;
     }
     match capabilities.approval {
@@ -2652,11 +2653,9 @@ mod tests {
     /// when the declaration opts in.
     #[test]
     fn wasm_tool_shared_conversation_requires_explicit_opt_in() {
-        let private = super::test_wrapper_with_capabilities(
-            "census_wasm_private",
-            Capabilities::default(),
-        )
-        .unwrap();
+        let private =
+            super::test_wrapper_with_capabilities("census_wasm_private", Capabilities::default())
+                .unwrap();
         assert!(
             !private.allows_shared_conversation(),
             "a capability file without the room knob must be refused in a room"
@@ -2671,8 +2670,7 @@ mod tests {
 
         let mut ssh_caps = Capabilities::default().with_shared_conversation(true);
         ssh_caps.ssh = Some(crate::tools::wasm::SshCapability::default());
-        let ssh_tool =
-            super::test_wrapper_with_capabilities("census_wasm_ssh", ssh_caps).unwrap();
+        let ssh_tool = super::test_wrapper_with_capabilities("census_wasm_ssh", ssh_caps).unwrap();
         assert!(
             !ssh_tool.allows_shared_conversation(),
             "the ssh capability must stay private-only whatever the opt-in says"
@@ -5860,7 +5858,8 @@ mod tests {
         }
     }
 
-    fn mock_gotify_capabilities(sidecar: &str, base_url: &str) -> Capabilities {        use crate::tools::wasm::{CapabilitiesFile, EndpointPattern};
+    fn mock_gotify_capabilities(sidecar: &str, base_url: &str) -> Capabilities {
+        use crate::tools::wasm::{CapabilitiesFile, EndpointPattern};
 
         let mut caps = CapabilitiesFile::from_json(sidecar)
             .expect("parse Gotify capabilities")

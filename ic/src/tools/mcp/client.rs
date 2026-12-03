@@ -1148,10 +1148,7 @@ pub(crate) fn test_pinned_tool_named(
 /// server config, so gate tests can exercise the production room and approval
 /// logic (including the shared-conversation opt-in) end to end.
 #[cfg(test)]
-pub(crate) fn test_tool_with_config(
-    raw_tool: &str,
-    config: McpServerConfig,
-) -> Arc<dyn Tool> {
+pub(crate) fn test_tool_with_config(raw_tool: &str, config: McpServerConfig) -> Arc<dyn Tool> {
     struct AlwaysOkTransport;
 
     #[async_trait::async_trait]

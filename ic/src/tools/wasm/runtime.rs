@@ -147,10 +147,7 @@ impl PreparedModule {
     ///
     /// The empty component (valid header, no sections) has no exports; these
     /// tests only query the wrapper's gate decisions, never instantiate it.
-    pub(crate) fn metadata_only(
-        runtime: &WasmToolRuntime,
-        name: &str,
-    ) -> Result<Self, WasmError> {
+    pub(crate) fn metadata_only(runtime: &WasmToolRuntime, name: &str) -> Result<Self, WasmError> {
         // Component binary header: magic `\0asm`, version 0x000d, layer 0x0001.
         const EMPTY_COMPONENT: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
         let component = wasmtime::component::Component::new(runtime.engine(), EMPTY_COMPONENT)

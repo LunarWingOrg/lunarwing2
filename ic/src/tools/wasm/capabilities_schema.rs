@@ -179,9 +179,9 @@ impl CapabilitiesFile {
             "config",
         ];
 
-        let mut object = value.as_object().ok_or_else(|| {
-            serde_json::Error::custom("capabilities file must be a JSON object")
-        })?;
+        let mut object = value
+            .as_object()
+            .ok_or_else(|| serde_json::Error::custom("capabilities file must be a JSON object"))?;
 
         for key in object.keys() {
             if !CAPABILITY_KEYS.contains(&key.as_str())

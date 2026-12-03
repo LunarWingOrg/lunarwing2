@@ -4559,7 +4559,8 @@ mod tests {
     /// WI#933: approval-requiring tools are auto-denied in a WeeChat IRC room
     /// rather than parking the thread on a prompt everyone in the room sees.
     #[tokio::test]
-    async fn approval_requiring_tools_are_denied_in_weechat_group_buffers_but_allowed_in_dms() {        use crate::llm::Role;
+    async fn approval_requiring_tools_are_denied_in_weechat_group_buffers_but_allowed_in_dms() {
+        use crate::llm::Role;
 
         let group_provider = Arc::new(PrivateOnlyLoopProvider {
             tool_name: "shell",
