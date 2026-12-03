@@ -60,6 +60,15 @@ pub struct CapabilitiesFile {
     #[serde(default)]
     pub approval: Option<WasmApprovalPolicy>,
 
+    /// Whether this tool may run in a shared conversation (a group chat or a
+    /// room where people other than the owner read the replies).
+    ///
+    /// Defaults to `false` (private-only). A tool opts in with
+    /// `"shared_conversation": true`; the `ssh` capability is refused in
+    /// rooms regardless.
+    #[serde(default)]
+    pub shared_conversation: Option<bool>,
+
     /// HTTP request capability.
     #[serde(default)]
     pub http: Option<HttpCapabilitySchema>,
@@ -106,19 +115,112 @@ pub struct CapabilitiesFile {
 
 /// Maximum length for the description field to prevent memory abuse.
 const MAX_DESCRIPTION_CHARS: usize = 4096;
+
+/// Every key a tool capabilities file may declare, at its top level or inside
+/// a nested `capabilities` object.
+const CAPABILITY_KEYS: &[&str] = &[
+    "description",
+    "version",
+    "wit_version",
+    "approval",
+    "shared_conversation",
+    "http",
+    "secrets",
+    "tool_invoke",
+    "workspace",
+    "webhook",
+    "ssh",
+    "auth",
+    "setup",
+    "capabilities",
+];
+
 impl CapabilitiesFile {
     /// Parse from JSON string.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        let mut caps = serde_json::from_str::<Self>(json).map(Self::resolve_nested)?;
-        caps.enforce_limits();
-        Ok(caps)
+        Self::from_value(serde_json::from_str(json)?)
     }
 
     /// Parse from JSON bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let mut caps = serde_json::from_slice::<Self>(bytes).map(Self::resolve_nested)?;
+        Self::from_value(serde_json::from_slice(bytes)?)
+    }
+
+    fn from_value(value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        Self::reject_unknown_keys(&value)?;
+        let mut caps = serde_json::from_value::<Self>(value).map(Self::resolve_nested)?;
         caps.enforce_limits();
         Ok(caps)
+    }
+
+    /// Reject unknown capability keys instead of silently dropping them.
+    ///
+    /// `serde(deny_unknown_fields)` cannot be used here: `CapabilitiesFile` is
+    /// flattened into `ChannelCapabilitiesSchema`, where serde documents the
+    /// attribute as unsupported, and it would also reject channel-only keys
+    /// such as `channel`. This walk gives the same fail-closed guarantee for
+    /// tool sidecars: a misspelled room knob (`shared_converstion`) or an
+    /// unsupported key is a load error, never a silent widening.
+    fn reject_unknown_keys(value: &serde_json::Value) -> Result<(), serde_json::Error> {
+        use serde::de::Error as _;
+
+        // Legacy manifest metadata and channel-entry fields are accepted on
+        // channel-style files and ignored by the tool runtime; capability
+        // grants themselves are strict.
+        const MANIFEST_METADATA_KEYS: &[&str] = &[
+            "name",
+            "display_name",
+            "tools",
+            // Pre-schema manifests carried the parameter block inline; the
+            // WASM export superseded it and it grants nothing (issue test:
+            // `test_parameters_field_silently_ignored`).
+            "parameters",
+            "license",
+            "license_notice",
+            // Channel entry fields (ChannelCapabilitiesFile parses these
+            // itself; this keeps the documented cross-parse working).
+            "type",
+            "config",
+        ];
+
+        let mut object = value
+            .as_object()
+            .ok_or_else(|| serde_json::Error::custom("capabilities file must be a JSON object"))?;
+
+        for key in object.keys() {
+            if !CAPABILITY_KEYS.contains(&key.as_str())
+                && !MANIFEST_METADATA_KEYS.contains(&key.as_str())
+            {
+                return Err(serde_json::Error::custom(format!(
+                    "unknown capabilities key '{key}'; expected one of {CAPABILITY_KEYS:?} \
+                     (room opt-in is \"shared_conversation\")"
+                )));
+            }
+        }
+
+        let mut depth = 0usize;
+        while let Some(nested) = object.get("capabilities") {
+            depth += 1;
+            if depth > Self::MAX_NESTED_DEPTH {
+                break;
+            }
+            let nested = nested.as_object().ok_or_else(|| {
+                serde_json::Error::custom("\"capabilities\" must be a JSON object")
+            })?;
+            for key in nested.keys() {
+                // `channel` is the channel-specific grant block; channels are
+                // registered through their own wrapper, never this one.
+                if !CAPABILITY_KEYS.contains(&key.as_str()) && key != "channel" {
+                    return Err(serde_json::Error::custom(format!(
+                        "unknown capabilities key '{key}' inside \"capabilities\"; \
+                         expected one of {CAPABILITY_KEYS:?}"
+                    )));
+                }
+            }
+            object = nested;
+        }
+
+        Ok(())
     }
 
     /// Truncate oversized fields to prevent unbounded memory usage.
@@ -160,6 +262,7 @@ impl CapabilitiesFile {
             let inner = inner.resolve_nested_inner(depth + 1);
             self.description = self.description.or(inner.description);
             self.approval = self.approval.or(inner.approval);
+            self.shared_conversation = self.shared_conversation.or(inner.shared_conversation);
             self.http = self.http.or(inner.http);
             self.secrets = self.secrets.or(inner.secrets);
             self.tool_invoke = self.tool_invoke.or(inner.tool_invoke);
@@ -229,6 +332,7 @@ impl CapabilitiesFile {
     pub fn to_capabilities(&self) -> Capabilities {
         let mut caps = Capabilities {
             approval: self.approval.unwrap_or_default(),
+            shared_conversation: self.shared_conversation.unwrap_or(false),
             ..Capabilities::default()
         };
 
@@ -1898,5 +2002,81 @@ mod tests {
             super::MAX_DESCRIPTION_CHARS,
             desc.len()
         );
+    }
+
+    /// WI#1024: a capabilities file that does not opt in is private-only.
+    #[test]
+    fn test_shared_conversation_defaults_to_private_only() {
+        let caps = CapabilitiesFile::from_json(r#"{"description": "x"}"#).unwrap();
+        assert!(
+            !caps.to_capabilities().shared_conversation,
+            "a tool must not be room-usable unless its capabilities file opts in"
+        );
+    }
+
+    /// WI#1024: the opt-in is honored at the top level and inside the nested
+    /// `capabilities` wrapper channel-style manifests use.
+    #[test]
+    fn test_shared_conversation_opt_in_top_level_and_nested() {
+        let caps = CapabilitiesFile::from_json(r#"{"shared_conversation": true}"#).unwrap();
+        assert!(caps.to_capabilities().shared_conversation);
+
+        let nested =
+            CapabilitiesFile::from_json(r#"{"capabilities": {"shared_conversation": true}}"#)
+                .unwrap();
+        assert!(nested.to_capabilities().shared_conversation);
+    }
+
+    /// WI#1024: a misspelled or unsupported key is a load error instead of a
+    /// silently dropped grant (the fail-open shape WI#1009/WI#1015 fixed).
+    #[test]
+    fn test_unknown_capability_key_is_a_load_error() {
+        for json in [
+            r#"{"shared_converstion": true}"#,
+            r#"{"shared": true}"#,
+            r#"{"capabilities": {"interactive_only": true}}"#,
+        ] {
+            let err = CapabilitiesFile::from_json(json)
+                .expect_err(&format!("{json} must be rejected as an unknown key"));
+            assert!(
+                err.to_string().contains("unknown capabilities key"),
+                "unexpected error for {json}: {err}"
+            );
+        }
+    }
+
+    /// WI#1024: legacy manifest metadata (name/display_name/tools/license)
+    /// stays accepted so the shipped bundled sidecars keep loading, and a
+    /// channel-style file still cross-parses as documented.
+    #[test]
+    fn test_legacy_manifest_metadata_still_parses() {
+        let caps = CapabilitiesFile::from_json(
+            r#"{
+                "name": "gotify",
+                "display_name": "Gotify",
+                "tools": [],
+                "license": "MIT",
+                "license_notice": "notice",
+                "description": "send pushes",
+                "capabilities": { "http": {} }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(caps.description.as_deref(), Some("send pushes"));
+        assert!(caps.http.is_some());
+
+        let channel_style = CapabilitiesFile::from_json(
+            r#"{
+                "type": "channel",
+                "name": "weechat",
+                "config": {},
+                "capabilities": {
+                    "http": {},
+                    "channel": { "allowed_paths": ["/webhook/weechat"] }
+                }
+            }"#,
+        )
+        .expect("channel-style capabilities still cross-parse");
+        assert!(channel_style.http.is_some());
     }
 }

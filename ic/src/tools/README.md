@@ -374,9 +374,14 @@ the family coverage and the registered-tool count so dropping a registration
 entrypoint (the WI#1013 gap) fails instead of silently shrinking the census.
 WI#1013 gated the secrets, extension and skill inspection tools
 (`secret_list`, `tool_list`, `tool_search`, `tool_activate`,
-`extension_info`, `skill_list`, `skill_search`); the WASM and MCP wrappers are
-still outside the census because they are registered at runtime, not through a
-registry entrypoint.
+`extension_info`, `skill_list`, `skill_search`). WI#1024 closed the runtime
+lane: the census now also registers a representative WASM tool and MCP server,
+so a regression in either wrapper's room gate fails the count assertion.
+`WasmToolWrapper` is private-only unless its capabilities file declares
+`"shared_conversation": true`, and an unknown capability key (a misspelled
+room knob) is a load error. `McpToolWrapper` is private-only unless the
+operator opted the server in with `--allow-shared-conversation`;
+`--interactive-only` still wins.
 
 Capability actions are not `Tool` impls and cannot appear in the census. The
 Engine V2 `mission_*` verbs dispatch from `handle_mission_call` *before* the
@@ -468,8 +473,15 @@ refused, and the 50 MB `MAX_SAVE_TO_SIZE` cap applies.
   `McpToolWrapper::allows_autonomous_execution` returns `false` for a
   pinned tool: it never runs in routines, background jobs, missions or
   Engine V2 background threads. This also applies to the managed Study
-  Notes writer, whose write tools are pinned. `--interactive-only` is what
-  also keeps a server's unpinned tools and shared conversations out.
+  Notes writer, whose write tools are pinned.
+- `--allow-shared-conversation` (`allow_shared_conversation`): explicit
+  operator opt-in for group chats and rooms. Every server is private-only by
+  default (WI#1024): a third-party server's silence is not consent, so
+  `McpToolWrapper::allows_shared_conversation` returns `false` unless this is
+  set, and `--interactive-only` still wins. The v1 preflight and the Engine V2
+  effect adapter refuse the tool before execution. `lunarwing mcp update
+  --allow-shared-conversation true|false` changes the setting; omission keeps
+  the stored value.
 - `--allow-always-approval <TOOL>` (repeatable, `allow_always_approval`):
   separate operator opt-in that lets a tool already pinned by
   `--require-approval` offer the explicit **Always** approval option.

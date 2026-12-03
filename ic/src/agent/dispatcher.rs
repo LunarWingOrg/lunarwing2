@@ -4522,6 +4522,40 @@ mod tests {
         }
     }
 
+    /// WI#1024: a real `WasmToolWrapper` whose capability file omits the room
+    /// opt-in is refused in a WeeChat room before execution. This exercises
+    /// the production wrapper's gate through the v1 preflight, not a fixture.
+    #[tokio::test]
+    async fn wasm_tool_without_room_opt_in_is_denied_in_weechat_group_buffers() {
+        use crate::llm::Role;
+
+        let provider = Arc::new(PrivateOnlyLoopProvider {
+            tool_name: "census_wasm_room_probe",
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let tools = Arc::new(ToolRegistry::new());
+        let wrapper = crate::tools::wasm::wrapper::test_wrapper_with_capabilities(
+            "census_wasm_room_probe",
+            crate::tools::wasm::Capabilities::default(),
+        )
+        .expect("metadata-only wasm wrapper"); // safety: test-only
+        tools.register(Arc::new(wrapper)).await;
+
+        run_loop_turn(weechat_message(false), provider.clone(), tools).await;
+
+        let requests = provider.requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(requests.len(), 2, "tool turn + answer turn");
+        let denied = requests[1]
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("tool result");
+        assert!(
+            denied.content.contains("cannot run in shared channels"),
+            "a WASM tool without the room opt-in must be denied in a room: {}",
+            denied.content
+        );
+    }
+
     /// WI#933: approval-requiring tools are auto-denied in a WeeChat IRC room
     /// rather than parking the thread on a prompt everyone in the room sees.
     #[tokio::test]
