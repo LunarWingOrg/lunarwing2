@@ -470,6 +470,13 @@
   operator adds `--allow-always-approval`; the tools README said it could not.
   The computer-use README now recommends the opt-in for `desktop_click` as
   well as the keyboard tools and states what a click grant widens (WI#1022).
+- **MCP servers are now private-only in rooms by default (WI#1024).** A
+  server's tools stop running in group chats and rooms until the operator opts
+  the server in (`lunarwing mcp update <name> --allow-shared-conversation true`,
+  or the same flag on `mcp add`); `--interactive-only` still wins. Bundled
+  WASM tools are room-usable only when their capabilities file declares
+  `shared_conversation: true`, and the egress sinks (`gotify`,
+  `multica-bridge`, `vision-analyze`) stay private-only either way.
 - **New operator material.**
   [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
   carries the Kimi `2.8.1` and OpenCode 2 `v2.4.3` bump records, the v2.4.3
