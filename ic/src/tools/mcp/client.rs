@@ -2895,14 +2895,7 @@ mod tests {
 
             // Opted in with a stored grant: allowed through.
             assert!(matches!(
-                evaluate(
-                    raw_tool,
-                    &raw,
-                    &raw,
-                    &[name],
-                    ExecutionMode::Interactive
-                )
-                .await,
+                evaluate(raw_tool, &raw, &raw, &[name], ExecutionMode::Interactive).await,
                 GateDecision::Allow
             ));
 
@@ -2927,14 +2920,7 @@ mod tests {
 
             // Autonomous execution stays refused regardless of the opt-in.
             assert!(matches!(
-                evaluate(
-                    raw_tool,
-                    &raw,
-                    &raw,
-                    &[name],
-                    ExecutionMode::Autonomous
-                )
-                .await,
+                evaluate(raw_tool, &raw, &raw, &[name], ExecutionMode::Autonomous).await,
                 GateDecision::Deny { .. }
             ));
         }

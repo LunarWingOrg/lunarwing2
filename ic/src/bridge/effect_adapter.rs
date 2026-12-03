@@ -4269,11 +4269,8 @@ FINAL(echoed + "|" + http_result["error"])"#,
                 &[],
             ))
             .await;
-        let plain = EffectBridgeAdapter::new(
-            plain_tools,
-            safety(),
-            Arc::new(HookRegistry::default()),
-        );
+        let plain =
+            EffectBridgeAdapter::new(plain_tools, safety(), Arc::new(HookRegistry::default()));
         plain
             .auto_approve_tool(&ctx.user_id, "desktop_desktop_click")
             .await;
@@ -4298,11 +4295,8 @@ FINAL(echoed + "|" + http_result["error"])"#,
                 &["desktop_click"],
             ))
             .await;
-        let adapter = EffectBridgeAdapter::new(
-            opted_tools,
-            safety(),
-            Arc::new(HookRegistry::default()),
-        );
+        let adapter =
+            EffectBridgeAdapter::new(opted_tools, safety(), Arc::new(HookRegistry::default()));
         match adapter
             .execute_action("desktop_desktop_click", params.clone(), &lease, &ctx)
             .await
