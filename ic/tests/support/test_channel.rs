@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -59,6 +59,9 @@ pub struct TestChannel {
     pub responses: Arc<Mutex<Vec<OutgoingResponse>>>,
     /// Captured status events.
     status_events: Arc<Mutex<Vec<StatusUpdate>>>,
+    /// Signalled after every captured response or status event, so waits wake
+    /// on delivery instead of polling.
+    delivery_notify: Arc<Notify>,
     /// Statuses and responses in the exact order delivered through the channel.
     deliveries: Arc<Mutex<Vec<CapturedDelivery>>>,
     /// Lifecycle events reported by the agent, in arrival order. A std lock (never held
@@ -95,6 +98,7 @@ impl TestChannel {
             rx: Mutex::new(Some(rx)),
             responses: Arc::new(Mutex::new(Vec::new())),
             status_events: Arc::new(Mutex::new(Vec::new())),
+            delivery_notify: Arc::new(Notify::new()),
             deliveries: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
             tool_start_times: Arc::new(Mutex::new(HashMap::new())),
@@ -156,24 +160,44 @@ impl TestChannel {
     /// Wait until at least `n` responses have been captured, or `timeout` elapses.
     ///
     /// Returns whatever responses have been collected when the condition is met
-    /// or the timeout expires. Uses exponential backoff (50ms -> 100ms -> 200ms,
-    /// capped at 500ms) to reduce lock contention while staying responsive.
+    /// or the timeout expires. Wakes on delivery, so the wait itself does not
+    /// add polling load to a busy runner.
     pub async fn wait_for_responses(&self, n: usize, timeout: Duration) -> Vec<OutgoingResponse> {
+        self.wait_for_delivery(timeout, |responses, _| responses.len() >= n)
+            .await;
+        self.responses.lock().await.clone()
+    }
+
+    /// Wait until `ready` accepts the captured deliveries, or `timeout` elapses.
+    ///
+    /// Wakes on every response and status delivery instead of polling, so a
+    /// loaded runner is not polled by the test itself. Returns whether `ready`
+    /// was satisfied before the deadline.
+    pub async fn wait_for_delivery<F>(&self, timeout: Duration, mut ready: F) -> bool
+    where
+        F: FnMut(&[OutgoingResponse], &[StatusUpdate]) -> bool,
+    {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut interval = Duration::from_millis(50);
-        let max_interval = Duration::from_millis(500);
         loop {
+            // Register before checking, so a delivery that lands between the
+            // check and the select still wakes this waiter.
+            let notified = self.delivery_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
-                let guard = self.responses.lock().await;
-                if guard.len() >= n {
-                    return guard.clone();
+                let responses = self.responses.lock().await;
+                let statuses = self.status_events.lock().await;
+                if ready(&responses, &statuses) {
+                    return true;
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return self.responses.lock().await.clone();
+                return false;
             }
-            tokio::time::sleep(interval).await;
-            interval = (interval * 2).min(max_interval);
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep_until(deadline) => return false,
+            }
         }
     }
 
@@ -419,6 +443,7 @@ impl Channel for TestChannel {
                 response: response.clone(),
             });
         self.responses.lock().await.push(response);
+        self.delivery_notify.notify_waiters();
         Ok(())
     }
 
@@ -454,6 +479,7 @@ impl Channel for TestChannel {
             _ => {}
         }
         self.status_events.lock().await.push(status);
+        self.delivery_notify.notify_waiters();
         Ok(())
     }
 
@@ -477,6 +503,7 @@ impl Channel for TestChannel {
         response: OutgoingResponse,
     ) -> Result<(), ChannelError> {
         self.responses.lock().await.push(response);
+        self.delivery_notify.notify_waiters();
         Ok(())
     }
 

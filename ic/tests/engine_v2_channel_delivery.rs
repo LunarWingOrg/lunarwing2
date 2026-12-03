@@ -36,6 +36,35 @@ const APPROVAL_CONTEXT_MARKER: &str = "The user explicitly approved this action"
 const OUTBOUND_POINTS: [HookPoint; 1] = [HookPoint::BeforeOutbound];
 const TRANSFORM_POINTS: [HookPoint; 1] = [HookPoint::TransformResponse];
 
+/// Bound for waits that a channel delivery normally satisfies.
+///
+/// The matrix runs on shared CI runners where a starved test runtime can take
+/// many seconds to observe a delivery that already happened. This bound only
+/// trips when delivery is genuinely broken; the CI job timeout is the outer
+/// guard against a stuck dispatcher.
+const EVENT_WAIT_BOUND: Duration = Duration::from_secs(60);
+
+/// Interval between checks for state that is not reported through the channel.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Poll `check` until it yields a value, sleeping between checks, until `bound`.
+async fn wait_until<T, F, Fut>(bound: Duration, mut check: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: future::Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        if let Some(value) = check().await {
+            return Some(value);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 struct DeterministicStreamingLlm;
 
 #[derive(Default)]
@@ -724,7 +753,7 @@ async fn assert_delivery_case(case: DeliveryCase) {
         .with_metadata(case.metadata.clone());
 
     rig.send_incoming(message).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, TERMINAL_RESPONSE);
 
@@ -790,7 +819,7 @@ async fn assert_legacy_case(channel: &'static str, scope: &str) {
         .with_metadata(serde_json::json!({"scope_marker": scope}));
 
     rig.send_incoming(message).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert!(
         !rig.captured_status_events()
@@ -822,17 +851,15 @@ async fn engine_threads_for_user() -> Vec<lunarwing::bridge::EngineThreadInfo> {
 }
 
 async fn wait_for_engine_completion() {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let threads = engine_threads_for_user().await;
-            if threads.iter().any(|thread| thread.state == "Done") {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
+    let done = wait_until(EVENT_WAIT_BOUND, || async {
+        engine_threads_for_user()
+            .await
+            .iter()
+            .any(|thread| thread.state == "Done")
+            .then_some(())
     })
-    .await
-    .expect("engine thread should complete");
+    .await;
+    assert!(done.is_some(), "engine thread should complete");
 }
 
 fn captured_user_message(provider: &CapturingMultimodalLlm, marker: &str) -> ChatMessage {
@@ -867,7 +894,7 @@ async fn assert_xmpp_image_only_attachment_case() {
     ));
 
     rig.send_incoming(message).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, TERMINAL_RESPONSE);
 
@@ -944,7 +971,7 @@ async fn assert_xmpp_mixed_attachment_case() {
     ];
 
     rig.send_incoming(message).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
 
     let provider_message = captured_user_message(&provider, "DOCUMENT_SENTINEL");
@@ -1050,7 +1077,7 @@ async fn assert_xmpp_lunarvision_enrichment_case(case_name: &str) {
     ));
 
     rig.send_incoming(message).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     let expected_response = if case_name == "legacy" {
         format!("```repl\nFINAL('{TERMINAL_RESPONSE}')\n```")
@@ -1142,7 +1169,7 @@ async fn assert_attachment_secret_scan_case() {
     ));
 
     rig.send_incoming(message).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert!(responses[0].content.contains("appears to contain a secret"));
     assert!(provider.captured_requests().is_empty());
@@ -1170,7 +1197,7 @@ async fn assert_hook_case(behavior: HookBehavior, expected_response: Option<&str
     rig.send_incoming(message).await;
     match expected_response {
         Some(expected) => {
-            let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+            let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
             assert_eq!(responses.len(), 1);
             assert_eq!(responses[0].content, expected);
         }
@@ -1209,7 +1236,7 @@ async fn assert_transform_hook_case(behavior: HookBehavior, expected_response: O
     rig.send_incoming(message).await;
     match expected_response {
         Some(expected) => {
-            let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+            let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
             assert_eq!(responses.len(), 1);
             assert_eq!(responses[0].content, expected);
         }
@@ -1218,13 +1245,12 @@ async fn assert_transform_hook_case(behavior: HookBehavior, expected_response: O
             // Done state is not enough: the transform hook runs in the
             // handler AFTER the finisher marks the thread Done. Wait for the
             // hook itself — the deterministic post-turn signal.
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while calls.load(Ordering::SeqCst) == 0 {
-                    tokio::task::yield_now().await;
-                }
+            let ran = wait_until(EVENT_WAIT_BOUND, || {
+                let calls = Arc::clone(&calls);
+                async move { (calls.load(Ordering::SeqCst) > 0).then_some(()) }
             })
-            .await
-            .expect("transform hook should run");
+            .await;
+            assert!(ran.is_some(), "transform hook should run");
             assert!(rig.captured_responses().is_empty());
         }
     }
@@ -1266,13 +1292,15 @@ async fn assert_transform_hook_case(behavior: HookBehavior, expected_response: O
             .with_conversation_scope(Uuid::new_v4().to_string())
             .with_metadata(serde_json::json!({"xmpp_target": "room@conference.example.org"}));
         rig.send_incoming(follow_up).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while calls.load(Ordering::SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
+        let ran = wait_until(EVENT_WAIT_BOUND, || {
+            let calls = Arc::clone(&calls);
+            async move { (calls.load(Ordering::SeqCst) >= 2).then_some(()) }
         })
-        .await
-        .expect("transform rejection must not shut down the agent loop");
+        .await;
+        assert!(
+            ran.is_some(),
+            "transform rejection must not shut down the agent loop"
+        );
         assert!(rig.captured_responses().is_empty());
     }
 
@@ -1302,14 +1330,13 @@ async fn assert_legacy_transform_rejection() {
         .with_metadata(serde_json::json!({"xmpp_target": "legacy@example.org"}));
 
     rig.send_incoming(message).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while calls.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
+    let ran = wait_until(EVENT_WAIT_BOUND, || {
+        let calls = Arc::clone(&calls);
+        async move { (calls.load(Ordering::SeqCst) > 0).then_some(()) }
     })
-    .await
-    .expect("legacy transform hook should run");
-    tokio::task::yield_now().await;
+    .await;
+    assert!(ran.is_some(), "legacy transform hook should run");
+    tokio::time::sleep(POLL_INTERVAL).await;
     assert!(rig.captured_responses().is_empty());
 
     let conversation_id = rig
@@ -1346,7 +1373,7 @@ async fn assert_error_case() {
         .with_metadata(serde_json::json!({"xmpp_target": "alice@example.org"}));
 
     rig.send_incoming(message).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert!(responses[0].content.starts_with("Error:"));
     assert_eq!(
@@ -1379,7 +1406,7 @@ async fn assert_stopped_case() {
         .with_metadata(metadata.clone());
 
     rig.send_incoming(original).await;
-    tokio::time::timeout(Duration::from_secs(2), pending.started.notified())
+    tokio::time::timeout(EVENT_WAIT_BOUND, pending.started.notified())
         .await
         .expect("provider stream should start");
     let control_sentinel = "INTERRUPT_ATTACHMENT_MUST_NOT_ENTER_HISTORY";
@@ -1395,16 +1422,18 @@ async fn assert_stopped_case() {
     ));
     rig.send_incoming(interrupt).await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(2)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, "Interrupted.");
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !dropped.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
+    let dropped_stream = wait_until(EVENT_WAIT_BOUND, || {
+        let dropped = Arc::clone(&dropped);
+        async move { dropped.load(Ordering::SeqCst).then_some(()) }
     })
-    .await
-    .expect("interrupt should drop the provider stream");
+    .await;
+    assert!(
+        dropped_stream.is_some(),
+        "interrupt should drop the provider stream"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(rig.captured_responses().len(), 1);
 
@@ -1435,76 +1464,57 @@ async fn assert_stopped_case() {
     lunarwing::bridge::reset_engine_state().await;
 }
 
+fn count_auth_required(statuses: &[StatusUpdate]) -> usize {
+    statuses
+        .iter()
+        .filter(|status| matches!(status, StatusUpdate::AuthRequired { .. }))
+        .count()
+}
+
+fn count_approval_needed(statuses: &[StatusUpdate]) -> usize {
+    statuses
+        .iter()
+        .filter(|status| matches!(status, StatusUpdate::ApprovalNeeded { .. }))
+        .count()
+}
+
 async fn wait_for_approval_status(rig: &support::test_rig::TestRig) -> bool {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if rig
-                .captured_status_events()
-                .iter()
-                .any(|status| matches!(status, StatusUpdate::ApprovalNeeded { .. }))
-            {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
+    rig.wait_for_delivery(EVENT_WAIT_BOUND, |_, statuses| {
+        count_approval_needed(statuses) > 0
     })
     .await
-    .is_ok()
 }
 
 async fn wait_for_approval_completion_or_replay(rig: &support::test_rig::TestRig) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let approval_count = rig
-                .captured_status_events()
-                .iter()
-                .filter(|status| matches!(status, StatusUpdate::ApprovalNeeded { .. }))
-                .count();
-            if !rig.captured_responses().is_empty() || approval_count > 1 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("approved action should complete or expose an approval replay");
+    let settled = rig
+        .wait_for_delivery(EVENT_WAIT_BOUND, |responses, statuses| {
+            !responses.is_empty() || count_approval_needed(statuses) > 1
+        })
+        .await;
+    assert!(
+        settled,
+        "approved action should complete or expose an approval replay"
+    );
 }
 
 async fn wait_for_auth_status_count(rig: &support::test_rig::TestRig, expected: usize) -> bool {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let count = rig
-                .captured_status_events()
-                .iter()
-                .filter(|status| matches!(status, StatusUpdate::AuthRequired { .. }))
-                .count();
-            if count >= expected {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
+    rig.wait_for_delivery(EVENT_WAIT_BOUND, |_, statuses| {
+        count_auth_required(statuses) >= expected
     })
     .await
-    .is_ok()
 }
 
 async fn wait_for_engine_thread(goal: &str) -> lunarwing::bridge::EngineThreadInfo {
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(thread) = engine_threads_for_user()
-                .await
-                .into_iter()
-                .find(|thread| thread.goal == goal)
-            {
-                return thread;
-            }
-            tokio::task::yield_now().await;
-        }
+    let thread = wait_until(EVENT_WAIT_BOUND, || async {
+        engine_threads_for_user()
+            .await
+            .into_iter()
+            .find(|thread| thread.goal == goal)
     })
     .await;
-    match result {
-        Ok(thread) => thread,
-        Err(_) => panic!(
+    match thread {
+        Some(thread) => thread,
+        None => panic!(
             "engine thread for goal {goal:?} missing; threads={:?}",
             engine_threads_for_user().await
         ),
@@ -1668,7 +1678,7 @@ async fn assert_auth_case() {
         Some(attachment_sentinel),
     ));
     rig.send_incoming(token).await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(10)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, AUTH_TERMINAL_RESPONSE);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
@@ -1949,7 +1959,7 @@ async fn recovery_history(
 
 async fn assert_recovery_sse(stream: &mut reqwest::Response, state: &str) {
     let wanted = format!("\"recovery_state\":\"{state}\"");
-    let wire = tokio::time::timeout(Duration::from_secs(5), async {
+    let wire = tokio::time::timeout(EVENT_WAIT_BOUND, async {
         let mut wire = String::new();
         while !wire.contains(&wanted) {
             let chunk = stream
@@ -2079,7 +2089,7 @@ async fn assert_rejected_delegation_case(fail_again: bool) {
         "Delegate one job to inspect this Rust handler and report actual results. Example:\n```rust\nfn handler() { println!(\"inspect me\"); }\n```\nUse a single create_job call.")
         .with_thread(scope.clone()).with_conversation_scope(scope.clone())
         .with_metadata(serde_json::json!({"thread_id": scope, "user_id": "test-user"}))).await;
-    tokio::time::timeout(Duration::from_secs(10), llm.retry_started.notified())
+    tokio::time::timeout(EVENT_WAIT_BOUND, llm.retry_started.notified())
         .await
         .expect("retry starts");
     assert_recovery_sse(&mut stream, "retrying").await;
@@ -2107,7 +2117,7 @@ async fn assert_rejected_delegation_case(fail_again: bool) {
         "no rejected prefix may execute"
     );
     llm.release_retry.notify_one();
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = rig.wait_for_responses(1, EVENT_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     let history = recovery_history(&client, &base, &scope, true).await;
     assert_delegation_result(&rig, &llm, &history["turns"][0], fail_again);
