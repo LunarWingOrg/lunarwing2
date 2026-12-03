@@ -4350,6 +4350,53 @@ mod tests {
         );
     }
 
+    /// WI#1002: the host-reach tools gate the same way. `list_dir`
+    /// enumerates any path the daemon can read, `http` drives the owner's
+    /// injected credentials at allowlisted hosts, and `image_generate`
+    /// spends the owner's image-API credits even though a room never
+    /// displays the result. All three are refused before execution.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn room_host_reach_tools_are_denied() {
+        use crate::tools::builtin::{HttpTool, ImageGenerateTool, ListDirTool};
+
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register_sync(Arc::new(ListDirTool::new()));
+        tools.register_sync(Arc::new(HttpTool::new()));
+        tools.register_sync(Arc::new(ImageGenerateTool::new(
+            "http://127.0.0.1:1/v1".to_string(),
+            "unused".to_string(),
+            "unused".to_string(),
+        )));
+
+        let mut failures = Vec::new();
+        for (name, arguments) in [
+            ("list_dir", serde_json::json!({ "path": "/" })),
+            ("http", serde_json::json!({ "url": "https://example.com" })),
+            ("image_generate", serde_json::json!({ "prompt": "a cat" })),
+        ] {
+            let tool = tools.get(name).await.expect("registered host-reach tool");
+            if tool.allows_shared_conversation() {
+                failures.push(format!("{name} is not private-only"));
+            }
+            let call = ToolCall {
+                id: crate::llm::generate_tool_call_id(0, 0),
+                name: name.to_string(),
+                arguments,
+                reasoning: None,
+            };
+            let outputs =
+                run_memory_batch_turn(weechat_message(false), vec![call], Arc::clone(&tools)).await;
+            match outputs.first() {
+                Some(output) if output.contains("cannot run in shared channels") => {}
+                other => failures.push(format!(
+                    "{name} was not refused before execution: {other:?}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// WI#1004: a direct conversation keeps full access to the same four
     /// tools; they execute instead of being refused by the shared gate.
     #[cfg(feature = "libsql")]

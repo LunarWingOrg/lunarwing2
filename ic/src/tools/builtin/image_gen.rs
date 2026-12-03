@@ -201,6 +201,14 @@ impl Tool for ImageGenerateTool {
         "image_generate"
     }
 
+    /// WI#1002: generated images are never handed to the engine in a shared
+    /// conversation (the dispatcher replaces them with an omitted-images
+    /// note), so a room turn can only spend the owner's image-API credits.
+    /// The paid outbound call stays a direct-conversation capability.
+    fn allows_shared_conversation(&self) -> bool {
+        false
+    }
+
     fn description(&self) -> &str {
         "Generate an image from a text prompt using an AI image generation model (e.g., FLUX). Returns the generated image data."
     }
@@ -330,8 +338,17 @@ mod tests {
         );
 
         let schema = tool.parameters_schema();
-        assert!(schema["properties"]["prompt"].is_object());
-        assert!(schema["properties"]["size"].is_object());
+        assert!(
+            schema["properties"]["prompt"].is_object(),
+            "prompt parameter must be advertised"
+        );
+        assert!(
+            schema["properties"]["size"].is_object(),
+            "size parameter must be advertised"
+        );
+        // WI#1002: the paid outbound call is a direct-conversation capability;
+        // a room would only get the omitted-images note back.
+        assert!(!tool.allows_shared_conversation());
     }
 
     #[tokio::test]

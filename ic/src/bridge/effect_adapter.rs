@@ -788,6 +788,10 @@ impl EffectBridgeAdapter {
     ///   `id`/`_args` is refused as a rename (see
     ///   [`MISSION_UPDATE_MISSION_THREAD_ALLOWED_PARAMS`], run-107 GM-1,
     ///   run-111 HB-1);
+    /// - shared conversations are refused every mission verb (WI#1002): the
+    ///   mutating verbs change or delete the owner's missions and both read
+    ///   verbs return owner-scope content, and no approval or stored grant
+    ///   may allow them;
     /// - persisted `tool_permissions.<verb>` = disabled denies the call, and
     ///   a settings-store read error fails closed for the mutating verbs
     ///   (read-only verbs keep the registry path's deny-the-grant fallback);
@@ -808,9 +812,10 @@ impl EffectBridgeAdapter {
     /// every v2 `ActionDef` declares `requires_approval: false` by
     /// construction, so the flag itself says nothing about the tier.
     /// Autonomous Mission threads must steer their own missions and routines
-    /// are created from shared channels by design, so the
-    /// shared-conversation, non-Foreground-`Always` and needs-prompt gates
-    /// stay off. The pre-flight auth gate is a no-op for capability actions
+    /// are created from direct channels by design, and shared conversations
+    /// are refused by the arm above. The non-Foreground-`Always` and
+    /// needs-prompt gates stay off. The pre-flight auth gate is a no-op for
+    /// capability actions
     /// (they hold no credential registrations). Note the scope this leaves
     /// open: any Foreground or Mission thread may steer *any* of the
     /// owner's missions by name or UUID, not just the mission it belongs to
@@ -870,15 +875,17 @@ impl EffectBridgeAdapter {
             });
         }
 
-        // WI#1004: the mission read verbs dispatch before the registry-tool
-        // gate stack, so they carry their own shared-conversation arm.
-        // `mission_history` renders each run's `result_summary` — arbitrary
-        // agent output from another turn — which is the same owner-scope
-        // content v1's `routine_history` refuses in a room. `routine_history`
-        // redirects here (WI#269), so without this arm the redirect would be
-        // the bypass. `mission_list` stays metadata-only, and its
-        // shared-conversation decision belongs with v1's `routine_list`.
-        if context.shared_conversation && action_name == "mission_history" {
+        // WI#1002 (maintainer scope addition): the mission verbs dispatch
+        // from `handle_mission_call` before the registry-tool gate stack, so
+        // the shared-conversation arm at the end of `execute_action_internal`
+        // never runs for them. Refuse the whole verb set in a room: the
+        // mutating verbs rewrite or delete the owner's missions, and both
+        // read verbs return owner-scope content (`mission_history` renders
+        // each run's `result_summary`, `mission_list` enumerates the owner's
+        // mission inventory). Same ordering as the Research/Mission
+        // refusals: before the permission read, the supervision pause and
+        // any stored grant, so no approval can allow the call.
+        if context.shared_conversation && MISSION_ACTION_NAMES.contains(&action_name) {
             return Some(EngineError::LeaseDenied {
                 reason: format!(
                     "Tool '{action_name}' cannot run in shared conversations. Ask the user to \
@@ -2929,37 +2936,65 @@ mod tests {
         );
     }
 
-    /// WI#1004: `routine_history` redirects to `mission_history` in Engine V2,
-    /// and `mission_history` renders each run's `result_summary`. The mission
-    /// read verbs dispatch before the registry gate stack, so their own
-    /// shared-conversation arm is what keeps that content out of a room.
+    /// WI#1002 (maintainer scope addition): every `mission_*` verb dispatches
+    /// from `handle_mission_call` before the registry-tool gate stack, so the
+    /// shared-conversation arm has to live in `gate_mission_call`. The whole
+    /// verb set is refused in a room: the mutating verbs change or delete the
+    /// owner's missions, and both read verbs return owner-scope content
+    /// (`mission_history` renders each run's `result_summary`; `mission_list`
+    /// enumerates the owner's mission inventory, which v1's `routine_list`
+    /// also refuses). The refusal precedes the supervision pause and the
+    /// permission read, so it is not an approval prompt and a stored
+    /// `always_allow` row cannot grant the call.
     #[cfg(feature = "libsql")]
     #[tokio::test]
-    async fn mission_history_is_refused_in_shared_conversations() {
+    async fn mission_verbs_are_refused_in_shared_conversations() {
         let (adapter, mgr, _store) = adapter_with_mission_manager_parts();
         adapter.set_mission_manager(mgr).await;
 
+        // Enumerate the action defs the daemon advertises for the `missions`
+        // capability rather than a hand-kept verb list, so a new verb cannot
+        // skip the room refusal.
+        let verbs: Vec<String> = mission_action_defs()
+            .iter()
+            .map(|def| def.name.clone())
+            .collect();
+
+        // A stored always_allow row for every verb must not weaken the arm.
+        let settings = Arc::new(TestSettingsStore::default());
+        for verb in &verbs {
+            settings
+                .set_setting(
+                    "test_user",
+                    &format!("tool_permissions.{verb}"),
+                    &serde_json::json!("always_allow"),
+                )
+                .await
+                .expect("persist setting");
+        }
+        adapter
+            .set_settings_store(settings as Arc<dyn SettingsStore + Send + Sync>)
+            .await;
+
         let mut context = exec_ctx(lunarwing_engine::ThreadId::new(), Some("call_mission"));
         context.shared_conversation = true;
-        let result = adapter
-            .execute_action(
-                "mission_history",
-                serde_json::json!({ "name": "self-improvement" }),
-                &lease(),
-                &context,
-            )
-            .await;
-        assert!(
-            matches!(
-                result,
-                Err(EngineError::LeaseDenied { ref reason })
-                    if reason.contains("shared conversations")
-            ),
-            "mission_history must be refused in a shared conversation, got: {result:?}"
-        );
+        for verb in &verbs {
+            let result = adapter
+                .execute_action(verb, serde_json::json!({}), &lease(), &context)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(EngineError::LeaseDenied { ref reason })
+                        if reason.contains("shared conversations")
+                ),
+                "{verb} must be refused in a shared conversation without an approval \
+                 prompt, got: {result:?}"
+            );
+        }
 
-        // A direct conversation is not refused by the shared arm; the lookup
-        // then fails on its own because no mission has that name.
+        // A direct conversation is not refused by the shared arm; the call
+        // reaches the verb body (and fails there only on its own terms).
         context.shared_conversation = false;
         let result = adapter
             .execute_action(

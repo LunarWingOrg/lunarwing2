@@ -20,6 +20,13 @@
 //! message). A test asserts each family is represented and that the tool count
 //! has not drifted, so dropping a registration call fails instead of shrinking
 //! the census.
+//!
+//! Capability actions are not `Tool` impls and cannot appear here (WI#1002
+//! maintainer scope addition): the Engine V2 `mission_*` verbs dispatch from
+//! `handle_mission_call` before the registry gate, so their room refusal lives
+//! in `gate_mission_call` and is pinned by
+//! `bridge::effect_adapter`'s `mission_verbs_are_refused_in_shared_conversations`,
+//! which enumerates the advertised `missions` action defs.
 
 #![cfg(all(test, feature = "libsql"))]
 
@@ -41,20 +48,18 @@ enum SharedConversationDecision {
     /// A room turn may use it. The text states what the tool can reach and
     /// why that is safe.
     Allowed(&'static str),
-    /// Still ungated, and the named work item owns the decision to gate it.
-    /// The census fails on a `Pending` entry whose tool is gone, and on any
-    /// ungated tool with no entry at all, so a new tool cannot quietly
-    /// inherit the permissive defaults.
-    Pending(&'static str),
 }
 
 /// Registered tools that legitimately override neither half of the gate.
 ///
 /// Anything not listed here must return `false` from
 /// `allows_shared_conversation()` or a `requires_approval()` above `Never`.
-/// `Pending` entries name the work item that still owns a decision; WI#1004
-/// gated the job/routine-history tools and WI#1010 gated the routine
-/// lifecycle family, leaving the entries below.
+/// WI#1004 gated the job/routine-history tools, WI#1010 the routine
+/// lifecycle family, WI#1013 the secrets/extension/skill inspection tools,
+/// and WI#1002 gated `list_dir`, `http`, `image_generate`, `image_analyze`,
+/// `image_edit` and the Engine V2 mission verbs (the last by a room refusal
+/// in `gate_mission_call`, since they are capability actions, not `Tool`
+/// impls). Only tools that touch no owner state remain here.
 const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
     (
         "echo",
@@ -75,22 +80,6 @@ const SHARED_CONVERSATION_ALLOWLIST: &[(&str, SharedConversationDecision)] = &[
         SharedConversationDecision::Allowed(
             "returns a tool's schema, which is model-visible anyway",
         ),
-    ),
-    (
-        "http",
-        SharedConversationDecision::Pending(
-            "WI#1002: outbound HTTP reaches the owner's allowlisted network",
-        ),
-    ),
-    (
-        "image_generate",
-        SharedConversationDecision::Pending(
-            "WI#1002: writes generated images into the owner's base dir",
-        ),
-    ),
-    (
-        "list_dir",
-        SharedConversationDecision::Pending("WI#1002: lists an owner filesystem directory"),
     ),
 ];
 
@@ -312,8 +301,10 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
         census.approval_gated
     );
 
-    // WI#1004's four tools, the Engine V2 mission-history target, and the
-    // routine lifecycle family WI#1010 gates.
+    // WI#1004's four tools, the Engine V2 mission-history target, the
+    // routine lifecycle family WI#1010 gates, and the host-reach tools
+    // WI#1002 gates (filesystem reads, owner-credential HTTP, paid image
+    // generation).
     for name in [
         "job_events",
         "job_status",
@@ -323,6 +314,11 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
         "routine_list",
         "routine_update",
         "routine_delete",
+        "list_dir",
+        "image_analyze",
+        "image_edit",
+        "image_generate",
+        "http",
     ] {
         assert!(
             census.gated.contains(name),
@@ -365,17 +361,12 @@ async fn registered_tools_are_gated_or_allowlisted_for_shared_conversations() {
     );
 
     // A decision must say something usable: `Allowed` states what the tool
-    // reaches and why a room may use it, and `Pending` names the work item
-    // that owns the gate.
+    // reaches and why a room may use it.
     for (name, decision) in SHARED_CONVERSATION_ALLOWLIST {
         match decision {
             SharedConversationDecision::Allowed(justification) => assert!(
                 justification.len() > 20,
                 "{name}'s allowlist justification must state what it reaches: {justification:?}"
-            ),
-            SharedConversationDecision::Pending(owner) => assert!(
-                owner.starts_with("WI#"),
-                "{name} is still ungated and must name its owning work item: {owner:?}"
             ),
         }
     }
