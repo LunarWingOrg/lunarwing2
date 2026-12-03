@@ -52,7 +52,7 @@ pub(crate) mod wasm_transport;
 pub use auth::{is_authenticated, refresh_access_token};
 pub use client::McpClient;
 #[cfg(test)]
-pub(crate) use client::test_pinned_tool;
+pub(crate) use client::{test_pinned_tool, test_pinned_tool_named};
 pub(crate) use client::{InstructionCandidate, server_instruction_carriers};
 pub(crate) use client::{
     MAX_WORKER_MCP_TOOL_BYTES, MAX_WORKER_MCP_TOOLS, SERVER_INSTRUCTIONS_PREFIX,
