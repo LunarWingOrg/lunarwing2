@@ -259,6 +259,25 @@ pub struct McpUpdateArgs {
     /// New secret environment references (KEY=SECRET_NAME, can be repeated)
     #[arg(long = "secret-env", value_parser = parse_secret_env_ref, num_args = 0..)]
     pub secret_env: Option<Vec<(String, String)>>,
+
+    /// Replace the raw MCP tool names that always require approval, in
+    /// interactive turns only (can be repeated). Pass the flag with no values
+    /// to clear the list; omission keeps the stored pins.
+    #[arg(long = "require-approval", value_name = "TOOL", num_args = 0..)]
+    pub require_approval: Option<Vec<String>>,
+
+    /// Replace the raw MCP tool names that may offer a persistent "Always"
+    /// approval option while pinned by --require-approval (can be repeated;
+    /// has no effect without the matching pin). Pass the flag with no values
+    /// to clear the list; omission keeps the stored opt-ins.
+    #[arg(long = "allow-always-approval", value_name = "TOOL", num_args = 0..)]
+    pub allow_always_approval: Option<Vec<String>>,
+
+    /// Set (or with `false`, lift) the interactive-only restriction: the
+    /// server's tools then never run in routines, background jobs, missions
+    /// or shared conversations. Omission keeps the stored setting.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    pub interactive_only: Option<bool>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1189,6 +1208,10 @@ async fn update_server(
     let new_config = build_update_config(&args, &existing)?;
     new_config.validate()?;
     let placement = new_config.placement;
+    let approval_policy_changed = new_config.always_require_approval
+        != existing.always_require_approval
+        || new_config.allow_always_approval != existing.allow_always_approval
+        || new_config.interactive_only != existing.interactive_only;
 
     if let Some(db) = db.as_ref() {
         crate::tools::mcp::config::persist_mcp_server_db(
@@ -1207,8 +1230,21 @@ async fn update_server(
     println!();
     if placement == McpPlacement::JobWorker {
         println!("    Future Docker jobs use this configuration; running jobs keep snapshots.");
+        if approval_policy_changed {
+            println!("    Running jobs keep the previous approval policy.");
+        }
     } else {
         println!("    The change will take effect when LunarWing next starts.");
+        if approval_policy_changed {
+            println!();
+            println!("    Approval policy changed. A running server keeps the previous policy");
+            println!("    until LunarWing restarts or the server is toggled off and on.");
+            println!("    Stored always_allow grants still apply; clear");
+            println!(
+                "    tool_permissions.{}_<tool> to force a fresh approval.",
+                args.name
+            );
+        }
         println!(
             "    Use 'lunarwing mcp toggle {} --disable && lunarwing mcp toggle {} --enable' to restart it live.",
             args.name, args.name
@@ -1217,6 +1253,18 @@ async fn update_server(
     println!();
 
     Ok(())
+}
+
+/// Merge an approval-policy list update over the stored list.
+///
+/// A present flag replaces the whole list (zero values clear it); an omitted
+/// flag preserves the stored list. Entries are trimmed so a stray space does
+/// not create an unreachable pin; empty names then fail `validate()`.
+fn merge_approval_list(update: &Option<Vec<String>>, existing: &[String]) -> Vec<String> {
+    update.as_ref().map_or_else(
+        || existing.to_vec(),
+        |tools| tools.iter().map(|tool| tool.trim().to_string()).collect(),
+    )
 }
 
 fn build_update_config(
@@ -1338,11 +1386,14 @@ fn build_update_config(
     config.headers = existing.headers.clone();
     config.header_secrets = existing.header_secrets.clone();
     config.description = existing.description.clone();
-    config.always_require_approval = existing.always_require_approval.clone();
-    config.allow_always_approval = existing.allow_always_approval.clone();
+    config.always_require_approval =
+        merge_approval_list(&args.require_approval, &existing.always_require_approval);
+    config.allow_always_approval =
+        merge_approval_list(&args.allow_always_approval, &existing.allow_always_approval);
     // Operator safety setting: an update must not re-enable autonomous or
-    // shared-conversation use of the server's tools.
-    config.interactive_only = existing.interactive_only;
+    // shared-conversation use of the server's tools unless the operator
+    // explicitly asks for it.
+    config.interactive_only = args.interactive_only.unwrap_or(existing.interactive_only);
     // Retain only the pin associated with the selected local runtime.
     config.provenance = existing.provenance.clone().map(|mut provenance| {
         match config.effective_transport() {
@@ -2105,6 +2156,131 @@ mod tests {
     }
 
     #[test]
+    fn test_update_approval_policy_flags_parse_and_replace() {
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: McpCommand,
+        }
+
+        let existing = McpServerConfig::new_stdio("desktop", "connector", vec![], HashMap::new())
+            .with_interactive_only(true)
+            .with_always_require_approval(["desktop_key"])
+            .with_allow_always_approval(["desktop_key"]);
+
+        let parsed = TestCli::try_parse_from([
+            "test",
+            "update",
+            "desktop",
+            "--require-approval",
+            "desktop_click",
+            "--require-approval",
+            "desktop_type_text",
+            "--allow-always-approval",
+            "desktop_click",
+            "--interactive-only",
+            "false",
+        ])
+        .expect("parse approval policy update");
+        let McpCommand::Update(args) = parsed.cmd else {
+            panic!("expected update command");
+        };
+        assert_eq!(
+            args.require_approval,
+            Some(vec![
+                "desktop_click".to_string(),
+                "desktop_type_text".to_string()
+            ])
+        );
+        let updated = build_update_config(&args, &existing).expect("build update config");
+        assert_eq!(
+            updated.always_require_approval,
+            vec!["desktop_click".to_string(), "desktop_type_text".to_string()]
+        );
+        assert_eq!(
+            updated.allow_always_approval,
+            vec!["desktop_click".to_string()]
+        );
+        assert!(!updated.interactive_only);
+    }
+
+    #[test]
+    fn test_update_approval_policy_omitted_preserves_and_empty_clears() {
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: McpCommand,
+        }
+
+        let existing = McpServerConfig::new_stdio("desktop", "connector", vec![], HashMap::new())
+            .with_interactive_only(true)
+            .with_always_require_approval(["desktop_key"])
+            .with_allow_always_approval(["desktop_key"]);
+
+        let parsed =
+            TestCli::try_parse_from(["test", "update", "desktop"]).expect("parse bare update");
+        let McpCommand::Update(args) = parsed.cmd else {
+            panic!("expected update command");
+        };
+        let preserved = build_update_config(&args, &existing).expect("preserved update");
+        assert_eq!(
+            preserved.always_require_approval,
+            vec!["desktop_key".to_string()]
+        );
+        assert_eq!(
+            preserved.allow_always_approval,
+            vec!["desktop_key".to_string()]
+        );
+        assert!(preserved.interactive_only);
+
+        let parsed = TestCli::try_parse_from([
+            "test",
+            "update",
+            "desktop",
+            "--require-approval",
+            "--allow-always-approval",
+            "--interactive-only",
+            "false",
+        ])
+        .expect("parse clearing update");
+        let McpCommand::Update(args) = parsed.cmd else {
+            panic!("expected update command");
+        };
+        let cleared = build_update_config(&args, &existing).expect("cleared update");
+        assert!(cleared.always_require_approval.is_empty());
+        assert!(cleared.allow_always_approval.is_empty());
+        assert!(!cleared.interactive_only);
+    }
+
+    #[test]
+    fn test_update_approval_policy_rejects_empty_tool_name() {
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: McpCommand,
+        }
+
+        let existing = McpServerConfig::new_stdio("desktop", "connector", vec![], HashMap::new());
+        let parsed =
+            TestCli::try_parse_from(["test", "update", "desktop", "--require-approval", "   "])
+                .expect("parse empty approval name");
+        let McpCommand::Update(args) = parsed.cmd else {
+            panic!("expected update command");
+        };
+        let updated = build_update_config(&args, &existing).expect("build update config");
+        assert!(
+            updated.validate().is_err(),
+            "an empty pin must fail validate"
+        );
+    }
+
+    #[test]
     fn interactive_only_and_require_approval_flags_reach_the_server_config() {
         use clap::Parser;
 
@@ -2381,6 +2557,9 @@ mod tests {
             cmd_args: None,
             env: None,
             secret_env: None,
+            require_approval: None,
+            allow_always_approval: None,
+            interactive_only: None,
         };
         let updated = build_update_config(&args, &existing).expect("build update config");
         let provenance = updated.provenance.expect("provenance retained");
@@ -2411,6 +2590,9 @@ mod tests {
                 cmd_args: None,
                 env: None,
                 secret_env: None,
+                require_approval: None,
+                allow_always_approval: None,
+                interactive_only: None,
             };
             let updated = build_update_config(&args, existing).expect("build update config");
             assert!(
@@ -2437,6 +2619,9 @@ mod tests {
             cmd_args: None,
             env: None,
             secret_env: None,
+            require_approval: None,
+            allow_always_approval: None,
+            interactive_only: None,
         };
         let updated = build_update_config(&args, &existing).expect("build update config");
         updated
