@@ -8,23 +8,22 @@
 
 *The clan endures by what it will let itself see.*
 
-Shinobi endured, Kuran built the connections and the clan house, and a clan house
-in good order appoints its own inspector.
-**Metsuke is that office: the eyes attached within, whose
-duty is to see and to report.** This release is shaped by it. Rooms learn to
-keep the owner's private context out of a shared conversation, seven tool
-families are brought under the room gate, and a census of the daemon's own
-registry now fails when a family is left ungated. MCP servers become
-private-only in rooms until an operator opts one in. The desktop connector
-gains an approval envelope a person can hold and revoke, and the whole feature
-is exercised end to end by a human supervisor. Around that office: the vendor
-tree makes an offline build, the worker lanes move to reviewed pins with their
-exposure controls re-read against the pinned source, and a knowledge import
-counts every note it cannot take.
+Shinobi endured, Kuran built the connections and the clan house, and a clan house in good order appoints its own inspector.
 
-### Draft status. Release date is set at the tag.
+**Metsuke is that inspector: the eyes stationed within, whose duty is to see and to report.**
+This release is shaped by that responsibility.
+Rooms learn to keep the owner's private context out of a shared
+conversation, seven tool families are brought under the room gate, and a census of the
+daemon's own registry now fails when a family is left ungated. MCP servers become
+private-only in rooms until an operator opts one in. The desktop connector gains an
+approval envelope a person can hold and revoke, and the whole feature is exercised
+end to end by a human supervisor.
 
-**Release Date:** 2026-12-XX (Edit prior to release tag)
+Beyond this watch, the vendor tree enables offline builds, the worker lanes
+move to reviewed pins with their exposure controls re-read against the pinned
+source, and a knowledge import counts every note it cannot take.
+
+**Release Date:** 2026-12-03
 
 ## Highlights
 
@@ -114,7 +113,7 @@ counts every note it cannot take.
   the gateway only ever installed the owner token. `GATEWAY_USER_ID` is no
   longer read and can be deleted; `MEMORY_LAYERS` and `WORKSPACE_READ_SCOPES`
   are still parsed and still gate workspace behaviour, so a tenant that sets
-  them keeps them.
+  them keeps them
 
 ## Room and group conversations
 
@@ -675,7 +674,7 @@ do not replace those gates.
   reading is not a run, and the evaluator cannot certify the deny on this
   release. The other bump-checklist results — including `automations: false`
   outranking a project document that sets it true — are recorded in
-  [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md).
+  [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
 - **`rig-core` stays at `0.40.0` and `html-to-markdown-rs` at `3.19.1`.** The
   0.44.0 and 3.23.4 moves are gated on finish-reason parity and on a newer
   MSRV, and neither landed in this release (WI#937, WI#920).
