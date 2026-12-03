@@ -1,10 +1,10 @@
 # Release Notes for LunarWing v2.2.3.0
 
-## Codename: Pending maintainer decision — see WI#919
+## Codename: Metsuke (目付) — "Inspector."
 
-**Release Date:** Pending maintainer decision — set at the release tag
+### This is a draft. It needs many more further changes.
 
-*Draft status: fourth draft, 2026-12-03, checked against `2be2a882e` (229 commits on from the third draft's `6681a9f04`).*
+**Release Date:** 2026-12-XX (Edit prior to release tag)
 
 ## Highlights
 
