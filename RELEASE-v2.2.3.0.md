@@ -515,9 +515,9 @@ counts every note it cannot take.
   The computer-use README now recommends the opt-in for `desktop_click` as
   well as the keyboard tools, states exactly what a click grant widens and how
   to revoke it, and keeps `desktop_drag`/`desktop_scroll` one-time with a
-  stated reason (WI#1022). Its Safety section also states that on Hyprland
-  with `ecosystem:enforce_permissions` on, the compositor offers no consent
-  prompt by default and LunarWing's approval is the whole gate.
+  stated reason (WI#1022). Its Hyprland section also states that with
+  `ecosystem:enforce_permissions` on, the compositor's own prompt is the gate
+  and LunarWing's approval comes on top of it.
 - **MCP servers are now private-only in rooms by default (WI#1024).** A
   server's tools stop running in group chats and rooms until the operator opts
   the server in (`lunarwing mcp update <name> --allow-shared-conversation true`,
