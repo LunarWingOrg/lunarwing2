@@ -112,9 +112,14 @@ row or set it to `ask_each_time` before adding the opt-in. Global
 auto-approve still cannot bypass a pin.
 `--interactive-only` keeps the tools out of routines, background jobs,
 missions and shared conversations (group chats and rooms): they run only in a
-private turn you are watching. Both flags are recommended for desktop control;
-`lunarwing mcp update` keeps them, but re-running `lunarwing mcp add` for the
-same name replaces the entry, so repeat them there.
+private turn you are watching. All three flags are recommended for desktop
+control and stay changeable after registration: `lunarwing mcp update computer
+--allow-always-approval desktop_click` replaces the opt-in list, a bare
+`--require-approval` clears the pins, and `--interactive-only false` lifts the
+restriction. A policy change is persisted immediately but applies at the next
+start; a running server keeps its previous policy until LunarWing restarts or
+you toggle the server off and on. `lunarwing mcp add` for an existing name
+still replaces the whole entry, so repeat every flag there.
 
 How LunarWing shows the screenshots: each `image` block is validated and
 attached to a user-role message right after the tool results, for the model
