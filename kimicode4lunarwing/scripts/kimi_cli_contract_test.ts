@@ -483,8 +483,13 @@ if (workerBundle) {
     }
   })
 
+  // Startup is a bare `node` cold start of the whole bundled CLI; it measured
+  // 6.9-8.0 s on an idle builder but crossed a 20 s deadline under load
+  // (pipeline 9224, job 229511: abort at 20.1 s, same commit passed the scan
+  // retry). The startup budget stays well under the per-file test timeout so
+  // the harness reports the stderr rather than killing the file.
   test("real CLI worker bundle does not register KAP feedback routes even with the URL override", {
-    timeout: 30_000,
+    timeout: 120_000,
   }, async () => {
     const home = mkdtempSync(join(tmpdir(), "kimi-feedback-kap-"))
     const proc = spawn(process.execPath, [workerBundle, "web", "--host", "127.0.0.1", "--port", "0", "--json"], {
@@ -497,16 +502,29 @@ if (workerBundle) {
         KIMI_DISABLE_TELEMETRY: "1",
         KIMI_CODE_FEEDBACK_BASE_URL: "http://127.0.0.1:1/not-used",
       },
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
     })
     const closed = once(proc, "close")
     const lines = createInterface({ input: proc.stdout })
-    const signal = AbortSignal.timeout(20_000)
+    let stderr = ""
+    proc.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8") })
+    const started = Date.now()
+    const startSignal = AbortSignal.timeout(60_000)
     try {
       const [line] = await Promise.race([
-        once(lines, "line", { signal }),
+        once(lines, "line", { signal: startSignal }),
         closed.then(([code]) => { throw new Error(`Kimi web exited before startup (code ${code})`) }),
-      ])
+      ]).catch((error: unknown) => {
+        if (!(error instanceof Error) || error.name !== "AbortError") throw error
+        const elapsed = Date.now() - started
+        throw new Error(
+          `Kimi web did not print its startup line within ${elapsed} ms; stderr: ${stderr.trim().slice(-800)}`,
+        )
+      })
+      // The startup budget covers only the first line; give the probe requests
+      // their own window so a slow cold start cannot consume it. 60 s + 30 s
+      // stays inside the 120 s test timeout so a failure reports, not kills.
+      const signal = AbortSignal.timeout(30_000)
       const { origin, token } = JSON.parse(line) as { origin: string; token: string }
       assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
       assert.ok(typeof token === "string" && token.length > 0)
