@@ -53,13 +53,9 @@ where
     F: FnMut() -> Fut,
     Fut: future::Future<Output = Option<T>>,
 {
-    let started = tokio::time::Instant::now();
-    let deadline = started + bound;
+    let deadline = tokio::time::Instant::now() + bound;
     loop {
         if let Some(value) = check().await {
-            if started.elapsed() > Duration::from_secs(2) {
-                eprintln!("[wi1016-latency] state ready after {:?}", started.elapsed());
-            }
             return Some(value);
         }
         if tokio::time::Instant::now() >= deadline {

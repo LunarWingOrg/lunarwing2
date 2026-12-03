@@ -177,8 +177,7 @@ impl TestChannel {
     where
         F: FnMut(&[OutgoingResponse], &[StatusUpdate]) -> bool,
     {
-        let started = tokio::time::Instant::now();
-        let deadline = started + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             // Register before checking, so a delivery that lands between the
             // check and the select still wakes this waiter.
@@ -189,12 +188,6 @@ impl TestChannel {
                 let responses = self.responses.lock().await;
                 let statuses = self.status_events.lock().await;
                 if ready(&responses, &statuses) {
-                    if started.elapsed() > Duration::from_secs(2) {
-                        eprintln!(
-                            "[wi1016-latency] delivery ready after {:?}",
-                            started.elapsed()
-                        );
-                    }
                     return true;
                 }
             }
