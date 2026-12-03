@@ -2,6 +2,25 @@
 
 ## Codename: Metsuke (目付) — "Inspector."
 
+> Eyes fixed on the house,<br>
+> the watcher sits within it;<br>
+> nothing passes blind. 目付
+
+*The clan endures by what it will let itself see.*
+
+Shinobi endured, Kuran built the house, and a house in good order appoints
+its own inspector. **Metsuke is that office: the eyes attached within, whose
+duty is to see and to report.** This release is shaped by it. Rooms learn to
+keep the owner's private context out of a shared conversation, seven tool
+families are brought under the room gate, and a census of the daemon's own
+registry now fails when a family is left ungated. MCP servers become
+private-only in rooms until an operator opts one in. The desktop connector
+gains an approval envelope a person can hold and revoke, and the whole feature
+is exercised end to end by a human supervisor. Around that office: the vendor
+tree makes an offline build, the worker lanes move to reviewed pins with their
+exposure controls re-read against the pinned source, and a knowledge import
+counts every note it cannot take.
+
 ### This is a draft. It needs many more further changes.
 
 **Release Date:** 2026-12-XX (Edit prior to release tag)
