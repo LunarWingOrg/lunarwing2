@@ -1359,6 +1359,14 @@ fn build_update_config(
         {
             existing.clone()
         }
+        Some("external")
+            if matches!(
+                existing.effective_transport(),
+                EffectiveTransport::External { .. }
+            ) =>
+        {
+            existing.clone()
+        }
         Some("gateway")
             if matches!(
                 existing.effective_transport(),
@@ -2277,6 +2285,43 @@ mod tests {
         assert!(
             updated.validate().is_err(),
             "an empty pin must fail validate"
+        );
+    }
+
+    #[test]
+    fn test_update_approval_policy_on_external_transport_preserves_it() {
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: McpCommand,
+        }
+
+        let existing = McpServerConfig::new_external(
+            "remote",
+            "fixture-runtime",
+            serde_json::json!({"endpoint": "unix:/run/remote.sock"}),
+        );
+        let parsed = TestCli::try_parse_from([
+            "test",
+            "update",
+            "remote",
+            "--require-approval",
+            "write_file",
+        ])
+        .expect("parse external policy update");
+        let McpCommand::Update(args) = parsed.cmd else {
+            panic!("expected update command");
+        };
+        let updated = build_update_config(&args, &existing).expect("build update config");
+        assert!(matches!(
+            updated.effective_transport(),
+            EffectiveTransport::External { runtime, .. } if runtime == "fixture-runtime"
+        ));
+        assert_eq!(
+            updated.always_require_approval,
+            vec!["write_file".to_string()]
         );
     }
 
