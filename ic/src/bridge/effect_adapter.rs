@@ -4243,6 +4243,101 @@ FINAL(echoed + "|" + http_result["error"])"#,
     }
 
     #[tokio::test]
+    async fn pinned_desktop_click_always_grant_needs_opt_in_engine_v2() {
+        use crate::hooks::HookRegistry;
+        use lunarwing_engine::EffectExecutor;
+        use lunarwing_engine::EngineError;
+        use lunarwing_safety::{SafetyConfig, SafetyLayer};
+
+        let params = serde_json::json!({});
+        let lease = lease();
+        let mut ctx = exec_ctx(lease.thread_id, Some("call-1"));
+        ctx.user_id = "default".to_string();
+        let safety = || {
+            Arc::new(SafetyLayer::new(&SafetyConfig {
+                max_output_length: 10_000,
+                injection_check_enabled: false,
+            }))
+        };
+
+        // Pin only: stored Always row cannot bypass the pin.
+        let plain_tools = Arc::new(ToolRegistry::new());
+        plain_tools
+            .register(crate::tools::mcp::test_pinned_tool_named(
+                "desktop_click",
+                &["desktop_click"],
+                &[],
+            ))
+            .await;
+        let plain = EffectBridgeAdapter::new(
+            plain_tools,
+            safety(),
+            Arc::new(HookRegistry::default()),
+        );
+        plain
+            .auto_approve_tool(&ctx.user_id, "desktop_desktop_click")
+            .await;
+        match plain
+            .execute_action("desktop_desktop_click", params.clone(), &lease, &ctx)
+            .await
+        {
+            Err(EngineError::GatePaused { resume_kind, .. }) => assert!(!matches!(
+                *resume_kind,
+                lunarwing_engine::ResumeKind::Approval { allow_always: true }
+            )),
+            other => panic!("expected GatePaused, got {other:?}"),
+        }
+
+        // Opted in: the prompt offers Always, and the persisted grant runs
+        // the call unprompted.
+        let opted_tools = Arc::new(ToolRegistry::new());
+        opted_tools
+            .register(crate::tools::mcp::test_pinned_tool_named(
+                "desktop_click",
+                &["desktop_click"],
+                &["desktop_click"],
+            ))
+            .await;
+        let adapter = EffectBridgeAdapter::new(
+            opted_tools,
+            safety(),
+            Arc::new(HookRegistry::default()),
+        );
+        match adapter
+            .execute_action("desktop_desktop_click", params.clone(), &lease, &ctx)
+            .await
+        {
+            Err(EngineError::GatePaused { resume_kind, .. }) => assert!(matches!(
+                *resume_kind,
+                lunarwing_engine::ResumeKind::Approval { allow_always: true }
+            )),
+            other => panic!("expected GatePaused, got {other:?}"),
+        }
+        adapter
+            .auto_approve_tool(&ctx.user_id, "desktop_desktop_click")
+            .await;
+        let executed = adapter
+            .execute_action("desktop_desktop_click", params.clone(), &lease, &ctx)
+            .await
+            .expect("granted Always should execute");
+        assert!(!executed.is_error);
+
+        // A background thread still refuses the pinned pointer tool.
+        let mut background = exec_ctx_for_type(
+            lease.thread_id,
+            Some("call-2"),
+            lunarwing_engine::types::thread::ThreadType::Research,
+        );
+        background.user_id = ctx.user_id.clone();
+        assert!(matches!(
+            adapter
+                .execute_action("desktop_desktop_click", params, &lease, &background)
+                .await,
+            Err(EngineError::LeaseDenied { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn resolved_always_approval_bypasses_supervised_mode_once() {
         use lunarwing_safety::SafetyConfig;
 
