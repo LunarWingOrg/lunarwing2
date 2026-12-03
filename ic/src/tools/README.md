@@ -505,6 +505,12 @@ honour an existing `always_allow` row, so clear
 
 The Wayland computer-use connector in `projects/computer-use/` is the
 intended user of all three; its README has the full registration commands.
+Its recommended set opts in the keyboard tools and `desktop_click`, not the
+pointer-drag/scroll pair: a click grant means the model can activate anything
+under the pointer without a prompt, so it is worth revoking after a
+supervised session, while drag and scroll stay one-time because they are
+usually interior steps of a larger confirmed action. Each raw tool name is a
+separate grant, so opting in one pointer tool does not widen another.
 
 ### What Goes in Tools (capabilities.json)
 
