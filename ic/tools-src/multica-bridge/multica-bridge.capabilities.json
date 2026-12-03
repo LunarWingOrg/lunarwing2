@@ -121,6 +121,7 @@
     }
   ],
   "capabilities": {
+    "shared_conversation": false,
     "http": {
       "allowlist": [
         {
