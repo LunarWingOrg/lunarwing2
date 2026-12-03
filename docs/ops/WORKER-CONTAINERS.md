@@ -4064,7 +4064,11 @@ resolves them separately). The worker uses only headless
 `kimi -p --output-format stream-json`, not the server APIs removed in 2.5.0.
 The real-CLI contract gate (`kimi_cli_contract_test.ts`) runs during the image
 build and covers headless invocation, `--yolo` rejection, PreToolUse guard
-configuration, and the MCP handshake. The new creation-time environment flags
+configuration, and the MCP handshake. One test starts `kimi web` and reads its
+first stdout line to prove the KAP feedback routes stay unregistered; startup
+gets 60 s under the harness's 120 s timeout because a cold `node` start of the
+whole bundle measured 1.4 s idle but 12.4 s at load average 48, and its 20 s
+predecessor aborted a candidate build on 2026-12-03 (WI#1025). The new creation-time environment flags
 and workspace trust bypass stay off, and the lane does not use the optional
 global-search index; see the WI#582 bump entry for the source audit and
 verification trail.
