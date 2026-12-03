@@ -654,8 +654,8 @@ do not replace those gates.
   exactly which of its steps were covered. Asynchronous dialogs can race
   input: wait for the prompt frame before confirming. On Hyprland with
   `ecosystem:enforce_permissions` on, the compositor's own permission prompt
-  and the portal dialog remain the operator's gate, and a denied virtual
-  keyboard drops keys silently. The connector's `wlr` backend needs
+  is the operator's gate, and a denied virtual keyboard drops keys silently.
+  The connector's `wlr` backend needs
   `grim`; the `portal` backend needs PyGObject and GStreamer's `pipewiresrc`.
 - **Room silence is a prompt instruction, not an enforced filter.** A model
   that emits text other than `NO_REPLY` is delivered to the room; only the
