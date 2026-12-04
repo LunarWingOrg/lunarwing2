@@ -6149,7 +6149,8 @@ upstream moved, and a bump of either is its own item.
 
 **Local images.** A Docker-format slim Kimi worker image was built with
 `podman build --format docker -f kimicode4lunarwing/Dockerfile` from
-`1c65aa63a` with `KIMI_CODE_VERSION=2.9.0` and the unmodified base digests
+`b4f7403f0` (the image label `org.opencontainers.image.revision` records it)
+with `KIMI_CODE_VERSION=2.9.0` and the unmodified base digests
 and Debian snapshot (`20261105T082236Z`). All steps ran and the image tagged
 as `localhost/lunarwing-wi1031-kimi:test`. Out-of-band checks on the shipped
 image, all `--network=none`: `require('/opt/kimi-cli/package.json')` reports
@@ -6158,12 +6159,17 @@ applied, the in-image `headless_command_guard_test.js` passed 39 tests (38
 pass, one filtered, 0 failures), and the in-image real-CLI contract gate
 passed 7/7 including the KAP feedback-route probe.
 
-An opencode2 image was built the same way from the same revision with
+An opencode2 image was built the same way from the same revision
+(`b4f7403f0`, confirmed by the same label) with
 `OPENCODE_VERSION=v2.4.4`, `OPENCODE_REF=5b84793f…`, the checkout's
 `LUNARWING_WRAPPER_SHA256` (`3d66e467…`) and `WITH_TOOLCHAINS=false`. All
 steps ran (the first attempt without the wrapper digest failed only at step
 44's intended `LUNARWING_WRAPPER_SHA256 is missing` check), and
-`opencode --version` in the image reports `opencode v2.4.4`.
+`opencode --version` in the image reports `opencode v2.4.4`. The commits
+after `b4f7403f0` in this branch touch documentation and the host-side
+evaluator's docstrings only; they change no image input (the evaluator is not
+copied into the image, and the build's `console_policy_eval_test.py` run is
+unaffected by a docstring).
 
 **`console_policy_eval.py` at v2.4.4: INCONCLUSIVE (exit 2).** Run against
 `localhost/lunarwing-wi1031-opencode2:test` on 2026-12-04, 11 runs, all
