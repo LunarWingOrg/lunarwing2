@@ -2,7 +2,7 @@
 
 A WASM tool for LunarWing that sends push notifications to a self-hosted Gotify server.
 
-The registry manifest and WASM source crate are both version `0.1.10`.
+The registry manifest and WASM source crate are both version `0.1.11`.
 
 ## Build and Install
 
