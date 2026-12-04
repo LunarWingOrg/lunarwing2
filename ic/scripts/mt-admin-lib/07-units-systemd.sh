@@ -827,6 +827,31 @@ WantedBy=default.target
 EOF
 }
 
+# WI#1034: a worker bridge Quadlet whose task Quadlet is absent can never
+# start — the bridge unit Requires= the task unit, so systemd fails it in
+# milliseconds and burns StartLimitBurst. A pre-WI#1034 renderer could commit
+# the bridge and then die before the task file, and the lane starter then
+# returned 4 at egress prep on every later attempt without ever re-rendering.
+# Remove such orphans here, in the unit-render path rather than the lane
+# starter, so a boot or a re-render cannot resurrect the instant failure; the
+# next lane start re-renders the pair task-first. Safe by contract: a bridge
+# without its task is always broken, while a task without its bridge is inert.
+repair_orphan_worker_bridge_quadlets() {  # <tenant>
+  local name="$1" worker qdir bridge task removed=false
+  [[ "${INIT_SYSTEM:-}" == systemd ]] || return 0
+  qdir="$(tenant_quadlet_dir "$name")"
+  for worker in pebble opencode kimi opencode2 lunardepth; do
+    bridge="$qdir/lunarwing-${worker}-${name}.container"
+    task="$qdir/$(worker_task_container_name "$worker" "$name").container"
+    [[ -e "$bridge" ]] || continue
+    [[ ! -e "$task" ]] || continue
+    rm -f -- "$bridge" || return 1
+    removed=true
+    say "removed orphan ${worker} bridge Quadlet for '$name': its task Quadlet is absent (the next lane start re-renders the pair)" >&2
+  done
+  [[ "$removed" != true ]] || _systemctl_user "$name" daemon-reload >/dev/null 2>&1 || true
+}
+
 reconcile_worker_task_quadlet() {
   local name="$1" worker="$2" launch_contract="$3"
   local task_container task_service task_file

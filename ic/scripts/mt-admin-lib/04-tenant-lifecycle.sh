@@ -979,6 +979,10 @@ _render_tenant_units_locked() {
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
     render_voice_systemd_assets "$name" || return 1
     render_tenant_systemd_units "$name" || return 1
+    # WI#1034: a bridge Quadlet left without its Requires= task Quadlet can
+    # never start; drop it before daemon-reload so the next lane start
+    # re-renders the pair (task first) instead of the lane wedging on it.
+    repair_orphan_worker_bridge_quadlets "$name" || return 1
     _systemctl_user "$name" daemon-reload >/dev/null || return 1
   else
     render_voice_openrc_assets "$name" || return 1
@@ -1390,6 +1394,12 @@ start_tenant() {
   # the ports are correct even if install-wasm wasn't run or the caps were
   # manually edited. Runs before workers start so the channel connects immediately.
   patch_weechat_caps "$name"
+
+  # WI#1034: drop any bridge Quadlet whose task Quadlet is absent before the
+  # worker pass. Without this, a lane that refuses at egress prep (status 4)
+  # leaves a loaded bridge unit that Requires= a nonexistent task unit and
+  # fails in milliseconds on every boot, with no path back to a render.
+  repair_orphan_worker_bridge_quadlets "$name" || true
 
   # Workers start AFTER the daemon (and after any SSH-key bounce) so the SSH
   # agent socket is already a real, current Unix socket when podman bind-mounts it.
