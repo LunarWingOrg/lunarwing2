@@ -2,7 +2,7 @@
 
 Use these checks to validate the SSH paths described in [`../architecture/SSH_DELIVERY_MECHANISMS.md`](../architecture/SSH_DELIVERY_MECHANISMS.md). Setup and recovery procedures live in [`../ops/SSH-HARNESS-SETUP.md`](../ops/SSH-HARNESS-SETUP.md).
 
-The WASM `ssh` registry manifest is version `0.1.11`. Worker SSH requires a
+The WASM `ssh` registry manifest is version `0.1.12`. Worker SSH requires a
 task container with the mounted SSH-agent socket.
 
 The built-in `ssh`, `ssh_git`, and WASM `ssh` tools accept a host from the

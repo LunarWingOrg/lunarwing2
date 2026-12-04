@@ -218,4 +218,10 @@ suites. CI invokes aggregate once through `.gitlab/scripts/shell-harnesses.sh`.
 > (`git log 578a8344b..HEAD -- ic-infrastructure-health-check/` is empty), so
 > the `ORDER` list and the pipeline scripts are unchanged from the end of
 > the 2.1.7.0 cycle.
+>
+> **Update (2026-12-04, v2.2.4.0):** `bash tests/run-all.sh --list` again
+> registers **21** suites, the same ordered list as the v2.2.2.0 snapshot, and
+> no file under `ic-infrastructure-health-check/` has changed since `9c96220bb2`
+> (`git log 9c96220bb2..HEAD -- ic-infrastructure-health-check/` is empty). The
+> `ORDER` list, the pipeline scripts, and the coverage table are unchanged.
 
