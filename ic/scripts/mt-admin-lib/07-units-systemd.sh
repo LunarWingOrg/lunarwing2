@@ -837,7 +837,7 @@ EOF
 # next lane start re-renders the pair task-first. Safe by contract: a bridge
 # without its task is always broken, while a task without its bridge is inert.
 repair_orphan_worker_bridge_quadlets() {  # <tenant>
-  local name="$1" worker qdir bridge task removed=false
+  local name="$1" worker qdir bridge task unit removed=false
   [[ "${INIT_SYSTEM:-}" == systemd ]] || return 0
   qdir="$(tenant_quadlet_dir "$name")"
   for worker in pebble opencode kimi opencode2 lunardepth; do
@@ -845,6 +845,13 @@ repair_orphan_worker_bridge_quadlets() {  # <tenant>
     task="$qdir/$(worker_task_container_name "$worker" "$name").container"
     [[ -e "$bridge" ]] || continue
     [[ ! -e "$task" ]] || continue
+    # A running bridge proves the pair worked at start; only the failing
+    # (inactive) unit is this repair's target, so never unlink a live one.
+    unit="lunarwing-${worker}-${name}.service"
+    if _systemctl_user "$name" is-active --quiet "$unit" >/dev/null 2>&1; then
+      say "WARNING: ${worker} bridge for '$name' is running without a task Quadlet file; leaving its unit in place" >&2
+      continue
+    fi
     rm -f -- "$bridge" || return 1
     removed=true
     say "removed orphan ${worker} bridge Quadlet for '$name': its task Quadlet is absent (the next lane start re-renders the pair)" >&2

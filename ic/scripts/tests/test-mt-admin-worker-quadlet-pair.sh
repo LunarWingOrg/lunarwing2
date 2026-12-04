@@ -50,7 +50,11 @@ ensure_init_system() {
   # shellcheck disable=SC2034  # read by the sourced lane helpers
   INIT_SYSTEM=systemd
 }
-_systemctl_user() { printf '%s\n' "$*" >>"$fixture/systemctl-calls"; }
+_systemctl_user() {
+  printf '%s\n' "$*" >>"$fixture/systemctl-calls"
+  # is-active: report the bridge as inactive unless the test says otherwise.
+  [[ "${2:-}" != "is-active" || "${bridge_active:-false}" == "true" ]]
+}
 
 mkdir -p "$fixture/env" "$fixture/state" "$fixture/home/lunarwing" \
   "$fixture/quadlets" "$fixture/run" "$fixture/egress"
@@ -166,6 +170,20 @@ if grep -Fq 'daemon-reload' "$fixture/systemctl-calls"; then
 else
   fail 'repair did not reload the user manager'
 fi
+
+# ── Repair never unlinks an actively running bridge ─────────────────────────
+rm -f "$fixture/quadlets"/*.container
+INIT_SYSTEM=systemd
+bridge_active=true
+printf 'orphan\n' >"$fixture/quadlets/lunarwing-kimi-root.container"
+repair_orphan_worker_bridge_quadlets root
+if [[ -f "$fixture/quadlets/lunarwing-kimi-root.container" ]]; then
+  pass 'repair leaves a running bridge Quadlet in place'
+else
+  fail 'repair unlinked a running bridge Quadlet'
+fi
+bridge_active=false
+rm -f "$fixture/quadlets"/*.container
 
 # ── Repair is a no-op off systemd ───────────────────────────────────────────
 rm -f "$fixture/quadlets"/*.container
