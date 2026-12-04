@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "fs-set-times"
-version = "0.20.3"
+version = "0.20.4"
 authors = ["Dan Gohman <dev@sunfishcode.online>"]
 build = false
 exclude = ["/.github"]
@@ -48,7 +48,7 @@ features = [
 ]
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = ">=0.52, <0.60"
+version = ">=0.52, <0.102"
 features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "wasmparser"
-version = "0.263.0"
+version = "0.264.0"
 authors = ["Yury Delendik <ydelendik@mozilla.com>"]
 build = false
 exclude = ["benches/*.wasm"]
@@ -38,7 +38,10 @@ repository = "https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wa
 all-features = true
 
 [features]
-component-model = ["dep:semver"]
+component-model = [
+    "dep:semver",
+    "validate",
+]
 default = [
     "std",
     "validate",
@@ -56,6 +59,7 @@ hash-collections = [
 prefer-btree-collections = []
 serde = [
     "dep:serde",
+    "validate",
     "indexmap?/serde",
     "hashbrown?/serde",
 ]

@@ -2,12 +2,12 @@
 
 There is currently **no maintained, production-safe cross-backend importer** from an arbitrary IronClaw/libSQL database into LunarWing's multi-tenant PostgreSQL schema.
 
-**Revalidated against source 2026-11-20 at `9c96220bb2`.** The archived guide,
-three legacy helper scripts, and recommended fresh-tenant/ETL paths were
-re-checked; the unsupported status and all referenced paths remain current.
-The libSQL remote-replica cargo-feature gate (WI#331) does not change this
-guidance: it affects freshly built libSQL-remote binaries, not the supported
-PostgreSQL MT target recommended here.
+**Revalidated against source 2026-12-04 for v2.2.4.0.** The full page was
+re-checked; the archived guide, three legacy helper scripts, and recommended
+fresh-tenant/ETL paths remain present and current, and the unsupported status
+still holds. The libSQL remote-replica cargo-feature gate (WI#331) does not
+change this guidance: it affects freshly built libSQL-remote binaries, not the
+supported PostgreSQL MT target recommended here.
 
 The previous guide has been archived at [`history/MIGRATE_IRONCLAW_LIBSQL_TO_MT.md`](history/MIGRATE_IRONCLAW_LIBSQL_TO_MT.md). Do not execute its CSV and SQL snippets against a current tenant. They hardcode an old table/column set, expose a fixed PostgreSQL connection pattern, disable constraints, assume the historical V18 schema, and do not preserve newer user, owner-scope, extension, reflex, document-version, approval-policy, and runtime-exclusion semantics.
 

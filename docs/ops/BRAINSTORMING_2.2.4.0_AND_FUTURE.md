@@ -6,8 +6,6 @@
 * catch up on web gateway features
 * catch up on web provisioning tool features and ensure it still works fine
 * start dev of tensormoon up again
-* CUA Standard
-* CU WASM tool
 * catch up on mobile/desktop development
 * create list of components to perform security audit on
 * revive and consolidate lw notes vault from 1.1.9.0 release era

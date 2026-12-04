@@ -28,14 +28,14 @@ When in doubt about where a change belongs, read [`AGENTS.md`](../../AGENTS.md) 
 
 ## 2. What's hot lava right now (freeze status)
 
-**Current development target: v2.2.3.0.**
+**Current development target: v2.2.4.0.**
 
-- The v2.2.2.0 release is the starting point for this cycle. Its release
-  notes cover the shell capability manifest, scoped Git grants, and worker
-  readiness. [v2.2.2.0 release notes](../releases/RELEASE-v2.2.2.0.md)
+- The v2.2.3.0 release is the starting point for this cycle. Its release
+  notes cover the crate sweep and the v2.2.3.1 patch findings.
+  [v2.2.3.0 release notes](../releases/RELEASE-v2.2.3.0.md)
 - The v2.2.0.0 pre-release checklist (`docs/ops/AGENT_GOALS_2.2.0.0.md`) was the
   authoritative freeze list until it was retired on 2026-11-16; it is kept as
-  history. `ic/Cargo.toml` declares daemon package version `2.2.3` for
+  history. `ic/Cargo.toml` declares daemon package version `2.2.4` for
   this cycle.
 - Since 2026-11-16 work is handed out through work items, not through the
   goals file: an item's assignee does the work, and the MR is titled

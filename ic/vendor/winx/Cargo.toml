@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.63"
 name = "winx"
-version = "0.36.4"
+version = "0.36.5"
 authors = [
     "Jakub Konka <kubkon@jakubkonka.com>",
     "Dan Gohman <dev@sunfishcode.online>",
@@ -45,7 +45,7 @@ path = "src/lib.rs"
 version = "2.4"
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = ">=0.52, <=0.59"
+version = ">=0.52, <0.102"
 features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",

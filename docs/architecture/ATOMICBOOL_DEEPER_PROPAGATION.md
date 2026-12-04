@@ -215,6 +215,7 @@ spawned work:
 - **2026-11-10 (v2.2.0.0):** re-verified the same symbol-based boundaries (`HARD_KILL_GRACE_SECS` remains 30; the suppression flag remains per supervised message; legacy input, approval, and Engine V2 behavior retain their existing ownership) — no scope change; defer decision stands
 - **2026-11-20 (v2.2.1.0), targeted source check:** `HARD_KILL_GRACE_SECS` is 30 (`agent_loop.rs:54`); `supervise_message` creates the per-message flag (`agent_loop.rs:1331`); `handle_priority_interrupt` still uses its own unsuppressed flag (`agent_loop.rs:1453`); `process_user_input` and `process_approval` remain in `thread_ops.rs`. Defer decision stands.
 - **2026-11-20 (v2.2.2.0), full-page check at `9c96220bb2`:** the symbol-based boundaries are unchanged. The current-state text now describes dequeued messages and concurrent supervisor tasks rather than the older scheduled-message model. Defer decision stands.
+- **2026-12-04 (v2.2.4.0), targeted source check:** `HARD_KILL_GRACE_SECS` is still 30 (`agent_loop.rs:54`); `supervise_message` still creates the per-message suppression flag (`agent_loop.rs:1331`); `handle_priority_interrupt` still uses its own unsuppressed local flag (`agent_loop.rs:1451–1454`); `process_user_input` and `process_approval` remain in `thread_ops.rs` (`:338`, `:1409`). No scope change; defer decision stands.
 - **TBD:** When user feedback or telemetry indicates ghost notifications are a real problem
 
 ---

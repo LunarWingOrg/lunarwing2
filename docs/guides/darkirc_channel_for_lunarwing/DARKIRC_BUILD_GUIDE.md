@@ -8,7 +8,7 @@ LunarWing's DarkIRC integration has three components:
 
 Multi-tenant deployments use one daemon and adapter per tenant. Sharing a daemon would share DarkIRC key material and is not a supported isolation model.
 
-The registry manifest version is `0.1.19`. The WASM source crate version is `2.2.3`.
+The registry manifest version is `0.1.20`. The WASM source crate version is `2.2.4`.
 
 ## Source Layout
 

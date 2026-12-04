@@ -1,7 +1,9 @@
 # IRC Sender Identity
 
-**Source revalidated 2026-11-20 for v2.2.2.0 (`9c96220bb2`).** The full page
-was checked; no behavioral change was found. The source of truth is:
+**Source revalidated 2026-12-04 for v2.2.4.0.** The full page was checked
+against the current tree; the principal formats, owner-actor precedence,
+retention policy, and every cited symbol still hold, and no behavioral change
+was found. The source of truth is:
 
 - `darkirc_channel_for_lunarwing/darkirc/src/lib.rs`: `rfc1459_casefold`,
   `darkirc_principal`, and inbound DM scope construction.
