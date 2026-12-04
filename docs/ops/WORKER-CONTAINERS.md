@@ -293,6 +293,19 @@ unassigned websocket role rather than silently starting both halves under
 the image's task uid. Host development and one-shot CLI/ACP paths retain
 legacy support where no image bridge-identity pin is present.
 
+**Atomic Quadlet pair (WI#1034).** The bridge unit carries
+`Requires=lunarwing-<lane>-task-<tenant>.service`, so a committed bridge
+without its task Quadlet fails in milliseconds and burns its start limit.
+`render_worker_quadlet` therefore renders and stages BOTH bodies before
+writing either file, and commits the task Quadlet first. A failed task
+render leaves neither file on disk. `render-units` and `start-tenant` also
+run `repair_orphan_worker_bridge_quadlets`, which removes an orphaned
+inactive bridge Quadlet (and daemon-reloads) so the next lane start
+re-renders the pair; an actively running bridge is never unlinked. This
+repair does not need the lane starter, but it also does not mask a lane
+that refuses at egress prep (status 4): the unit is simply absent rather
+than permanently failing.
+
 The bridge runs from root-owned `/app` (Pebble's launcher/binary lives in
 `/usr/local/bin`), with a bridge-owned home such as `/home/kimi-bridge`.
 Its default token directory is `$HOME/.local/state/lunarwing` (`0700`), with
