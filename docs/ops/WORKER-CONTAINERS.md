@@ -5089,7 +5089,7 @@ a bumped worker pin.
 five listener spellings (`kimicode4lunarwing/hooks/headless_command_guard.mjs:4750`)
 and the task-env allowlist (`kimicode4lunarwing/scripts/kimi_task_executor.ts:72`)
 still has `2.8.1`'s names scrubbed by default, including
-`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4431-4432` is
+`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4506-4513` is
 unchanged and still matches the read CLI behavior: exit 2 blocks, while a
 hook error or CLI timeout can allow a call.
 
@@ -5233,7 +5233,7 @@ marker never appeared. Hook unit tests pass 147/147 at this revision, and the
 executor suite passes 33/34 with one root-only skip.
 
 **Hook failure and timeout, re-read at 2.8.1.** Unchanged from the sentence at
-`:4431-4432`: `runHook` maps exit 2 to `block`; a hook that cannot start, exits
+`:4506-4513`: `runHook` maps exit 2 to `block`; a hook that cannot start, exits
 with another code, or exceeds its `timeout` (the lane sets 10 s) yields an allow
 result with a logged `hookExecutionError`, and `blockDecision` only blocks on an
 explicit `action: "block"`. The guard's own two-second analysis deadline still
