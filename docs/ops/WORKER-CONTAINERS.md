@@ -1318,7 +1318,7 @@ Enforced controls (opencode2 lane unless noted):
    missed them. **Well-known remote config (adjacent to WI#665, no control
    here):** upstream also merges remote config from every registered
    "well-known" origin (`packages/core/src/wellknown.ts`,
-   `packages/core/src/config.ts:195-229,354-382` at the v2.4.3 pin); its
+   `packages/core/src/config.ts:195-229,354-382` at the v2.4.4 pin); its
    `integration.use` resource is the origin's URL, which the managed policy's
    `opencode*` pattern does not match. It takes an origin registered in the
    worker's state with a key credential saved for it, and egress to that
@@ -1392,13 +1392,15 @@ Enforced controls (opencode2 lane unless noted):
    entry is ignored without a word, and upstream ships a feature by deleting
    its flag. `exposure_policy_assert.py` therefore rejects a negative absent
    from its reviewed registry. The builder independently parses the real
-   registry and requires exact equality with `REVIEWED_FLAGS` (16 keys at
-   v2.4.3), verifies whole-file digests of
+   registry and requires exact equality with `REVIEWED_FLAGS` (17 keys at
+   v2.4.4), verifies whole-file digests of
    `packages/schema/src/config/flag.ts`, `packages/core/src/flag.ts` and
    `packages/core/src/flag/resolve.ts`, refuses the removed `aliases` export
    and resolver fallback, and requires the two-statement Console watch gate.
-   At v2.4.3 `OpencodeWatches` occurs in three scanned source files and the
-   literal `Flag.Overrides` in zero. Any change fails the build.
+   At v2.4.4 `OpencodeWatches` occurs in three scanned source files and the
+   literal `Flag.Overrides` in one (the server machine handler reads the
+   ambient override reference; it does not provide one). Any change fails the
+   build.
    `mcp_events` is gone at this pin and negotiation became unconditional, so a
    negative is not a control. The same compile-out requires the sole
    event-enabled production connect block in `packages/core/src/mcp/connection.ts`
@@ -1438,8 +1440,8 @@ Enforced controls (opencode2 lane unless noted):
    Record the version and the binary path in the bump entry.
 8. **Compile the tunnel out.** `scripts/compile_out_remote_tunnel.py` runs
    in the builder stage: the historical v2.0.24 path verifies there is no
-   tunnel surface; at the current v2.4.3 pin it replaces `remote-tunnel.ts`
-   with a fail-closed stub (re-verified against the real v2.4.3 tree:
+   tunnel surface; at the current v2.4.4 pin it replaces `remote-tunnel.ts`
+   with a fail-closed stub (re-verified against the real v2.4.4 tree:
    importers still use exactly
    `run`/`ensure`/`hostname`). Drift detection scans
    `packages/{cli,server,schema,core}/src` (`*.ts` and `*.tsx`), matches
