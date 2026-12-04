@@ -103,6 +103,16 @@ pub struct CapabilitiesFile {
     #[serde(default)]
     pub setup: Option<ToolSetupSchema>,
 
+    /// Plugin hook bundle carried by the same sidecar file.
+    ///
+    /// The sidecar is the documented hook carrier (`hooks/bootstrap.rs` and
+    /// `cli/hooks.rs` extract it from the raw file). The schema owns the key so
+    /// a hook-bearing tool sidecar is not rejected as an unknown capability;
+    /// the bundle grants no tool runtime capability and is validated separately
+    /// by `HookBundleConfig`.
+    #[serde(default)]
+    pub hooks: Option<serde_json::Value>,
+
     /// Nested capabilities wrapper for channel-level JSON compatibility.
     ///
     /// Channel capabilities files nest tool capabilities under a `"capabilities"` key.
@@ -132,6 +142,7 @@ const CAPABILITY_KEYS: &[&str] = &[
     "ssh",
     "auth",
     "setup",
+    "hooks",
     "capabilities",
 ];
 
@@ -271,6 +282,7 @@ impl CapabilitiesFile {
             self.ssh = self.ssh.or(inner.ssh);
             self.auth = self.auth.or(inner.auth);
             self.setup = self.setup.or(inner.setup);
+            self.hooks = self.hooks.or(inner.hooks);
         }
         self
     }
@@ -2045,6 +2057,29 @@ mod tests {
         }
     }
 
+    /// WI#1033: the tool sidecar is the documented plugin-hook carrier. Both
+    /// forms the hook readers accept (`hooks` at the root and
+    /// `capabilities.hooks`) must parse, and the nested one is promoted so the
+    /// capability reader and the hook reader agree on the same file.
+    #[test]
+    fn hooks_key_loads_at_root_and_nested() {
+        let root = CapabilitiesFile::from_json(
+            r#"{"description": "x", "hooks": {"rules": [{"name": "redact-egress"}]}}"#,
+        )
+        .expect("a root-level hooks block must not be an unknown capability key");
+        let hooks = root.hooks.expect("root hooks should be owned by the schema");
+        assert!(hooks.get("rules").is_some());
+
+        let nested = CapabilitiesFile::from_json(
+            r#"{"description": "x", "capabilities": {"hooks": {"rules": [{"name": "redact-egress"}]}}}"#,
+        )
+        .expect("a nested capabilities.hooks block must not be an unknown capability key");
+        let hooks = nested
+            .hooks
+            .expect("nested hooks should be promoted to the top level");
+        assert!(hooks.get("rules").is_some());
+    }
+
     /// WI#1024: legacy manifest metadata (name/display_name/tools/license)
     /// stays accepted so the shipped bundled sidecars keep loading, and a
     /// channel-style file still cross-parses as documented.
@@ -2078,5 +2113,17 @@ mod tests {
         )
         .expect("channel-style capabilities still cross-parse");
         assert!(channel_style.http.is_some());
+
+        // WI#1033: a hooks-bearing sidecar is a supported tool manifest, not
+        // an unknown-key load error.
+        let with_hooks = CapabilitiesFile::from_json(
+            r#"{
+                "description": "redacts its own egress",
+                "http": {},
+                "hooks": { "rules": [{ "name": "redact-egress" }] }
+            }"#,
+        )
+        .expect("a hooks-bearing tool sidecar still parses");
+        assert!(with_hooks.hooks.is_some());
     }
 }
