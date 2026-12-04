@@ -2231,10 +2231,12 @@ Protected whole-image candidate/rebuild, scan and exposure verification on the
 changed tree remain required.
 
 All five `DEBIAN_SNAPSHOT` defaults and `CI_DEBIAN_SNAPSHOT` now use
-`20261105T082236Z`: its security indexes supply patched `libbrotli1`
-`1.0.9-2+deb12u1` (Bookworm) and `1.1.0-2+deb13u1` (Trixie), fixing
-CVE-2026-111497 without a new Trivy ignore. The three existing dated ignores
-were re-verified against these package indexes and the Debian tracker; their
+`20261204T144207Z` (WI#1040). Its security indexes still supply patched
+`libbrotli1` `1.0.9-2+deb12u1` (Bookworm) and `1.1.0-2+deb13u1` (Trixie),
+the versions the earlier `20261105T082236Z` refresh (WI#514) selected to fix
+CVE-2026-111497 without a new Trivy ignore; the 2.2.4.0 refresh needed no
+change there. The three existing dated ignores were re-verified against these
+package indexes and the Debian tracker; their
 expiry dates are unchanged. This snapshot does **not** update Node's statically
 bundled decoder or establish Bun's decoder status: WI#514 still owns those
 base-runtime checks/upgrades and protected scan acceptance. Deployed tenants
