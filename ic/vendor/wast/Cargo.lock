@@ -220,9 +220,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libtest-mimic"
@@ -338,9 +338,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "wasm-encoder"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b883a26aea02eaabe2d2c3fba7eb039ef5cdcb5d5201ae5551e73d5e251a81f"
+checksum = "574848c680febb315739f766586b322da8ef271572c495ff5504c780d5de40ad"
 dependencies = [
  "leb128fmt",
  "wasmparser",
@@ -348,9 +348,9 @@ dependencies = [
 
 [[package]]
 name = "wasmparser"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f5fa0a054ae153606df820eb0a84213e28cda41bbe04ba2628e71b6ba100fcb"
+checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
 dependencies = [
  "bitflags",
  "indexmap",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "wast"
-version = "263.0.0"
+version = "264.0.0"
 dependencies = [
  "anyhow",
  "bumpalo",

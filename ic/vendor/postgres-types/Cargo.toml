@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "postgres-types"
-version = "0.2.14"
+version = "0.2.15"
 authors = ["Steven Fackler <sfackler@gmail.com>"]
 build = false
 autolib = false
@@ -51,6 +51,7 @@ with-geo-types-0_6 = ["geo-types-06"]
 with-geo-types-0_7 = ["geo-types-0_7"]
 with-jiff-0_1 = ["jiff-01"]
 with-jiff-0_2 = ["jiff-02"]
+with-jiff-1 = ["jiff-1"]
 with-serde_json-1 = [
     "serde-1",
     "serde_json-1",
@@ -147,12 +148,19 @@ optional = true
 default-features = false
 package = "jiff"
 
+[dependencies.jiff-1]
+version = "1.0"
+features = ["std"]
+optional = true
+default-features = false
+package = "jiff"
+
 [dependencies.postgres-derive]
-version = "0.4.9"
+version = "0.4.10"
 optional = true
 
 [dependencies.postgres-protocol]
-version = "0.6.12"
+version = "0.6.13"
 
 [dependencies.serde-1]
 version = "1.0.221"
@@ -176,7 +184,7 @@ optional = true
 package = "time"
 
 [dependencies.time-03]
-version = "0.3.5"
+version = "0.3.38"
 optional = true
 default-features = false
 package = "time"
