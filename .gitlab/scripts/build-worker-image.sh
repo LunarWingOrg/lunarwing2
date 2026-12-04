@@ -121,6 +121,8 @@ opencode2.4lunarwing/scripts/compile_out_remote_tunnel_test.py
 opencode2.4lunarwing/scripts/runtime_smoke.py
 opencode2.4lunarwing/scripts/runtime_smoke_test.py
 opencode2.4lunarwing/scripts/runtime_smoke_entrypoint.sh
+opencode2.4lunarwing/scripts/config_integrity.py
+opencode2.4lunarwing/scripts/config_integrity_test.py
 opencode2.4lunarwing/scripts/worker-download-retry.sh'
         source_ref=5b84793faccfc258d866080ae3d9bdc3586c6ae9
         # WI#357 run-106 GJ-3(a): the checkout's wrapper digest, compared by

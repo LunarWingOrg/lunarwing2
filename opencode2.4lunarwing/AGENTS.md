@@ -22,7 +22,12 @@ internal opencode headless server.
 - `entrypoint-split.sh` — WI#454 bridge uid 10103:10003, private token home `/home/opencode2-bridge`; task role stays in `entrypoint.sh` as uid 10003:10003 and owns loopback serve. Both use no-new-privileges and no capabilities, with role-owned sticky `-ipc-v2` IPC. Rootful starts pin the workspace device/inode before setup.
 - `scripts/task_runner.ts` / `scripts/task_runner_client.ts` — Bounded Unix task dispatch, cancellation and ping health. The task runner creates cron directories. Reject grants before delegation; jobs sharing this task container share authority. Keep the parser, image config and exported-source fixtures in sync with split identity ENV and boot files.
 - `entrypoint.sh` — Three modes: websocket, cli, acp. Split images require an explicit websocket role; managed split-task runs setup, serve and the runner, split-bridge dispatches to the private launcher. Host legacy paths remain for build/config fixtures. The v2.2.6 CLI `run` path is bounded by `OPENCODE_RUN_TIMEOUT_MS` (default one hour) with SIGTERM cancellation preserved for background jobs; the WebSocket bridge does not receive CLI `background_wait` events. Full lifecycle and migration contract: `docs/ops/WORKER-CONTAINERS.md`.
-- `config/opencode2.json` — Mounted into container; controls LLM provider, MCP servers. v2 config shape (`providers`, `settings.baseURL`, `package`).
+- `config/opencode2.json` — Mounted into container; controls LLM provider, MCP servers.
+  The agent can rewrite the runtime copy and plant a workspace project document
+  that outranks it, so the endpoint is a lever, not a boundary (WI#1039). The
+  entrypoint records the rendered `OPENCODE2_BASE_URL` and `GET /config` on the
+  health server re-reads and compares it per request; `exposure_policy_assert.py`
+  and `runtime_smoke.py` pin both. Detection, not enforcement. v2 config shape (`providers`, `settings.baseURL`, `package`).
 - `config/managed/opencode.json` — WI#665/WI#947: installed by the Dockerfile to `/etc/opencode/opencode.json` (root:root 0444). Managed settings outrank every other config layer, so it carries only `policies` and `automations: false`: managed wildcard allows for all eight enforced actions followed, for `integration.use`, by the `opencode*` deny (WI#745). It withholds the Console Library (instructions, skills) and the Console config merge's providers, MCP servers and web-search selection, and its managed allows outrank every Console policy statement. The automation off switch outranks project and task config; no other ordinary managed key is allowed. It does not stop the plugin's requests. `/etc/opencode` must hold this one file and nothing else: upstream also loads a sibling `opencode.jsonc` from the managed directory, above `opencode.json`. Evaluation: `scripts/console_policy_eval.py`; assertions: `scripts/exposure_policy_assert.py` (`check_managed_policy`, `check_installed_managed_policy`) and the out-of-band verifier's member check. WI#996: the Console library (instructions, skills) is per-Location plugin state, not config — `packages/core/src/config/integration.ts:32-38` allow-lists only providers, mcp, policies and websearch; the plugin adds the instruction files at `packages/core/src/plugin/provider/opencode.ts:513` and the skills at `:514-517`. That path already existed at v2.4.2; the reason the session Location stays silent after the credential is created at v2.4.3 is not identified (by source the global `Credential.Event.Switched` should refresh it, `opencode.ts:585`). The evaluator therefore reloads the Locations (`POST /api/location/reload`) after creating the credential as a workaround, re-checked at every bump, then reads the Console skill from `/api/skill` and the Console instruction from the `session.instructions.updated` events on `GET /api/event`. A PASS needs every control to observe both and the instruction baseline, and every guarded run to observe neither; a control missing either, a run missing the baseline, or run 7 lacking the Console document with both deny statements is INCONCLUSIVE (exit 2), and a guarded run showing either is a FAIL.
 
 ## Protocol Compatibility
@@ -195,7 +200,10 @@ See checklist item 7 in `docs/ops/WORKER-CONTAINERS.md`.
   mt-admin's `worker-egress` on every worker start) holds against a
   compromised agent. The wrapper rejects explicit service commands;
   implicit startup is controlled by the agent-writable live `service.json`,
-  which the entrypoint resets at each boot.
+  which the entrypoint resets at each boot. The same class covers the LLM
+  endpoint: the workspace lane config the server reads is agent-writable, so
+  `GET /config` (409 on drift) and the smoke `base_url` check report it rather
+  than prevent it (WI#1039).
 
 ## Exposure Policy (WI#357)
 
@@ -214,6 +222,12 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
 
 ## Key Files (this policy)
 
+- `scripts/config_integrity.py` — WI#1039: resolves each provider's effective
+  `baseURL` from the lane config plus every project document discovered walking
+  up from the workspace, and compares it to the boot-recorded render. Serves
+  `/config` on the health server and backs the smoke's `base_url` check; the
+  comparison point is `$WORKSPACE_ROOT/.opencode/expected-base-url`, written at
+  boot (both ends agent-writable, so a coordinated rewrite still passes).
 - `scripts/opencode-exposure-guard.sh` — installed as `/usr/local/bin/opencode`; scans every argv token for `service`/`pair`/`upgrade`/`update`/`--service`/non-loopback `--hostname` and for `auth login` with an `http:`/`https:` target (the well-known remote-config registration, WI#750; control characters and spaces are skipped while the scheme is read, which covers what upstream's URL parser ignores, so a leading space, tab or control character and a tab/LF/CR inside the scheme are refused too, and the check uses shell built-ins only, so it does not depend on `PATH`, WI#754; `auth list`, `auth logout` and `auth login <integration-id|name>` still pass) (naive-use guard).
 - `scripts/exposure_policy_assert.py` — shared static policy checker (image build + CI guard); `--image-filesystem` checks installed ownership/modes, all three wrapper execute bits, real-binary metadata, and bounded parent directories. `--image-root` uses explicit tar-header metadata and image-environment JSON rather than host ownership or the CI job environment.
 - `scripts/image_config_policy.py` — checkout-owned allowlist for the complete image `Env` (PATH order included), `Entrypoint`, `Cmd`, `User`, `WorkingDir`, `Healthcheck`, `ExposedPorts`, and `StopSignal`, with `OnBuild`, `Volumes`, and `Shell` required empty; shared by the protected tar verifier and mt-admin. The verifier normalizes Docker's `Config.Healthcheck` and Podman's top-level `Healthcheck` before applying this policy.

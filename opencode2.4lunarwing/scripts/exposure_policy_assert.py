@@ -535,13 +535,35 @@ def check_entrypoint(lane: pathlib.Path, is_v2: bool) -> None:
         # run-79 EI-5: the workspace config copy is untrusted — it must be
         # regenerated from the root-owned /app/config at every boot (copy or
         # symlink). The live copy remains agent-writable within a session.
-        copies = 'cp /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"' in code
-        links = 'ln -sfn /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"' in code
+        copies = 'cp /app/config/opencode2.json "$config_file"' in code
+        links = 'ln -sfn /app/config/opencode2.json "$config_file"' in code
         if copies or links:
             check("entrypoint.sh re-derives the runtime config from /app/config at boot")
         else:
             fail(f"{entrypoint} must materialize the runtime config from "
                  "/app/config/opencode2.json (copy or symlink) at every boot")
+        # WI#1039: the target and parent live in the agent's own workspace
+        # mount, so the agent can plant a regular file, directory or FIFO at
+        # either before boot. A plain rm -f dies on a directory and mkdir -p
+        # dies on a regular .opencode; with set -e either crash-loops the lane.
+        boot_lines = [line.strip() for line in boot.splitlines()]
+        config_plant_guards = (
+            'rm -rf -- "$WORKSPACE_ROOT/.opencode"',
+            'rm -rf -- "$config_file"',
+        )
+        if all(line in boot_lines for line in config_plant_guards):
+            check("entrypoint.sh removes agent plants at the config path before writing")
+        else:
+            fail(f"{entrypoint} must rm -rf a planted .opencode and runtime config "
+                 "before materializing (a directory or FIFO plant crash-loops the boot)")
+        # WI#1039: the baseURL lever is only detectable when the rendered value
+        # is on disk to compare against. The health server re-reads it per
+        # request at /config; without the record there is nothing to compare.
+        if 'OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url' in boot:
+            check("entrypoint.sh records the rendered baseURL for the runtime check")
+        else:
+            fail(f"{entrypoint} must record OPENCODE2_BASE_URL to "
+                 "$WORKSPACE_ROOT/.opencode/expected-base-url (WI#1039)")
         # WI#665: the hosted Console Library is an instruction channel whenever
         # its credential and egress are both present. Keep the credential gate
         # ahead of role dispatch so neither the bridge nor task role skips it.

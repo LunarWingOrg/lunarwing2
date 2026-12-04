@@ -95,9 +95,13 @@ def write_lane(root: pathlib.Path, *, name: str = "opencode2.4lunarwing") -> pat
         'mkdir -p "$SERVICE_CONFIG_DIR"\n'
         'rm -rf -- "$SERVICE_CONFIG_DIR/service.json"\n'
         "printf '%s\\n' '{\"disabled\": true}' > \"$SERVICE_CONFIG_DIR/service.json\"\n"
+        'rm -rf -- "$WORKSPACE_ROOT/.opencode"\n'
         'mkdir -p "$WORKSPACE_ROOT/.opencode"\n'
-        'rm -f "$WORKSPACE_ROOT/.opencode/opencode2.json"\n'
-        'cp /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"\n'
+        'config_file="$WORKSPACE_ROOT/.opencode/opencode2.json"\n'
+        'rm -rf -- "$config_file"\n'
+        'cp /app/config/opencode2.json "$config_file"\n'
+        "printf '%s\\n' \"$OPENCODE2_BASE_URL\" > "
+        '"${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"\n'
         'export OPENCODE_PASSWORD="${OPENCODE_PASSWORD:-x}"\n'
         '"$OPENCODE_BIN" serve --port "$OPENCODE_SERVE_PORT" \\\n'
         '  --hostname "$OPENCODE_SERVE_HOST"\n',
@@ -510,7 +514,7 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         entrypoint = self.lane / "entrypoint.sh"
         entrypoint.write_text(
             entrypoint.read_text(encoding="utf-8").replace(
-                'cp /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"\n',
+                'cp /app/config/opencode2.json "$config_file"\n',
                 'true\n',
             ),
             encoding="utf-8",
@@ -518,6 +522,33 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         result = run_assert("--lane", str(self.lane))
         self.assertEqual(result.returncode, 1)
         self.assertIn("must materialize the runtime config", result.stderr)
+
+    def test_config_plant_without_rm_rf_fails(self) -> None:
+        # WI#1039: a plain rm -f dies on a directory plant and set -e turns it
+        # into a boot crash-loop; the guard must be `rm -rf` on both paths.
+        entrypoint = self.lane / "entrypoint.sh"
+        text = entrypoint.read_text(encoding="utf-8")
+        text = text.replace('rm -rf -- "$WORKSPACE_ROOT/.opencode"\n', "").replace(
+            'rm -rf -- "$config_file"\n', 'rm -f "$config_file"\n'
+        )
+        entrypoint.write_text(text, encoding="utf-8")
+        result = run_assert("--lane", str(self.lane))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must rm -rf a planted .opencode", result.stderr)
+
+    def test_missing_base_url_record_fails(self) -> None:
+        # WI#1039: without the rendered endpoint on disk the runtime check has
+        # nothing to compare the effective baseURL against.
+        entrypoint = self.lane / "entrypoint.sh"
+        text = entrypoint.read_text(encoding="utf-8")
+        text = text.replace(
+            '"${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"\n',
+            "/dev/null\n",
+        )
+        entrypoint.write_text(text, encoding="utf-8")
+        result = run_assert("--lane", str(self.lane))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must record OPENCODE2_BASE_URL", result.stderr)
 
     def test_wrapper_first_token_dispatch_regression_fails(self) -> None:
         # run-79 EI-2 shape: a \$1-only dispatch misses leading global flags.

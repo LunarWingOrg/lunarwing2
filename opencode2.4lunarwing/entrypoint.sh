@@ -133,18 +133,30 @@ case "${LW2STUDYMCP_ALLOW_WRITE:-0}" in
 esac
 
 if [ -f /app/config/opencode2.json ]; then
+  # WI#1039: both the target and its parent sit in the agent's own workspace
+  # mount, so the agent can plant a regular file, directory or FIFO at either
+  # one before boot. `rm -rf`/`mkdir -p` survive every shape (the same class
+  # FB-6 defends at service.json); a plain `rm -f` dies on a directory and
+  # `mkdir -p` dies on a regular `.opencode`, and `set -e` turns either into a
+  # crash loop. A real `.opencode` directory is kept — it may hold agent state.
+  if [ -e "$WORKSPACE_ROOT/.opencode" ] && [ ! -d "$WORKSPACE_ROOT/.opencode" ]; then
+    rm -rf -- "$WORKSPACE_ROOT/.opencode"
+  fi
   mkdir -p "$WORKSPACE_ROOT/.opencode"
+  config_file="$WORKSPACE_ROOT/.opencode/opencode2.json"
+  # Unconditional on purpose: `ln -sfn` over a planted directory would link
+  # *inside* it (-n stops dereference of a symlink, not of a real directory).
+  rm -rf -- "$config_file"
   if [ -n "${OPENCODE2_MODEL:-}" ] || [ -n "${OPENCODE2_BASE_URL:-}" ] \
       || [ -n "${PASEO_URL:-}" ] || [ -n "${PASEO_TOKEN:-}" ] \
       || [ -n "${LW2STUDYMCP_HOME:-}" ] \
       || [ -n "${LW2STUDYMCP_STATE_HOME:-}" ]; then
-    rm -f "$WORKSPACE_ROOT/.opencode/opencode2.json"
-    cp /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"
+    cp /app/config/opencode2.json "$config_file"
     # cp preserves the baked 0444 mode; only the runtime copy must be writable.
-    chmod u+w "$WORKSPACE_ROOT/.opencode/opencode2.json"
+    chmod u+w "$config_file"
     config_materialized=true
   else
-    ln -sfn /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"
+    ln -sfn /app/config/opencode2.json "$config_file"
     config_materialized=false
   fi
   if [ -n "${OPENCODE2_MODEL:-}" ] || [ -n "${OPENCODE2_BASE_URL:-}" ]; then
@@ -215,6 +227,14 @@ PY
   fi
   if grep -q 'set-opencode2-base-url\.invalid' "$OPENCODE_CONFIG" 2>/dev/null; then
     die "OPENCODE2_BASE_URL is unset and the baked config is a placeholder; set it (mt-admin: configure-opencode2 <tenant> --base-url <url>) to a container-reachable OpenAI-compatible endpoint"
+  fi
+  # WI#1039: the placeholder grep above runs once, before any agent action, and
+  # the effective config is agent-owned from then on (and a project-level
+  # opencode.json in the workspace outranks OPENCODE_CONFIG entirely). Record
+  # the rendered endpoint on disk so the health server can re-read and compare
+  # it per request instead of trusting a boot-time snapshot.
+  if [ -n "${OPENCODE2_BASE_URL:-}" ]; then
+    printf '%s\n' "$OPENCODE2_BASE_URL" > "${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"
   fi
 fi
 
