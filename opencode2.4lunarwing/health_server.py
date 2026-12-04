@@ -5,7 +5,7 @@ health_server.py — Lightweight HTTP health-check endpoint (port 8443).
 Endpoints:
   GET /health  →  200 {"status":"ok", ...}
   GET /ready   →  200 {"ready": true}  or  503 {"ready": false}
-  GET /        →  redirect to /health
+  GET /config  →  200 {"ok": bool, ...} — effective LLM baseURL vs the render
 """
 
 import argparse
@@ -14,6 +14,9 @@ import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import config_integrity
 
 START_TIME = time.time()
 WS_STATE_FILE = os.environ.get("WS_STATE_FILE", "/tmp/lunarwing_ws_state.json")
@@ -87,6 +90,12 @@ class HealthHandler(BaseHTTPRequestHandler):
         elif path == "/ready":
             body, status = _build_ready()
             self._send_json(status, body)
+
+        elif path == "/config":
+            # WI#1039: re-read per request — the file is agent-writable and a
+            # project document can outrank it, so a boot-time answer goes stale.
+            report = config_integrity.resolve(dict(os.environ))
+            self._send_json(200 if report.get("ok") else 409, report)
 
         else:
             self._send_json(404, {"error": "not found", "path": path})
