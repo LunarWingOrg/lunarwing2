@@ -23,7 +23,7 @@
 //                      session committed, read from GET /api/event (WI#996).
 //                      A Console instruction becomes an InstructionDiscovery.File
 //                      (packages/core/src/plugin/provider/opencode.ts:513 at the
-//                      v2.4.3 pin) and the delta renders it as
+//                      v2.4.4 pin) and the delta renders it as
 //                      `Instructions from: OpenCode Console instruction <id>`
 //                      (packages/core/src/instruction-discovery.ts renderUpdate).
 //   baselineObserved — whether the baseline `session.instructions.updated`
@@ -102,7 +102,7 @@ const SKILL_SLUG = "wi665-console-eval";
 // WI#996: the composed-instruction marker. The plugin turns a Console
 // instruction into an InstructionDiscovery.File whose path is
 // `OpenCode Console instruction <id>` (packages/core/src/plugin/provider/
-// opencode.ts:513 at the v2.4.3 pin), so the discovery renderer emits both
+// opencode.ts:513 at the v2.4.4 pin), so the discovery renderer emits both
 // the path and the content (packages/core/src/instruction-discovery.ts
 // renderUpdate). The session commits that rendered text on the
 // `session.instructions.updated` event (packages/schema/src/session-event.ts:

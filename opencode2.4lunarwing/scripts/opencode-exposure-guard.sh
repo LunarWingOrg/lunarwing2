@@ -85,7 +85,7 @@
 # compiles that negotiation to `events: false` instead. `automations` also
 # stopped being a flag; the root-owned managed config pins it false above
 # every workspace document. exposure_policy_assert.py rejects any negative
-# that is absent from the reviewed v2.4.3 registry, so a future removal fails
+# that is absent from the reviewed v2.4.4 registry, so a future removal fails
 # closed instead of becoming another silent no-op.
 #
 # What this does not cover: each pin gates only its own surface — not what a

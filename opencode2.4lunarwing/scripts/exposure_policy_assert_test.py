@@ -972,7 +972,7 @@ class ExposureGuardWrapperTests(unittest.TestCase):
     def test_console_watches_flag_is_forced_off_for_the_real_binary(self) -> None:
         # WI#609 AAV-1, WI#785 AGN-2, WI#947: whatever OPENCODE_FLAGS the
         # caller holds, the real binary starts with exactly the eight-negative
-        # v2.4.3 registry pin and its argv intact.
+        # v2.4.4 registry pin and its argv intact.
         # The fake binary is executed, and /tmp is noexec on some dev hosts,
         # so it lives on the repo tree like the other executable fixtures.
         with tempfile.TemporaryDirectory(dir=LANE_ROOT) as temporary:
