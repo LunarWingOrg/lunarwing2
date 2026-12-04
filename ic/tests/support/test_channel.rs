@@ -13,6 +13,17 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+
+type StdMutex<T> = std::sync::Mutex<T>;
+
+/// Read a std lock, ignoring poisoning: every holder here pushes and cannot
+/// leave the guarded data invalid, so a panic mid-hold must not take the
+/// capture down with it.
+macro_rules! read_lock {
+    ($lock:expr) => {
+        $lock.lock().unwrap_or_else(PoisonError::into_inner)
+    };
+}
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -55,15 +66,17 @@ pub struct TestChannel {
     tx: mpsc::Sender<IncomingMessage>,
     /// Receiver half, wrapped in Option so `start()` can take it exactly once.
     rx: Mutex<Option<mpsc::Receiver<IncomingMessage>>>,
-    /// Captured outgoing responses.
-    pub responses: Arc<Mutex<Vec<OutgoingResponse>>>,
-    /// Captured status events.
-    status_events: Arc<Mutex<Vec<StatusUpdate>>>,
+    /// Captured outgoing responses. A std lock (never held across `.await`), so
+    /// the sync snapshot accessors never fail or block a runtime worker.
+    pub responses: Arc<StdMutex<Vec<OutgoingResponse>>>,
+    /// Captured status events. Std lock for the same reason as `responses`.
+    status_events: Arc<StdMutex<Vec<StatusUpdate>>>,
     /// Signalled after every captured response or status event, so waits wake
     /// on delivery instead of polling.
     delivery_notify: Arc<Notify>,
     /// Statuses and responses in the exact order delivered through the channel.
-    deliveries: Arc<Mutex<Vec<CapturedDelivery>>>,
+    /// Std lock for the same reason as `responses`.
+    deliveries: Arc<StdMutex<Vec<CapturedDelivery>>>,
     /// Lifecycle events reported by the agent, in arrival order. A std lock (never held
     /// across `.await`), so readers never fail on contention.
     lifecycle: Arc<std::sync::Mutex<Vec<LifecycleRecord>>>,
@@ -71,7 +84,7 @@ pub struct TestChannel {
     /// by using a Vec of start times per tool name.
     tool_start_times: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     /// Completed tool timings: (name, duration_ms).
-    tool_timings: Arc<Mutex<Vec<(String, u64)>>>,
+    tool_timings: Arc<StdMutex<Vec<(String, u64)>>>,
     /// Default user ID for injected messages.
     user_id: String,
     /// Shutdown signal: when set to `true`, signals the agent to stop.
@@ -96,13 +109,13 @@ impl TestChannel {
             channel_name: "test".to_string(),
             tx,
             rx: Mutex::new(Some(rx)),
-            responses: Arc::new(Mutex::new(Vec::new())),
-            status_events: Arc::new(Mutex::new(Vec::new())),
+            responses: Arc::new(StdMutex::new(Vec::new())),
+            status_events: Arc::new(StdMutex::new(Vec::new())),
             delivery_notify: Arc::new(Notify::new()),
-            deliveries: Arc::new(Mutex::new(Vec::new())),
+            deliveries: Arc::new(StdMutex::new(Vec::new())),
             lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
             tool_start_times: Arc::new(Mutex::new(HashMap::new())),
-            tool_timings: Arc::new(Mutex::new(Vec::new())),
+            tool_timings: Arc::new(StdMutex::new(Vec::new())),
             user_id: user_id.into(),
             shutdown: Arc::new(AtomicBool::new(false)),
             ready_tx: Arc::new(Mutex::new(Some(ready_tx))),
@@ -149,12 +162,11 @@ impl TestChannel {
 
     /// Return a snapshot of all captured responses.
     ///
-    /// Uses `try_lock` so it can be called from sync contexts in tests.
+    /// Sync, so it works in assert expressions and closures. The guarded push is
+    /// a single allocation-free move under the lock, so the snapshot only spins
+    /// for a few instructions of another thread's push.
     pub fn captured_responses(&self) -> Vec<OutgoingResponse> {
-        self.responses
-            .try_lock()
-            .expect("captured_responses lock contention")
-            .clone()
+        read_lock!(self.responses).clone()
     }
 
     /// Wait until at least `n` responses have been captured, or `timeout` elapses.
@@ -165,7 +177,7 @@ impl TestChannel {
     pub async fn wait_for_responses(&self, n: usize, timeout: Duration) -> Vec<OutgoingResponse> {
         self.wait_for_delivery(timeout, |responses, _| responses.len() >= n)
             .await;
-        self.responses.lock().await.clone()
+        self.captured_responses()
     }
 
     /// Wait until `ready` accepts the captured deliveries, or `timeout` elapses.
@@ -185,8 +197,8 @@ impl TestChannel {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let responses = self.responses.lock().await;
-                let statuses = self.status_events.lock().await;
+                let responses = read_lock!(self.responses);
+                let statuses = read_lock!(self.status_events);
                 if ready(&responses, &statuses) {
                     return true;
                 }
@@ -203,20 +215,15 @@ impl TestChannel {
 
     /// Return a snapshot of all captured status events.
     ///
-    /// Uses `try_lock` so it can be called from sync contexts in tests.
+    /// Sync, so it works in assert expressions and closures; see
+    /// [`TestChannel::captured_responses`].
     pub fn captured_status_events(&self) -> Vec<StatusUpdate> {
-        self.status_events
-            .try_lock()
-            .expect("captured_status_events lock contention")
-            .clone()
+        read_lock!(self.status_events).clone()
     }
 
     /// Return a snapshot of status and response deliveries in call order.
     pub fn captured_deliveries(&self) -> Vec<CapturedDelivery> {
-        self.deliveries
-            .try_lock()
-            .expect("captured_deliveries lock contention")
-            .clone()
+        read_lock!(self.deliveries).clone()
     }
 
     /// Return `(message id, event)` for every lifecycle event captured so far.
@@ -297,25 +304,20 @@ impl TestChannel {
 
     /// Return `(name, duration_ms)` for all completed tools with timing data.
     ///
-    /// Uses `try_lock` so it can be called from sync contexts in tests.
+    /// Sync, so it works in assert expressions and closures; see
+    /// [`TestChannel::captured_responses`].
     pub fn tool_timings(&self) -> Vec<(String, u64)> {
-        self.tool_timings
-            .try_lock()
-            .expect("tool_timings lock contention")
-            .clone()
+        read_lock!(self.tool_timings).clone()
     }
 
     /// Clear all captured responses and status events.
     pub async fn clear(&self) {
-        self.responses.lock().await.clear();
-        self.status_events.lock().await.clear();
-        self.deliveries.lock().await.clear();
-        self.lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        read_lock!(self.responses).clear();
+        read_lock!(self.status_events).clear();
+        read_lock!(self.deliveries).clear();
+        read_lock!(self.lifecycle).clear();
         self.tool_start_times.lock().await.clear();
-        self.tool_timings.lock().await.clear();
+        read_lock!(self.tool_timings).clear();
     }
 }
 
@@ -435,14 +437,11 @@ impl Channel for TestChannel {
         msg: &IncomingMessage,
         response: OutgoingResponse,
     ) -> Result<(), ChannelError> {
-        self.deliveries
-            .lock()
-            .await
-            .push(CapturedDelivery::Response {
-                message: Box::new(msg.clone()),
-                response: response.clone(),
-            });
-        self.responses.lock().await.push(response);
+        read_lock!(self.deliveries).push(CapturedDelivery::Response {
+            message: Box::new(msg.clone()),
+            response: response.clone(),
+        });
+        read_lock!(self.responses).push(response);
         self.delivery_notify.notify_waiters();
         Ok(())
     }
@@ -452,10 +451,7 @@ impl Channel for TestChannel {
         status: StatusUpdate,
         _metadata: &serde_json::Value,
     ) -> Result<(), ChannelError> {
-        self.deliveries
-            .lock()
-            .await
-            .push(CapturedDelivery::Status(status.clone()));
+        read_lock!(self.deliveries).push(CapturedDelivery::Status(status.clone()));
         // Capture timing before pushing to events.
         match &status {
             StatusUpdate::ToolStarted { name } => {
@@ -470,23 +466,21 @@ impl Channel for TestChannel {
                 if let Some(starts) = self.tool_start_times.lock().await.get_mut(name)
                     && let Some(start) = starts.pop()
                 {
-                    self.tool_timings
-                        .lock()
-                        .await
+                    read_lock!(self.tool_timings)
                         .push((name.clone(), start.elapsed().as_millis() as u64));
                 }
             }
             _ => {}
         }
-        self.status_events.lock().await.push(status);
+        read_lock!(self.status_events).push(status);
         self.delivery_notify.notify_waiters();
         Ok(())
     }
 
     async fn message_lifecycle(&self, msg: &IncomingMessage, event: MessageLifecycle) {
-        // Hold the deliveries lock while recording, so the position is exact even if a
-        // delivery for another message races with this event.
-        let deliveries = self.deliveries.lock().await;
+        // Record while still holding the deliveries lock, so the position is exact even if
+        // a delivery for another message races with this event.
+        let deliveries = read_lock!(self.deliveries);
         self.lifecycle
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -502,7 +496,7 @@ impl Channel for TestChannel {
         _user_id: &str,
         response: OutgoingResponse,
     ) -> Result<(), ChannelError> {
-        self.responses.lock().await.push(response);
+        read_lock!(self.responses).push(response);
         self.delivery_notify.notify_waiters();
         Ok(())
     }
