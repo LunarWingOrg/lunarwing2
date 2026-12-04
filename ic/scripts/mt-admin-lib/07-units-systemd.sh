@@ -680,20 +680,62 @@ ExecStartPost=${egress_guard} --verify ${egress_ruleset} rootless ${egress_chain
 WantedBy=default.target
 EOF
   } >"$unit_staged"
+  if ! prepare_worker_task_launch "$name" "$worker"; then
+    rm -f -- "$unit_staged"
+    return 1
+  fi
+
+  local task_staged task_target
+  task_staged="$(mktemp)" || { rm -f -- "$unit_staged"; return 1; }
+  if ! _worker_task_quadlet_body "$name" "$worker" "$workspace_dir" >"$task_staged"; then
+    rm -f -- "$unit_staged" "$task_staged"
+    return 1
+  fi
+  task_target="$qdir/$(worker_task_container_name "$worker" "$name").container"
+  # WI#1034: commit the task Quadlet before the bridge Quadlet. The bridge unit
+  # carries Requires=<task>.service, so a failure between the two writes must
+  # never leave a committed bridge whose required task file is absent; a task
+  # without its bridge is inert and heals on the next lane render. Both bodies
+  # are staged first, so a render failure leaves neither file.
+  if ! write_tenant_file_atomic "$name" "$task_target" 600 owned-parent <"$task_staged"; then
+    rm -f -- "$unit_staged" "$task_staged"
+    die "could not safely write the ${worker} task Quadlet as tenant '$name'"
+  fi
+  rm -f -- "$task_staged"
   if ! write_tenant_file_atomic "$name" "$qdir/lunarwing-${worker}-${name}.container" 600 owned-parent <"$unit_staged"; then
     rm -f -- "$unit_staged"
     die "could not safely write the ${worker} Quadlet as tenant '$name'"
   fi
   rm -f -- "$unit_staged"
-  prepare_worker_task_launch "$name" "$worker"
-  render_worker_task_quadlet "$name" "$worker" "$workspace_dir"
 }
 
 render_worker_task_quadlet() {
   local name="$1" worker="$2" workspace_dir="$3"
-  local qdir task_container ipc_volume task_uid egress_network egress_ruleset egress_guard egress_chain egress_subnet egress_mappings health_command
-  _ensure_container_health_interval || return 1
+  local qdir task_container
   qdir="$(tenant_quadlet_dir "$name")"
+  task_container="$(worker_task_container_name "$worker" "$name")"
+  tenant_mkdir_p "$name" "$qdir" \
+    || die "could not safely create $qdir as tenant '$name'"
+
+  local unit_staged
+  unit_staged="$(mktemp)" || return 1
+  if ! _worker_task_quadlet_body "$name" "$worker" "$workspace_dir" >"$unit_staged"; then
+    rm -f -- "$unit_staged"
+    return 1
+  fi
+  if ! write_tenant_file_atomic "$name" "$qdir/${task_container}.container" 600 owned-parent <"$unit_staged"; then
+    rm -f -- "$unit_staged"
+    die "could not safely write the ${worker} task Quadlet as tenant '$name'"
+  fi
+  rm -f -- "$unit_staged"
+}
+
+# Emit one task Quadlet body on stdout. Callers stage the pair before writing
+# either file so a failure cannot leave a bridge Quadlet without its task.
+_worker_task_quadlet_body() {
+  local name="$1" worker="$2" workspace_dir="$3"
+  local task_container ipc_volume task_uid egress_network egress_ruleset egress_guard egress_chain egress_subnet egress_mappings health_command
+  _ensure_container_health_interval || return 1
   task_container="$(worker_task_container_name "$worker" "$name")"
   ipc_volume="$(worker_ipc_volume_name "$worker" "$name")"
   task_uid="$(worker_task_uid "$worker")"
@@ -706,13 +748,8 @@ render_worker_task_quadlet() {
   [[ -n "$egress_subnet" ]] || die "worker egress is not prepared for '$name'"
   egress_mappings="$(worker_egress_host_mappings "$name")" \
     || die "worker egress static hosts are not prepared for '$name'"
-  tenant_mkdir_p "$name" "$qdir" \
-    || die "could not safely create $qdir as tenant '$name'"
 
-  local unit_staged
-  unit_staged="$(mktemp)" || return 1
-  {
-    cat <<EOF
+  cat <<EOF
 [Unit]
 Description=LunarWing ${worker} task container ($name)
 After=network-online.target
@@ -788,12 +825,6 @@ ExecStartPost=${egress_guard} --verify ${egress_ruleset} rootless ${egress_chain
 [Install]
 WantedBy=default.target
 EOF
-  } >"$unit_staged"
-  if ! write_tenant_file_atomic "$name" "$qdir/${task_container}.container" 600 owned-parent <"$unit_staged"; then
-    rm -f -- "$unit_staged"
-    die "could not safely write the ${worker} task Quadlet as tenant '$name'"
-  fi
-  rm -f -- "$unit_staged"
 }
 
 reconcile_worker_task_quadlet() {
