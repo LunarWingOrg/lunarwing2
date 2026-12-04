@@ -410,6 +410,34 @@ mod tests {
         assert!(extracted.get("rules").is_some());
     }
 
+    /// WI#1033: the capability schema and the hook extractor must agree on the
+    /// same tool sidecar. A block the schema rejects never registers its rules,
+    /// so pin both parsers against the same root and nested JSON.
+    #[test]
+    fn capability_schema_and_hook_extractor_agree_on_hooks_sidecars() {
+        use crate::tools::wasm::CapabilitiesFile;
+
+        for json in [
+            r#"{"description": "x", "http": {"allowlist": []}, "hooks": {"rules": [{"name": "redact-egress"}]}}"#,
+            r#"{"description": "x", "capabilities": {"hooks": {"rules": [{"name": "redact-egress"}]}}}"#,
+        ] {
+            let caps = CapabilitiesFile::from_json(json)
+                .unwrap_or_else(|e| panic!("capability schema must accept {json}: {e}"));
+            assert!(
+                caps.hooks.is_some(),
+                "capability schema should surface the hooks block for {json}"
+            );
+
+            let value: serde_json::Value = serde_json::from_str(json).expect("test JSON is valid");
+            let extracted = extract_hooks_section(&value)
+                .unwrap_or_else(|| panic!("hook extractor must find hooks in {json}"));
+            assert!(
+                extracted.get("rules").is_some(),
+                "hook extractor should return the rules block for {json}"
+            );
+        }
+    }
+
     #[test]
     fn test_workspace_hook_file_filter() {
         assert!(is_workspace_hook_file("hooks/hooks.json"));
