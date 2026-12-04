@@ -140,7 +140,7 @@ mod cleanup_tests {
 // ---------------------------------------------------------------------------
 
 mod test_channel_tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, PoisonError};
     use std::time::Duration;
 
     use crate::support::test_channel::TestChannel;
@@ -288,7 +288,7 @@ mod test_channel_tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             responses
                 .lock()
-                .await
+                .unwrap_or_else(PoisonError::into_inner)
                 .push(OutgoingResponse::text("delayed reply"));
         });
 
