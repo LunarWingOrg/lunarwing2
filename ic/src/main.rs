@@ -40,7 +40,11 @@ use lunarwing::setup::{SetupConfig, SetupWizard};
 /// starts so that `std::env::set_var` is safe (no worker threads yet).
 fn main() -> anyhow::Result<()> {
     // rustls 0.23 requires an explicit crypto provider installed process-wide.
-    // tokio-xmpp uses rustls directly and panics without this.
+    // tokio-xmpp uses rustls directly and panics without this. The ring provider
+    // matches the `ring`-only rustls feature this crate declares; rustls 0.23.48
+    // deprecates it for lacking post-quantum support, and moving the whole TLS
+    // stack to aws-lc-rs is a separate decision from a dependency sweep.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;

@@ -35,7 +35,12 @@ fn make_rustls_connector() -> Result<MakeRustlsConnect, rustls::Error> {
         tracing::error!("no system root certificates found -- TLS connections will fail");
     }
     // `--all-features` brings in both aws-lc-rs and ring-backed rustls providers.
-    // Pick the same ring provider reqwest already uses so postgres TLS setup stays deterministic.
+    // This crate declares rustls with the `ring` feature only (`ic/Cargo.toml`), so
+    // postgres TLS stays on the ring provider whatever other crates enable. rustls
+    // 0.23.48 deprecates the ring helper because ring has no post-quantum support;
+    // that is a provider-migration decision for the whole TLS stack, not something
+    // a dependency sweep should change underneath Postgres connections.
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )
