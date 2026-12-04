@@ -8,7 +8,7 @@ LunarWing reaches IRC networks through a per-instance WeeChat relay. The current
 
 The adapter-to-WeeChat hop is WebSocket; the sandboxed channel-to-adapter hop is HTTP. See [`../../architecture/WEECHAT-CHANNEL-ARCHITECTURE.md`](../../architecture/WEECHAT-CHANNEL-ARCHITECTURE.md) for the current message flow, configuration precedence, sender principals, latency model, and known limitations.
 
-The registry manifest is `0.2.20` and the WASM channel crate is `2.2.3`.
+The registry manifest is `0.2.21` and the WASM channel crate is `2.2.4`.
 A non-empty managed `RELAY_PASSWORD` takes priority over the per-owner store
 secret during channel setup and host HTTP credential injection (WI#577).
 
