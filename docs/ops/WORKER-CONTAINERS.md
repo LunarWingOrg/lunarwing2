@@ -663,6 +663,49 @@ The contract, binding:
 Adding an in-place writer? Route it through the helpers and add a live
 fixture; do not widen the baked file's mode to make a consumer work.
 
+### Runtime LLM endpoint is an agent-writable lever (WI#1039)
+
+The lane config the server reads lives in the agent's own workspace mount:
+the entrypoint materializes `$WORKSPACE_ROOT/.opencode/opencode2.json` and
+exports it as `OPENCODE_CONFIG` (`entrypoint.sh`), and the agent can rewrite
+that file or plant a workspace `opencode.json`/`opencode.jsonc`/`.opencode`
+document that upstream's walk-up discovery merges above it. So an agent can
+repoint the lane's entire LLM traffic — prompts, session content, credentials
+in context — at an endpoint of its choosing. The egress allowlist (WI#424
+control 1) bounds this to hosts the operator already allowed, typically a
+different port or path on the same host; it is a lever, not an escape. The
+`share:auto` and permission-append levers were already covered by the
+root-owned baked config (WI#357 run-79 EI-5); the endpoint was not, because
+the consumer of that value is agent-owned by construction.
+
+Three parts, all naive-use guards of the same class:
+
+- **The boot survives plants at the config path.** Both the target and its
+  parent are in the workspace mount, so the agent can `mkdir` the target,
+  plant a FIFO, or replace `.opencode` with a regular file. `rm -rf` on both
+  and a conditional removal of a non-directory `.opencode` keep the boot from
+  crash-looping under `set -e`; `ln -sfn` over a planted *directory* links
+  inside it, so the target removal is unconditional. A real `.opencode`
+  directory is kept — it may hold agent state. `entrypoint_config_test.py`
+  pins each shape.
+- **Detection at runtime.** The entrypoint records the rendered
+  `OPENCODE2_BASE_URL` to `$WORKSPACE_ROOT/.opencode/expected-base-url`; the
+  health server's `GET /config` (`scripts/config_integrity.py`) re-reads the
+  effective config and every discovered project document on each request and
+  answers 200 when each provider's `baseURL` still equals the render, 409
+  with the mismatched providers otherwise. Detection only — the server is
+  not restarted and the config is not rewritten.
+- **Assertions.** `exposure_policy_assert.py` pins both boot guards and the
+  record write; `runtime_smoke_entrypoint.sh` requires `/config` to answer
+  200 with `expected` equal to `OPENCODE2_BASE_URL`; `runtime_smoke.py`
+  carries the same comparison as the `base_url` check for `--profile
+  container`/`remote`.
+
+The record lives in the same agent-writable directory, so an agent that
+rewrites it in lockstep still passes — the check catches accidental and
+naive drift, not a fully coordinated rewrite. `/config` is not part of the
+`/health` readiness path, so drift never fails orchestration or restarts.
+
 ### Pebble task sandbox: procps is unsupported (WI#480)
 
 Upstream pebble enables its namespace sandbox by default. Its Bash tool runs
@@ -1273,7 +1316,8 @@ Enforced controls (opencode2 lane unless noted):
    entrypoint, serve and bridge during the candidate build, waits for their
    loopback readiness probes, and runs `runtime_smoke.py --profile container`
    as the image runtime uid. It checks service configuration, tunnel identity
-   directories, all visible listener rows, sharing and the wrapper refusal.
+   directories, all visible listener rows, sharing, the effective LLM baseURL
+   and the wrapper refusal.
    The Dockerfile must use exactly
    `RUN --network=none bash /app/scripts/runtime_smoke_entrypoint.sh`: only
    loopback is needed, and this keeps host listeners out of the check even
