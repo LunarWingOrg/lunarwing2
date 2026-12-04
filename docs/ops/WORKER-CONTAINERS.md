@@ -4502,8 +4502,11 @@ ambiguous command words with recursive or forced flags and refuses expanded
 lists in non-destructive commands still work. This is not a Bash evaluator:
 it cannot resolve values from scripts, functions, or state set at runtime.
 The hook denies if its synchronous analysis exceeds two seconds, before the CLI's
-10-second hook timeout (which can allow a call). Rebuild the Kimi worker
-image and recreate the worker to pick up the updated hook.
+default hook timeout (`DEFAULT_HOOK_TIMEOUT_SECONDS = 30` at 2.9.0, unchanged
+from 2.8.1): a hook that times out or exits with an error yields no `block`
+decision in the CLI's `blockDecision`, so the call proceeds — the shorter
+budget is what keeps the hook's own verdict in front of that. Rebuild the Kimi
+worker image and recreate the worker to pick up the updated hook.
 
 WI#833 adds a separate command-position check for Kimi's `server` and `web`
 subcommands and common listener tools. Since WI#852 the Kimi list comes from
