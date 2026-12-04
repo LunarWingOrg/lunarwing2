@@ -30,8 +30,8 @@ photon-node patch's hunk-10 context whitespace, and each builder ran
 `python3 /build/fix_photon_patch_context.py /build/opencode` immediately after
 checkout and before `bun install --frozen-lockfile`, backporting upstream
 `61845b0`'s three-space repair. **That repair has been retired since the
-v1.19.5 / v2.2.5 pins (WI#531) and hold at the current v1.19.6 / v2.4.3 pins
-(WI#775; WI#947; WI#984):**
+v1.19.5 / v2.2.5 pins (WI#531) and hold at the current v1.19.6 / v2.4.4 pins
+(WI#775; WI#947; WI#984; WI#1031):**
 both trees carry the repair in content (a
 content-equivalent backport — neither tag contains the commit itself, so do
 not test it with `merge-base --is-ancestor`), so the fixer's exact-match
@@ -1032,8 +1032,8 @@ plus `opencode service set remote true` and `opencode pair` surfaces. !1490
 completed analysis and approval to cross that boundary at v2.0.32**, through
 the existing compile-out, wrapper, config and image assertions. See the
 v2.0.32 bump entry below for the source review and verification status; the
-lane has since advanced to **v2.4.3** (2026-11-30, WI#984) with the exposure
-controls re-reviewed against the exact tag — see the v2.4.3 bump entry.
+lane has since advanced to **v2.4.4** (2026-12-04, WI#1031) with the exposure
+controls re-reviewed against the exact tag — see the v2.4.4 bump entry.
 
 **Gate record for !1490 (run-79 EI-2):** the in-image layers below (ruleset,
 wrapper, config pins, compile-out) are **naive-use guards, not a boundary**
@@ -2033,8 +2033,8 @@ stack settles. Do not configure both lanes on the same
 tenant during the transition (agent routing confusion — plan §5).
 
 **Dockerfile:** `opencode2.4lunarwing/Dockerfile` — pinned to
-**v2.4.3** at reviewed full commit
-`4e517ca4987fd57daffef1b47dd16c31c165b114` (WI#984; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
+**v2.4.4** at reviewed full commit
+`5b84793faccfc258d866080ae3d9bdc3586c6ae9` (WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
 first crossed at v2.0.32/`843a6c514e606b436a7fe713422ace0a93ad3d61`); the v2 bridge uses
 `@opencode/client` (promise API) instead of `@opencode-ai/sdk`, and the
 v2 config file is `config/opencode2.json` (`providers` map,
@@ -3499,7 +3499,7 @@ live-model daemon-dispatched job was performed.
 
 ### OpenCode Console Library (WI#665)
 
-The lane's pin is v2.4.3 (`4e517ca4987fd57daffef1b47dd16c31c165b114`). When
+The lane's pin is v2.4.4 (`5b84793faccfc258d866080ae3d9bdc3586c6ae9`). When
 **both** a Console credential and egress to `opencode.ai` are available, the
 upstream `opencode` integration brings six things into a session: hosted
 Console instructions and skills, and the four allow-listed keys of the
@@ -3515,7 +3515,7 @@ The Library has a **seventh** item, the artifact publisher
 instruction lists are only fetched when `/api/v2/config` carries the
 `x-opencode-instructions-skills` header (`listsHeader`), and the publisher
 needs the `x-opencode-artifacts` header as well as the `artifacts` flag. At
-v2.4.3 the wrapper pins `console_watches` and `artifacts` off alongside the six
+v2.4.4 the wrapper pins `console_watches` and `artifacts` off alongside the six
 other registry surfaces (the four from v2.4.2 plus `browser_stream_tunnel` and
 `codemode_agents`). MCP events are instead disabled in the compiled
 source, because their flag was removed. None of those is a Library control:
