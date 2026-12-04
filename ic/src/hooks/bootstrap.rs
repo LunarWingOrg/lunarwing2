@@ -415,7 +415,7 @@ mod tests {
     /// so pin both parsers against the same root and nested JSON.
     #[test]
     fn capability_schema_and_hook_extractor_agree_on_hooks_sidecars() {
-        use crate::tools::wasm::capabilities_schema::CapabilitiesFile;
+        use crate::tools::wasm::CapabilitiesFile;
 
         for json in [
             r#"{"description": "x", "http": {"allowlist": []}, "hooks": {"rules": [{"name": "redact-egress"}]}}"#,
