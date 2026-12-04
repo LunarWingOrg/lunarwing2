@@ -27,7 +27,7 @@ The questions are answered by observation, not by reading:
   * what is left of the Console's config document in `/api/config`?
   * does a policy statement in the Console's config still apply? Upstream
     keeps a denied integration's `policies` on purpose
-    (`packages/core/src/config.ts:354-382` at the v2.4.3 pin), and those
+    (`packages/core/src/config.ts:347-360` at the v2.4.4 pin), and those
     statements rank immediately below the managed ones. WI#745 ships managed
     allows for every action upstream enforces, so the recorded answer is no:
     the content is withheld and the Console's `provider.use` and `tool.use`
@@ -41,7 +41,7 @@ Instructions and skills share one gate upstream
 through `/api/skill`, and the Console instruction through the session's
 composed instructions (WI#996). A Console instruction becomes an
 `InstructionDiscovery.File` (`packages/core/src/plugin/provider/opencode.ts:
-513` at the v2.4.3 pin) and the session commits the rendered text as a
+513` at the v2.4.4 pin) and the session commits the rendered text as a
 `session.instructions.updated` event (`packages/schema/src/session-event.ts:
 266-282`), delivered on the public stream at `GET /api/event`.
 
@@ -243,7 +243,7 @@ def _console_policy_document(run: dict, provider: str) -> bool:
     """The Console document reached run 7 with both deny statements (ARM-3).
 
     Upstream keeps a withheld integration's policies
-    (`packages/core/src/config/integration.ts:58-64` at the v2.4.3 pin), so the
+    (`packages/core/src/config/integration.ts:32-37` at the v2.4.4 pin), so the
     policies-only copy proves the document reached this Location. Without it,
     `allow` plus a listed provider is what an ineffective reload produces, not
     neutralization.
