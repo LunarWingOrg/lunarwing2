@@ -6167,10 +6167,13 @@ digest had failed only at step 44's intended `LUNARWING_WRAPPER_SHA256 is
 missing` check) and reported `opencode v2.4.4`. Four comments that still
 said `v2.4.3` (the wrapper's registry note, the evaluator runner's two pin
 cites, and the wrapper test's header) moved to `v2.4.4` in `703856ce3`;
-that changed the wrapper's bytes, so the image was rebuilt in full from
-`703856ce3` (its label records that revision) with the recomputed digest
-`ed6eb99d…`; the in-image `exposure_policy_assert.py` at step 44 passed all
-24 checks, including `installed wrapper /usr/local/bin/opencode is the
+that changed the wrapper's bytes, so the image was rebuilt in full twice —
+from `703856ce3` and then, after two more live pin cites in the evaluator
+runner were corrected, from `c406dc123` (the final image's label records
+that revision) — with the recomputed digest `ed6eb99d…` (unchanged between
+the two, since the second fix was in the runner, not the wrapper). The
+in-image `exposure_policy_assert.py` at step 44 passed all 24 checks on the
+final build, including `installed wrapper /usr/local/bin/opencode is the
 exposure guard and the real binary carries no tunnel markers`. The only `v2.4.3` left in a live file is the wrapper's note that
 the browser-stream tunnel and Code Mode agent flags *appeared* at v2.4.3,
 which is history.
