@@ -1,11 +1,11 @@
-# v2.4.3 resolves to this reviewed commit. Both must move together.
+# v2.4.4 resolves to this reviewed commit. Both must move together.
 # OpenCode 2 is beta in practice (upstream's own migration doc: "server and
 # plugin APIs may continue to change"). This lane is deliberately SEPARATE
 # from the proven v1 worker (opencode4lunarwing, pinned v1.19.6) so tenants
 # opt into v2 explicitly — see docs/plans/history/OPENCODE2_EXTERNAL_WORKER_PLAN.md.
 # Re-bump only after re-verifying the bridge against the v2 server API.
-ARG OPENCODE_VERSION=v2.4.3
-ARG OPENCODE_REF=4e517ca4987fd57daffef1b47dd16c31c165b114
+ARG OPENCODE_VERSION=v2.4.4
+ARG OPENCODE_REF=5b84793faccfc258d866080ae3d9bdc3586c6ae9
 ARG DEBIAN_SNAPSHOT=20261105T082236Z
 ARG SOURCE_REVISION=unknown
 

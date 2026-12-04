@@ -122,7 +122,7 @@ opencode2.4lunarwing/scripts/runtime_smoke.py
 opencode2.4lunarwing/scripts/runtime_smoke_test.py
 opencode2.4lunarwing/scripts/runtime_smoke_entrypoint.sh
 opencode2.4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=4e517ca4987fd57daffef1b47dd16c31c165b114
+        source_ref=5b84793faccfc258d866080ae3d9bdc3586c6ae9
         # WI#357 run-106 GJ-3(a): the checkout's wrapper digest, compared by
         # the in-image --image-filesystem assert against the installed wrapper.
         # Detects accidental drift; an adversarial Dockerfile can still defeat
@@ -139,8 +139,8 @@ opencode2.4lunarwing/scripts/worker-download-retry.sh'
         [ "${#wrapper_anchor}" -eq 64 ] || {
             echo "invalid wrapper sha256 for $wrapper_file" >&2; exit 1;
         }
-        build_args="OPENCODE_VERSION=v2.4.3
-OPENCODE_REF=4e517ca4987fd57daffef1b47dd16c31c165b114
+        build_args="OPENCODE_VERSION=v2.4.4
+OPENCODE_REF=5b84793faccfc258d866080ae3d9bdc3586c6ae9
 WITH_TOOLCHAINS=false
 LUNARWING_WRAPPER_SHA256=$wrapper_anchor
 SOURCE_REVISION=$CI_COMMIT_SHA"
@@ -208,8 +208,8 @@ kimicode4lunarwing/scripts/task_runner_client_test.ts
 kimicode4lunarwing/scripts/task_prompt_test.ts
 kimicode4lunarwing/scripts/workspace_path.ts
 kimicode4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=2.8.1
-        build_args="KIMI_CODE_VERSION=2.8.1
+        source_ref=2.9.0
+        build_args="KIMI_CODE_VERSION=2.9.0
 WITH_TOOLCHAINS=false
 SOURCE_REVISION=$CI_COMMIT_SHA"
         ;;
