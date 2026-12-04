@@ -8,12 +8,14 @@ This module re-reads the effective config and the rendered ``OPENCODE2_BASE_URL`
 (recorded on disk at boot) and compares the provider ``baseURL`` values against
 it. The health server exposes the result at ``/config``; the runtime smoke suite
 asserts it. Detection only — nothing here rewrites the config or the server.
+
+Reads go through a tiny protocol so the same logic serves the local filesystem,
+a live container (mt-admin's remote smoke) and test fixtures.
 """
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 EXPECTED_SUFFIX = "expected-base-url"
@@ -25,35 +27,58 @@ PROJECT_DOCUMENTS = ("opencode.json", "opencode.jsonc", ".opencode/opencode.json
 WALK_DEPTH = 16
 
 
-def expected_url(env: dict[str, str]) -> str | None:
-    """The rendered endpoint recorded at boot, or ``None`` when not recorded."""
-    path = Path(env.get("OPENCODE2_EXPECTED_BASE_URL_FILE")
-                or f"{env.get('WORKSPACE_ROOT') or '/workspace'}/.opencode/{EXPECTED_SUFFIX}")
-    try:
-        value = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    return value or None
+class Reader:
+    """Minimal read interface: ``read_text`` returns None when absent."""
+
+    def read_text(self, path: str) -> str | None:  # pragma: no cover - protocol
+        raise NotImplementedError
+
+    def is_file(self, path: str) -> bool:  # pragma: no cover - protocol
+        raise NotImplementedError
 
 
-def _documents(workspace: Path, limit: int = WALK_DEPTH) -> list[Path]:
+class LocalReader(Reader):
+    def __init__(self, root: str = "/") -> None:
+        self.root = Path(root)
+
+    def _path(self, path: str) -> Path:
+        return self.root / path.lstrip("/") if self.root != Path("/") else Path(path)
+
+    def read_text(self, path: str) -> str | None:
+        try:
+            return self._path(path).read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    def is_file(self, path: str) -> bool:
+        try:
+            return self._path(path).is_file()
+        except OSError:
+            return False
+
+
+def _ancestors(workspace: Path, limit: int = WALK_DEPTH) -> list[Path]:
+    return [workspace, *workspace.parents][:limit]
+
+
+def _documents(reader: Reader, workspace: str, limit: int = WALK_DEPTH) -> list[str]:
     """Existing project documents from the workspace up, nearest last."""
-    found: list[Path] = []
-    for directory in [workspace, *workspace.parents][:limit]:
+    found: list[str] = []
+    for directory in _ancestors(Path(workspace), limit):
         for relative in PROJECT_DOCUMENTS:
-            candidate = directory / relative
-            try:
-                if candidate.is_file():
-                    found.append(candidate)
-            except OSError:
-                continue
+            candidate = f"{directory}/{relative}"
+            if reader.is_file(candidate):
+                found.append(candidate)
     return found
 
 
-def _providers(document: Path) -> dict[str, object] | None:
+def _providers(reader: Reader, document: str) -> dict[str, object] | None:
+    raw = reader.read_text(document)
+    if raw is None:
+        return None
     try:
-        parsed = json.loads(document.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
         return {}
     if not isinstance(parsed, dict):
         return {}
@@ -61,8 +86,7 @@ def _providers(document: Path) -> dict[str, object] | None:
     return providers if isinstance(providers, dict) else {}
 
 
-def _overlay_base_url(providers: dict[str, object], provider_id: str) -> str | None:
-    entry = providers.get(provider_id)
+def _overlay_base_url(entry: object) -> str | None:
     if not isinstance(entry, dict):
         return None
     settings = entry.get("settings")
@@ -72,53 +96,56 @@ def _overlay_base_url(providers: dict[str, object], provider_id: str) -> str | N
     return base if isinstance(base, str) else None
 
 
-def resolve(env: dict[str, str]) -> dict[str, object]:
+def expected_url(reader: Reader, env: dict[str, str]) -> str | None:
+    """The rendered endpoint recorded at boot, or ``None`` when not recorded."""
+    path = env.get("OPENCODE2_EXPECTED_BASE_URL_FILE") or (
+        f"{env.get('WORKSPACE_ROOT') or '/workspace'}/.opencode/{EXPECTED_SUFFIX}"
+    )
+    value = (reader.read_text(path) or "").strip()
+    return value or None
+
+
+def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
     """Resolve each provider's effective baseURL and compare it to the render.
 
     Later documents win (they are merged higher), matching upstream's walk-up
     discovery. ``expected`` is the rendered ``OPENCODE2_BASE_URL`` recorded at
     boot; with no record the comparison is skipped rather than guessed.
     """
-    config = Path(env.get("OPENCODE_CONFIG") or DEFAULT_CONFIG)
-    try:
-        providers = _providers(config)
-    except OSError as exc:
-        return {"ok": False, "config": str(config), "error": str(exc)}
+    reader = reader or LocalReader()
+    config = env.get("OPENCODE_CONFIG") or DEFAULT_CONFIG
+    providers = _providers(reader, config)
     if providers is None:
-        return {"ok": False, "config": str(config), "error": "unreadable provider config"}
-    overlaid = _documents(Path(env.get("WORKSPACE_ROOT") or "/workspace"))
-    effective = {
-        provider_id: _overlay_base_url(providers, provider_id)
-        for provider_id in providers
-    }
+        return {"ok": False, "config": config,
+                "error": f"{config} is missing or unreadable"}
+    overlaid = _documents(reader, env.get("WORKSPACE_ROOT") or "/workspace")
+    effective = {provider_id: _overlay_base_url(entry)
+                 for provider_id, entry in providers.items()}
     for document in overlaid:
-        for provider_id, entry in (_providers(document) or {}).items():
-            url = _overlay_base_url({provider_id: entry}, provider_id)
+        for provider_id, entry in (_providers(reader, document) or {}).items():
+            url = _overlay_base_url(entry)
             if url is not None:
                 effective[provider_id] = url
-    expected = expected_url(env)
+    expected = expected_url(reader, env)
     mismatched = sorted(
         provider for provider, url in effective.items()
         if expected is not None and url is not None and url.rstrip("/") != expected.rstrip("/")
     )
-    missing = sorted(provider for provider, url in effective.items() if url is None)
     ok = not mismatched and expected is not None
     if mismatched:
         detail = f"baseURL drift: {mismatched}"
     elif expected is None:
         detail = "no rendered endpoint recorded"
-    elif missing:
-        detail = f"providers without a baseURL: {missing}"
     else:
         detail = "baseURL matches the rendered endpoint"
     if overlaid:
-        detail += f"; project documents: {[str(doc) for doc in overlaid]}"
+        detail += f"; project documents: {overlaid}"
     return {
         "ok": ok,
-        "config": str(config),
+        "config": config,
         "expected": expected,
         "effective": effective,
         "mismatched": mismatched,
-        "overlaid": [str(doc) for doc in overlaid],
+        "overlaid": overlaid,
         "detail": detail,
     }
