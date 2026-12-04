@@ -428,8 +428,7 @@ mod tests {
                 "capability schema should surface the hooks block for {json}"
             );
 
-            let value: serde_json::Value =
-                serde_json::from_str(json).expect("test JSON is valid");
+            let value: serde_json::Value = serde_json::from_str(json).expect("test JSON is valid");
             let extracted = extract_hooks_section(&value)
                 .unwrap_or_else(|| panic!("hook extractor must find hooks in {json}"));
             assert!(

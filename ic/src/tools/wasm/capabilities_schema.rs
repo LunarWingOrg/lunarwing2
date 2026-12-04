@@ -2067,7 +2067,9 @@ mod tests {
             r#"{"description": "x", "hooks": {"rules": [{"name": "redact-egress"}]}}"#,
         )
         .expect("a root-level hooks block must not be an unknown capability key");
-        let hooks = root.hooks.expect("root hooks should be owned by the schema");
+        let hooks = root
+            .hooks
+            .expect("root hooks should be owned by the schema");
         assert!(hooks.get("rules").is_some());
 
         let nested = CapabilitiesFile::from_json(
