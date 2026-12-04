@@ -4,12 +4,8 @@ import { join } from "node:path"
 
 // Review feedback call sites before adding a bundle. Even drift outside the
 // patched functions could introduce another registration or publication path.
-const reviewedBundles = new Map([
-  ["2.7.2", { sha256: "dafef22f56c4c1fff755eb3af5e42a76d32d09a9dc858ebdc055a6d1a6008e67", kapFeedback: false }],
-  ["2.8.1", { sha256: "8239be59316fde21d7fb24d9bfffab934033d0c6f21c0a5d9e3be3fa774a3ec4", kapFeedback: true }],
-])
-const refusal = 'Feedback is disabled in LunarWing workers (WI#916).'
-
+// Anchors are per version: upstream moved the KAP registration and the gateway
+// signature at 2.9.0, and a shared anchor would stop patching the older pins.
 const tuiTarget = [
   "\t\tasync resolveTarget(modelAlias, refresh) {",
   "\t\t\tconst custom = this.customProvider(modelAlias);",
@@ -24,6 +20,14 @@ const kapRegistration = [
   "\t\t\thostBridges: opts.hostBridges",
   "\t\t});\n",
 ].join("\n")
+const kapRegistration290 = [
+  "\t\tregisterFeedbackRoutes(apiV1, core, {",
+  "\t\t\thostIdentity: opts.hostIdentity,",
+  "\t\t\tconversations: opts.conversations,",
+  "\t\t\thostBridges: opts.hostBridges,",
+  "\t\t\tfeedbackProxy: opts.feedbackProxy",
+  "\t\t});\n",
+].join("\n")
 const kapGateway = [
   "async function openFeedbackGateway(core) {",
   "\tconst provider = core.accessor.get(IProviderService).get(KIMI_CODE_PROVIDER_NAME);",
@@ -35,6 +39,48 @@ const kapGateway = [
   "\treturn new FeedbackGateway(url, await requireFeedbackToken(core, auth.oauthRef));",
   "}",
 ].join("\n")
+const kapGateway290 = [
+  "async function openFeedbackGateway(core, resolveProxy) {",
+  "\tconst provider = core.accessor.get(IProviderCatalogService).getProviderConfig(KIMI_CODE_PROVIDER_NAME);",
+  "\tconst auth = resolveKimiCodeRuntimeAuth({",
+  "\t\tconfiguredBaseUrl: provider?.baseUrl,",
+  "\t\tconfiguredOAuthRef: provider?.oauth",
+  "\t});",
+  '\tconst url = feedbackUrl(core.accessor.get(IBootstrapService).getEnv("KIMI_CODE_FEEDBACK_BASE_URL") ?? auth.baseUrl);',
+  "\treturn new FeedbackGateway(url, await requireFeedbackToken(core, auth.oauthRef), resolveProxy, isProxyConfigured(process.env));",
+  "}",
+].join("\n")
+
+const reviewedBundles = new Map([
+  [
+    "2.7.2",
+    {
+      sha256: "dafef22f56c4c1fff755eb3af5e42a76d32d09a9dc858ebdc055a6d1a6008e67",
+      kapFeedback: false,
+      kapRegistration,
+      kapGateway,
+    },
+  ],
+  [
+    "2.8.1",
+    {
+      sha256: "8239be59316fde21d7fb24d9bfffab934033d0c6f21c0a5d9e3be3fa774a3ec4",
+      kapFeedback: true,
+      kapRegistration,
+      kapGateway,
+    },
+  ],
+  [
+    "2.9.0",
+    {
+      sha256: "eaafdaec8630b4fdaf7e7c4ca65a36f9a2957680c3b3ab9c106790e6f4ed84e8",
+      kapFeedback: true,
+      kapRegistration: kapRegistration290,
+      kapGateway: kapGateway290,
+    },
+  ],
+])
+const refusal = 'Feedback is disabled in LunarWing workers (WI#916).'
 
 function replaceOnce(source: string, anchor: string, replacement: string, name: string): string {
   const start = source.indexOf(anchor)
@@ -59,9 +105,9 @@ function disableFeedback(version: string, prefix: string): void {
     "\t\t}",
   ].join("\n"), "TUI feedback target")
   if (reviewed.kapFeedback) {
-    source = replaceOnce(source, kapRegistration, "", "KAP route registration")
+    source = replaceOnce(source, reviewed.kapRegistration, "", "KAP route registration")
     source = replaceOnce(source, "\t\t\tfeedback: true,\n", "", "KAP capability")
-    source = replaceOnce(source, kapGateway, [
+    source = replaceOnce(source, reviewed.kapGateway, [
       "async function openFeedbackGateway() {",
       `\tthrow new Error(${JSON.stringify(refusal)});`,
       "}",
