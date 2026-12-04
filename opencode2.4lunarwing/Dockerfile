@@ -87,7 +87,7 @@ RUN python3 /build/prepare_reproducible_build.py script/build.ts
 # moves/renames the module or extends its
 # export surface the build fails instead of silently shipping the tunnel.
 # The same script also trips the WI#947 flag and MCP-event anchors: it compares
-# the parsed v2.4.3 registry and three flag-file digests, requires the removed
+# the parsed v2.4.4 registry and three flag-file digests, requires the removed
 # aliases to stay absent and the two-statement Console watch gate to survive,
 # and rewrites the sole event-enabled MCP connection to events=false. Any drift
 # fails before the tunnel stub is written (checklist item 7 has the re-read).
@@ -359,9 +359,9 @@ RUN set -eu; \
 
 # WI#665: managed Console-policy. opencode loads /etc/opencode as MANAGED
 # settings, above every project, global and explicit config document
-# (packages/core/src/config/discovery.ts:28-32, :74-79 at the v2.4.3 pin), and
+# (packages/core/src/config/discovery.ts:28-32, :74-79 at the v2.4.4 pin), and
 # splits a managed document's `policies` off to load first so they keep final
-# authority (packages/core/src/config.ts:327-351). The `integration.use` deny
+# authority (packages/core/src/config.ts:347-360). The `integration.use` deny
 # therefore holds when the real binary is started without the wrapper, from a
 # workspace config, or with a saved Console login. Managed settings also load
 # after every project document, so the file's only ordinary setting is the
