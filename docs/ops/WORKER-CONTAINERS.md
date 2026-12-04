@@ -6159,17 +6159,20 @@ applied, the in-image `headless_command_guard_test.js` passed 39 tests (38
 pass, one filtered, 0 failures), and the in-image real-CLI contract gate
 passed 7/7 including the KAP feedback-route probe.
 
-An opencode2 image was built the same way from the same revision
-(`b4f7403f0`, confirmed by the same label) with
-`OPENCODE_VERSION=v2.4.4`, `OPENCODE_REF=5b84793f…`, the checkout's
-`LUNARWING_WRAPPER_SHA256` (`3d66e467…`) and `WITH_TOOLCHAINS=false`. All
-steps ran (the first attempt without the wrapper digest failed only at step
-44's intended `LUNARWING_WRAPPER_SHA256 is missing` check), and
-`opencode --version` in the image reports `opencode v2.4.4`. The commits
-after `b4f7403f0` in this branch touch documentation and the host-side
-evaluator's docstrings only; they change no image input (the evaluator is not
-copied into the image, and the build's `console_policy_eval_test.py` run is
-unaffected by a docstring).
+An opencode2 image was built the same way with
+`OPENCODE_VERSION=v2.4.4`, `OPENCODE_REF=5b84793f…`,
+`WITH_TOOLCHAINS=false` and the checkout's `LUNARWING_WRAPPER_SHA256`. A
+first build from `b4f7403f0` ran all steps (an attempt without the wrapper
+digest had failed only at step 44's intended `LUNARWING_WRAPPER_SHA256 is
+missing` check) and reported `opencode v2.4.4`. Four comments that still
+said `v2.4.3` (the wrapper's registry note, the evaluator runner's two pin
+cites, and the wrapper test's header) moved to `v2.4.4` in `703856ce3`;
+that changed the wrapper's bytes, so the image was rebuilt in full from
+`703856ce3` with the recomputed digest `ed6eb99d…`, and the build's own
+step-44 anchor check and the in-image `exposure_policy_assert.py` both
+passed. The only `v2.4.3` left in a live file is the wrapper's note that
+the browser-stream tunnel and Code Mode agent flags *appeared* at v2.4.3,
+which is history.
 
 **`console_policy_eval.py` at v2.4.4: INCONCLUSIVE (exit 2).** Run against
 `localhost/lunarwing-wi1031-opencode2:test` on 2026-12-04, 11 runs, all
