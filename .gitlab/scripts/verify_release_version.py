@@ -257,6 +257,11 @@ class ReleaseVersionTests(unittest.TestCase):
                     )
                     self.write_manifest(root, manifest, "2.0.1")
 
+    def test_every_manifest_path_exists_in_the_repository(self) -> None:
+        for manifest in MANIFESTS:
+            with self.subTest(manifest=str(manifest.path)):
+                self.assertTrue((ROOT / manifest.path).is_file())
+
     def test_multica_may_run_one_patch_ahead(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
