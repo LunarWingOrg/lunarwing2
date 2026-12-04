@@ -8,13 +8,20 @@ entrypoint (``--profile container``, driven by
 ``scripts/runtime_smoke_entrypoint.sh`` from the Dockerfile's candidate-build
 RUN, and by ``mt-admin worker-smoke`` inside a live tenant) and a live tenant
 container driven from the host (``--profile remote --container NAME``) against
-the same five assertions:
+the same six assertions:
 
 1. no ``service.json`` carrying ``remote`` (absent is the private default);
 2. no ``opentunnel`` identity directory under any XDG data/state home;
 3. no listener beyond loopback except the health port;
 4. the lane config resolves ``share`` to ``disabled``;
-5. ``opencode service set remote true`` is refused.
+5. the effective provider ``baseURL`` still equals the rendered endpoint;
+6. ``opencode service set remote true`` is refused.
+
+WI#1039 adds assertion 5: the runtime config is agent-writable and a
+project document in the same workspace outranks it, so the boot-time
+placeholder guard can be stale by the time traffic flows. The comparison
+point is the endpoint the entrypoint records at boot; the health server's
+``/config`` endpoint reports the same read per request.
 
 Control 9 (``mt-admin worker-listeners``) covers only the live-listener half
 and only for a running container. Everything here is a naive-use guard of the
@@ -392,6 +399,39 @@ def check_share_disabled(transport: Transport, config_path: str) -> CheckResult:
     return CheckResult("share_disabled", True, "share resolves to disabled")
 
 
+def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckResult:
+    """WI#1039: the effective provider baseURL must match the rendered render.
+
+    The config the server reads is agent-writable and a project-level
+    ``opencode.json`` outranks it, so an agent can repoint LLM traffic. The
+    boot record of ``OPENCODE2_BASE_URL`` is the comparison point; the health
+    server's ``/config`` endpoint does the same read per request.
+    """
+    import config_integrity  # co-located; keeps the smoke importable alone
+
+    class _TransportReader(config_integrity.Reader):
+        def read_text(self, path: str) -> str | None:
+            try:
+                return transport.read_text(path)
+            except OSError:
+                return None
+
+        def is_file(self, path: str) -> bool:
+            try:
+                return transport.exists(path) and not transport.is_dir(path)
+            except OSError:
+                return False
+
+    report = config_integrity.resolve(env, _TransportReader())
+    if report.get("error"):
+        return CheckResult("base_url", False, f"config unreadable: {report['error']}")
+    return CheckResult(
+        "base_url",
+        bool(report.get("ok")),
+        str(report.get("detail")),
+    )
+
+
 REMOTE_REFUSAL_MARKER = "opencode-exposure-guard: refused 'opencode service'"
 
 
@@ -463,6 +503,7 @@ def run_checks(
         check_opentunnel_identity(transport, env),
         check_listeners(transport, health_port, ws_port or None),
         check_share_disabled(transport, config_path),
+        check_base_url_pinned(transport, env),
         check_remote_refused(transport, wrapper),
     ]
 

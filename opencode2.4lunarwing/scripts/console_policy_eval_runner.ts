@@ -23,7 +23,7 @@
 //                      session committed, read from GET /api/event (WI#996).
 //                      A Console instruction becomes an InstructionDiscovery.File
 //                      (packages/core/src/plugin/provider/opencode.ts:513 at the
-//                      v2.4.3 pin) and the delta renders it as
+//                      v2.4.4 pin) and the delta renders it as
 //                      `Instructions from: OpenCode Console instruction <id>`
 //                      (packages/core/src/instruction-discovery.ts renderUpdate).
 //   baselineObserved — whether the baseline `session.instructions.updated`
@@ -102,7 +102,7 @@ const SKILL_SLUG = "wi665-console-eval";
 // WI#996: the composed-instruction marker. The plugin turns a Console
 // instruction into an InstructionDiscovery.File whose path is
 // `OpenCode Console instruction <id>` (packages/core/src/plugin/provider/
-// opencode.ts:513 at the v2.4.3 pin), so the discovery renderer emits both
+// opencode.ts:513 at the v2.4.4 pin), so the discovery renderer emits both
 // the path and the content (packages/core/src/instruction-discovery.ts
 // renderUpdate). The session commits that rendered text on the
 // `session.instructions.updated` event (packages/schema/src/session-event.ts:
@@ -137,7 +137,7 @@ const SKILL_BUNDLE = {
 // merge surface is observable as well as the Library: both must be absent when
 // the deny holds. With WI665_EVAL_DENY_PROVIDER it also carries a policy
 // statement: upstream keeps a denied integration's policies
-// (packages/core/src/config.ts:354-382 at the v2.4.3 pin), so that statement
+// (packages/core/src/config.ts:347-360 at the v2.4.4 pin), so that statement
 // applies in the control but must be neutralized by the managed allows.
 const CONSOLE_PROVIDER = "wi665-console-provider";
 const CONSOLE_MCP = "wi665-console-mcp";
@@ -391,7 +391,7 @@ async function evaluate(): Promise<Reported> {
   // The Console document's own policies reach this Location on the same
   // reload, so assert the Console `tool.use` deny only now: before the reload
   // the integration is not applied here and the assertion reads `allow`
-  // (observed at the v2.4.3 pin). The document lands asynchronously after the
+  // (re-observed at the v2.4.4 pin). The document lands asynchronously after the
   // skill, so wait for the document carrying both statements first;
   // otherwise the assertion can read `allow` before the policy exists
   // (observed: 531 ms skill wait, `allow` at once, provider deny visible only

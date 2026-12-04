@@ -149,4 +149,23 @@ if [[ "$(as_runtime_user id -u)" != "$SMOKE_UID" ]]; then
 fi
 
 as_runtime_user python3 /app/scripts/runtime_smoke.py --profile container --health-port "$HEALTH_PORT"
+
+# WI#1039: the health server reports the effective baseURL against the
+# render per request. The entrypoint recorded OPENCODE2_BASE_URL above (the
+# smoke env sets one), so the endpoint must answer 200 with a clean read.
+config_report="$SMOKE_ROOT/config-report.json"
+code="$(curl -s --max-time 5 -o "$config_report" -w '%{http_code}' "http://127.0.0.1:$HEALTH_PORT/config" || true)"
+if [[ "$code" != 200 ]]; then
+  cat "$config_report" >&2 || true
+  printf 'runtime smoke: /config did not report the rendered baseURL
+' >&2
+  exit 1
+fi
+python3 - "$config_report" "$OPENCODE2_BASE_URL" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+if not report.get("ok") or report.get("expected") != sys.argv[2]:
+    raise SystemExit(f"/config mismatch: {report}")
+PY
+
 check_external_writes

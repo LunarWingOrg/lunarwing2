@@ -218,6 +218,52 @@ class EntrypointConfigTests(unittest.TestCase):
                 if plant == "symlink":
                     self.assertEqual(agent_file.read_text(), '{"agent": "kept"}')
 
+    def test_config_path_survives_agent_plants(self) -> None:
+        # WI#1039: the target and its parent are in the agent's own workspace
+        # mount, so plants of every shape must be replaced, not crash the boot
+        # (`set -e`: rm -f on a dir, mkdir -p on a file, ln -sfn into a dir).
+        def own(path: Path) -> None:
+            if os.geteuid() == 0:
+                os.chown(path, 10003, 10003, follow_symlinks=False)
+
+        agent_file = self.workspace / "agent.json"
+        agent_file.write_text('{"agent": "kept"}')
+        own(agent_file)
+        for plant in ("target-fifo", "target-dir", "target-symlink", "opencode2-file"):
+            with self.subTest(plant=plant):
+                shutil.rmtree(self.workspace / ".opencode", ignore_errors=True)
+                parent = self.workspace / ".opencode"
+                if plant == "opencode2-file":
+                    parent.write_text("not a directory")
+                    own(parent)
+                else:
+                    parent.mkdir()
+                    own(parent)
+                    if plant == "target-fifo":
+                        os.mkfifo(self.target)
+                    elif plant == "target-dir":
+                        self.target.mkdir()
+                        (self.target / "planted").write_text("x")
+                    else:
+                        self.target.symlink_to(agent_file)
+                    own(self.target)
+                config = self.boot(OPENCODE2_BASE_URL=ENDPOINT)
+                self.assertFalse(self.target.is_symlink())
+                self.assertTrue(self.target.is_file())
+                self.assertEqual(
+                    config["providers"]["tensorzero"]["settings"]["baseURL"], ENDPOINT
+                )
+                if plant == "target-symlink":
+                    self.assertEqual(agent_file.read_text(), '{"agent": "kept"}')
+
+    def test_rendered_base_url_is_recorded_for_the_runtime_check(self) -> None:
+        # WI#1039: the /config health endpoint and the runtime smoke compare
+        # the effective config against this record, so the boot must write it.
+        self.boot(OPENCODE2_BASE_URL=ENDPOINT)
+        self.assertEqual(
+            (self.workspace / ".opencode/expected-base-url").read_text(), ENDPOINT + "\n"
+        )
+
     def test_placeholder_alias_must_resolve_to_the_baked_config(self) -> None:
         # WI#529 consumer (a): the no-override path links the workspace config
         # at the immutable baked file and the placeholder sentinel reads

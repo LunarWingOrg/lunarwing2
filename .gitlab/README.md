@@ -374,7 +374,11 @@ host's concurrent builds before retrying manually.
 - CI composition, shell syntax, shellcheck, Python syntax, registry JSON, version
   policy, changed-line panic policy, rustfmt, and locked Cargo metadata.
 - Protected release-tag syntax, release-note codename, and four-part to
-  three-part Cargo version mapping.
+  three-part Cargo version mapping. The mapping covers all eleven shipped
+  packages (daemon, five workspace crates, XMPP bridge, four WASM channels);
+  a manifest may declare `patches_ahead` in `verify_release_version.py` when
+  it is deliberately bumped mid-cycle — multica runs one patch ahead per
+  WI#1015 — and any other skew fails the job.
 - `worker-opencode-ts`: the five OpenCode worker Bun self-tests (including
   bridge-to-executor control-channel regressions) and strict `tsc --noEmit`.
   Runs on every MR/branch push and protected release tag to catch cross-file

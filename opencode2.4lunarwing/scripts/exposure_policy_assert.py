@@ -14,7 +14,7 @@ Assertions (opencode2 lane):
   2. config/opencode2.json pins "update": "disable".
   3. config/opencode2.json carries the shell deny rules for the
      self-exposure subcommands (control 2, config layer), and sets neither
-     experimental.all_flags nor any pinned-off v2.4.3 registry flag. Every
+     experimental.all_flags nor any pinned-off v2.4.4 registry flag. Every
      negative in the wrapper pin must name a reviewed registry key (WI#947):
      a removed flag fails instead of passing as a silent no-op.
   4. entrypoint.sh starts the server with a password and a loopback default
@@ -91,7 +91,7 @@ OPENTUNNEL_MARKERS = (b"opentunnel.xyz", b"@opentunnel/client", b"@opentunnel/pr
 # sync with sessionPermissions() in scripts/opencode_task_executor.ts.
 REQUIRED_SHELL_DENIES = tuple(f"*opencode {sub} *" for sub in ("service", "pair", "serve"))
 
-# WI#947/WI#984: the complete v2.4.3 registry. compile_out_remote_tunnel.py parses
+# WI#947/WI#984: the complete v2.4.4 registry. compile_out_remote_tunnel.py parses
 # the real registry and its test asserts that both copies stay identical.
 REVIEWED_FLAGS = (
     "artifacts",
@@ -100,23 +100,24 @@ REVIEWED_FLAGS = (
     "compaction_jobs",
     "console_watches",
     "full_codemode",
+    "google_ai_plan",
     "home_memory",
     "machines",
+    "mcp_resilience",
     "mcp_skills",
     "media_blob",
     "model_speeds",
     "opencode_api",
     "project_overlay",
-    "recommended_api",
     "sqlite_fts",
     "todo",
 )
 # Explicit negatives outrank every workspace config document. Keep the two
 # existing Console surfaces off, close the four instruction/machine/
 # persistence paths that experimental.all_flags could otherwise open, and pin
-# off the v2.4.3 browser-stream relay and Code Mode agent fan-out.
+# off the v2.4.4 browser-stream relay and Code Mode agent fan-out.
 # mcp_events and automations are deliberately absent: neither is a registry
-# key at v2.4.3; their controls are the compile-out and managed setting.
+# key at v2.4.4; their controls are the compile-out and managed setting.
 PINNED_OFF_FLAGS = (
     "console_watches",
     "artifacts",
@@ -381,9 +382,9 @@ def check(message: str) -> None:
 
 
 def check_flag_registry() -> None:
-    """Reject a wrapper negative that v2.4.3 would silently ignore."""
+    """Reject a wrapper negative that v2.4.4 would silently ignore."""
     if len(set(REVIEWED_FLAGS)) != len(REVIEWED_FLAGS):
-        fail("the reviewed v2.4.3 flag registry contains a duplicate key")
+        fail("the reviewed v2.4.4 flag registry contains a duplicate key")
         return
     unknown = sorted(set(PINNED_OFF_FLAGS) - set(REVIEWED_FLAGS))
     if unknown:
@@ -391,7 +392,7 @@ def check_flag_registry() -> None:
              "upstream ignores unknown OPENCODE_FLAGS entries; re-read the registry "
              "and replace the control before bumping (WI#947)")
         return
-    check(f"wrapper pin names only reviewed v2.4.3 registry keys: {list(PINNED_OFF_FLAGS)}")
+    check(f"wrapper pin names only reviewed v2.4.4 registry keys: {list(PINNED_OFF_FLAGS)}")
 
 
 def check_config(lane: pathlib.Path, config_name: str, is_v2: bool) -> None:
@@ -534,13 +535,35 @@ def check_entrypoint(lane: pathlib.Path, is_v2: bool) -> None:
         # run-79 EI-5: the workspace config copy is untrusted — it must be
         # regenerated from the root-owned /app/config at every boot (copy or
         # symlink). The live copy remains agent-writable within a session.
-        copies = 'cp /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"' in code
-        links = 'ln -sfn /app/config/opencode2.json "$WORKSPACE_ROOT/.opencode/opencode2.json"' in code
+        copies = 'cp /app/config/opencode2.json "$config_file"' in code
+        links = 'ln -sfn /app/config/opencode2.json "$config_file"' in code
         if copies or links:
             check("entrypoint.sh re-derives the runtime config from /app/config at boot")
         else:
             fail(f"{entrypoint} must materialize the runtime config from "
                  "/app/config/opencode2.json (copy or symlink) at every boot")
+        # WI#1039: the target and parent live in the agent's own workspace
+        # mount, so the agent can plant a regular file, directory or FIFO at
+        # either before boot. A plain rm -f dies on a directory and mkdir -p
+        # dies on a regular .opencode; with set -e either crash-loops the lane.
+        boot_lines = [line.strip() for line in boot.splitlines()]
+        config_plant_guards = (
+            'rm -rf -- "$WORKSPACE_ROOT/.opencode"',
+            'rm -rf -- "$config_file"',
+        )
+        if all(line in boot_lines for line in config_plant_guards):
+            check("entrypoint.sh removes agent plants at the config path before writing")
+        else:
+            fail(f"{entrypoint} must rm -rf a planted .opencode and runtime config "
+                 "before materializing (a directory or FIFO plant crash-loops the boot)")
+        # WI#1039: the baseURL lever is only detectable when the rendered value
+        # is on disk to compare against. The health server re-reads it per
+        # request at /config; without the record there is nothing to compare.
+        if 'OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url' in boot:
+            check("entrypoint.sh records the rendered baseURL for the runtime check")
+        else:
+            fail(f"{entrypoint} must record OPENCODE2_BASE_URL to "
+                 "$WORKSPACE_ROOT/.opencode/expected-base-url (WI#1039)")
         # WI#665: the hosted Console Library is an instruction channel whenever
         # its credential and egress are both present. Keep the credential gate
         # ahead of role dispatch so neither the bridge nor task role skips it.

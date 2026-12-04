@@ -50,6 +50,18 @@ while [[ ! -S "$RUNNER_SOCKET" ]]; do
   sleep 1
 done
 
+# WI#1039: the bridge role serves /config, which compares the effective
+# baseURL against this record. The task entrypoint writes it too; repeating it
+# here covers a bridge that boots before the task, and is idempotent (same
+# value). Best-effort — a permission quirk must not kill the bridge.
+if [[ -n "${OPENCODE2_BASE_URL:-}" ]]; then
+  mkdir -p "$WORKSPACE_ROOT/.opencode" 2>/dev/null || true
+  if [[ -d "$WORKSPACE_ROOT/.opencode" ]]; then
+    printf '%s\n' "$OPENCODE2_BASE_URL" \
+      >"${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}" 2>/dev/null || true
+  fi
+fi
+
 export WS_STATE_FILE="${WS_STATE_FILE:-/tmp/lunarwing_ws_state.json}"
 export CODEX_MODE=websocket
 export CODEX_VERSION="opencode2-worker-1.0.0"
