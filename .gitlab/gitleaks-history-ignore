@@ -43,6 +43,7 @@
 13f5d80ed2440d8cb2791a748512e49d63f76303:ic/tests/test-pages/yahoo/source.html:generic-api-key:1940
 13f5d80ed2440d8cb2791a748512e49d63f76303:ic/tests/test-pages/yahoo/source.html:generic-api-key:1967
 13f5d80ed2440d8cb2791a748512e49d63f76303:ic/tests/test-pages/yahoo/source.html:generic-api-key:2516
+15a45c01ed9254ea49894ba6a7087c8e3b2ee1b7:ic/vendor/sha2/.cargo-checksum.json:generic-api-key:1
 195c153fd0c867e378af8a17b95b6fe585463202:ic/crates/lunarwing_safety/src/log_scrubber.rs:generic-api-key:128
 195c153fd0c867e378af8a17b95b6fe585463202:ic/crates/lunarwing_safety/src/log_scrubber.rs:generic-api-key:136
 1c6d8efdd671c6d91371aecc0f48930b863df561:ic/vendor/aho-corasick/.cargo-checksum.json:generic-api-key:1
@@ -1315,6 +1316,7 @@ aacffdd477516e7890993af69e0810e7bf806ceb:ic/vendor/toml_edit/.cargo-checksum.jso
 aacffdd477516e7890993af69e0810e7bf806ceb:ic/vendor/toml_parser/.cargo-checksum.json:generic-api-key:1
 aaf1730862850bee93ffe54095d0531c75ec8d85:ic/crates/lunarwing_safety/src/log_scrubber.rs:generic-api-key:128
 aaf1730862850bee93ffe54095d0531c75ec8d85:ic/crates/lunarwing_safety/src/log_scrubber.rs:generic-api-key:136
+ad24356e4100d9a7739d24726e7b095ea2b17e10:ic/vendor/x25519-dalek/.cargo-checksum.json:generic-api-key:1
 bdde230946f031357c2631fff0e7ce7fa92e6aa0:ic/src/orchestrator/harness.rs:private-key:2719
 c15226902f4a959fe0bf4f6352411b973771fcb5:ic/src/tools/wasm/wrapper.rs:generic-api-key:3508
 c21b8d30f9dcd691efd5e6333baa4964c68471e9:ic/vendor/monty/.cargo-checksum.json:generic-api-key:1
@@ -2139,6 +2141,8 @@ df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/monty/.cargo-checksum.json:ge
 df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/ruff_python_ast/.cargo-checksum.json:generic-api-key:1
 df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/ruff_python_parser/.cargo-checksum.json:generic-api-key:1
 df3b9e3122c5ceed13f732171460322e31b3bf8a:ic/vendor/ruff_python_trivia/.cargo-checksum.json:generic-api-key:1
+f1b74bd40a544b24ccc3cab5eb0416c6eebb2e82:ic/vendor/rig-core/.cargo-checksum.json:generic-api-key:1
+f1b74bd40a544b24ccc3cab5eb0416c6eebb2e82:ic/vendor/rig-core/src/providers/chatgpt/extension/tests.rs:generic-api-key:24
 f690d36382f77e7133f8e72bfcb4931517b2a44b:lunardepth4lunarwing/scripts/lunarwing_bridge_test.ts:generic-api-key:24
 fb548a6685e69d9096f0ab3b2806387ac7bdfe31:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:31
 fb548a6685e69d9096f0ab3b2806387ac7bdfe31:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:32
