@@ -132,6 +132,10 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Matches the `ring`-only rustls feature this crate declares; rustls 0.23.48
+    // deprecates the ring helper for lacking post-quantum support, and moving the
+    // bridge's TLS stack to aws-lc-rs is a separate decision from a dependency sweep.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;
