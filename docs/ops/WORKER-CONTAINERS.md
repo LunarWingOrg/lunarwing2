@@ -6164,9 +6164,10 @@ An opencode2 image was built the same way with
 `WITH_TOOLCHAINS=false` and the checkout's `LUNARWING_WRAPPER_SHA256`. A
 first build from `b4f7403f0` ran all steps (an attempt without the wrapper
 digest had failed only at step 44's intended `LUNARWING_WRAPPER_SHA256 is
-missing` check) and reported `opencode v2.4.4`. Four comments that still
-said `v2.4.3` (the wrapper's registry note, the evaluator runner's two pin
-cites, and the wrapper test's header) moved to `v2.4.4` in `703856ce3`;
+missing` check) and reported `opencode v2.4.4`. Six comments that still
+said `v2.4.3` (the wrapper's registry note, the evaluator runner's four pin
+cites, and the wrapper test's header) moved to `v2.4.4` in `703856ce3` and
+`c406dc123`;
 that changed the wrapper's bytes, so the image was rebuilt in full twice —
 from `703856ce3` and then, after two more live pin cites in the evaluator
 runner were corrected, from `c406dc123` (the final image's label records
