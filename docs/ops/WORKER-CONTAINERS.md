@@ -4055,12 +4055,12 @@ optional for OAuth-backed setups. mt-admin keeps both credentials out of process
 arguments by materializing private `kimi-runtime.env`; API key input uses file
 path rather than plaintext argv. The Kimi Code CLI and bridge are installed
 with `npm ci` from committed integrity locks. `KIMI_CODE_VERSION` defaults to
-`2.8.1` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
+`2.9.0` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
 2.5.3 on 2026-11-12, WI#775 to 2.6.3 on 2026-11-19, WI#804 to 2.7.2 on
-2026-11-21 and WI#916 to 2.8.1 on 2026-11-28; the engine requirement
-remains `node >=22.19.0`, satisfied by the pinned Node 22 base (2.8.1 bundles
-its `ws`/`qrcode`/`chokidar` runtime dependencies, so the lock no longer
-resolves them separately). The worker uses only headless
+2026-11-21, WI#916 to 2.8.1 on 2026-11-28 and WI#1031 to 2.9.0 on
+2026-12-04; the engine requirement remains `node >=22.19.0`, satisfied by the
+pinned Node 22 base (2.9.0 bundles its `ws`/`qrcode`/`chokidar` runtime
+dependencies, so the lock no longer resolves them separately). The worker uses only headless
 `kimi -p --output-format stream-json`, not the server APIs removed in 2.5.0.
 The real-CLI contract gate (`kimi_cli_contract_test.ts`) runs during the image
 build and covers headless invocation, `--yolo` rejection, PreToolUse guard
