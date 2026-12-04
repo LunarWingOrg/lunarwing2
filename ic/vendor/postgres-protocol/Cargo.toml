@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "postgres-protocol"
-version = "0.6.12"
+version = "0.6.13"
 authors = ["Steven Fackler <sfackler@gmail.com>"]
 build = false
 autolib = false
@@ -36,7 +36,7 @@ name = "postgres_protocol"
 path = "src/lib.rs"
 
 [dependencies.base64]
-version = "0.22"
+version = "0.23"
 
 [dependencies.byteorder]
 version = "1.0"

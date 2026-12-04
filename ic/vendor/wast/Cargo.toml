@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "wast"
-version = "263.0.0"
+version = "264.0.0"
 authors = ["Alex Crichton <alex@alexcrichton.com>"]
 build = false
 autolib = false
@@ -42,7 +42,10 @@ default = [
     "component-model",
 ]
 dwarf = ["dep:gimli"]
-wasm-module = []
+wasm-module = [
+    "dep:wasm-encoder",
+    "dep:leb128fmt",
+]
 
 [lib]
 name = "wast"
@@ -74,6 +77,7 @@ optional = true
 
 [dependencies.leb128fmt]
 version = "0.1.0"
+optional = true
 default-features = false
 
 [dependencies.memchr]
@@ -83,8 +87,9 @@ version = "2.4.1"
 version = "0.2.0"
 
 [dependencies.wasm-encoder]
-version = "0.263.0"
+version = "0.264.0"
 features = ["std"]
+optional = true
 default-features = false
 
 [dev-dependencies.anyhow]

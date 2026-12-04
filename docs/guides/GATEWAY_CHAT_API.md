@@ -140,7 +140,7 @@ Protected, not rate-limited.
 ```json
 {
   "api_version": 1,
-  "server_version": "2.2.3",
+  "server_version": "2.2.4",
   "engine": "v2",
   "features": ["status", "attachments", "transcribe", "stream"],
   "limits": {
