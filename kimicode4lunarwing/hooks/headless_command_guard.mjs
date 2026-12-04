@@ -4747,6 +4747,8 @@ function* listenerSegments(text) {
 // covered until it is named here. Re-read at 2.8.1 for WI#916: the public
 // subcommand list is unchanged, and 2.8.1's hidden `server ensure-daemon`
 // (detached-server spawn) sits behind `server`, which is already denied.
+// Re-read at 2.9.0 for WI#1031: the public list is again unchanged (no new
+// listener or remote-control word; `acp` stays stdio-only).
 const KIMI_SERVICE_SUBCOMMANDS = new Set(["server", "web", "rc", "remote", "vis"]);
 
 // bash glues shell punctuation to a command word: `(kimi`, `$(kimi`,
@@ -4776,7 +4778,7 @@ function* substitutionBodies(text) {
   }
 }
 
-// `kimi --help` at the pinned CLI version (re-read at 2.8.1 for WI#916: the
+// `kimi --help` at the pinned CLI version (re-read at 2.9.0 for WI#1031: the
 // table is unchanged from 2.7.2, WI#845). A value-taking option consumes the
 // next word, so the subcommand is the first word that is neither an option nor
 // consumed by one. `-S`/`--session` takes an optional id; consuming it as a

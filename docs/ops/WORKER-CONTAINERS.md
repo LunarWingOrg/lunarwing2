@@ -30,8 +30,8 @@ photon-node patch's hunk-10 context whitespace, and each builder ran
 `python3 /build/fix_photon_patch_context.py /build/opencode` immediately after
 checkout and before `bun install --frozen-lockfile`, backporting upstream
 `61845b0`'s three-space repair. **That repair has been retired since the
-v1.19.5 / v2.2.5 pins (WI#531) and hold at the current v1.19.6 / v2.4.3 pins
-(WI#775; WI#947; WI#984):**
+v1.19.5 / v2.2.5 pins (WI#531) and hold at the current v1.19.6 / v2.4.4 pins
+(WI#775; WI#947; WI#984; WI#1031):**
 both trees carry the repair in content (a
 content-equivalent backport — neither tag contains the commit itself, so do
 not test it with `merge-base --is-ancestor`), so the fixer's exact-match
@@ -1032,8 +1032,8 @@ plus `opencode service set remote true` and `opencode pair` surfaces. !1490
 completed analysis and approval to cross that boundary at v2.0.32**, through
 the existing compile-out, wrapper, config and image assertions. See the
 v2.0.32 bump entry below for the source review and verification status; the
-lane has since advanced to **v2.4.3** (2026-11-30, WI#984) with the exposure
-controls re-reviewed against the exact tag — see the v2.4.3 bump entry.
+lane has since advanced to **v2.4.4** (2026-12-04, WI#1031) with the exposure
+controls re-reviewed against the exact tag — see the v2.4.4 bump entry.
 
 **Gate record for !1490 (run-79 EI-2):** the in-image layers below (ruleset,
 wrapper, config pins, compile-out) are **naive-use guards, not a boundary**
@@ -1318,7 +1318,7 @@ Enforced controls (opencode2 lane unless noted):
    missed them. **Well-known remote config (adjacent to WI#665, no control
    here):** upstream also merges remote config from every registered
    "well-known" origin (`packages/core/src/wellknown.ts`,
-   `packages/core/src/config.ts:195-229,354-382` at the v2.4.3 pin); its
+   `packages/core/src/config.ts:206-258,260-300` at the v2.4.4 pin); its
    `integration.use` resource is the origin's URL, which the managed policy's
    `opencode*` pattern does not match. It takes an origin registered in the
    worker's state with a key credential saved for it, and egress to that
@@ -1392,13 +1392,15 @@ Enforced controls (opencode2 lane unless noted):
    entry is ignored without a word, and upstream ships a feature by deleting
    its flag. `exposure_policy_assert.py` therefore rejects a negative absent
    from its reviewed registry. The builder independently parses the real
-   registry and requires exact equality with `REVIEWED_FLAGS` (16 keys at
-   v2.4.3), verifies whole-file digests of
+   registry and requires exact equality with `REVIEWED_FLAGS` (17 keys at
+   v2.4.4), verifies whole-file digests of
    `packages/schema/src/config/flag.ts`, `packages/core/src/flag.ts` and
    `packages/core/src/flag/resolve.ts`, refuses the removed `aliases` export
    and resolver fallback, and requires the two-statement Console watch gate.
-   At v2.4.3 `OpencodeWatches` occurs in three scanned source files and the
-   literal `Flag.Overrides` in zero. Any change fails the build.
+   At v2.4.4 `OpencodeWatches` occurs in three scanned source files and the
+   literal `Flag.Overrides` in one (the server machine handler reads the
+   ambient override reference; it does not provide one). Any change fails the
+   build.
    `mcp_events` is gone at this pin and negotiation became unconditional, so a
    negative is not a control. The same compile-out requires the sole
    event-enabled production connect block in `packages/core/src/mcp/connection.ts`
@@ -1438,8 +1440,8 @@ Enforced controls (opencode2 lane unless noted):
    Record the version and the binary path in the bump entry.
 8. **Compile the tunnel out.** `scripts/compile_out_remote_tunnel.py` runs
    in the builder stage: the historical v2.0.24 path verifies there is no
-   tunnel surface; at the current v2.4.3 pin it replaces `remote-tunnel.ts`
-   with a fail-closed stub (re-verified against the real v2.4.3 tree:
+   tunnel surface; at the current v2.4.4 pin it replaces `remote-tunnel.ts`
+   with a fail-closed stub (re-verified against the real v2.4.4 tree:
    importers still use exactly
    `run`/`ensure`/`hostname`). Drift detection scans
    `packages/{cli,server,schema,core}/src` (`*.ts` and `*.tsx`), matches
@@ -2031,8 +2033,8 @@ stack settles. Do not configure both lanes on the same
 tenant during the transition (agent routing confusion — plan §5).
 
 **Dockerfile:** `opencode2.4lunarwing/Dockerfile` — pinned to
-**v2.4.3** at reviewed full commit
-`4e517ca4987fd57daffef1b47dd16c31c165b114` (WI#984; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
+**v2.4.4** at reviewed full commit
+`5b84793faccfc258d866080ae3d9bdc3586c6ae9` (WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
 first crossed at v2.0.32/`843a6c514e606b436a7fe713422ace0a93ad3d61`); the v2 bridge uses
 `@opencode/client` (promise API) instead of `@opencode-ai/sdk`, and the
 v2 config file is `config/opencode2.json` (`providers` map,
@@ -3497,7 +3499,7 @@ live-model daemon-dispatched job was performed.
 
 ### OpenCode Console Library (WI#665)
 
-The lane's pin is v2.4.3 (`4e517ca4987fd57daffef1b47dd16c31c165b114`). When
+The lane's pin is v2.4.4 (`5b84793faccfc258d866080ae3d9bdc3586c6ae9`). When
 **both** a Console credential and egress to `opencode.ai` are available, the
 upstream `opencode` integration brings six things into a session: hosted
 Console instructions and skills, and the four allow-listed keys of the
@@ -3513,7 +3515,7 @@ The Library has a **seventh** item, the artifact publisher
 instruction lists are only fetched when `/api/v2/config` carries the
 `x-opencode-instructions-skills` header (`listsHeader`), and the publisher
 needs the `x-opencode-artifacts` header as well as the `artifacts` flag. At
-v2.4.3 the wrapper pins `console_watches` and `artifacts` off alongside the six
+v2.4.4 the wrapper pins `console_watches` and `artifacts` off alongside the six
 other registry surfaces (the four from v2.4.2 plus `browser_stream_tunnel` and
 `codemode_agents`). MCP events are instead disabled in the compiled
 source, because their flag was removed. None of those is a Library control:
@@ -4055,12 +4057,12 @@ optional for OAuth-backed setups. mt-admin keeps both credentials out of process
 arguments by materializing private `kimi-runtime.env`; API key input uses file
 path rather than plaintext argv. The Kimi Code CLI and bridge are installed
 with `npm ci` from committed integrity locks. `KIMI_CODE_VERSION` defaults to
-`2.8.1` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
+`2.9.0` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
 2.5.3 on 2026-11-12, WI#775 to 2.6.3 on 2026-11-19, WI#804 to 2.7.2 on
-2026-11-21 and WI#916 to 2.8.1 on 2026-11-28; the engine requirement
-remains `node >=22.19.0`, satisfied by the pinned Node 22 base (2.8.1 bundles
-its `ws`/`qrcode`/`chokidar` runtime dependencies, so the lock no longer
-resolves them separately). The worker uses only headless
+2026-11-21, WI#916 to 2.8.1 on 2026-11-28 and WI#1031 to 2.9.0 on
+2026-12-04; the engine requirement remains `node >=22.19.0`, satisfied by the
+pinned Node 22 base (2.9.0 bundles its `ws`/`qrcode`/`chokidar` runtime
+dependencies, so the lock no longer resolves them separately). The worker uses only headless
 `kimi -p --output-format stream-json`, not the server APIs removed in 2.5.0.
 The real-CLI contract gate (`kimi_cli_contract_test.ts`) runs during the image
 build and covers headless invocation, `--yolo` rejection, PreToolUse guard
@@ -4501,8 +4503,13 @@ ambiguous command words with recursive or forced flags and refuses expanded
 `rm` operands rather than guessing which paths they name. Ordinary brace
 lists in non-destructive commands still work. This is not a Bash evaluator:
 it cannot resolve values from scripts, functions, or state set at runtime.
-The hook denies if its synchronous analysis exceeds two seconds, before the CLI's
-10-second hook timeout (which can allow a call). Rebuild the Kimi worker
+The hook denies if its synchronous analysis exceeds its budget
+(`ANALYSIS_TIMEOUT_MS = 5_000`, WI#1018), before the CLI's hook timeout (the
+lane sets `timeout = 10` for this entry in `config/config.toml`; the CLI
+default, `DEFAULT_HOOK_TIMEOUT_SECONDS`, is 30 at 2.9.0, unchanged from 2.8.1).
+A hook that times out or exits with an error yields no `block` decision in the
+CLI's `blockDecision`, so the call proceeds — the shorter analysis budget is
+what keeps the hook's own verdict in front of that. Rebuild the Kimi worker
 image and recreate the worker to pick up the updated hook.
 
 WI#833 adds a separate command-position check for Kimi's `server` and `web`
@@ -5082,7 +5089,7 @@ a bumped worker pin.
 five listener spellings (`kimicode4lunarwing/hooks/headless_command_guard.mjs:4750`)
 and the task-env allowlist (`kimicode4lunarwing/scripts/kimi_task_executor.ts:72`)
 still has `2.8.1`'s names scrubbed by default, including
-`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4431-4432` is
+`FEEDBACK_BASE_URL`. The hook deadline sentence at `:4506-4513` is
 unchanged and still matches the read CLI behavior: exit 2 blocks, while a
 hook error or CLI timeout can allow a call.
 
@@ -5226,7 +5233,7 @@ marker never appeared. Hook unit tests pass 147/147 at this revision, and the
 executor suite passes 33/34 with one root-only skip.
 
 **Hook failure and timeout, re-read at 2.8.1.** Unchanged from the sentence at
-`:4431-4432`: `runHook` maps exit 2 to `block`; a hook that cannot start, exits
+`:4506-4513`: `runHook` maps exit 2 to `block`; a hook that cannot start, exits
 with another code, or exceeds its `timeout` (the lane sets 10 s) yields an allow
 result with a logged `hookExecutionError`, and `blockDecision` only blocks on an
 explicit `action: "block"`. The guard's own two-second analysis deadline still
@@ -5944,3 +5951,256 @@ decided without rescanning` and `a lowered analysis deadline refuses instead of
 being killed` passed in each run (12.0 / 12.1 / 12.0 s and 181 / 184 / 181 ms;
 the slice spawns ten guard processes, hence the longer loaded duration). The
 full `worker-kimi-ts` gate (355 tests, 0 failures) is the MR pipeline's check.
+
+## v2.2.4.0 worker upstream re-check and bumps — WI#1031 (2026-12-04)
+
+**Re-check at 2026-12-04 17:05Z.** `@moonshot-ai/kimi-code` was read from the
+npm packument's `dist-tags` and `time` map: `latest` is **2.9.0** (published
+2026-12-03 12:24:52Z), and the only other tag is the canary line
+(`2.9.1-canary.20261204020453-af18509`). `git ls-remote --tags` on
+`anomalyco/opencode` lists **v2.4.4** as the newest stable `v2.*` tag and
+**v1.19.6** as the newest `v1.*` tag. Canary and pre-release builds were
+excluded. Publication times for opencode come from the GitHub release
+`published_at`.
+
+| Lane | Pin | Found by | Published | Window ended |
+|---|---|---|---|---|
+| kimi-code | **2.9.0** | npm `dist-tags.latest` | 2026-12-03 12:24:52Z | 2026-12-04 12:24:52Z |
+| opencode2 | **v2.4.4** @ `5b84793faccfc258d866080ae3d9bdc3586c6ae9` | `git ls-remote` (newest `v2.*` tag) | 2026-12-03 00:37:51Z | 2026-12-04 00:37:51Z |
+| opencode v1 | **v1.19.6** @ `f4e363c8295fa90a03dddc451882fffe8fbce357` (re-checked, unchanged) | `git ls-remote` (newest `v1.*` tag) | 2026-11-17 07:21:32Z | 2026-11-18 07:21:32Z |
+
+Neither window was open when anything was fetched, installed or run in this
+branch: the 2.9.0 tarball, its `--help` output and the v2.4.4 source archive
+were read after 17:05Z. **2.8.0, 2.8.1, 2.9.0-canary…, v2.4.0–v2.4.3** were
+not taken where a later stable superseded them, and no pre-release was
+considered. Both opencode tags are lightweight: `git ls-remote` returns the
+commit directly and no `^{}` line exists. `latest` is 2.9.0 and the taken pin
+is 2.9.0; the two are stated separately because they need not agree (AHU-3).
+
+**Files that moved together (kimi).** the Dockerfile `ARG
+KIMI_CODE_VERSION`, `kimi-cli/package.json`, `kimi-cli/package-lock.json`,
+`.env.example`, the `kimi` case of `.gitlab/scripts/build-worker-image.sh`
+(`source_ref` and `KIMI_CODE_VERSION`), `config/config.toml`'s contract-gate
+comment, the guard's service-list and option-table comments
+(`hooks/headless_command_guard.mjs`), this file's `KIMI_CODE_VERSION`
+paragraph, and `kimicode4lunarwing/AGENTS.md`. A search for `2.8.1` after
+these edits returns only history: the WI#916 bump entry and the v2.2.3.0 hold
+records, the `disable_kimi_feedback.ts` reviewed-bundle table (2.8.1 keeps its
+entry so the patch still applies the bytes it was reviewed against),
+`kimi_task_executor.ts`'s WI#916 comment, and this file's hook-timeout
+sentence, which names the 2.8.1 comparison. None is a live carrier: the
+Dockerfile default, the lock's resolved package and every build argument are
+2.9.0.
+
+**Files that moved together (opencode2).** the Dockerfile `OPENCODE_VERSION`
+and `OPENCODE_REF` (and its flag-anchor comment), the `opencode2` case of
+`.gitlab/scripts/build-worker-image.sh` (`source_ref` and both build args),
+`scripts/compile_out_remote_tunnel.py` (registry, digest, counts, prose),
+`scripts/exposure_policy_assert.py` (registry), the tunnel test's registry
+fixture, `README.md` and `AGENTS.md`. A search for `v2.4.3` and for
+`4e517ca4` returns only history: the WI#947/WI#976/WI#984 entries and the
+RELEASE-v2.2.3.0 notes, plus the evaluator paragraph that records what was
+observed at v2.4.3. The opencode v1 lane was re-checked and moved nowhere;
+nothing in `opencode4lunarwing/` changed.
+
+**The reproducible pins are verified.** `kimi-cli/package-lock.json` pins
+`node_modules/@moonshot-ai/kimi-code` at `2.9.0` with
+`resolved`: `https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-2.9.0.tgz`
+and `integrity`:
+`sha512-E4S0jzSagEeaTvPXrE7VBgiZcKxo0XkXhry2hrfZVZFZ34BX0z9MFXNjGFwk0jPsENobfPzCrKhdyyvv/4lUEw==`.
+The downloaded tarball hashes to the same SHA-512 and to the registry's
+`shasum` `bc5d823a85955ffebefd7b56c358c70e1571a655`; its `package.json`
+dependencies are byte-identical to 2.8.1's (no new dependency), the lock's
+other entries are unchanged, and the engine requirement remains
+`node >=22.19.0`, satisfied by the pinned Node 22 base. `v2.4.4` resolves to
+`5b84793faccfc258d866080ae3d9bdc3586c6ae9` (the commit the tag names), and the
+Dockerfile asserts `rev-parse HEAD` equals `OPENCODE_REF`.
+
+**The bump checklist is followed.** Item 7 was re-read and its exposure
+questions answered below. `disable_kimi_feedback.js` was reviewed against the
+2.9.0 bundle: `dist/main.mjs` SHA-256 `eaafdaec…` is the new reviewed entry,
+and the three anchors each still occur exactly once (`resolveTarget`, the KAP
+`feedback: true` capability, the gateway). Upstream changed the KAP
+registration (an added `feedbackProxy` field) and the gateway signature
+(`(core, resolveProxy)`, with a proxy passed into `FeedbackGateway`), so those
+two anchors are now per-version; the 2.7.2 and 2.8.1 entries keep the anchors
+they were reviewed against. The patch was applied to the real 2.9.0 bundle and
+the result passes `node --check`.
+
+**Exposure review of 2.9.0 (WI#357).** The public `kimi --help` subcommand
+list is identical to 2.8.1: `export`, `fork`, `provider`, `session`, `acp`,
+`web`, `rc|remote`, `login`, `doctor`, `vis`, `install-desktop`, `app`,
+`migrate`, `import-sessions`, `upgrade|update`. No new subcommand opens a
+listener or a remote-control path, so `KIMI_SERVICE_SUBCOMMANDS`
+(`hooks/headless_command_guard.mjs`, still `server`, `web`, `rc`, `remote`,
+`vis`) is unchanged. `kimi acp` remains an ACP server **over stdio** (its
+`--help` says so and it takes no host/port). Release notes and the bundle were
+read for sharing, tunnels, pairing, service mode, remote configuration,
+self-update and new feature flags: `KIMI_CODE_NO_AUTO_UPDATE` is still read by
+`isAutoUpdateDisabledByEnv` and the lane still sets it, and no new inbound
+listener, share target or pairing path was found.
+
+**`KIMI_CODE_*` inventory.** A literal-name scan of the shipped bundle finds
+113 `KIMI_CODE_*` names in 2.9.0 against 107 in 2.8.1. Added:
+`CLOCK_FILE` (test clock file), `EXPERIMENTAL_CONTEXT_INSPECTOR`,
+`EXPERIMENTAL_SESSION_MENTIONS`, `EXPERIMENTAL_SIDEBAR_MULTI_TAB`
+(interactive UI flags), `SWARM` (default swarm mode for a new session), and
+`TUI_MODE_PROMPT_STATE_FILE_NAME` (TUI state file). None is on
+`TASK_SETTABLE_KIMI_CODE_ENV`, so every one is scrubbed from task input by the
+WI#833 allowlist; none is set by the lane; the executor's forced
+`KIMI_CODE_EXPERIMENTAL_FLAG=0` still overrides the experimental master
+switch. No name was removed. Adding one to the task-settable list is the
+maintainer's decision and none was added.
+
+**Hook failure and timeout, re-read at 2.9.0.** The CLI default hook timeout
+is still `DEFAULT_HOOK_TIMEOUT_SECONDS = 30`; the lane's `[[hooks]]` entry sets
+`timeout = 10`, so the 10-second figure in the sentence was right for the lane
+and wrong as a CLI default. `runHook` maps exit 2 to `block`; a hook that
+cannot start, exits with another code or exceeds its timeout yields no `block`
+action, and `blockDecision` only blocks on an explicit `action: "block"`, so
+the sentence's "can allow a call" held and now says why. The guard's own
+analysis budget is `ANALYSIS_TIMEOUT_MS = 5000` (WI#1018), still below the
+lane's 10-second hook timeout.
+
+**Guard proven end to end at 2.9.0.** A real `kimi -p --output-format
+stream-json` run against a loopback OpenAI-compatible fixture (SSE), with the
+baked `[[hooks]]` PreToolUse entry pointed at the committed
+`headless_command_guard.mjs` and an inert local `kimi` shim on PATH, requested
+`kimi web`. The next provider request carried the tool result
+`<system>ERROR: Tool execution failed.</system>` with
+`headless-guard: denied — kimi service mode from a task: kimi web`, and the
+shim marker never appeared. The five hook slices pass 148/148 at this
+revision.
+
+**The three pinned opencode2 flags, re-read at v2.4.4.** The registry drops
+`recommended_api` (upstream enabled each model's recommended API by default,
+`#67250`) and adds `google_ai_plan` (`localOnly`: off in every release build,
+whatever `OPENCODE_FLAGS` or config say) and `mcp_resilience` (MCP client
+reconnect; release default off, not pinned). The other 15 keys are unchanged.
+- `console_watches`: still a registry key, and the Console plugin's gate is
+  byte-identical (`const watching = allowed && … flags.enabled("console_watches")`
+  then `syncWatches(...)`). The build anchor for it holds.
+- `artifacts`: still a registry key with the same description, still the
+  repository's own experimental flag; the wrapper's `-artifacts` keeps the
+  artifact publisher off. No build anchor existed for it and none was added.
+- `mcp_events`: still **not** a registry key at v2.4.4; the control remains the
+  build-time compile-out that rewrites the sole event-enabled MCP connect to
+  `events: false` and anchors the client's event gates. An anchor for either
+  of the last two is a guard change; none was made.
+
+**Anchor update and what was reviewed for it.** `REVIEWED_FLAGS` is now the
+17-key v2.4.4 registry (both copies, plus the tunnel test's fixture, which now
+carries the exact v2.4.4 file bytes). `packages/schema/src/config/flag.ts`
+digest becomes `d2bebf66…`; the facade and resolver digests did not move.
+`WATCH_FILE_COUNTS` moves `Flag.Overrides` 0 → 1: v2.4.4's
+`packages/server/src/handlers/machine.ts` **reads** the ambient override
+reference to resolve the `machines` flag (`Flag.Overrides` is resolved in
+`MachinesFlag.inline`); it does not provide an override, and the wrapper's
+`-machines` entry still reaches it. `OpencodeWatches` stays 3. Suites:
+`compile_out_remote_tunnel_test.py` 35/35 and
+`exposure_policy_assert_test.py` 90/90 pass, and
+`exposure_policy_assert.check_flag_registry()` accepts the eight wrapper
+negatives against the new registry.
+
+**New upstream surfaces, named.** (1) `opencode machine update` — a CLI
+command that asks a remote machine's worker to self-update (`packages/cli/src/
+commands/handlers/machine/update.ts`). Every `machine.*` route requires the
+`machines` flag (`packages/server/src/handlers/machine.ts:327-338`), which the
+wrapper pins off; `OPENCODE_FLAGS` is resolved ahead of every config document,
+so a project's `experimental.machines: true` cannot lift it. The lane starts
+only the one serve process the entrypoint owns, so a task has no server with
+machines enabled to call. Decision: **residual, covered by the existing
+`-machines` pin**; no new control. (2) `session.http.request` plugin hooks may
+answer model HTTP requests directly (`#67635`) — a plugin capability; the lane
+loads only its own directory plugin from `config/opencode2.json`, and managed
+policies still gate `plugin.use`/`provider.use`. Decision: residual, egress
+remains the boundary. (3) `google_ai_plan` and `mcp_resilience` flags:
+`google_ai_plan` is `localOnly` (always off in the release-channel build);
+`mcp_resilience` defaults off in the `latest` channel and adds no new server
+set. Decision: residual, recorded; not pinned. No surface required the
+maintainer's word because none is reachable in this lane without removing an
+existing control.
+
+**Well-known remote config, re-read at v2.4.4.** Upstream still merges remote
+config from every registered well-known origin (`packages/core/src/wellknown.ts`,
+`packages/core/src/config.ts:206-258` loading, `:260-300` the
+`integration.use` gate). Registration still requires an origin in the
+worker's state plus a saved key credential (the loader returns nothing
+without one), and the wrapper still refuses `opencode auth login <http(s)
+target>` (WI#750). Nothing now registers an origin without the operator. The
+managed `opencode*` deny and the tenant egress allowlist are unchanged.
+
+**WI#369 typecheck compiler.** v2.4.4 still pins `@typescript/native` as
+`npm:typescript@7.1.0-beta` in the root `package.json` catalog, binary
+`bin/tsc`; the gate is unchanged.
+
+**Pebble and LunarDepth — record only, no bump.** `git ls-remote
+https://github.com/nanogpt-community/pebble HEAD` returns
+`2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b`, equal to `PEBBLE_REF`
+(`pebble4lunarwing/Dockerfile:1`) and to the repository the image fetches
+(`:41`). **The repository this record read is `nanogpt-community/pebble`**, the
+one the image builds from; the v2.3.2 entry's `pebble-dev/pebble` is not that
+repository (AJA-4). `git ls-remote https://git.lunarwing.org/lunarwing/lunardepth HEAD`
+returns `30dd277ec10e23ef628b43742e9607f3b44989d5`, equal to `LUNARDEPTH_REF`
+(`lunardepth4lunarwing/Dockerfile:2`); its
+`LUNARDEPTH_COMPATIBILITY_REF` (`17aef23e…`) and `LUNARDEPTH_MODEL_ROUTING_REF`
+(`8c610180…`) were not checked against upstream and are out of scope. Neither
+upstream moved, and a bump of either is its own item.
+
+**Local images.** A Docker-format slim Kimi worker image was built with
+`podman build --format docker -f kimicode4lunarwing/Dockerfile` from
+`b4f7403f0` (the image label `org.opencontainers.image.revision` records it)
+with `KIMI_CODE_VERSION=2.9.0` and the unmodified base digests
+and Debian snapshot (`20261105T082236Z`). All steps ran and the image tagged
+as `localhost/lunarwing-wi1031-kimi:test`. Out-of-band checks on the shipped
+image, all `--network=none`: `require('/opt/kimi-cli/package.json')` reports
+`2.9.0`, `dist/main.mjs` is root-owned mode 0555 with the feedback refusal
+applied, the in-image `headless_command_guard_test.js` passed 39 tests (38
+pass, one filtered, 0 failures), and the in-image real-CLI contract gate
+passed 7/7 including the KAP feedback-route probe.
+
+An opencode2 image was built the same way with
+`OPENCODE_VERSION=v2.4.4`, `OPENCODE_REF=5b84793f…`,
+`WITH_TOOLCHAINS=false` and the checkout's `LUNARWING_WRAPPER_SHA256`. A
+first build from `b4f7403f0` ran all steps (an attempt without the wrapper
+digest had failed only at step 44's intended `LUNARWING_WRAPPER_SHA256 is
+missing` check) and reported `opencode v2.4.4`. Six comments that still
+said `v2.4.3` (the wrapper's registry note, the evaluator runner's four pin
+cites, and the wrapper test's header) moved to `v2.4.4` in `703856ce3` and
+`c406dc123`;
+that changed the wrapper's bytes, so the image was rebuilt in full twice —
+from `703856ce3` and then, after two more live pin cites in the evaluator
+runner were corrected, from `c406dc123` (the final image's label records
+that revision) — with the recomputed digest `ed6eb99d…` (unchanged between
+the two, since the second fix was in the runner, not the wrapper). The
+in-image `exposure_policy_assert.py` at step 44 passed all 24 checks on the
+final build, including `installed wrapper /usr/local/bin/opencode is the
+exposure guard and the real binary carries no tunnel markers`. The only `v2.4.3` left in a live file is the wrapper's note that
+the browser-stream tunnel and Code Mode agent flags *appeared* at v2.4.3,
+which is history.
+
+**`console_policy_eval.py` at v2.4.4: INCONCLUSIVE (exit 2).** Run against
+`localhost/lunarwing-wi1031-opencode2:test` on 2026-12-04, 11 runs, all
+`--network=none`. Four of the five controls behaved as the item requires:
+the control observed a Console skill (516–557 ms), a Console provider, a
+Console MCP server and `automations=True`; every guarded run withheld the
+skill (`console_skills=0`), the provider and MCP server, and read
+`automations=False`; the managed `integration.use` deny was present and the
+Console's own `provider.use`/`tool.use` statements stayed inert. The
+reported failure is the fifth control: no run, control included, observed a
+`session.instructions.updated` notice carrying the Console instruction
+within the runner's 10 s instruction wait (`instruction:10000ms` in every
+run), so the harness cannot distinguish withheld content from a broken
+observation and returns INCONCLUSIVE rather than a vacuous pass (ARM-2).
+The instruction path itself did not move at v2.4.4: `opencode.ts:368` still
+builds `new InstructionDiscovery.File({ path: "OpenCode Console instruction
+<id>", content })`, `instruction-discovery.ts`'s `render` is unchanged
+(`Instructions from: <path>` + content), the `InstructionsUpdated` schema is
+byte-identical, and the Console plugin diff is a `ConsoleAccess.request`
+refactor plus an added `feedbackProxy` field. The likely cause is harness
+timing at the larger v2.4.4 bundle, not a lane regression; that is a
+hypothesis, not a measurement. **This needs the maintainer's word:** accept
+the four passing controls plus the unchanged instruction path as sufficient
+for the bump (the lane's guarded behaviour — Console content withheld — is
+observed), or hold the bump until the harness observes the instruction
+again.
