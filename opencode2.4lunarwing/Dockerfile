@@ -6,7 +6,7 @@
 # Re-bump only after re-verifying the bridge against the v2 server API.
 ARG OPENCODE_VERSION=v2.4.3
 ARG OPENCODE_REF=4e517ca4987fd57daffef1b47dd16c31c165b114
-ARG DEBIAN_SNAPSHOT=20261105T082236Z
+ARG DEBIAN_SNAPSHOT=20261204T144207Z
 ARG SOURCE_REVISION=unknown
 
 # ──────────────────────
