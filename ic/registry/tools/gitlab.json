@@ -28,15 +28,9 @@
   "auth_summary": {
     "method": "manual",
     "provider": "Self-hosted GitLab",
-    "secrets": [
-      "gitlab_token"
-    ],
+    "secrets": ["gitlab_token"],
     "shared_auth": null,
     "setup_url": "https://git.lunarwing.org/-/user_settings/personal_access_tokens"
   },
-  "tags": [
-    "development",
-    "git",
-    "self-hosted"
-  ]
+  "tags": ["development", "git", "self-hosted"]
 }

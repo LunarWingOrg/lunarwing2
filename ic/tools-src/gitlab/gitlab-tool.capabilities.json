@@ -9,13 +9,7 @@
         {
           "host": "git.lunarwing.org",
           "path_prefix": "/api/v4/",
-          "methods": [
-            "GET",
-            "HEAD",
-            "POST",
-            "PUT",
-            "DELETE"
-          ]
+          "methods": ["GET", "HEAD", "POST", "PUT", "DELETE"]
         }
       ],
       "credentials": {
@@ -25,9 +19,7 @@
             "type": "header",
             "name": "PRIVATE-TOKEN"
           },
-          "host_patterns": [
-            "git.lunarwing.org"
-          ]
+          "host_patterns": ["git.lunarwing.org"]
         }
       },
       "rate_limit": {
@@ -39,14 +31,10 @@
       "timeout_secs": 60
     },
     "workspace": {
-      "allowed_prefixes": [
-        "config/gitlab.json"
-      ]
+      "allowed_prefixes": ["config/gitlab.json"]
     },
     "secrets": {
-      "allowed_names": [
-        "gitlab_token"
-      ]
+      "allowed_names": ["gitlab_token"]
     }
   },
   "auth": {
