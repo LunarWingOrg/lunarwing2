@@ -53,10 +53,11 @@ const CLASSICAL_ONLY_KEX_ORDER: &[kex::Name] = &[
 ];
 
 /// How the SSH client weighs hybrid KEX against classical KEX.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SshKexPolicy {
     /// Offer hybrid first, but accept a classical session as a documented
     /// fallback (default).
+    #[default]
     HybridFirst,
     /// Offer hybrid only and fail closed if the session ends up classical.
     HybridRequired,
@@ -121,12 +122,6 @@ impl SshKexPolicy {
     /// Whether this policy accepts a session that negotiated a classical KEX.
     pub fn accepts_classical(self) -> bool {
         !matches!(self, Self::HybridRequired)
-    }
-}
-
-impl Default for SshKexPolicy {
-    fn default() -> Self {
-        Self::HybridFirst
     }
 }
 

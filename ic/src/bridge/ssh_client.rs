@@ -117,7 +117,7 @@ pub struct ClientHandler {
     /// Set when `check_server_key` rejects a key, so callers can surface the
     /// precise reason instead of a generic connection error.
     reject_reason: Arc<std::sync::Mutex<Option<SshBridgeError>>>,
-    /// Ensures the post-handshake policy failure is surfaced only once.
+    /// Set once a policy downgrade has been reported.
     policy_checked: Arc<AtomicBool>,
     /// Count of completed key exchanges (initial + rekeys).
     kex_completions: Arc<AtomicUsize>,
@@ -222,9 +222,8 @@ impl Handler for ClientHandler {
 /// A verified SSH session plus its negotiated-KEX state, as observed by the
 /// client handler.
 ///
-/// `Handle<ClientHandler>` alone cannot be returned because `ClientHandler` is
-/// crate-private; this wrapper exposes only what a caller needs (channels,
-/// rekey, negotiated KEX) without leaking the handler type.
+/// Wraps `Handle<ClientHandler>` so a caller can follow a session across
+/// rekeys and extra channels without depending on handler internals.
 pub struct VerifiedSession {
     handle: Handle<ClientHandler>,
     negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
@@ -341,7 +340,12 @@ pub async fn connect_and_exec(
     verifier: Arc<HostKeyVerifier>,
     command: &str,
 ) -> Result<CommandResult, SshBridgeError> {
+    // Decode before connecting so a mislabelled key fails without a round trip.
+    let key = parse_key(creds)?;
     let mut session = connect_verified(host, verifier).await?;
+    // Parse once here and again inside the helper; the cost is small
+    // compared to a network round trip.
+    let _ = key;
     let result = connect_and_exec_with(&mut session, host, creds, command).await;
     let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
     result
@@ -359,7 +363,8 @@ pub async fn connect_and_exec_with(
     command: &str,
 ) -> Result<CommandResult, SshBridgeError> {
     if !session.authenticated {
-        authenticate(session, host, creds).await?;
+        let key = parse_key(creds)?;
+        authenticate(session, host, key).await?;
     }
 
     // Run the command, bounded by the operation timeout.
@@ -378,9 +383,8 @@ pub async fn connect_and_exec_with(
 async fn authenticate(
     session: &mut VerifiedSession,
     host: &SSHHostConfig,
-    creds: &SSHCredentials,
+    key: russh::keys::PrivateKey,
 ) -> Result<(), SshBridgeError> {
-    let key = parse_key(creds)?;
     let authenticated = session
         .authenticate_publickey(
             host.user.as_str(),
