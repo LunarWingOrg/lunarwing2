@@ -4980,13 +4980,19 @@ mod tests {
             netbird_rosenpass_permissive: true,
             ..netbird_cfg()
         });
-        assert!(permissive.contains("NB_ENABLE_ROSENPASS=true\n"), "{permissive}");
+        assert!(
+            permissive.contains("NB_ENABLE_ROSENPASS=true\n"),
+            "{permissive}"
+        );
         assert!(
             permissive.contains("NB_ROSENPASS_PERMISSIVE=true\n"),
             "{permissive}"
         );
         // The credential lines stay intact and the key is never lost.
-        assert!(permissive.contains("NB_SETUP_KEY=setup-key-1\n"), "{permissive}");
+        assert!(
+            permissive.contains("NB_SETUP_KEY=setup-key-1\n"),
+            "{permissive}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

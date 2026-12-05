@@ -111,7 +111,6 @@ fn parse_ip_list_env(key: &str) -> Result<Vec<IpAddr>, ConfigError> {
         .map(Option::unwrap_or_default)
 }
 
-
 /// Ceiling for SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS. The setting bounds a
 /// cold start and, before WI#651, the per-run health-path image pull; an
 /// unbounded value would let one tenant make every run wait arbitrarily
@@ -1369,7 +1368,10 @@ mod tests {
         unsafe { std::env::set_var("SANDBOX_TUNNEL_NETBIRD_ROSENPASS", "maybe") };
         let error = SandboxModeConfig::resolve(&crate::settings::Settings::default())
             .expect_err("invalid bool must fail");
-        assert!(error.to_string().contains("must be 'true' or 'false'"), "{error}");
+        assert!(
+            error.to_string().contains("must be 'true' or 'false'"),
+            "{error}"
+        );
     }
 
     #[test]

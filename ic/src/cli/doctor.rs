@@ -879,6 +879,32 @@ async fn check_netbird() -> CheckResult {
     check_netbird_available(crate::skills::gating::binary_exists("netbird")).await
 }
 
+/// NetBird release that deprecated Rosenpass. Nothing in this tree pins the
+/// host binary — the gateway tunnel only runs `netbird expose`, and the client
+/// is whatever the distribution or operator installed. Below this floor a
+/// Rosenpass-enabled peer would not exist; above it the flags still work but
+/// print a deprecation warning.
+const NETBIRD_ROSENPASS_DEPRECATION_FLOOR: (u64, u64) = (0, 82);
+
+/// Parse the leading `x.y` of a NetBird version string. Vendor suffixes and a
+/// missing patch are ignored; a string without a numeric major.minor is `None`.
+fn netbird_version_floor(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version
+        .trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// `true` when the reported version is at or above the Rosenpass deprecation
+/// floor, or when the version cannot be parsed at all (non-blocking).
+fn netbird_at_deprecation_floor(version: &str) -> bool {
+    netbird_version_floor(version)
+        .is_none_or(|report| report >= NETBIRD_ROSENPASS_DEPRECATION_FLOOR)
+}
+
 async fn check_netbird_available(binary_available: bool) -> CheckResult {
     if !binary_available {
         return CheckResult::Fail("netbird not found in PATH".to_string());
@@ -896,8 +922,15 @@ async fn check_netbird_available(binary_available: bool) -> CheckResult {
         ));
     }
 
+    let rosenpass = if netbird_at_deprecation_floor(&version) {
+        ""
+    } else {
+        ", below the v0.82.0 Rosenpass-deprecation floor"
+    };
     match run_external_command("netbird", &["status", "--check", "startup"]).await {
-        Ok(_) => CheckResult::Pass(format!("{version}; expose available; peer connected")),
+        Ok(_) => CheckResult::Pass(format!(
+            "{version}; expose available; peer connected{rosenpass}"
+        )),
         Err(detail) => CheckResult::Fail(format!(
             "{version}; peer not ready: {detail}. Connect it to the management server"
         )),
@@ -1043,6 +1076,20 @@ mod tests {
         let (name, result) = check_tunnel_without_env(&settings);
         assert_eq!(name, "netbird");
         assert!(matches!(result, CheckResult::Fail(detail) if detail.contains("name prefix")));
+    }
+
+    #[test]
+    fn netbird_version_floor_parses_and_flags_old_clients() {
+        assert_eq!(netbird_version_floor("0.83.1"), Some((0, 83)));
+        assert_eq!(netbird_version_floor("  v0.82.0-rc.1 "), Some((0, 82)));
+        assert_eq!(netbird_version_floor("1.0"), Some((1, 0)));
+        assert_eq!(netbird_version_floor("netbird"), None);
+
+        assert!(netbird_at_deprecation_floor("0.82.0"));
+        assert!(netbird_at_deprecation_floor("0.90.3"));
+        assert!(!netbird_at_deprecation_floor("0.72.3"));
+        // Unparseable output is non-blocking, not a false failure.
+        assert!(netbird_at_deprecation_floor("unknown"));
     }
 
     #[tokio::test]
