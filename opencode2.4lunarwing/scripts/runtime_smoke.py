@@ -405,7 +405,10 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
     The config the server reads is agent-writable and a project-level
     ``opencode.json`` outranks it, so an agent can repoint LLM traffic. The
     boot record of ``OPENCODE2_BASE_URL`` is the comparison point; the health
-    server's ``/config`` endpoint does the same read per request.
+    server's ``/config`` endpoint does the same read per request. The lane
+    config path is workspace-relative (``config_integrity.config_path``), so
+    the check also holds in the build-time started-entrypoint smoke, whose
+    env carries ``WORKSPACE_ROOT`` but not ``OPENCODE_CONFIG`` (WI#1042).
     """
     import config_integrity  # co-located; keeps the smoke importable alone
 

@@ -754,6 +754,11 @@ class RegistryParityTests(unittest.TestCase):
             write_flag_files(root)
             reviewed = compile_out.REVIEWED_FLAGS
             try:
+                # This deliberate rebind is the negative fixture for the
+                # equality check: check_flag_pin_anchor prints its FATAL to
+                # stderr before exiting. That line appears in the build-test
+                # log and is this test's expected output, not registry drift
+                # (WI#1042).
                 compile_out.REVIEWED_FLAGS = tuple(flag for flag in reviewed if flag != "todo")
                 with self.assertRaises(SystemExit) as caught:
                     compile_out.check_flag_pin_anchor(root, compile_out.scan_sources(root))

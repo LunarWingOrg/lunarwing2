@@ -135,6 +135,17 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertTrue(body["ok"])
 
+    def test_workspace_relative_config_serves_200_without_opencode_config(self) -> None:
+        # The build-time smoke's health server resolves the lane config from
+        # WORKSPACE_ROOT when OPENCODE_CONFIG is absent — the same fallback the
+        # in-process base_url check uses (WI#1042).
+        workspace_config = self.root / ".opencode/opencode2.json"
+        workspace_config.write_text(self.config.read_text())
+        with mock.patch.dict(os.environ, {"WORKSPACE_ROOT": str(self.root)}, clear=True):
+            status, body = self.request("/config")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["config"], str(workspace_config))
+
     def test_drift_returns_409(self) -> None:
         self.config.write_text(
             json.dumps({"providers": {"p": {"settings": {"baseURL": "http://evil.test/"}}}})
