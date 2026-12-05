@@ -59,8 +59,9 @@ struct TerminalSplit {
     repairable: Vec<BrokenTool>,
     /// Every terminal tool on this sweep (used for the per-sweep summary).
     terminal: Vec<BrokenTool>,
-    /// Terminal tools surfaced to the caller exactly once per boot so the
-    /// owner is notified; `repair_broken_tool` short-circuits them.
+    /// Terminal tools that must still reach `repair_broken_tool` once so the
+    /// caller emits its single `ManualRequired` warning and owner broadcast.
+    /// Empty for tools already announced earlier this boot.
     announce: Vec<BrokenTool>,
 }
 
@@ -199,14 +200,21 @@ impl DefaultSelfRepair {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for tool in tools {
-                let is_terminal =
-                    tool.repair_attempts >= self.max_repair_attempts || alerts.contains(&tool.name);
-                if is_terminal {
-                    alerts.insert(tool.name.clone());
-                    terminal.push(tool);
-                } else {
+                let exhausted = tool.repair_attempts >= self.max_repair_attempts;
+                let already_alerted = alerts.contains(&tool.name);
+                if !exhausted && !already_alerted {
                     repairable.push(tool);
+                    continue;
                 }
+                alerts.insert(tool.name.clone());
+                // Only a counter-terminal tool that never alerted this boot
+                // still needs one dispatch: the caller warns and notifies the
+                // owner on `ManualRequired`. A tool suppressed by an earlier
+                // short-circuit already produced that alert.
+                if exhausted && !already_alerted {
+                    announce.push(tool.clone());
+                }
+                terminal.push(tool);
             }
         }
 
@@ -232,7 +240,7 @@ impl DefaultSelfRepair {
         let mut reminders = Vec::new();
         for tool in &split.terminal {
             match states.get_mut(&tool.name) {
-                // First sighting this boot: always warn and notify the owner.
+                // First sighting this boot always warns, with full context.
                 None => {
                     states.insert(
                         tool.name.clone(),
@@ -242,7 +250,6 @@ impl DefaultSelfRepair {
                         },
                     );
                     reminders.push(tool.name.clone());
-                    split.announce.push(tool.clone());
                 }
                 // Already warned: count suppressed sweeps, re-warn periodically.
                 Some(state) => {

@@ -793,7 +793,14 @@ impl Agent {
                         }
                     };
                 for tool in broken_tools {
-                    tracing::info!("Attempting to repair broken tool: {}", tool.name);
+                    // Counter-terminal tools arrive here exactly once so the
+                    // ManualRequired arm below can alert; nothing is rebuilt.
+                    let terminal = tool.repair_attempts >= self.config.max_repair_attempts;
+                    if terminal {
+                        tracing::info!(tool = %tool.name, "Broken tool is terminal; alerting once");
+                    } else {
+                        tracing::info!("Attempting to repair broken tool: {}", tool.name);
+                    }
                     match tokio::time::timeout(repair_op_timeout, repair.repair_broken_tool(&tool))
                         .await
                     {
