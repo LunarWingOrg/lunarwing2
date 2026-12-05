@@ -222,7 +222,8 @@ impl Tool for SshGitTool {
         let _known_hosts_guard = FileGuard(known_hosts_path.clone());
 
         // --- build the command ---
-        let git_ssh_command = build_git_ssh_command(&host_cfg, &known_hosts_path);
+        let git_ssh_command =
+            build_git_ssh_command(&host_cfg, &known_hosts_path, SshKexPolicy::from_env());
         let url = repo
             .map(|r| build_remote_url(&host_cfg, r))
             .unwrap_or_default();
@@ -373,7 +374,11 @@ fn map_host_key_preflight_error(error: SshBridgeError) -> ToolError {
 /// AcceptFirst trust is resolved and persisted by `resolve_known_hosts_line`
 /// before OpenSSH starts. The known_hosts path is quoted because
 /// GIT_SSH_COMMAND is shell-parsed.
-fn build_git_ssh_command(cfg: &SSHHostConfig, known_hosts_path: &Path) -> String {
+fn build_git_ssh_command(
+    cfg: &SSHHostConfig,
+    known_hosts_path: &Path,
+    policy: SshKexPolicy,
+) -> String {
     // `-F /dev/null` makes ssh ignore the system-wide /etc/ssh/ssh_config (and its
     // Include of ssh_config.d/*) as well as the user's ~/.ssh/config, so this tool is
     // hermetic: it uses only the options set here plus the agent via SSH_AUTH_SOCK, and
@@ -385,15 +390,19 @@ fn build_git_ssh_command(cfg: &SSHHostConfig, known_hosts_path: &Path) -> String
          -o KexAlgorithms={kex} -p {port}",
         ukhf = known_hosts_path.display(),
         ct = cfg.connect_timeout_secs,
-        kex = SshKexPolicy::from_env().kex_config(),
+        kex = policy.kex_config(),
         port = cfg.port,
     )
 }
 
 /// [`build_git_ssh_command`] for integration tests that assert the KEX policy
 /// reaches OpenSSH.
-pub fn git_ssh_command_for_test(cfg: &SSHHostConfig, known_hosts: &Path) -> String {
-    build_git_ssh_command(cfg, known_hosts)
+pub fn git_ssh_command_for_test(
+    cfg: &SSHHostConfig,
+    known_hosts: &Path,
+    policy: SshKexPolicy,
+) -> String {
+    build_git_ssh_command(cfg, known_hosts, policy)
 }
 
 /// Build the git argv for an operation. `--` terminates options before the
@@ -671,6 +680,7 @@ mod tests {
         let command = build_git_ssh_command(
             &cfg("h", 2222, HostKeyMode::AcceptFirst, None),
             Path::new("/root/kh"),
+            SshKexPolicy::HybridFirst,
         );
         // AcceptFirst is completed by the russh preflight. The Git connection
         // must enforce the materialized pin instead of opening another TOFU race.

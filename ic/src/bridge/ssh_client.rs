@@ -276,10 +276,18 @@ pub async fn connect_verified(
     host: &SSHHostConfig,
     verifier: Arc<HostKeyVerifier>,
 ) -> Result<VerifiedSession, SshBridgeError> {
+    connect_verified_with_policy(host, verifier, SshKexPolicy::from_env()).await
+}
+
+/// Connect and verify the server key using an explicit KEX policy.
+pub async fn connect_verified_with_policy(
+    host: &SSHHostConfig,
+    verifier: Arc<HostKeyVerifier>,
+    policy: SshKexPolicy,
+) -> Result<VerifiedSession, SshBridgeError> {
     let reject_reason = Arc::new(std::sync::Mutex::new(None));
     let negotiated_kex = Arc::new(std::sync::Mutex::new(None));
     let kex_completions = Arc::new(AtomicUsize::new(0));
-    let policy = SshKexPolicy::from_env();
     let handler = ClientHandler {
         verifier,
         host: host.clone(),
@@ -327,7 +335,16 @@ pub async fn connect_and_verify_host_key(
     host: &SSHHostConfig,
     verifier: Arc<HostKeyVerifier>,
 ) -> Result<(), SshBridgeError> {
-    let session = connect_verified(host, verifier).await?;
+    connect_and_verify_host_key_with_policy(host, verifier, SshKexPolicy::from_env()).await
+}
+
+/// Verify the server key without authenticating, using an explicit KEX policy.
+pub async fn connect_and_verify_host_key_with_policy(
+    host: &SSHHostConfig,
+    verifier: Arc<HostKeyVerifier>,
+    policy: SshKexPolicy,
+) -> Result<(), SshBridgeError> {
+    let session = connect_verified_with_policy(host, verifier, policy).await?;
     let _ = session
         .disconnect(Disconnect::ByApplication, "host key verified", "")
         .await;
