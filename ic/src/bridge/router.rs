@@ -4516,12 +4516,14 @@ async fn handle_mission_notification(
             }) => content,
             _ => transformed_text,
         };
+        // The gateway's broadcast requires a thread id and pushes the SSE
+        // itself, unlike every other channel; other channels get plain text.
+        let mut response = OutgoingResponse::text(outbound_text.clone());
+        if channel_name.eq_ignore_ascii_case("gateway") {
+            response = response.in_thread(notif.thread_id.to_string());
+        }
         match channels
-            .broadcast(
-                channel_name,
-                &notif.user_id,
-                OutgoingResponse::text(outbound_text.clone()),
-            )
+            .broadcast(channel_name, &notif.user_id, response)
             .await
         {
             Ok(()) => {
@@ -4552,8 +4554,11 @@ async fn handle_mission_notification(
         return;
     };
 
-    // Also write to SSE for the web gateway
-    if let Some(sse) = sse {
+    // The gateway already pushed the SSE from its broadcast; any other channel
+    // needs the explicit web push so a browser sees the accepted result.
+    if let Some(sse) = sse
+        && !history_channel.eq_ignore_ascii_case("gateway")
+    {
         sse.broadcast_for_user(
             &notif.user_id,
             AppEvent::Response {
@@ -10212,9 +10217,77 @@ pub(crate) mod tests {
         assert_eq!(captured[0].1.content, "**[daily-review]** mission complete");
     }
 
+    #[tokio::test]
+    async fn mission_notification_successful_broadcast_writes_history_without_stamp() {
+        use crate::testing::RecordingBroadcastChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        let (channel, _captures) = RecordingBroadcastChannel::new("weechat");
+        manager.add(Box::new(channel)).await;
+        let (db, _temp) = crate::testing::test_db().await;
+        let store = Arc::new(TestStore::new());
+        let state = make_expected_test_state(Arc::clone(&store));
+        let mission = lunarwing_engine::Mission::new(
+            lunarwing_engine::ProjectId::new(),
+            "owner-scope",
+            "daily-review",
+            "goal",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        let mission_id = mission.id;
+        store.save_mission(&mission).await.expect("save mission");
+        let missions = Arc::new(lunarwing_engine::MissionManager::new(
+            state.store.clone(),
+            Arc::clone(&state.thread_manager),
+        ));
+        let notification = lunarwing_engine::MissionNotification {
+            mission_id,
+            mission_name: "daily-review".to_string(),
+            thread_id: lunarwing_engine::ThreadId::new(),
+            user_id: "owner-scope".to_string(),
+            notify_channels: vec!["weechat".to_string()],
+            response: Some("mission complete".to_string()),
+            is_error: false,
+        };
+
+        let hooks = Arc::new(crate::hooks::HookRegistry::new());
+        handle_mission_notification(
+            &notification,
+            &manager,
+            &hooks,
+            None,
+            Some(&db),
+            Some(&missions),
+        )
+        .await;
+
+        let conv_id = db
+            .get_or_create_assistant_conversation("owner-scope", "weechat")
+            .await
+            .expect("assistant conversation");
+        let messages = db
+            .list_conversation_messages(conv_id)
+            .await
+            .expect("history");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.content == "**[daily-review]** mission complete")
+                .count(),
+            1
+        );
+        let saved = store
+            .load_mission(mission_id)
+            .await
+            .expect("load mission")
+            .expect("mission exists");
+        assert!(
+            saved.metadata.get("pending_outcome_notification").is_none(),
+            "a delivered notice must not be owed at the next boot"
+        );
+    }
+
     /// WI#1060: a failed broadcast must not look delivered. No channel accepts
-    /// → no history/SSE, and the notice is stamped back onto the mission row so
-    /// the boot sweep retries it.
     #[tokio::test]
     async fn mission_notification_failed_broadcast_stamps_owed_notice() {
         use crate::testing::StubChannel;
