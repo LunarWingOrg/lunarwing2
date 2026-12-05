@@ -74,6 +74,127 @@ pub enum SandboxReadiness {
     DockerUnavailable,
 }
 
+/// How long a probed Docker-compatibility verdict stays fresh.
+///
+/// Long enough that a burst of routine dispatches spawns at most one Docker
+/// probe, short enough that a runtime appearing or disappearing mid-life is
+/// noticed within a minute.
+const SANDBOX_READINESS_TTL: Duration = Duration::from_secs(60);
+
+/// Consecutive failed runs before a routine sends an escalation notification.
+///
+/// Mirrors the heartbeat `max_failures` precedent. A deterministic failure
+/// (for example a full-job routine on a host with no Docker-compatible API)
+/// is non-retryable, so without this the routine fails silently forever.
+const FAILURE_ESCALATION_THRESHOLD: u32 = 3;
+
+/// Live source of full-job sandbox readiness.
+///
+/// The daemon used to compute [`SandboxReadiness`] once at boot and copy the
+/// verdict onto the agent deps for the process lifetime (WI#1045). Docker
+/// starting after boot never restored full-job routines, and a runtime that
+/// disappeared mid-life kept reporting `Available` until the next restart.
+/// This probe re-checks the Docker-compatible API at dispatch time and caches
+/// the verdict for [`SANDBOX_READINESS_TTL`] so a burst of dispatches does not
+/// spawn one Docker probe per run.
+pub struct SandboxReadinessProbe {
+    mode: ReadinessMode,
+    ttl: Duration,
+    cached: RwLock<Option<CachedReadiness>>,
+}
+
+#[derive(Clone, Copy)]
+enum ReadinessMode {
+    /// A deliberate snapshot, never re-probed (tests, embedded callers).
+    Fixed(SandboxReadiness),
+    /// Probe the live host when sandboxing is enabled.
+    ConfigEnabled(bool),
+}
+
+#[derive(Clone, Copy)]
+struct CachedReadiness {
+    readiness: SandboxReadiness,
+    probed_at: Instant,
+}
+
+impl SandboxReadinessProbe {
+    /// Probe the live host. Returns `DisabledByConfig` without probing when
+    /// sandboxing is off.
+    pub fn new(sandbox_enabled: bool) -> Self {
+        Self {
+            mode: ReadinessMode::ConfigEnabled(sandbox_enabled),
+            ttl: SANDBOX_READINESS_TTL,
+            cached: RwLock::new(None),
+        }
+    }
+
+    /// Pin a verdict without probing, for tests and callers that have already
+    /// made a deliberate decision about the host.
+    pub fn fixed(readiness: SandboxReadiness) -> Self {
+        Self {
+            mode: ReadinessMode::Fixed(readiness),
+            ttl: SANDBOX_READINESS_TTL,
+            cached: RwLock::new(None),
+        }
+    }
+
+    /// Current verdict, refreshed when the cached one is older than the TTL.
+    pub async fn current(&self) -> SandboxReadiness {
+        match self.mode {
+            ReadinessMode::Fixed(readiness) => readiness,
+            ReadinessMode::ConfigEnabled(false) => SandboxReadiness::DisabledByConfig,
+            ReadinessMode::ConfigEnabled(true) => self.probe_cached().await,
+        }
+    }
+
+    async fn probe_cached(&self) -> SandboxReadiness {
+        if let Some(readiness) = self.fresh_cached().await {
+            return readiness;
+        }
+
+        // Serialize the probe so concurrent dispatches do not each spawn a
+        // Docker check after a cache miss.
+        let mut cached = self.cached.write().await;
+        if let Some(entry) = *cached
+            && entry.probed_at.elapsed() < self.ttl
+        {
+            return entry.readiness;
+        }
+
+        let readiness = if crate::sandbox::check_docker().await.status.is_ok() {
+            SandboxReadiness::Available
+        } else {
+            SandboxReadiness::DockerUnavailable
+        };
+        let previous = cached.map(|entry| entry.readiness);
+        *cached = Some(CachedReadiness {
+            readiness,
+            probed_at: Instant::now(),
+        });
+
+        match previous {
+            Some(previous) if previous != readiness => {
+                tracing::info!(
+                    ?readiness,
+                    "Sandbox readiness for full-job dispatch changed"
+                );
+            }
+            None => tracing::debug!(?readiness, "Probed sandbox readiness for full-job dispatch"),
+            _ => {}
+        }
+
+        readiness
+    }
+
+    async fn fresh_cached(&self) -> Option<SandboxReadiness> {
+        let cached = self.cached.read().await;
+        match *cached {
+            Some(entry) if entry.probed_at.elapsed() < self.ttl => Some(entry.readiness),
+            _ => None,
+        }
+    }
+}
+
 /// Check whether an event-triggered routine's user/channel filters match an
 /// incoming message.
 ///
@@ -131,8 +252,8 @@ pub struct RoutineEngine {
     tools: Arc<ToolRegistry>,
     /// Safety layer for tool output sanitization.
     safety: Arc<SafetyLayer>,
-    /// Sandbox readiness state for full-job dispatch.
-    sandbox_readiness: SandboxReadiness,
+    /// Sandbox readiness probe for full-job dispatch.
+    sandbox_readiness: Arc<SandboxReadinessProbe>,
     /// Timestamp when this engine instance was created. Used by
     /// `sync_dispatched_runs` to distinguish orphaned runs (from a previous
     /// process) from actively-watched runs (from this process).
@@ -152,6 +273,39 @@ impl RoutineEngine {
         tools: Arc<ToolRegistry>,
         safety: Arc<SafetyLayer>,
         sandbox_readiness: SandboxReadiness,
+    ) -> Self {
+        Self::with_sandbox_readiness_probe(
+            config,
+            store,
+            llm,
+            workspace,
+            notify_tx,
+            scheduler,
+            extension_manager,
+            tools,
+            safety,
+            Arc::new(SandboxReadinessProbe::fixed(sandbox_readiness)),
+        )
+    }
+
+    /// Build the engine with a live (TTL-cached) sandbox readiness probe.
+    ///
+    /// [`Self::new`] pins the supplied verdict for the engine's lifetime,
+    /// which is what tests and embedded callers want. The daemon uses this
+    /// constructor so a Docker-compatible API that appears or disappears after
+    /// boot is noticed at dispatch (WI#1045).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_sandbox_readiness_probe(
+        config: RoutineConfig,
+        store: Arc<dyn Database>,
+        llm: Arc<dyn LlmProvider>,
+        workspace: Arc<Workspace>,
+        notify_tx: mpsc::Sender<OutgoingResponse>,
+        scheduler: Option<Arc<Scheduler>>,
+        extension_manager: Option<Arc<ExtensionManager>>,
+        tools: Arc<ToolRegistry>,
+        safety: Arc<SafetyLayer>,
+        sandbox_readiness: Arc<SandboxReadinessProbe>,
     ) -> Self {
         Self {
             config,
@@ -894,7 +1048,7 @@ impl RoutineEngine {
             extension_manager: self.extension_manager.clone(),
             tools: self.tools.clone(),
             safety: self.safety.clone(),
-            sandbox_readiness: self.sandbox_readiness,
+            sandbox_readiness: Arc::clone(&self.sandbox_readiness),
         };
 
         tokio::spawn(async move {
@@ -979,7 +1133,7 @@ impl RoutineEngine {
             extension_manager: self.extension_manager.clone(),
             tools: self.tools.clone(),
             safety: self.safety.clone(),
-            sandbox_readiness: self.sandbox_readiness,
+            sandbox_readiness: Arc::clone(&self.sandbox_readiness),
         };
 
         tokio::spawn(async move {
@@ -1016,7 +1170,7 @@ impl RoutineEngine {
             extension_manager: self.extension_manager.clone(),
             tools: self.tools.clone(),
             safety: self.safety.clone(),
-            sandbox_readiness: self.sandbox_readiness,
+            sandbox_readiness: Arc::clone(&self.sandbox_readiness),
         };
 
         // Record the run in DB, then spawn execution
@@ -1154,7 +1308,7 @@ struct EngineContext {
     extension_manager: Option<Arc<ExtensionManager>>,
     tools: Arc<ToolRegistry>,
     safety: Arc<SafetyLayer>,
-    sandbox_readiness: SandboxReadiness,
+    sandbox_readiness: Arc<SandboxReadinessProbe>,
 }
 
 impl EngineContext {
@@ -1170,7 +1324,7 @@ impl EngineContext {
             extension_manager: self.extension_manager.clone(),
             tools: self.tools.clone(),
             safety: self.safety.clone(),
-            sandbox_readiness: self.sandbox_readiness,
+            sandbox_readiness: Arc::clone(&self.sandbox_readiness),
         }
     }
 }
@@ -1344,6 +1498,28 @@ fn execute_routine(
         )
         .await;
 
+        // WI#1045: escalate a consecutive-failure streak once, mirroring the
+        // heartbeat `max_failures` precedent. Without this a deterministic
+        // (non-retryable) failure just burns a run record and an ERROR line on
+        // every schedule forever, with nothing user-visible.
+        if let Some(message) = failure_streak_message(
+            &routine.name,
+            status,
+            routine.consecutive_failures,
+            new_failures,
+            summary.as_deref(),
+        ) {
+            send_failure_streak_notification(
+                &ctx.notify_tx,
+                &routine,
+                status,
+                new_failures,
+                message,
+                thread_id.as_deref(),
+            )
+            .await;
+        }
+
         if let Some(delay) = retry_delay {
             let ctx = ctx.clone_ctx();
             let routine_id = routine.id;
@@ -1442,7 +1618,8 @@ async fn execute_full_job(
     run: &RoutineRun,
     execution: &FullJobExecutionConfig<'_>,
 ) -> Result<(RunStatus, Option<String>, Option<i32>), RoutineError> {
-    match ctx.sandbox_readiness {
+    let readiness = ctx.sandbox_readiness.current().await;
+    match readiness {
         SandboxReadiness::Available => {}
         SandboxReadiness::DisabledByConfig => {
             return Err(RoutineError::JobDispatchFailed {
@@ -2326,6 +2503,85 @@ async fn execute_routine_tool(
     let result_str =
         serde_json::to_string(&result.result).unwrap_or_else(|_| "<serialize error>".to_string());
     Ok(result_str)
+}
+
+/// Build the escalation notification text for a failure-streak boundary.
+///
+/// Returns `Some` exactly when the streak reaches
+/// [`FAILURE_ESCALATION_THRESHOLD`], or when a routine that was previously
+/// escalated recovers. Callers therefore notify once per streak instead of on
+/// every run.
+fn failure_streak_message(
+    routine_name: &str,
+    status: RunStatus,
+    prior_failures: u32,
+    new_failures: u32,
+    summary: Option<&str>,
+) -> Option<String> {
+    match status {
+        RunStatus::Failed
+            if new_failures >= FAILURE_ESCALATION_THRESHOLD
+                && prior_failures < FAILURE_ESCALATION_THRESHOLD =>
+        {
+            let last_error = summary.unwrap_or("(no error summary)");
+            Some(format!(
+                "Routine '{routine_name}' has failed {new_failures} consecutive runs. \
+                 The scheduler will keep trying it, so this failure would otherwise \
+                 stay silent. Last error: {last_error}"
+            ))
+        }
+        RunStatus::Ok | RunStatus::Attention if prior_failures >= FAILURE_ESCALATION_THRESHOLD => {
+            Some(format!(
+                "Routine '{routine_name}' recovered after {prior_failures} consecutive \
+                 failed runs."
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Deliver a failure-streak escalation to the routine's notification target.
+///
+/// Deliberately NOT gated on `notify.on_failure`: the silent-failure case this
+/// addresses is a routine whose per-run failure notification is switched off
+/// (or otherwise invisible), so escalation must be able to speak on its own.
+/// It still uses the routine's configured channel/user, so routing is unchanged.
+async fn send_failure_streak_notification(
+    tx: &mpsc::Sender<OutgoingResponse>,
+    routine: &Routine,
+    status: RunStatus,
+    failures: u32,
+    message: String,
+    thread_id: Option<&str>,
+) {
+    tracing::warn!(
+        routine = %routine.name,
+        failures,
+        status = %status,
+        "Escalating routine failure streak"
+    );
+
+    let response = OutgoingResponse {
+        content: message,
+        thread_id: thread_id.map(String::from),
+        attachments: Vec::new(),
+        metadata: serde_json::json!({
+            "source": "routine-escalation",
+            "routine_name": routine.name,
+            "status": status.to_string(),
+            "owner_id": routine.user_id,
+            "notify_user": routine.notify.user,
+            "notify_channel": routine.notify.channel,
+        }),
+    };
+
+    if let Err(e) = tx.send(response).await {
+        tracing::error!(
+            routine = %routine.name,
+            "Failed to send routine escalation notification: {}",
+            e
+        );
+    }
 }
 
 /// Send a notification based on the routine's notify config and run status.
@@ -3342,6 +3598,79 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("Docker-compatible API"), "{msg}");
         assert!(msg.contains("SANDBOX_ENABLED"));
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_readiness_probe_fixed_verdict_is_returned_verbatim() {
+        use super::{SandboxReadiness, SandboxReadinessProbe};
+
+        let probe = SandboxReadinessProbe::fixed(SandboxReadiness::DockerUnavailable);
+        assert_eq!(
+            probe.current().await,
+            SandboxReadiness::DockerUnavailable,
+            "a fixed verdict must not be replaced by a host probe"
+        );
+
+        let probe = SandboxReadinessProbe::fixed(SandboxReadiness::Available);
+        assert_eq!(probe.current().await, SandboxReadiness::Available);
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_readiness_probe_disabled_config_skips_docker() {
+        use super::{SandboxReadiness, SandboxReadinessProbe};
+
+        let probe = SandboxReadinessProbe::new(false);
+        assert_eq!(probe.current().await, SandboxReadiness::DisabledByConfig);
+    }
+
+    /// WI#1045: a failure streak escalates exactly once at the threshold, and
+    /// recovery from an escalated streak is announced once.
+    #[test]
+    fn test_failure_streak_message_escalates_once_then_recovers() {
+        use super::{FAILURE_ESCALATION_THRESHOLD, failure_streak_message};
+
+        assert!(
+            failure_streak_message(
+                "daily-digest",
+                RunStatus::Failed,
+                0,
+                FAILURE_ESCALATION_THRESHOLD - 1,
+                Some("no docker"),
+            )
+            .is_none(),
+            "must stay quiet below the threshold"
+        );
+
+        let escalated = failure_streak_message(
+            "daily-digest",
+            RunStatus::Failed,
+            FAILURE_ESCALATION_THRESHOLD - 1,
+            FAILURE_ESCALATION_THRESHOLD,
+            Some("no docker"),
+        )
+        .expect("threshold crossing must escalate");
+        assert!(escalated.contains("3 consecutive"), "{escalated}");
+        assert!(escalated.contains("no docker"), "{escalated}");
+
+        assert!(
+            failure_streak_message(
+                "daily-digest",
+                RunStatus::Failed,
+                FAILURE_ESCALATION_THRESHOLD,
+                FAILURE_ESCALATION_THRESHOLD + 1,
+                Some("no docker"),
+            )
+            .is_none(),
+            "must not re-escalate every run after the threshold"
+        );
+
+        let recovered = failure_streak_message("daily-digest", RunStatus::Ok, 5, 0, None)
+            .expect("recovery after an escalated streak must notify");
+        assert!(recovered.contains("recovered"), "{recovered}");
+        assert!(
+            failure_streak_message("daily-digest", RunStatus::Ok, 2, 0, None).is_none(),
+            "recovery below the threshold has nothing to announce"
+        );
     }
 
     /// Regression test for #1317: FullJobWatcher maps terminal job states correctly.

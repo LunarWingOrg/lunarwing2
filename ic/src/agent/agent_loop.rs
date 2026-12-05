@@ -298,8 +298,8 @@ pub struct AgentDeps {
     pub document_extraction: Option<Arc<crate::document_extraction::DocumentExtractionMiddleware>>,
     /// Automatic LunarVision enrichment for inbound XMPP images.
     pub vision_enrichment: Option<Arc<crate::vision_enrichment::VisionEnrichmentMiddleware>>,
-    /// Sandbox readiness state for full-job routine dispatch.
-    pub sandbox_readiness: crate::agent::routine_engine::SandboxReadiness,
+    /// Live (TTL-cached) sandbox readiness for full-job routine dispatch.
+    pub sandbox_readiness: Arc<crate::agent::routine_engine::SandboxReadinessProbe>,
     /// Software builder for self-repair tool rebuilding.
     pub builder: Option<Arc<dyn crate::tools::SoftwareBuilder>>,
     /// Resolved LLM backend identifier (e.g., "lunarwing_cloud", "openai_compatible", "ollama").
@@ -709,6 +709,7 @@ impl Agent {
         let repair_channels = self.channels.clone();
         let repair_op_timeout = self.config.self_repair_op_timeout;
         let repair_owner_id = self.owner_id().to_string();
+        let max_repair_attempts = self.config.max_repair_attempts;
         let repair_handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(repair_interval).await;
@@ -793,7 +794,14 @@ impl Agent {
                         }
                     };
                 for tool in broken_tools {
-                    tracing::info!("Attempting to repair broken tool: {}", tool.name);
+                    // Counter-terminal tools arrive here exactly once so the
+                    // ManualRequired arm below can alert; nothing is rebuilt.
+                    let terminal = tool.repair_attempts >= max_repair_attempts;
+                    if terminal {
+                        tracing::info!(tool = %tool.name, "Broken tool is terminal; alerting once");
+                    } else {
+                        tracing::info!("Attempting to repair broken tool: {}", tool.name);
+                    }
                     match tokio::time::timeout(repair_op_timeout, repair.repair_broken_tool(&tool))
                         .await
                     {
@@ -1043,7 +1051,7 @@ impl Agent {
                     let (notify_tx, mut notify_rx) =
                         tokio::sync::mpsc::channel::<OutgoingResponse>(32);
 
-                    let engine = Arc::new(RoutineEngine::new(
+                    let engine = Arc::new(RoutineEngine::with_sandbox_readiness_probe(
                         rt_config.clone(),
                         Arc::clone(store),
                         self.llm().clone(),
@@ -1053,7 +1061,7 @@ impl Agent {
                         self.deps.extension_manager.clone(),
                         self.tools().clone(),
                         self.safety().clone(),
-                        self.deps.sandbox_readiness,
+                        Arc::clone(&self.deps.sandbox_readiness),
                     ));
 
                     // Register routine tools

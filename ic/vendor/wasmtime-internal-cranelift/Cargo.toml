@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "wasmtime-internal-cranelift"
-version = "48.0.10"
+version = "48.0.11"
 authors = ["The Wasmtime Project Developers"]
 build = "build.rs"
 autolib = false
@@ -47,7 +47,7 @@ name = "wasmtime_internal_cranelift"
 path = "src/lib.rs"
 
 [dependencies.cranelift-codegen]
-version = "0.135.10"
+version = "0.135.11"
 features = [
     "unwind",
     "host-arch",
@@ -57,17 +57,17 @@ features = [
 default-features = false
 
 [dependencies.cranelift-control]
-version = "0.135.10"
+version = "0.135.11"
 default-features = false
 
 [dependencies.cranelift-entity]
-version = "0.135.10"
+version = "0.135.11"
 
 [dependencies.cranelift-frontend]
-version = "0.135.10"
+version = "0.135.11"
 
 [dependencies.cranelift-native]
-version = "0.135.10"
+version = "0.135.11"
 
 [dependencies.gimli]
 version = "0.33.0"
@@ -95,7 +95,7 @@ features = [
 default-features = false
 
 [dependencies.pulley-interpreter]
-version = "=48.0.10"
+version = "=48.0.11"
 optional = true
 
 [dependencies.smallvec]
@@ -114,11 +114,11 @@ features = ["simd"]
 default-features = false
 
 [dependencies.wasmtime-core]
-version = "=48.0.10"
+version = "=48.0.11"
 package = "wasmtime-internal-core"
 
 [dependencies.wasmtime-environ]
-version = "=48.0.10"
+version = "=48.0.11"
 features = [
     "compile",
     "component-model",
@@ -130,12 +130,12 @@ features = [
 ]
 
 [dependencies.wasmtime-unwinder]
-version = "=48.0.10"
+version = "=48.0.11"
 features = ["cranelift"]
 package = "wasmtime-internal-unwinder"
 
 [dependencies.wasmtime-versioned-export-macros]
-version = "=48.0.10"
+version = "=48.0.11"
 package = "wasmtime-internal-versioned-export-macros"
 
 [lints.clippy]

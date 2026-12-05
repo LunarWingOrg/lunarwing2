@@ -1166,13 +1166,11 @@ async fn async_main() -> anyhow::Result<()> {
             lunarwing::document_extraction::DocumentExtractionMiddleware::new(),
         )),
         vision_enrichment,
-        sandbox_readiness: if !config.sandbox.enabled {
-            lunarwing::agent::routine_engine::SandboxReadiness::DisabledByConfig
-        } else if docker_status.is_ok() {
-            lunarwing::agent::routine_engine::SandboxReadiness::Available
-        } else {
-            lunarwing::agent::routine_engine::SandboxReadiness::DockerUnavailable
-        },
+        // WI#1045: probe at dispatch time (TTL-cached) instead of freezing the
+        // boot-time verdict for the process lifetime.
+        sandbox_readiness: std::sync::Arc::new(
+            lunarwing::agent::routine_engine::SandboxReadinessProbe::new(config.sandbox.enabled),
+        ),
         builder: components.builder,
         llm_backend: config.llm.backend.clone(),
         coordination_gate,

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "wasmtime-internal-unwinder"
-version = "48.0.10"
+version = "48.0.11"
 authors = ["The Wasmtime Project Developers"]
 build = "build.rs"
 autolib = false
@@ -42,7 +42,7 @@ name = "wasmtime_internal_unwinder"
 path = "src/lib.rs"
 
 [dependencies.cranelift-codegen]
-version = "0.135.10"
+version = "0.135.11"
 features = ["unwind"]
 optional = true
 default-features = false
@@ -60,7 +60,7 @@ features = [
 default-features = false
 
 [dependencies.wasmtime-environ]
-version = "=48.0.10"
+version = "=48.0.11"
 
 [lints.clippy]
 allow_attributes_without_reason = "warn"

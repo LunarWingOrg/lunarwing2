@@ -130,7 +130,7 @@ mt-admin builds have no outer ladder: the small bootstrap still fails fast,
 but transient fetches for all remaining packages get the fixed client's three
 bounded attempts instead of making the whole build fragile to one response.
 
-All five worker Dockerfiles and `CI_DEBIAN_SNAPSHOT` use `20261105T082236Z`. Its
+All five worker Dockerfiles and `CI_DEBIAN_SNAPSHOT` use `20261205T023315Z`. Its
 Bookworm security archive serves `apt_2.6.2_amd64.deb`; its Trixie security
 `InRelease` is byte-identical to the index whose package list was checked for
 APT `3.0.4`. Every builder/runtime installs `apt` alone before its other
@@ -712,7 +712,12 @@ Three parts, all naive-use guards of the same class:
   record write; `runtime_smoke_entrypoint.sh` requires `/config` to answer
   200 with `expected` equal to `OPENCODE2_BASE_URL`; `runtime_smoke.py`
   carries the same comparison as the `base_url` check for `--profile
-  container`/`remote`.
+  container`/`remote`. That check resolves the lane config from
+  `OPENCODE_CONFIG`, else `$WORKSPACE_ROOT/.opencode/opencode2.json` — the
+  entrypoint's own default — so the build-time started-entrypoint smoke,
+  whose process env carries `WORKSPACE_ROOT` but not the entrypoint's
+  `OPENCODE_CONFIG` export, reads the same materialized file the server does
+  (WI#1042).
 
 The record lives in the same agent-writable directory, so an agent that
 rewrites it in lockstep still passes — the check catches accidental and
@@ -1893,7 +1898,7 @@ The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
 
-A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `22.23.4-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261105T082236Z` snapshot with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
+A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `22.23.4-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261205T023315Z` snapshot (WI#1040) with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
 
 The build runs LunarDepth's focused worker tests/typechecks and materializes the production closure with `build-exe-for-python-sdk.ts --deploy-to`. Both `@lunardepth/dsh-lunarwing-worker-app` and `@lunardepth/dsh-lunarwing-worker` must resolve from that deployed closure, not a source checkout. The runtime launches built artifacts, never `tsx`. The optional `--with-toolchains` image adds the lane's Python/C++ job toolchain, not the other lanes' Rust/Go sets. Podman 4.5+ or Docker BuildKit/buildx is required for the real entrypoint's `RUN --network=none` split-role smoke.
 
@@ -2290,10 +2295,12 @@ Protected whole-image candidate/rebuild, scan and exposure verification on the
 changed tree remain required.
 
 All five `DEBIAN_SNAPSHOT` defaults and `CI_DEBIAN_SNAPSHOT` now use
-`20261105T082236Z`: its security indexes supply patched `libbrotli1`
-`1.0.9-2+deb12u1` (Bookworm) and `1.1.0-2+deb13u1` (Trixie), fixing
-CVE-2026-111497 without a new Trivy ignore. The three existing dated ignores
-were re-verified against these package indexes and the Debian tracker; their
+`20261205T023315Z` (WI#1040). Its security indexes still supply patched
+`libbrotli1` `1.0.9-2+deb12u1` (Bookworm) and `1.1.0-2+deb13u1` (Trixie),
+the versions the earlier `20261105T082236Z` refresh (WI#514) selected to fix
+CVE-2026-111497 without a new Trivy ignore; the 2.2.4.0 refresh needed no
+change there. The three existing dated ignores were re-verified against these
+package indexes and the Debian tracker; their
 expiry dates are unchanged. This snapshot does **not** update Node's statically
 bundled decoder or establish Bun's decoder status: WI#514 still owns those
 base-runtime checks/upgrades and protected scan acceptance. Deployed tenants

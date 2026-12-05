@@ -48,7 +48,7 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
     def test_policy_bans_vulnerable_48_x_not_the_fixed_release(self):
         policy = tomllib.loads((ROOT / "ic/deny.toml").read_text(encoding="utf-8"))
         self.assertIn(
-            {"name": "wasmtime", "version": ">=48.0.0, <48.0.10"},
+            {"name": "wasmtime", "version": ">=48.0.0, <48.0.11"},
             policy["bans"]["deny"],
         )
         self.assertNotIn(
@@ -60,7 +60,7 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
         # RUSTSEC-2026-0587 names wasmtime-wasi and is fixed in 48.0.10.
         policy = tomllib.loads((ROOT / "ic/deny.toml").read_text(encoding="utf-8"))
         self.assertIn(
-            {"name": "wasmtime-wasi", "version": ">=48.0.0, <48.0.10"},
+            {"name": "wasmtime-wasi", "version": ">=48.0.0, <48.0.11"},
             policy["bans"]["deny"],
         )
         self.assertNotIn(

@@ -52,7 +52,7 @@ pub use reflex::{
 };
 pub use router::{MessageIntent, Router};
 pub use routine::{Routine, RoutineAction, RoutineRun, Trigger};
-pub use routine_engine::{RoutineEngine, SandboxReadiness};
+pub use routine_engine::{RoutineEngine, SandboxReadiness, SandboxReadinessProbe};
 pub use scheduler::{Scheduler, SchedulerDeps};
 #[cfg(test)]
 pub(crate) use self_repair::DefaultSelfRepair;
