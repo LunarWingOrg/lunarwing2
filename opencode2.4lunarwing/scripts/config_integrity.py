@@ -297,7 +297,13 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     def apply(entries: dict[str, object]) -> None:
         for provider_id, entry in entries.items():
             urls = _entry_urls(entry)
-            effective[provider_id] = urls[0] if urls else None
+            if urls:
+                effective[provider_id] = urls[0]
+            else:
+                # Upstream deep-merges a document over its parent, so an entry
+                # that names no endpoint leaves the inherited one standing; a
+                # provider first declared without one stays unresolved.
+                effective.setdefault(provider_id, None)
 
     apply(_providers(parsed))
     for document in overlaid:

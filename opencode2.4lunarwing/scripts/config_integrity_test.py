@@ -335,6 +335,14 @@ class FailClosedTests(ResolveTests):
         self.assertIn("unresolvable", str(report["detail"]))
         self.assertEqual(report["unresolved"], ["tz"])
 
+    def test_partial_document_entry_keeps_the_inherited_endpoint(self) -> None:
+        # Upstream deep-merges, so a document that only adds keys to a provider
+        # must not clobber a matching inherited endpoint into "unresolved".
+        self.document("opencode.json", {"providers": {"tz": {"models": {"m": {}}}}})
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["effective"], {"tz": ENDPOINT})
+
     def test_unreadable_project_document_is_reported_not_a_pass(self) -> None:
         # A FIFO/dir is never discovered (`is_file` is S_ISREG); a document with
         # bad bytes is discovered and its failed read must be reported.
