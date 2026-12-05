@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
@@ -95,11 +95,23 @@ class HealthHandler(BaseHTTPRequestHandler):
         elif path == "/config":
             # WI#1039: re-read per request — the file is agent-writable and a
             # project document can outrank it, so a boot-time answer goes stale.
-            report = config_integrity.resolve(dict(os.environ))
-            self._send_json(200 if report.get("ok") else 409, report)
+            self._send_json(*self._config_report())
 
         else:
             self._send_json(404, {"error": "not found", "path": path})
+
+    def _config_report(self) -> tuple[int, dict]:
+        """Resolve the report, answering 500 rather than dropping the socket.
+
+        The config and record are agent-writable; an unexpected raise would
+        otherwise close the connection with no HTTP response at all, which a
+        probe reads as an infra flake instead of a finding (WI#1047).
+        """
+        try:
+            report = config_integrity.resolve(dict(os.environ))
+        except Exception as exc:  # noqa: BLE001 - a probe answer must exist
+            return 500, {"ok": False, "error": f"config resolution failed: {exc}"}
+        return (200 if report.get("ok") else 409), report
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OpenCode 2 worker health server")
@@ -107,7 +119,11 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
     args = parser.parse_args()
 
-    server = HTTPServer((args.host, args.port), HealthHandler)
+    # WI#1047: HTTPServer is single-threaded, so one /config request stuck on
+    # a planted FIFO in the agent-writable workspace wedges /health and /ready
+    # with it and the container health gate fails. A thread per request keeps
+    # the liveness probes answering while a config read is slow or blocked.
+    server = ThreadingHTTPServer((args.host, args.port), HealthHandler)
     print(f"[health_server] listening on {args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
