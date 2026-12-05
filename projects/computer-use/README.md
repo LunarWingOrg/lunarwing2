@@ -268,7 +268,13 @@ The frame guard enforces step 2 before every input:
   it. That call also invalidates the frames of every other output, so each
   input action needs a screenshot taken after the previous input action, even
   with several monitors.
-- It expires 60 seconds after the screenshot was returned.
+- It expires 60 seconds after the screenshot was returned. If an input
+  presents an expired `frame_id`, the connector captures the same output and
+  area again and sends the input against that fresh capture, provided the new
+  image keeps the same pixel grid; the coordinates the model already used are
+  re-checked and stay valid. This keeps a slow human approval from costing a
+  whole extra turn. A resized or rescaled output no longer matches the grid
+  and is refused instead, because the pixels then mean something else.
 - `desktop_wait` invalidates every frame, because the screen is expected to
   change while waiting.
 - Connect, disconnect and portal revocation invalidate all frames. On the
@@ -523,8 +529,12 @@ scrolling and the drag), and steps 5 to 8.
 5. Click near each corner of a fractionally scaled output and check the
    pointer position (on Hyprland `hyprctl cursorpos`).
 6. Reuse a spent `frame_id`, use a second monitor's `frame_id` after an input
-   on the first, use a `frame_id` from before `desktop_wait`, wait 61 seconds,
-   and (wlr) hotplug or rescale a monitor: each must be refused without input.
+   on the first, use a `frame_id` from before `desktop_wait`: each must be
+   refused without input. Wait 61 seconds and repeat the same input: it must
+   be accepted against a fresh capture of the same area (the result says the
+   frame_id had expired); rescale the monitor inside the 61 seconds and it
+   must instead be refused for the changed pixel grid. (wlr) hotplug or
+   rescale a monitor: an old frame must be refused.
    Unplug a monitor in the middle of a drag on it and confirm the button is
    released. Portal: change a shared monitor's resolution, take a screenshot,
    and confirm the session closes.

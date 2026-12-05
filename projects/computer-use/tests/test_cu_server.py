@@ -9,6 +9,8 @@ import cu_support  # noqa: F401  (sets sys.path)
 from cu_support import Clock, FakeBackend, FakeSelector
 
 from lunarwing_computer import server as server_module
+from lunarwing_computer.backends import Output
+from lunarwing_computer.control import DesktopError
 from lunarwing_computer.server import MAX_RESPONSE_LINE, Server
 from lunarwing_computer.tools import IMAGE_BASE64_BUDGET, Desktop, Options
 
@@ -347,6 +349,122 @@ class ResultShapeTests(unittest.TestCase):
         self.assertFalse(call(server, "desktop_wait", {"seconds": 2.5})["isError"])
         self.assertAlmostEqual(clock.now - before, 2.5)
         self.assertTrue(call(server, "desktop_wait", {"seconds": 0.05})["isError"])
+
+
+class ExpiredFrameTests(unittest.TestCase):
+    """WI#1041: the 60 s frame TTL and the human approval budget share a clock."""
+
+    def setUp(self):
+        self.server, self.backend, self.clock = initialized()
+        call(self.server, "desktop_connect")
+
+    def screenshot(self, **args):
+        result = call(self.server, "desktop_screenshot", args)
+        self.assertFalse(result["isError"], result)
+        return payload(result)
+
+    def test_type_text_after_an_expired_click_refreshes_and_sends(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75  # human approval latency, past the frame TTL
+        clicked = call(self.server, "desktop_click", {"frame_id": frame, "x": 10, "y": 10})
+        self.assertFalse(clicked["isError"], clicked)
+        self.assertIn("captured again", clicked["content"][0]["text"])
+        self.assertEqual([e[0] for e in self.backend.events], ["move", "button", "button"])
+        # A second capture happened, but the input still sent exactly once.
+        self.assertEqual(len(self.backend.captures), 2)
+
+    def test_refresh_reuses_the_same_pixel_grid(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75
+        self.backend.image_size = (1281, 960)  # a pixel of rounding drift is fine
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(self.backend.events, [("type", "a")])
+        self.assertIn("instead of", result["content"][0]["text"])
+
+    def test_only_a_frame_valid_at_issue_can_refresh(self):
+        self.backend._outputs.append(Output("HDMI-A-1", 1600, 0, 1600, 1200, 1.0, 1600, 1200))
+        dp = self.screenshot()["frame_id"]
+        hdmi_frame = payload(call(self.server, "desktop_screenshot", {"output": "HDMI-A-1"}))["frame_id"]
+        self.clock.now += 75
+        self.assertFalse(call(self.server, "desktop_click", {"frame_id": dp, "x": 5, "y": 5})["isError"])
+        # The first input retired every other live frame; an expired id that is
+        # already spent stays refused, it cannot be used to smuggle input in.
+        again = call(self.server, "desktop_click", {"frame_id": dp, "x": 5, "y": 5})
+        self.assertTrue(again["isError"])
+        self.assertIn("expired after 60 seconds", again["content"][0]["text"])
+        hdmi_result = call(self.server, "desktop_click", {"frame_id": hdmi_frame, "x": 5, "y": 5})
+        self.assertTrue(hdmi_result["isError"])
+        self.assertIn("input action was sent after it was taken", hdmi_result["content"][0]["text"])
+        self.assertEqual([e[0] for e in self.backend.events], ["move", "button", "button"])
+
+    def test_changed_pixel_grid_is_refused_without_input(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75
+        self.backend.image_size = (400, 300)  # the screen changed shape entirely
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertTrue(result["isError"])
+        self.assertIn("pixel grid", result["content"][0]["text"])
+        self.assertEqual(self.backend.events, [])
+
+    def test_refresh_does_not_spend_an_already_used_frame(self):
+        frame = self.screenshot()["frame_id"]
+        call(self.server, "desktop_click", {"frame_id": frame, "x": 10, "y": 10})
+        self.clock.now += 75
+        again = call(self.server, "desktop_click", {"frame_id": frame, "x": 10, "y": 10})
+        self.assertTrue(again["isError"])
+        self.assertIn("already used", again["content"][0]["text"])
+
+    def test_expired_zoom_frame_refreshes_the_same_region(self):
+        self.screenshot()
+        zoomed = call(self.server, "desktop_screenshot",
+                      {"region": {"x": 100, "y": 100, "width": 200, "height": 150}})
+        self.assertFalse(zoomed["isError"], zoomed)
+        frame = payload(zoomed)["frame_id"]
+        self.clock.now += 75
+        result = call(self.server, "desktop_click", {"frame_id": frame, "x": 5, "y": 5})
+        self.assertFalse(result["isError"], result)
+        # The refresh repeats the zoom area, not the whole 1600x1200 output.
+        region = self.backend.captures[-1][3]
+        self.assertIsNotNone(region)
+        self.assertLess(region.width, 1600)
+        self.assertAlmostEqual(region.width / region.height, 200 / 150, places=1)
+        self.assertEqual(self.backend.events[0][0], "move")
+
+    def test_a_refreshed_frame_still_anchors_the_next_zoom(self):
+        self.screenshot()
+        zoomed = call(self.server, "desktop_screenshot",
+                      {"region": {"x": 100, "y": 100, "width": 200, "height": 150}})
+        frame = payload(zoomed)["frame_id"]
+        self.clock.now += 75
+        self.assertFalse(call(self.server, "desktop_click", {"frame_id": frame, "x": 5, "y": 5})["isError"])
+        inner = call(self.server, "desktop_screenshot",
+                     {"region": {"x": 10, "y": 10, "width": 40, "height": 30}})
+        self.assertFalse(inner["isError"], inner)
+        self.assertLess(self.backend.captures[-1][3].width, self.backend.captures[-2][3].width)
+
+    def test_a_failed_refresh_capture_reports_the_capture_error(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75
+        self.backend.fail_on = None
+
+        def broken(*_args, **_kwargs):
+            raise DesktopError("the compositor refused the capture")
+
+        self.backend.capture = broken
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertTrue(result["isError"])
+        self.assertIn("refused the capture", result["content"][0]["text"])
+        self.assertEqual(self.backend.events, [])
+
+    def test_wait_still_invalidates_without_a_refresh(self):
+        frame = self.screenshot()["frame_id"]
+        call(self.server, "desktop_wait", {"seconds": 1})
+        self.clock.now += 75
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertTrue(result["isError"])
+        self.assertIn("desktop_wait", result["content"][0]["text"])
+        self.assertEqual(self.backend.events, [])
 
 
 class SizeBudgetTests(unittest.TestCase):
