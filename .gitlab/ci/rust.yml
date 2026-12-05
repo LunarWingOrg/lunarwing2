@@ -222,6 +222,18 @@ rust-test-libsql-integration:
     LUNARWING_CLOUD_AUTH_URL: "http://127.0.0.1"
     LUNARWING_CLOUD_BASE_URL: "http://127.0.0.1"
     CARGO_PROFILE_TEST_DEBUG: "0"
+  # The integration suite is load-sensitive even with its raised bounds; a
+  # retry lands on a fresh runner instead of dad's desk (WI#1067). Repeats the
+  # shared default set because a job-level `retry:` replaces it wholesale.
+  retry:
+    max: 1
+    when:
+      - api_failure
+      - runner_system_failure
+      - runner_external_dependency_failure
+      - runner_interrupted
+      - scheduler_failure
+      - script_failure
   script:
     # Separate from the regular libSQL suite to bound per-job disk and runtime.
     - >-
