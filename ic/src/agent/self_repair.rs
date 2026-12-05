@@ -1867,15 +1867,32 @@ mod tests {
             }
         };
 
+        // Incident 1: announced once, then suppressed.
         seed_terminal().await;
         assert_eq!(repair.detect_broken_tools().await.len(), 1);
         assert!(repair.detect_broken_tools().await.is_empty());
 
-        // Recover, then go terminal again in the same break.
+        // Recover, then break again. The first sweep of the new incident is
+        // repairable even though the old alert still names the tool.
         db.record_tool_success("relapsing-tool").await.unwrap();
-        seed_terminal().await;
+        for _ in 0..5 {
+            db.record_tool_failure("relapsing-tool", "boom")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            repair.detect_broken_tools().await.len(),
+            1,
+            "the re-armed incident must reach the repair loop"
+        );
 
-        // The new incident must surface for the owner alert exactly once.
+        // Three repair attempts later the tool is counter-terminal again. The
+        // second incident must surface for the owner alert exactly once.
+        for _ in 0..3 {
+            db.increment_repair_attempts("relapsing-tool")
+                .await
+                .unwrap();
+        }
         assert_eq!(
             repair.detect_broken_tools().await.len(),
             1,
