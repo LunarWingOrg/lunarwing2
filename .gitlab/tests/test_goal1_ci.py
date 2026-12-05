@@ -106,7 +106,6 @@ class WorkerSnapshotSecurityTests(unittest.TestCase):
                         str(path) in error and "APT fixes" in error
                         for error in self.errors(stale, floor="20261105T082236Z")
                     ),
-                    self.errors(),
                 )
             path.write_text(original, encoding="utf-8")
 
