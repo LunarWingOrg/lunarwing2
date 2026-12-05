@@ -2005,6 +2005,7 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
     let hooks = Arc::clone(agent.hooks());
     let sse_ref = agent.deps.sse_tx.clone();
     let db_ref = agent.deps.store.clone();
+    let notification_missions = Arc::clone(&mission_manager);
     let notification_task = tokio::spawn(async move {
         loop {
             let received = tokio::select! {
@@ -2019,6 +2020,7 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
                         &hooks,
                         sse_ref.as_ref(),
                         db_ref.as_ref(),
+                        Some(&notification_missions),
                     )
                     .await;
                 }
@@ -4466,6 +4468,7 @@ async fn handle_mission_notification(
     hooks: &Arc<crate::hooks::HookRegistry>,
     sse: Option<&Arc<SseManager>>,
     db: Option<&Arc<dyn Database>>,
+    missions: Option<&Arc<MissionManager>>,
 ) {
     let Some(ref text) = notif.response else {
         return;
@@ -4513,26 +4516,37 @@ async fn handle_mission_notification(
             }) => content,
             _ => transformed_text,
         };
-        if first_accepted.is_none() {
-            first_accepted = Some((channel_name.clone(), outbound_text.clone()));
-        }
-        if let Err(e) = channels
+        match channels
             .broadcast(
                 channel_name,
                 &notif.user_id,
-                OutgoingResponse::text(outbound_text),
+                OutgoingResponse::text(outbound_text.clone()),
             )
             .await
         {
-            debug!(
-                channel = %channel_name,
-                mission = %notif.mission_name,
-                "failed to broadcast mission result: {e}"
-            );
+            Ok(()) => {
+                if first_accepted.is_none() {
+                    first_accepted = Some((channel_name.clone(), outbound_text));
+                }
+            }
+            Err(e) => {
+                warn!(
+                    channel = %channel_name,
+                    mission = %notif.mission_name,
+                    thread = %notif.thread_id,
+                    "failed to broadcast mission result: {e}"
+                );
+            }
         }
     }
 
     let Some((history_channel, accepted_text)) = first_accepted else {
+        // WI#1060: the bus delivered the notice but no channel accepted it.
+        // Never record history/SSE as if delivered — hand the text back to the
+        // engine's owed-notice stamp so the next boot sweep retries delivery.
+        if let Some(missions) = missions {
+            let _ = missions.record_undelivered_outcome_notification(notif).await;
+        }
         return;
     };
 
@@ -10187,7 +10201,7 @@ pub(crate) mod tests {
         };
 
         let hooks = Arc::new(crate::hooks::HookRegistry::new());
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
 
         let captured = captures.lock().await;
         assert_eq!(captured.len(), 1);
@@ -10229,11 +10243,11 @@ pub(crate) mod tests {
             response: Some("mission complete".to_string()),
             is_error: false,
         };
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
         assert!(captures.lock().await.is_empty());
 
         notification.response = Some("STATUS: mission complete".to_string());
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
         let captured = captures.lock().await;
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0, "coord@conference.example");
@@ -10262,7 +10276,7 @@ pub(crate) mod tests {
             is_error: false,
         };
 
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
 
         let captured = captures.lock().await;
         assert_eq!(captured.len(), 1);
