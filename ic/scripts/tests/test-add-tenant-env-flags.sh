@@ -265,6 +265,8 @@ SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-wireguard:v3
 SANDBOX_TUNNEL_DNS=100.100.0.53,fd00::53
 SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://nb.example.test
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=fixture-setup-key-not-real
+SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true
+SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=1
 SANDBOX_TUNNEL_WIREGUARD_CONFIG=/etc/lunarwing/tenants/fixture-tenant/wg0.conf
 SANDBOX_TUNNEL_WIREGUARD_CANARY=100.100.0.1
 SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=45
@@ -328,6 +330,11 @@ assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL" \
   "$(envval SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL)" "https://nb.example.test"
 assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_SETUP_KEY" \
   "$(envval SANDBOX_TUNNEL_NETBIRD_SETUP_KEY)" "fixture-setup-key-not-real"
+# WI#1065: the Rosenpass opt-in is a false-default boolean, so a drop silently disables it.
+assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_ROSENPASS" \
+  "$(envval SANDBOX_TUNNEL_NETBIRD_ROSENPASS)" "true"
+assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE" \
+  "$(envval SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE)" "1"
 assert_eq "rerun preserves SANDBOX_TUNNEL_WIREGUARD_CONFIG" \
   "$(envval SANDBOX_TUNNEL_WIREGUARD_CONFIG)" "/etc/lunarwing/tenants/fixture-tenant/wg0.conf"
 assert_eq "rerun preserves SANDBOX_TUNNEL_WIREGUARD_CANARY" \
@@ -335,7 +342,7 @@ assert_eq "rerun preserves SANDBOX_TUNNEL_WIREGUARD_CANARY" \
 assert_eq "rerun preserves SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS" \
   "$(envval SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS)" "45"
 assert_eq "tunnel knobs are rendered once each" \
-  "$(grep -c '^SANDBOX_TUNNEL_' "$MT_FIXTURE/env/lunarwing.env")" "8"
+  "$(grep -c '^SANDBOX_TUNNEL_' "$MT_FIXTURE/env/lunarwing.env")" "10"
 
 echo "=== sandbox git grant env preservation tests (WI#860, ALM-3) ==="
 # The git grant is opt-in: nothing is rendered until an operator sets it.
