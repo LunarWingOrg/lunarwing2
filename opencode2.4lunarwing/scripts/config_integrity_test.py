@@ -362,7 +362,9 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(body["mismatched"], ["p"])
 
     def test_options_base_url_returns_409(self) -> None:
-        self.config.write_text(json.dumps({"providers": {"p": {"options": {"baseURL": "http://evil.test/"}}}}))
+        self.config.write_text(json.dumps(
+            {"providers": {"p": {"options": {"baseURL": "http://evil.test/"}}}}
+        ))
         with mock.patch.dict(os.environ, self.environment()):
             status, body = self.request("/config")
         self.assertEqual(status, 409, body)
