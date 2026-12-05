@@ -1513,6 +1513,7 @@ fn execute_routine(
                 &ctx.notify_tx,
                 &routine,
                 status,
+                new_failures,
                 message,
                 thread_id.as_deref(),
             )
@@ -2504,7 +2505,6 @@ async fn execute_routine_tool(
     Ok(result_str)
 }
 
-/// Send a notification based on the routine's notify config and run status.
 /// Build the escalation notification text for a failure-streak boundary.
 ///
 /// Returns `Some` exactly when the streak reaches
@@ -2550,12 +2550,14 @@ async fn send_failure_streak_notification(
     tx: &mpsc::Sender<OutgoingResponse>,
     routine: &Routine,
     status: RunStatus,
+    failures: u32,
     message: String,
     thread_id: Option<&str>,
 ) {
     tracing::warn!(
         routine = %routine.name,
-        failures = routine.consecutive_failures,
+        failures,
+        status = %status,
         "Escalating routine failure streak"
     );
 
@@ -2582,6 +2584,7 @@ async fn send_failure_streak_notification(
     }
 }
 
+/// Send a notification based on the routine's notify config and run status.
 async fn send_notification(
     tx: &mpsc::Sender<OutgoingResponse>,
     notify: &NotifyConfig,
