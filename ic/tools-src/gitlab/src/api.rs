@@ -1201,7 +1201,7 @@ fn nonempty_optional(value: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Map, json};
+    use serde_json::{Map, Value, json};
 
     use super::{
         SEARCH_MAX_PER_PAGE, SEARCH_SNIPPET_MAX_CHARS, SearchHit, annotate_mr_changes, cap_chars,
@@ -1730,5 +1730,185 @@ mod tests {
         let summary: SearchHit = serde_json::from_value(confidential).unwrap();
         let rendered = serde_json::to_value(&summary).unwrap();
         assert_eq!(rendered["confidential"], true);
+    }
+
+    /// WI#1049: a small file reads back as intact plain text with its guard
+    /// `last_commit_id` and a continuation-free envelope — the small-file
+    /// control for the large-file regression.
+    #[test]
+    fn get_file_content_returns_an_intact_small_text_window() {
+        let body = b"fn main() { println!(\"hello\"); }\n".to_vec();
+        let (result, requests) = file_read(&body, body.len() as u64, 0).unwrap();
+        assert_eq!(result["encoding"], "text");
+        assert_eq!(result["content"].as_str().unwrap().as_bytes(), body);
+        assert_eq!(result["size"], body.len() as u64);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["next_start_byte"], Value::Null);
+        assert_eq!(result["end_byte"], body.len() as u64);
+        assert_eq!(result["last_commit_id"], "sha-file");
+        assert_eq!(result["file_path"], "src/lib.rs");
+        assert_eq!(result["file_name"], "lib.rs");
+        assert_eq!(requests.len(), 2, "HEAD then GET: {requests:?}");
+        assert_eq!(requests[0].0, "HEAD");
+        assert!(requests[0].1.contains("src%2Flib.rs/raw?ref=main"));
+        assert_eq!(requests[1].0, "GET");
+        assert!(requests[1].1 == requests[0].1);
+    }
+
+    /// WI#1049: a source file the size of the WI repro (~634 KB) used to trap
+    /// the guest. It must now return a bounded window with continuation, and
+    /// the continuation must advance exactly onto the next byte.
+    #[test]
+    fn get_file_content_bounds_the_wi_repro_large_file_and_paginates() {
+        let body: Vec<u8> = (0..633_913u32)
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        let (first, _) = file_read(&body, body.len() as u64, 0).unwrap();
+        assert_eq!(first["encoding"], "text");
+        assert_eq!(first["size"], 633_913);
+        assert_eq!(first["start_byte"], 0);
+        assert_eq!(first["end_byte"], 4096);
+        assert_eq!(first["content"].as_str().unwrap().len(), 4096);
+        assert_eq!(first["content"].as_str().unwrap(), std::str::from_utf8(&body[..4096]).unwrap());
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["next_start_byte"], 4096);
+        assert_eq!(first["last_commit_id"], "sha-file");
+        // A bounded response, not the base64 of 634 KB.
+        assert!(serde_json::to_string(&first).unwrap().len() < 6_000);
+
+        let (next, _) = file_read(&body, body.len() as u64, 4096).unwrap();
+        assert_eq!(next["start_byte"], 4096);
+        assert_eq!(next["end_byte"], 8192);
+        assert_eq!(next["content"].as_str().unwrap(), std::str::from_utf8(&body[4096..8192]).unwrap());
+        let last = body.len() as u64 - 10;
+        let (tail, _) = file_read(&body, body.len() as u64, last).unwrap();
+        assert_eq!(tail["end_byte"], body.len() as u64);
+        assert_eq!(tail["truncated"], false);
+        assert_eq!(tail["next_start_byte"], Value::Null);
+    }
+
+    /// WI#1049: above the file ceiling the read must stop at HEAD and never
+    /// ask for the body.
+    #[test]
+    fn get_file_content_rejects_an_oversized_file_without_fetching_it() {
+        let requests = crate::gitlab::recorder();
+        let client = harness_with(&requests, vec![head_response(9 * 1024 * 1024)]);
+        let error = super::get_file_content(&client, "g/p", "src/big.rs", "main", 0, 4096)
+            .expect_err("an oversized file must be refused");
+        assert!(error.contains("9437184"), "{error}");
+        assert!(error.contains("search_blobs"), "{error}");
+        let requests = requests.lock().expect("recorder lock").clone();
+        assert_eq!(requests.len(), 1, "no GET may follow: {requests:?}");
+        assert_eq!(requests[0].0, "HEAD");
+    }
+
+    /// A window at/past EOF is a controlled error, not an empty read.
+    #[test]
+    fn get_file_content_reports_a_window_past_the_end() {
+        let body = b"abc".to_vec();
+        let error = file_read(&body, 3, 3).expect_err("start==size must fail");
+        assert!(error.contains("start_byte 3"), "{error}");
+        assert!(error.contains("(3 bytes)"), "{error}");
+    }
+
+    /// Binary content stays lossless via base64, and the encoding says so.
+    #[test]
+    fn get_file_content_base64_encodes_a_non_utf8_window() {
+        let body: Vec<u8> = (0..=255).collect();
+        let (result, _) = file_read(&body, 256, 0).unwrap();
+        assert_eq!(result["encoding"], "base64");
+        assert_eq!(result["content"].as_str().unwrap().len(), 344);
+        // Round-trip the standard alphabet with padding.
+        assert_eq!(base64_decode(result["content"].as_str().unwrap()), body);
+    }
+
+    #[test]
+    fn base64_encode_pads_and_round_trips() {
+        for (raw, expected) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(super::base64_encode(raw), expected);
+        }
+    }
+
+    fn base64_decode(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc = 0u32;
+        let mut bits = 0u32;
+        for byte in text.bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                other => panic!("unexpected base64 char {other}"),
+            } as u32;
+            acc = (acc << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1 << bits) - 1;
+            }
+        }
+        out
+    }
+
+    fn head_response(size: u64) -> crate::gitlab::CannedResponse {
+        crate::gitlab::CannedResponse {
+            status: 200,
+            body: Vec::new(),
+            headers: vec![
+                ("x-gitlab-size".to_string(), size.to_string()),
+                ("x-gitlab-last-commit-id".to_string(), "sha-file".to_string()),
+            ],
+        }
+    }
+
+    fn raw_response(body: &[u8]) -> crate::gitlab::CannedResponse {
+        crate::gitlab::CannedResponse {
+            status: 200,
+            body: body.to_vec(),
+            headers: vec![
+                ("x-gitlab-size".to_string(), body.len().to_string()),
+                ("x-gitlab-last-commit-id".to_string(), "sha-file".to_string()),
+            ],
+        }
+    }
+
+    fn harness_with(
+        recorded: &crate::gitlab::RecordedRequests,
+        responses: Vec<crate::gitlab::CannedResponse>,
+    ) -> crate::gitlab::GitlabClient {
+        crate::gitlab::GitlabClient::recording_with_responses(recorded.clone(), responses)
+    }
+
+    fn file_read(
+        body: &[u8],
+        size: u64,
+        start_byte: u64,
+    ) -> Result<(Value, Vec<(String, String)>), String> {
+        let recorded = crate::gitlab::recorder();
+        let client = harness_with(
+            &recorded,
+            vec![head_response(size), raw_response(body)],
+        );
+        let result = super::get_file_content(
+            &client,
+            "g/p",
+            "src/lib.rs",
+            "main",
+            start_byte,
+            4096,
+        )?;
+        Ok((result, recorded.lock().expect("recorder lock").clone()))
     }
 }
