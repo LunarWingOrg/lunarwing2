@@ -113,7 +113,10 @@ pub(crate) const ACTION_PARAMS: &[(&str, &[&str])] = &[
     ("get_branch", &["project", "branch"]),
     ("create_branch", &["project", "branch", "ref"]),
     ("delete_branch", &["project", "branch"]),
-    ("get_file_content", &["project", "path", "ref", "start_byte", "max_bytes"]),
+    (
+        "get_file_content",
+        &["project", "path", "ref", "start_byte", "max_bytes"],
+    ),
     (
         "create_or_update_file",
         &[

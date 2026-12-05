@@ -106,9 +106,7 @@ impl GitlabClient {
             #[cfg(test)]
             recorded_requests: recorder(),
             #[cfg(test)]
-            canned: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::VecDeque::new(),
-            )),
+            canned: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         })
     }
 
@@ -121,9 +119,7 @@ impl GitlabClient {
             api_base: "https://gitlab-recording.invalid/api/v4".to_string(),
             recording: true,
             recorded_requests: recorded,
-            canned: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::VecDeque::new(),
-            )),
+            canned: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
@@ -319,20 +315,14 @@ impl GitlabClient {
                 .lock()
                 .expect("recorder lock")
                 .push((method.to_string(), endpoint.to_string()));
-            let next = self
-                .canned
-                .lock()
-                .expect("canned lock")
-                .pop_front();
+            let next = self.canned.lock().expect("canned lock").pop_front();
             return match next {
                 Some(response) => Ok((
                     response.status,
                     response.body,
                     canned_headers_json(&response.headers),
                 )),
-                None => {
-                    Err("recording client captured the request without sending".to_string())
-                }
+                None => Err("recording client captured the request without sending".to_string()),
             };
         }
         if !endpoint.starts_with('/') || endpoint.starts_with("//") {

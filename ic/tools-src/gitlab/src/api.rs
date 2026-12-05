@@ -630,10 +630,12 @@ pub fn get_file_content(
     let size = metadata.size.max(raw.size);
     let start = start_byte.min(size);
     let end = start.saturating_add(max_bytes).min(size);
-    let window = raw
-        .body
-        .get(start as usize..end as usize)
-        .ok_or_else(|| format!("GitLab returned {} bytes for a {size} byte file", raw.body.len()))?;
+    let window = raw.body.get(start as usize..end as usize).ok_or_else(|| {
+        format!(
+            "GitLab returned {} bytes for a {size} byte file",
+            raw.body.len()
+        )
+    })?;
     let (content, encoding) = match std::str::from_utf8(window) {
         Ok(text) => (text.to_string(), "text"),
         Err(_) => (base64_encode(window), "base64"),
@@ -666,8 +668,7 @@ fn not_found_hint(error: String, path: &str) -> String {
 
 /// Standard base64 (with padding), matching GitLab's own file `encoding`.
 fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [
@@ -1760,16 +1761,17 @@ mod tests {
     /// the continuation must advance exactly onto the next byte.
     #[test]
     fn get_file_content_bounds_the_wi_repro_large_file_and_paginates() {
-        let body: Vec<u8> = (0..633_913u32)
-            .map(|i| b'a' + (i % 26) as u8)
-            .collect();
+        let body: Vec<u8> = (0..633_913u32).map(|i| b'a' + (i % 26) as u8).collect();
         let (first, _) = file_read(&body, body.len() as u64, 0).unwrap();
         assert_eq!(first["encoding"], "text");
         assert_eq!(first["size"], 633_913);
         assert_eq!(first["start_byte"], 0);
         assert_eq!(first["end_byte"], 4096);
         assert_eq!(first["content"].as_str().unwrap().len(), 4096);
-        assert_eq!(first["content"].as_str().unwrap(), std::str::from_utf8(&body[..4096]).unwrap());
+        assert_eq!(
+            first["content"].as_str().unwrap(),
+            std::str::from_utf8(&body[..4096]).unwrap()
+        );
         assert_eq!(first["truncated"], true);
         assert_eq!(first["next_start_byte"], 4096);
         assert_eq!(first["last_commit_id"], "sha-file");
@@ -1779,7 +1781,10 @@ mod tests {
         let (next, _) = file_read(&body, body.len() as u64, 4096).unwrap();
         assert_eq!(next["start_byte"], 4096);
         assert_eq!(next["end_byte"], 8192);
-        assert_eq!(next["content"].as_str().unwrap(), std::str::from_utf8(&body[4096..8192]).unwrap());
+        assert_eq!(
+            next["content"].as_str().unwrap(),
+            std::str::from_utf8(&body[4096..8192]).unwrap()
+        );
         let last = body.len() as u64 - 10;
         let (tail, _) = file_read(&body, body.len() as u64, last).unwrap();
         assert_eq!(tail["end_byte"], body.len() as u64);
@@ -1868,7 +1873,10 @@ mod tests {
             body: Vec::new(),
             headers: vec![
                 ("x-gitlab-size".to_string(), size.to_string()),
-                ("x-gitlab-last-commit-id".to_string(), "sha-file".to_string()),
+                (
+                    "x-gitlab-last-commit-id".to_string(),
+                    "sha-file".to_string(),
+                ),
             ],
         }
     }
@@ -1879,7 +1887,10 @@ mod tests {
             body: body.to_vec(),
             headers: vec![
                 ("x-gitlab-size".to_string(), body.len().to_string()),
-                ("x-gitlab-last-commit-id".to_string(), "sha-file".to_string()),
+                (
+                    "x-gitlab-last-commit-id".to_string(),
+                    "sha-file".to_string(),
+                ),
             ],
         }
     }
@@ -1897,18 +1908,9 @@ mod tests {
         start_byte: u64,
     ) -> Result<(Value, Vec<(String, String)>), String> {
         let recorded = crate::gitlab::recorder();
-        let client = harness_with(
-            &recorded,
-            vec![head_response(size), raw_response(body)],
-        );
-        let result = super::get_file_content(
-            &client,
-            "g/p",
-            "src/lib.rs",
-            "main",
-            start_byte,
-            4096,
-        )?;
+        let client = harness_with(&recorded, vec![head_response(size), raw_response(body)]);
+        let result =
+            super::get_file_content(&client, "g/p", "src/lib.rs", "main", start_byte, 4096)?;
         Ok((result, recorded.lock().expect("recorder lock").clone()))
     }
 }
