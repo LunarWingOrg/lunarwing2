@@ -157,6 +157,30 @@ fn gateway_message(thread_id: Uuid, content: &str) -> IncomingMessage {
     gateway_message_for_user("test-user", thread_id, content)
 }
 
+/// Bound for an event-driven barrier wait: the barrier itself wakes the test, so
+/// only a genuinely stuck dispatcher/watcher spends this. A loaded runner stalls
+/// a little between events but never has to fit the whole turn in this window.
+const BARRIER_BOUND: Duration = Duration::from_secs(10);
+
+/// Poll `check` until it holds, with `bound` serving as a stuck-system guard.
+///
+/// Only barriers that expose no notification use this; interval polling adds no
+/// per-test workload deadline, just a stall bound.
+async fn wait_until<F, Fut>(bound: Duration, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + bound;
+    while !check().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "event barrier not reached within {bound:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn gateway_interrupt_is_dispatched_while_llm_acquisition_is_pending() {
     let _env_lock = ENGINE_V2_ENV_LOCK.lock().await;
@@ -476,16 +500,25 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
     let responses = rig.wait_for_responses(2, Duration::from_secs(2)).await;
     assert_eq!(responses[1].content, "Interrupted.");
 
-    // The sentinel is the last deferred message. Its provider call is a FIFO barrier:
-    // every earlier clear has responded, however long the loaded runner needed to drain.
-    // The CI job timeout guards a genuinely stuck dispatcher instead of a per-test deadline.
-    provider.later_started.notified().await;
-    let responses = rig.wait_for_responses(258, Duration::from_secs(2)).await;
+    // The sentinel is the last deferred message, and is delivered before its
+    // provider call runs. Waiting for its reply is a FIFO barrier: every
+    // earlier clear has responded, however long the loaded runner needed to
+    // drain. No fixed sleep or drain deadline; the bound only covers a stuck
+    // dispatcher.
+    let delivered = rig
+        .wait_for_delivery(BARRIER_BOUND, |responses, _| responses.len() >= 258)
+        .await;
+    assert!(
+        delivered,
+        "the sentinel and every deferred clear should have responded"
+    );
+    let responses = rig.captured_responses();
     assert_eq!(responses.len(), 258);
     assert!(
         responses[2..257]
             .iter()
-            .all(|response| response.content == "Conversation cleared.")
+            .all(|response| response.content == "Conversation cleared."),
+        "every deferred /clear before the sentinel must have responded"
     );
     assert_eq!(responses[257].content, "response-1");
 
@@ -508,8 +541,9 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
         .with_llm(llm)
         .build()
         .await;
+    let first_thread_id = Uuid::new_v4();
 
-    rig.send_incoming(gateway_message(Uuid::new_v4(), "first"))
+    rig.send_incoming(gateway_message(first_thread_id, "first"))
         .await;
     tokio::time::timeout(Duration::from_secs(2), provider.first_started.notified())
         .await
@@ -530,8 +564,23 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
 
     provider.release_first.notify_one();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(rig.captured_responses().len(), 2);
+
+    // The detached original handler completes when the thread's run ends; only
+    // then can the suppressed first reply reach the channel. Wait for the run to
+    // stop instead of sleeping a fixed second, then give the suppressor one
+    // scheduler turn so a leaked reply would be visible. The run-ending event is
+    // the barrier; the extra wake is not a deadline for the turn.
+    wait_until(BARRIER_BOUND, || async {
+        !lunarwing::bridge::has_active_engine_thread(&gateway_message(first_thread_id, "probe"))
+            .await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.captured_responses().len(),
+        2,
+        "the released original handler must stay suppressed, not deliver a third reply"
+    );
 
     rig.shutdown_and_wait().await;
     env.cleanup().await;
