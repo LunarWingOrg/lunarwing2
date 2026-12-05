@@ -43,6 +43,11 @@ class FixtureTransport(smoke.Transport):
     def read_text(self, path: str) -> str | None:
         if path in self.unreadable:
             raise OSError("permission denied")
+        if path in self.dirs:
+            # Path.read_text on a directory raises IsADirectoryError, which the
+            # local transport only lets through (it guards FileNotFoundError and
+            # NotADirectoryError alone). Mirror that here.
+            raise IsADirectoryError(21, "Is a directory", path)
         return self.files.get(path)
 
     def exists(self, path: str) -> bool:
@@ -409,6 +414,33 @@ class BaseUrlTests(unittest.TestCase):
         transport = FixtureTransport(files={self.RECORD: "http://good.test/\n"})
         self.assertFalse(smoke.check_base_url_pinned(transport, self._env()).ok)
 
+    def test_planted_record_fails_instead_of_hanging(self) -> None:
+        # WI#1047: a FIFO/dir at the record path used to block `cat` (container
+        # profile) or raise IsADirectoryError. It must score FAIL, not crash.
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/")},
+            dirs={self.RECORD},
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("unreadable", result.detail)
+
+    def test_invalid_utf8_config_fails_instead_of_raising(self) -> None:
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n"}
+        )
+
+        def bad_read(path: str) -> str | None:
+            if path == self.CONFIG:
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+            return transport.files.get(path)
+
+        transport.read_text = bad_read  # type: ignore[method-assign]
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("UTF-8", result.detail)
+
 
 class RemoteRefusedTests(unittest.TestCase):
     def test_refusal_passes_and_is_sandboxed(self) -> None:
@@ -486,6 +518,28 @@ class RunChecksTests(unittest.TestCase):
             "remote_refused",
         })
         self.assertTrue(smoke.check_base_url_pinned.__name__)
+
+    def test_a_raising_check_becomes_a_fail_beside_the_others(self) -> None:
+        # WI#1047: one raise used to abort run_checks with a traceback, so a
+        # corrupt agent-writable file reported as a crash, not a FAIL.
+        transport = FixtureTransport(
+            files={
+                "/app/config/opencode2.json": '{"share": "disabled", "providers": {"tz": {"settings": {"baseURL": "http://gateway.test/v1/"}}}}',
+                "/root/.config/opencode/service.json": '{"disabled": true}',
+                "/workspace/.opencode/expected-base-url": "http://gateway.test/v1/\n",
+            },
+            runner=_refusal,
+        )
+        with mock.patch.object(smoke, "check_share_disabled",
+                               side_effect=RuntimeError("boom")):
+            results = smoke.run_checks(
+                transport, 8443, "/app/config/opencode2.json",
+                "/usr/local/bin/opencode", _env(),
+            )
+        self.assertEqual(len(results), 6)
+        failed = {result.name: result for result in results if not result.ok}
+        self.assertEqual(set(failed), {"share_disabled"})
+        self.assertIn("boom", failed["share_disabled"].detail)
 
 
 class CliWiringTests(unittest.TestCase):
