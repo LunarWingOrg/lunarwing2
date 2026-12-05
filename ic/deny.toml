@@ -268,15 +268,18 @@ multiple-versions = "allow"
 wildcards = "allow"
 deny = [
     # WI#936 (2026-11-29): the runtime moved to the 48 LTS line at 48.0.10.
-    # 48.0.10 is inside every patched range for that line:
-    # RUSTSEC-2026-0424 (>=48.0.8), RUSTSEC-2026-0567 and -0573 (>=48.0.9),
-    # and RUSTSEC-2026-0587 (>=48.0.10). Ban downgrades within the supported
-    # 48.x line, not the patched release; no advisory ignore is added.
-    { name = "wasmtime", version = ">=48.0.0, <48.0.10" },
+    # That release cleared RUSTSEC-2026-0424 (>=48.0.8), RUSTSEC-2026-0567
+    # and -0573 (>=48.0.9), and RUSTSEC-2026-0587 (>=48.0.10).
+    # WI#1048 (2026-12-05): 48.0.11 is the in-line fix for the fourteen
+    # RUSTSEC-2026-0633..-0648 advisories, so the floor moves with it. Ban
+    # downgrades within the supported 48.x line, not the patched release; no
+    # advisory ignore is added.
+    { name = "wasmtime", version = ">=48.0.0, <48.0.11" },
     # RUSTSEC-2026-0587 (WASI filesystem sandbox escape on Windows through a
-    # drive-prefixed path component) is fixed in wasmtime-wasi 48.0.10. Same
-    # shape as the entry above: ban downgrades within the 48.x line.
-    { name = "wasmtime-wasi", version = ">=48.0.0, <48.0.10" },
+    # drive-prefixed path component) was fixed in wasmtime-wasi 48.0.10; the
+    # -0633..-0648 batch moves it to 48.0.11 with the parent. Same shape as
+    # the entry above: ban downgrades within the 48.x line.
+    { name = "wasmtime-wasi", version = ">=48.0.0, <48.0.11" },
     # Version floors protecting the patched copies of advisory-pinned crates
     # against silent downgrade (MR !1371 review A3): the advisory ignores
     # above are keyed by ID, which would not fire if a future lockfile
