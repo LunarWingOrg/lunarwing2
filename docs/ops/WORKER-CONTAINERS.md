@@ -712,7 +712,12 @@ Three parts, all naive-use guards of the same class:
   record write; `runtime_smoke_entrypoint.sh` requires `/config` to answer
   200 with `expected` equal to `OPENCODE2_BASE_URL`; `runtime_smoke.py`
   carries the same comparison as the `base_url` check for `--profile
-  container`/`remote`.
+  container`/`remote`. That check resolves the lane config from
+  `OPENCODE_CONFIG`, else `$WORKSPACE_ROOT/.opencode/opencode2.json` — the
+  entrypoint's own default — so the build-time started-entrypoint smoke,
+  whose process env carries `WORKSPACE_ROOT` but not the entrypoint's
+  `OPENCODE_CONFIG` export, reads the same materialized file the server does
+  (WI#1042).
 
 The record lives in the same agent-writable directory, so an agent that
 rewrites it in lockstep still passes — the check catches accidental and
