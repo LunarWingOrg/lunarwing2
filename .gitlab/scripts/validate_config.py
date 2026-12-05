@@ -37,6 +37,8 @@ KIMI_DOCKERFILE = ROOT / "kimicode4lunarwing" / "Dockerfile"
 KIMI_CLI_LOCK = ROOT / "kimicode4lunarwing" / "kimi-cli" / "package-lock.json"
 PEBBLE_DOCKERFILE = ROOT / "pebble4lunarwing" / "Dockerfile"
 LUNARDEPTH_DOCKERFILE = ROOT / "lunardepth4lunarwing" / "Dockerfile"
+SANDBOX_DOCKERFILE = ROOT / "ic" / "docker" / "sandbox.Dockerfile"
+SANDBOX_SNAPSHOT_OVERRIDE = "LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT"
 WORKER_BUILD_SCRIPT = ROOT / ".gitlab" / "scripts" / "build-worker-image.sh"
 DELIVERABLES = ROOT / ".gitlab" / "deliverables.json"
 TRIVY_IGNORE = ROOT / ".gitlab" / "trivy-ignore"
@@ -3839,16 +3841,67 @@ def cross_check_image_digest(
         )
 
 
+def release_snapshot_floor() -> str | None:
+    """Newest DEBIAN_SNAPSHOT any release tag shipped, or None without git.
+
+    A hardcoded floor alone let a complete snapshot revert pass silently
+    (WI#1062 study note): every pin could walk back to the floor and CI
+    stayed green. Comparing against what the tree actually released makes a
+    refresh monotonic. Tags from before the variable existed are skipped;
+    the CVE floor still applies beneath this one.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "tag", "--list", "v*"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if result.returncode != 0:
+        return None
+    shipped = []
+    for tag in (line.strip() for line in result.stdout.splitlines()):
+        if not re.fullmatch(RELEASE_TAG_PREDICATE, tag):
+            continue
+        defaults = subprocess.run(
+            ["git", "show", f"{tag}:{DEFAULTS.relative_to(ROOT).as_posix()}"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        if defaults.returncode != 0:
+            continue
+        match = re.search(
+            r"(?m)^\s*CI_DEBIAN_SNAPSHOT:\s*[\"']?(\d{8}T\d{6}Z)[\"']?\s*$",
+            defaults.stdout,
+        )
+        if match:
+            shipped.append(match.group(1))
+    return max(shipped) if shipped else None
+
+
 def validate_worker_snapshots(variables: dict[str, str], errors: list[str]) -> None:
+    """Every image that runs agent-authored commands must share one snapshot.
+
+    The sandbox image runs tenant `shell` commands too, so it is gated with
+    the workers (WI#1062); whichever pin drifts alone breaks the match.
+    """
     snapshot = variables.get("CI_DEBIAN_SNAPSHOT", "")
     if not re.fullmatch(r"\d{8}T\d{6}Z", snapshot):
         errors.append("CI_DEBIAN_SNAPSHOT must be a snapshot timestamp")
         return
-    minimum_snapshot = "20261105T082236Z"
+    minimum_snapshot = max(
+        "20261105T082236Z", release_snapshot_floor() or ""
+    )
     if snapshot < minimum_snapshot:
         errors.append("CI_DEBIAN_SNAPSHOT predates the CVE-2026-109518 APT fixes")
+    override = variables.get(SANDBOX_SNAPSHOT_OVERRIDE, "")
+    if override and override != snapshot:
+        errors.append(
+            f"{SANDBOX_SNAPSHOT_OVERRIDE} must match CI_DEBIAN_SNAPSHOT; "
+            "an override would detach the sandbox image from the pinned set"
+        )
     for dockerfile in (
-        KIMI_DOCKERFILE, PEBBLE_DOCKERFILE, OPENCODE_DOCKERFILE, OPENCODE2_DOCKERFILE, LUNARDEPTH_DOCKERFILE,
+        KIMI_DOCKERFILE, PEBBLE_DOCKERFILE, OPENCODE_DOCKERFILE, OPENCODE2_DOCKERFILE,
+        LUNARDEPTH_DOCKERFILE, SANDBOX_DOCKERFILE,
     ):
         if not dockerfile.is_file():
             errors.append(f"{dockerfile} missing; cannot cross-check CI_DEBIAN_SNAPSHOT")
