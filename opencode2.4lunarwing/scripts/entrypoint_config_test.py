@@ -311,7 +311,10 @@ class EntrypointConfigTests(unittest.TestCase):
         end = launcher.index('export WS_STATE_FILE=')
         snippet = launcher[start:end]
         record = self.workspace / ".opencode/expected-base-url"
-        (self.workspace / ".opencode").mkdir(parents=True)
+        record.parent.mkdir()
+        # The dropped user needs write access to replace entries in this directory.
+        if os.geteuid() == 0:
+            os.chown(record.parent, 10003, 10003)
         agent_dir = self.workspace / "agent-dir"
         agent_dir.mkdir()
 
@@ -336,6 +339,7 @@ class EntrypointConfigTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(record.is_symlink())
+                self.assertTrue(record.is_file())
                 self.assertEqual(record.read_text(), ENDPOINT + "\n")
 
     def test_placeholder_alias_must_resolve_to_the_baked_config(self) -> None:        # WI#529 consumer (a): the no-override path links the workspace config
