@@ -948,7 +948,11 @@ impl TestRigBuilder {
             transcription: None,
             document_extraction: None,
             vision_enrichment,
-            sandbox_readiness: lunarwing::agent::SandboxReadiness::Available, // tests don't use real Docker
+            // Tests don't use real Docker: pin the verdict so dispatch never
+            // probes the host.
+            sandbox_readiness: std::sync::Arc::new(lunarwing::agent::SandboxReadinessProbe::fixed(
+                lunarwing::agent::SandboxReadiness::Available,
+            )),
             builder: None,
             llm_backend: "lunarwing_cloud".to_string(),
             coordination_gate: None,
