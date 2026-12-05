@@ -3631,6 +3631,59 @@ impl MissionManager {
         Ok(delivered)
     }
 
+    /// Stamp a post-publication delivery failure as an owed outcome notice
+    /// (WI#1060): the in-process notification bus delivered fine, but every
+    /// notify channel rejected the broadcast, so the mission row carries the
+    /// same boot-sweep stamp the shutdown window uses (WI#339 AE-5). Returns
+    /// true when the notice is persisted; a reload or save failure leaves it
+    /// unstamped (and logged) rather than lost silently.
+    pub async fn record_undelivered_outcome_notification(
+        &self,
+        notification: &MissionNotification,
+    ) -> bool {
+        let Some(response) = notification.response.as_deref() else {
+            return false;
+        };
+        let lock = mission_lock(&self.fire_locks, notification.mission_id).await;
+        let _guard = lock.lock().await;
+        let mut mission = match self.store.load_mission(notification.mission_id).await {
+            Ok(Some(mission)) => mission,
+            Ok(None) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    "mission row missing; cannot stamp the owed outcome notice"
+                );
+                return false;
+            }
+            Err(error) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    %error,
+                    "failed to reload mission; owed outcome notice not stamped"
+                );
+                return false;
+            }
+        };
+        stamp_outcome_notification(
+            &mut mission,
+            notification.thread_id,
+            response,
+            notification.is_error,
+        );
+        mission.updated_at = Utc::now();
+        match self.store.save_mission(&mission).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    %error,
+                    "failed to stamp owed outcome notice after channel delivery failure"
+                );
+                false
+            }
+        }
+    }
+
     /// Post-restart bookkeeping (WI#301): for every mission thread the
     /// boot-time sweep failed as in-flight at kill time, record the lost
     /// fire in the mission's approach history and notify the mission's
@@ -4681,6 +4734,26 @@ async fn record_pending_outcome_notification(
     let Some(response) = effects.notify_response.as_deref() else {
         return;
     };
+    stamp_outcome_notification(mission, thread_id, response, effects.is_error);
+    mission.updated_at = Utc::now();
+    if let Err(e) = store.save_mission(mission).await {
+        warn!(
+            mission_id = %mission.id,
+            %thread_id,
+            "failed to stamp pending outcome notification: {e}"
+        );
+    }
+}
+
+/// Insert one owed outcome notice into the mission's
+/// `pending_outcome_notification` map, keyed by thread id. Malformed maps are
+/// replaced (they could never be delivered) rather than merged.
+fn stamp_outcome_notification(
+    mission: &mut Mission,
+    thread_id: ThreadId,
+    response: &str,
+    is_error: bool,
+) {
     if !mission.metadata.is_object() {
         mission.metadata = serde_json::json!({});
     }
@@ -4691,7 +4764,6 @@ async fn record_pending_outcome_notification(
         .entry(PENDING_OUTCOME_NOTIFICATION_KEY.to_string())
         .or_insert_with(|| serde_json::json!({}));
     if !notices.is_object() {
-        // A malformed value could never be delivered; replace it.
         *notices = serde_json::json!({});
     }
     if let Some(map) = notices.as_object_mut() {
@@ -4699,17 +4771,9 @@ async fn record_pending_outcome_notification(
             thread_id.0.to_string(),
             serde_json::json!({
                 "response": response,
-                "is_error": effects.is_error,
+                "is_error": is_error,
                 "recorded_at": Utc::now().to_rfc3339(),
             }),
-        );
-    }
-    mission.updated_at = Utc::now();
-    if let Err(e) = store.save_mission(mission).await {
-        warn!(
-            mission_id = %mission.id,
-            %thread_id,
-            "failed to stamp pending outcome notification: {e}"
         );
     }
 }
@@ -14073,6 +14137,76 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
             "the acknowledged notice does not repeat"
         );
         assert!(rx.try_recv().is_err());
+        mgr.shutdown().await;
+    }
+
+    /// WI#1060: the bridge stamps a post-publication delivery failure with the
+    /// same notice shape the shutdown window uses, keyed by thread id — a
+    /// repeat for the same thread refreshes the entry instead of duplicating
+    /// it, and the boot sweep then delivers it.
+    #[tokio::test]
+    async fn undelivered_outcome_notice_is_stamped_and_refreshed_per_thread() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let mission = Mission::new(
+            ProjectId::new(),
+            "test-user",
+            "undelivered",
+            "goal",
+            MissionCadence::Manual,
+        );
+        store.save_mission(&mission).await.unwrap();
+        let thread_id = ThreadId::new();
+        let mut notification = MissionNotification {
+            mission_id: mission.id,
+            mission_name: mission.name.clone(),
+            thread_id,
+            user_id: mission.user_id.clone(),
+            notify_channels: vec!["xmpp".into()],
+            response: Some("first attempt".into()),
+            is_error: true,
+        };
+
+        assert!(
+            mgr.record_undelivered_outcome_notification(&notification)
+                .await
+        );
+        notification.response = Some("second attempt".into());
+        assert!(
+            mgr.record_undelivered_outcome_notification(&notification)
+                .await
+        );
+
+        let saved = store.load_mission(mission.id).await.unwrap().unwrap();
+        let stamps = saved
+            .metadata
+            .get(PENDING_OUTCOME_NOTIFICATION_KEY)
+            .and_then(|stamps| stamps.as_object())
+            .expect("the owed notice is stamped");
+        assert_eq!(stamps.len(), 1, "one thread keeps one notice entry");
+        let entry = stamps.get(&thread_id.0.to_string()).expect("the entry");
+        assert_eq!(
+            entry.get("response").and_then(|v| v.as_str()),
+            Some("second attempt")
+        );
+        assert_eq!(entry.get("is_error").and_then(|v| v.as_bool()), Some(true));
+
+        let mut rx = mgr.subscribe_notifications();
+        assert_eq!(
+            mgr.deliver_pending_outcome_notifications().await.unwrap(),
+            vec![mission.id],
+            "the boot sweep retries the stamped notice"
+        );
+        let delivered = rx.try_recv().expect("the owed notice is delivered");
+        assert_eq!(delivered.response.as_deref(), Some("second attempt"));
+        let cleared = store.load_mission(mission.id).await.unwrap().unwrap();
+        assert!(
+            cleared
+                .metadata
+                .get(PENDING_OUTCOME_NOTIFICATION_KEY)
+                .is_none(),
+            "delivery acknowledges the stamp"
+        );
         mgr.shutdown().await;
     }
 
