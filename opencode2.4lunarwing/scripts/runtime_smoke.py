@@ -425,6 +425,19 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
             except OSError:
                 return False
 
+        def list_dir(self, path: str) -> list[str] | None:
+            # WI#1046: upstream discovers project documents from the session
+            # directory, and a session workdir is a workspace child. Without a
+            # listing such a document is invisible; a transport that cannot
+            # list falls back to path ancestors.
+            try:
+                rc, out = transport.run(["ls", "-1", "--", path], {})
+            except OSError:
+                return None
+            if rc != 0:
+                return None
+            return [line for line in out.splitlines() if line]
+
     report = config_integrity.resolve(env, _TransportReader())
     if report.get("error"):
         return CheckResult("base_url", False, f"config unreadable: {report['error']}")
