@@ -9,6 +9,7 @@ import cu_support  # noqa: F401  (sets sys.path)
 from cu_support import Clock, FakeBackend, FakeSelector
 
 from lunarwing_computer import server as server_module
+from lunarwing_computer.backends import Output
 from lunarwing_computer.control import DesktopError
 from lunarwing_computer.server import MAX_RESPONSE_LINE, Server
 from lunarwing_computer.tools import IMAGE_BASE64_BUDGET, Desktop, Options
@@ -380,6 +381,22 @@ class ExpiredFrameTests(unittest.TestCase):
         self.assertFalse(result["isError"], result)
         self.assertEqual(self.backend.events, [("type", "a")])
         self.assertIn("instead of", result["content"][0]["text"])
+
+    def test_only_a_frame_valid_at_issue_can_refresh(self):
+        self.backend._outputs.append(Output("HDMI-A-1", 1600, 0, 1600, 1200, 1.0, 1600, 1200))
+        dp = self.screenshot()["frame_id"]
+        hdmi_frame = payload(call(self.server, "desktop_screenshot", {"output": "HDMI-A-1"}))["frame_id"]
+        self.clock.now += 75
+        self.assertFalse(call(self.server, "desktop_click", {"frame_id": dp, "x": 5, "y": 5})["isError"])
+        # The first input retired every other live frame; an expired id that is
+        # already spent stays refused, it cannot be used to smuggle input in.
+        again = call(self.server, "desktop_click", {"frame_id": dp, "x": 5, "y": 5})
+        self.assertTrue(again["isError"])
+        self.assertIn("expired after 60 seconds", again["content"][0]["text"])
+        hdmi_result = call(self.server, "desktop_click", {"frame_id": hdmi_frame, "x": 5, "y": 5})
+        self.assertTrue(hdmi_result["isError"])
+        self.assertIn("input action was sent after it was taken", hdmi_result["content"][0]["text"])
+        self.assertEqual([e[0] for e in self.backend.events], ["move", "button", "button"])
 
     def test_changed_pixel_grid_is_refused_without_input(self):
         frame = self.screenshot()["frame_id"]
