@@ -209,27 +209,32 @@ impl DefaultSelfRepair {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for tool in tools {
                 let exhausted = tool.repair_attempts >= self.max_repair_attempts;
-                let mut already_alerted = alerts.contains(&tool.name);
-                // A suppressed short-circuit tool always has the attempt it
-                // charged recorded, so a still-alerted tool back at zero was
-                // re-armed by a successful execution: new incident (WI#1063).
-                if already_alerted && !exhausted && tool.repair_attempts == 0 {
-                    alerts.remove(&tool.name);
-                    rearmed.insert(tool.name.clone());
-                    already_alerted = false;
+                if alerts.contains(&tool.name) {
+                    // A suppressed short-circuit tool always has the attempt
+                    // it charged recorded, so a still-alerted tool back at
+                    // zero was re-armed by a successful execution: new
+                    // incident (WI#1063). Treat it exactly like a fresh tool
+                    // — no suppression entry, so a later cap crossing
+                    // announces afresh.
+                    if !exhausted && tool.repair_attempts == 0 {
+                        alerts.remove(&tool.name);
+                        rearmed.insert(tool.name.clone());
+                        repairable.push(tool);
+                        continue;
+                    }
+                    // Same incident as the earlier alert: stay suppressed.
+                    terminal.push(tool);
+                    continue;
                 }
-                if !exhausted && !already_alerted {
+                if !exhausted {
                     repairable.push(tool);
                     continue;
                 }
                 alerts.insert(tool.name.clone());
                 // Only a counter-terminal tool that never alerted this boot
                 // still needs one dispatch: the caller warns and notifies the
-                // owner on `ManualRequired`. A tool suppressed by an earlier
-                // short-circuit already produced that alert.
-                if exhausted && !already_alerted {
-                    announce.push(tool.clone());
-                }
+                // owner on `ManualRequired`.
+                announce.push(tool.clone());
                 terminal.push(tool);
             }
             // Forget tools that stopped being broken: the re-armed tool is a
@@ -1785,7 +1790,7 @@ mod tests {
             "negative control: the DB row really was re-armed"
         );
 
-        // Incident 2 must reach the repair loop again, and announce afresh.
+        // Incident 2 must reach the repair loop again.
         let second = repair.detect_broken_tools().await;
         assert_eq!(second.len(), 1, "a re-armed broken tool must be repairable");
         assert_eq!(second[0].name, "relapsing-tool");
@@ -1793,11 +1798,18 @@ mod tests {
             second[0].repair_attempts, 0,
             "the second incident starts with a fresh attempt counter"
         );
-        assert_eq!(
-            logs_contain("Tool repair is terminal; manual intervention required"),
-            false,
-            "a re-armed tool below the cap is not terminal"
-        );
+        logs_assert(|lines| {
+            let warnings = lines
+                .iter()
+                .filter(|line| line.contains("Tool repair is terminal"))
+                .count();
+            if warnings != 1 {
+                return Err(format!(
+                    "only the first incident should have warned, got {warnings}:\n{lines:#?}"
+                ));
+            }
+            Ok(())
+        });
     }
 
     /// WI#1063 CONTROL row: a plain break → recover → break with sweeps in
