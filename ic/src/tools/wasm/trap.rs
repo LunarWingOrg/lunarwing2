@@ -148,7 +148,10 @@ mod tests {
         let error = wasmtime::Error::from(wasmtime::Trap::AllocationTooLarge)
             .context("error while executing at wasm backtrace:");
         let described = describe_trap(&error, 10 * 1024 * 1024, None);
-        assert!(described.contains("allocation size too large"), "{described}");
+        assert!(
+            described.contains("allocation size too large"),
+            "{described}"
+        );
         assert!(described.contains("memory limit"), "{described}");
         assert!(described.contains("10485760"), "{described}");
         assert!(!described.contains("wasm backtrace"), "{described}");
