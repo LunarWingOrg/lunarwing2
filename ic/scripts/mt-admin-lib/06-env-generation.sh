@@ -1280,6 +1280,8 @@ write_tenant_lunarwing_env() {
   secrets_key="$(_env_existing "$env_snapshot" SECRETS_MASTER_KEY)";     secrets_key="${secrets_key:-$(generate_token)}"
   webhook_secret="$(_env_existing "$env_snapshot" HTTP_WEBHOOK_SECRET)"; webhook_secret="${webhook_secret:-$(generate_token)}"
   ssh_api_token="$(_env_existing "$env_snapshot" SSH_API_TOKEN)";       ssh_api_token="${ssh_api_token:-$(generate_token)}"
+  local ssh_kex_policy
+  ssh_kex_policy="$(_env_existing "$env_snapshot" LUNARWING_SSH_KEX_POLICY)"
   coord_enabled="$(_env_existing "$env_snapshot" COORD_ENABLED)"; coord_enabled="${coord_enabled:-false}"
   coord_agent_id="$(_env_existing "$env_snapshot" COORD_AGENT_ID)"; coord_agent_id="${coord_agent_id:-$name}"
   coord_agent_aliases="$(_env_existing "$env_snapshot" COORD_AGENT_ALIASES)"
@@ -1702,6 +1704,9 @@ HTTP_WEBHOOK_SECRET=$webhook_secret
 
 # SSH API (host/key management on the webhook server; bearer-protected)
 SSH_API_TOKEN=$ssh_api_token
+
+# SSH key exchange policy for the daemon's ssh and ssh_git tools
+LUNARWING_SSH_KEX_POLICY=${ssh_kex_policy:-hybrid-first}
 
 # Orchestrator (sandbox container callback)
 ORCHESTRATOR_PORT=$orchestrator_port
