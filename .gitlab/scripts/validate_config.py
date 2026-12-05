@@ -39,6 +39,9 @@ PEBBLE_DOCKERFILE = ROOT / "pebble4lunarwing" / "Dockerfile"
 LUNARDEPTH_DOCKERFILE = ROOT / "lunardepth4lunarwing" / "Dockerfile"
 SANDBOX_DOCKERFILE = ROOT / "ic" / "docker" / "sandbox.Dockerfile"
 SANDBOX_SNAPSHOT_OVERRIDE = "LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT"
+# Newest snapshot a shipped release carries. Bump it in the same commit
+# as a refresh; release_snapshot_floor() keeps it from going stale.
+SNAPSHOT_CVE_FLOOR = "20261205T023315Z"
 WORKER_BUILD_SCRIPT = ROOT / ".gitlab" / "scripts" / "build-worker-image.sh"
 DELIVERABLES = ROOT / ".gitlab" / "deliverables.json"
 TRIVY_IGNORE = ROOT / ".gitlab" / "trivy-ignore"
@@ -3888,9 +3891,7 @@ def validate_worker_snapshots(variables: dict[str, str], errors: list[str]) -> N
     if not re.fullmatch(r"\d{8}T\d{6}Z", snapshot):
         errors.append("CI_DEBIAN_SNAPSHOT must be a snapshot timestamp")
         return
-    minimum_snapshot = max(
-        "20261105T082236Z", release_snapshot_floor() or ""
-    )
+    minimum_snapshot = max(SNAPSHOT_CVE_FLOOR, release_snapshot_floor() or SNAPSHOT_CVE_FLOOR)
     if snapshot < minimum_snapshot:
         errors.append("CI_DEBIAN_SNAPSHOT predates the CVE-2026-109518 APT fixes")
     override = variables.get(SANDBOX_SNAPSHOT_OVERRIDE, "")

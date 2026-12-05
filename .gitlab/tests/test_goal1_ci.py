@@ -34,15 +34,31 @@ class WorkerSnapshotSecurityTests(unittest.TestCase):
             for name in (
                 "KIMI_DOCKERFILE", "PEBBLE_DOCKERFILE",
                 "OPENCODE_DOCKERFILE", "OPENCODE2_DOCKERFILE", "LUNARDEPTH_DOCKERFILE",
+                "SANDBOX_DOCKERFILE",
             )
         }
         for path in self.dockerfiles.values():
             path.write_text(f"ARG DEBIAN_SNAPSHOT={self.SNAPSHOT}\n", encoding="utf-8")
 
-    def errors(self, snapshot=SNAPSHOT):
+    # Floor well below every fixture timestamp so only the case under test
+    # can produce an error.
+    FLOOR = "20260101T000000Z"
+
+    def errors(self, snapshot=SNAPSHOT, floor=FLOOR, **variables):
         errors = []
         with mock.patch.multiple(config, **self.dockerfiles):
-            config.validate_worker_snapshots({"CI_DEBIAN_SNAPSHOT": snapshot}, errors)
+            # The real floor is whatever the checkout released; pin it so the
+            # fixture timestamps stay valid independent of local git tags.
+            # Both halves of the floor are pinned below the fixture
+            # timestamp (or set explicitly by the case under test).
+            patched = mock.patch.multiple(
+                config, release_snapshot_floor=mock.Mock(return_value=floor),
+                SNAPSHOT_CVE_FLOOR=floor,
+            )
+            with patched:
+                config.validate_worker_snapshots(
+                    {"CI_DEBIAN_SNAPSHOT": snapshot, **variables}, errors
+                )
         return errors
 
     def test_matching_fixed_snapshot_passes(self):
@@ -69,7 +85,7 @@ class WorkerSnapshotSecurityTests(unittest.TestCase):
         for path in self.dockerfiles.values():
             path.write_text(f"ARG DEBIAN_SNAPSHOT={stale}\n", encoding="utf-8")
         self.assertEqual(
-            self.errors(stale),
+            self.errors(stale, floor="20261105T082236Z"),
             [
                 "CI_DEBIAN_SNAPSHOT predates the CVE-2026-109518 APT fixes",
                 *(
@@ -86,7 +102,10 @@ class WorkerSnapshotSecurityTests(unittest.TestCase):
             path.write_text(f"ARG DEBIAN_SNAPSHOT={stale}\n", encoding="utf-8")
             with self.subTest(worker=name):
                 self.assertTrue(
-                    any(str(path) in error and "APT fixes" in error for error in self.errors()),
+                    any(
+                        str(path) in error and "APT fixes" in error
+                        for error in self.errors(stale, floor="20261105T082236Z")
+                    ),
                     self.errors(),
                 )
             path.write_text(original, encoding="utf-8")
@@ -95,6 +114,43 @@ class WorkerSnapshotSecurityTests(unittest.TestCase):
         for snapshot in ("", "latest", "2026-10-24"):
             with self.subTest(snapshot=snapshot):
                 self.assertTrue(self.errors(snapshot))
+
+    def test_sandbox_dockerfile_is_gated_with_the_workers(self):
+        # WI#1062: the sandbox image runs tenant `shell` commands, so it is a
+        # sixth pin; drifting alone must fail the same tie as a worker.
+        path = self.dockerfiles["SANDBOX_DOCKERFILE"]
+        path.write_text("ARG DEBIAN_SNAPSHOT=20261106T000000Z\n", encoding="utf-8")
+        self.assertTrue(any(str(path) in error for error in self.errors()))
+        path.unlink()
+        self.assertTrue(any(str(path) in error for error in self.errors()))
+
+    def test_sandbox_override_variable_must_match_ci(self):
+        self.assertEqual(self.errors(LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT=self.SNAPSHOT), [])
+        errors = self.errors(LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT="20261206T000000Z")
+        self.assertTrue(
+            any("LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT must match" in error for error in errors)
+        )
+
+    def test_release_floor_is_the_newest_shipped_snapshot(self):
+        # A complete revert of the refresh must be refused outright.
+        errors = self.errors("20261105T082236Z", floor="20261205T023315Z")
+        self.assertTrue(
+            any("CI_DEBIAN_SNAPSHOT predates" in error for error in errors),
+            errors,
+        )
+
+    def test_release_floor_reads_tags_and_skips_untagged_history(self):
+        with mock.patch.object(config, "ROOT", self.root), mock.patch.object(
+            config, "DEFAULTS", self.root / "defaults.yml"
+        ), mock.patch.object(config.subprocess, "run") as run:
+            run.side_effect = [
+                mock.Mock(returncode=0, stdout="v2.0.0.0\nnot-a-tag\nv2.2.4.0\n"),
+                mock.Mock(returncode=0, stdout='variables:\n  CI_DEBIAN_SNAPSHOT: "20261205T023315Z"\n'),
+                mock.Mock(returncode=1, stdout=""),
+            ]
+            self.assertEqual(config.release_snapshot_floor(), "20261205T023315Z")
+        with mock.patch.object(config.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(config.release_snapshot_floor())
 
     def test_checked_in_snapshots_pass(self):
         variables = config.load_yaml(ROOT / ".gitlab/ci/defaults.yml")["variables"]
@@ -1480,7 +1536,8 @@ class NodeImageTieTests(unittest.TestCase):
             KIMI_DOCKERFILE=self.dockerfile,
             LUNARDEPTH_DOCKERFILE=self.lunardepth_dockerfile,
         ):
-            config.validate_ci_tool_image_pins(self.merged, self.variables, errors)
+            with mock.patch.object(config, "release_snapshot_floor", return_value=None):
+                config.validate_ci_tool_image_pins(self.merged, self.variables, errors)
         return errors
 
     def test_tag_only_ci_node_image_is_caught(self):
@@ -1633,7 +1690,8 @@ class DebianSnapshotTieTests(unittest.TestCase):
             KIMI_DOCKERFILE=self.dockerfile,
             LUNARDEPTH_DOCKERFILE=self.lunardepth_dockerfile,
         ):
-            config.validate_ci_tool_image_pins(self.merged, self.variables, errors)
+            with mock.patch.object(config, "release_snapshot_floor", return_value=None):
+                config.validate_ci_tool_image_pins(self.merged, self.variables, errors)
         return errors
 
     def test_matching_snapshot_passes(self):
