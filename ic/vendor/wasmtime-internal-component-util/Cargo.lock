@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "wasmtime-internal-component-util"
-version = "48.0.10"
+version = "48.0.11"

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "wasmtime-wasi"
-version = "48.0.10"
+version = "48.0.11"
 authors = ["The Wasmtime Project Developers"]
 build = false
 include = [
@@ -130,7 +130,7 @@ default-features = false
 version = "2.5.7"
 
 [dependencies.wasmtime]
-version = "48.0.10"
+version = "48.0.11"
 features = [
     "runtime",
     "std",
@@ -138,12 +138,12 @@ features = [
 default-features = false
 
 [dependencies.wasmtime-wasi-io]
-version = "48.0.10"
+version = "48.0.11"
 features = ["std"]
 default-features = false
 
 [dependencies.wiggle]
-version = "=48.0.10"
+version = "=48.0.11"
 features = ["wasmtime"]
 optional = true
 default-features = false
@@ -186,7 +186,7 @@ features = [
 default-features = false
 
 [dev-dependencies.wasmtime]
-version = "48.0.10"
+version = "48.0.11"
 features = [
     "default",
     "incremental-cache",

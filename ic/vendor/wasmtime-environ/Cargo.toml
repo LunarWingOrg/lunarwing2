@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "wasmtime-environ"
-version = "48.0.10"
+version = "48.0.11"
 authors = ["The Wasmtime Project Developers"]
 build = false
 autolib = false
@@ -104,14 +104,14 @@ optional = true
 default-features = false
 
 [dependencies.cranelift-bforest]
-version = "0.135.10"
+version = "0.135.11"
 
 [dependencies.cranelift-bitset]
-version = "0.135.10"
+version = "0.135.11"
 features = ["enable-serde"]
 
 [dependencies.cranelift-entity]
-version = "0.135.10"
+version = "0.135.11"
 features = ["enable-serde"]
 
 [dependencies.gimli]
@@ -198,12 +198,12 @@ version = "0.254.1"
 optional = true
 
 [dependencies.wasmtime-component-util]
-version = "=48.0.10"
+version = "=48.0.11"
 optional = true
 package = "wasmtime-internal-component-util"
 
 [dependencies.wasmtime-core]
-version = "=48.0.10"
+version = "=48.0.11"
 features = ["serde"]
 package = "wasmtime-internal-core"
 

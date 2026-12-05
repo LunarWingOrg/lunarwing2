@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "wiggle"
-version = "48.0.10"
+version = "48.0.11"
 authors = [
     "Pat Hickey <phickey@fastly.com>",
     "Jakub Konka <kubkonk@jakubkonka.com>",
@@ -70,15 +70,15 @@ version = "0.1.41"
 default-features = false
 
 [dependencies.wasmtime]
-version = "48.0.10"
+version = "48.0.11"
 optional = true
 default-features = false
 
 [dependencies.wasmtime-environ]
-version = "=48.0.10"
+version = "=48.0.11"
 
 [dependencies.wiggle-macro]
-version = "=48.0.10"
+version = "=48.0.11"
 
 [dependencies.witx]
 version = "0.9.1"
@@ -96,7 +96,7 @@ features = [
 ]
 
 [dev-dependencies.wasmtime]
-version = "48.0.10"
+version = "48.0.11"
 features = ["default"]
 default-features = false
 

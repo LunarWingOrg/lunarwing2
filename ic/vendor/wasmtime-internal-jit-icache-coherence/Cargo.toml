@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "wasmtime-internal-jit-icache-coherence"
-version = "48.0.10"
+version = "48.0.11"
 authors = ["The Wasmtime Project Developers"]
 build = false
 autolib = false
@@ -36,7 +36,7 @@ name = "wasmtime_internal_jit_icache_coherence"
 path = "src/lib.rs"
 
 [dependencies.wasmtime-core]
-version = "=48.0.10"
+version = "=48.0.11"
 package = "wasmtime-internal-core"
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd", target_os = "android"))'.dependencies.libc]
