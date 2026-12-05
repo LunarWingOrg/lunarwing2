@@ -51,6 +51,22 @@ client. The deprecation floor is **v0.82.0**; `lunarwing doctor` notes a host
 client below it. Below v0.82.0 there is no deprecation warning, but Rosenpass
 (v0.27.0+) still works.
 
+Verified against the real host 0.83.1 binary on 2026-12-05:
+`netbird up --enable-rosenpass=true --help` prints
+`Flag --enable-rosenpass has been deprecated, Rosenpass support may be removed
+in a future release`, and the flag is absent from `--help`. The
+`NB_ENABLE_ROSENPASS` / `NB_ROSENPASS_PERMISSIVE` env route is what makes the
+sidecar work at all: NetBird's `SetFlagsFromEnvVars` maps `NB_ + upper(flag)`
+onto every persistent flag and calls `pflag.Set`, which both marks the flag
+`Changed` and prints the same warning. The image entrypoint runs `netbird up`
+with no arguments, so argv is not an option — env is the insertion point.
+
+The **kernel ≥6.2 gate from #1054 is not a real constraint on this path**:
+NetBird's Rosenpass is a userspace Go UDP key exchange that applies
+`SetPresharedKey` to an existing WireGuard peer, with no separate kernel module
+(the module-based Rosenpass was the earlier Rust implementation). Anything the
+WireGuard side already needs applies, but a version check is not required.
+
 ## Replacement tracking
 
 - Status: **not shipped** as of NetBird v0.84.1 (2026-12-01) and the
