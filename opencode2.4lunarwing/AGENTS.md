@@ -227,7 +227,11 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
   up from the workspace, and compares it to the boot-recorded render. Serves
   `/config` on the health server and backs the smoke's `base_url` check; the
   comparison point is `$WORKSPACE_ROOT/.opencode/expected-base-url`, written at
-  boot (both ends agent-writable, so a coordinated rewrite still passes).
+  boot (both ends agent-writable, so a coordinated rewrite still passes). The
+  lane config path is `OPENCODE_CONFIG` or, absent that,
+  `$WORKSPACE_ROOT/.opencode/opencode2.json` (the entrypoint's default; the
+  build-time started-entrypoint smoke exports `WORKSPACE_ROOT` but not
+  `OPENCODE_CONFIG`, WI#1042).
 - `scripts/opencode-exposure-guard.sh` — installed as `/usr/local/bin/opencode`; scans every argv token for `service`/`pair`/`upgrade`/`update`/`--service`/non-loopback `--hostname` and for `auth login` with an `http:`/`https:` target (the well-known remote-config registration, WI#750; control characters and spaces are skipped while the scheme is read, which covers what upstream's URL parser ignores, so a leading space, tab or control character and a tab/LF/CR inside the scheme are refused too, and the check uses shell built-ins only, so it does not depend on `PATH`, WI#754; `auth list`, `auth logout` and `auth login <integration-id|name>` still pass) (naive-use guard).
 - `scripts/exposure_policy_assert.py` — shared static policy checker (image build + CI guard); `--image-filesystem` checks installed ownership/modes, all three wrapper execute bits, real-binary metadata, and bounded parent directories. `--image-root` uses explicit tar-header metadata and image-environment JSON rather than host ownership or the CI job environment.
 - `scripts/image_config_policy.py` — checkout-owned allowlist for the complete image `Env` (PATH order included), `Entrypoint`, `Cmd`, `User`, `WorkingDir`, `Healthcheck`, `ExposedPorts`, and `StopSignal`, with `OnBuild`, `Volumes`, and `Shell` required empty; shared by the protected tar verifier and mt-admin. The verifier normalizes Docker's `Config.Healthcheck` and Podman's top-level `Healthcheck` before applying this policy.

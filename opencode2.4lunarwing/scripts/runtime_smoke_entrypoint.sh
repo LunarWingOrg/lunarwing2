@@ -153,12 +153,15 @@ as_runtime_user python3 /app/scripts/runtime_smoke.py --profile container --heal
 # WI#1039: the health server reports the effective baseURL against the
 # render per request. The entrypoint recorded OPENCODE2_BASE_URL above (the
 # smoke env sets one), so the endpoint must answer 200 with a clean read.
+# WI#1042: runtime_smoke.py's in-process base_url check resolves the lane
+# config at $WORKSPACE_ROOT/.opencode/opencode2.json — workspace-relative, and
+# the entrypoint's own default — so this script's exported WORKSPACE_ROOT is
+# the same root the entrypoint materialized the config and record under.
 config_report="$SMOKE_ROOT/config-report.json"
 code="$(curl -s --max-time 5 -o "$config_report" -w '%{http_code}' "http://127.0.0.1:$HEALTH_PORT/config" || true)"
 if [[ "$code" != 200 ]]; then
   cat "$config_report" >&2 || true
-  printf 'runtime smoke: /config did not report the rendered baseURL
-' >&2
+  printf 'runtime smoke: /config did not report the rendered baseURL\n' >&2
   exit 1
 fi
 python3 - "$config_report" "$OPENCODE2_BASE_URL" <<'PY'

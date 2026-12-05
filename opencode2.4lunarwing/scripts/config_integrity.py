@@ -19,7 +19,8 @@ import json
 from pathlib import Path
 
 EXPECTED_SUFFIX = "expected-base-url"
-DEFAULT_CONFIG = "/workspace/.opencode/opencode2.json"
+CONFIG_NAME = "opencode2.json"
+DEFAULT_WORKSPACE = "/workspace"
 # Project documents upstream discovers by walking up from the session directory
 # (packages/core/src/config/discovery.ts). They merge above OPENCODE_CONFIG.
 PROJECT_DOCUMENTS = ("opencode.json", "opencode.jsonc", ".opencode/opencode.json",
@@ -105,6 +106,24 @@ def expected_url(reader: Reader, env: dict[str, str]) -> str | None:
     return value or None
 
 
+def config_path(env: dict[str, str]) -> str:
+    """The lane config the server reads, resolved the way the entrypoint sets it.
+
+    ``OPENCODE_CONFIG`` wins (the entrypoint exports the materialized path).
+    Otherwise it is ``$WORKSPACE_ROOT/.opencode/opencode2.json``, matching the
+    entrypoint's own default. Resolving that fallback against a hardcoded
+    ``/workspace`` breaks the build-time started-entrypoint smoke, which roots
+    the workspace under /tmp and therefore carries no ``OPENCODE_CONFIG`` in
+    the process env: the entrypoint writes the config where the server reads
+    it, but a fixed default looked in the image path and reported it missing.
+    """
+    explicit = env.get("OPENCODE_CONFIG")
+    if explicit:
+        return explicit
+    workspace = (env.get("WORKSPACE_ROOT") or DEFAULT_WORKSPACE).rstrip("/") or "/"
+    return f"{workspace}/.opencode/{CONFIG_NAME}"
+
+
 def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
     """Resolve each provider's effective baseURL and compare it to the render.
 
@@ -113,7 +132,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     boot; with no record the comparison is skipped rather than guessed.
     """
     reader = reader or LocalReader()
-    config = env.get("OPENCODE_CONFIG") or DEFAULT_CONFIG
+    config = config_path(env)
     providers = _providers(reader, config)
     if providers is None:
         return {"ok": False, "config": config,

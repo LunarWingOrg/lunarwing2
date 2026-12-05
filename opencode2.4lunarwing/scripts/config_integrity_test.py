@@ -41,6 +41,19 @@ class ResolveTests(unittest.TestCase):
         return {"WORKSPACE_ROOT": str(self.root / "workspace"),
                 "OPENCODE_CONFIG": str(self.config)}
 
+    def test_workspace_root_resolves_the_config_without_opencode_config(self) -> None:
+        # Build-time started-entrypoint smoke: the entrypoint materializes the
+        # config under the smoke's $WORKSPACE_ROOT and exports OPENCODE_CONFIG
+        # only into its own process, so the smoke's env carries WORKSPACE_ROOT
+        # alone. A hardcoded /workspace fallback read the image path and
+        # reported the config missing, failing the candidate build.
+        report = config_integrity.resolve(
+            {"WORKSPACE_ROOT": str(self.root / "workspace")},
+            config_integrity.LocalReader("/"),
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["config"], str(self.config))
+
     def resolve(self) -> dict[str, object]:
         return config_integrity.resolve(self.env(), config_integrity.LocalReader("/"))
 
@@ -121,6 +134,17 @@ class EndpointTests(unittest.TestCase):
             status, body = self.request("/config")
         self.assertEqual(status, 200, body)
         self.assertTrue(body["ok"])
+
+    def test_workspace_relative_config_serves_200_without_opencode_config(self) -> None:
+        # The build-time smoke's health server resolves the lane config from
+        # WORKSPACE_ROOT when OPENCODE_CONFIG is absent — the same fallback the
+        # in-process base_url check uses (WI#1042).
+        workspace_config = self.root / ".opencode/opencode2.json"
+        workspace_config.write_text(self.config.read_text())
+        with mock.patch.dict(os.environ, {"WORKSPACE_ROOT": str(self.root)}, clear=True):
+            status, body = self.request("/config")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["config"], str(workspace_config))
 
     def test_drift_returns_409(self) -> None:
         self.config.write_text(

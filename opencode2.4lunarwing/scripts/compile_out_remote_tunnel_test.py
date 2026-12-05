@@ -15,7 +15,9 @@ whole-file digest; the old aliases export and resolver fallback must stay gone.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
@@ -753,13 +755,21 @@ class RegistryParityTests(unittest.TestCase):
             write_tree(root, with_tunnel=True)
             write_flag_files(root)
             reviewed = compile_out.REVIEWED_FLAGS
+            stderr = io.StringIO()
             try:
+                # This deliberate rebind is the negative fixture for the
+                # equality check. Capture the checker's FATAL instead of
+                # letting it reach the build-test log, where the bare line
+                # looked like registry drift in master pipeline 9297; every
+                # other drift fixture runs the guard as a captured subprocess
+                # (WI#1042).
                 compile_out.REVIEWED_FLAGS = tuple(flag for flag in reviewed if flag != "todo")
-                with self.assertRaises(SystemExit) as caught:
+                with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
                     compile_out.check_flag_pin_anchor(root, compile_out.scan_sources(root))
                 self.assertEqual(caught.exception.code, 1)
             finally:
                 compile_out.REVIEWED_FLAGS = reviewed
+            self.assertIn("differs from REVIEWED_FLAGS", stderr.getvalue())
 
 
 if __name__ == "__main__":
