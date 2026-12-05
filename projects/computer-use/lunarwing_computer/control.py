@@ -150,6 +150,21 @@ class Frame:
     issued_at: float
 
 
+class FrameExpired(DesktopError):
+    """A frame id that was valid but outlived the guard's lifetime.
+
+    Carries the expired frame's view, so the caller can capture exactly the
+    same area again: the pixel grid, and therefore the coordinates the model
+    already has, stay valid. The expiry clock runs from the capture, and a
+    human approval can take longer than the lifetime; a fresh capture is
+    cheaper and safer than making the model repeat a whole turn.
+    """
+
+    def __init__(self, view: View, lifetime: float):
+        super().__init__(f"frame_id expired after {int(lifetime)} seconds; take a new desktop_screenshot")
+        self.view = view
+
+
 class FrameGuard:
     """Single-use, short-lived permission to act on the latest screenshot.
 
@@ -157,8 +172,10 @@ class FrameGuard:
     The first input action that presents one consumes it and retires the
     frames of every other output too, so every input action needs a
     screenshot taken after the previous input action. Frames expire after
-    ``lifetime`` seconds and are dropped wholesale on connect, disconnect,
-    desktop_wait and any change of the output layout (``generation``).
+    ``lifetime`` seconds; an expired frame raises :class:`FrameExpired` so the
+    caller can capture the same area again. Frames are dropped wholesale on
+    connect, disconnect, desktop_wait and any change of the output layout
+    (``generation``).
     """
 
     _SPENT_MEMORY = 64
@@ -224,6 +241,10 @@ class FrameGuard:
         the frame passes, it is spent and the frames of all other outputs are
         retired as well, because the input about to be sent may change what
         any of them showed.
+
+        An expired frame raises :class:`FrameExpired` and is dropped, but its
+        view survives in :meth:`latest_view` so the caller can capture the
+        same area again and keep the coordinate grid.
         """
         if not isinstance(frame_id, str) or len(frame_id) != 32:
             raise DesktopError("frame_id must be the 32-character id from the latest desktop_screenshot")
@@ -242,9 +263,7 @@ class FrameGuard:
             if self._clock() - frame.issued_at > self._lifetime:
                 del self._latest[output]
                 self._remember(frame_id, f"it expired after {int(self._lifetime)} seconds")
-                raise DesktopError(
-                    f"frame_id expired after {int(self._lifetime)} seconds; take a new desktop_screenshot"
-                )
+                raise FrameExpired(frame.view, self._lifetime)
             if frame.view.generation != generation:
                 del self._latest[output]
                 self._remember(frame_id, "the outputs or the session changed after it was taken")

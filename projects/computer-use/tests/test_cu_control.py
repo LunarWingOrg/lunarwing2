@@ -8,7 +8,7 @@ from cu_support import Clock, FakeBackend, FakeSelector
 
 from lunarwing_computer.backends import Output
 from lunarwing_computer.control import (
-    DesktopError, FrameGuard, Rect, View, capture_scale, char_keysym, parse_chord, text_keysyms,
+    DesktopError, FrameExpired, FrameGuard, Rect, View, capture_scale, char_keysym, parse_chord, text_keysyms,
 )
 from lunarwing_computer.tools import Desktop, Options
 
@@ -38,6 +38,16 @@ class FrameGuardTests(unittest.TestCase):
             self.guard.consume(frame.frame_id, 1)
         with self.assertRaisesRegex(DesktopError, "expired"):
             self.guard.consume(frame.frame_id, 1)
+
+    def test_expiry_carries_the_view_so_the_area_can_be_captured_again(self):
+        frame = self.guard.issue(view("DP-1"))
+        self.clock.now += 60.1
+        with self.assertRaises(FrameExpired) as caught:
+            self.guard.consume(frame.frame_id, 1)
+        self.assertEqual(caught.exception.view, frame.view)
+        # The view survives, so the same pixel grid and a zoom region stay usable.
+        self.assertIs(self.guard.latest_view("DP-1", 1), frame.view)
+        self.assertIsNone(self.guard.latest_view("DP-1", 2))
 
     def test_newer_screenshot_of_same_output_supersedes(self):
         first = self.guard.issue(view("DP-1"))

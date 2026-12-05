@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import imageinfo
 from .backends import Backend, Capture, Output
 from .control import (
-    FRAME_LIFETIME_SECONDS, MAX_IMAGE_EDGE, DesktopError, FrameGuard, Rect, View, check_point,
+    FRAME_LIFETIME_SECONDS, MAX_IMAGE_EDGE, DesktopError, FrameExpired, FrameGuard, Rect, View, check_point,
     full_rect, parse_chord, text_keysyms,
 )
 
@@ -293,6 +293,17 @@ def base64_length(size: int) -> int:
     return 4 * ((size + 2) // 3)
 
 
+def same_grid(old: View, shot: Capture) -> bool:
+    """Whether a re-capture covers the same area with the same pixel grid.
+
+    A freshly encoded image can differ by a pixel at the rounded edges, so the
+    aspect ratio is compared first and then the size within a small tolerance.
+    """
+    if abs(shot.width / old.width - shot.height / old.height) > 0.001:
+        return False
+    return abs(shot.width - old.width) <= 2 and abs(shot.height - old.height) <= 2
+
+
 class UnknownTool(Exception):
     pass
 
@@ -319,6 +330,7 @@ class Desktop:
         self.sleep = sleep
         self.backend: Optional[Backend] = None
         self.guard = FrameGuard(clock)
+        self._refresh_note: Optional[str] = None
         self.current_output: Optional[str] = None
         self.epoch = 0
         self.specs = {spec.name: spec for spec in tool_specs(vision is not None)}
@@ -427,6 +439,7 @@ class Desktop:
     def _begin_input(self, frame_id: str, points: Sequence[Tuple[int, int]]) -> Tuple[Backend, View, Output]:
         backend = self._require_backend()
         outputs = {o.name: o for o in backend.outputs()}
+        self._refresh_note = None
 
         def check(frame) -> None:
             if frame.view.output not in outputs:
@@ -434,12 +447,54 @@ class Desktop:
             for x, y in points:
                 check_point(frame.view, x, y)
 
-        frame = self.guard.consume(frame_id, self._generation(), check)
+        try:
+            frame = self.guard.consume(frame_id, self._generation(), check)
+        except FrameExpired as expired:
+            # A human approval, or a slow turn, outlived the frame. The
+            # coordinates were already checked against the old image, so
+            # capture the same area again and send the input right away; only
+            # refuse if the new image has a different pixel grid, because then
+            # the model's coordinates no longer mean what it saw.
+            view = self._recapture(expired.view, outputs.get(expired.view.output))
+            for x, y in points:
+                check_point(view, x, y)
+            self.guard.retire("an input action was sent after it was taken")
+            self._refresh_note = self._refresh_text(expired.view, view)
+            return backend, view, outputs[view.output]
         return backend, frame.view, outputs[frame.view.output]
 
+    def _recapture(self, old: View, output: Optional[Output]) -> View:
+        """Capture the area of an expired frame again, keeping its pixel grid."""
+        if output is None:
+            raise DesktopError(f"output {old.output} is gone; take a new desktop_screenshot")
+        backend = self._require_backend()
+        generation = self._generation()
+        shot, _note = self._capture_within_budget(backend, output, None if old.zoomed else old.rect, self.options.fmt)
+        backend.pump()
+        if not backend.connected or self._generation() != generation:
+            raise DesktopError(
+                "the desktop session changed while refreshing the expired frame; take a new desktop_screenshot"
+            )
+        if not same_grid(old, shot):
+            raise DesktopError(
+                "the frame_id expired and the same area no longer captures at the same pixel grid (the output "
+                "was resized or rescaled); take a new desktop_screenshot and use its coordinates"
+            )
+        return View(old.output, shot.width, shot.height, old.rect, old.generation, zoomed=old.zoomed)
+
     @staticmethod
-    def _sent(what: str) -> List[Dict[str, Any]]:
-        return [text_block(f"sent: {what}. {AFTER_INPUT}")]
+    def _refresh_text(old: View, new: View) -> str:
+        drift = ""
+        if (old.width, old.height) != (new.width, new.height):
+            drift = (f" at {new.width}x{new.height} instead of {old.width}x{old.height} (the coordinates "
+                     "were re-checked)")
+        return (f"The frame_id had expired, so the same area was captured again{drift} and the input was sent "
+                "against the fresh image.")
+
+    def _sent(self, what: str) -> List[Dict[str, Any]]:
+        note, self._refresh_note = self._refresh_note, None
+        text = f"sent: {what}. {AFTER_INPUT}"
+        return [text_block(f"{text} {note}" if note else text)]
 
     # -- session tools -----------------------------------------------------------------
 

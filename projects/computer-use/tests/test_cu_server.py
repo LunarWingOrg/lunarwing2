@@ -349,6 +349,64 @@ class ResultShapeTests(unittest.TestCase):
         self.assertTrue(call(server, "desktop_wait", {"seconds": 0.05})["isError"])
 
 
+class ExpiredFrameTests(unittest.TestCase):
+    """WI#1041: the 60 s frame TTL and the human approval budget share a clock."""
+
+    def setUp(self):
+        self.server, self.backend, self.clock = initialized()
+        call(self.server, "desktop_connect")
+
+    def screenshot(self, **args):
+        result = call(self.server, "desktop_screenshot", args)
+        self.assertFalse(result["isError"], result)
+        return payload(result)
+
+    def test_type_text_after_an_expired_click_refreshes_and_sends(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75  # human approval latency, past the frame TTL
+        clicked = call(self.server, "desktop_click", {"frame_id": frame, "x": 10, "y": 10})
+        self.assertFalse(clicked["isError"], clicked)
+        self.assertIn("captured again", clicked["content"][0]["text"])
+        self.assertEqual([e[0] for e in self.backend.events], ["move", "button", "button"])
+        # A second capture happened, but the input still sent exactly once.
+        self.assertEqual(len(self.backend.captures), 2)
+
+    def test_refresh_reuses_the_same_pixel_grid(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75
+        self.backend.image_size = (1281, 960)  # a pixel of rounding drift is fine
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(self.backend.events, [("type", "a")])
+        self.assertIn("instead of", result["content"][0]["text"])
+
+    def test_changed_pixel_grid_is_refused_without_input(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75
+        self.backend.image_size = (400, 300)  # the screen changed shape entirely
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertTrue(result["isError"])
+        self.assertIn("pixel grid", result["content"][0]["text"])
+        self.assertEqual(self.backend.events, [])
+
+    def test_refresh_does_not_spend_an_already_used_frame(self):
+        frame = self.screenshot()["frame_id"]
+        call(self.server, "desktop_click", {"frame_id": frame, "x": 10, "y": 10})
+        self.clock.now += 75
+        again = call(self.server, "desktop_click", {"frame_id": frame, "x": 10, "y": 10})
+        self.assertTrue(again["isError"])
+        self.assertIn("already used", again["content"][0]["text"])
+
+    def test_wait_still_invalidates_without_a_refresh(self):
+        frame = self.screenshot()["frame_id"]
+        call(self.server, "desktop_wait", {"seconds": 1})
+        self.clock.now += 75
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertTrue(result["isError"])
+        self.assertIn("desktop_wait", result["content"][0]["text"])
+        self.assertEqual(self.backend.events, [])
+
+
 class SizeBudgetTests(unittest.TestCase):
     def test_large_png_falls_back_to_jpeg_within_budget(self):
         server, backend, _clock = initialized(backend=FakeBackend(big_png=True))
