@@ -706,8 +706,24 @@ Three parts, all naive-use guards of the same class:
   health server's `GET /config` (`scripts/config_integrity.py`) re-reads the
   effective config and every discovered project document on each request and
   answers 200 when each provider's `baseURL` still equals the render, 409
-  with the mismatched providers otherwise. Detection only — the server is
-  not restarted and the config is not rewritten.
+  otherwise. Detection only — the server is not restarted and the config is
+  not rewritten. It resolves the endpoint from both spellings upstream accepts
+  and `migrateStandardProvider` merges — `settings.baseURL` and the v1
+  `options.baseURL`, the latter winning on disagreement — and it fails closed:
+  a provider with neither spelling is reported `unresolved` rather than
+  matched, and an absent or emptied `providers` object, an unparseable config,
+  a non-object `providers` value and a `model` selection naming a provider
+  that does not exist are all 409. Discovery walks up from the session
+  directory and includes workspace subdirectories, matching upstream's
+  session-rooted walk (`OPENCODE_SESSION_DIR` when set). What it still does
+  **not** cover (WI#1046): an agent that rewrites the record in lockstep; a
+  `baseURL` set only on an individual *model*'s `settings`, which upstream
+  lets carry its own route and endpoint; a non-literal endpoint — URL
+  variables such as `${HOST}` are compared unexpanded, and a provider package
+  that builds its own URL from other settings has no value here to compare;
+  `opencode.json` documents above the workspace; a broken *overlay* document,
+  which is skipped so the base config's answer stands; and a provider whose
+  document the walk cannot see because listing its directory is denied.
 - **Assertions.** `exposure_policy_assert.py` pins both boot guards and the
   record write; `runtime_smoke_entrypoint.sh` requires `/config` to answer
   200 with `expected` equal to `OPENCODE2_BASE_URL`; `runtime_smoke.py`
