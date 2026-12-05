@@ -3567,59 +3567,6 @@ impl MissionManager {
     /// semantics as WI#301's restart-loss acknowledgement). Run after the
     /// notification consumer is subscribed.
     ///
-    /// Stamp a post-publication delivery failure as an owed outcome notice
-    /// (WI#1060): the in-process notification bus delivered fine, but every
-    /// notify channel rejected the broadcast, so the mission row carries the
-    /// same boot-sweep stamp the shutdown window uses (WI#339 AE-5). Returns
-    /// true when the notice is persisted; a reload or save failure leaves it
-    /// unstamped (and logged) rather than lost silently.
-    pub async fn record_undelivered_outcome_notification(
-        &self,
-        notification: &MissionNotification,
-    ) -> bool {
-        let Some(response) = notification.response.as_deref() else {
-            return false;
-        };
-        let lock = mission_lock(&self.fire_locks, notification.mission_id).await;
-        let _guard = lock.lock().await;
-        let mut mission = match self.store.load_mission(notification.mission_id).await {
-            Ok(Some(mission)) => mission,
-            Ok(None) => {
-                warn!(
-                    mission_id = %notification.mission_id,
-                    "mission row missing; cannot stamp the owed outcome notice"
-                );
-                return false;
-            }
-            Err(error) => {
-                warn!(
-                    mission_id = %notification.mission_id,
-                    %error,
-                    "failed to reload mission; owed outcome notice not stamped"
-                );
-                return false;
-            }
-        };
-        stamp_outcome_notification(
-            &mut mission,
-            notification.thread_id,
-            response,
-            notification.is_error,
-        );
-        mission.updated_at = Utc::now();
-        match self.store.save_mission(&mission).await {
-            Ok(()) => true,
-            Err(error) => {
-                warn!(
-                    mission_id = %notification.mission_id,
-                    %error,
-                    "failed to stamp owed outcome notice after channel delivery failure"
-                );
-                false
-            }
-        }
-    }
-
     /// Returns the missions whose owed notices were delivered.
     pub async fn deliver_pending_outcome_notifications(
         &self,
@@ -3682,6 +3629,59 @@ impl MissionManager {
             }
         }
         Ok(delivered)
+    }
+
+    /// Stamp a post-publication delivery failure as an owed outcome notice
+    /// (WI#1060): the in-process notification bus delivered fine, but every
+    /// notify channel rejected the broadcast, so the mission row carries the
+    /// same boot-sweep stamp the shutdown window uses (WI#339 AE-5). Returns
+    /// true when the notice is persisted; a reload or save failure leaves it
+    /// unstamped (and logged) rather than lost silently.
+    pub async fn record_undelivered_outcome_notification(
+        &self,
+        notification: &MissionNotification,
+    ) -> bool {
+        let Some(response) = notification.response.as_deref() else {
+            return false;
+        };
+        let lock = mission_lock(&self.fire_locks, notification.mission_id).await;
+        let _guard = lock.lock().await;
+        let mut mission = match self.store.load_mission(notification.mission_id).await {
+            Ok(Some(mission)) => mission,
+            Ok(None) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    "mission row missing; cannot stamp the owed outcome notice"
+                );
+                return false;
+            }
+            Err(error) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    %error,
+                    "failed to reload mission; owed outcome notice not stamped"
+                );
+                return false;
+            }
+        };
+        stamp_outcome_notification(
+            &mut mission,
+            notification.thread_id,
+            response,
+            notification.is_error,
+        );
+        mission.updated_at = Utc::now();
+        match self.store.save_mission(&mission).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    %error,
+                    "failed to stamp owed outcome notice after channel delivery failure"
+                );
+                false
+            }
+        }
     }
 
     /// Post-restart bookkeeping (WI#301): for every mission thread the
