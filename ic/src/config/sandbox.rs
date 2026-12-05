@@ -111,19 +111,6 @@ fn parse_ip_list_env(key: &str) -> Result<Vec<IpAddr>, ConfigError> {
         .map(Option::unwrap_or_default)
 }
 
-fn parse_bool_env(key: &str) -> Result<bool, ConfigError> {
-    optional_env(key)?
-        .map(|value| match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" | "" => Ok(false),
-            _ => Err(ConfigError::InvalidValue {
-                key: key.to_string(),
-                message: "must be true or false".to_string(),
-            }),
-        })
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
 
 /// Ceiling for SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS. The setting bounds a
 /// cold start and, before WI#651, the per-run health-path image pull; an
@@ -163,9 +150,10 @@ impl SandboxTunnelModeConfig {
             netbird_management_url: optional_env("SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL")?,
             netbird_setup_key: optional_env("SANDBOX_TUNNEL_NETBIRD_SETUP_KEY")?
                 .map(SecretString::from),
-            netbird_rosenpass: parse_bool_env("SANDBOX_TUNNEL_NETBIRD_ROSENPASS")?,
+            netbird_rosenpass: parse_bool_env("SANDBOX_TUNNEL_NETBIRD_ROSENPASS", false)?,
             netbird_rosenpass_permissive: parse_bool_env(
                 "SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE",
+                false,
             )?,
             wireguard_config: optional_env("SANDBOX_TUNNEL_WIREGUARD_CONFIG")?.map(PathBuf::from),
             dns: parse_ip_list_env("SANDBOX_TUNNEL_DNS")?,
@@ -1381,7 +1369,7 @@ mod tests {
         unsafe { std::env::set_var("SANDBOX_TUNNEL_NETBIRD_ROSENPASS", "maybe") };
         let error = SandboxModeConfig::resolve(&crate::settings::Settings::default())
             .expect_err("invalid bool must fail");
-        assert!(error.to_string().contains("must be true or false"), "{error}");
+        assert!(error.to_string().contains("must be 'true' or 'false'"), "{error}");
     }
 
     #[test]
