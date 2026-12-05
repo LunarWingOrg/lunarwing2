@@ -471,7 +471,7 @@ class Desktop:
             raise DesktopError(f"output {old.output} is gone; take a new desktop_screenshot")
         backend = self._require_backend()
         generation = self._generation()
-        shot, _note = self._capture_within_budget(backend, output, None if old.zoomed else old.rect, self.options.fmt)
+        shot, _note = self._capture_within_budget(backend, output, old.rect, self.options.fmt)
         backend.pump()
         if not backend.connected or self._generation() != generation:
             raise DesktopError(

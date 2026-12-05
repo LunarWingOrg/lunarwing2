@@ -9,6 +9,7 @@ import cu_support  # noqa: F401  (sets sys.path)
 from cu_support import Clock, FakeBackend, FakeSelector
 
 from lunarwing_computer import server as server_module
+from lunarwing_computer.control import DesktopError
 from lunarwing_computer.server import MAX_RESPONSE_LINE, Server
 from lunarwing_computer.tools import IMAGE_BASE64_BUDGET, Desktop, Options
 
@@ -396,6 +397,48 @@ class ExpiredFrameTests(unittest.TestCase):
         again = call(self.server, "desktop_click", {"frame_id": frame, "x": 10, "y": 10})
         self.assertTrue(again["isError"])
         self.assertIn("already used", again["content"][0]["text"])
+
+    def test_expired_zoom_frame_refreshes_the_same_region(self):
+        self.screenshot()
+        zoomed = call(self.server, "desktop_screenshot",
+                      {"region": {"x": 100, "y": 100, "width": 200, "height": 150}})
+        self.assertFalse(zoomed["isError"], zoomed)
+        frame = payload(zoomed)["frame_id"]
+        self.clock.now += 75
+        result = call(self.server, "desktop_click", {"frame_id": frame, "x": 5, "y": 5})
+        self.assertFalse(result["isError"], result)
+        # The refresh repeats the zoom area, not the whole 1600x1200 output.
+        region = self.backend.captures[-1][3]
+        self.assertIsNotNone(region)
+        self.assertLess(region.width, 1600)
+        self.assertAlmostEqual(region.width / region.height, 200 / 150, places=1)
+        self.assertEqual(self.backend.events[0][0], "move")
+
+    def test_a_refreshed_frame_still_anchors_the_next_zoom(self):
+        self.screenshot()
+        zoomed = call(self.server, "desktop_screenshot",
+                      {"region": {"x": 100, "y": 100, "width": 200, "height": 150}})
+        frame = payload(zoomed)["frame_id"]
+        self.clock.now += 75
+        self.assertFalse(call(self.server, "desktop_click", {"frame_id": frame, "x": 5, "y": 5})["isError"])
+        inner = call(self.server, "desktop_screenshot",
+                     {"region": {"x": 10, "y": 10, "width": 40, "height": 30}})
+        self.assertFalse(inner["isError"], inner)
+        self.assertLess(self.backend.captures[-1][3].width, self.backend.captures[-2][3].width)
+
+    def test_a_failed_refresh_capture_reports_the_capture_error(self):
+        frame = self.screenshot()["frame_id"]
+        self.clock.now += 75
+        self.backend.fail_on = None
+
+        def broken(*_args, **_kwargs):
+            raise DesktopError("the compositor refused the capture")
+
+        self.backend.capture = broken
+        result = call(self.server, "desktop_type_text", {"frame_id": frame, "text": "a"})
+        self.assertTrue(result["isError"])
+        self.assertIn("refused the capture", result["content"][0]["text"])
+        self.assertEqual(self.backend.events, [])
 
     def test_wait_still_invalidates_without_a_refresh(self):
         frame = self.screenshot()["frame_id"]
