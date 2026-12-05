@@ -193,6 +193,7 @@ impl DefaultSelfRepair {
     fn filter_terminal_tools(&self, tools: Vec<BrokenTool>) -> TerminalSplit {
         let mut repairable = Vec::with_capacity(tools.len());
         let mut terminal = Vec::new();
+        let mut announce = Vec::new();
 
         {
             let mut alerts = self
@@ -221,7 +222,7 @@ impl DefaultSelfRepair {
         let mut split = TerminalSplit {
             repairable,
             terminal,
-            announce: Vec::new(),
+            announce,
         };
         if split.terminal.is_empty() {
             return split;
@@ -237,6 +238,7 @@ impl DefaultSelfRepair {
         // successful execution alerts afresh if it breaks again.
         states.retain(|name, _| split.terminal.iter().any(|tool| &tool.name == name));
 
+        let mut first_warnings = Vec::new();
         let mut reminders = Vec::new();
         for tool in &split.terminal {
             match states.get_mut(&tool.name) {
@@ -249,7 +251,7 @@ impl DefaultSelfRepair {
                             sweeps: 0,
                         },
                     );
-                    reminders.push(tool.name.clone());
+                    first_warnings.push(tool.name.clone());
                 }
                 // Already warned: count suppressed sweeps, re-warn periodically.
                 Some(state) => {
@@ -262,7 +264,7 @@ impl DefaultSelfRepair {
             }
         }
 
-        for name in &reminders {
+        for name in &first_warnings {
             let Some(tool) = split.terminal.iter().find(|tool| &tool.name == name) else {
                 continue;
             };
@@ -279,6 +281,27 @@ impl DefaultSelfRepair {
                 last_error = tool.last_error.as_deref().unwrap_or("unknown"),
                 "Tool repair is terminal; manual intervention required \
                  (suppressing repair until operator action or restart)"
+            );
+        }
+
+        for name in &reminders {
+            let Some(tool) = split.terminal.iter().find(|tool| &tool.name == name) else {
+                continue;
+            };
+            let first_seen = states
+                .get(name)
+                .map(|state| state.first_seen)
+                .unwrap_or(now);
+            tracing::warn!(
+                tool = %tool.name,
+                repair_attempts = tool.repair_attempts,
+                max_repair_attempts = self.max_repair_attempts,
+                failure_count = tool.failure_count,
+                suppressed_sweeps = TERMINAL_REMINDER_SWEEPS,
+                terminal_for_secs = now.signed_duration_since(first_seen).num_seconds(),
+                last_error = tool.last_error.as_deref().unwrap_or("unknown"),
+                "Tool repair is still terminal after {TERMINAL_REMINDER_SWEEPS} \
+                 suppressed sweeps; manual intervention required"
             );
         }
 
