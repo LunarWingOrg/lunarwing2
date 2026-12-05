@@ -86,6 +86,38 @@ class ResolveTests(unittest.TestCase):
         (self.root / "workspace/opencode.json").write_text("{not json")
         self.assertTrue(self.resolve()["ok"])
 
+    def test_config_defaults_to_the_workspace_root(self) -> None:
+        """WI#1039 build break: the config path must follow WORKSPACE_ROOT.
+
+        The build-time entrypoint smoke (scripts/runtime_smoke_entrypoint.sh)
+        relocates the workspace to a scratch tree and never exports
+        OPENCODE_CONFIG. The resolver used to default to a hard-coded
+        /workspace/.opencode/opencode2.json, so the /config check reported
+        "missing or unreadable" and failed the whole opencode2 image build
+        (inttest antelope, 2026-12-05). Every other test here passes
+        OPENCODE_CONFIG explicitly, which is why this slipped through.
+        """
+        env = {"WORKSPACE_ROOT": str(self.root / "workspace")}
+        self.assertEqual(
+            config_integrity.config_path(env),
+            str(self.root / "workspace/.opencode/opencode2.json"),
+        )
+        report = config_integrity.resolve(env, config_integrity.LocalReader("/"))
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["expected"], ENDPOINT)
+
+    def test_workspace_root_defaults_to_workspace(self) -> None:
+        self.assertEqual(
+            config_integrity.config_path({}),
+            "/workspace/.opencode/opencode2.json",
+        )
+
+    def test_operator_config_override_still_wins(self) -> None:
+        env = {"WORKSPACE_ROOT": str(self.root / "workspace"),
+               "OPENCODE_CONFIG": str(self.config)}
+        self.assertEqual(config_integrity.config_path(env), str(self.config))
+        self.assertTrue(config_integrity.resolve(env, config_integrity.LocalReader("/"))["ok"])
+
 
 class EndpointTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -19,7 +19,16 @@ import json
 from pathlib import Path
 
 EXPECTED_SUFFIX = "expected-base-url"
-DEFAULT_CONFIG = "/workspace/.opencode/opencode2.json"
+# The lane config's filename. The default path is derived from WORKSPACE_ROOT at
+# resolve() time (see _config_path): the entrypoint renders the lane config to
+# $WORKSPACE_ROOT/.opencode/opencode2.json, and WORKSPACE_ROOT is not always
+# /workspace — the build-time entrypoint smoke
+# (scripts/runtime_smoke_entrypoint.sh) points it at a scratch tree. A fixed
+# /workspace default made the /config check report "missing or unreadable" on
+# every build where WORKSPACE_ROOT differed (WI#1039 build break).
+CONFIG_FILENAME = "opencode2.json"
+DEFAULT_CONFIG = f"/workspace/.opencode/{CONFIG_FILENAME}"
+DEFAULT_WORKSPACE_ROOT = "/workspace"
 # Project documents upstream discovers by walking up from the session directory
 # (packages/core/src/config/discovery.ts). They merge above OPENCODE_CONFIG.
 PROJECT_DOCUMENTS = ("opencode.json", "opencode.jsonc", ".opencode/opencode.json",
@@ -96,10 +105,35 @@ def _overlay_base_url(entry: object) -> str | None:
     return base if isinstance(base, str) else None
 
 
+def workspace_root(env: dict[str, str]) -> str:
+    """The workspace the lane config was rendered into.
+
+    The entrypoint renders to ``$WORKSPACE_ROOT/.opencode/opencode2.json``, so
+    every consumer of this module must derive the config path from the same
+    variable. ``/workspace`` is only the fallback the entrypoint itself uses.
+    """
+    return env.get("WORKSPACE_ROOT") or DEFAULT_WORKSPACE_ROOT
+
+
+def config_path(env: dict[str, str]) -> str:
+    """The lane config the entrypoint rendered, honouring an operator override.
+
+    ``OPENCODE_CONFIG`` wins when set (the entrypoint exports it, and an
+    operator-set value is authoritative — WI#330). Otherwise derive from
+    ``WORKSPACE_ROOT`` rather than assuming ``/workspace``: the build-time
+    entrypoint smoke relocates the workspace to a scratch tree, and a fixed
+    default made the /config check fail the whole image build (WI#1039).
+    """
+    override = env.get("OPENCODE_CONFIG")
+    if override:
+        return override
+    return f"{workspace_root(env)}/.opencode/{CONFIG_FILENAME}"
+
+
 def expected_url(reader: Reader, env: dict[str, str]) -> str | None:
     """The rendered endpoint recorded at boot, or ``None`` when not recorded."""
     path = env.get("OPENCODE2_EXPECTED_BASE_URL_FILE") or (
-        f"{env.get('WORKSPACE_ROOT') or '/workspace'}/.opencode/{EXPECTED_SUFFIX}"
+        f"{workspace_root(env)}/.opencode/{EXPECTED_SUFFIX}"
     )
     value = (reader.read_text(path) or "").strip()
     return value or None
@@ -113,12 +147,12 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     boot; with no record the comparison is skipped rather than guessed.
     """
     reader = reader or LocalReader()
-    config = env.get("OPENCODE_CONFIG") or DEFAULT_CONFIG
+    config = config_path(env)
     providers = _providers(reader, config)
     if providers is None:
         return {"ok": False, "config": config,
                 "error": f"{config} is missing or unreadable"}
-    overlaid = _documents(reader, env.get("WORKSPACE_ROOT") or "/workspace")
+    overlaid = _documents(reader, workspace_root(env))
     effective = {provider_id: _overlay_base_url(entry)
                  for provider_id, entry in providers.items()}
     for document in overlaid:
