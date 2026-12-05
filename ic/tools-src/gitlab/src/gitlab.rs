@@ -156,7 +156,6 @@ impl GitlabClient {
         client
     }
 
-
     pub fn request_json(
         &self,
         method: &str,
