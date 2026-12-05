@@ -1597,7 +1597,11 @@ mod tests {
             transcription: None,
             document_extraction: None,
             vision_enrichment: None,
-            sandbox_readiness: crate::agent::routine_engine::SandboxReadiness::DisabledByConfig,
+            sandbox_readiness: Arc::new(
+                crate::agent::routine_engine::SandboxReadinessProbe::fixed(
+                    crate::agent::routine_engine::SandboxReadiness::DisabledByConfig,
+                ),
+            ),
             builder: None,
             llm_backend: "lunarwing_cloud".to_string(),
             coordination_gate: None,
@@ -2663,7 +2667,11 @@ mod tests {
             transcription: None,
             document_extraction: None,
             vision_enrichment: None,
-            sandbox_readiness: crate::agent::routine_engine::SandboxReadiness::DisabledByConfig,
+            sandbox_readiness: Arc::new(
+                crate::agent::routine_engine::SandboxReadinessProbe::fixed(
+                    crate::agent::routine_engine::SandboxReadiness::DisabledByConfig,
+                ),
+            ),
             builder: None,
             llm_backend: "lunarwing_cloud".to_string(),
             coordination_gate: None,
@@ -2802,7 +2810,11 @@ mod tests {
                 transcription: None,
                 document_extraction: None,
                 vision_enrichment: None,
-                sandbox_readiness: crate::agent::routine_engine::SandboxReadiness::DisabledByConfig,
+                sandbox_readiness: Arc::new(
+                    crate::agent::routine_engine::SandboxReadinessProbe::fixed(
+                        crate::agent::routine_engine::SandboxReadiness::DisabledByConfig,
+                    ),
+                ),
                 builder: None,
                 llm_backend: "lunarwing_cloud".to_string(),
                 coordination_gate: None,

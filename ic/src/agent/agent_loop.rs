@@ -298,8 +298,8 @@ pub struct AgentDeps {
     pub document_extraction: Option<Arc<crate::document_extraction::DocumentExtractionMiddleware>>,
     /// Automatic LunarVision enrichment for inbound XMPP images.
     pub vision_enrichment: Option<Arc<crate::vision_enrichment::VisionEnrichmentMiddleware>>,
-    /// Sandbox readiness state for full-job routine dispatch.
-    pub sandbox_readiness: crate::agent::routine_engine::SandboxReadiness,
+    /// Live (TTL-cached) sandbox readiness for full-job routine dispatch.
+    pub sandbox_readiness: Arc<crate::agent::routine_engine::SandboxReadinessProbe>,
     /// Software builder for self-repair tool rebuilding.
     pub builder: Option<Arc<dyn crate::tools::SoftwareBuilder>>,
     /// Resolved LLM backend identifier (e.g., "lunarwing_cloud", "openai_compatible", "ollama").
@@ -1043,7 +1043,7 @@ impl Agent {
                     let (notify_tx, mut notify_rx) =
                         tokio::sync::mpsc::channel::<OutgoingResponse>(32);
 
-                    let engine = Arc::new(RoutineEngine::new(
+                    let engine = Arc::new(RoutineEngine::with_sandbox_readiness_probe(
                         rt_config.clone(),
                         Arc::clone(store),
                         self.llm().clone(),
@@ -1053,7 +1053,7 @@ impl Agent {
                         self.deps.extension_manager.clone(),
                         self.tools().clone(),
                         self.safety().clone(),
-                        self.deps.sandbox_readiness,
+                        Arc::clone(&self.deps.sandbox_readiness),
                     ));
 
                     // Register routine tools
