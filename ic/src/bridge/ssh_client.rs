@@ -114,8 +114,7 @@ pub struct ClientHandler {
     policy: SshKexPolicy,
     /// Latest negotiated KEX name, recorded by `kex_done`.
     negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
-    /// Set when `check_server_key` rejects a key, so callers can surface the
-    /// precise reason instead of a generic connection error.
+    /// Records host-key and KEX policy rejections for the connection caller.
     reject_reason: Arc<std::sync::Mutex<Option<SshBridgeError>>>,
     /// Set once a policy downgrade has been reported.
     policy_checked: Arc<AtomicBool>,
@@ -212,7 +211,11 @@ impl Handler for ClientHandler {
 
             if let Some(error) = failure {
                 // Abort the handshake instead of shipping a classical session.
-                return Err(russh::Error::InvalidConfig(error.to_string()));
+                let message = error.to_string();
+                if let Ok(mut slot) = self.reject_reason.lock() {
+                    *slot = Some(error);
+                }
+                return Err(russh::Error::InvalidConfig(message));
             }
             Ok(())
         }

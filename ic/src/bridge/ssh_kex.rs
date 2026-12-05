@@ -33,11 +33,24 @@ const HYBRID_FIRST_KEX_ORDER: &[kex::Name] = &[
     kex::MLKEM768X25519_SHA256,
     kex::CURVE25519,
     kex::CURVE25519_PRE_RFC_8731,
+    kex::DH_GEX_SHA256,
+    kex::DH_G18_SHA512,
+    kex::DH_G17_SHA512,
+    kex::DH_G16_SHA512,
+    kex::DH_G15_SHA512,
+    kex::DH_G14_SHA256,
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_SUPPORT_AS_SERVER,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
 ];
 
 /// Explicit client KEX preference for [`SshKexPolicy::HybridRequired`].
-const HYBRID_REQUIRED_KEX_ORDER: &[kex::Name] =
-    &[kex::MLKEM768X25519_SHA256, kex::EXTENSION_SUPPORT_AS_CLIENT];
+const HYBRID_REQUIRED_KEX_ORDER: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
 
 /// Explicit client KEX preference for [`SshKexPolicy::ClassicalOnly`].
 const CLASSICAL_ONLY_KEX_ORDER: &[kex::Name] = &[
@@ -50,6 +63,7 @@ const CLASSICAL_ONLY_KEX_ORDER: &[kex::Name] = &[
     kex::DH_G15_SHA512,
     kex::DH_G14_SHA256,
     kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
 ];
 
 /// How the SSH client weighs hybrid KEX against classical KEX.
@@ -108,14 +122,18 @@ impl SshKexPolicy {
     /// OpenSSH `KexAlgorithms=` expression equivalent to [`Self::kex_order`].
     ///
     /// `ssh_git` runs OpenSSH, not `russh`, so the same policy must be pinned
-    /// on the command line. `^` hoists the hybrid names ahead of OpenSSH's
-    /// defaults; `-` removes them for the migration escape hatch; `hybrid-required`
-    /// pins hybrid exactly.
+    /// on the command line. `^` hoists the preferred algorithms ahead of
+    /// OpenSSH's defaults. The restrictive policies use explicit lists.
     pub fn kex_config(self) -> &'static str {
         match self {
             Self::HybridFirst => "^mlkem768x25519-sha256,curve25519-sha256",
             Self::HybridRequired => "mlkem768x25519-sha256",
-            Self::ClassicalOnly => "-mlkem768x25519-sha256,mlkem768nistp256-sha256",
+            Self::ClassicalOnly => concat!(
+                "curve25519-sha256,curve25519-sha256@libssh.org,",
+                "ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,",
+                "diffie-hellman-group-exchange-sha256,diffie-hellman-group18-sha512,",
+                "diffie-hellman-group16-sha512,diffie-hellman-group14-sha256",
+            ),
         }
     }
 
@@ -221,7 +239,7 @@ mod tests {
     #[test]
     fn hybrid_first_offers_hybrid_then_x25519() {
         assert_eq!(
-            SshKexPolicy::HybridFirst.kex_order(),
+            &SshKexPolicy::HybridFirst.kex_order()[..3],
             &[
                 kex::MLKEM768X25519_SHA256,
                 kex::CURVE25519,
@@ -247,14 +265,22 @@ mod tests {
 
     #[test]
     fn preference_lists_do_not_drift_from_upstream_safe_order() {
-        // HybridFirst is *our* pin; if upstream adds a KEX the assertion above
-        // is what locks the front of the list.
-        assert_eq!(HYBRID_FIRST_KEX_ORDER[0], HYBRID_KEX);
-        assert!(
-            russh::Preferred::DEFAULT
-                .kex
-                .contains(&kex::MLKEM768X25519_SHA256)
+        assert_eq!(
+            HYBRID_FIRST_KEX_ORDER,
+            russh::Preferred::DEFAULT.kex.as_ref()
         );
+    }
+
+    #[test]
+    fn every_policy_advertises_client_extensions() {
+        for order in [
+            HYBRID_FIRST_KEX_ORDER,
+            HYBRID_REQUIRED_KEX_ORDER,
+            CLASSICAL_ONLY_KEX_ORDER,
+        ] {
+            assert!(order.contains(&kex::EXTENSION_SUPPORT_AS_CLIENT));
+            assert!(order.contains(&kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT));
+        }
     }
 
     #[test]
@@ -312,9 +338,16 @@ mod tests {
     }
 
     #[test]
-    fn modifier_policies_stay_open_ended() {
+    fn hybrid_first_openssh_config_keeps_default_fallbacks() {
         assert!(SshKexPolicy::HybridFirst.kex_config().starts_with('^'));
-        assert!(SshKexPolicy::ClassicalOnly.kex_config().starts_with('-'));
         assert!(!SshKexPolicy::HybridFirst.kex_config().contains("ext-info"));
+    }
+
+    #[test]
+    fn classical_only_openssh_config_pins_classical_algorithms() {
+        let config = SshKexPolicy::ClassicalOnly.kex_config();
+        assert!(config.starts_with("curve25519-sha256,"));
+        assert!(!config.contains("mlkem"));
+        assert!(!config.contains("sntrup"));
     }
 }

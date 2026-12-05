@@ -552,6 +552,18 @@ when the snapshot has outlived its schedule. Run an immediate pass with
 `refresh-knowledge <name> [--sync-source]`. Full guide:
 [`../guides/TENANT_KNOWLEDGE_SEED.md`](../guides/TENANT_KNOWLEDGE_SEED.md).
 
+## SSH Key Exchange (WI#1052)
+
+Set `LUNARWING_SSH_KEX_POLICY` in the tenant's `lunarwing.env` to configure
+the daemon's `ssh` and `ssh_git` tools. Tenant environment regeneration
+preserves this setting. Restart the tenant daemon to apply a change.
+
+| Value | Behavior |
+|-------|----------|
+| `hybrid-first` (default) | Prefer ML-KEM-768 with X25519 and allow classical fallback. |
+| `hybrid-required` | Require ML-KEM-768 with X25519. Servers without it fail key exchange. |
+| `classical-only` | Offer classical algorithms only. |
+
 ## Sandbox Tunnel Networking (WI#248/592)
 
 `SANDBOX_NETWORK=tunnel` gives the generic shell sandbox outbound access to a

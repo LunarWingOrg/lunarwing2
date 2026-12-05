@@ -366,7 +366,9 @@ PascalCase (`"Strict"`) — clients must match the casing.
   `preferred.kex` from `LUNARWING_SSH_KEX_POLICY` instead of inheriting russh's
   `SAFE_KEX_ORDER`, so an upstream reorder cannot silently change the wire
   offer. `hybrid-first` (default) puts `mlkem768x25519-sha256` ahead of the
-  X25519 fallback; `hybrid-required` offers hybrid only and aborts a session
+  X25519 and SHA-2 Diffie–Hellman fallbacks. All policies retain the client
+  strict-KEX and extension-info advertisements. `hybrid-required` offers
+  hybrid only and aborts a session
   that negotiates anything classical (`KexPolicyViolation`); `classical-only`
   is the migration escape hatch. Every completed key exchange, including
   rekeys, logs the negotiated KEX name (`hybrid` / `classical fallback` /

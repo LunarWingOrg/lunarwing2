@@ -310,10 +310,12 @@ async fn hybrid_first_still_works_against_a_classical_server() {
     }
     set_policy(Some("hybrid-first"));
 
-    let sshd = Sshd::start(Some(CLASSICAL));
-    let (result, kex) = exec(&sshd).await;
-    assert_eq!(result.expect("classical fallback succeeds"), "ping\n");
-    assert_eq!(kex.as_deref(), Some(CLASSICAL));
+    for algorithm in [CLASSICAL, "diffie-hellman-group14-sha256"] {
+        let sshd = Sshd::start(Some(algorithm));
+        let (result, kex) = exec(&sshd).await;
+        assert_eq!(result.expect("classical fallback succeeds"), "ping\n");
+        assert_eq!(kex.as_deref(), Some(algorithm));
+    }
 }
 
 #[tokio::test]
