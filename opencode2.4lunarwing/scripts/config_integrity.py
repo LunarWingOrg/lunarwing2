@@ -138,12 +138,16 @@ def _overlay_base_url(entry: object) -> str | None:
     return base if isinstance(base, str) else None
 
 
-def expected_url(reader: Reader, env: dict[str, str]) -> str | None:
-    """The rendered endpoint recorded at boot, or ``None`` when not recorded."""
-    path = env.get("OPENCODE2_EXPECTED_BASE_URL_FILE") or (
+def expected_record_path(env: dict[str, str]) -> str:
+    """The boot record of ``OPENCODE2_BASE_URL`` the entrypoint writes."""
+    return env.get("OPENCODE2_EXPECTED_BASE_URL_FILE") or (
         f"{env.get('WORKSPACE_ROOT') or '/workspace'}/.opencode/{EXPECTED_SUFFIX}"
     )
-    value = (reader.read_text(path) or "").strip()
+
+
+def expected_url(reader: Reader, env: dict[str, str]) -> str | None:
+    """The rendered endpoint recorded at boot, or ``None`` when not recorded."""
+    value = (reader.read_text(expected_record_path(env)) or "").strip()
     return value or None
 
 
@@ -197,6 +201,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
                 effective[provider_id] = url
     expected = None
     record_error = None
+    record_path = expected_record_path(env)
     try:
         expected = expected_url(reader, env)
     except Unreadable as exc:
@@ -209,7 +214,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     if mismatched:
         detail = f"baseURL drift: {mismatched}"
     elif record_error is not None:
-        detail = f"rendered endpoint record is unreadable: {record_error}"
+        detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
     elif expected is None:
         detail = "no rendered endpoint recorded"
     else:
