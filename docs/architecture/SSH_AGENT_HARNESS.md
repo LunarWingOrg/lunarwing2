@@ -96,10 +96,11 @@ intentionally omitted because they drift as adjacent code changes.
 | `bridge/ssh_secrets.rs` | **Key ↔ secrets-store adapter.** `SshSecretsManager` derives secret names, stores/loads/deletes keys and passphrases, and heuristically classifies key format. |
 | `bridge/ssh_hostkeys.rs` | **Host-key verification / known_hosts persistence.** `HostKeyVerifier` — Strict / AcceptFirst (TOFU), SHA256 fingerprints, mismatch detection, and tenant-scoped encrypted pin-set persistence. Used directly by built-in/WASM russh execution; `ssh_git` learns through the same verifier and materializes its pins into an ephemeral OpenSSH `known_hosts`. |
 | `bridge/ssh_api.rs` | **HTTP REST management surface (axum).** Process-local host CRUD, persistent encrypted-key upload/delete/status, and agent status/keys. |
-| `bridge/ssh_client.rs` | **In-process russh client.** `connect_and_exec` used by the built-in and WASM `ssh` tools. Wires `HostKeyVerifier` via russh's `Handler::check_server_key`. |
+| `bridge/ssh_client.rs` | **In-process russh client.** `connect_and_exec` used by the built-in and WASM `ssh` tools. Wires `HostKeyVerifier` via russh's `Handler::check_server_key`, pins the KEX order from `ssh_kex`, and records every negotiated KEX in `Handler::kex_done`. |
 | `config/ssh.rs` | **Startup config deserialization.** `SshConfig` / `SshHostEntry` map `[ssh]` / `[[ssh.hosts]]` TOML into typed config; `to_host_map()` flattens global defaults against per-host overrides. |
+| `bridge/ssh_kex.rs` | **KEX policy.** `SshKexPolicy` parsed from `LUNARWING_SSH_KEX_POLICY` (default `hybrid-first`), the explicit preference lists, the post-KEX verdict, and the OpenSSH `KexAlgorithms` rendering used by `ssh_git`. |
 
-Module registration: `bridge/mod.rs` declares all six submodules (no feature
+Module registration: `bridge/mod.rs` declares all seven submodules (no feature
 gate); public types are re-exported from `lib.rs`.
 
 ## 3. Data model
@@ -361,6 +362,18 @@ PascalCase (`"Strict"`) — clients must match the casing.
   Existing encrypted `ssh-rsa` pins are retained but produce a load-time warning
   because they cannot authenticate a russh connection. Worker-mode OpenSSH and
   `ssh_git`'s post-pin OpenSSH transport retain their own algorithm policies.
+- **Key-exchange policy (WI#1052).** `client_config` always sets
+  `preferred.kex` from `LUNARWING_SSH_KEX_POLICY` instead of inheriting russh's
+  `SAFE_KEX_ORDER`, so an upstream reorder cannot silently change the wire
+  offer. `hybrid-first` (default) puts `mlkem768x25519-sha256` ahead of the
+  X25519 fallback; `hybrid-required` offers hybrid only and aborts a session
+  that negotiates anything classical (`KexPolicyViolation`); `classical-only`
+  is the migration escape hatch. Every completed key exchange, including
+  rekeys, logs the negotiated KEX name (`hybrid` / `classical fallback` /
+  downgrade warn) — algorithm names only, never key material. `ssh_git` passes
+  the same policy to its OpenSSH connection via `-o KexAlgorithms`. Proof lives
+  in `tests/ssh_kex_policy.rs`, which drives throwaway loopback `sshd`
+  instances.
 
 ### Hardening notes / current sharp edges
 
