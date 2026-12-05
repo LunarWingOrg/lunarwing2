@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
-version = "48.0.10"
+version = "48.0.11"
 dependencies = [
  "anyhow",
  "bitflags",

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "cranelift-control"
-version = "0.135.10"
+version = "0.135.11"
 authors = ["The Cranelift Project Developers"]
 build = false
 autolib = false

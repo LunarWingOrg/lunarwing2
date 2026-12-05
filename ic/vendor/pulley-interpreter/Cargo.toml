@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95.0"
 name = "pulley-interpreter"
-version = "48.0.10"
+version = "48.0.11"
 authors = ["The Pulley Project Developers"]
 build = false
 autolib = false
@@ -78,17 +78,17 @@ version = "1.4.2"
 optional = true
 
 [dependencies.cranelift-bitset]
-version = "0.135.10"
+version = "0.135.11"
 
 [dependencies.log]
 version = "0.4.28"
 default-features = false
 
 [dependencies.pulley-macros]
-version = "=48.0.10"
+version = "=48.0.11"
 
 [dependencies.wasmtime-core]
-version = "=48.0.10"
+version = "=48.0.11"
 optional = true
 package = "wasmtime-internal-core"
 
