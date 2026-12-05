@@ -24,7 +24,7 @@
 # Dockerfile has no build-context COPY/ADD, and ic/ carries the vendor/ tree
 # that must stay in-context for Dockerfile.worker.
 
-ARG DEBIAN_SNAPSHOT=20261105T082236Z
+ARG DEBIAN_SNAPSHOT=20261205T023315Z
 
 FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 
