@@ -134,6 +134,13 @@ pub struct TunnelSidecarConfig {
     pub image: Option<String>,
     pub netbird_management_url: Option<String>,
     pub netbird_setup_key: Option<SecretString>,
+    /// Opt-in post-quantum key exchange. NetBird deprecated Rosenpass in
+    /// v0.82.0; the switch is ours so the upstream replacement is a config
+    /// change rather than a rewrite. Passed as `NB_ENABLE_ROSENPASS`.
+    pub netbird_rosenpass: bool,
+    /// Keep negotiating PSKs where possible and fall back to plain WireGuard
+    /// for peers without Rosenpass. Passed as `NB_ROSENPASS_PERMISSIVE`.
+    pub netbird_rosenpass_permissive: bool,
     pub wireguard_config: Option<PathBuf>,
     /// Optional resolver addresses reachable through WireGuard. When nonempty,
     /// joined runs use them and no DNS traffic is allowed onto the uplink;
@@ -155,6 +162,8 @@ impl Default for TunnelSidecarConfig {
             image: None,
             netbird_management_url: None,
             netbird_setup_key: None,
+            netbird_rosenpass: false,
+            netbird_rosenpass_permissive: false,
             wireguard_config: None,
             dns: Vec::new(),
             wireguard_canary: None,
@@ -197,6 +206,10 @@ impl TunnelSidecarConfig {
                 .as_ref()
                 .map(|key| key.expose_secret()),
         );
+        if self.provider == TunnelProvider::Netbird {
+            hash_field(&mut hasher, &[u8::from(self.netbird_rosenpass)]);
+            hash_field(&mut hasher, &[u8::from(self.netbird_rosenpass_permissive)]);
+        }
         let wireguard_path = self
             .wireguard_config
             .as_ref()
@@ -313,6 +326,12 @@ impl TunnelSidecarConfig {
             || key.expose_secret().contains(char::is_whitespace)
         {
             return Err("SANDBOX_TUNNEL_NETBIRD_SETUP_KEY must be a single token".into());
+        }
+        if self.netbird_rosenpass_permissive && !self.netbird_rosenpass {
+            return Err(
+                "SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE requires SANDBOX_TUNNEL_NETBIRD_ROSENPASS"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -2421,8 +2440,21 @@ impl TunnelSidecar {
         // NB_LOG_FILE=console: the image default also names a file under
         // /var/log, which the read-only rootfs cannot hold. NetBird's own
         // firewall would insert wt0 accepts into LunarWing's exact chains.
+        //
+        // Rosenpass is only sent when enabled: `netbird up` reads these back
+        // as its own flags through SetFlagsFromEnvVars, and only a *changed*
+        // flag reaches the login request. `NB_ROSENPASS_PERMISSIVE` on its own
+        // does nothing. The image entrypoint runs `netbird up` with no
+        // arguments, so this env file is the only insertion point.
+        let mut rosenpass = String::new();
+        if self.cfg.netbird_rosenpass {
+            rosenpass.push_str("NB_ENABLE_ROSENPASS=true\n");
+            if self.cfg.netbird_rosenpass_permissive {
+                rosenpass.push_str("NB_ROSENPASS_PERMISSIVE=true\n");
+            }
+        }
         let contents = SecretString::from(format!(
-            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n"
+            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n{rosenpass}"
         ));
         let dir = self.runtime_dir()?;
         SecretEnvFile::write(&dir, &contents)
@@ -4904,6 +4936,86 @@ mod tests {
         };
         assert!(!path.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn netbird_env_file_carries_rosenpass_only_when_enabled() {
+        let dir = std::env::temp_dir().join(format!("lw-tunnel-rs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |cfg: TunnelSidecarConfig| {
+            let sidecar = TunnelSidecar::for_instance_with_runtime_dir(
+                ContainerRuntime::Podman,
+                cfg,
+                &dir,
+                &dir,
+            );
+            let file = sidecar.write_secret_env_file().unwrap().unwrap();
+            std::fs::read_to_string(file.as_path()).unwrap()
+        };
+
+        let off = read(netbird_cfg());
+        assert!(!off.contains("NB_ENABLE_ROSENPASS"), "{off}");
+        assert!(!off.contains("NB_ROSENPASS_PERMISSIVE"), "{off}");
+
+        let strict = read(TunnelSidecarConfig {
+            netbird_rosenpass: true,
+            ..netbird_cfg()
+        });
+        assert!(strict.contains("NB_ENABLE_ROSENPASS=true\n"), "{strict}");
+        assert!(!strict.contains("NB_ROSENPASS_PERMISSIVE"), "{strict}");
+
+        let permissive = read(TunnelSidecarConfig {
+            netbird_rosenpass: true,
+            netbird_rosenpass_permissive: true,
+            ..netbird_cfg()
+        });
+        assert!(permissive.contains("NB_ENABLE_ROSENPASS=true\n"), "{permissive}");
+        assert!(
+            permissive.contains("NB_ROSENPASS_PERMISSIVE=true\n"),
+            "{permissive}"
+        );
+        // The credential lines stay intact and the key is never lost.
+        assert!(permissive.contains("NB_SETUP_KEY=setup-key-1\n"), "{permissive}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rosenpass_hash_changes_with_the_switch_but_not_peer_identity() {
+        let base = netbird_cfg();
+        let on = TunnelSidecarConfig {
+            netbird_rosenpass: true,
+            netbird_rosenpass_permissive: true,
+            ..base.clone()
+        };
+        assert_ne!(
+            base.config_hash(SALT, IMAGE_ID),
+            on.config_hash(SALT, IMAGE_ID)
+        );
+        // Toggling Rosenpass must not enrol a fresh peer: the state volume
+        // covers only instance, management URL, and setup key.
+        assert_eq!(
+            base.netbird_state_volume("test-instance", SALT),
+            on.netbird_state_volume("test-instance", SALT)
+        );
+    }
+
+    #[test]
+    fn permissive_without_enable_is_rejected() {
+        let cfg = TunnelSidecarConfig {
+            netbird_rosenpass_permissive: true,
+            ..netbird_cfg()
+        };
+        let error = cfg.validate().unwrap_err();
+        assert!(
+            error.contains("SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE"),
+            "{error}"
+        );
+        let ok = TunnelSidecarConfig {
+            netbird_rosenpass: true,
+            ..cfg
+        };
+        assert!(ok.validate().is_ok());
     }
 
     #[cfg(unix)]
