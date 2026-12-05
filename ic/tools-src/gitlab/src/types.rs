@@ -245,6 +245,14 @@ pub enum GitlabAction {
         path: String,
         #[serde(rename = "ref")]
         ref_: String,
+        /// First byte of the file to return (default 0). Advance with
+        /// `next_start_byte` from a truncated response (WI#1049).
+        #[serde(default)]
+        start_byte: Option<u64>,
+        /// Window size in bytes (default 4096, capped at 32768). Base64
+        /// encoding expands 4/3; ask for less to see plain text guaranteed.
+        #[serde(default)]
+        max_bytes: Option<u64>,
     },
     CreateOrUpdateFile {
         #[serde(alias = "project_id", deserialize_with = "deserialize_project")]

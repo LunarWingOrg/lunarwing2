@@ -55,8 +55,12 @@ impl exports::lunarwing::agent::tool::Guest for GitlabTool {
          with all_pages=true for a bounded, single-approval inventory across Issue and \
          Task types. search_blobs takes optional ref (branch, tag, or commit SHA) and \
          searches only the project's default branch when it is omitted, so branch-only \
-         files need ref. approve_merge_request requires the current head sha; \
-         unapprove_merge_request removes only the token user's approval. Bad parameter \
+         files need ref. get_file_content returns a bounded byte window (start_byte, \
+         max_bytes) of a repository file with size/truncated/next_start_byte so a \
+         large source file can be read in parts; content is plain text when the \
+         window is UTF-8 and base64 otherwise. approve_merge_request requires the \
+         current head sha; unapprove_merge_request removes only the token user's \
+         approval. Bad parameter \
          names are rejected with the action's valid set. Calls require approval unless \
          you choose to always allow this tool."
             .to_string()
@@ -304,7 +308,16 @@ fn execute_with(
             project,
             path,
             ref_,
-        } => api::get_file_content(&client, &project, &path, &ref_)?,
+            start_byte,
+            max_bytes,
+        } => api::get_file_content(
+            &client,
+            &project,
+            &path,
+            &ref_,
+            start_byte.unwrap_or(0),
+            max_bytes.unwrap_or(api::FILE_READ_DEFAULT_BYTES),
+        )?,
         GitlabAction::CreateOrUpdateFile {
             project,
             path,
@@ -542,7 +555,7 @@ mod tests {
         .expect_err("branch must be rejected");
         assert_eq!(
             error,
-            "Invalid GitLab parameters: branch not valid for get_file_content; use ref. Valid: [project, path, ref]"
+            "Invalid GitLab parameters: branch not valid for get_file_content; use ref. Valid: [project, path, ref, start_byte, max_bytes]"
         );
 
         let error = validated_action(r#"{"action":"list_projects","query":"lunarwing"}"#)

@@ -565,21 +565,132 @@ pub fn delete_branch(client: &GitlabClient, project: &str, branch: &str) -> Resu
     Ok(json!({ "deleted": branch }))
 }
 
+/// Default window of file bytes returned by `get_file_content` (WI#1049).
+///
+/// Engine v2 caps every ActionResult at 8,000 characters, so a whole large
+/// source file was cut mid-base64 with no way to continue. 4 KiB covers the
+/// frame plus metadata in one readable response with room to spare.
+pub const FILE_READ_DEFAULT_BYTES: u64 = 4 * 1024;
+
+/// Largest window a caller may request. Base64 of this is ~43K chars, well
+/// past the ActionResult cap by design: the caller asked for it.
+const FILE_READ_MAX_BYTES: u64 = 32 * 1024;
+
+/// Largest file the raw route will buffer in the 10 MB guest (WI#1049).
+///
+/// Above this a size-aware error is returned from the HEAD metadata alone, so
+/// the whole body is never allocated on the way to a trap.
+const FILE_READ_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a repository file as a bounded byte window (WI#1049).
+///
+/// The JSON file route base64-encodes the entire file into a `Value` tree,
+/// which traps the guest on a large source file before any output is built.
+/// This reads `HEAD` metadata first, refuses files above
+/// [`FILE_READ_MAX_FILE_BYTES`] without fetching them, then pulls the raw
+/// bytes and returns only the requested window. `content` is plain text when
+/// the window is valid UTF-8 and base64 otherwise; `encoding` says which.
 pub fn get_file_content(
     client: &GitlabClient,
     project: &str,
     path: &str,
     ref_: &str,
+    start_byte: u64,
+    max_bytes: u64,
 ) -> Result<Value, String> {
     validate_file_path(path)?;
     require_nonempty("ref", ref_)?;
-    let endpoint = format!(
-        "/projects/{}/repository/files/{}?ref={}",
+    let max_bytes = max_bytes.clamp(1, FILE_READ_MAX_BYTES);
+    let file_endpoint = format!(
+        "/projects/{}/repository/files/{}",
         project_path(project)?,
-        url_encode(path),
-        url_encode(ref_)
+        url_encode(path)
     );
-    client.request_json("GET", &endpoint, None)
+    let raw_endpoint = format!("{file_endpoint}/raw?ref={}", url_encode(ref_));
+
+    let metadata = client
+        .request_file_metadata(&format!("{file_endpoint}/raw?ref={}", url_encode(ref_)))
+        .map_err(|error| not_found_hint(error, path))?;
+    if metadata.size > FILE_READ_MAX_FILE_BYTES {
+        return Err(format!(
+            "File {path} is {} bytes, above the {} byte bounded-read limit. \
+             Returned content is capped in any case: use search_blobs for \
+             targeted snippets, or read a smaller file.",
+            metadata.size, FILE_READ_MAX_FILE_BYTES
+        ));
+    }
+    if start_byte >= metadata.size {
+        return Err(format!(
+            "start_byte {start_byte} is at or past the end of {path} ({} bytes)",
+            metadata.size
+        ));
+    }
+
+    let raw = client.request_file_raw(&raw_endpoint)?;
+    let size = metadata.size.max(raw.size);
+    let start = start_byte.min(size);
+    let end = start.saturating_add(max_bytes).min(size);
+    let window = raw
+        .body
+        .get(start as usize..end as usize)
+        .ok_or_else(|| format!("GitLab returned {} bytes for a {size} byte file", raw.body.len()))?;
+    let (content, encoding) = match std::str::from_utf8(window) {
+        Ok(text) => (text.to_string(), "text"),
+        Err(_) => (base64_encode(window), "base64"),
+    };
+
+    Ok(json!({
+        "file_path": path,
+        "file_name": path.rsplit('/').next().unwrap_or(path),
+        "ref": ref_,
+        "size": size,
+        "encoding": encoding,
+        "start_byte": start,
+        "end_byte": end,
+        "max_bytes": max_bytes,
+        "truncated": end < size,
+        "next_start_byte": (end < size).then_some(end),
+        "last_commit_id": metadata.last_commit_id.or(raw.last_commit_id),
+        "content": content,
+    }))
+}
+
+/// Turn a bare 404 into a path-aware message; other errors pass through.
+fn not_found_hint(error: String, path: &str) -> String {
+    if error.contains("HTTP 404") {
+        format!("{error} (file {path} does not exist at this ref)")
+    } else {
+        error
+    }
+}
+
+/// Standard base64 (with padding), matching GitLab's own file `encoding`.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        out.push(char::from(ALPHABET[(b[0] >> 2) as usize]));
+        out.push(char::from(
+            ALPHABET[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize],
+        ));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(b[2] & 0x3f) as usize])
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 pub struct FileUpdate<'a> {
