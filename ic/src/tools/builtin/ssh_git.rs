@@ -363,7 +363,8 @@ fn map_host_key_preflight_error(error: SshBridgeError) -> ToolError {
         SshBridgeError::ConnectionTimeout(secs) => ToolError::Timeout(Duration::from_secs(secs)),
         SshBridgeError::HostKeyMismatch { .. }
         | SshBridgeError::UnknownHostKey { .. }
-        | SshBridgeError::PermissionDenied(_) => ToolError::NotAuthorized(error.to_string()),
+        | SshBridgeError::PermissionDenied(_)
+        | SshBridgeError::KexPolicyViolation { .. } => ToolError::NotAuthorized(error.to_string()),
         other => ToolError::ExecutionFailed(other.to_string()),
     }
 }

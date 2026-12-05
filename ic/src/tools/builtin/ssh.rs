@@ -167,7 +167,8 @@ fn map_ssh_error(err: SshBridgeError) -> ToolError {
         SshBridgeError::AuthenticationFailed { .. }
         | SshBridgeError::HostKeyMismatch { .. }
         | SshBridgeError::UnknownHostKey { .. }
-        | SshBridgeError::PermissionDenied(_) => ToolError::NotAuthorized(err.to_string()),
+        | SshBridgeError::PermissionDenied(_)
+        | SshBridgeError::KexPolicyViolation { .. } => ToolError::NotAuthorized(err.to_string()),
         other => ToolError::ExecutionFailed(other.to_string()),
     }
 }
@@ -320,6 +321,12 @@ mod tests {
         assert!(matches!(
             map_ssh_error(SshBridgeError::ConnectionRefused("x".into())),
             ToolError::ExecutionFailed(_)
+        ));
+        assert!(matches!(
+            map_ssh_error(SshBridgeError::KexPolicyViolation {
+                negotiated: "curve25519-sha256".into()
+            }),
+            ToolError::NotAuthorized(_)
         ));
     }
 }
