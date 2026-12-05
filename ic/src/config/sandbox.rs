@@ -67,6 +67,18 @@ pub struct SandboxTunnelModeConfig {
     pub image: Option<String>,
     pub netbird_management_url: Option<String>,
     pub netbird_setup_key: Option<SecretString>,
+    /// `SANDBOX_TUNNEL_NETBIRD_ROSENPASS`: opt-in post-quantum key exchange.
+    ///
+    /// NetBird deprecated Rosenpass in v0.82.0 and hides the client flag, so
+    /// the switch is ours to keep until the upstream replacement lands. It is
+    /// plumbed through to `NB_ENABLE_ROSENPASS` / `NB_ROSENPASS_PERMISSIVE`
+    /// and never hard-wires the mechanism into the binary.
+    pub netbird_rosenpass: bool,
+    /// `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE`: permissive Rosenpass.
+    ///
+    /// Strict mode only talks to other Rosenpass peers, so permissive is the
+    /// default for a herd with mixed NetBird versions.
+    pub netbird_rosenpass_permissive: bool,
     pub wireguard_config: Option<PathBuf>,
     /// WireGuard-only joined-run resolvers; NetBird validation rejects these.
     pub dns: Vec<IpAddr>,
@@ -137,6 +149,11 @@ impl SandboxTunnelModeConfig {
             netbird_management_url: optional_env("SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL")?,
             netbird_setup_key: optional_env("SANDBOX_TUNNEL_NETBIRD_SETUP_KEY")?
                 .map(SecretString::from),
+            netbird_rosenpass: parse_bool_env("SANDBOX_TUNNEL_NETBIRD_ROSENPASS", false)?,
+            netbird_rosenpass_permissive: parse_bool_env(
+                "SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE",
+                false,
+            )?,
             wireguard_config: optional_env("SANDBOX_TUNNEL_WIREGUARD_CONFIG")?.map(PathBuf::from),
             dns: parse_ip_list_env("SANDBOX_TUNNEL_DNS")?,
             wireguard_canary: parse_optional_ip_env("SANDBOX_TUNNEL_WIREGUARD_CANARY")?,
@@ -162,6 +179,8 @@ impl SandboxTunnelModeConfig {
             image: self.image.clone(),
             netbird_management_url: self.netbird_management_url.clone(),
             netbird_setup_key: self.netbird_setup_key.clone(),
+            netbird_rosenpass: self.netbird_rosenpass,
+            netbird_rosenpass_permissive: self.netbird_rosenpass_permissive,
             wireguard_config: self.wireguard_config.clone(),
             dns: self.dns.clone(),
             wireguard_canary: self.wireguard_canary,
@@ -1170,6 +1189,8 @@ mod tests {
                 "SANDBOX_TUNNEL_WIREGUARD_CANARY",
                 "SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL",
                 "SANDBOX_TUNNEL_NETBIRD_SETUP_KEY",
+                "SANDBOX_TUNNEL_NETBIRD_ROSENPASS",
+                "SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE",
                 "SANDBOX_TUNNEL_WIREGUARD_CONFIG",
                 "SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS",
             ] {
@@ -1309,6 +1330,48 @@ mod tests {
         let error = SandboxModeConfig::resolve(&crate::settings::Settings::default())
             .expect_err("over the cap must fail");
         assert!(error.to_string().contains("at most 600 seconds"));
+    }
+
+    #[test]
+    fn tunnel_netbird_rosenpass_env_resolves_and_defaults_off() {
+        let _guard = crate::config::helpers::lock_env();
+        clear_tunnel_env();
+        // SAFETY: Under ENV_MUTEX, no concurrent env access.
+        unsafe {
+            std::env::set_var("SANDBOX_NETWORK", "tunnel");
+            std::env::set_var(
+                "SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL",
+                "https://nb.example.com",
+            );
+            std::env::set_var("SANDBOX_TUNNEL_NETBIRD_SETUP_KEY", "key-1");
+        }
+        let off = SandboxModeConfig::resolve(&crate::settings::Settings::default())
+            .expect("valid tunnel config")
+            .to_sandbox_config();
+        let tunnel = off.tunnel.expect("tunnel settings");
+        assert!(!tunnel.netbird_rosenpass);
+        assert!(!tunnel.netbird_rosenpass_permissive);
+
+        // SAFETY: Under ENV_MUTEX, no concurrent env access.
+        unsafe {
+            std::env::set_var("SANDBOX_TUNNEL_NETBIRD_ROSENPASS", "TRUE");
+            std::env::set_var("SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE", "1");
+        }
+        let on = SandboxModeConfig::resolve(&crate::settings::Settings::default())
+            .expect("rosenpass config")
+            .to_sandbox_config();
+        let tunnel = on.tunnel.expect("tunnel settings");
+        assert!(tunnel.netbird_rosenpass);
+        assert!(tunnel.netbird_rosenpass_permissive);
+
+        // SAFETY: Under ENV_MUTEX, no concurrent env access.
+        unsafe { std::env::set_var("SANDBOX_TUNNEL_NETBIRD_ROSENPASS", "maybe") };
+        let error = SandboxModeConfig::resolve(&crate::settings::Settings::default())
+            .expect_err("invalid bool must fail");
+        assert!(
+            error.to_string().contains("must be 'true' or 'false'"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod ssh_agent;
 pub mod ssh_api;
 pub mod ssh_client;
 pub mod ssh_hostkeys;
+pub mod ssh_kex;
 pub mod ssh_secrets;
 mod store_adapter;
 

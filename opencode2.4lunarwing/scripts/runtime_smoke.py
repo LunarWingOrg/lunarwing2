@@ -413,11 +413,21 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
     import config_integrity  # co-located; keeps the smoke importable alone
 
     class _TransportReader(config_integrity.Reader):
+        # WI#1047: the transport's own read catches only OSError and happily
+        # opens a FIFO. Surface a decode failure as the reader protocol's
+        # Unreadable instead of letting UnicodeDecodeError escape the suite.
         def read_text(self, path: str) -> str | None:
             try:
                 return transport.read_text(path)
-            except OSError:
-                return None
+            except OSError as exc:
+                raise config_integrity.Unreadable(f"{path}: {exc}") from exc
+            except UnicodeDecodeError as exc:
+                raise config_integrity.Unreadable(
+                    f"{path} is not valid UTF-8: {exc.reason}"
+                ) from exc
+            except subprocess.SubprocessError as exc:
+                # A FIFO blocks `cat` for the exec timeout (container profile).
+                raise config_integrity.Unreadable(f"{path}: {exc}") from exc
 
         def is_file(self, path: str) -> bool:
             try:
@@ -425,9 +435,12 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
             except OSError:
                 return False
 
-    report = config_integrity.resolve(env, _TransportReader())
+    try:
+        report = config_integrity.resolve(env, _TransportReader())
+    except config_integrity.Unreadable as exc:
+        return CheckResult("base_url", False, f"config unreadable: {exc}")
     if report.get("error"):
-        return CheckResult("base_url", False, f"config unreadable: {report['error']}")
+        return CheckResult("base_url", False, str(report["error"]))
     return CheckResult(
         "base_url",
         bool(report.get("ok")),
@@ -501,14 +514,24 @@ def run_checks(
         ws_port = int(env.get("WS_PORT", "0"))
     except ValueError:
         ws_port = 0
-    return [
-        check_service_config(transport, env),
-        check_opentunnel_identity(transport, env),
-        check_listeners(transport, health_port, ws_port or None),
-        check_share_disabled(transport, config_path),
-        check_base_url_pinned(transport, env),
-        check_remote_refused(transport, wrapper),
-    ]
+    checks = (
+        ("service_config", lambda: check_service_config(transport, env)),
+        ("opentunnel_identity", lambda: check_opentunnel_identity(transport, env)),
+        ("listeners", lambda: check_listeners(transport, health_port, ws_port or None)),
+        ("share_disabled", lambda: check_share_disabled(transport, config_path)),
+        ("base_url", lambda: check_base_url_pinned(transport, env)),
+        ("remote_refused", lambda: check_remote_refused(transport, wrapper)),
+    )
+    # WI#1047: one raising check used to take the whole suite down with a
+    # traceback, so a corrupt agent-writable file scored as a crash rather
+    # than a FAIL beside the other results.
+    results: list[CheckResult] = []
+    for name, check in checks:
+        try:
+            results.append(check())
+        except Exception as exc:  # noqa: BLE001 - one check must not kill all
+            results.append(CheckResult(name, False, f"check raised: {exc}"))
+    return results
 
 
 def build_env(transport: Transport, health_port: int) -> dict[str, str]:

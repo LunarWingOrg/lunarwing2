@@ -98,6 +98,13 @@ line cap.
   tools (screenshot, status) run without a prompt. With
   `--interactive-only` no tool of the server runs from a routine,
   background job, mission or shared conversation.
+- **The TTL must not race the approval.** The frame TTL runs from the
+  capture while the approval latency is human-paced (WI#1041), so an input
+  that presents an expired frame captures the same output and area again and
+  sends the input against that capture. The coordinates were already checked
+  against the old image and the refresh must keep the same pixel grid; only a
+  resolution or scale change refuses and asks for a new screenshot, because
+  the pixels then mean something else.
 - **Logs.** Image bytes are never in tool text, previews, events or
   `Debug` output. Two existing DEBUG/TRACE paths log full provider request
   bodies (the cloud chat client at DEBUG, rig-core at TRACE). They already

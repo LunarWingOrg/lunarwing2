@@ -40,6 +40,14 @@ netbird status --check startup
 netbird expose --help
 ```
 
+Rosenpass is irrelevant to this path: `netbird expose` rides an already-enrolled
+peer, and LunarWing never runs `netbird up`, so the Rosenpass switch cannot be
+set from here. Enable it on the host's own client configuration if wanted —
+upstream deprecated it in v0.82.0, see the
+[sandbox tunnel guide](SANDBOX_TUNNEL_NETWORKING.md#rosenpass-post-quantum-key-exchange).
+The sandbox sidecar is different: it *does* run `netbird up` inside its own
+container and carries `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` for exactly that.
+
 Set up Reverse Proxy, DNS, certificates and Peer Expose for a dedicated peer
 group using the upstream instructions for your deployed NetBird version:
 

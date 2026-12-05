@@ -125,6 +125,11 @@ pub enum SshBridgeError {
     #[error("Connection refused: {0}")]
     ConnectionRefused(String),
 
+    #[error(
+        "KEX policy requires hybrid (mlkem768x25519-sha256) but the session negotiated {negotiated}"
+    )]
+    KexPolicyViolation { negotiated: String },
+
     #[error("Authentication failed for {user}@{host}")]
     AuthenticationFailed { user: String, host: String },
 

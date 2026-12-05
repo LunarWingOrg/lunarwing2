@@ -1,6 +1,6 @@
 [package]
 name = "gitlab-tool"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2024"
 publish = false
 description = "Self-hosted GitLab REST API tool for LunarWing"

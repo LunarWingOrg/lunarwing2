@@ -49,7 +49,7 @@ pub use secrets_tools::{SecretDeleteTool, SecretListTool};
 pub use shell::ShellTool;
 pub use skill_tools::{SkillInstallTool, SkillListTool, SkillRemoveTool, SkillSearchTool};
 pub use ssh::SshTool;
-pub use ssh_git::SshGitTool;
+pub use ssh_git::{SshGitTool, git_ssh_command_for_test};
 pub use time::TimeTool;
 pub use tool_info::ToolInfoTool;
 pub(crate) use tool_info::{engine_action_info, requested_tool_name};

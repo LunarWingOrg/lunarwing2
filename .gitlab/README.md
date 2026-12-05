@@ -750,7 +750,15 @@ host's concurrent builds before retrying manually.
   cannot be opened, that line says no crates were checked for yanks instead of
   claiming a clean yank scan. The job requires exactly one `advisory-db-*`
   checkout and fails on zero or multiple directories rather than guessing;
-  cargo-audit failures also fail the job. cargo-audit does not read
+  cargo-audit failures also fail the job. WI#1044 keeps a github.com outage
+  from reding a root: each root gets one bounded (600s `timeout`) attempt and,
+  if it fails with an advisory-db fetch diagnostic, one `--offline` retry
+  (300s) against the cached db. A cached-db verdict is labelled in the root
+  line and counted in the summary ("N root(s) audited against the cached db
+  only"), so a stale cache is never silently presented as a fresh fetch; a
+  root that fails offline too still fails, and a real advisory verdict is
+  never retried. `cargo-deny --offline` is a global flag and must precede the
+  `deny` subcommand. cargo-audit does not read
   `ic/deny.toml`, and there are no override-specific advisory acceptances
   today. To accept one, add an explicit `--ignore RUSTSEC-YYYY-NNNN` only to the
   override audit in `.gitlab/scripts/check-satellite-advisories.sh`, with an

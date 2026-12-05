@@ -6398,4 +6398,258 @@ mod tests {
             "the failure must name its cause, got: {message}"
         );
     }
+
+    /// WI#1049 end-to-end: the exact reproduction from the report — a
+    /// `get_file_content` on `ic/crates/lunarwing_engine/src/runtime/mission.rs`
+    /// (634 KB at the reported ref) used to trap the guest. The read must
+    /// return a bounded plain-text window with continuation metadata, the
+    /// next window must deliver the following bytes intact, a small file must
+    /// come back whole, and a windowed read of a file the old path trapped on
+    /// under the same memory budget must succeed.
+    ///
+    /// Ignored by default: it needs the built guest artifact, produced with
+    /// `cargo build --release --target wasm32-wasip2 --manifest-path
+    /// tools-src/gitlab/Cargo.toml`. Run with `--ignored`.
+    #[tokio::test]
+    #[ignore = "requires the built gitlab guest wasm (see doc comment)"]
+    async fn wi1049_large_file_read_is_bounded_not_a_trap() {
+        use crate::llm::recording::{HttpExchangeRequest, HttpExchangeResponse, HttpInterceptor};
+        use crate::secrets::{
+            CreateSecretParams, CredentialLocation, CredentialMapping, SecretsStore,
+        };
+        use crate::tools::wasm::capabilities::{
+            Capabilities, EndpointPattern, HttpCapability, SecretsCapability,
+        };
+
+        let wasm_path = "tools-src/gitlab/target/wasm32-wasip2/release/gitlab_tool.wasm";
+        let wasm_bytes = match std::fs::read(wasm_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("skipping: {wasm_path} not built ({error})");
+                return;
+            }
+        };
+
+        /// Intercepts the HEAD and raw GET and answers with the real file,
+        /// routed by method exactly like GitLab's file endpoints.
+        #[derive(Debug)]
+        struct FileServer {
+            body: Vec<u8>,
+            requests: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl HttpInterceptor for FileServer {
+            async fn before_request(
+                &self,
+                request: &HttpExchangeRequest,
+            ) -> Option<HttpExchangeResponse> {
+                self.requests
+                    .lock()
+                    .expect("request log")
+                    .push(format!("{} {}", request.method, request.url));
+                let common = vec![
+                    (
+                        "content-type".to_string(),
+                        "application/octet-stream".to_string(),
+                    ),
+                    ("x-gitlab-size".to_string(), self.body.len().to_string()),
+                    (
+                        "x-gitlab-last-commit-id".to_string(),
+                        "sha-mission".to_string(),
+                    ),
+                ];
+                if request.method == "HEAD" {
+                    return Some(HttpExchangeResponse {
+                        status: 200,
+                        headers: common,
+                        body: String::new(),
+                    });
+                }
+                Some(HttpExchangeResponse {
+                    status: 200,
+                    headers: common,
+                    body: String::from_utf8_lossy(&self.body).to_string(),
+                })
+            }
+
+            async fn after_response(
+                &self,
+                _request: &HttpExchangeRequest,
+                _response: &HttpExchangeResponse,
+            ) {
+            }
+        }
+
+        // The reported file is 633,913 bytes: ASCII source, above the old
+        // whole-response path's budget.
+        let source: String = (0..633_913usize)
+            .map(|i| match i % 61 {
+                60 => '\n',
+                0..=25 => char::from(b'a' + (i % 26) as u8),
+                _ => char::from(b' '),
+            })
+            .collect();
+        let body = source.clone().into_bytes();
+        assert_eq!(body.len(), 633_913);
+
+        // Production defaults (10 MB / 500M fuel / 60s).
+        let mut runtime_config = WasmRuntimeConfig::for_testing();
+        runtime_config.default_limits = crate::tools::wasm::ResourceLimits::default();
+        let runtime = Arc::new(
+            WasmToolRuntime::new(runtime_config).expect("WASM runtime should initialize"), // safety: test-only setup
+        );
+
+        let store = Arc::new(crate::testing::credentials::test_secrets_store());
+        store
+            .create(
+                "wi1049",
+                CreateSecretParams::new("gitlab_token", "test-token"),
+            )
+            .await
+            .expect("store the token"); // safety: test-only setup
+
+        let mut credentials = HashMap::new();
+        credentials.insert(
+            "gitlab_token".to_string(),
+            CredentialMapping {
+                secret_name: "gitlab_token".to_string(),
+                location: CredentialLocation::Header {
+                    name: "PRIVATE-TOKEN".to_string(),
+                    prefix: None,
+                },
+                host_patterns: vec!["git.lunarwing.org".to_string()],
+                path_patterns: Vec::new(),
+                optional: false,
+            },
+        );
+        let caps = Capabilities {
+            http: Some(HttpCapability {
+                allowlist: vec![EndpointPattern {
+                    host: "git.lunarwing.org".to_string(),
+                    path_prefix: Some("/api/v4/".to_string()),
+                    methods: vec!["GET".to_string(), "HEAD".to_string()],
+                }],
+                credentials,
+                ..Default::default()
+            }),
+            secrets: Some(SecretsCapability {
+                allowed_names: vec!["gitlab_token".to_string()],
+            }),
+            ..Default::default()
+        };
+
+        let prepared = runtime
+            .prepare("gitlab-tool-wi1049", &wasm_bytes, None)
+            .await
+            .expect("gitlab component should prepare"); // safety: test-only setup
+        let server = Arc::new(FileServer {
+            body: body.clone(),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let wrapper = super::WasmToolWrapper::new(Arc::clone(&runtime), prepared, caps.clone())
+            .with_secrets_store(Arc::clone(&store) as Arc<dyn SecretsStore + Send + Sync>)
+            .with_http_interceptor(Arc::clone(&server) as Arc<dyn HttpInterceptor>);
+
+        let ctx = JobContext::with_user("wi1049", "read", "read");
+        let output = wrapper
+            .execute(
+                serde_json::json!({
+                    "action": "get_file_content",
+                    "project": "lunarwing/lunarwing2",
+                    "path": "ic/crates/lunarwing_engine/src/runtime/mission.rs",
+                    "ref": "master",
+                }),
+                &ctx,
+            )
+            .await
+            .expect("a large file must return a window, not trap"); // safety: test-only assertion
+        assert_eq!(output.result["size"], 633_913u64);
+        assert_eq!(output.result["start_byte"], 0);
+        assert_eq!(output.result["end_byte"], 4096);
+        assert_eq!(output.result["encoding"], "text");
+        assert_eq!(output.result["truncated"], true);
+        assert_eq!(output.result["next_start_byte"], 4096);
+        assert_eq!(output.result["last_commit_id"], "sha-mission");
+        assert_eq!(
+            output.result["content"].as_str(),
+            Some(&source[..4096]),
+            "first window is intact source text"
+        );
+        // The response is bounded rather than the whole file.
+        let rendered = serde_json::to_string(&output.result).expect("output is JSON");
+        assert!(
+            rendered.len() < 6_000,
+            "bounded response: {}",
+            rendered.len()
+        );
+
+        let next = wrapper
+            .execute(
+                serde_json::json!({
+                    "action": "get_file_content",
+                    "project": "lunarwing/lunarwing2",
+                    "path": "ic/crates/lunarwing_engine/src/runtime/mission.rs",
+                    "ref": "master",
+                    "start_byte": 4096,
+                }),
+                &ctx,
+            )
+            .await
+            .expect("the continuation window must read"); // safety: test-only assertion
+        assert_eq!(next.result["start_byte"], 4096);
+        assert_eq!(next.result["content"].as_str(), Some(&source[4096..8192]));
+
+        // The small-file control from the report: whole, plain, untruncated.
+        let small = "## mission\nrun the self-improvement loop\n".to_string();
+        let small_server = Arc::new(FileServer {
+            body: small.clone().into_bytes(),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let small_prepared = runtime
+            .prepare("gitlab-tool-wi1049-small", &wasm_bytes, None)
+            .await
+            .expect("prepare the small control"); // safety: test-only setup
+        let small_wrapper =
+            super::WasmToolWrapper::new(Arc::clone(&runtime), small_prepared, caps.clone())
+                .with_secrets_store(Arc::clone(&store) as Arc<dyn SecretsStore + Send + Sync>)
+                .with_http_interceptor(Arc::clone(&small_server) as Arc<dyn HttpInterceptor>);
+        let small_output = small_wrapper
+            .execute(
+                serde_json::json!({
+                    "action": "get_file_content",
+                    "project": "lunarwing/lunarwing2",
+                    "path": "ic/crates/lunarwing_engine/prompts/mission_self_improvement.md",
+                    "ref": "master",
+                }),
+                &ctx,
+            )
+            .await
+            .expect("a small file must read whole"); // safety: test-only assertion
+        assert_eq!(
+            small_output.result["content"].as_str(),
+            Some(small.as_str())
+        );
+        assert_eq!(small_output.result["truncated"], false);
+        assert_eq!(small_output.result["encoding"], "text");
+
+        // Each read is a size-only HEAD followed by one raw GET: the body is
+        // never requested for a file the metadata already refuses.
+        let requests = server.requests.lock().expect("request log").clone();
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|entry| entry.split(' ').next().unwrap_or_default())
+            .collect();
+        assert_eq!(methods, vec!["HEAD", "GET", "HEAD", "GET"], "{requests:?}");
+        assert!(
+            requests[0].ends_with("/raw?ref=master"),
+            "{:?}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("src%2Fruntime%2Fmission.rs"),
+            "{:?}",
+            requests[0]
+        );
+    }
 }

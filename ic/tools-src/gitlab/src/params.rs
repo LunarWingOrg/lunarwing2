@@ -113,7 +113,10 @@ pub(crate) const ACTION_PARAMS: &[(&str, &[&str])] = &[
     ("get_branch", &["project", "branch"]),
     ("create_branch", &["project", "branch", "ref"]),
     ("delete_branch", &["project", "branch"]),
-    ("get_file_content", &["project", "path", "ref"]),
+    (
+        "get_file_content",
+        &["project", "path", "ref", "start_byte", "max_bytes"],
+    ),
     (
         "create_or_update_file",
         &[
@@ -478,7 +481,7 @@ mod tests {
         .expect_err("branch must be rejected");
         assert_eq!(
             error,
-            "branch not valid for get_file_content; use ref. Valid: [project, path, ref]"
+            "branch not valid for get_file_content; use ref. Valid: [project, path, ref, start_byte, max_bytes]"
         );
 
         let error = validate(r#"{"action":"list_projects","query":"lunarwing"}"#)
