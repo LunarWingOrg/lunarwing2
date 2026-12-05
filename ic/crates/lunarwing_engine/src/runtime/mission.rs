@@ -14140,6 +14140,76 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
         mgr.shutdown().await;
     }
 
+    /// WI#1060: the bridge stamps a post-publication delivery failure with the
+    /// same notice shape the shutdown window uses, keyed by thread id — a
+    /// repeat for the same thread refreshes the entry instead of duplicating
+    /// it, and the boot sweep then delivers it.
+    #[tokio::test]
+    async fn undelivered_outcome_notice_is_stamped_and_refreshed_per_thread() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let mission = Mission::new(
+            ProjectId::new(),
+            "test-user",
+            "undelivered",
+            "goal",
+            MissionCadence::Manual,
+        );
+        store.save_mission(&mission).await.unwrap();
+        let thread_id = ThreadId::new();
+        let mut notification = MissionNotification {
+            mission_id: mission.id,
+            mission_name: mission.name.clone(),
+            thread_id,
+            user_id: mission.user_id.clone(),
+            notify_channels: vec!["xmpp".into()],
+            response: Some("first attempt".into()),
+            is_error: true,
+        };
+
+        assert!(
+            mgr.record_undelivered_outcome_notification(&notification)
+                .await
+        );
+        notification.response = Some("second attempt".into());
+        assert!(
+            mgr.record_undelivered_outcome_notification(&notification)
+                .await
+        );
+
+        let saved = store.load_mission(mission.id).await.unwrap().unwrap();
+        let stamps = saved
+            .metadata
+            .get(PENDING_OUTCOME_NOTIFICATION_KEY)
+            .and_then(|stamps| stamps.as_object())
+            .expect("the owed notice is stamped");
+        assert_eq!(stamps.len(), 1, "one thread keeps one notice entry");
+        let entry = stamps.get(&thread_id.0.to_string()).expect("the entry");
+        assert_eq!(
+            entry.get("response").and_then(|v| v.as_str()),
+            Some("second attempt")
+        );
+        assert_eq!(entry.get("is_error").and_then(|v| v.as_bool()), Some(true));
+
+        let mut rx = mgr.subscribe_notifications();
+        assert_eq!(
+            mgr.deliver_pending_outcome_notifications().await.unwrap(),
+            vec![mission.id],
+            "the boot sweep retries the stamped notice"
+        );
+        let delivered = rx.try_recv().expect("the owed notice is delivered");
+        assert_eq!(delivered.response.as_deref(), Some("second attempt"));
+        let cleared = store.load_mission(mission.id).await.unwrap().unwrap();
+        assert!(
+            cleared
+                .metadata
+                .get(PENDING_OUTCOME_NOTIFICATION_KEY)
+                .is_none(),
+            "delivery acknowledges the stamp"
+        );
+        mgr.shutdown().await;
+    }
+
     /// WI#339 (AE-5): MaxIterations is notified as an error and never
     /// retried — at shutdown its notice is owed, so it is stamped and
     /// delivered at boot like any other non-retry outcome.
