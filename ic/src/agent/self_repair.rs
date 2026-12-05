@@ -1,6 +1,6 @@
 //! Self-repair for stuck jobs and broken tools.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1554,20 +1554,11 @@ mod tests {
 
         let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3).with_store(db);
 
-        let detected = repair.detect_broken_tools().await;
-        assert_eq!(
-            detected.len(),
-            2,
-            "first sweep announces the terminal tool too"
-        );
-        assert!(
-            detected.iter().all(|tool| tool.name != "stuck-tool")
-                || detected.iter().any(|tool| tool.name == "stuck-tool"),
-            "sanity: detection returns both tools"
-        );
+        // Sweep 1 announces both (the terminal one only for the owner alert).
+        assert_eq!(repair.detect_broken_tools().await.len(), 2);
 
-        // Second sweep: only the fresh tool is repairable. The count must be
-        // 1 based on the repairable set, not 2 from the raw DB rows.
+        // Sweep 2: only the fresh tool is repairable. The count must be 1
+        // based on the repairable set, not 2 from the raw DB rows.
         let detected = repair.detect_broken_tools().await;
         assert_eq!(detected.len(), 1);
         assert_eq!(detected[0].name, "fresh-tool");
@@ -1576,11 +1567,19 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("Detected 2 broken tools needing repair"))
             {
-                return Ok(());
+                return Err(format!(
+                    "terminal tool inflated the repair count:\n{lines:#?}"
+                ));
             }
-            Err(format!(
-                "expected a count of 1 repairable tool, got:\n{lines:#?}"
-            ))
+            if !lines
+                .iter()
+                .any(|line| line.contains("Detected 1 broken tools needing repair"))
+            {
+                return Err(format!(
+                    "expected a count of 1 repairable tool:\n{lines:#?}"
+                ));
+            }
+            Ok(())
         });
     }
 
@@ -1634,6 +1633,9 @@ mod tests {
     /// per boot. Otherwise the attempt counter never reaches the max, the
     /// terminal filter never engages, and the watchdog retries + alerts
     /// every check interval forever.
+    ///
+    /// WI#1043: the short-circuit now also charges the attempt counter, so
+    /// the persisted row stops lying about how many repairs were spent.
     #[cfg(feature = "libsql")]
     #[tokio::test]
     async fn manual_required_without_builder_suppresses_future_cycles() {
@@ -1645,8 +1647,9 @@ mod tests {
         }
 
         // Store but NO builder: repair_broken_tool returns ManualRequired
-        // without incrementing the attempt counter.
-        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3).with_store(db);
+        // through the short-circuit path.
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
 
         let detected = repair.detect_broken_tools().await;
         assert_eq!(detected.len(), 1, "broken tool should be detected");
@@ -1662,6 +1665,11 @@ mod tests {
         assert!(
             repair.detect_broken_tools().await.is_empty(),
             "ManualRequired must be terminal: tool suppressed after the alert"
+        );
+        assert_eq!(
+            db.get_broken_tools(5).await.unwrap()[0].repair_attempts,
+            1,
+            "the short-circuit must record the spent attempt"
         );
     }
 
