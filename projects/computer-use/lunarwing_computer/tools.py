@@ -41,7 +41,8 @@ _FRAME_ID = {
     "type": "string", "pattern": "^[0-9a-f]{32}$",
     "description": (
         "frame_id returned by the latest desktop_screenshot or desktop_observe of the output you act on. Single "
-        "use: any input action, and desktop_wait, invalidates every earlier frame_id of every output."
+        "use: any input action, and desktop_wait, invalidates every earlier frame_id of every output. An "
+        "expired frame_id is refreshed by capturing the same area again, unless the output was resized."
     ),
 }
 _X = {"type": "integer", "minimum": 0, "description": "Horizontal pixel in the screenshot, 0 = left edge."}
@@ -110,8 +111,9 @@ TOOL_SPECS: List[ToolSpec] = [
         "Capture one monitor and return it as an image with a frame_id. Input tools take integer pixel "
         "coordinates in this image (origin top-left) plus this frame_id, which is valid for one input "
         "action within 60 seconds; any input action or desktop_wait invalidates the frame_id of every "
-        "screenshot taken before it. Take a screenshot before every input action and again afterwards to "
-        "check the result. To read small text, pass region (x, y, width, height in the pixels of the "
+        "screenshot taken before it. If an input presents an expired frame_id, the same area is captured "
+        "again and the input still runs, so a slow approval does not cost a turn. Take a screenshot "
+        "before every input action and again afterwards to check the result. To read small text, pass region (x, y, width, height in the pixels of the "
         "latest screenshot of the same output) for a sharper zoomed image; coordinates for that image's "
         "frame_id are then pixels of the zoomed image. " + UNTRUSTED,
         _schema({
