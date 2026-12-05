@@ -36,6 +36,35 @@ pub struct GitlabClient {
     recording: bool,
     #[cfg(test)]
     recorded_requests: RecordedRequests,
+    /// Test seam (WI#1049): canned responses replayed in order by a
+    /// recording client, so a multi-request flow (HEAD then GET) can be
+    /// exercised without the host.
+    #[cfg(test)]
+    canned: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<CannedResponse>>>,
+}
+
+/// One replayed test response for a recording client (WI#1049).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct CannedResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// File metadata from a `HEAD` on the repository file endpoint (WI#1049).
+#[derive(Debug)]
+pub struct FileMetadata {
+    pub size: u64,
+    pub last_commit_id: Option<String>,
+}
+
+/// Raw file bytes from the `/raw` repository file route (WI#1049).
+#[derive(Debug)]
+pub struct RawFile {
+    pub size: u64,
+    pub body: Vec<u8>,
+    pub last_commit_id: Option<String>,
 }
 
 /// Recorded (method, endpoint) pairs from a recording client (NX-6).
@@ -76,6 +105,10 @@ impl GitlabClient {
             recording: false,
             #[cfg(test)]
             recorded_requests: recorder(),
+            #[cfg(test)]
+            canned: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
         })
     }
 
@@ -88,7 +121,23 @@ impl GitlabClient {
             api_base: "https://gitlab-recording.invalid/api/v4".to_string(),
             recording: true,
             recorded_requests: recorded,
+            canned: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
         }
+    }
+
+    /// A recording client that replays `canned` responses in order instead of
+    /// erroring (WI#1049). Requests are still recorded; once the queue is
+    /// empty, requests fail like a plain recording client.
+    #[cfg(test)]
+    pub fn recording_with_responses(
+        recorded: RecordedRequests,
+        canned: Vec<CannedResponse>,
+    ) -> Self {
+        let mut client = Self::recording(recorded);
+        client.canned = std::sync::Arc::new(std::sync::Mutex::new(canned.into()));
+        client
     }
 
     pub fn request_json(
@@ -148,6 +197,40 @@ impl GitlabClient {
         let (status, bytes, headers) = self.send("GET", endpoint, None)?;
         ensure_success(status, &bytes)?;
         Ok(with_pagination(typed_page_value::<T>(&bytes)?, &headers))
+    }
+
+    /// Fetch a `HEAD` for a file metadata endpoint: the response has no body,
+    /// so a large file costs one header exchange instead of its full content
+    /// (WI#1049). GitLab reports the blob size (`x-gitlab-size`) and the
+    /// current `last_commit_id` on that route.
+    pub fn request_file_metadata(&self, endpoint: &str) -> Result<FileMetadata, String> {
+        let (status, bytes, headers) = self.send("HEAD", endpoint, None)?;
+        ensure_success(status, &bytes)?;
+        let size = header_u64(&headers, "x-gitlab-size")
+            .or_else(|| header_u64(&headers, "content-length"))
+            .ok_or_else(|| "GitLab did not report the file size".to_string())?;
+        Ok(FileMetadata {
+            size,
+            last_commit_id: header_value(&headers, "x-gitlab-last-commit-id"),
+        })
+    }
+
+    /// Fetch a repository file as raw bytes instead of the JSON envelope.
+    ///
+    /// The JSON form base64-encodes the whole file into a `Value` tree; the raw
+    /// route hands back the plain bytes, so a large source file needs one
+    /// buffer rather than the buffer plus decoded copy plus JSON tree
+    /// (WI#1049). `x-gitlab-size` is returned so a caller can slice against the
+    /// real length even when the request asked for a bounded read.
+    pub fn request_file_raw(&self, endpoint: &str) -> Result<RawFile, String> {
+        let (status, bytes, headers) = self.send("GET", endpoint, None)?;
+        ensure_success(status, &bytes)?;
+        let size = header_u64(&headers, "x-gitlab-size").unwrap_or(bytes.len() as u64);
+        Ok(RawFile {
+            size,
+            body: bytes,
+            last_commit_id: header_value(&headers, "x-gitlab-last-commit-id"),
+        })
     }
 
     pub fn resource_exists(&self, endpoint: &str) -> Result<bool, String> {
@@ -228,13 +311,29 @@ impl GitlabClient {
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>, String), String> {
         // NX-6 test seam: record instead of issuing, before any host call.
+        // A canned response, when one is queued, is replayed after recording
+        // (WI#1049 multi-request flows).
         #[cfg(test)]
         if self.recording {
             self.recorded_requests
                 .lock()
                 .expect("recorder lock")
                 .push((method.to_string(), endpoint.to_string()));
-            return Err("recording client captured the request without sending".to_string());
+            let next = self
+                .canned
+                .lock()
+                .expect("canned lock")
+                .pop_front();
+            return match next {
+                Some(response) => Ok((
+                    response.status,
+                    response.body,
+                    canned_headers_json(&response.headers),
+                )),
+                None => {
+                    Err("recording client captured the request without sending".to_string())
+                }
+            };
         }
         if !endpoint.starts_with('/') || endpoint.starts_with("//") {
             return Err("Invalid GitLab API endpoint".to_string());
@@ -345,6 +444,36 @@ fn display_origin(api_base: &str) -> String {
             })
         })
         .unwrap_or_else(|| "<invalid>".to_string())
+}
+
+/// Serialize canned test headers into the host's JSON header-map shape
+/// (WI#1049). Repeated names join with ", " like the live collector.
+#[cfg(test)]
+fn canned_headers_json(headers: &[(String, String)]) -> String {
+    let mut map = std::collections::HashMap::new();
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        map.entry(name)
+            .and_modify(|previous: &mut String| {
+                previous.push_str(", ");
+                previous.push_str(value);
+            })
+            .or_insert_with(|| value.clone());
+    }
+    serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Case-insensitive lookup in the host's JSON header map.
+fn header_value(headers_json: &str, wanted: &str) -> Option<String> {
+    let headers: serde_json::Map<String, Value> = serde_json::from_str(headers_json).ok()?;
+    headers
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        .and_then(|(_, value)| value.as_str().map(str::to_string))
+}
+
+fn header_u64(headers_json: &str, wanted: &str) -> Option<u64> {
+    header_value(headers_json, wanted)?.trim().parse().ok()
 }
 
 fn ensure_success(status: u16, body: &[u8]) -> Result<(), String> {
