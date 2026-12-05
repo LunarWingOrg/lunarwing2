@@ -220,6 +220,8 @@ SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90   # must be greater than zero, at most 60
 | `SANDBOX_TUNNEL_WIREGUARD_CANARY` | unset | one unicast IP; WireGuard only |
 | `SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL` | unset, required for `netbird` | `https://` URL without userinfo, query, or fragment |
 | `SANDBOX_TUNNEL_NETBIRD_SETUP_KEY` | unset, required for `netbird` | one token without whitespace; secret |
+| `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` | `false` | boolean; NetBird only, deprecated upstream |
+| `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE` | `false` | boolean; requires the enable above |
 | `SANDBOX_AUTO_PULL` | `true` in the daemon; `false` in mt-admin tenants | boolean |
 
 Three tunnel settings are parsed in every network mode, before the mode is
@@ -227,11 +229,13 @@ consulted: `SANDBOX_TUNNEL_DNS` must be a comma-separated list of valid IPv4 or
 IPv6 addresses, `SANDBOX_TUNNEL_WIREGUARD_CANARY` must be one valid IPv4 or IPv6
 address, and `SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS` must be an integer of at most
 600. A value that fails one of those checks is a configuration error at startup
-even on a `proxy-enforced` or `none` tenant. The other five — provider,
-image reference, management URL, setup key, and WireGuard config path/file —
-and the remaining semantic checks (non-unicast resolver or canary addresses,
-`SANDBOX_TUNNEL_DNS` with NetBird, a canary without WireGuard, and a timeout of
-zero) run only when `SANDBOX_NETWORK=tunnel`. A bad value there takes effect at
+even on a `proxy-enforced` or `none` tenant. The boolean keys (the two
+Rosenpass switches) are likewise parsed in every mode, so a bad value is always
+a startup error. The other five — provider, image reference, management URL,
+setup key, and WireGuard config path/file — and the remaining semantic checks
+(non-unicast resolver or canary addresses, `SANDBOX_TUNNEL_DNS` with NetBird, a
+canary or Rosenpass switch without their prerequisites, and a timeout of zero)
+run only when `SANDBOX_NETWORK=tunnel`. A bad value there takes effect at
 the next start once the network mode changes.
 
 DNS and canary addresses must be specified unicast IPs. Loopback, link-local,
@@ -491,6 +495,44 @@ NetBird loses public-name resolution at its first start after upgrading to this
 release, because the runtime-resolver allowance it used until then is gone.
 Configure a primary nameserver group with an overlay-reachable upstream before
 upgrading to keep public names, or accept peer and match-domain names only.
+
+### Rosenpass (post-quantum key exchange)
+
+NetBird deprecated Rosenpass in **v0.82.0** (netbirdio/netbird#8372) and hides
+`--enable-rosenpass` and `--rosenpass-permissive` from `netbird up --help`.
+The switches still work and the client prints its own deprecation warning.
+Upstream says a replacement is in testing; new deployments "should not enable
+it". LunarWing keeps an opt-in so the protection can be used now and the
+replacement swapped in later as a config and plumbing change, not a rewrite.
+
+```env
+# Optional, default off. Enables the deprecated Rosenpass key exchange.
+SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true
+# Optional, default off. Permissive mode while peers run mixed versions.
+SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=true
+```
+
+**Permissive is the fleet default and strict partitions the mesh.** A peer with
+Rosenpass enabled talks only to other Rosenpass peers; the connection to a peer
+without it fails. Permissive keeps PSK negotiation where the peer supports it
+and falls back to classical WireGuard for the rest — degraded, not broken. The
+option exists for a herd with mixed NetBird versions. Strict mode is only safe
+when every peer is known to have Rosenpass on.
+
+The values are injected into the credential env file the image entrypoint's
+`netbird up` already reads, as `NB_ENABLE_ROSENPASS` and
+`NB_ROSENPASS_PERMISSIVE`. `NB_ROSENPASS_PERMISSIVE` alone does nothing; it is
+sent only when `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` is on, and the config rejects
+it without the enable. Per-device is the only path — the NetBird dashboard has
+no account-wide Rosenpass switch, and the MDM policy keys
+(`rosenpassEnabled`/`rosenpassPermissive`) do not reach a container image that
+runs its own client. Toggling either setting changes the config hash and
+recreates the sidecar; the peer identity volume does not change, so no re‑enrol
+is spent.
+
+The switch is Rosenpass-specific on purpose. When the replacement lands, point
+these settings (or a new one) at it and lift the deprecation warning at sidecar
+start (`start_fresh`); nothing else in the sandbox path names Rosenpass.
 
 ### NetBird bump checklist
 
