@@ -305,6 +305,44 @@ class FailClosedTests(ResolveTests):
         report = config_integrity.resolve(self.env(), NoList())
         self.assertDrift(report, "tz")
 
+    # WI#1047 composition: the plant shapes were written against the loose
+    # comparison; under the fail-closed one they must still be hard 409s, and a
+    # planted record must not mask an independently unresolvable provider.
+
+    def test_planted_record_is_still_a_hard_failure(self) -> None:
+        record = self.config.parent / "expected-base-url"
+        for plant in ("fifo", "dir"):
+            with self.subTest(plant=plant):
+                if record.is_dir() and not record.is_symlink():
+                    record.rmdir()
+                else:
+                    record.unlink(missing_ok=True)
+                os.mkfifo(record) if plant == "fifo" else record.mkdir()
+                report = self.resolve()
+                self.assertFalse(report["ok"], report)
+                self.assertIn("not a regular file", str(report["detail"]))
+                record.rmdir() if plant == "dir" else record.unlink()
+                record.write_text(ENDPOINT + "\n")
+
+    def test_planted_record_does_not_mask_an_unresolvable_provider(self) -> None:
+        self.config.write_text(json.dumps({"providers": {"tz": {"package": "p"}}}))
+        record = self.config.parent / "expected-base-url"
+        record.unlink()
+        os.mkfifo(record)
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not a regular file", str(report["detail"]))
+        self.assertIn("unresolvable", str(report["detail"]))
+        self.assertEqual(report["unresolved"], ["tz"])
+
+    def test_unreadable_project_document_is_reported_not_a_pass(self) -> None:
+        # A FIFO/dir is never discovered (`is_file` is S_ISREG); a document with
+        # bad bytes is discovered and its failed read must be reported.
+        (self.root / "workspace/opencode.json").write_bytes(b'{"providers": {}}\xff')
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertIn("unreadable project documents", str(report["detail"]))
+
 
 class EndpointTests(unittest.TestCase):
     def setUp(self) -> None:
