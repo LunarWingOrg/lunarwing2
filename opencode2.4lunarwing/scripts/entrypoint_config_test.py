@@ -264,6 +264,44 @@ class EntrypointConfigTests(unittest.TestCase):
             (self.workspace / ".opencode/expected-base-url").read_text(), ENDPOINT + "\n"
         )
 
+    def test_record_path_survives_agent_plants(self) -> None:
+        # WI#1047: the record sits in the same agent-writable mount as the
+        # config. A planted directory crash-loops the boot (set -e), a FIFO
+        # blocks the redirect in open() with no timeout at all, and a symlink
+        # redirects the write. All three must be replaced by a clean boot.
+        record = self.workspace / ".opencode/expected-base-url"
+        agent_dir = self.workspace / "agent-dir"
+        agent_dir.mkdir()
+        (agent_dir / "kept").write_text("x")
+
+        def own(path: Path) -> None:
+            if os.geteuid() == 0:
+                os.chown(path, 10003, 10003, follow_symlinks=False)
+
+        for plant in ("none", "fifo", "dir", "symlink"):
+            with self.subTest(plant=plant):
+                shutil.rmtree(self.workspace / ".opencode", ignore_errors=True)
+                (self.workspace / ".opencode").mkdir()
+                own(self.workspace / ".opencode")
+                if plant == "fifo":
+                    os.mkfifo(record)
+                    own(record)
+                elif plant == "dir":
+                    record.mkdir()
+                    (record / "planted").write_text("x")
+                    own(record)
+                elif plant == "symlink":
+                    record.symlink_to(agent_dir)
+                    own(record)
+                try:
+                    self.boot(OPENCODE2_BASE_URL=ENDPOINT)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"boot hung on a planted {plant} record")
+                self.assertFalse(record.is_symlink())
+                self.assertTrue(record.is_file())
+                self.assertEqual(record.read_text(), ENDPOINT + "\n")
+                self.assertEqual((agent_dir / "kept").read_text(), "x")
+
     def test_placeholder_alias_must_resolve_to_the_baked_config(self) -> None:
         # WI#529 consumer (a): the no-override path links the workspace config
         # at the immutable baked file and the placeholder sentinel reads
