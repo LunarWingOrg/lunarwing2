@@ -3567,6 +3567,59 @@ impl MissionManager {
     /// semantics as WI#301's restart-loss acknowledgement). Run after the
     /// notification consumer is subscribed.
     ///
+    /// Stamp a post-publication delivery failure as an owed outcome notice
+    /// (WI#1060): the in-process notification bus delivered fine, but every
+    /// notify channel rejected the broadcast, so the mission row carries the
+    /// same boot-sweep stamp the shutdown window uses (WI#339 AE-5). Returns
+    /// true when the notice is persisted; a reload or save failure leaves it
+    /// unstamped (and logged) rather than lost silently.
+    pub async fn record_undelivered_outcome_notification(
+        &self,
+        notification: &MissionNotification,
+    ) -> bool {
+        let Some(response) = notification.response.as_deref() else {
+            return false;
+        };
+        let lock = mission_lock(&self.fire_locks, notification.mission_id).await;
+        let _guard = lock.lock().await;
+        let mut mission = match self.store.load_mission(notification.mission_id).await {
+            Ok(Some(mission)) => mission,
+            Ok(None) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    "mission row missing; cannot stamp the owed outcome notice"
+                );
+                return false;
+            }
+            Err(error) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    %error,
+                    "failed to reload mission; owed outcome notice not stamped"
+                );
+                return false;
+            }
+        };
+        stamp_outcome_notification(
+            &mut mission,
+            notification.thread_id,
+            response,
+            notification.is_error,
+        );
+        mission.updated_at = Utc::now();
+        match self.store.save_mission(&mission).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(
+                    mission_id = %notification.mission_id,
+                    %error,
+                    "failed to stamp owed outcome notice after channel delivery failure"
+                );
+                false
+            }
+        }
+    }
+
     /// Returns the missions whose owed notices were delivered.
     pub async fn deliver_pending_outcome_notifications(
         &self,
@@ -4681,6 +4734,26 @@ async fn record_pending_outcome_notification(
     let Some(response) = effects.notify_response.as_deref() else {
         return;
     };
+    stamp_outcome_notification(mission, thread_id, response, effects.is_error);
+    mission.updated_at = Utc::now();
+    if let Err(e) = store.save_mission(mission).await {
+        warn!(
+            mission_id = %mission.id,
+            %thread_id,
+            "failed to stamp pending outcome notification: {e}"
+        );
+    }
+}
+
+/// Insert one owed outcome notice into the mission's
+/// `pending_outcome_notification` map, keyed by thread id. Malformed maps are
+/// replaced (they could never be delivered) rather than merged.
+fn stamp_outcome_notification(
+    mission: &mut Mission,
+    thread_id: ThreadId,
+    response: &str,
+    is_error: bool,
+) {
     if !mission.metadata.is_object() {
         mission.metadata = serde_json::json!({});
     }
@@ -4691,7 +4764,6 @@ async fn record_pending_outcome_notification(
         .entry(PENDING_OUTCOME_NOTIFICATION_KEY.to_string())
         .or_insert_with(|| serde_json::json!({}));
     if !notices.is_object() {
-        // A malformed value could never be delivered; replace it.
         *notices = serde_json::json!({});
     }
     if let Some(map) = notices.as_object_mut() {
@@ -4699,17 +4771,9 @@ async fn record_pending_outcome_notification(
             thread_id.0.to_string(),
             serde_json::json!({
                 "response": response,
-                "is_error": effects.is_error,
+                "is_error": is_error,
                 "recorded_at": Utc::now().to_rfc3339(),
             }),
-        );
-    }
-    mission.updated_at = Utc::now();
-    if let Err(e) = store.save_mission(mission).await {
-        warn!(
-            mission_id = %mission.id,
-            %thread_id,
-            "failed to stamp pending outcome notification: {e}"
         );
     }
 }
