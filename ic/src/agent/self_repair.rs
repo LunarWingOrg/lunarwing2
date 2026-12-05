@@ -1754,10 +1754,14 @@ mod tests {
         let (db, _tmp_dir) = crate::testing::test_db().await;
 
         for _ in 0..5 {
-            db.record_tool_failure("relapsing-tool", "boom").await.unwrap();
+            db.record_tool_failure("relapsing-tool", "boom")
+                .await
+                .unwrap();
         }
         for _ in 0..3 {
-            db.increment_repair_attempts("relapsing-tool").await.unwrap();
+            db.increment_repair_attempts("relapsing-tool")
+                .await
+                .unwrap();
         }
 
         let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
@@ -1771,7 +1775,9 @@ mod tests {
         // before any recovery sweep runs.
         db.record_tool_success("relapsing-tool").await.unwrap();
         for _ in 0..5 {
-            db.record_tool_failure("relapsing-tool", "boom").await.unwrap();
+            db.record_tool_failure("relapsing-tool", "boom")
+                .await
+                .unwrap();
         }
         assert_eq!(
             db.get_broken_tools(5).await.unwrap()[0].repair_attempts,
@@ -1838,10 +1844,14 @@ mod tests {
 
         let seed_terminal = || async {
             for _ in 0..5 {
-                db.record_tool_failure("relapsing-tool", "boom").await.unwrap();
+                db.record_tool_failure("relapsing-tool", "boom")
+                    .await
+                    .unwrap();
             }
             for _ in 0..3 {
-                db.increment_repair_attempts("relapsing-tool").await.unwrap();
+                db.increment_repair_attempts("relapsing-tool")
+                    .await
+                    .unwrap();
             }
         };
 
