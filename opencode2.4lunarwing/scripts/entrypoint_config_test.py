@@ -302,8 +302,43 @@ class EntrypointConfigTests(unittest.TestCase):
                 self.assertEqual(record.read_text(), ENDPOINT + "\n")
                 self.assertEqual((agent_dir / "kept").read_text(), "x")
 
-    def test_placeholder_alias_must_resolve_to_the_baked_config(self) -> None:
-        # WI#529 consumer (a): the no-override path links the workspace config
+    def test_split_bridge_record_snippet_survives_agent_plants(self) -> None:
+        # WI#1047: the split launcher repeats the record write with
+        # `2>/dev/null || true`, which cannot save a FIFO — the block is in
+        # open(), before any error can be discarded. Drive its real snippet.
+        launcher = (LANE / "entrypoint-split.sh").read_text()
+        start = launcher.index("# WI#1039: the bridge role serves /config")
+        end = launcher.index('export WS_STATE_FILE=')
+        snippet = launcher[start:end]
+        record = self.workspace / ".opencode/expected-base-url"
+        (self.workspace / ".opencode").mkdir(parents=True)
+        agent_dir = self.workspace / "agent-dir"
+        agent_dir.mkdir()
+
+        def own(path: Path) -> None:
+            if os.geteuid() == 0:
+                os.chown(path, 10003, 10003, follow_symlinks=False)
+
+        for plant in ("fifo", "dir", "symlink"):
+            with self.subTest(plant=plant):
+                record.unlink(missing_ok=True)
+                if plant == "fifo":
+                    os.mkfifo(record)
+                elif plant == "dir":
+                    record.mkdir()
+                else:
+                    record.symlink_to(agent_dir)
+                own(record)
+                result = subprocess.run(
+                    ["bash", "-c", snippet], text=True, capture_output=True,
+                    timeout=10, env={**self.env, "OPENCODE2_BASE_URL": ENDPOINT},
+                    cwd=self.root, **self.identity,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(record.is_symlink())
+                self.assertEqual(record.read_text(), ENDPOINT + "\n")
+
+    def test_placeholder_alias_must_resolve_to_the_baked_config(self) -> None:        # WI#529 consumer (a): the no-override path links the workspace config
         # at the immutable baked file and the placeholder sentinel reads
         # through that alias. An alias pointing anywhere else must fail loudly
         # rather than have the sentinel grep an unintended file.
