@@ -260,6 +260,12 @@ class SatelliteAdvisorySweepTests(unittest.TestCase):
             "expected exactly one advisory database",
             "couldn't check if the package is yanked",
             "couldn't open crates.io index",
+            # WI#1044: the cached-db fallback must not be deletable silently.
+            "failed to fetch advisory database",
+            '"${deny_extra[@]}"',
+            "advisory-db fetch failed; retrying offline against the cached db",
+            "audited against the cached db: fetch failed",
+            "root(s) audited against the cached db only",
         )
         for fragment in fragments:
             with self.subTest(fragment=fragment):

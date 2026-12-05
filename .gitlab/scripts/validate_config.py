@@ -1381,6 +1381,7 @@ def validate_satellite_advisory_sweep(merged: dict, errors: list[str]) -> None:
     plus this wiring assertion make the claim a CI gate instead. WI#626
     extends that gate to the manifest-less Pebble override through cargo-audit,
     using cargo-deny's existing advisory checkout without another fetch.
+    WI#1044 adds the cached-db retry for a failed advisory-db fetch.
     """
     job = merged.get("satellite-advisory-sweep", {})
     script = job.get("script", []) if isinstance(job, dict) else []
@@ -1414,6 +1415,13 @@ def validate_satellite_advisory_sweep(merged: dict, errors: list[str]) -> None:
         "expected exactly one advisory database",
         "couldn't check if the package is yanked",
         "couldn't open crates.io index",
+        # WI#1044: a github.com outage during the advisory-db fetch must fall
+        # back to the cached db (labelled), not red the root.
+        "failed to fetch advisory database",
+        '"${deny_extra[@]}"',
+        "advisory-db fetch failed; retrying offline against the cached db",
+        "audited against the cached db: fetch failed",
+        "root(s) audited against the cached db only",
     )
     for fragment in required_fragments:
         if fragment not in text:
