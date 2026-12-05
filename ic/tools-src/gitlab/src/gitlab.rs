@@ -40,7 +40,17 @@ pub struct GitlabClient {
     /// recording client, so a multi-request flow (HEAD then GET) can be
     /// exercised without the host.
     #[cfg(test)]
-    canned: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<CannedResponse>>>,
+    canned: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<CannedStep>>>,
+}
+
+/// A replayed step: a canned response or a send-level error, so flows whose
+/// requests have different outcomes (a refused HEAD, then a GET) are
+/// expressible (WI#1049).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub enum CannedStep {
+    Respond(CannedResponse),
+    Fail(String),
 }
 
 /// One replayed test response for a recording client (WI#1049).
@@ -60,7 +70,7 @@ pub struct FileMetadata {
 }
 
 /// Raw file bytes from the `/raw` repository file route (WI#1049).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RawFile {
     pub size: u64,
     pub body: Vec<u8>,
@@ -123,7 +133,7 @@ impl GitlabClient {
         }
     }
 
-    /// A recording client that replays `canned` responses in order instead of
+    /// A recording client that replays `canned` steps in order instead of
     /// erroring (WI#1049). Requests are still recorded; once the queue is
     /// empty, requests fail like a plain recording client.
     #[cfg(test)]
@@ -131,10 +141,21 @@ impl GitlabClient {
         recorded: RecordedRequests,
         canned: Vec<CannedResponse>,
     ) -> Self {
+        Self::recording_with_steps(
+            recorded,
+            canned.into_iter().map(CannedStep::Respond).collect(),
+        )
+    }
+
+    /// A recording client replaying mixed responses and send-level failures in
+    /// order (WI#1049).
+    #[cfg(test)]
+    pub fn recording_with_steps(recorded: RecordedRequests, steps: Vec<CannedStep>) -> Self {
         let mut client = Self::recording(recorded);
-        client.canned = std::sync::Arc::new(std::sync::Mutex::new(canned.into()));
+        client.canned = std::sync::Arc::new(std::sync::Mutex::new(steps.into()));
         client
     }
+
 
     pub fn request_json(
         &self,
@@ -317,11 +338,12 @@ impl GitlabClient {
                 .push((method.to_string(), endpoint.to_string()));
             let next = self.canned.lock().expect("canned lock").pop_front();
             return match next {
-                Some(response) => Ok((
+                Some(CannedStep::Respond(response)) => Ok((
                     response.status,
                     response.body,
                     canned_headers_json(&response.headers),
                 )),
+                Some(CannedStep::Fail(message)) => Err(message),
                 None => Err("recording client captured the request without sending".to_string()),
             };
         }

@@ -608,9 +608,24 @@ pub fn get_file_content(
     );
     let raw_endpoint = format!("{file_endpoint}/raw?ref={}", url_encode(ref_));
 
-    let metadata = client
-        .request_file_metadata(&format!("{file_endpoint}/raw?ref={}", url_encode(ref_)))
-        .map_err(|error| not_found_hint(error, path))?;
+    // A `HEAD` costs one header exchange and returns the size, so an oversized
+    // file never fetches its body. An install whose capability grant predates
+    // the HEAD method refuses it ("HTTP not allowed"); fall back to the `GET`
+    // in that case rather than breaking the read.
+    let (metadata, prefetched) = match client.request_file_metadata(&raw_endpoint) {
+        Ok(metadata) => (metadata, None),
+        Err(error) if error.contains("HTTP not allowed") => {
+            let raw = client.request_file_raw(&raw_endpoint)?;
+            (
+                crate::gitlab::FileMetadata {
+                    size: raw.size,
+                    last_commit_id: raw.last_commit_id.clone(),
+                },
+                Some(raw),
+            )
+        }
+        Err(error) => return Err(not_found_hint(error, path)),
+    };
     if metadata.size > FILE_READ_MAX_FILE_BYTES {
         return Err(format!(
             "File {path} is {} bytes, above the {} byte bounded-read limit. \
@@ -626,7 +641,10 @@ pub fn get_file_content(
         ));
     }
 
-    let raw = client.request_file_raw(&raw_endpoint)?;
+    let raw = match prefetched {
+        Some(raw) => raw,
+        None => client.request_file_raw(&raw_endpoint)?,
+    };
     let size = metadata.size.max(raw.size);
     let start = start_byte.min(size);
     let end = start.saturating_add(max_bytes).min(size);
@@ -1805,6 +1823,33 @@ mod tests {
         let requests = requests.lock().expect("recorder lock").clone();
         assert_eq!(requests.len(), 1, "no GET may follow: {requests:?}");
         assert_eq!(requests[0].0, "HEAD");
+    }
+
+    /// WI#1049: an install whose grant predates HEAD refuses it as
+    /// "HTTP not allowed"; the read must fall back to fetching the body and
+    /// still honor the window instead of failing.
+    #[test]
+    fn get_file_content_falls_back_when_head_is_not_granted() {
+        let body = b"0123456789".to_vec();
+        let recorded = crate::gitlab::recorder();
+        // A refused HEAD is a send-level error: no status ever comes back.
+        let client = crate::gitlab::GitlabClient::recording_with_steps(
+            recorded.clone(),
+            vec![
+                crate::gitlab::CannedStep::Fail(
+                    "GitLab HTTP request failed: HTTP not allowed: HEAD".to_string(),
+                ),
+                crate::gitlab::CannedStep::Respond(raw_response(&body)),
+            ],
+        );
+        let result = super::get_file_content(&client, "g/p", "a.txt", "main", 0, 4)
+            .expect("the fallback read must succeed");
+        assert_eq!(result["content"], "0123");
+        assert_eq!(result["encoding"], "text");
+        assert_eq!(result["size"], 10);
+        let requests = recorded.lock().expect("recorder lock").clone();
+        assert_eq!(requests[0].0, "HEAD");
+        assert_eq!(requests[1].0, "GET");
     }
 
     /// A window at/past EOF is a controlled error, not an empty read.
