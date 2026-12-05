@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use russh::client::{self, Handle, Handler};
@@ -22,6 +23,7 @@ use russh::{AlgorithmKind, ChannelMsg, Disconnect};
 use crate::bridge::ssh::{SSHCredentials, SSHHostConfig, SshBridgeError};
 use crate::bridge::ssh_agent::parse_key;
 use crate::bridge::ssh_hostkeys::{HostKeyVerifier, is_rsa_host_key_algorithm};
+use crate::bridge::ssh_kex::{KexVerdict, SshKexPolicy, classify_negotiated_kex};
 
 /// Maximum bytes captured per stream (stdout / stderr). Output beyond this is
 /// dropped and the result is flagged `truncated` to avoid unbounded buffering.
@@ -40,9 +42,12 @@ const HOST_KEY_ALGORITHMS: &[Algorithm] = &[
     },
 ];
 
-fn client_config() -> client::Config {
+fn client_config(policy: SshKexPolicy) -> client::Config {
     let mut config = client::Config::default();
     config.preferred.key = Cow::Borrowed(HOST_KEY_ALGORITHMS);
+    // Never inherit the KEX list: pin the hybrid preference (WI#1052) so an
+    // upstream `SAFE_KEX_ORDER` reorder cannot silently change the wire offer.
+    config.preferred.kex = policy.preferred_kex();
     config
 }
 
@@ -99,12 +104,21 @@ pub struct CommandResult {
 
 /// russh client handler. The only behavior we customize is host-key
 /// verification, which delegates to the harness `HostKeyVerifier`.
+///
+/// It also records the KEX name of every completed key exchange (initial and
+/// rekeys) so the caller can log it and enforce `LUNARWING_SSH_KEX_POLICY`
+/// after the fact.
 struct ClientHandler {
     verifier: Arc<HostKeyVerifier>,
     host: SSHHostConfig,
+    policy: SshKexPolicy,
+    /// Latest negotiated KEX name, recorded by `kex_done`.
+    negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
     /// Set when `check_server_key` rejects a key, so callers can surface the
     /// precise reason instead of a generic connection error.
     reject_reason: Arc<std::sync::Mutex<Option<SshBridgeError>>>,
+    /// Ensures the post-handshake policy failure is surfaced only once.
+    policy_checked: Arc<AtomicBool>,
 }
 
 impl Handler for ClientHandler {
@@ -145,6 +159,61 @@ impl Handler for ClientHandler {
             }
         }
     }
+
+    /// Record the negotiated KEX and, on a post-connection (`hybrid-required`)
+    /// downgrade, fail the session so the handshake aborts immediately.
+    fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        let negotiated = names.kex.as_ref().to_string();
+        if let Ok(mut slot) = self.negotiated_kex.lock() {
+            *slot = Some(negotiated.clone());
+        }
+
+        let verdict = classify_negotiated_kex(self.policy, Some(negotiated.as_str()));
+        // A rekey can downgrade too, so re-check on every KEX.
+        let failure = if verdict == KexVerdict::Downgraded
+            && !self.policy_checked.swap(true, Ordering::SeqCst)
+        {
+            Some(SshBridgeError::KexPolicyViolation {
+                negotiated: negotiated.clone(),
+            })
+        } else {
+            None
+        };
+
+        async move {
+            match verdict {
+                KexVerdict::Hybrid => tracing::info!(
+                    host = %self.host.host,
+                    kex = %negotiated,
+                    policy = %self.policy,
+                    "SSH KEX negotiated (hybrid)"
+                ),
+                KexVerdict::ClassicalFallback => tracing::info!(
+                    host = %self.host.host,
+                    kex = %negotiated,
+                    policy = %self.policy,
+                    "SSH KEX negotiated (classical fallback)"
+                ),
+                KexVerdict::Downgraded => tracing::warn!(
+                    host = %self.host.host,
+                    kex = %negotiated,
+                    policy = %self.policy,
+                    "SSH KEX negotiated (classical) below hybrid-required policy"
+                ),
+            }
+
+            if let Some(error) = failure {
+                // Abort the handshake instead of shipping a classical session.
+                return Err(russh::Error::InvalidConfig(error.to_string()));
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn connect_verified(
@@ -152,16 +221,20 @@ async fn connect_verified(
     verifier: Arc<HostKeyVerifier>,
 ) -> Result<Handle<ClientHandler>, SshBridgeError> {
     let reject_reason = Arc::new(std::sync::Mutex::new(None));
+    let policy = SshKexPolicy::from_env();
     let handler = ClientHandler {
         verifier,
         host: host.clone(),
+        policy,
+        negotiated_kex: Arc::new(std::sync::Mutex::new(None)),
         reject_reason: Arc::clone(&reject_reason),
+        policy_checked: Arc::new(AtomicBool::new(false)),
     };
     let connect_secs = host.connect_timeout_secs.max(1);
     let connect_res = tokio::time::timeout(
         Duration::from_secs(connect_secs),
         client::connect(
-            Arc::new(client_config()),
+            Arc::new(client_config(policy)),
             (host.host.as_str(), host.port),
             handler,
         ),
@@ -324,7 +397,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(expected.contains(&Algorithm::Ed25519));
 
-        let config = client_config();
+        let config = client_config(SshKexPolicy::HybridFirst);
         assert_eq!(config.preferred.key.as_ref(), expected.as_slice());
         assert!(
             config
@@ -385,7 +458,10 @@ mod tests {
 
     #[test]
     fn client_config_offers_no_host_key_certificate_algorithm() {
-        assert!(client_config().preferred.host_key_certificates.is_empty());
+        assert!(client_config(SshKexPolicy::HybridFirst)
+            .preferred
+            .host_key_certificates
+            .is_empty());
     }
 
     #[test]

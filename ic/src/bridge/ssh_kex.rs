@@ -104,6 +104,20 @@ impl SshKexPolicy {
         Cow::Borrowed(self.kex_order())
     }
 
+    /// OpenSSH `KexAlgorithms=` expression equivalent to [`Self::kex_order`].
+    ///
+    /// `ssh_git` runs OpenSSH, not `russh`, so the same policy must be pinned
+    /// on the command line. `^` hoists the hybrid names ahead of OpenSSH's
+    /// defaults; `-` removes them for the migration escape hatch; `hybrid-required`
+    /// pins hybrid exactly.
+    pub fn kex_config(self) -> &'static str {
+        match self {
+            Self::HybridFirst => "^mlkem768x25519-sha256,curve25519-sha256",
+            Self::HybridRequired => "mlkem768x25519-sha256",
+            Self::ClassicalOnly => "-mlkem768x25519-sha256,mlkem768nistp256-sha256",
+        }
+    }
+
     /// Whether this policy accepts a session that negotiated a classical KEX.
     pub fn accepts_classical(self) -> bool {
         !matches!(self, Self::HybridRequired)

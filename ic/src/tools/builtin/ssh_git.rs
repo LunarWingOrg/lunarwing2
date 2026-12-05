@@ -34,6 +34,7 @@ use tokio::sync::RwLock;
 use crate::bridge::ssh::{HostKeyMode, SSHBridge, SSHHostConfig, SshBridgeError};
 use crate::bridge::ssh_client;
 use crate::bridge::ssh_hostkeys::{HostKeyVerifier, StoredHostKey};
+use crate::bridge::ssh_kex::SshKexPolicy;
 use crate::context::JobContext;
 use crate::tools::builtin::path_utils::validate_path;
 use crate::tools::builtin::shell::SAFE_ENV_VARS;
@@ -379,9 +380,11 @@ fn build_git_ssh_command(cfg: &SSHHostConfig, known_hosts_path: &Path) -> String
     // which ssh treats as fatal). Everything ssh_git needs comes from [[ssh.hosts]].
     format!(
         "ssh -F /dev/null -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\"{ukhf}\" \
-         -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout={ct} -p {port}",
+         -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout={ct} \
+         -o KexAlgorithms={kex} -p {port}",
         ukhf = known_hosts_path.display(),
         ct = cfg.connect_timeout_secs,
+        kex = SshKexPolicy::from_env().kex_config(),
         port = cfg.port,
     )
 }
@@ -673,6 +676,10 @@ mod tests {
         assert!(command.contains("ConnectTimeout=10"));
         assert!(command.contains("-p 2222"));
         assert!(command.contains("UserKnownHostsFile=\"/root/kh\""));
+        // The KEX policy pinned on the russh client must also reach the Git
+        // OpenSSH connection.
+        assert!(command.contains("-o KexAlgorithms="));
+        assert!(command.contains("KexAlgorithms=^") || command.contains("KexAlgorithms=mlkem"));
     }
 
     #[test]
