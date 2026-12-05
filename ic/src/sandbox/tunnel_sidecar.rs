@@ -1550,6 +1550,16 @@ impl TunnelSidecar {
     }
 
     async fn start_fresh(&self, hash: &str, provider_timeout: Duration) -> Result<()> {
+        if self.cfg.provider == TunnelProvider::Netbird && self.cfg.netbird_rosenpass {
+            // Upstream deprecated Rosenpass in v0.82.0 (netbirdio/netbird#8372)
+            // and marks the client flags so `netbird up` warns on every run.
+            // Say it once here, where the operator can still act on it.
+            tracing::warn!(
+                permissive = self.cfg.netbird_rosenpass_permissive,
+                "Sandbox tunnel uses NetBird Rosenpass, which upstream deprecated in v0.82.0; \
+                 a replacement is in testing and this switch will need re-pointing when it lands"
+            );
+        }
         let state_volume = match self.cfg.provider {
             TunnelProvider::Netbird => {
                 let volume = self.netbird_state_volume()?;
