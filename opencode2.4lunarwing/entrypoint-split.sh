@@ -54,11 +54,16 @@ done
 # baseURL against this record. The task entrypoint writes it too; repeating it
 # here covers a bridge that boots before the task, and is idempotent (same
 # value). Best-effort — a permission quirk must not kill the bridge.
+# WI#1047: the record is agent-writable, and `2>/dev/null || true` cannot save
+# a planted FIFO — the block is in open(), before any error can be discarded.
+# Remove whatever occupies the path first so the redirect only ever creates a
+# fresh regular file.
 if [[ -n "${OPENCODE2_BASE_URL:-}" ]]; then
   mkdir -p "$WORKSPACE_ROOT/.opencode" 2>/dev/null || true
   if [[ -d "$WORKSPACE_ROOT/.opencode" ]]; then
-    printf '%s\n' "$OPENCODE2_BASE_URL" \
-      >"${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}" 2>/dev/null || true
+    expected_base_url_file="${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"
+    rm -rf -- "$expected_base_url_file" 2>/dev/null || true
+    printf '%s\n' "$OPENCODE2_BASE_URL" >"$expected_base_url_file" 2>/dev/null || true
   fi
 fi
 
