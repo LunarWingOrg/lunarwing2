@@ -130,7 +130,7 @@ mt-admin builds have no outer ladder: the small bootstrap still fails fast,
 but transient fetches for all remaining packages get the fixed client's three
 bounded attempts instead of making the whole build fragile to one response.
 
-All five worker Dockerfiles and `CI_DEBIAN_SNAPSHOT` use `20261105T082236Z`. Its
+All five worker Dockerfiles and `CI_DEBIAN_SNAPSHOT` use `20261205T023315Z`. Its
 Bookworm security archive serves `apt_2.6.2_amd64.deb`; its Trixie security
 `InRelease` is byte-identical to the index whose package list was checked for
 APT `3.0.4`. Every builder/runtime installs `apt` alone before its other
