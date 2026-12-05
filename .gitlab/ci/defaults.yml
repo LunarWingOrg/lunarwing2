@@ -69,7 +69,7 @@ variables:
   # CI_DEBIAN_SNAPSHOT must stay equal to every worker Dockerfile's valued
   # ARG DEBIAN_SNAPSHOT (enforced by validate_config.py); the worker-kimi-ts
   # and worker-lunardepth-ts lanes install python3 from this snapshot.
-  CI_DEBIAN_SNAPSHOT: "20261105T082236Z"
+  CI_DEBIAN_SNAPSHOT: "20261205T023315Z"
   # The runner contract reserves 40 GiB after checkout. Keep the compiler cache
   # below 30% of that budget so target files and registry archives have room.
   RUSTC_WRAPPER: "$CI_PROJECT_DIR/.ci-cache/bin/sccache"
