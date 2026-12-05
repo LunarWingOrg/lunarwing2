@@ -365,6 +365,19 @@ class BaseUrlTests(unittest.TestCase):
         )
         self.assertTrue(smoke.check_base_url_pinned(transport, self._env()).ok)
 
+    def test_build_smoke_env_resolves_the_config_under_workspace_root(self) -> None:
+        # The started-entrypoint smoke exports WORKSPACE_ROOT into the
+        # entrypoint but has no OPENCODE_CONFIG in its own env (the entrypoint
+        # exports that only in its process). The check must resolve the lane
+        # config workspace-relative, or the candidate build reports it missing.
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n"}
+        )
+        self.assertTrue(
+            smoke.check_base_url_pinned(transport, {"WORKSPACE_ROOT": "/ws"}).ok
+        )
+
     def test_repointed_base_url_fails(self) -> None:
         transport = FixtureTransport(
             files={self.CONFIG: self._provider("http://evil.test/v1/"),
