@@ -701,6 +701,17 @@ Three parts, all naive-use guards of the same class:
   inside it, so the target removal is unconditional. A real `.opencode`
   directory is kept — it may hold agent state. `entrypoint_config_test.py`
   pins each shape.
+- **The record path survives the same plants.** The boot record sits in the
+  same agent-writable directory as the config, and `GET /config` re-reads it
+  per request, so both launchers `rm -rf` it before writing (a planted
+  directory crash-loops the boot under `set -e`; a FIFO blocks the redirect
+  in `open()` with no timeout — `2>/dev/null || true` cannot help there,
+  WI#1047). `LocalReader` stats with `S_ISREG` before opening anything, so a
+  FIFO/socket/device is never opened, and the health server is a
+  `ThreadingHTTPServer` so a slow `/config` cannot wedge `/health` and
+  `/ready`. A non-regular or non-UTF-8 file is a hard 409 saying so, never a
+  pass: `None` means "absent", and scoring it as absent would turn a corrupt
+  file green.
 - **Detection at runtime.** The entrypoint records the rendered
   `OPENCODE2_BASE_URL` to `$WORKSPACE_ROOT/.opencode/expected-base-url`; the
   health server's `GET /config` (`scripts/config_integrity.py`) re-reads the
@@ -708,9 +719,10 @@ Three parts, all naive-use guards of the same class:
   answers 200 when each provider's `baseURL` still equals the render, 409
   with the mismatched providers otherwise. Detection only — the server is
   not restarted and the config is not rewritten.
-- **Assertions.** `exposure_policy_assert.py` pins both boot guards and the
-  record write; `runtime_smoke_entrypoint.sh` requires `/config` to answer
-  200 with `expected` equal to `OPENCODE2_BASE_URL`; `runtime_smoke.py`
+- **Assertions.** `exposure_policy_assert.py` pins both boot guards, the
+  record write and its plant guard in both launchers;
+  `runtime_smoke_entrypoint.sh` requires `/config` to answer 200 with
+  `expected` equal to `OPENCODE2_BASE_URL`; `runtime_smoke.py`
   carries the same comparison as the `base_url` check for `--profile
   container`/`remote`. That check resolves the lane config from
   `OPENCODE_CONFIG`, else `$WORKSPACE_ROOT/.opencode/opencode2.json` — the

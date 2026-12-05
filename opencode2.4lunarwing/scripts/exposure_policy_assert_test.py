@@ -100,14 +100,25 @@ def write_lane(root: pathlib.Path, *, name: str = "opencode2.4lunarwing") -> pat
         'config_file="$WORKSPACE_ROOT/.opencode/opencode2.json"\n'
         'rm -rf -- "$config_file"\n'
         'cp /app/config/opencode2.json "$config_file"\n'
-        "printf '%s\\n' \"$OPENCODE2_BASE_URL\" > "
-        '"${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"\n'
+        'expected_base_url_file="${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"\n'
+        'rm -rf -- "$expected_base_url_file"\n'
+        "printf '%s\\n' \"$OPENCODE2_BASE_URL\" > \"$expected_base_url_file\"\n"
         'export OPENCODE_PASSWORD="${OPENCODE_PASSWORD:-x}"\n'
         '"$OPENCODE_BIN" serve --port "$OPENCODE_SERVE_PORT" \\\n'
         '  --hostname "$OPENCODE_SERVE_HOST"\n',
         encoding="utf-8",
     )
     shutil.copy(WRAPPER, lane / "scripts" / WRAPPER.name)
+    (lane / "entrypoint-split.sh").write_text(
+        'if [[ -n "${OPENCODE2_BASE_URL:-}" ]]; then\n'
+        '  if [[ -d "$WORKSPACE_ROOT/.opencode" ]]; then\n'
+        '    expected_base_url_file="${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"\n'
+        '    rm -rf -- "$expected_base_url_file" 2>/dev/null || true\n'
+        "    printf '%s\\n' \"$OPENCODE2_BASE_URL\" >\"$expected_base_url_file\" 2>/dev/null || true\n"
+        "  fi\n"
+        "fi\n",
+        encoding="utf-8",
+    )
     managed = lane / "config" / "managed"
     managed.mkdir()
     (managed / "opencode.json").write_text(json.dumps(MANAGED_POLICY), encoding="utf-8")
@@ -536,8 +547,40 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("must rm -rf a planted .opencode", result.stderr)
 
-    def test_missing_base_url_record_fails(self) -> None:
-        # WI#1039: without the rendered endpoint on disk the runtime check has
+    def test_base_url_record_plant_without_rm_rf_fails(self) -> None:
+        # WI#1047: a directory plant at the record path crash-loops the boot
+        # and a FIFO blocks the redirect forever; the guard must be rm -rf.
+        entrypoint = self.lane / "entrypoint.sh"
+        text = entrypoint.read_text(encoding="utf-8")
+        text = text.replace(
+            'rm -rf -- "$expected_base_url_file"\n',
+            'rm -f -- "$expected_base_url_file"\n',
+        )
+        entrypoint.write_text(text, encoding="utf-8")
+        result = run_assert("--lane", str(self.lane))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must rm -rf the expected-base-url record", result.stderr)
+
+    def test_split_launcher_record_plant_without_rm_rf_fails(self) -> None:
+        # WI#1047: the bridge role repeats the write; `2>/dev/null || true`
+        # cannot save a FIFO because open() blocks before any error is seen.
+        launcher = self.lane / "entrypoint-split.sh"
+        text = launcher.read_text(encoding="utf-8").replace(
+            '    rm -rf -- "$expected_base_url_file"', ""
+        )
+        launcher.write_text(
+            text.replace(
+                "    expected_base_url_file",
+                '    rm -f -- "$expected_base_url_file"\n    expected_base_url_file',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        result = run_assert("--lane", str(self.lane))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("entrypoint-split.sh must rm -rf", result.stderr)
+
+    def test_missing_base_url_record_fails(self) -> None:        # WI#1039: without the rendered endpoint on disk the runtime check has
         # nothing to compare the effective baseURL against.
         entrypoint = self.lane / "entrypoint.sh"
         text = entrypoint.read_text(encoding="utf-8")
