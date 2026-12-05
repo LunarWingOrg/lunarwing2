@@ -180,8 +180,8 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     providers, error = _read_providers(reader, config)
     if providers is None:
         reason = error or f"{config} is missing"
-        return {"ok": False, "config": config,
-                "error": f"{config} is unreadable: {reason}"}
+        detail = f"config is unreadable: {reason}"
+        return {"ok": False, "config": config, "error": detail, "detail": detail}
     overlaid = _documents(reader, env.get("WORKSPACE_ROOT") or "/workspace")
     effective = {provider_id: _overlay_base_url(entry)
                  for provider_id, entry in providers.items()}
