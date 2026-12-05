@@ -234,7 +234,13 @@ PY
   # the rendered endpoint on disk so the health server can re-read and compare
   # it per request instead of trusting a boot-time snapshot.
   if [ -n "${OPENCODE2_BASE_URL:-}" ]; then
-    printf '%s\n' "$OPENCODE2_BASE_URL" > "${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"
+    expected_base_url_file="${OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url}"
+    # WI#1047: the record sits in the same agent-writable mount as the config,
+    # so it needs the same plant guard. A plain redirect dies on a planted
+    # directory (set -e crash-loops the boot) or follows a symlink; worse, it
+    # blocks opening a planted FIFO, wedging the boot with no timeout at all.
+    rm -rf -- "$expected_base_url_file"
+    printf '%s\n' "$OPENCODE2_BASE_URL" > "$expected_base_url_file"
   fi
 fi
 
