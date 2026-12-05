@@ -19,15 +19,14 @@ import json
 from pathlib import Path
 
 EXPECTED_SUFFIX = "expected-base-url"
-# The lane config's filename. The default path is derived from WORKSPACE_ROOT at
-# resolve() time (see _config_path): the entrypoint renders the lane config to
+# The lane config's filename. The path is derived from WORKSPACE_ROOT at
+# resolve() time (see config_path): the entrypoint renders the lane config to
 # $WORKSPACE_ROOT/.opencode/opencode2.json, and WORKSPACE_ROOT is not always
 # /workspace — the build-time entrypoint smoke
 # (scripts/runtime_smoke_entrypoint.sh) points it at a scratch tree. A fixed
 # /workspace default made the /config check report "missing or unreadable" on
 # every build where WORKSPACE_ROOT differed (WI#1039 build break).
 CONFIG_FILENAME = "opencode2.json"
-DEFAULT_CONFIG = f"/workspace/.opencode/{CONFIG_FILENAME}"
 DEFAULT_WORKSPACE_ROOT = "/workspace"
 # Project documents upstream discovers by walking up from the session directory
 # (packages/core/src/config/discovery.ts). They merge above OPENCODE_CONFIG.
