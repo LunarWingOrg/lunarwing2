@@ -16,6 +16,7 @@ a live container (mt-admin's remote smoke) and test fixtures.
 from __future__ import annotations
 
 import json
+import stat
 from pathlib import Path
 
 EXPECTED_SUFFIX = "expected-base-url"
@@ -29,13 +30,48 @@ WALK_DEPTH = 16
 
 
 class Reader:
-    """Minimal read interface: ``read_text`` returns None when absent."""
+    """Minimal read interface: ``read_text`` returns None when absent.
+
+    ``read_text`` raises :class:`Unreadable` when something occupies the path
+    but its bytes cannot be used — a non-regular file (FIFO, socket, device),
+    a decode failure, or a filesystem error other than absence.
+    """
 
     def read_text(self, path: str) -> str | None:  # pragma: no cover - protocol
         raise NotImplementedError
 
     def is_file(self, path: str) -> bool:  # pragma: no cover - protocol
         raise NotImplementedError
+
+
+class Unreadable(Exception):
+    """The path holds something that is not a readable regular file.
+
+    WI#1047: both the lane config and the boot record live in the agent's own
+    workspace mount, so the agent decides what sits at those paths. A FIFO
+    blocks ``open()`` with no timeout, a directory raises ``IsADirectoryError``
+    only after the open is attempted, and one bad byte raises
+    ``UnicodeDecodeError``. All three are the same answer to the caller: the
+    file exists but cannot be scored, which is a hard failure, not "absent".
+    """
+
+
+def _read_regular(path: Path) -> str | None:
+    """Read ``path`` only when it is a regular file (symlinks followed)."""
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise Unreadable(f"{path}: {exc.strerror or exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise Unreadable(f"{path} is not a regular file")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise Unreadable(f"{path} is not valid UTF-8: {exc.reason}") from exc
+    except OSError as exc:
+        raise Unreadable(f"{path}: {exc.strerror or exc}") from exc
 
 
 class LocalReader(Reader):
@@ -46,14 +82,11 @@ class LocalReader(Reader):
         return self.root / path.lstrip("/") if self.root != Path("/") else Path(path)
 
     def read_text(self, path: str) -> str | None:
-        try:
-            return self._path(path).read_text(encoding="utf-8")
-        except OSError:
-            return None
+        return _read_regular(self._path(path))
 
     def is_file(self, path: str) -> bool:
         try:
-            return self._path(path).is_file()
+            return stat.S_ISREG(self._path(path).stat().st_mode)
         except OSError:
             return False
 
@@ -85,6 +118,14 @@ def _providers(reader: Reader, document: str) -> dict[str, object] | None:
         return {}
     providers = parsed.get("providers")
     return providers if isinstance(providers, dict) else {}
+
+
+def _read_providers(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
+    """``_providers`` with the unreadable case folded into a reason."""
+    try:
+        return _providers(reader, document), None
+    except Unreadable as exc:
+        return None, str(exc)
 
 
 def _overlay_base_url(entry: object) -> str | None:
@@ -129,37 +170,55 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
 
     Later documents win (they are merged higher), matching upstream's walk-up
     discovery. ``expected`` is the rendered ``OPENCODE2_BASE_URL`` recorded at
-    boot; with no record the comparison is skipped rather than guessed.
+    boot; with no record the comparison is skipped rather than guessed. An
+    unreadable file (planted FIFO/dir, bad bytes — WI#1047) is a hard failure
+    carried in ``error``, never a pass: ``None`` means "absent", and scoring an
+    unreadable file as absent would turn a corrupt config green.
     """
     reader = reader or LocalReader()
     config = config_path(env)
-    providers = _providers(reader, config)
+    providers, error = _read_providers(reader, config)
     if providers is None:
+        reason = error or f"{config} is missing"
         return {"ok": False, "config": config,
-                "error": f"{config} is missing or unreadable"}
+                "error": f"{config} is unreadable: {reason}"}
     overlaid = _documents(reader, env.get("WORKSPACE_ROOT") or "/workspace")
     effective = {provider_id: _overlay_base_url(entry)
                  for provider_id, entry in providers.items()}
+    unreadable_documents: list[str] = []
     for document in overlaid:
-        for provider_id, entry in (_providers(reader, document) or {}).items():
+        overrides, document_error = _read_providers(reader, document)
+        if document_error is not None:
+            unreadable_documents.append(f"{document}: {document_error}")
+            continue
+        for provider_id, entry in (overrides or {}).items():
             url = _overlay_base_url(entry)
             if url is not None:
                 effective[provider_id] = url
-    expected = expected_url(reader, env)
+    expected = None
+    record_error = None
+    try:
+        expected = expected_url(reader, env)
+    except Unreadable as exc:
+        record_error = str(exc)
     mismatched = sorted(
         provider for provider, url in effective.items()
         if expected is not None and url is not None and url.rstrip("/") != expected.rstrip("/")
     )
-    ok = not mismatched and expected is not None
+    ok = not mismatched and expected is not None and record_error is None
     if mismatched:
         detail = f"baseURL drift: {mismatched}"
+    elif record_error is not None:
+        detail = f"rendered endpoint record is unreadable: {record_error}"
     elif expected is None:
         detail = "no rendered endpoint recorded"
     else:
         detail = "baseURL matches the rendered endpoint"
     if overlaid:
         detail += f"; project documents: {overlaid}"
-    return {
+    if unreadable_documents:
+        detail += f"; unreadable project documents: {unreadable_documents}"
+    report: dict[str, object] = {
         "ok": ok,
         "config": config,
         "expected": expected,
@@ -168,3 +227,6 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         "overlaid": overlaid,
         "detail": detail,
     }
+    if record_error is not None:
+        report["error"] = detail
+    return report
