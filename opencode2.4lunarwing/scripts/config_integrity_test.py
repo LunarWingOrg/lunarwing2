@@ -93,7 +93,7 @@ class ResolveTests(unittest.TestCase):
         self.config.unlink()
         report = self.resolve()
         self.assertFalse(report["ok"])
-        self.assertIn("unreadable", str(report["error"]))
+        self.assertIn("is missing", str(report["error"]))
 
     def test_malformed_project_document_is_ignored(self) -> None:
         (self.root / "workspace/opencode.json").write_text("{not json")

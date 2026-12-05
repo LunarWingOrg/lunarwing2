@@ -113,6 +113,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             return 500, {"ok": False, "error": f"config resolution failed: {exc}"}
         return (200 if report.get("ok") else 409), report
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="OpenCode 2 worker health server")
     parser.add_argument("--port", type=int, default=8443, help="Listen port (default 8443)")

@@ -183,8 +183,10 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     config = config_path(env)
     providers, error = _read_providers(reader, config)
     if providers is None:
-        reason = error or f"{config} is missing"
-        detail = f"config is unreadable: {reason}"
+        if error is not None:
+            detail = f"config {config} is unreadable: {error}"
+        else:
+            detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
     overlaid = _documents(reader, env.get("WORKSPACE_ROOT") or "/workspace")
     effective = {provider_id: _overlay_base_url(entry)

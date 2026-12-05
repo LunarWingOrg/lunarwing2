@@ -440,7 +440,7 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
     except config_integrity.Unreadable as exc:
         return CheckResult("base_url", False, f"config unreadable: {exc}")
     if report.get("error"):
-        return CheckResult("base_url", False, f"config unreadable: {report['error']}")
+        return CheckResult("base_url", False, str(report["error"]))
     return CheckResult(
         "base_url",
         bool(report.get("ok")),
