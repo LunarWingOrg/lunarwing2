@@ -320,10 +320,6 @@ mod tests {
     fn modifier_policies_stay_open_ended() {
         assert!(SshKexPolicy::HybridFirst.kex_config().starts_with('^'));
         assert!(SshKexPolicy::ClassicalOnly.kex_config().starts_with('-'));
-        assert!(
-            !SshKexPolicy::HybridFirst
-                .kex_config()
-                .contains("ext-info")
-        );
+        assert!(!SshKexPolicy::HybridFirst.kex_config().contains("ext-info"));
     }
 }

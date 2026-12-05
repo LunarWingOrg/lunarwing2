@@ -123,7 +123,6 @@ pub struct ClientHandler {
     kex_completions: Arc<AtomicUsize>,
 }
 
-
 impl Handler for ClientHandler {
     type Error = russh::Error;
 
@@ -365,15 +364,13 @@ pub async fn connect_and_exec_with(
 
     // Run the command, bounded by the operation timeout.
     let op_secs = host.operation_timeout_secs.max(1);
-    let result = match tokio::time::timeout(
-        Duration::from_secs(op_secs),
-        run_command(session, command),
-    )
-    .await
-    {
-        Err(_) => return Err(SshBridgeError::ConnectionTimeout(op_secs)),
-        Ok(r) => r?,
-    };
+    let result =
+        match tokio::time::timeout(Duration::from_secs(op_secs), run_command(session, command))
+            .await
+        {
+            Err(_) => return Err(SshBridgeError::ConnectionTimeout(op_secs)),
+            Ok(r) => r?,
+        };
 
     Ok(result)
 }
@@ -543,10 +540,12 @@ mod tests {
 
     #[test]
     fn client_config_offers_no_host_key_certificate_algorithm() {
-        assert!(client_config(SshKexPolicy::HybridFirst)
-            .preferred
-            .host_key_certificates
-            .is_empty());
+        assert!(
+            client_config(SshKexPolicy::HybridFirst)
+                .preferred
+                .host_key_certificates
+                .is_empty()
+        );
     }
 
     #[test]

@@ -294,7 +294,10 @@ async fn hybrid_required_fails_closed_against_a_classical_server() {
     // The message names the requirement *and* what the wire actually
     // negotiated, so the downgrade was observed rather than assumed.
     assert!(error.contains(HYBRID), "error should name hybrid: {error}");
-    assert!(error.contains(CLASSICAL), "error should name what was negotiated: {error}");
+    assert!(
+        error.contains(CLASSICAL),
+        "error should name what was negotiated: {error}"
+    );
     let _ = kex;
 }
 
@@ -326,7 +329,10 @@ async fn classical_only_policy_still_works_against_a_hybrid_server() {
     let sshd = Sshd::start(Some(BOTH));
     assert!(server_kexes(&sshd).contains(&HYBRID.to_string()));
     let (result, kex) = exec(&sshd).await;
-    assert_eq!(result.expect("classical-only escape hatch succeeds"), "ping\n");
+    assert_eq!(
+        result.expect("classical-only escape hatch succeeds"),
+        "ping\n"
+    );
     assert_eq!(kex.as_deref(), Some(CLASSICAL));
 }
 
@@ -461,6 +467,9 @@ fn ssh_git_command_pins_the_configured_policy() {
         },
         Path::new("/kh"),
     );
-    assert!(command.contains("KexAlgorithms=mlkem768x25519-sha256"), "{command}");
+    assert!(
+        command.contains("KexAlgorithms=mlkem768x25519-sha256"),
+        "{command}"
+    );
     set_policy(None);
 }
