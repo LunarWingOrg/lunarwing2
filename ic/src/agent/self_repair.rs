@@ -1,5 +1,6 @@
 //! Self-repair for stuck jobs and broken tools.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,21 @@ pub struct BrokenTool {
     pub last_failure: DateTime<Utc>,
     pub last_build_result: Option<serde_json::Value>,
     pub repair_attempts: u32,
+}
+
+/// Suppressed sweeps between terminal reminders for a broken tool (WI#1043).
+///
+/// A terminal tool alerts on its first sighting and then once every this many
+/// suppressed sweeps (60 s default interval ≈ hourly) instead of going quiet
+/// for the rest of the boot.
+const TERMINAL_REMINDER_SWEEPS: u32 = 60;
+
+/// Per-boot state for a broken tool whose repair is terminal (WI#1043).
+#[derive(Debug, Clone, Copy)]
+struct TerminalToolState {
+    first_seen: DateTime<Utc>,
+    /// Suppressed sweeps since the last alert.
+    sweeps: u32,
 }
 
 /// Result of a repair attempt.
@@ -89,7 +105,15 @@ pub struct DefaultSelfRepair {
     /// covers both exhaustion (`repair_attempts >= max`) and outcomes that
     /// do not consume an attempt (e.g. builder disabled), which would
     /// otherwise loop forever (work item #76).
+    /// Terminal tools seen this boot (WI#1043). WI#76 used a plain set that
+    /// alerted exactly once, so after the single warning scrolled out of the
+    /// log rotation nothing showed the tool was still wedged. Tracking a
+    /// first-seen time and a suppressed-sweep count keeps the tool out of
+    /// repair while re-escalating it periodically.
     manual_alerts: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Terminal tool state for the current boot. `None` when terminal
+    /// suppression has not been triggered yet (WI#1043).
+    terminal_tools: std::sync::Mutex<Option<HashMap<String, TerminalToolState>>>,
     /// Jobs that already surfaced a terminal `ManualRequired` alert this boot
     /// (WI#475). Without this a job past the repair limit produced
     /// `Manual intervention needed: …` on every sweep forever.
@@ -112,6 +136,7 @@ impl DefaultSelfRepair {
             builder: None,
             tools: None,
             manual_alerts: std::sync::Mutex::new(std::collections::HashSet::new()),
+            terminal_tools: std::sync::Mutex::new(None),
             job_manual_alerts: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -142,36 +167,99 @@ impl DefaultSelfRepair {
     /// Split out tools in a terminal repair state.
     ///
     /// ManualRequired is terminal (work items #73/#76): a terminal tool is
-    /// surfaced exactly once per boot so the caller logs and alerts on it,
-    /// then it is filtered out of every subsequent detection cycle instead
-    /// of being retried (and logged) every check interval forever. A tool
-    /// is terminal when its attempts are exhausted OR when a repair already
-    /// returned `ManualRequired` this boot without consuming an attempt
-    /// (e.g. builder disabled — see `note_manual_required`).
-    fn filter_terminal_tools(&self, tools: Vec<BrokenTool>) -> Vec<BrokenTool> {
+    /// kept out of the repair loop so it is not rebuilt every check interval.
+    /// A tool is terminal when its attempts are exhausted OR when a repair
+    /// already returned `ManualRequired` this boot without consuming an
+    /// attempt (e.g. builder disabled — see `note_manual_required`).
+    ///
+    /// Returns the tools that still need repair plus the terminal tools
+    /// suppressed on this sweep. Terminal suppression must not be silent
+    /// (work item #1043): the caller logs it at `debug!` every sweep and at
+    /// `warn!` on the first sighting and every `TERMINAL_REMINDER_SWEEPS`
+    /// thereafter, so an operator can always tell which tool is stuck.
+    fn filter_terminal_tools(&self, tools: Vec<BrokenTool>) -> (Vec<BrokenTool>, Vec<BrokenTool>) {
         let mut detected = Vec::with_capacity(tools.len());
+        let mut terminal_tools = Vec::new();
+
+        {
+            let mut alerts = self
+                .manual_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for tool in tools {
+                if tool.repair_attempts >= self.max_repair_attempts {
+                    alerts.insert(tool.name.clone());
+                    terminal_tools.push(tool);
+                } else if !alerts.contains(&tool.name) {
+                    detected.push(tool);
+                } else {
+                    terminal_tools.push(tool);
+                }
+            }
+        }
+
+        if terminal_tools.is_empty() {
+            return (detected, terminal_tools);
+        }
+
+        let mut states = self
+            .terminal_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let states = states.get_or_insert_with(HashMap::new);
+        let now = Utc::now();
+        // Forget tools that stopped being broken, so a tool repaired by a
+        // successful execution alerts afresh if it breaks again.
+        states.retain(|name, _| terminal_tools.iter().any(|tool| &tool.name == name));
         let mut alerts = self
             .manual_alerts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for tool in tools {
-            let terminal =
-                tool.repair_attempts >= self.max_repair_attempts || alerts.contains(&tool.name);
-            if !terminal {
-                detected.push(tool);
-                continue;
+        alerts.retain(|name| terminal_tools.iter().any(|tool| &tool.name == name));
+
+        let mut reminders = Vec::new();
+        for tool in &terminal_tools {
+            match states.get_mut(&tool.name) {
+                // First sighting this boot: always warn.
+                None => {
+                    states.insert(
+                        tool.name.clone(),
+                        TerminalToolState {
+                            first_seen: now,
+                            sweeps: 0,
+                        },
+                    );
+                    reminders.push(tool.name.clone());
+                }
+                // Already warned: count suppressed sweeps, re-warn periodically.
+                Some(state) => {
+                    state.sweeps = state.sweeps.saturating_add(1);
+                    if state.sweeps >= TERMINAL_REMINDER_SWEEPS {
+                        state.sweeps = 0;
+                        reminders.push(tool.name.clone());
+                    }
+                }
             }
-            if alerts.insert(tool.name.clone()) {
+        }
+
+        for name in &reminders {
+            if let Some(tool) = terminal_tools.iter().find(|tool| &tool.name == name) {
+                let state = states.get(name);
+                let first_seen = state.map(|state| state.first_seen).unwrap_or(now);
                 tracing::warn!(
                     tool = %tool.name,
                     repair_attempts = tool.repair_attempts,
-                    "Tool repair attempts exhausted; manual intervention required \
-                     (suppressing further repair attempts this boot)"
+                    max_repair_attempts = self.max_repair_attempts,
+                    failure_count = tool.failure_count,
+                    terminal_for_secs = now.signed_duration_since(first_seen).num_seconds(),
+                    last_error = tool.last_error.as_deref().unwrap_or("unknown"),
+                    "Tool repair is terminal; manual intervention required \
+                     (suppressing repair until operator action or restart)"
                 );
-                detected.push(tool);
             }
         }
-        detected
+
+        (detected, terminal_tools)
     }
 
     /// Record a terminal `ManualRequired` outcome for a tool this boot
@@ -403,10 +491,27 @@ impl SelfRepair for DefaultSelfRepair {
         // Threshold: 5 failures before considering a tool broken
         match store.get_broken_tools(5).await {
             Ok(tools) => {
-                if !tools.is_empty() {
-                    tracing::info!("Detected {} broken tools needing repair", tools.len());
+                // Count only tools actually about to be repaired; a terminal
+                // tool is reported separately instead of inflating the
+                // "needing repair" count every sweep (WI#1043).
+                let (detected, terminal) = self.filter_terminal_tools(tools);
+                if !detected.is_empty() {
+                    let names: Vec<&str> = detected.iter().map(|tool| tool.name.as_str()).collect();
+                    tracing::info!(
+                        tools = ?names,
+                        "Detected {} broken tools needing repair",
+                        detected.len()
+                    );
                 }
-                self.filter_terminal_tools(tools)
+                if !terminal.is_empty() {
+                    let names: Vec<&str> = terminal.iter().map(|tool| tool.name.as_str()).collect();
+                    tracing::debug!(
+                        tools = ?names,
+                        "{} broken tools are terminal; repair suppressed this sweep",
+                        terminal.len()
+                    );
+                }
+                detected
             }
             Err(e) => {
                 tracing::warn!("Failed to detect broken tools: {}", e);
