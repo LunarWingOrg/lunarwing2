@@ -1165,6 +1165,9 @@
 7e9d6d633b71f49de3417c24239b3a9e4dcb1e33:ic/vendor/wasmtime-wasi/.cargo-checksum.json:generic-api-key:1
 7e9d6d633b71f49de3417c24239b3a9e4dcb1e33:ic/vendor/wasmtime/.cargo-checksum.json:generic-api-key:1
 80f57cdb35821955d0f4ebd3f52bd3fe2f80446c:ic/src/orchestrator/harness.rs:generic-api-key:1661
+8391d2cbcd59f5c6b7157405b389e407e3c37d95:ic/vendor/rig-core/.cargo-checksum.json:discord-api-token:49
+8391d2cbcd59f5c6b7157405b389e407e3c37d95:ic/vendor/rig-core/.cargo-checksum.json:generic-api-key:105
+8391d2cbcd59f5c6b7157405b389e407e3c37d95:ic/vendor/rig-core/.cargo-checksum.json:generic-api-key:145
 8c634949e83f772b188b1e230eef04a36650f585:ic/crates/lunarwing_safety/src/log_scrubber.rs:generic-api-key:128
 8c634949e83f772b188b1e230eef04a36650f585:ic/crates/lunarwing_safety/src/log_scrubber.rs:generic-api-key:136
 929b99ae1bda7eb42f139721b48b287d267a4a04:ic/vendor/aws-lc-rs-1.18.0/.cargo-checksum.json:generic-api-key:1
@@ -1443,6 +1446,11 @@ b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/wit-parser/.cargo-checksum.js
 b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/x509-cert/.cargo-checksum.json:generic-api-key:1
 b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/zbus/.cargo-checksum.json:generic-api-key:1
 b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/zlib-rs/.cargo-checksum.json:generic-api-key:1
+b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/cranelift-assembler-x64/.cargo-checksum.json:generic-api-key:1
+b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/cranelift-entity/.cargo-checksum.json:generic-api-key:1
+b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/wasmtime-environ/.cargo-checksum.json:generic-api-key:1
+b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/wasmtime-wasi/.cargo-checksum.json:generic-api-key:1
+b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/wasmtime/.cargo-checksum.json:generic-api-key:1
 bdde230946f031357c2631fff0e7ce7fa92e6aa0:ic/src/orchestrator/harness.rs:private-key:2719
 c15226902f4a959fe0bf4f6352411b973771fcb5:ic/src/tools/wasm/wrapper.rs:generic-api-key:3508
 c21b8d30f9dcd691efd5e6333baa4964c68471e9:ic/vendor/monty/.cargo-checksum.json:generic-api-key:1
