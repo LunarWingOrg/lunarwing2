@@ -230,6 +230,7 @@ pub struct VerifiedSession {
     handle: Handle<ClientHandler>,
     negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
     kex_completions: Arc<AtomicUsize>,
+    authenticated: bool,
 }
 
 impl VerifiedSession {
@@ -244,6 +245,11 @@ impl VerifiedSession {
     /// How many key exchanges have completed (initial + rekeys).
     pub fn kex_completions(&self) -> usize {
         self.kex_completions.load(Ordering::SeqCst)
+    }
+
+    /// Whether this session has already authenticated successfully.
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
     }
 }
 
@@ -306,6 +312,7 @@ pub async fn connect_verified(
             handle: session,
             negotiated_kex,
             kex_completions,
+            authenticated: false,
         }),
     }
 }
@@ -336,19 +343,47 @@ pub async fn connect_and_exec(
     command: &str,
 ) -> Result<CommandResult, SshBridgeError> {
     let mut session = connect_verified(host, verifier).await?;
-    connect_and_exec_with(&mut session, host, creds, command).await
+    let result = connect_and_exec_with(&mut session, host, creds, command).await;
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    result
 }
 
 /// Authenticate an already-connected, verified session and run `command`.
+///
+/// Unlike [`connect_and_exec`] the session is left open, so a caller can run
+/// several commands, open extra channels, or rekey on it. Re-authenticating an
+/// authenticated session makes russh wait forever, so it happens only once.
 pub async fn connect_and_exec_with(
     session: &mut VerifiedSession,
     host: &SSHHostConfig,
     creds: &SSHCredentials,
     command: &str,
 ) -> Result<CommandResult, SshBridgeError> {
-    let key = parse_key(creds)?;
+    if !session.authenticated {
+        authenticate(session, host, creds).await?;
+    }
 
-    // Authenticate with the decoded private key (Ed25519/ECDSA).
+    // Run the command, bounded by the operation timeout.
+    let op_secs = host.operation_timeout_secs.max(1);
+    let result = match tokio::time::timeout(
+        Duration::from_secs(op_secs),
+        run_command(session, command),
+    )
+    .await
+    {
+        Err(_) => return Err(SshBridgeError::ConnectionTimeout(op_secs)),
+        Ok(r) => r?,
+    };
+
+    Ok(result)
+}
+
+async fn authenticate(
+    session: &mut VerifiedSession,
+    host: &SSHHostConfig,
+    creds: &SSHCredentials,
+) -> Result<(), SshBridgeError> {
+    let key = parse_key(creds)?;
     let authenticated = session
         .authenticate_publickey(
             host.user.as_str(),
@@ -362,24 +397,8 @@ pub async fn connect_and_exec_with(
             host: host.host.clone(),
         });
     }
-
-    // Run the command, bounded by the operation timeout.
-    let op_secs = host.operation_timeout_secs.max(1);
-    let result = match tokio::time::timeout(
-        Duration::from_secs(op_secs),
-        run_command(session, command),
-    )
-    .await
-    {
-        Err(_) => {
-            let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
-            return Err(SshBridgeError::ConnectionTimeout(op_secs));
-        }
-        Ok(r) => r?,
-    };
-
-    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
-    Ok(result)
+    session.authenticated = true;
+    Ok(())
 }
 
 async fn run_command(

@@ -31,6 +31,8 @@ use tempfile::TempDir;
 
 const HYBRID: &str = "mlkem768x25519-sha256";
 const CLASSICAL: &str = "curve25519-sha256";
+/// Both families, hybrid first (OpenSSH's own default order).
+const BOTH: &str = "mlkem768x25519-sha256,curve25519-sha256";
 
 fn env_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -320,7 +322,9 @@ async fn classical_only_policy_still_works_against_a_hybrid_server() {
     }
     set_policy(Some("classical-only"));
 
-    let sshd = Sshd::start(Some(HYBRID));
+    // A server that offers both: the point is that the *client* refuses hybrid.
+    let sshd = Sshd::start(Some(BOTH));
+    assert!(server_kexes(&sshd).contains(&HYBRID.to_string()));
     let (result, kex) = exec(&sshd).await;
     assert_eq!(result.expect("classical-only escape hatch succeeds"), "ping\n");
     assert_eq!(kex.as_deref(), Some(CLASSICAL));
@@ -336,9 +340,15 @@ async fn session_survives_a_rekey_and_reports_hybrid_each_time() {
     set_policy(Some("hybrid-required"));
 
     let sshd = Sshd::start(Some(HYBRID));
-    let mut session = ssh_client::connect_verified(&sshd.host(), sshd.verifier())
+    let host = sshd.host();
+    let creds = sshd.credentials();
+    let mut session = ssh_client::connect_verified(&host, sshd.verifier())
         .await
         .expect("initial handshake");
+    // Authenticate; a rekey is only serviced once traffic flows.
+    ssh_client::connect_and_exec_with(&mut session, &host, &creds, "echo pre")
+        .await
+        .expect("pre-rekey command");
     assert_eq!(session.negotiated_kex().as_deref(), Some(HYBRID));
 
     session.rekey_soon().await.expect("rekey requested");
@@ -349,14 +359,13 @@ async fn session_survives_a_rekey_and_reports_hybrid_each_time() {
         if session.is_closed() {
             break;
         }
+        let _ = session.send_ping().await;
         seen = session.kex_completions();
     }
     assert!(seen >= 2, "rekey did not complete (completions: {seen})");
     assert_eq!(session.negotiated_kex().as_deref(), Some(HYBRID));
 
     // The session stays usable after the rekey.
-    let creds = sshd.credentials();
-    let host = sshd.host();
     let out = ssh_client::connect_and_exec_with(&mut session, &host, &creds, "echo post")
         .await
         .expect("post-rekey command");
@@ -376,12 +385,20 @@ async fn second_channel_opens_on_the_same_hybrid_session() {
     set_policy(Some("hybrid-required"));
 
     let sshd = Sshd::start(Some(HYBRID));
-    let session = ssh_client::connect_verified(&sshd.host(), sshd.verifier())
+    let host = sshd.host();
+    let creds = sshd.credentials();
+    let mut session = ssh_client::connect_verified(&host, sshd.verifier())
         .await
         .expect("handshake");
     assert_eq!(session.negotiated_kex().as_deref(), Some(HYBRID));
 
-    for attempt in 1..=2 {
+    // First command authenticates the session; the second channel reuses it.
+    let first = ssh_client::connect_and_exec_with(&mut session, &host, &creds, "echo 1")
+        .await
+        .expect("first command");
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "1\n");
+
+    for attempt in 2..=3 {
         let mut channel = session.channel_open_session().await.expect("open channel");
         channel
             .exec(true, format!("echo {attempt}").as_bytes())
