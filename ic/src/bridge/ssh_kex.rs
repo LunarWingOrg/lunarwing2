@@ -185,3 +185,145 @@ pub fn classify_negotiated_kex(policy: SshKexPolicy, negotiated: Option<&str>) -
         _ => KexVerdict::Downgraded,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_is_hybrid_first() {
+        assert_eq!(SshKexPolicy::default(), SshKexPolicy::HybridFirst);
+    }
+
+    #[test]
+    fn parses_all_documented_names() {
+        assert_eq!(
+            "hybrid-first".parse::<SshKexPolicy>(),
+            Ok(SshKexPolicy::HybridFirst)
+        );
+        assert_eq!(
+            " hybrid-required ".parse::<SshKexPolicy>(),
+            Ok(SshKexPolicy::HybridRequired)
+        );
+        assert_eq!(
+            "classical-only".parse::<SshKexPolicy>(),
+            Ok(SshKexPolicy::ClassicalOnly)
+        );
+        assert!("nonsense".parse::<SshKexPolicy>().is_err());
+    }
+
+    #[test]
+    fn display_round_trips_to_parse() {
+        for policy in [
+            SshKexPolicy::HybridFirst,
+            SshKexPolicy::HybridRequired,
+            SshKexPolicy::ClassicalOnly,
+        ] {
+            assert_eq!(policy.to_string().parse::<SshKexPolicy>(), Ok(policy));
+        }
+    }
+
+    #[test]
+    fn hybrid_first_offers_hybrid_then_x25519() {
+        assert_eq!(
+            SshKexPolicy::HybridFirst.kex_order(),
+            &[
+                kex::MLKEM768X25519_SHA256,
+                kex::CURVE25519,
+                kex::CURVE25519_PRE_RFC_8731
+            ]
+        );
+    }
+
+    #[test]
+    fn hybrid_required_offers_hybrid_only() {
+        let order = SshKexPolicy::HybridRequired.kex_order();
+        assert_eq!(order.first(), Some(&kex::MLKEM768X25519_SHA256));
+        assert!(!order.contains(&kex::CURVE25519));
+        assert!(!order.contains(&kex::DH_G14_SHA256));
+    }
+
+    #[test]
+    fn classical_only_never_offers_hybrid() {
+        let order = SshKexPolicy::ClassicalOnly.kex_order();
+        assert!(!order.contains(&kex::MLKEM768X25519_SHA256));
+        assert_eq!(order.first(), Some(&kex::CURVE25519));
+    }
+
+    #[test]
+    fn preference_lists_do_not_drift_from_upstream_safe_order() {
+        // HybridFirst is *our* pin; if upstream adds a KEX the assertion above
+        // is what locks the front of the list.
+        assert_eq!(HYBRID_FIRST_KEX_ORDER[0], HYBRID_KEX);
+        assert!(
+            russh::Preferred::DEFAULT
+                .kex
+                .contains(&kex::MLKEM768X25519_SHA256)
+        );
+    }
+
+    #[test]
+    fn classify_hybrid_is_hybrid_under_every_policy() {
+        for policy in [
+            SshKexPolicy::HybridFirst,
+            SshKexPolicy::HybridRequired,
+            SshKexPolicy::ClassicalOnly,
+        ] {
+            assert_eq!(
+                classify_negotiated_kex(policy, Some("mlkem768x25519-sha256")),
+                KexVerdict::Hybrid
+            );
+        }
+    }
+
+    #[test]
+    fn classify_classical_depends_on_policy() {
+        assert_eq!(
+            classify_negotiated_kex(SshKexPolicy::HybridFirst, Some("curve25519-sha256")),
+            KexVerdict::ClassicalFallback
+        );
+        assert_eq!(
+            classify_negotiated_kex(SshKexPolicy::ClassicalOnly, Some("curve25519-sha256")),
+            KexVerdict::ClassicalFallback
+        );
+        assert_eq!(
+            classify_negotiated_kex(SshKexPolicy::HybridRequired, Some("curve25519-sha256")),
+            KexVerdict::Downgraded
+        );
+    }
+
+    #[test]
+    fn classify_unknown_kex_downgrades_under_required() {
+        assert_eq!(
+            classify_negotiated_kex(SshKexPolicy::HybridRequired, None),
+            KexVerdict::Downgraded
+        );
+        assert_eq!(
+            classify_negotiated_kex(SshKexPolicy::HybridFirst, None),
+            KexVerdict::Downgraded
+        );
+        assert_eq!(
+            classify_negotiated_kex(SshKexPolicy::HybridRequired, Some("sntrup761x25519-sha512")),
+            KexVerdict::Downgraded
+        );
+    }
+
+    #[test]
+    fn hybrid_required_openssh_config_pins_hybrid_only() {
+        assert_eq!(
+            SshKexPolicy::HybridRequired.kex_config(),
+            "mlkem768x25519-sha256"
+        );
+    }
+
+    #[test]
+    fn modifier_policies_stay_open_ended() {
+        assert!(SshKexPolicy::HybridFirst.kex_config().starts_with('^'));
+        assert!(SshKexPolicy::ClassicalOnly.kex_config().starts_with('-'));
+        assert!(
+            !SshKexPolicy::HybridFirst
+                .kex_config()
+                .contains("ext-info")
+        );
+    }
+}

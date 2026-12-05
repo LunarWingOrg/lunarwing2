@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use russh::client::{self, Handle, Handler};
@@ -108,7 +108,7 @@ pub struct CommandResult {
 /// It also records the KEX name of every completed key exchange (initial and
 /// rekeys) so the caller can log it and enforce `LUNARWING_SSH_KEX_POLICY`
 /// after the fact.
-struct ClientHandler {
+pub struct ClientHandler {
     verifier: Arc<HostKeyVerifier>,
     host: SSHHostConfig,
     policy: SshKexPolicy,
@@ -119,7 +119,10 @@ struct ClientHandler {
     reject_reason: Arc<std::sync::Mutex<Option<SshBridgeError>>>,
     /// Ensures the post-handshake policy failure is surfaced only once.
     policy_checked: Arc<AtomicBool>,
+    /// Count of completed key exchanges (initial + rekeys).
+    kex_completions: Arc<AtomicUsize>,
 }
+
 
 impl Handler for ClientHandler {
     type Error = russh::Error;
@@ -172,6 +175,7 @@ impl Handler for ClientHandler {
         if let Ok(mut slot) = self.negotiated_kex.lock() {
             *slot = Some(negotiated.clone());
         }
+        self.kex_completions.fetch_add(1, Ordering::SeqCst);
 
         let verdict = classify_negotiated_kex(self.policy, Some(negotiated.as_str()));
         // A rekey can downgrade too, so re-check on every KEX.
@@ -216,19 +220,67 @@ impl Handler for ClientHandler {
     }
 }
 
-async fn connect_verified(
+/// A verified SSH session plus its negotiated-KEX state, as observed by the
+/// client handler.
+///
+/// `Handle<ClientHandler>` alone cannot be returned because `ClientHandler` is
+/// crate-private; this wrapper exposes only what a caller needs (channels,
+/// rekey, negotiated KEX) without leaking the handler type.
+pub struct VerifiedSession {
+    handle: Handle<ClientHandler>,
+    negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
+    kex_completions: Arc<AtomicUsize>,
+}
+
+impl VerifiedSession {
+    /// KEX name of the most recent completed key exchange.
+    pub fn negotiated_kex(&self) -> Option<String> {
+        self.negotiated_kex
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    /// How many key exchanges have completed (initial + rekeys).
+    pub fn kex_completions(&self) -> usize {
+        self.kex_completions.load(Ordering::SeqCst)
+    }
+}
+
+impl std::ops::Deref for VerifiedSession {
+    type Target = Handle<ClientHandler>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
+impl std::ops::DerefMut for VerifiedSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.handle
+    }
+}
+
+/// Connect and verify the server key, returning the live session.
+///
+/// Exposed for callers that need to drive several channels or rekeys on one
+/// session (the KEX policy integration test does).
+pub async fn connect_verified(
     host: &SSHHostConfig,
     verifier: Arc<HostKeyVerifier>,
-) -> Result<Handle<ClientHandler>, SshBridgeError> {
+) -> Result<VerifiedSession, SshBridgeError> {
     let reject_reason = Arc::new(std::sync::Mutex::new(None));
+    let negotiated_kex = Arc::new(std::sync::Mutex::new(None));
+    let kex_completions = Arc::new(AtomicUsize::new(0));
     let policy = SshKexPolicy::from_env();
     let handler = ClientHandler {
         verifier,
         host: host.clone(),
         policy,
-        negotiated_kex: Arc::new(std::sync::Mutex::new(None)),
+        negotiated_kex: Arc::clone(&negotiated_kex),
         reject_reason: Arc::clone(&reject_reason),
         policy_checked: Arc::new(AtomicBool::new(false)),
+        kex_completions: Arc::clone(&kex_completions),
     };
     let connect_secs = host.connect_timeout_secs.max(1);
     let connect_res = tokio::time::timeout(
@@ -250,7 +302,11 @@ async fn connect_verified(
                 Err(map_connect_error(error))
             }
         }
-        Ok(Ok(session)) => Ok(session),
+        Ok(Ok(session)) => Ok(VerifiedSession {
+            handle: session,
+            negotiated_kex,
+            kex_completions,
+        }),
     }
 }
 
@@ -279,8 +335,18 @@ pub async fn connect_and_exec(
     verifier: Arc<HostKeyVerifier>,
     command: &str,
 ) -> Result<CommandResult, SshBridgeError> {
-    let key = parse_key(creds)?;
     let mut session = connect_verified(host, verifier).await?;
+    connect_and_exec_with(&mut session, host, creds, command).await
+}
+
+/// Authenticate an already-connected, verified session and run `command`.
+pub async fn connect_and_exec_with(
+    session: &mut VerifiedSession,
+    host: &SSHHostConfig,
+    creds: &SSHCredentials,
+    command: &str,
+) -> Result<CommandResult, SshBridgeError> {
+    let key = parse_key(creds)?;
 
     // Authenticate with the decoded private key (Ed25519/ECDSA).
     let authenticated = session
@@ -301,7 +367,7 @@ pub async fn connect_and_exec(
     let op_secs = host.operation_timeout_secs.max(1);
     let result = match tokio::time::timeout(
         Duration::from_secs(op_secs),
-        run_command(&mut session, command),
+        run_command(session, command),
     )
     .await
     {

@@ -389,6 +389,12 @@ fn build_git_ssh_command(cfg: &SSHHostConfig, known_hosts_path: &Path) -> String
     )
 }
 
+/// [`build_git_ssh_command`] for integration tests that assert the KEX policy
+/// reaches OpenSSH.
+pub fn git_ssh_command_for_test(cfg: &SSHHostConfig, known_hosts: &Path) -> String {
+    build_git_ssh_command(cfg, known_hosts)
+}
+
 /// Build the git argv for an operation. `--` terminates options before the
 /// caller-influenced URL/dest (clone); `origin` is the remote for the mutating
 /// ops; `pull` is fast-forward-only.
