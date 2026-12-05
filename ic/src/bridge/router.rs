@@ -4562,7 +4562,8 @@ async fn handle_mission_notification(
     }
 
     // Write to v1 DB so the history API shows the mission result.
-    // Use the "assistant" conversation for the user on the first notify channel.
+    // Use the "assistant" conversation for the user on the first channel that
+    // accepted the broadcast (WI#1060: history mirrors actual acceptance).
     if let Some(db) = db
         && let Ok(conv_id) = db
             .get_or_create_assistant_conversation(&notif.user_id, &history_channel)
@@ -10207,6 +10208,83 @@ pub(crate) mod tests {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0, "owner-scope");
         assert_eq!(captured[0].1.content, "**[daily-review]** mission complete");
+    }
+
+    /// WI#1060: a failed broadcast must not look delivered. No channel accepts
+    /// → no history/SSE, and the notice is stamped back onto the mission row so
+    /// the boot sweep retries it.
+    #[tokio::test]
+    async fn mission_notification_failed_broadcast_stamps_owed_notice() {
+        use crate::testing::StubChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        // `StubChannel` has no broadcast override, so the trait default errors.
+        let (channel, _sender) = StubChannel::new("xmpp");
+        manager.add(Box::new(channel)).await;
+        let (db, _temp) = crate::testing::test_db().await;
+        let store = Arc::new(TestStore::new());
+        let state = make_expected_test_state(Arc::clone(&store));
+        let mission = lunarwing_engine::Mission::new(
+            lunarwing_engine::ProjectId::new(),
+            "owner-scope",
+            "daily-review",
+            "goal",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        let mission_id = mission.id;
+        store.save_mission(&mission).await.expect("save mission");
+        let missions = Arc::new(lunarwing_engine::MissionManager::new(
+            state.store.clone(),
+            Arc::clone(&state.thread_manager),
+        ));
+        let notification = lunarwing_engine::MissionNotification {
+            mission_id,
+            mission_name: "daily-review".to_string(),
+            thread_id: lunarwing_engine::ThreadId::new(),
+            user_id: "owner-scope".to_string(),
+            notify_channels: vec!["xmpp".to_string()],
+            response: Some("mission complete".to_string()),
+            is_error: false,
+        };
+
+        let hooks = Arc::new(crate::hooks::HookRegistry::new());
+        handle_mission_notification(
+            &notification,
+            &manager,
+            &hooks,
+            None,
+            Some(&db),
+            Some(&missions),
+        )
+        .await;
+
+        let conv_id = db
+            .get_or_create_assistant_conversation("owner-scope", "xmpp")
+            .await
+            .expect("assistant conversation");
+        assert!(
+            db.list_conversation_messages(conv_id)
+                .await
+                .expect("history")
+                .is_empty(),
+            "a failed broadcast must not write mission history"
+        );
+        let saved = store
+            .load_mission(mission_id)
+            .await
+            .expect("load mission")
+            .expect("mission exists");
+        let notices = saved
+            .metadata
+            .get("pending_outcome_notification")
+            .expect("owed notice stamped");
+        assert_eq!(
+            notices
+                .get(notification.thread_id.to_string())
+                .and_then(|entry| entry.get("response"))
+                .and_then(|v| v.as_str()),
+            Some("mission complete")
+        );
     }
 
     #[tokio::test]
