@@ -24,11 +24,39 @@ injection, bounded errors, and approval gating.
 `project` accepts a numeric project ID or `group/project`, as a JSON string or
 number, and may also be spelled `project_id`. Issue, Work Item, and merge
 request `iid` values are project-local IDs shown by GitLab, not global IDs.
-`get_file_content` returns base64 to preserve arbitrary file bytes and
-accepts only `project`, `path`, and `ref` (no `branch` or `sha` spelling).
 `list_projects` filters by `search`, not `query`. `list_issues`,
 `list_work_items`, and `list_merge_requests` accept `all_pages`; the other list
 actions return one page and paginate with `page`/`per_page`.
+
+### Bounded file reads (WI#1049)
+
+`get_file_content` returns a bounded byte window of one file, never the whole
+file. It reads the file's metadata with a `HEAD` first, so an oversized file
+is refused from size alone instead of being fetched and trapping the WASM
+guest. It accepts only `project`, `path`, `ref`, optional `start_byte`
+(default 0), and optional `max_bytes` (default 4096, capped at 32768), and
+returns:
+
+```json
+{"file_path":"src/lib.rs","file_name":"lib.rs","ref":"main","size":91230,
+ "encoding":"text","start_byte":0,"end_byte":4096,"max_bytes":4096,
+ "truncated":true,"next_start_byte":4096,"last_commit_id":"…","content":"…"}
+```
+
+`content` is plain text when the window is valid UTF-8 (a char boundary that
+splits a multi-byte character falls back to base64 for that window), and
+base64 otherwise (`encoding` says which). When `truncated` is true, pass
+`next_start_byte` as `start_byte` for the next window; a `start_byte` at or
+past the file size is a controlled error naming the size. `last_commit_id`
+still supports the update/delete guards below.
+
+Windows are bytes, not lines, so a continuation can begin mid-line. Because
+Engine v2 caps an action result at 8,000 characters, a base64 window larger
+than ~5.8 KB is cut in the transcript; keep `max_bytes` at or below 4096 when
+you need guaranteed-intact text and page with `next_start_byte`. Above 4 MiB
+the read fails with a size-labeled error. `search_blobs` remains the targeted
+fallback for a symbol in a huge file: it returns line snippets, which the
+windowed read (`start_byte` only) cannot.
 
 ### Parameters and branch-scoped search
 
@@ -48,7 +76,7 @@ supports `ref` for the repository search scopes (`blobs`, `commits`,
 
 Invalid parameter names are rejected with the action's exact parameter set
 and a rename hint rather than a bare schema violation, for example
-`branch not valid for get_file_content; use ref. Valid: [project, path, ref]`
+`branch not valid for get_file_content; use ref. Valid: [project, path, ref, start_byte, max_bytes]`
 and `query not valid for list_projects; use search. Valid: [per_page, page,
 search, membership]`. Every offending name in a call is reported at once, so
 a single retry can fix all of them. Close misspellings get a
@@ -83,7 +111,10 @@ config to skip subsequent prompts.
 
 Merge approval and merge actions require current merge-request HEAD `sha`.
 Existing-file updates and deletes require current `last_commit_id`; obtain it
-with `get_file_content`. Guards prevent acting on code changed since review.
+from the `last_commit_id` field of a **whole-file** `get_file_content` read
+(windowed reads also return it, but a whole-file read costs one JSON response
+and is the short path when the file is small). Guards prevent acting on code
+changed since review.
 List and search responses include GitLab pagination headers in a `pagination`
 object beside `items` when those headers are present; blank boundary values
 (GitLab sends an empty `x-next-page` on the last page) are omitted.
