@@ -219,7 +219,7 @@ impl DefaultSelfRepair {
             }
         }
 
-        let mut split = TerminalSplit {
+        let split = TerminalSplit {
             repairable,
             terminal,
             announce,
@@ -264,8 +264,26 @@ impl DefaultSelfRepair {
             }
         }
 
-        for name in &first_warnings {
-            let Some(tool) = split.terminal.iter().find(|tool| &tool.name == name) else {
+        self.warn_terminal(&split.terminal, &states, &first_warnings, &reminders, now);
+
+        split
+    }
+
+    /// Emit the terminal warnings gathered by `filter_terminal_tools`.
+    ///
+    /// `first_warnings` are tools seen for the first time this boot;
+    /// `reminders` are tools whose quiet period elapsed. Both carry the tool
+    /// name and enough context to act on without querying the DB.
+    fn warn_terminal(
+        &self,
+        terminal: &[BrokenTool],
+        states: &HashMap<String, TerminalToolState>,
+        first_warnings: &[String],
+        reminders: &[String],
+        now: DateTime<Utc>,
+    ) {
+        for name in first_warnings {
+            let Some(tool) = terminal.iter().find(|tool| &tool.name == name) else {
                 continue;
             };
             let first_seen = states
@@ -284,8 +302,8 @@ impl DefaultSelfRepair {
             );
         }
 
-        for name in &reminders {
-            let Some(tool) = split.terminal.iter().find(|tool| &tool.name == name) else {
+        for name in reminders {
+            let Some(tool) = terminal.iter().find(|tool| &tool.name == name) else {
                 continue;
             };
             let first_seen = states
@@ -304,8 +322,6 @@ impl DefaultSelfRepair {
                  suppressed sweeps; manual intervention required"
             );
         }
-
-        split
     }
 
     /// Record a terminal `ManualRequired` outcome for a tool this boot
