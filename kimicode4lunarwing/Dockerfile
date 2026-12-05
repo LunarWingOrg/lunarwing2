@@ -1,7 +1,7 @@
 # Keep release inputs immutable: the CLI version is cross-checked against the
 # committed npm lock, and package indexes come from one Debian snapshot.
 ARG KIMI_CODE_VERSION=2.9.0
-ARG DEBIAN_SNAPSHOT=20261105T082236Z
+ARG DEBIAN_SNAPSHOT=20261205T023315Z
 ARG SOURCE_REVISION=unknown
 
 # ──────────────────────────────

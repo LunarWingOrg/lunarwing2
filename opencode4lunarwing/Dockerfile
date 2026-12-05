@@ -12,7 +12,7 @@
 # gone.
 ARG OPENCODE_VERSION=v1.19.6
 ARG OPENCODE_REF=f4e363c8295fa90a03dddc451882fffe8fbce357
-ARG DEBIAN_SNAPSHOT=20261105T082236Z
+ARG DEBIAN_SNAPSHOT=20261205T023315Z
 # WI#467: sha256 of the committed models.dev snapshot (models-dev/api.json)
 # the upstream build compiles into the binary instead of fetching live.
 # Refresh the file and this pin together in one deliberate commit (see the

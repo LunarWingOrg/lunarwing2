@@ -54,7 +54,7 @@ func lunardepthInputPolicy(lines []parsedLine, text string) error {
 		"ARG LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca",
 		"ARG LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b",
 		"ARG LUNARDEPTH_PROFILE_SCHEMA_VERSION=1",
-		"ARG DEBIAN_SNAPSHOT=20261105T082236Z",
+		"ARG DEBIAN_SNAPSHOT=20261205T023315Z",
 	}
 	seen := make(map[string]int)
 	for _, line := range lines {
