@@ -51,6 +51,11 @@ pub fn is_fuel_exhausted(error: &wasmtime::Error) -> bool {
 /// resource limiter recorded one. An allocation failure that traps as
 /// `unreachable` is reported as a memory limit instead of an unexplained
 /// abort, because the guest's allocator aborts once growth is refused.
+///
+/// A single oversized allocation traps as [`wasmtime::Trap::AllocationTooLarge`]
+/// without any recorded denial (the limiter was never asked to grow), so it
+/// gets the same memory-limit framing on its own (WI#1049: a whole large file
+/// base64-decoded in one piece).
 pub fn describe_trap(
     error: &wasmtime::Error,
     memory_limit: u64,
@@ -61,6 +66,12 @@ pub fn describe_trap(
         return format!(
             "{root} (WASM memory limit reached: guest requested {desired} bytes, \
              limit is {memory_limit} bytes)"
+        );
+    }
+    if trap_kind(error) == Some(wasmtime::Trap::AllocationTooLarge) {
+        return format!(
+            "{root} (WASM memory limit is {memory_limit} bytes; the guest asked \
+             for one allocation larger than the remaining budget)"
         );
     }
     root
@@ -126,6 +137,19 @@ mod tests {
         let described = describe_trap(&error, 10 * 1024 * 1024, Some(12 * 1024 * 1024));
         assert!(described.contains("memory limit reached"), "{described}");
         assert!(described.contains("12582912"), "{described}");
+        assert!(described.contains("10485760"), "{described}");
+        assert!(!described.contains("wasm backtrace"), "{described}");
+    }
+
+    /// An oversized single allocation traps without a recorded denial; it must
+    /// still be framed as a memory limit (WI#1049), not a bare allocator abort.
+    #[test]
+    fn oversized_allocation_is_reported_as_a_memory_limit() {
+        let error = wasmtime::Error::from(wasmtime::Trap::AllocationTooLarge)
+            .context("error while executing at wasm backtrace:");
+        let described = describe_trap(&error, 10 * 1024 * 1024, None);
+        assert!(described.contains("allocation size too large"), "{described}");
+        assert!(described.contains("memory limit"), "{described}");
         assert!(described.contains("10485760"), "{described}");
         assert!(!described.contains("wasm backtrace"), "{described}");
     }
