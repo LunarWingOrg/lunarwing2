@@ -264,7 +264,7 @@ impl DefaultSelfRepair {
             }
         }
 
-        self.warn_terminal(&split.terminal, &states, &first_warnings, &reminders, now);
+        self.warn_terminal(&split.terminal, states, &first_warnings, &reminders, now);
 
         split
     }
