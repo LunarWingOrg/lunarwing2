@@ -4545,7 +4545,9 @@ async fn handle_mission_notification(
         // Never record history/SSE as if delivered — hand the text back to the
         // engine's owed-notice stamp so the next boot sweep retries delivery.
         if let Some(missions) = missions {
-            let _ = missions.record_undelivered_outcome_notification(notif).await;
+            let _ = missions
+                .record_undelivered_outcome_notification(notif)
+                .await;
         }
         return;
     };
