@@ -709,6 +709,7 @@ impl Agent {
         let repair_channels = self.channels.clone();
         let repair_op_timeout = self.config.self_repair_op_timeout;
         let repair_owner_id = self.owner_id().to_string();
+        let max_repair_attempts = self.config.max_repair_attempts;
         let repair_handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(repair_interval).await;
@@ -793,7 +794,14 @@ impl Agent {
                         }
                     };
                 for tool in broken_tools {
-                    tracing::info!("Attempting to repair broken tool: {}", tool.name);
+                    // Counter-terminal tools arrive here exactly once so the
+                    // ManualRequired arm below can alert; nothing is rebuilt.
+                    let terminal = tool.repair_attempts >= max_repair_attempts;
+                    if terminal {
+                        tracing::info!(tool = %tool.name, "Broken tool is terminal; alerting once");
+                    } else {
+                        tracing::info!("Attempting to repair broken tool: {}", tool.name);
+                    }
                     match tokio::time::timeout(repair_op_timeout, repair.repair_broken_tool(&tool))
                         .await
                     {
