@@ -564,6 +564,14 @@ def check_entrypoint(lane: pathlib.Path, is_v2: bool) -> None:
         else:
             fail(f"{entrypoint} must record OPENCODE2_BASE_URL to "
                  "$WORKSPACE_ROOT/.opencode/expected-base-url (WI#1039)")
+        # WI#1047: the record sits in the same agent-writable mount, so the
+        # write needs the plant guard too — a planted directory dies under
+        # set -e and a FIFO blocks the redirect in open() with no timeout.
+        if 'rm -rf -- "$expected_base_url_file"' in boot_lines:
+            check("entrypoint.sh removes agent plants at the baseURL record before writing")
+        else:
+            fail(f"{entrypoint} must rm -rf the expected-base-url record before writing "
+                 "(a directory plant crash-loops the boot, a FIFO wedges it, WI#1047)")
         # WI#665: the hosted Console Library is an instruction channel whenever
         # its credential and egress are both present. Keep the credential gate
         # ahead of role dispatch so neither the bridge nor task role skips it.
@@ -581,6 +589,31 @@ def check_entrypoint(lane: pathlib.Path, is_v2: bool) -> None:
         else:
             fail(f"{entrypoint} must refuse an unacknowledged OPENCODE_API_KEY "
                  "before role dispatch (WI#665)")
+
+
+def check_split_launcher(lane: pathlib.Path) -> None:
+    """WI#1047: the bridge role repeats the baseURL record write.
+
+    ``2>/dev/null || true`` cannot save a planted FIFO — the block is in
+    ``open()``, before any error can be discarded — so the path must be
+    removed first, exactly as in the task entrypoint.
+    """
+    launcher = lane / "entrypoint-split.sh"
+    try:
+        text = launcher.read_text(encoding="utf-8")
+    except OSError as error:
+        fail(f"{launcher} unreadable: {error}")
+        return
+    code = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    if 'OPENCODE2_EXPECTED_BASE_URL_FILE:-$WORKSPACE_ROOT/.opencode/expected-base-url' not in code:
+        fail(f"{launcher} must keep the split bridge's baseURL record write (WI#1039)")
+    elif 'rm -rf -- "$expected_base_url_file"' not in code:
+        fail(f"{launcher} must rm -rf the expected-base-url record before writing "
+             "(a FIFO plant blocks the redirect in open(), WI#1047)")
+    else:
+        check("entrypoint-split.sh removes agent plants at the baseURL record before writing")
 
 
 def check_wrapper(lane: pathlib.Path) -> None:
@@ -1087,6 +1120,7 @@ def main() -> int:
     check_config(lane, config_name, is_v2)
     check_entrypoint(lane, is_v2)
     if is_v2:
+        check_split_launcher(lane)
         check_wrapper(lane)
         check_managed_policy(lane)
     if args.binary is not None:
