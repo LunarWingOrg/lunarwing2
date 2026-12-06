@@ -183,13 +183,15 @@ fn create_openai_compat_from_registry(
             "no-key".to_string()
         });
 
-    let http_client = rig_core::http_client::ReqwestClient::builder()
-        .timeout(std::time::Duration::from_secs(request_timeout_secs))
-        .build()
-        .map_err(|e| LlmError::RequestFailed {
-            provider: config.provider_id.clone(),
-            reason: format!("Failed to create HTTP client: {e}"),
-        })?;
+    let http_client = crate::net::tls_kex::observe_client_builder(
+        rig_core::http_client::ReqwestClient::builder()
+            .timeout(std::time::Duration::from_secs(request_timeout_secs)),
+    )
+    .build()
+    .map_err(|e| LlmError::RequestFailed {
+        provider: config.provider_id.clone(),
+        reason: format!("Failed to create HTTP client: {e}"),
+    })?;
 
     let mut builder = openai::Client::builder()
         .api_key(&api_key)
@@ -230,13 +232,15 @@ fn create_ollama_from_registry(
     use rig_core::client::Nothing;
     use rig_core::providers::ollama;
 
-    let http_client = rig_core::http_client::ReqwestClient::builder()
-        .timeout(std::time::Duration::from_secs(request_timeout_secs))
-        .build()
-        .map_err(|e| LlmError::RequestFailed {
-            provider: config.provider_id.clone(),
-            reason: format!("Failed to create HTTP client: {e}"),
-        })?;
+    let http_client = crate::net::tls_kex::observe_client_builder(
+        rig_core::http_client::ReqwestClient::builder()
+            .timeout(std::time::Duration::from_secs(request_timeout_secs)),
+    )
+    .build()
+    .map_err(|e| LlmError::RequestFailed {
+        provider: config.provider_id.clone(),
+        reason: format!("Failed to create HTTP client: {e}"),
+    })?;
 
     let client = ollama::Client::builder()
         .base_url(&config.base_url)
