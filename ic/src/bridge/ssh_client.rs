@@ -176,6 +176,10 @@ impl Handler for ClientHandler {
         self.kex_completions.fetch_add(1, Ordering::SeqCst);
 
         let verdict = classify_negotiated_kex(self.policy, Some(negotiated.as_str()));
+        // Algorithm names only (WI#1051): the negotiated host-key algorithm and
+        // cipher round out the row without any key material.
+        let host_key_alg = names.key.to_string();
+        let cipher = names.cipher.as_ref().to_string();
         // A rekey can downgrade too, so re-check on every KEX.
         let failure = if verdict == KexVerdict::Downgraded
             && !self.policy_checked.swap(true, Ordering::SeqCst)
@@ -192,18 +196,24 @@ impl Handler for ClientHandler {
                 KexVerdict::Hybrid => tracing::info!(
                     host = %self.host.host,
                     kex = %negotiated,
+                    host_key_alg = %host_key_alg,
+                    cipher = %cipher,
                     policy = %self.policy,
                     "SSH KEX negotiated (hybrid)"
                 ),
                 KexVerdict::ClassicalFallback => tracing::info!(
                     host = %self.host.host,
                     kex = %negotiated,
+                    host_key_alg = %host_key_alg,
+                    cipher = %cipher,
                     policy = %self.policy,
                     "SSH KEX negotiated (classical fallback)"
                 ),
                 KexVerdict::Downgraded => tracing::warn!(
                     host = %self.host.host,
                     kex = %negotiated,
+                    host_key_alg = %host_key_alg,
+                    cipher = %cipher,
                     policy = %self.policy,
                     "SSH KEX negotiated (classical) below hybrid-required policy"
                 ),
