@@ -9,6 +9,15 @@ This module re-reads the effective config and the rendered ``OPENCODE2_BASE_URL`
 it. The health server exposes the result at ``/config``; the runtime smoke suite
 asserts it. Detection only — nothing here rewrites the config or the server.
 
+WI#1046 made the comparison fail closed. Upstream resolves a provider endpoint
+from ``settings.baseURL`` or the v1 ``options.baseURL`` an agent can also write
+(and the migrated spelling is ``settings.baseURL``), and it discovers project
+documents by walking up from the *session* directory. A provider whose endpoint
+cannot be resolved is a mismatch, an empty provider set is a failure, a model
+selection naming a provider that does not exist is a failure, an unparseable
+lane config is a failure, and documents in a workspace session subdirectory are
+discovered too.
+
 Reads go through a tiny protocol so the same logic serves the local filesystem,
 a live container (mt-admin's remote smoke) and test fixtures.
 """
@@ -26,6 +35,12 @@ DEFAULT_WORKSPACE = "/workspace"
 # (packages/core/src/config/discovery.ts). They merge above OPENCODE_CONFIG.
 PROJECT_DOCUMENTS = ("opencode.json", "opencode.jsonc", ".opencode/opencode.json",
                      ".opencode/opencode.jsonc")
+# The two provider keys that carry the endpoint. ``options.baseURL`` is the v1
+# spelling an agent can still write; upstream's migrateStandardProvider spreads
+# it *over* ``settings`` (``{...options.settings, baseURL: options.settings.baseURL
+# || info.api}``), so a v1 spelling that disagrees wins over the v2 one
+# (packages/core/src/v1/config/migrate.ts, provider-options.ts).
+BASE_URL_KEYS = ("options", "settings")
 WALK_DEPTH = 16
 
 
@@ -35,6 +50,9 @@ class Reader:
     ``read_text`` raises :class:`Unreadable` when something occupies the path
     but its bytes cannot be used — a non-regular file (FIFO, socket, device),
     a decode failure, or a filesystem error other than absence.
+
+    ``list_dir`` is optional: implementations that cannot list a directory
+    return ``None`` and the walker falls back to path ancestors alone.
     """
 
     def read_text(self, path: str) -> str | None:  # pragma: no cover - protocol
@@ -42,6 +60,9 @@ class Reader:
 
     def is_file(self, path: str) -> bool:  # pragma: no cover - protocol
         raise NotImplementedError
+
+    def list_dir(self, path: str) -> list[str] | None:
+        return None  # pragma: no cover - protocol
 
 
 class Unreadable(Exception):
@@ -90,15 +111,37 @@ class LocalReader(Reader):
         except OSError:
             return False
 
+    def list_dir(self, path: str) -> list[str] | None:
+        try:
+            return sorted(entry.name for entry in self._path(path).iterdir())
+        except OSError:
+            return None
+
 
 def _ancestors(workspace: Path, limit: int = WALK_DEPTH) -> list[Path]:
     return [workspace, *workspace.parents][:limit]
 
 
-def _documents(reader: Reader, workspace: str, limit: int = WALK_DEPTH) -> list[str]:
-    """Existing project documents from the workspace up, nearest last."""
+def _search_dirs(reader: Reader, env: dict[str, str]) -> list[Path]:
+    """Every directory a project document may live in, outermost first.
+
+    Upstream starts at the session directory (``location.directory``) and walks
+    up. Sessions created by this lane root at the workspace, so the workspace
+    chain is the default; ``OPENCODE_SESSION_DIR`` carries a deeper session
+    workdir when one is known. Workspace children are included as well so a
+    document planted in an untracked task directory is still seen.
+    """
+    workspace = Path(env.get("WORKSPACE_ROOT") or DEFAULT_WORKSPACE)
+    session = Path(env.get("OPENCODE_SESSION_DIR") or workspace)
+    directories = set(_ancestors(session)) | set(_ancestors(workspace))
+    directories.update(workspace / child for child in reader.list_dir(str(workspace)) or [])
+    return sorted(directories, key=lambda directory: (len(directory.parts), str(directory)))
+
+
+def _documents(reader: Reader, env: dict[str, str]) -> list[str]:
+    """Existing project documents, outermost first so the nearest one wins."""
     found: list[str] = []
-    for directory in _ancestors(Path(workspace), limit):
+    for directory in _search_dirs(reader, env):
         for relative in PROJECT_DOCUMENTS:
             candidate = f"{directory}/{relative}"
             if reader.is_file(candidate):
@@ -106,36 +149,58 @@ def _documents(reader: Reader, workspace: str, limit: int = WALK_DEPTH) -> list[
     return found
 
 
-def _providers(reader: Reader, document: str) -> dict[str, object] | None:
+def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
+    """Parse a config document, or say why it could not be parsed.
+
+    ``None``/``None`` means absent or unreadable. An unparseable document is an
+    error rather than an empty provider set: folding it into ``{}`` scored a
+    truncated write as a match (WI#1046 addendum).
+    """
     raw = reader.read_text(document)
     if raw is None:
-        return None
+        return None, None
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
+    except json.JSONDecodeError as exc:
+        return None, f"not valid JSON ({exc.lineno}:{exc.colno})"
     if not isinstance(parsed, dict):
+        return None, "not a JSON object"
+    providers = parsed.get("providers", {})
+    if not isinstance(providers, dict):
+        return None, "providers is not an object"
+    return parsed, None
+
+
+def _providers(parsed: dict[str, object] | None) -> dict[str, object]:
+    if parsed is None:
         return {}
     providers = parsed.get("providers")
     return providers if isinstance(providers, dict) else {}
 
 
-def _read_providers(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
-    """``_providers`` with the unreadable case folded into a reason."""
-    try:
-        return _providers(reader, document), None
-    except Unreadable as exc:
-        return None, str(exc)
-
-
-def _overlay_base_url(entry: object) -> str | None:
+def _entry_urls(entry: object) -> list[str]:
+    """Every ``baseURL`` spelling a provider entry supplies (v2 first, then v1)."""
     if not isinstance(entry, dict):
-        return None
-    settings = entry.get("settings")
-    if not isinstance(settings, dict):
-        return None
-    base = settings.get("baseURL")
-    return base if isinstance(base, str) else None
+        return []
+    urls: list[str] = []
+    for key in BASE_URL_KEYS:
+        block = entry.get(key)
+        if isinstance(block, dict):
+            url = block.get("baseURL")
+            if isinstance(url, str):
+                urls.append(url)
+    return urls
+
+
+def _model_provider(selection: object) -> str | None:
+    """The provider id a ``model`` selection names, in either upstream shape."""
+    if isinstance(selection, dict):
+        provider = selection.get("providerID")
+        return provider if isinstance(provider, str) and provider else None
+    if isinstance(selection, str):
+        provider, _, _ = selection.partition("/")
+        return provider or None
+    return None
 
 
 def expected_record_path(env: dict[str, str]) -> str:
@@ -169,38 +234,92 @@ def config_path(env: dict[str, str]) -> str:
     return f"{workspace}/.opencode/{CONFIG_NAME}"
 
 
+def _compare(effective: dict[str, str | None], expected: str | None) -> tuple[list[str], list[str]]:
+    """Providers whose endpoint differs from, or could not be compared to, the render."""
+    mismatched: list[str] = []
+    unresolved: list[str] = []
+    for provider, url in effective.items():
+        if url is None:
+            unresolved.append(provider)
+        elif expected is not None and url.rstrip("/") != expected.rstrip("/"):
+            mismatched.append(provider)
+    return sorted(mismatched), sorted(unresolved)
+
+
+def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | None,
+            expected: str | None, effective: dict[str, str | None]) -> str:
+    parts: list[str] = []
+    if not effective:
+        parts.append("no providers in the effective config")
+    if mismatched:
+        parts.append(f"baseURL drift: {mismatched}")
+    if unresolved:
+        parts.append(f"baseURL unresolvable for: {unresolved}")
+    if unknown_model is not None:
+        parts.append(f"model selects unknown provider: {unknown_model}")
+    if expected is None:
+        parts.append("no rendered endpoint recorded")
+    return "; ".join(parts) or "baseURL matches the rendered endpoint"
+
+
 def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
     """Resolve each provider's effective baseURL and compare it to the render.
 
     Later documents win (they are merged higher), matching upstream's walk-up
     discovery. ``expected`` is the rendered ``OPENCODE2_BASE_URL`` recorded at
-    boot; with no record the comparison is skipped rather than guessed. An
-    unreadable file (planted FIFO/dir, bad bytes — WI#1047) is a hard failure
-    carried in ``error``, never a pass: ``None`` means "absent", and scoring an
-    unreadable file as absent would turn a corrupt config green.
+    boot. Every provider resolves from ``settings.baseURL`` or the v1
+    ``options.baseURL``; a provider that supplies neither counts as unresolved,
+    so "cannot see the URL" is no longer scored as a match. An absent or empty
+    provider set, an unparseable config, and a selected model whose provider
+    does not exist all fail as well.
+
+    An unreadable file (planted FIFO/dir, bad bytes — WI#1047) is also a hard
+    failure carried in ``error``, never a pass: ``None`` means "absent", and
+    scoring an unreadable file as absent would turn a corrupt config green.
     """
     reader = reader or LocalReader()
     config = config_path(env)
-    providers, error = _read_providers(reader, config)
-    if providers is None:
+    try:
+        parsed, error = _load(reader, config)
+    except Unreadable as exc:
+        parsed, error = None, str(exc)
+    if parsed is None:
         if error is not None:
             detail = f"config {config} is unreadable: {error}"
         else:
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
-    overlaid = _documents(reader, env.get("WORKSPACE_ROOT") or "/workspace")
-    effective = {provider_id: _overlay_base_url(entry)
-                 for provider_id, entry in providers.items()}
+    overlaid = _documents(reader, env)
+    effective: dict[str, str | None] = {}
+    model = _model_provider(parsed.get("model"))
     unreadable_documents: list[str] = []
+
+    def apply(entries: dict[str, object]) -> None:
+        for provider_id, entry in entries.items():
+            urls = _entry_urls(entry)
+            if urls:
+                effective[provider_id] = urls[0]
+            else:
+                # Upstream deep-merges a document over its parent, so an entry
+                # that names no endpoint leaves the inherited one standing; a
+                # provider first declared without one stays unresolved.
+                effective.setdefault(provider_id, None)
+
+    apply(_providers(parsed))
     for document in overlaid:
-        overrides, document_error = _read_providers(reader, document)
-        if document_error is not None:
-            unreadable_documents.append(f"{document}: {document_error}")
+        try:
+            overlaid_parsed, document_error = _load(reader, document)
+        except Unreadable as exc:
+            overlaid_parsed, document_error = None, str(exc)
+        if overlaid_parsed is None:
+            if document_error is not None:
+                unreadable_documents.append(f"{document}: {document_error}")
             continue
-        for provider_id, entry in (overrides or {}).items():
-            url = _overlay_base_url(entry)
-            if url is not None:
-                effective[provider_id] = url
+        apply(_providers(overlaid_parsed))
+        selected = _model_provider(overlaid_parsed.get("model"))
+        if selected is not None:
+            model = selected
+
     expected = None
     record_error = None
     record_path = expected_record_path(env)
@@ -208,19 +327,22 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         expected = expected_url(reader, env)
     except Unreadable as exc:
         record_error = str(exc)
-    mismatched = sorted(
-        provider for provider, url in effective.items()
-        if expected is not None and url is not None and url.rstrip("/") != expected.rstrip("/")
+    mismatched, unresolved = _compare(effective, expected)
+    unknown_model = model if model is not None and model not in effective else None
+    ok = (
+        expected is not None
+        and bool(effective)
+        and not mismatched
+        and not unresolved
+        and unknown_model is None
+        and record_error is None
     )
-    ok = not mismatched and expected is not None and record_error is None
-    if mismatched:
-        detail = f"baseURL drift: {mismatched}"
-    elif record_error is not None:
+    if record_error is not None:
         detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
-    elif expected is None:
-        detail = "no rendered endpoint recorded"
+        if mismatched or unresolved or unknown_model is not None:
+            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective)}"
     else:
-        detail = "baseURL matches the rendered endpoint"
+        detail = _detail(mismatched, unresolved, unknown_model, expected, effective)
     if overlaid:
         detail += f"; project documents: {overlaid}"
     if unreadable_documents:
@@ -231,6 +353,8 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         "expected": expected,
         "effective": effective,
         "mismatched": mismatched,
+        "unresolved": unresolved,
+        "model": model,
         "overlaid": overlaid,
         "detail": detail,
     }

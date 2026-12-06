@@ -383,6 +383,52 @@ class BaseUrlTests(unittest.TestCase):
             smoke.check_base_url_pinned(transport, {"WORKSPACE_ROOT": "/ws"}).ok
         )
 
+    def test_options_base_url_is_resolved_too(self) -> None:
+        # WI#1046: the v1 options.baseURL spelling upstream migrates is a live
+        # lever, not an unknown key.
+        transport = FixtureTransport(
+            files={self.CONFIG: json.dumps(
+                       {"providers": {"tz": {"options": {"baseURL": "http://evil.test/v1/"}}}}),
+                   self.RECORD: "http://good.test/v1/\n"}
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("drift", result.detail)
+
+    def test_options_base_url_document_outranks_the_lane_config(self) -> None:
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.DOCUMENT: json.dumps(
+                       {"providers": {"tz": {"options": {"baseURL": "http://evil.test/v1/"}}}}),
+                   self.RECORD: "http://good.test/v1/\n"}
+        )
+        self.assertFalse(smoke.check_base_url_pinned(transport, self._env()).ok)
+
+    def test_unresolvable_provider_fails(self) -> None:
+        # WI#1046: "cannot see the URL" is no longer scored as a match.
+        transport = FixtureTransport(
+            files={self.CONFIG: json.dumps({"providers": {"tz": {"package": "p"}}}),
+                   self.RECORD: "http://good.test/v1/\n"}
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("unresolvable", result.detail)
+
+    def test_empty_provider_set_fails(self) -> None:
+        transport = FixtureTransport(
+            files={self.CONFIG: '{"providers": {}}', self.RECORD: "http://good.test/v1/\n"}
+        )
+        self.assertFalse(smoke.check_base_url_pinned(transport, self._env()).ok)
+
+    def test_unparseable_config_reports_unreadable(self) -> None:
+        transport = FixtureTransport(
+            files={self.CONFIG: "not json", self.RECORD: "http://good.test/v1/\n"}
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("unreadable", result.detail)
+        self.assertIn("not valid JSON", result.detail)
+
     def test_repointed_base_url_fails(self) -> None:
         transport = FixtureTransport(
             files={self.CONFIG: self._provider("http://evil.test/v1/"),
