@@ -319,6 +319,28 @@ pub fn log_completed_handshake(policy: TlsKexPolicy, tls_info: Option<&reqwest::
     log_negotiated_tls(policy, group, cipher_suite);
 }
 
+/// Build a rustls client config that carries the policy itself.
+///
+/// [`activate`] covers the daemon, but a builder can also be pinned without
+/// touching the process default — that is the only way to prove two policies
+/// in one test process. `roots` are the trust anchors to use.
+pub fn policy_client_config(
+    policy: TlsKexPolicy,
+    roots: impl IntoIterator<Item = rustls::pki_types::CertificateDer<'static>>,
+) -> Result<rustls::ClientConfig, anyhow::Error> {
+    let mut store = rustls::RootCertStore::empty();
+    for root in roots {
+        store
+            .add(root)
+            .map_err(|e| anyhow::anyhow!("invalid trust anchor: {e}"))?;
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(pq_first_provider(policy)))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    Ok(config)
+}
+
 /// Turn on TLS-info collection on a reqwest builder.
 ///
 /// Without it the response carries no [`reqwest::tls::TlsInfo`] extension and
@@ -398,6 +420,30 @@ mod tests {
         let groups = pq_first_provider(TlsKexPolicy::ClassicalOnly).kx_groups;
         assert!(!groups.is_empty());
         assert!(groups.iter().all(|g| g.name() != HYBRID_GROUP));
+    }
+
+    #[test]
+    fn reported_group_names_map_back_to_named_groups() {
+        assert_eq!(
+            group_from_reported_name("X25519MLKEM768"),
+            Some(HYBRID_GROUP)
+        );
+        assert_eq!(group_from_reported_name("X25519"), Some(NamedGroup::X25519));
+        assert_eq!(group_from_reported_name("secp384r1"), Some(NamedGroup::secp384r1));
+        assert_eq!(group_from_reported_name("not-a-group"), None);
+    }
+
+    /// A reported name that maps to nothing must not be mistaken for hybrid.
+    #[test]
+    fn unrecognised_reported_group_is_unknown_under_every_policy() {
+        let group = group_from_reported_name("not-a-group");
+        for policy in [
+            TlsKexPolicy::HybridFirst,
+            TlsKexPolicy::HybridRequired,
+            TlsKexPolicy::ClassicalOnly,
+        ] {
+            assert_eq!(classify_tls_kex(policy, group), TlsKexVerdict::Unknown);
+        }
     }
 
     #[test]
