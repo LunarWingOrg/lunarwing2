@@ -747,8 +747,8 @@ Three parts, all naive-use guards of the same class:
   the pinned ref), so `//` and `/* */` comments and a trailing comma are an
   override here too, not an unreadable document. Comments are blanked and the
   comma dropped before a strict parse, so a genuine syntax error still fails
-  and reports the original line and column. What
-  it still does **not** cover (WI#1046): an agent that rewrites the record in
+  and reports the original line and column. What it still does **not** cover
+  (WI#1046): an agent that rewrites the record in
   lockstep; a `baseURL` set only on an individual *model*'s `settings`, which
   upstream lets carry its own route and endpoint; a non-literal endpoint — URL
   variables such as `${HOST}` are compared unexpanded, and a provider package

@@ -530,6 +530,11 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     document the walk finds but cannot read may carry a repointing provider
     that never reaches ``effective``, so it fails like an unreadable config; a
     document that is simply absent still does not fail.
+
+    WI#1080: "cannot read" is not "cannot parse a comment". Documents are
+    parsed in upstream's dialect (``jsonc-parser`` with ``allowTrailingComma``),
+    so a ``//`` comment or a trailing comma is an override; a genuine syntax
+    error is still an unreadable document.
     """
     reader = reader or LocalReader()
     config = config_path(env)
