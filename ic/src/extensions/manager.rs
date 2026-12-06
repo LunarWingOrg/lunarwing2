@@ -3402,7 +3402,7 @@ impl ExtensionManager {
             // Download capabilities separately if URL provided
             if let Some(caps_url) = capabilities_url {
                 const MAX_CAPS_SIZE: usize = 1024 * 1024; // 1 MB
-                match client.get(caps_url).send().await {
+                match crate::net::tls_kex::send_observed(client.get(caps_url)).await {
                     Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                         Ok(caps_bytes) if caps_bytes.len() <= MAX_CAPS_SIZE => {
                             if let Err(e) = tokio::fs::write(&caps_path, &caps_bytes).await {

@@ -614,8 +614,12 @@ resolved policy is logged at startup, so a set value is never silently inert.
 
 The provider is process-wide, so this policy also governs the XMPP client TLS
 path. It does not apply to the PostgreSQL connector, which has its own
-variable above. Callers that log KEX (`ic/src/net/tls_kex.rs`) emit the
-negotiated group and cipher suite names only.
+variable above. Every daemon-owned reqwest client is built through
+`ic/src/net/tls_kex.rs`'s observed builder and sends through the observed send
+helper, which emits the negotiated group, cipher suite, policy and verdict
+(algorithm names only, never key material). A client that bypasses those
+helpers still gets the policy, because it comes from the process provider, but
+does not emit a row.
 
 ## Sandbox Tunnel Networking (WI#248/592)
 

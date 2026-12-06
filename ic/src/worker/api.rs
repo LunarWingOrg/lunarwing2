@@ -336,17 +336,17 @@ impl WorkerHttpClient {
 
     /// Report status to the orchestrator.
     pub async fn report_status(&self, update: &StatusUpdate) -> Result<(), WorkerError> {
-        let resp = self
-            .client
-            .post(self.url("status"))
-            .bearer_auth(&self.token)
-            .json(update)
-            .send()
-            .await
-            .map_err(|e| WorkerError::ConnectionFailed {
-                url: self.orchestrator_url.clone(),
-                reason: e.to_string(),
-            })?;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client
+                .post(self.url("status"))
+                .bearer_auth(&self.token)
+                .json(update),
+        )
+        .await
+        .map_err(|e| WorkerError::ConnectionFailed {
+            url: self.orchestrator_url.clone(),
+            reason: e.to_string(),
+        })?;
 
         if !resp.status().is_success() {
             tracing::warn!(
@@ -361,13 +361,13 @@ impl WorkerHttpClient {
 
     /// Post a job event to the orchestrator (fire-and-forget style, logs on failure).
     pub async fn post_event(&self, payload: &JobEventPayload) {
-        let resp = self
-            .client
-            .post(self.url("event"))
-            .bearer_auth(&self.token)
-            .json(payload)
-            .send()
-            .await;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client
+                .post(self.url("event"))
+                .bearer_auth(&self.token)
+                .json(payload),
+        )
+        .await;
 
         match resp {
             Ok(r) if !r.status().is_success() => {
@@ -393,16 +393,14 @@ impl WorkerHttpClient {
     ///
     /// Returns `None` if no prompt is available (204 No Content).
     pub async fn poll_prompt(&self) -> Result<Option<PromptResponse>, WorkerError> {
-        let resp = self
-            .client
-            .get(self.url("prompt"))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| WorkerError::ConnectionFailed {
-                url: self.orchestrator_url.clone(),
-                reason: e.to_string(),
-            })?;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client.get(self.url("prompt")).bearer_auth(&self.token),
+        )
+        .await
+        .map_err(|e| WorkerError::ConnectionFailed {
+            url: self.orchestrator_url.clone(),
+            reason: e.to_string(),
+        })?;
 
         if resp.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
@@ -429,16 +427,16 @@ impl WorkerHttpClient {
     /// or if the endpoint returns 404. The caller should set each credential
     /// as an environment variable before starting the execution loop.
     pub async fn fetch_credentials(&self) -> Result<Vec<CredentialResponse>, WorkerError> {
-        let resp = self
-            .client
-            .get(self.url("credentials"))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| WorkerError::ConnectionFailed {
-                url: self.orchestrator_url.clone(),
-                reason: e.to_string(),
-            })?;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client
+                .get(self.url("credentials"))
+                .bearer_auth(&self.token),
+        )
+        .await
+        .map_err(|e| WorkerError::ConnectionFailed {
+            url: self.orchestrator_url.clone(),
+            reason: e.to_string(),
+        })?;
 
         // 204 or 404 means no credentials granted, not an error
         if resp.status() == reqwest::StatusCode::NO_CONTENT
@@ -464,16 +462,16 @@ impl WorkerHttpClient {
 
     /// Fetch only MCP process credentials granted to this job.
     pub async fn fetch_mcp_credentials(&self) -> Result<Vec<McpCredentialResponse>, WorkerError> {
-        let resp = self
-            .client
-            .get(self.url("mcp/credentials"))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| WorkerError::ConnectionFailed {
-                url: self.orchestrator_url.clone(),
-                reason: e.to_string(),
-            })?;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client
+                .get(self.url("mcp/credentials"))
+                .bearer_auth(&self.token),
+        )
+        .await
+        .map_err(|e| WorkerError::ConnectionFailed {
+            url: self.orchestrator_url.clone(),
+            reason: e.to_string(),
+        })?;
 
         if resp.status() == reqwest::StatusCode::NO_CONTENT
             || resp.status() == reqwest::StatusCode::NOT_FOUND
@@ -502,16 +500,16 @@ impl WorkerHttpClient {
     pub async fn fetch_harness_secrets(
         &self,
     ) -> Result<Vec<HarnessSecretFileResponse>, WorkerError> {
-        let resp = self
-            .client
-            .get(self.url("harness-secrets"))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| WorkerError::ConnectionFailed {
-                url: self.orchestrator_url.clone(),
-                reason: e.to_string(),
-            })?;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client
+                .get(self.url("harness-secrets"))
+                .bearer_auth(&self.token),
+        )
+        .await
+        .map_err(|e| WorkerError::ConnectionFailed {
+            url: self.orchestrator_url.clone(),
+            reason: e.to_string(),
+        })?;
 
         if resp.status() == reqwest::StatusCode::NO_CONTENT
             || resp.status() == reqwest::StatusCode::NOT_FOUND

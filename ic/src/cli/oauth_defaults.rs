@@ -232,7 +232,7 @@ pub async fn exchange_oauth_code_with_params(
     access_token_field: &str,
     extra_token_params: &HashMap<String, String>,
 ) -> Result<OAuthTokenResponse, OAuthCallbackError> {
-    let client = reqwest::Client::new();
+    let client = crate::net::tls_kex::observed_client();
     let mut token_params = vec![
         ("grant_type", "authorization_code".to_string()),
         ("code", code.to_string()),
@@ -255,9 +255,7 @@ pub async fn exchange_oauth_code_with_params(
         token_params.push(("client_id", client_id.to_string()));
     }
 
-    let token_response = request
-        .form(&token_params)
-        .send()
+    let token_response = crate::net::tls_kex::send_observed(request.form(&token_params))
         .await
         .map_err(|e| OAuthCallbackError::Io(format!("Token exchange request failed: {}", e)))?;
 

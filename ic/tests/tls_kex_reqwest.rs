@@ -230,11 +230,14 @@ async fn get(
         .tls_backend_preconfigured(config)
         .build()
         .map_err(|e| e.to_string())?;
-    // Drive the production telemetry path, not just the extension.
-    let response =
-        tls_kex::send_observed(client.get(format!("https://localhost:{}/", address.port())))
-            .await
-            .map_err(|e| e.to_string())?;
+    // Drive the production telemetry path, under the explicit policy so the
+    // row names the policy this client was actually pinned to.
+    let response = tls_kex::send_observed_with_policy(
+        policy,
+        client.get(format!("https://localhost:{}/", address.port())),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let info = response
         .extensions()
         .get::<reqwest::tls::TlsInfo>()
@@ -265,18 +268,35 @@ fn run(
         .expect("runtime");
     let client_result = runtime.block_on(get(policy, address, &certs.2));
     let server_handshake_ok = server.join().expect("server thread");
-    // The telemetry row must carry the group and cipher suite and no key
-    // material (base64 blobs are the only thing that would show up).
-    if client_result.is_ok() {
+    // The telemetry row must carry the negotiated group, cipher suite, the
+    // policy actually in force and its verdict, and no key material.
+    if let Ok(group) = &client_result {
+        let expected_verdict = match (policy, group.as_str()) {
+            (TlsKexPolicy::HybridRequired, "X25519") => "below hybrid-required policy",
+            (_, "X25519MLKEM768") => "TLS KEX negotiated (hybrid)",
+            _ => "TLS KEX negotiated (classical fallback)",
+        };
+        let policy_text = policy.to_string();
         logs_assert(|lines: &[&str]| {
             let row = lines
                 .iter()
                 .find(|line| line.contains("TLS KEX negotiated"))
                 .ok_or_else(|| format!("no KEX telemetry row: {lines:?}"))?;
+            for expected in [
+                format!("group={group}"),
+                format!("policy={policy_text}"),
+                expected_verdict.to_string(),
+            ] {
+                if !row.contains(&expected) {
+                    return Err(format!("row lacks {expected}: {row}"));
+                }
+            }
             if row.contains("cipher_suite") && !row.contains('+') && !row.contains('/') {
                 Ok(())
             } else {
-                Err(format!("row lacks fields or has key material: {row}"))
+                Err(format!(
+                    "row lacks the cipher field or has key material: {row}"
+                ))
             }
         });
     }

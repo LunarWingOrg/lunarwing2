@@ -365,6 +365,18 @@ pub fn observed_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().tls_info(true)
 }
 
+/// A client with TLS-info collection already on.
+///
+/// Shorthand for constructors that build no other customisation; a fallible
+/// build falls back to the plain default client so construction stays
+/// infallible at those sites.
+pub fn observed_client() -> reqwest::Client {
+    observed_client_builder().build().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "could not build the observed TLS client; using the default");
+        reqwest::Client::new()
+    })
+}
+
 /// Send a request and log the handshake behind the response.
 ///
 /// The client must have been built with [`observed_client_builder`], which is
@@ -374,6 +386,22 @@ pub fn observed_client_builder() -> reqwest::ClientBuilder {
 pub async fn send_observed(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
     let response = request.send().await?;
     log_response_handshake(&response);
+    Ok(response)
+}
+
+/// [`send_observed`] under a caller-supplied policy instead of the process
+/// environment.
+///
+/// Production sends use the environment; this exists for a client pinned to a
+/// policy of its own (the policy test builds one per case), so its row names
+/// the policy actually in force on that connection rather than the ambient one.
+pub async fn send_observed_with_policy(
+    policy: TlsKexPolicy,
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let response = request.send().await?;
+    let info = response.extensions().get::<reqwest::tls::TlsInfo>();
+    log_completed_handshake(policy, info);
     Ok(response)
 }
 

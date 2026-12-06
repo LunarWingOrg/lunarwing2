@@ -129,7 +129,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | SSH | `ClientHandler::kex_done` | `host`, `kex`, `host_key_alg`, `cipher`, `policy` |
 | NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
-| TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from a response by `log_response_handshake` (wired into the extension download today) | `group`, `cipher_suite`, `policy`, verdict |
+| TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from every observed response by `send_observed` / `log_response_handshake`; every daemon reqwest client is built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
 
 The KEX-wire tests back that (all in `rust-test-kex-policy`):
 

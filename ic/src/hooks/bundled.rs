@@ -665,7 +665,7 @@ impl Hook for OutboundWebhookHook {
 
             let request = client.post(url).headers(headers).json(&payload);
 
-            if let Err(err) = request.send().await {
+            if let Err(err) = crate::net::tls_kex::send_observed(request).await {
                 tracing::warn!(
                     hook = %hook_name,
                     error = %err,
