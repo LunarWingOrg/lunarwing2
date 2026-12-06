@@ -338,7 +338,8 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         else:
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
-    overlaid, not_regular = _documents(reader, env)
+    discovered, not_regular = _documents(reader, env)
+    overlaid: list[str] = []  # the documents actually applied
     effective: dict[str, str | None] = {}
     model = _model_provider(parsed.get("model"))
     unreadable_documents: list[str] = [
@@ -357,7 +358,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
                 effective.setdefault(provider_id, None)
 
     apply(_providers(parsed))
-    for document in overlaid:
+    for document in discovered:
         try:
             overlaid_parsed, document_error = _load(reader, document)
         except Unreadable as exc:
@@ -366,6 +367,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
             if document_error is not None:
                 unreadable_documents.append(_document_error(document, document_error))
             continue
+        overlaid.append(document)
         apply(_providers(overlaid_parsed))
         selected = _model_provider(overlaid_parsed.get("model"))
         if selected is not None:
