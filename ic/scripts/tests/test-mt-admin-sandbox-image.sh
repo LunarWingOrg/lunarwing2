@@ -461,14 +461,74 @@ else
   bad 'closing report omitted the retained sandbox image'
 fi
 
+# WI#1076: the divergence warning must stay off the captured stdout, or the
+# caller's build-arg and input digest absorb it. Use the real `say` (plain
+# stdout) so a regression to bare `say` reproduces instead of being masked by
+# the file-appending harness override above.
+say() { printf '%s\n' "$*"; }
 # shellcheck disable=SC2034  # read by sandbox_debian_snapshot in sourced mt-admin
 LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT=20260101T000000Z
+snapshot_out="$(sandbox_debian_snapshot "$candidate_source" 2>"$fixture/snapshot.err")"
+if [[ "$snapshot_out" == 20260101T000000Z ]]; then
+  ok 'differing snapshot override leaves the captured value alone'
+else
+  bad "snapshot override polluted the captured value: [$snapshot_out]"
+fi
+if grep -Fq 'WARNING: LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT=20260101T000000Z differs' \
+    "$fixture/snapshot.err" \
+    && [[ "$(sandbox_debian_snapshot "$candidate_source" 2>/dev/null)" == 20260101T000000Z ]]; then
+  ok 'divergence warning goes to stderr, not the captured stdout'
+else
+  bad 'divergence warning was not on stderr alone'
+fi
+
+# The same override must digest identically for byte-identical trees at
+# different paths; the warning text carries the Dockerfile path.
+mkdir -p "$fixture/other/docker"
+cp "$candidate_source/docker/sandbox.Dockerfile" "$fixture/other/docker/sandbox.Dockerfile"
+here_digest="$(sandbox_image_input_digest "$candidate_source")"
+there_digest="$(sandbox_image_input_digest "$fixture/other")"
+if [[ -n "$here_digest" && "$here_digest" == "$there_digest" ]]; then
+  ok 'snapshot override digest is path-independent'
+else
+  bad "snapshot override digest depends on the checkout path: $here_digest vs $there_digest"
+fi
 if [[ "$(sandbox_image_input_digest "$candidate_source")" != "$current_digest" ]]; then
   ok 'Debian snapshot override changes the managed input digest'
 else
   bad 'Debian snapshot override was omitted from the input digest'
 fi
+
+# The build-arg itself must be one line: the recorded argv is joined by spaces
+# and carries the timestamp immediately before the next flag.
+CALLS=()
+build_sandbox_image tenant-a >/dev/null 2>&1 \
+  || bad 'sandbox build failed under a differing snapshot override'
+if [[ "${CALLS[0]:-}" == *'--build-arg DEBIAN_SNAPSHOT=20260101T000000Z --label '* ]]; then
+  ok 'build-arg carries a single-line snapshot value'
+else
+  bad "build-arg is not a bare snapshot: [${CALLS[0]:-}]"
+fi
+
+# Negative control: a multi-line value (what a bare-`say` regression produces)
+# is rejected by the guard rather than silently accepted.
+LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT=$'20260101T000000Z\n20261205T023315Z'
+if ! sandbox_debian_snapshot "$candidate_source" >/dev/null 2>&1; then
+  ok 'multi-line snapshot value is rejected'
+else
+  bad 'multi-line snapshot value passed the guard'
+fi
+# Same-value override (no divergence) emits no warning and returns the value.
+# shellcheck disable=SC2034  # read by sandbox_debian_snapshot in sourced mt-admin
+LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT="$sandbox_snapshot"
+if [[ "$(sandbox_debian_snapshot "$candidate_source" 2>"$fixture/same.err")" == "$sandbox_snapshot" ]] \
+    && [[ ! -s "$fixture/same.err" ]]; then
+  ok 'same-value override stays silent and unpolluted'
+else
+  bad 'same-value override warned or returned a polluted value'
+fi
 unset LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT
+say() { printf '%s\n' "$*" >>"$warnings"; }
 
 # WI#708: the operator checkout resolves the target separately from the tenant.
 # A clean older tenant HEAD is not the selected revision, and none of the

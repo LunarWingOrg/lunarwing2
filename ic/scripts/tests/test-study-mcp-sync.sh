@@ -466,4 +466,23 @@ grep -Fq 'arm_tenant_knowledge_seed "$name"' \
 grep -Fq 'knowledge_seed_flag="$(_env_existing "$env_snapshot" KNOWLEDGE_SEED_FROM_STUDY_MCP)"' \
   "$SCRIPT_DIR/mt-admin-lib/06-env-generation.sh" || { echo 'FAIL: env render no longer carries KNOWLEDGE_SEED_FROM_STUDY_MCP from the snapshot' >&2; exit 1; }
 
+# Every KEX policy is carried forward and defaulted in the rendered env, so a
+# re-render never drops an operator's choice (WI#1051/WI#1073).
+for pair in \
+  'ssh_kex_policy LUNARWING_SSH_KEX_POLICY' \
+  'db_tls_kex_policy LUNARWING_DB_TLS_KEX_POLICY' \
+  'tls_kex_policy LUNARWING_TLS_KEX_POLICY'; do
+  read -r local_name env_name <<<"$pair"
+  grep -Fq "${local_name}=\"\$(_env_existing \"\$env_snapshot\" $env_name)\"" \
+    "$SCRIPT_DIR/mt-admin-lib/06-env-generation.sh" || {
+    echo "FAIL: env render no longer carries $env_name from the snapshot" >&2
+    exit 1
+  }
+  grep -Fq "${env_name}=\${${local_name}:-hybrid-first}" \
+    "$SCRIPT_DIR/mt-admin-lib/06-env-generation.sh" || {
+    echo "FAIL: rendered env no longer defaults $env_name to hybrid-first" >&2
+    exit 1
+  }
+done
+
 printf 'Study MCP sync tests passed\n'
