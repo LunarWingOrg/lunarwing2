@@ -323,16 +323,21 @@ def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | N
 
 
 class _Effective:
-    """The folded provider endpoints and which of them an explicit null cleared.
+    """The folded provider endpoints, cleared ids and unscorable documents.
 
     Later documents apply over earlier ones, matching upstream's merge order.
     A string endpoint replaces the inherited one; a present ``None`` records a
-    clear; an entry that names no endpoint inherits (``setdefault``).
+    clear; an entry that names no endpoint inherits (``setdefault``). A
+    document the walk found but could not read is recorded in ``unreadable``:
+    its overrides never reach ``urls``, so it cannot be allowed to pass
+    (WI#1071), and ``applied`` lists only the documents that did reach them.
     """
 
     def __init__(self) -> None:
         self.urls: dict[str, str | None] = {}
         self.cleared: set[str] = set()
+        self.unreadable: list[str] = []
+        self.applied: list[str] = []
 
     def apply(self, entries: dict[str, object]) -> None:
         for provider_id, entry in entries.items():
@@ -350,30 +355,42 @@ class _Effective:
         return sorted(provider for provider in self.cleared if self.urls.get(provider) is None)
 
 
-def _fold(reader: Reader, parsed: dict[str, object], overlaid: list[str]) -> tuple[_Effective, object, list[str]]:
-    """Apply the lane config then every document; return endpoints, model, bad documents.
+def _document_error(document: str, error: str) -> str:
+    """One report entry, without repeating a path the reader message has."""
+    return error if document in error else f"{document}: {error}"
 
-    A malformed overlay document supplies nothing and is reported rather than
-    failing the whole answer; a ``model`` selection from a later document wins.
+
+def _fold(reader: Reader, parsed: dict[str, object],
+          regular: list[str], not_regular: list[str]) -> tuple[_Effective, object]:
+    """Apply the lane config then every document; return endpoints and model.
+
+    A document that is discovered but cannot be scored — a planted non-regular
+    path, a read failure, a malformed body — supplies nothing and is recorded
+    in ``state.unreadable`` rather than failing the fold outright, so a drift
+    and an unreadable document are named together. A ``model`` selection from
+    a later *readable* document wins.
     """
     state = _Effective()
     state.apply(_providers(parsed))
     model = _model_provider(parsed.get("model"))
-    unreadable: list[str] = []
-    for document in overlaid:
+    state.unreadable.extend(
+        _document_error(document, "not a regular file") for document in not_regular
+    )
+    for document in regular:
         try:
             document_parsed, document_error = _load(reader, document)
         except Unreadable as exc:
             document_parsed, document_error = None, str(exc)
         if document_parsed is None:
             if document_error is not None:
-                unreadable.append(f"{document}: {document_error}")
+                state.unreadable.append(_document_error(document, document_error))
             continue
+        state.applied.append(document)
         state.apply(_providers(document_parsed))
         selected = _model_provider(document_parsed.get("model"))
         if selected is not None:
             model = selected
-    return state, model, unreadable
+    return state, model
 
 
 def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
