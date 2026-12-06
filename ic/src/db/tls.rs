@@ -392,11 +392,19 @@ mod tests {
                 .iter()
                 .map(|group| DbTlsKexPolicy::group_name(group.name()))
                 .collect();
+            // `hybrid-first` mirrors the rustls default list, which leads
+            // with X25519MLKEM768 but does not carry the secp256r1 hybrid;
+            // `hybrid-required` adds it. Classical-only carries neither.
             let hybrid = crate::db::tls_kex::hybrid_group_names();
-            for name in &hybrid {
+            let expected = match policy {
+                DbTlsKexPolicy::ClassicalOnly => [false, false],
+                DbTlsKexPolicy::HybridFirst => [true, false],
+                DbTlsKexPolicy::HybridRequired => [true, true],
+            };
+            for (name, expected) in hybrid.iter().zip(expected) {
                 assert_eq!(
                     offered.contains(name),
-                    !matches!(policy, DbTlsKexPolicy::ClassicalOnly),
+                    expected,
                     "policy {policy} and group {name} disagree"
                 );
             }
