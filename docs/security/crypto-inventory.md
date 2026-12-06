@@ -55,7 +55,9 @@ resistant`), and fails the connection under `hybrid-required`.
 
 ## Downgrade detection
 
-Two independent checks, both fail closed:
+Two checks fail closed; the third records rather than refuses, so a tolerated
+downgrade is still visible:
+
 
 - **SSH:** `kex_done` classifies every completed key exchange (initial *and*
   rekey) with `classify_negotiated_kex` and records the negotiated `kex`,
