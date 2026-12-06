@@ -20,6 +20,13 @@ discovered too.
 
 Reads go through a tiny protocol so the same logic serves the local filesystem,
 a live container (mt-admin's remote smoke) and test fixtures.
+
+WI#1071: the same fail-closed rule holds for a discovered project document. A
+document that exists but cannot be read — a 0600 file owned by the other split
+uid, a planted FIFO, one bad byte — carries provider overrides that never reach
+``effective``, so it is a failure with its own detail and ``error``, not a
+passing suffix. ``exists`` is the separate protocol answer that tells
+"present but unreadable" apart from "absent".
 """
 
 from __future__ import annotations
@@ -53,6 +60,11 @@ class Reader:
 
     ``list_dir`` is optional: implementations that cannot list a directory
     return ``None`` and the walker falls back to path ancestors alone.
+
+    ``exists`` answers "is anything at this path" for a caller that has no
+    ``stat``. It defaults to ``False`` so implementations predating it still
+    work; a path that exists but is not regular is then reported as unreadable
+    only where that answer is available (WI#1071).
     """
 
     def read_text(self, path: str) -> str | None:  # pragma: no cover - protocol
@@ -60,6 +72,9 @@ class Reader:
 
     def is_file(self, path: str) -> bool:  # pragma: no cover - protocol
         raise NotImplementedError
+
+    def exists(self, path: str) -> bool:
+        return False  # pragma: no cover - protocol
 
     def list_dir(self, path: str) -> list[str] | None:
         return None  # pragma: no cover - protocol
@@ -111,6 +126,15 @@ class LocalReader(Reader):
         except OSError:
             return False
 
+    def exists(self, path: str) -> bool:
+        # ``stat`` (not ``executable``/``readable``) so a 0600 document owned by
+        # the other uid is still "present" to a reader that cannot open it.
+        try:
+            self._path(path).stat()
+        except OSError:
+            return False
+        return True
+
     def list_dir(self, path: str) -> list[str] | None:
         try:
             return sorted(entry.name for entry in self._path(path).iterdir())
@@ -138,15 +162,25 @@ def _search_dirs(reader: Reader, env: dict[str, str]) -> list[Path]:
     return sorted(directories, key=lambda directory: (len(directory.parts), str(directory)))
 
 
-def _documents(reader: Reader, env: dict[str, str]) -> list[str]:
-    """Existing project documents, outermost first so the nearest one wins."""
+def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Project documents, outermost first so the nearest one wins.
+
+    Returns ``(regular, not_regular)``. ``not_regular`` holds paths that exist
+    but are not regular files (a planted FIFO/socket/device, or a directory
+    where a document belongs): they are reported without being opened, because
+    opening a FIFO blocks with no timeout (WI#1047). A reader that cannot
+    answer ``exists`` (WI#1071) only ever produces ``regular`` entries.
+    """
     found: list[str] = []
+    not_regular: list[str] = []
     for directory in _search_dirs(reader, env):
         for relative in PROJECT_DOCUMENTS:
             candidate = f"{directory}/{relative}"
             if reader.is_file(candidate):
                 found.append(candidate)
-    return found
+            elif reader.exists(candidate):
+                not_regular.append(candidate)
+    return found, not_regular
 
 
 def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
@@ -262,6 +296,11 @@ def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | N
     return "; ".join(parts) or "baseURL matches the rendered endpoint"
 
 
+def _document_detail(unreadable_documents: list[str]) -> str:
+    """Detail rung for a project document that exists but cannot be scored."""
+    return f"project document unreadable: {unreadable_documents}"
+
+
 def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
     """Resolve each provider's effective baseURL and compare it to the render.
 
@@ -276,6 +315,11 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     An unreadable file (planted FIFO/dir, bad bytes — WI#1047) is also a hard
     failure carried in ``error``, never a pass: ``None`` means "absent", and
     scoring an unreadable file as absent would turn a corrupt config green.
+
+    WI#1071: that applies to the discovered project documents too, not only
+    the config and the record. A document the walk finds but cannot read may
+    carry a repointing provider that simply never reaches ``effective``, so it
+    fails like an unreadable config; an absent document still does not fail.
     """
     reader = reader or LocalReader()
     config = config_path(env)
@@ -289,10 +333,11 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         else:
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
-    overlaid = _documents(reader, env)
+    overlaid, not_regular = _documents(reader, env)
     effective: dict[str, str | None] = {}
     model = _model_provider(parsed.get("model"))
-    unreadable_documents: list[str] = []
+    unreadable_documents: list[str] = [f"{document}: not a regular file"
+                                       for document in not_regular]
 
     def apply(entries: dict[str, object]) -> None:
         for provider_id, entry in entries.items():
@@ -336,17 +381,22 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         and not unresolved
         and unknown_model is None
         and record_error is None
+        and not unreadable_documents
     )
     if record_error is not None:
         detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
+        if mismatched or unresolved or unknown_model is not None:
+            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective)}"
+    elif unreadable_documents:
+        # WI#1071: name the document and say "unreadable" on the failing line
+        # itself rather than as a suffix on a passing one.
+        detail = _document_detail(unreadable_documents)
         if mismatched or unresolved or unknown_model is not None:
             detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective)}"
     else:
         detail = _detail(mismatched, unresolved, unknown_model, expected, effective)
     if overlaid:
         detail += f"; project documents: {overlaid}"
-    if unreadable_documents:
-        detail += f"; unreadable project documents: {unreadable_documents}"
     report: dict[str, object] = {
         "ok": ok,
         "config": config,
@@ -360,4 +410,6 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     }
     if record_error is not None:
         report["error"] = detail
+    elif unreadable_documents:
+        report["error"] = _document_detail(unreadable_documents)
     return report
