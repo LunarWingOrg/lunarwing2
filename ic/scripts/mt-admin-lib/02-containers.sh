@@ -409,6 +409,11 @@ validate_sandbox_image_policy() {
   esac
 }
 
+# The caller always captures this function's stdout, so anything printed with
+# plain `say` would end up inside the build-arg and the input digest. Both the
+# divergence warning and the value use explicit streams: warning on stderr,
+# value alone on stdout. The guard rejects a multi-line value too — bash's ERE
+# anchors match before a trailing newline, and `$` does not end-anchor at all.
 sandbox_debian_snapshot() {  # [ic source root]
   local dockerfile="${1:-$REPO_ROOT}/docker/sandbox.Dockerfile" snapshot
   snapshot="${LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT:-}"
@@ -420,9 +425,9 @@ sandbox_debian_snapshot() {  # [ic source root]
     # re-creates the mixed-snapshot state the gate now forbids (WI#1062).
     # The build path still honours the explicit choice, but never silently:
     # the operator is told and the resulting image input digest reflects it.
-    say "WARNING: LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT=${snapshot} differs from the ARG default in ${dockerfile}; this breaks the CI snapshot tie"
+    say "WARNING: LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT=${snapshot} differs from the ARG default in ${dockerfile}; this breaks the CI snapshot tie" >&2
   fi
-  [[ -n "$snapshot" && "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
+  [[ -n "$snapshot" && "$snapshot" != *$'\n'* && "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
   printf '%s' "$snapshot"
 }
 
