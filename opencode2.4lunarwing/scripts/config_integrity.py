@@ -36,6 +36,11 @@ only the config and the boot record. A document the walk finds but cannot read
 carry a repointing provider that never reaches ``effective``, so it fails
 instead of decorating a passing line. ``exists`` is the separate protocol
 answer that tells "present but unreadable" apart from "absent".
+
+WI#1080: project documents are parsed in the dialect upstream parses them in —
+``jsonc-parser`` with ``allowTrailingComma`` — so a comment or a trailing comma
+is an override, not an unreadable document. Without that, folding documents
+into ``ok`` alone would false-409 every legitimate ``.jsonc``.
 """
 
 from __future__ import annotations
@@ -192,18 +197,114 @@ def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str
     return found, not_regular
 
 
+def _strip_jsonc(text: str) -> str:
+    """Blank ``//`` and ``/* */`` comments, preserving offsets and newlines.
+
+    WI#1080: upstream reads every config source, this lane's project documents
+    included, with ``jsonc-parser``'s ``parse(text, errors, {allowTrailingComma:
+    true})`` (``packages/core/src/config.ts`` at the pinned v2.4.4 ref), so a
+    document with a comment or a trailing comma is valid upstream. Strict
+    ``json.loads`` rejected both, and a document the detector could not parse
+    was scored as if absent — the same failure the ``Unreadable`` docstring
+    forbids.
+
+    Comments are replaced by spaces rather than removed so the offsets, and
+    therefore :class:`json.JSONDecodeError`'s ``lineno``/``colno``, still point
+    at the original line and column. A ``//`` or ``/*`` inside a string literal
+    is left alone by tracking the escapes that open and close one.
+    """
+    out: list[str] = []
+    index, length = 0, len(text)
+    in_string = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            end = length if end == -1 else end
+            out.extend(" " * (end - index))
+            index = end
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            end = length if end == -1 else end + 2
+            # Keep the span's newlines so line numbers survive the blanking.
+            out.extend(char if char == "\n" else " " for char in text[index:end])
+            index = end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Drop a comma that sits before ``}``/``]`` with only whitespace between.
+
+    ``jsonc-parser``'s ``allowTrailingComma`` option does exactly this and
+    nothing more (``packages/core/src/config.ts``), so the strict ``json.loads``
+    that follows still rejects every other syntax error.
+    """
+    out: list[str] = []
+    index, length = 0, len(text)
+    in_string = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+        elif char == ",":
+            look = index + 1
+            while look < length and text[look] in " \t\r\n":
+                look += 1
+            if look >= length or text[look] not in "}]":
+                out.append(char)
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
     """Parse a config document, or say why it could not be parsed.
 
     ``None``/``None`` means absent or unreadable. An unparseable document is an
     error rather than an empty provider set: folding it into ``{}`` scored a
     truncated write as a match (WI#1046 addendum).
+
+    The dialect is the upstream one (WI#1080): ``jsonc-parser`` with
+    ``allowTrailingComma``. ``_strip_jsonc`` and ``_strip_trailing_commas``
+    apply the two allowances and strict ``json.loads`` remains the validator,
+    so a genuinely malformed document still errors.
     """
     raw = reader.read_text(document)
     if raw is None:
         return None, None
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(_strip_trailing_commas(_strip_jsonc(raw)))
     except json.JSONDecodeError as exc:
         return None, f"not valid JSON ({exc.lineno}:{exc.colno})"
     if not isinstance(parsed, dict):
