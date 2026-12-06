@@ -124,9 +124,10 @@ where
 
 /// Handshake future that records the negotiated group on success.
 pub enum ObservedConnectFuture<S> {
-    /// A real handshake in flight.
+    /// A real handshake in flight. Boxed: `Connect<S>` is ~1 KiB while the
+    /// error variant carries no data.
     Connecting {
-        inner: tokio_rustls::Connect<S>,
+        inner: Box<tokio_rustls::Connect<S>>,
         policy: DbTlsKexPolicy,
     },
     /// The hostname was not a valid TLS server name.
@@ -154,7 +155,7 @@ where
             ))),
             Self::Connecting { inner, policy } => {
                 let policy = *policy;
-                std::pin::Pin::new(inner).poll(cx).map(|result| {
+                std::pin::Pin::new(inner.as_mut()).poll(cx).map(|result| {
                     result.map(|stream| {
                         let group = stream.get_ref().1.negotiated_key_exchange_group();
                         crate::db::tls_kex::record_negotiated(
@@ -180,7 +181,7 @@ where
     fn connect(self, stream: S) -> Self::Future {
         match rustls::pki_types::ServerName::try_from(self.hostname) {
             Ok(hostname) => ObservedConnectFuture::Connecting {
-                inner: self.connector.connect(hostname, stream),
+                inner: Box::new(self.connector.connect(hostname, stream)),
                 policy: self.policy,
             },
             Err(_) => ObservedConnectFuture::InvalidServerName,
