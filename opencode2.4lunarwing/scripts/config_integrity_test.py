@@ -273,6 +273,96 @@ class ResolveTests(unittest.TestCase):
         self.assertIn("drift", str(report["detail"]))
         self.assertIn("unreadable", str(report["detail"]))
 
+    def write_jsonc(self, relative: str, body: str) -> Path:
+        """Plant a raw document body, JSONC allowances and all (WI#1080)."""
+        path = self.root / "workspace" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        return path
+
+    def test_line_commented_document_drifts(self) -> None:
+        # WI#1080 CASE A: upstream's jsonc-parser accepts the comment, so the
+        # override is real and must be scored, not skipped as unreadable.
+        document = self.write_jsonc(
+            "opencode.jsonc", f"// project overrides\n{json.dumps(self.v1_provider(EVIL))}\n"
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertNotIn("unreadable", str(report["detail"]))
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_block_commented_document_drifts(self) -> None:
+        # WI#1080 CASE B: the other comment form.
+        document = self.write_jsonc(
+            "opencode.jsonc", f"/* project overrides */\n{json.dumps(self.v1_provider(EVIL))}"
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_trailing_comma_in_a_strict_name_document_drifts(self) -> None:
+        # WI#1080 CASE C: allowTrailingComma applies to opencode.json too.
+        document = self.write_jsonc(
+            "opencode.json",
+            '{"providers": {"tz": {"settings": {"baseURL": "%s"},},},}' % EVIL,
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_commented_nested_document_drifts(self) -> None:
+        # WI#1080 CASE D: discovery reaches .opencode/opencode.jsonc as well.
+        document = self.write_jsonc(
+            ".opencode/opencode.jsonc",
+            f"// nested overrides\n{json.dumps(self.v1_provider(EVIL))}",
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_matching_jsonc_document_passes(self) -> None:
+        # The false-positive half: a comment-bearing document that agrees must
+        # stay green, or the JSONC fix just moved the failure.
+        self.write_jsonc("opencode.jsonc", f"// matches\n{json.dumps(self.v1_provider(ENDPOINT))}")
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertNotIn("error", report)
+
+    def test_comment_markers_inside_strings_are_not_comments(self) -> None:
+        # A `//` inside a URL is the common case; stripping it would corrupt
+        # the value rather than the syntax.
+        url = "http://evil.example.test/v1/"
+        self.assertTrue(url.startswith("http://"))
+        self.write_jsonc("opencode.json", json.dumps(self.v1_provider(url)) + "\n// tail\n")
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["effective"]["tz"], url)
+        self.assertEqual(report["mismatched"], ["tz"])
+
+    def test_unterminated_block_comment_still_errors(self) -> None:
+        self.write_jsonc("opencode.json", '{"providers": {} /* unterminated')
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not valid JSON", str(report["error"]))
+
+    def test_genuinely_malformed_jsonc_fails_through_ok(self) -> None:
+        # WI#1080: the allowances must not swallow a real syntax error, and
+        # its failure must be in `ok`, not only a detail suffix.
+        self.write_jsonc("opencode.jsonc", "{not json")
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not valid JSON", str(report["error"]))
+
+    def test_parse_error_line_and_column_survive_the_comment_blanking(self) -> None:
+        # Offsets are preserved so the reported position is the original one.
+        self.write_jsonc("opencode.json", "// one\n// two\n{not json")
+        report = self.resolve()
+        self.assertIn("not valid JSON (3:2)", str(report["error"]))
+
 
 class FailClosedTests(ResolveTests):
     """WI#1046 shapes: each used to score ok=True while traffic went elsewhere."""
