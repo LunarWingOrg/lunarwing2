@@ -564,6 +564,25 @@ preserves this setting. Restart the tenant daemon to apply a change.
 | `hybrid-required` | Require ML-KEM-768 with X25519. Servers without it fail key exchange. |
 | `classical-only` | Offer classical algorithms only. |
 
+## PostgreSQL TLS Key Exchange (WI#1053)
+
+The PostgreSQL TLS connector builds rustls with the aws-lc-rs provider and
+offers the hybrid `X25519MLKEM768` group first. Set
+`LUNARWING_DB_TLS_KEX_POLICY` in the tenant's `lunarwing.env` to choose how
+strictly that is enforced. Tenant environment regeneration preserves the
+setting; restart the tenant daemon to apply a change. It only matters when
+`DATABASE_SSLMODE` is `prefer` or `require`.
+
+| Value | Behavior |
+|-------|----------|
+| `hybrid-first` (default) | Offer ML-KEM-768 with X25519, then classical groups. |
+| `hybrid-required` | Offer hybrid groups only. A classical-only server fails the handshake. |
+| `classical-only` | Offer classical groups only (migration escape hatch). |
+
+Each new TLS connection logs the negotiated group name (algorithm only, never
+key material) so `hybrid-required` rollouts and classical fallbacks are
+visible in the daemon log.
+
 ## Sandbox Tunnel Networking (WI#248/592)
 
 `SANDBOX_NETWORK=tunnel` gives the generic shell sandbox outbound access to a
