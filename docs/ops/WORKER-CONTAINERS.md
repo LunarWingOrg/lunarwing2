@@ -740,7 +740,14 @@ Three parts, all naive-use guards of the same class:
   task uid, so a 0660 default is one `chmod 600` away from being unopenable to
   the detector while upstream still reads it and the lane's traffic follows
   it. A planted FIFO/directory is `stat`ed but never opened, and a document
-  with one bad byte is reported; only an *absent* document stays green. What
+  with one bad byte is reported; only an *absent* document stays green. The
+  documents are parsed in the dialect upstream parses them in (WI#1080):
+  upstream loads every config source, project documents included, through
+  `jsonc-parser` with `allowTrailingComma` (`packages/core/src/config.ts` at
+  the pinned ref), so `//` and `/* */` comments and a trailing comma are an
+  override here too, not an unreadable document. Comments are blanked and the
+  comma dropped before a strict parse, so a genuine syntax error still fails
+  and reports the original line and column. What
   it still does **not** cover (WI#1046): an agent that rewrites the record in
   lockstep; a `baseURL` set only on an individual *model*'s `settings`, which
   upstream lets carry its own route and endpoint; a non-literal endpoint — URL
