@@ -2005,6 +2005,7 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
     let hooks = Arc::clone(agent.hooks());
     let sse_ref = agent.deps.sse_tx.clone();
     let db_ref = agent.deps.store.clone();
+    let notification_missions = Arc::clone(&mission_manager);
     let notification_task = tokio::spawn(async move {
         loop {
             let received = tokio::select! {
@@ -2019,6 +2020,7 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
                         &hooks,
                         sse_ref.as_ref(),
                         db_ref.as_ref(),
+                        Some(&notification_missions),
                     )
                     .await;
                 }
@@ -4466,6 +4468,7 @@ async fn handle_mission_notification(
     hooks: &Arc<crate::hooks::HookRegistry>,
     sse: Option<&Arc<SseManager>>,
     db: Option<&Arc<dyn Database>>,
+    missions: Option<&Arc<MissionManager>>,
 ) {
     let Some(ref text) = notif.response else {
         return;
@@ -4513,31 +4516,49 @@ async fn handle_mission_notification(
             }) => content,
             _ => transformed_text,
         };
-        if first_accepted.is_none() {
-            first_accepted = Some((channel_name.clone(), outbound_text.clone()));
+        // The gateway's broadcast requires a thread id and pushes the SSE
+        // itself, unlike every other channel; other channels get plain text.
+        let mut response = OutgoingResponse::text(outbound_text.clone());
+        if channel_name.eq_ignore_ascii_case("gateway") {
+            response = response.in_thread(notif.thread_id.to_string());
         }
-        if let Err(e) = channels
-            .broadcast(
-                channel_name,
-                &notif.user_id,
-                OutgoingResponse::text(outbound_text),
-            )
+        match channels
+            .broadcast(channel_name, &notif.user_id, response)
             .await
         {
-            debug!(
-                channel = %channel_name,
-                mission = %notif.mission_name,
-                "failed to broadcast mission result: {e}"
-            );
+            Ok(()) => {
+                if first_accepted.is_none() {
+                    first_accepted = Some((channel_name.clone(), outbound_text));
+                }
+            }
+            Err(e) => {
+                warn!(
+                    channel = %channel_name,
+                    mission = %notif.mission_name,
+                    thread = %notif.thread_id,
+                    "failed to broadcast mission result: {e}"
+                );
+            }
         }
     }
 
     let Some((history_channel, accepted_text)) = first_accepted else {
+        // WI#1060: the bus delivered the notice but no channel accepted it.
+        // Never record history/SSE as if delivered — hand the text back to the
+        // engine's owed-notice stamp so the next boot sweep retries delivery.
+        if let Some(missions) = missions {
+            let _ = missions
+                .record_undelivered_outcome_notification(notif)
+                .await;
+        }
         return;
     };
 
-    // Also write to SSE for the web gateway
-    if let Some(sse) = sse {
+    // The gateway already pushed the SSE from its broadcast; any other channel
+    // needs the explicit web push so a browser sees the accepted result.
+    if let Some(sse) = sse
+        && !history_channel.eq_ignore_ascii_case("gateway")
+    {
         sse.broadcast_for_user(
             &notif.user_id,
             AppEvent::Response {
@@ -4548,7 +4569,8 @@ async fn handle_mission_notification(
     }
 
     // Write to v1 DB so the history API shows the mission result.
-    // Use the "assistant" conversation for the user on the first notify channel.
+    // Use the "assistant" conversation for the user on the first channel that
+    // accepted the broadcast (WI#1060: history mirrors actual acceptance).
     if let Some(db) = db
         && let Ok(conv_id) = db
             .get_or_create_assistant_conversation(&notif.user_id, &history_channel)
@@ -10187,12 +10209,159 @@ pub(crate) mod tests {
         };
 
         let hooks = Arc::new(crate::hooks::HookRegistry::new());
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
 
         let captured = captures.lock().await;
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0, "owner-scope");
         assert_eq!(captured[0].1.content, "**[daily-review]** mission complete");
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn mission_notification_successful_broadcast_writes_history_without_stamp() {
+        use crate::testing::RecordingBroadcastChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        let (channel, _captures) = RecordingBroadcastChannel::new("weechat");
+        manager.add(Box::new(channel)).await;
+        let (db, _temp) = crate::testing::test_db().await;
+        let store = Arc::new(TestStore::new());
+        let state = make_expected_test_state(Arc::clone(&store));
+        let mission = lunarwing_engine::Mission::new(
+            lunarwing_engine::ProjectId::new(),
+            "owner-scope",
+            "daily-review",
+            "goal",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        let mission_id = mission.id;
+        store.save_mission(&mission).await.expect("save mission");
+        let missions = Arc::new(lunarwing_engine::MissionManager::new(
+            state.store.clone(),
+            Arc::clone(&state.thread_manager),
+        ));
+        let notification = lunarwing_engine::MissionNotification {
+            mission_id,
+            mission_name: "daily-review".to_string(),
+            thread_id: lunarwing_engine::ThreadId::new(),
+            user_id: "owner-scope".to_string(),
+            notify_channels: vec!["weechat".to_string()],
+            response: Some("mission complete".to_string()),
+            is_error: false,
+        };
+
+        let hooks = Arc::new(crate::hooks::HookRegistry::new());
+        handle_mission_notification(
+            &notification,
+            &manager,
+            &hooks,
+            None,
+            Some(&db),
+            Some(&missions),
+        )
+        .await;
+
+        let conv_id = db
+            .get_or_create_assistant_conversation("owner-scope", "weechat")
+            .await
+            .expect("assistant conversation");
+        let messages = db
+            .list_conversation_messages(conv_id)
+            .await
+            .expect("history");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.content == "**[daily-review]** mission complete")
+                .count(),
+            1
+        );
+        let saved = store
+            .load_mission(mission_id)
+            .await
+            .expect("load mission")
+            .expect("mission exists");
+        assert!(
+            saved.metadata.get("pending_outcome_notification").is_none(),
+            "a delivered notice must not be owed at the next boot"
+        );
+    }
+
+    /// WI#1060: a failed broadcast must not look delivered. No channel accepts
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn mission_notification_failed_broadcast_stamps_owed_notice() {
+        use crate::testing::StubChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        // `StubChannel` has no broadcast override, so the trait default errors.
+        let (channel, _sender) = StubChannel::new("xmpp");
+        manager.add(Box::new(channel)).await;
+        let (db, _temp) = crate::testing::test_db().await;
+        let store = Arc::new(TestStore::new());
+        let state = make_expected_test_state(Arc::clone(&store));
+        let mission = lunarwing_engine::Mission::new(
+            lunarwing_engine::ProjectId::new(),
+            "owner-scope",
+            "daily-review",
+            "goal",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        let mission_id = mission.id;
+        store.save_mission(&mission).await.expect("save mission");
+        let missions = Arc::new(lunarwing_engine::MissionManager::new(
+            state.store.clone(),
+            Arc::clone(&state.thread_manager),
+        ));
+        let notification = lunarwing_engine::MissionNotification {
+            mission_id,
+            mission_name: "daily-review".to_string(),
+            thread_id: lunarwing_engine::ThreadId::new(),
+            user_id: "owner-scope".to_string(),
+            notify_channels: vec!["xmpp".to_string()],
+            response: Some("mission complete".to_string()),
+            is_error: false,
+        };
+
+        let hooks = Arc::new(crate::hooks::HookRegistry::new());
+        handle_mission_notification(
+            &notification,
+            &manager,
+            &hooks,
+            None,
+            Some(&db),
+            Some(&missions),
+        )
+        .await;
+
+        let conv_id = db
+            .get_or_create_assistant_conversation("owner-scope", "xmpp")
+            .await
+            .expect("assistant conversation");
+        assert!(
+            db.list_conversation_messages(conv_id)
+                .await
+                .expect("history")
+                .is_empty(),
+            "a failed broadcast must not write mission history"
+        );
+        let saved = store
+            .load_mission(mission_id)
+            .await
+            .expect("load mission")
+            .expect("mission exists");
+        let notices = saved
+            .metadata
+            .get("pending_outcome_notification")
+            .expect("owed notice stamped");
+        assert_eq!(
+            notices
+                .get(notification.thread_id.to_string())
+                .and_then(|entry| entry.get("response"))
+                .and_then(|v| v.as_str()),
+            Some("mission complete")
+        );
     }
 
     #[tokio::test]
@@ -10229,11 +10398,11 @@ pub(crate) mod tests {
             response: Some("mission complete".to_string()),
             is_error: false,
         };
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
         assert!(captures.lock().await.is_empty());
 
         notification.response = Some("STATUS: mission complete".to_string());
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
         let captured = captures.lock().await;
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0, "coord@conference.example");
@@ -10262,7 +10431,7 @@ pub(crate) mod tests {
             is_error: false,
         };
 
-        handle_mission_notification(&notification, &manager, &hooks, None, None).await;
+        handle_mission_notification(&notification, &manager, &hooks, None, None, None).await;
 
         let captured = captures.lock().await;
         assert_eq!(captured.len(), 1);

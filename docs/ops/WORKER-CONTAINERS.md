@@ -130,7 +130,10 @@ mt-admin builds have no outer ladder: the small bootstrap still fails fast,
 but transient fetches for all remaining packages get the fixed client's three
 bounded attempts instead of making the whole build fragile to one response.
 
-All five worker Dockerfiles and `CI_DEBIAN_SNAPSHOT` use `20261205T023315Z`. Its
+All five worker Dockerfiles, the generic sandbox Dockerfile
+(`ic/docker/sandbox.Dockerfile`) and `CI_DEBIAN_SNAPSHOT` use `20261205T023315Z`;
+`validate_config.validate_worker_snapshots()` gates all six and the CVE floor
+now tracks the newest released value, so a mixed or reverted set is an error. Its
 Bookworm security archive serves `apt_2.6.2_amd64.deb`; its Trixie security
 `InRelease` is byte-identical to the index whose package list was checked for
 APT `3.0.4`. Every builder/runtime installs `apt` alone before its other
@@ -718,7 +721,24 @@ Three parts, all naive-use guards of the same class:
   effective config and every discovered project document on each request and
   answers 200 when each provider's `baseURL` still equals the render, 409
   with the mismatched providers otherwise. Detection only — the server is
-  not restarted and the config is not rewritten.
+  not restarted and the config is not rewritten. It resolves the endpoint from
+  both spellings upstream accepts and `migrateStandardProvider` merges —
+  `settings.baseURL` and the v1 `options.baseURL`, the latter winning on
+  disagreement — and it fails closed:
+  a provider with neither spelling is reported `unresolved` rather than
+  matched, and an absent or emptied `providers` object, an unparseable config,
+  a non-object `providers` value and a `model` selection naming a provider
+  that does not exist are all 409. Discovery walks up from the session
+  directory and includes workspace subdirectories, matching upstream's
+  session-rooted walk (`OPENCODE_SESSION_DIR` when set). What it still does
+  **not** cover (WI#1046): an agent that rewrites the record in lockstep; a
+  `baseURL` set only on an individual *model*'s `settings`, which upstream
+  lets carry its own route and endpoint; a non-literal endpoint — URL
+  variables such as `${HOST}` are compared unexpanded, and a provider package
+  that builds its own URL from other settings has no value here to compare;
+  `opencode.json` documents above the workspace; a broken *overlay* document,
+  which is skipped so the base config's answer stands; and a provider whose
+  document the walk cannot see because listing its directory is denied.
 - **Assertions.** `exposure_policy_assert.py` pins both boot guards, the
   record write and its plant guard in both launchers;
   `runtime_smoke_entrypoint.sh` requires `/config` to answer 200 with
@@ -1709,7 +1729,10 @@ mypy, black, isort, flake8, pylint, IPython, debugpy, tox, Twine, pipx, and
 Poetry. Every top-level Python package has an explicit version pin. The base
 image is digest-pinned and apt uses the fixed Debian snapshot over HTTPS, a
 fixed-client-first bootstrap, bounded timeouts, and bounded retries
-(WI#559/561). The Podman 5.8.2 verification build grew from 689,767,025 to
+(WI#559/561). Its `ARG DEBIAN_SNAPSHOT` is a sixth pin validated against
+`CI_DEBIAN_SNAPSHOT` alongside the five worker Dockerfiles (WI#1062); a bump
+must move it in the same commit, and the contract test reads the value back
+instead of hard-coding it. The Podman 5.8.2 verification build grew from 689,767,025 to
 922,670,727 bytes (**+232,903,702 bytes**, about 222.1 MiB). Rootless tenants
 each receive a copy in their own store, so budget roughly 0.92 GB of image size
 per tenant rather than once per host (allocated disk depends on the storage
@@ -1727,7 +1750,9 @@ Every managed build carries an `org.lunarwing.sandbox.inputs` label. Its
 SHA-256 digest covers the target revision's `sandbox.Dockerfile` and the
 resolved `DEBIAN_SNAPSHOT` build argument. The Dockerfile's `ARG` value is the
 default; `LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT` is an explicit operator
-override and is included in the digest. `add-tenant` and `upgrade-tenant`
+override and is included in the digest. It must equal `CI_DEBIAN_SNAPSHOT` to
+keep the single-value contract (WI#1062); the build path warns when a local
+override diverges from the Dockerfile default. `add-tenant` and `upgrade-tenant`
 default to `auto`: they build when the admin image is absent, unlabelled, or
 has a different digest, and skip the build when it matches. `always` forces a
 build and `never` suppresses it. Set the policy on an upgrade with
@@ -2306,8 +2331,11 @@ epoch-boundary/incorrect-day fixtures, and ties every snapshot to CI.
 Protected whole-image candidate/rebuild, scan and exposure verification on the
 changed tree remain required.
 
-All five `DEBIAN_SNAPSHOT` defaults and `CI_DEBIAN_SNAPSHOT` now use
-`20261205T023315Z` (WI#1040). Its security indexes still supply patched
+All five worker `DEBIAN_SNAPSHOT` defaults, the sixth
+`ic/docker/sandbox.Dockerfile` pin (WI#1062) and `CI_DEBIAN_SNAPSHOT` now use
+`20261205T023315Z` (WI#1040). All six are validated against `CI_DEBIAN_SNAPSHOT`
+and a `LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT` value that differs from it is
+rejected, so a refresh must move every pin or fail. Its security indexes still supply patched
 `libbrotli1` `1.0.9-2+deb12u1` (Bookworm) and `1.1.0-2+deb13u1` (Trixie),
 the versions the earlier `20261105T082236Z` refresh (WI#514) selected to fix
 CVE-2026-111497 without a new Trivy ignore; the 2.2.4.0 refresh needed no

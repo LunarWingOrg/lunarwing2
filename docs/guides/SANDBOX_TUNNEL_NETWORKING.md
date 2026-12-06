@@ -319,8 +319,11 @@ per-tenant build/load path, while `SANDBOX_AUTO_PULL=false` fails closed if
 that step was skipped. The health path never pulls either (WI#651): a missing
 image fails fast and the single-flight recovery performs the one pull under
 its per-run budget. On multi-tenant hosts `mt-admin` renders no tunnel
-defaults and preserves every operator-set `SANDBOX_TUNNEL_*` value verbatim on
-re-render (`docs/ops/TENANT-CONFIGURATION.md`).
+defaults and preserves every operator-set `SANDBOX_TUNNEL_*` value it knows
+verbatim on re-render (`docs/ops/TENANT-CONFIGURATION.md`). That preserve list
+is a hand-written enumeration, not a prefix wildcard: a `SANDBOX_TUNNEL_*` key
+added to the daemon must also be added to `write_tenant_lunarwing_env` in
+`ic/scripts/mt-admin-lib/06-env-generation.sh`, or a re-render will drop it.
 
 ## Custom DNS
 

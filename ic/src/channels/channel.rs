@@ -558,13 +558,19 @@ pub trait Channel: Send + Sync {
     /// Used for alerts, heartbeat notifications, and other agent-initiated communication.
     /// The user_id helps target a specific user within the channel.
     ///
-    /// Default implementation does nothing (for channels that don't support broadcast).
+    /// The default is an explicit [`ChannelError::MissingRoutingTarget`] rather
+    /// than a silent `Ok(())`: a channel with no override cannot deliver a
+    /// broadcast, and reporting acceptance anyway recorded notifications as
+    /// delivered while nothing left the daemon (WI#1060).
     async fn broadcast(
         &self,
         _user_id: &str,
         _response: OutgoingResponse,
     ) -> Result<(), ChannelError> {
-        Ok(())
+        Err(ChannelError::MissingRoutingTarget {
+            name: self.name().to_string(),
+            reason: "channel does not implement broadcast".to_string(),
+        })
     }
 
     /// Check if the channel is healthy.

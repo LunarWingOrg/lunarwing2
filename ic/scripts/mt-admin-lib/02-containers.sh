@@ -414,8 +414,15 @@ sandbox_debian_snapshot() {  # [ic source root]
   snapshot="${LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT:-}"
   if [[ -z "$snapshot" ]]; then
     snapshot="$(sed -n 's/^ARG DEBIAN_SNAPSHOT=//p' "$dockerfile" | head -n 1)"
+  elif [[ "$snapshot" != "$(sed -n 's/^ARG DEBIAN_SNAPSHOT=//p' "$dockerfile" | head -n 1)" ]]; then
+    # validate_config.validate_worker_snapshots rejects an override that
+    # differs from CI_DEBIAN_SNAPSHOT; an older or newer local override
+    # re-creates the mixed-snapshot state the gate now forbids (WI#1062).
+    # The build path still honours the explicit choice, but never silently:
+    # the operator is told and the resulting image input digest reflects it.
+    say "WARNING: LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT=${snapshot} differs from the ARG default in ${dockerfile}; this breaks the CI snapshot tie"
   fi
-  [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
+  [[ -n "$snapshot" && "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
   printf '%s' "$snapshot"
 }
 

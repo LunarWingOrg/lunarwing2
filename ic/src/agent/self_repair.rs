@@ -1,6 +1,6 @@
 //! Self-repair for stuck jobs and broken tools.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -190,10 +190,17 @@ impl DefaultSelfRepair {
     /// gets a notification (WI#76). Suppression must not then go silent
     /// (WI#1043): every suppressed sweep is logged at `debug!` by the caller
     /// and a reminder fires at `warn!` every `TERMINAL_REMINDER_SWEEPS`.
+    ///
+    /// A tool absent from the sweep is no longer broken (a successful
+    /// execution re-armed its counters), so both layers of per-boot
+    /// bookkeeping are forgotten for it: the next threshold crossing is a
+    /// new incident that is announced and repaired afresh (WI#1063).
     fn filter_terminal_tools(&self, tools: Vec<BrokenTool>) -> TerminalSplit {
         let mut repairable = Vec::with_capacity(tools.len());
         let mut terminal = Vec::new();
         let mut announce = Vec::new();
+        let broken: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+        let mut rearmed = HashSet::new();
 
         {
             let mut alerts = self
@@ -202,21 +209,37 @@ impl DefaultSelfRepair {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for tool in tools {
                 let exhausted = tool.repair_attempts >= self.max_repair_attempts;
-                let already_alerted = alerts.contains(&tool.name);
-                if !exhausted && !already_alerted {
+                if alerts.contains(&tool.name) {
+                    // A suppressed short-circuit tool always has the attempt
+                    // it charged recorded, so a still-alerted tool back at
+                    // zero was re-armed by a successful execution: new
+                    // incident (WI#1063). Treat it exactly like a fresh tool
+                    // — no suppression entry, so a later cap crossing
+                    // announces afresh.
+                    if !exhausted && tool.repair_attempts == 0 {
+                        alerts.remove(&tool.name);
+                        rearmed.insert(tool.name.clone());
+                        repairable.push(tool);
+                        continue;
+                    }
+                    // Same incident as the earlier alert: stay suppressed.
+                    terminal.push(tool);
+                    continue;
+                }
+                if !exhausted {
                     repairable.push(tool);
                     continue;
                 }
                 alerts.insert(tool.name.clone());
                 // Only a counter-terminal tool that never alerted this boot
                 // still needs one dispatch: the caller warns and notifies the
-                // owner on `ManualRequired`. A tool suppressed by an earlier
-                // short-circuit already produced that alert.
-                if exhausted && !already_alerted {
-                    announce.push(tool.clone());
-                }
+                // owner on `ManualRequired`.
+                announce.push(tool.clone());
                 terminal.push(tool);
             }
+            // Forget tools that stopped being broken: the re-armed tool is a
+            // new incident, not this boot's suppressed one.
+            alerts.retain(|name| broken.contains(name));
         }
 
         let split = TerminalSplit {
@@ -224,19 +247,25 @@ impl DefaultSelfRepair {
             terminal,
             announce,
         };
-        if split.terminal.is_empty() {
-            return split;
-        }
 
         let mut states = self
             .terminal_tools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let states = states.get_or_insert_with(HashMap::new);
         let now = Utc::now();
-        // Forget tools that stopped being broken, so a tool repaired by a
-        // successful execution alerts afresh if it breaks again.
-        states.retain(|name, _| split.terminal.iter().any(|tool| &tool.name == name));
+        // Same prune for the reminder state, BEFORE the empty-terminal early
+        // return below: the recovery sweep is exactly the one where no tool
+        // is terminal, so pruning after the return would never run (WI#1063).
+        // A re-armed tool is dropped too, even when it is already broken
+        // again, so its next incident warns as a first sighting.
+        if let Some(states) = states.as_mut() {
+            states.retain(|name, _| broken.contains(name) && !rearmed.contains(name));
+        }
+        if split.terminal.is_empty() {
+            return split;
+        }
+
+        let states = states.get_or_insert_with(HashMap::new);
 
         let mut first_warnings = Vec::new();
         let mut reminders = Vec::new();
@@ -1717,6 +1746,159 @@ mod tests {
             1,
             "the short-circuit must record the spent attempt"
         );
+    }
+
+    /// WI#1063 CRAFTED row: a tool that broke to terminal, was re-armed by a
+    /// successful execution and broke to threshold again must be repairable
+    /// again. The suppression set must not outlive the failure state.
+    #[cfg(feature = "libsql")]
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn rearmed_tool_after_terminal_alert_is_repairable_again() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        for _ in 0..5 {
+            db.record_tool_failure("relapsing-tool", "boom")
+                .await
+                .unwrap();
+        }
+        for _ in 0..3 {
+            db.increment_repair_attempts("relapsing-tool")
+                .await
+                .unwrap();
+        }
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        // Incident 1: announced once, suppressed on the next sweep.
+        assert_eq!(repair.detect_broken_tools().await.len(), 1);
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        // Recovery re-arms the row; five fresh failures make it broken again
+        // before any recovery sweep runs.
+        db.record_tool_success("relapsing-tool").await.unwrap();
+        for _ in 0..5 {
+            db.record_tool_failure("relapsing-tool", "boom")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.get_broken_tools(5).await.unwrap()[0].repair_attempts,
+            0,
+            "negative control: the DB row really was re-armed"
+        );
+
+        // Incident 2 must reach the repair loop again.
+        let second = repair.detect_broken_tools().await;
+        assert_eq!(second.len(), 1, "a re-armed broken tool must be repairable");
+        assert_eq!(second[0].name, "relapsing-tool");
+        assert_eq!(
+            second[0].repair_attempts, 0,
+            "the second incident starts with a fresh attempt counter"
+        );
+        logs_assert(|lines| {
+            let warnings = lines
+                .iter()
+                .filter(|line| line.contains("Tool repair is terminal"))
+                .count();
+            if warnings != 1 {
+                return Err(format!(
+                    "only the first incident should have warned, got {warnings}:\n{lines:#?}"
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    /// WI#1063 CONTROL row: a plain break → recover → break with sweeps in
+    /// between still yields a repairable tool (the pre-existing behaviour).
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn tool_recovering_between_incidents_still_repairs() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        for _ in 0..5 {
+            db.record_tool_failure("flaky-tool", "boom").await.unwrap();
+        }
+        assert_eq!(repair.detect_broken_tools().await.len(), 1);
+
+        db.record_tool_success("flaky-tool").await.unwrap();
+        assert!(
+            repair.detect_broken_tools().await.is_empty(),
+            "the recovery sweep has nothing to repair"
+        );
+
+        for _ in 0..5 {
+            db.record_tool_failure("flaky-tool", "boom").await.unwrap();
+        }
+        let again = repair.detect_broken_tools().await;
+        assert_eq!(again.len(), 1, "the second incident must be repairable");
+        assert_eq!(again[0].name, "flaky-tool");
+    }
+
+    /// WI#1063: a re-armed tool that goes terminal a second time must be
+    /// announced again, not silenced by the first incident's alert.
+    #[cfg(feature = "libsql")]
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn second_terminal_incident_is_announced_again() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        let seed_terminal = || async {
+            for _ in 0..5 {
+                db.record_tool_failure("relapsing-tool", "boom")
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                db.increment_repair_attempts("relapsing-tool")
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // Incident 1: announced once, then suppressed.
+        seed_terminal().await;
+        assert_eq!(repair.detect_broken_tools().await.len(), 1);
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        // Recover, then break again. The first sweep of the new incident is
+        // repairable even though the old alert still names the tool.
+        db.record_tool_success("relapsing-tool").await.unwrap();
+        for _ in 0..5 {
+            db.record_tool_failure("relapsing-tool", "boom")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            repair.detect_broken_tools().await.len(),
+            1,
+            "the re-armed incident must reach the repair loop"
+        );
+
+        // Three repair attempts later the tool is counter-terminal again. The
+        // second incident must surface for the owner alert exactly once.
+        for _ in 0..3 {
+            db.increment_repair_attempts("relapsing-tool")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            repair.detect_broken_tools().await.len(),
+            1,
+            "the second terminal incident must be announced again"
+        );
+        assert!(repair.detect_broken_tools().await.is_empty());
     }
 
     /// Work item #73.3: last-known-good gate — a successful execution clears

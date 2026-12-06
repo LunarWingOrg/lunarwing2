@@ -56,7 +56,15 @@ tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-chrono-0_4"
 postgres-types = { version = "0.2", features = ["with-serde_json-1"], optional = true }
 refinery = { version = "0.9", features = ["tokio-postgres"], optional = true }
 tokio-postgres-rustls = { version = "0.14", optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"], optional = true }
+x509-cert = { version = "0.2", default-features = false, features = ["std"], optional = true }
+# `ring` stays for the process-wide default installed in `main.rs` (used by
+# tokio-xmpp) and for russh. PostgreSQL TLS (WI#1053) selects `aws_lc_rs`
+# explicitly so it can offer X25519MLKEM768; the feature is declared here
+# instead of relying on reqwest enabling it transitively.
+# `prefer-post-quantum` is obsolete in rustls 0.23.48 (aws-lc-rs defaults
+# already lead with the hybrid group) but is kept to document intent.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-native-certs = { version = "0.8", optional = true }
 
 # Database - libSQL/Turso (optional embedded database)
@@ -245,6 +253,8 @@ serde_json = "1"
 # binary, so production code has no removal path to call.
 lunarwing_safety = { path = "crates/lunarwing_safety", features = ["test-support"] }
 tokio-test = "0.4"
+# Test/example-only PEM parsing (ic/tests/db_tls_kex_*.rs, ic/examples/pg_tls_probe.rs).
+rustls-pemfile = "2"
 tracing-test = "0.2"
 tokio-tungstenite = "0.26"
 pretty_assertions = "1"
@@ -266,6 +276,8 @@ postgres = [
     "dep:deadpool-postgres",
     "dep:tokio-postgres",
     "dep:tokio-postgres-rustls",
+    "dep:tokio-rustls",
+    "dep:x509-cert",
     "dep:rustls-native-certs",
     "dep:postgres-types",
     "dep:refinery",
@@ -290,6 +302,14 @@ libsql-remote-replica = [
 integration = []
 html-to-markdown = ["dep:html-to-markdown-rs", "dep:readabilityrs"]
 import = ["dep:json5", "libsql"]
+
+[[example]]
+# Manual PostgreSQL TLS KEX probe (WI#1053). It links `db::tls` and the
+# deadpool pool, so it must not be built in a postgres-less feature set:
+# `cargo test` compiles examples in every configuration, which is how the
+# libsql-only lane failed with E0432/E0433 on `lunarwing::db::tls`.
+name = "pg_tls_probe"
+required-features = ["postgres"]
 
 [[test]]
 name = "e2e_thread_scheduling"
@@ -333,6 +353,14 @@ required-features = ["libsql", "integration"]
 
 [[test]]
 name = "workspace_integration"
+required-features = ["postgres", "integration"]
+
+[[test]]
+name = "db_tls_kex_policy"
+required-features = ["postgres", "integration"]
+
+[[test]]
+name = "db_tls_kex_handshake"
 required-features = ["postgres", "integration"]
 
 [[test]]

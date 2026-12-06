@@ -9,21 +9,23 @@ Do not replace AES-256-GCM, ChaCha20-Poly1305, HKDF, or SHA-256. PQ migration pr
 LunarWing is already closer than a greenfield migration:
 - Vendored russh 0.65.4 has unconditional `mlkem768x25519-sha256` support, `SAFE_KEX_ORDER` puts it first, and `test_mlkem_kex.rs` exercises it. `ic/src/bridge/ssh_client.rs:client_config()` inherits `Preferred::DEFAULT`, changing only host-key algorithms. Therefore the in-process client should OFFER hybrid SSH KEX by default. This is source evidence, not evidence of a live negotiated session.
 - reqwest 0.13 `rustls` selects AWS-LC, and rustls's AWS-LC provider includes X25519MLKEM768. Ordinary reqwest HTTPS is therefore likely hybrid-capable already. Confirm negotiated groups against a controlled endpoint and remove provider ambiguity explicitly.
-- `ic/src/db/tls.rs` explicitly builds rustls with `ring::default_provider()` and comments that ring has no PQ support. PostgreSQL TLS is a confirmed classical holdout.
+- PostgreSQL TLS was a confirmed classical holdout: `ic/src/db/tls.rs` built rustls with `ring::default_provider()` (ring has no PQ KEX). WI#1053 migrates it to the aws-lc-rs provider with an explicit `LUNARWING_DB_TLS_KEX_POLICY` (`hybrid-first` default), so it now offers `X25519MLKEM768` first and can be pinned hybrid-only.
 
 ## Surface inventory and priority
 
 ### P0: make negotiated cryptography observable
 Add algorithm-only audit results (never keys, secrets, or full transcripts) for TLS, SSH, WireGuard configuration and OMEMO. Build an inventory/CBOM covering reqwest HTTP, PostgreSQL, XMPP TLS, XMPP bridge, SSH/russh, OpenSSH/ssh-agent/worker execution, Traefik/NetBird termination, tunnel sidecars, secrets at rest, backups, and OMEMO state. Add negative tests for unsupported algorithms and fail-closed behavior.
 
-### P0/P1: PostgreSQL TLS
-Current code: `ic/Cargo.toml` pins rustls features to `ring`; `ic/src/db/tls.rs:make_rustls_connector()` explicitly uses ring.
-Implementation:
-1. Select rustls AWS-LC explicitly and consistently for the process; avoid implicit provider selection when both ring and AWS-LC features are present.
-2. Replace PostgreSQL's ring provider with `rustls::crypto::aws_lc_rs::default_provider()`.
-3. Enable rustls `prefer-post-quantum`; this orders X25519MLKEM768 ahead of classical groups while retaining classical fallback.
-4. Keep TLS 1.3 and existing certificate/hostname verification unchanged.
-5. Test against a controlled PostgreSQL TLS endpoint with forced X25519MLKEM768, a classical-only endpoint, and a PQ-required policy that fails against classical-only.
+### P0/P1: PostgreSQL TLS — DONE (WI#1053)
+Previously: `ic/Cargo.toml` declared rustls with the `ring` feature only, and `ic/src/db/tls.rs` explicitly built with `ring::default_provider()`.
+As shipped:
+1. The PostgreSQL connector builds rustls with `rustls::crypto::aws_lc_rs::default_provider()`, passed explicitly to `ClientConfig::builder_with_provider` — no process-default rewrite, so XMPP (`tokio-xmpp`), reqwest, and worker HTTP paths keep their own provider selection.
+2. `LUNARWING_DB_TLS_KEX_POLICY` (`hybrid-first` default, `hybrid-required`, `classical-only`) sets the provider's `kx_groups` explicitly (`ic/src/db/tls_kex.rs`). `hybrid-first` leads with `X25519MLKEM768`; `hybrid-required` offers only hybrid groups and fails closed against a classical-only server.
+3. rustls 0.23.48 documents `prefer-post-quantum` as obsolete (aws-lc-rs defaults already lead with the hybrid group and the flag cannot express the stricter policies), so the group list is pinned in code rather than by the feature flag.
+4. TLS 1.3 and existing certificate/hostname verification are unchanged; the connector still loads system roots and mirrors `tokio-postgres-rustls` channel binding.
+5. Negotiated-group logging (algorithm name only) comes from the handshake future; `ic/tests/db_tls_kex_policy.rs` spawns a throwaway `initdb` cluster and proves hybrid negotiation, classical fallback, `hybrid-required` fail-closed, and `classical-only`.
+6. **`cargo audit` delta (2026-12-06):** no new vulnerabilities. `aws-lc-rs 1.19.0`, `aws-lc-sys`, `tokio-postgres 0.7.19`, `tokio-postgres-rustls 0.14.0`, `tokio-rustls 0.26.6`, `x509-cert 0.2.5`, and `rustls-pemfile 2.2.0` are clean. The `rustls 0.22.4` / `rustls-webpki 0.102.8` advisories are the pre-existing libSQL-remote chain (WI#331), not this path. The lockfile delta is only the direct edge onto already-locked crates.
+7. **Migration-budget:** no refinery migration and no dependency-prefetch change — only manifest features and already-locked crates.
 Do not switch the process provider globally before auditing every rustls consumer, including XMPP and worker-facing HTTP paths.
 
 ### P0/P1: SSH/russh

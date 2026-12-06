@@ -63,6 +63,7 @@ pub mod hooks;
 pub mod import;
 pub mod llm;
 pub mod lorebook;
+pub mod net;
 pub mod observability;
 pub mod orchestrator;
 pub mod pairing;
