@@ -69,6 +69,11 @@ Two independent checks, both fail closed:
   Under `hybrid-required` the provider's `kx_groups` list drops every classical
   group, so a classical-only server produces a handshake failure rather than a
   silent classical session.
+- **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
+  connector's own provider, and `record_negotiated` logs every completed
+  handshake's group at `info` and appends it to the in-process observation sink,
+  so a downgrade is visible in the log and assertable in tests even where the
+  policy tolerated it.
 
 ## `cargo audit` delta (lockfile at the time of writing)
 
