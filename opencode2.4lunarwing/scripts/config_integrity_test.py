@@ -373,14 +373,15 @@ class FailClosedTests(ResolveTests):
         self.assertEqual(report["effective"], {"tz": ENDPOINT})
         self.assertEqual(report["cleared"], [])
 
-    def test_null_in_the_lane_config_clears_a_provider_named_by_a_document(self) -> None:
-        # The clear also works downward: the document declares the endpoint,
-        # then a later null in the config leaves the provider with none.
+    def test_null_in_the_lane_config_clears_with_no_document_involved(self) -> None:
+        # The clear is order-independent: a null in the base config leaves the
+        # provider without an endpoint even when no document overrides it.
         self.config.write_text(json.dumps(
             {"providers": {"tz": {"settings": {"baseURL": None}}}}))
         report = self.resolve()
         self.assertFalse(report["ok"], report)
         self.assertEqual(report["cleared"], ["tz"])
+        self.assertEqual(report["unresolved"], ["tz"])
 
     def test_null_on_one_spelling_with_the_other_absent_clears(self) -> None:
         # settings.baseURL set, options present but silent: the null wins.
