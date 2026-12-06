@@ -384,9 +384,10 @@ fn build_git_ssh_command(
     policy: SshKexPolicy,
 ) -> Result<String, ToolError> {
     let support = OpensshKexSupport::probe();
+    // A client too old for the policy is a host precondition, not a bad call.
     let kex = policy
         .kex_config(support)
-        .map_err(|e| ToolError::InvalidParameters(e.to_string()))?;
+        .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
     // `-F /dev/null` makes ssh ignore the system-wide /etc/ssh/ssh_config (and its
     // Include of ssh_config.d/*) as well as the user's ~/.ssh/config, so this tool is
     // hermetic: it uses only the options set here plus the agent via SSH_AUTH_SOCK, and
