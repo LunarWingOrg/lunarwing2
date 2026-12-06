@@ -450,6 +450,40 @@ class BaseUrlTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn(self.DOCUMENT, result.detail)
 
+    def test_unreadable_project_document_fails(self) -> None:
+        # WI#1071: the document outranks the lane config, so a reader that
+        # cannot open it (0600 owned by the other split uid) must fail the
+        # check rather than pass on the lane config's matching URL.
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.DOCUMENT: self._provider("http://evil.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n"},
+            unreadable={self.DOCUMENT},
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("unreadable", result.detail)
+        self.assertIn(self.DOCUMENT, result.detail)
+
+    def test_absent_project_document_still_passes(self) -> None:
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n"}
+        )
+        self.assertTrue(smoke.check_base_url_pinned(transport, self._env()).ok)
+
+    def test_planted_project_document_fails_without_blocking(self) -> None:
+        # A FIFO/dir is never opened (it would block the walk) but is still
+        # reported, WI#1071.
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n"},
+            dirs={self.DOCUMENT},
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("not a regular file", result.detail)
+
     def test_missing_render_record_fails(self) -> None:
         transport = FixtureTransport(files={self.CONFIG: self._provider("http://a.test/")})
         result = smoke.check_base_url_pinned(transport, self._env())
