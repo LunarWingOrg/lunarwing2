@@ -484,6 +484,39 @@ class BaseUrlTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("not a regular file", result.detail)
 
+    def test_commented_document_drifts(self) -> None:
+        # WI#1080: the transport path parses project documents the way
+        # upstream does, so a `//` does not turn a repoint into a skip.
+        document = "/ws/opencode.jsonc"
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n",
+                   document: f"// project overrides\n{self._provider('http://evil.test/v1/')}"},
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("drift", result.detail)
+
+    def test_trailing_comma_document_drifts(self) -> None:
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n",
+                   self.DOCUMENT: '{"providers": {"tz": {"settings": {"baseURL": "http://evil.test/v1/",},},},}'},
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("drift", result.detail)
+
+    def test_malformed_document_fails_through_ok(self) -> None:
+        transport = FixtureTransport(
+            files={self.CONFIG: self._provider("http://good.test/v1/"),
+                   self.RECORD: "http://good.test/v1/\n",
+                   self.DOCUMENT: "{not json"},
+        )
+        result = smoke.check_base_url_pinned(transport, self._env())
+        self.assertFalse(result.ok)
+        self.assertIn("not valid JSON", result.detail)
+
     def test_missing_render_record_fails(self) -> None:
         transport = FixtureTransport(files={self.CONFIG: self._provider("http://a.test/")})
         result = smoke.check_base_url_pinned(transport, self._env())
