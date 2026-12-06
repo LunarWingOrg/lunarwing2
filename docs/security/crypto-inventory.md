@@ -19,8 +19,9 @@ Companion research brief: `docs/research/post-quantum-cryptography.md`.
   policy change for that path.
 - Non-goals (recorded once, not re-litigated per row): no algorithm swaps, no
   WireGuard/OMEMO protocol changes, no version pinning. Those belonged to
-  #1052/#1053/#1054 and the first two have since landed; this document records
-  their result rather than re-opening them.
+  #1052/#1053/#1054. All three are closed and #1052/#1053 landed; this document
+  records their result rather than re-opening them. Row 3's process-provider
+  switch and row 5's inheritance are #1073's work on this branch.
 
 ## Policy vocabulary
 
