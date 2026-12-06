@@ -184,16 +184,25 @@ def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str
     where a document belongs): they are reported without being opened, because
     opening a FIFO blocks with no timeout (WI#1047). A reader that cannot
     answer ``exists`` (WI#1071) only ever produces ``regular`` entries.
+
+    A path is reached twice when a directory is both an ancestor and a listed
+    workspace child (``.opencode`` is the config's own home), so both lists
+    dedupe on first sight.
     """
     found: list[str] = []
     not_regular: list[str] = []
+    seen: set[str] = set()
     for directory in _search_dirs(reader, env):
         for relative in PROJECT_DOCUMENTS:
             candidate = f"{directory}/{relative}"
+            if candidate in seen:
+                continue
             if reader.is_file(candidate):
                 found.append(candidate)
+                seen.add(candidate)
             elif reader.exists(candidate):
                 not_regular.append(candidate)
+                seen.add(candidate)
     return found, not_regular
 
 
