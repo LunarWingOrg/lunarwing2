@@ -1,3 +1,4 @@
+#![cfg(all(feature = "postgres", feature = "integration"))]
 //! In-memory proof that the PostgreSQL TLS policy steers the wire offer.
 //!
 //! PostgreSQL 17's `ssl_ecdh_curve` predates TLS 1.3 group lists, so a real
@@ -13,8 +14,6 @@
 //!
 //! `tests/db_tls_kex_policy.rs` (integration feature) additionally drives real
 //! `initdb` clusters where the platform PostgreSQL can be steered.
-
-#![cfg(feature = "postgres")]
 
 use std::sync::Arc;
 

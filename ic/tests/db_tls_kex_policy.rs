@@ -1,3 +1,4 @@
+#![cfg(all(feature = "postgres", feature = "integration"))]
 //! Live proof of the PostgreSQL TLS KEX policy (WI#1053).
 //!
 //! Spawns a real, throwaway `initdb` cluster on loopback with a self-signed
@@ -17,8 +18,6 @@
 //! `initdb`/`postgres`/`psql` and `openssl` are required; the test skips (not
 //! fails) when they are absent so CI without a PostgreSQL install stays green.
 //! The `initdb` binary is taken from `LUNARWING_TEST_PG_BIN` when set.
-
-#![cfg(all(feature = "postgres", feature = "integration"))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

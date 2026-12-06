@@ -66,7 +66,6 @@ x509-cert = { version = "0.2", default-features = false, features = ["std"], opt
 # already lead with the hybrid group) but is kept to document intent.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-native-certs = { version = "0.8", optional = true }
-rustls-pemfile = "2"
 
 # Database - libSQL/Turso (optional embedded database)
 # Only the local/embedded surface is enabled here. The remote-replica (Turso
@@ -254,6 +253,8 @@ serde_json = "1"
 # binary, so production code has no removal path to call.
 lunarwing_safety = { path = "crates/lunarwing_safety", features = ["test-support"] }
 tokio-test = "0.4"
+# Test/example-only PEM parsing (ic/tests/db_tls_kex_*.rs, ic/examples/pg_tls_probe.rs).
+rustls-pemfile = "2"
 tracing-test = "0.2"
 tokio-tungstenite = "0.26"
 pretty_assertions = "1"
@@ -352,7 +353,7 @@ required-features = ["postgres", "integration"]
 
 [[test]]
 name = "db_tls_kex_handshake"
-required-features = ["postgres"]
+required-features = ["postgres", "integration"]
 
 [[test]]
 name = "html_to_markdown"
