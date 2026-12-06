@@ -714,7 +714,11 @@ Three parts, all naive-use guards of the same class:
   `ThreadingHTTPServer` so a slow `/config` cannot wedge `/health` and
   `/ready`. A non-regular or non-UTF-8 file is a hard 409 saying so, never a
   pass: `None` means "absent", and scoring it as absent would turn a corrupt
-  file green.
+  file green. WI#1071 applies the same rule to a discovered project document:
+  `LocalReader.exists` (a bare `stat`, never an open) sees a path the reader's
+  uid cannot open, so a 0600 workspace `opencode.json` is reported rather than
+  scored as no override. The smoke's transport answers `exists` with `test -e`
+  for the same reason.
 - **Detection at runtime.** The entrypoint records the rendered
   `OPENCODE2_BASE_URL` to `$WORKSPACE_ROOT/.opencode/expected-base-url`; the
   health server's `GET /config` (`scripts/config_integrity.py`) re-reads the
@@ -730,15 +734,20 @@ Three parts, all naive-use guards of the same class:
   a non-object `providers` value and a `model` selection naming a provider
   that does not exist are all 409. Discovery walks up from the session
   directory and includes workspace subdirectories, matching upstream's
-  session-rooted walk (`OPENCODE_SESSION_DIR` when set). What it still does
-  **not** cover (WI#1046): an agent that rewrites the record in lockstep; a
-  `baseURL` set only on an individual *model*'s `settings`, which upstream
-  lets carry its own route and endpoint; a non-literal endpoint — URL
+  session-rooted walk (`OPENCODE_SESSION_DIR` when set). A discovered
+  *document* that exists but cannot be scored is a 409 too (WI#1071): the
+  health server runs as the bridge uid while the workspace is owned by the
+  task uid, so a 0660 default is one `chmod 600` away from being unopenable to
+  the detector while upstream still reads it and the lane's traffic follows
+  it. A planted FIFO/directory is `stat`ed but never opened, and a document
+  with one bad byte is reported; only an *absent* document stays green. What
+  it still does **not** cover (WI#1046): an agent that rewrites the record in
+  lockstep; a `baseURL` set only on an individual *model*'s `settings`, which
+  upstream lets carry its own route and endpoint; a non-literal endpoint — URL
   variables such as `${HOST}` are compared unexpanded, and a provider package
   that builds its own URL from other settings has no value here to compare;
-  `opencode.json` documents above the workspace; a broken *overlay* document,
-  which is skipped so the base config's answer stands; and a provider whose
-  document the walk cannot see because listing its directory is denied.
+  `opencode.json` documents above the workspace; and a provider whose document
+  the walk cannot see because listing its directory is denied.
 
   An explicit `"baseURL": null` in an entry *clears* the endpoint rather than
   inheriting the parent's (WI#1072). Upstream's `mergeOverlay` writes the null
