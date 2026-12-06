@@ -208,6 +208,14 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained (informational, no vulnerability, patched = [] so no bump or floor clears it); direct dependency of ic, lunarwing_engine and lunarwing_skills, compiled into every feature set; no migration off chrono is planned (maintainer decision 2026-11-17, WI#749), clearing would require moving to jiff or time; accepted 2026-11-17 against advisory-db 233155b4; (re-verified 2026-11-27); clearing owner docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4 unmaintained (informational, no vulnerability, patched = []); direct dependency of ic and lunarwing_engine, compiled into every feature set; no migration planned, as for RUSTSEC-2026-0543 (WI#749); accepted 2026-11-17 against advisory-db 233155b4; (re-verified 2026-11-27); clearing owner docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md" },
 
+    # WI#1053 (2026-12-06): rustls-pemfile is a dev-dependency of ic added by
+    # !3053 for the PostgreSQL TLS KEX tests. cargo-deny audits dev-dependencies
+    # too, so its unmaintained notice reds cargo-deny and satellite-advisory-sweep
+    # on every pipeline that carries it, while the target's own pipeline stays
+    # green. Accepted on the operator's decision; the clearing path is to drop the
+    # crate for the PemObject API in rustls-pki-types, which is already vendored.
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 unmaintained (informational, no vulnerability, patched = [] so no bump clears it); dev-dependency of ic used only by ic/tests/db_tls_kex_policy.rs, ic/tests/db_tls_kex_handshake.rs and ic/examples/pg_tls_probe.rs to parse the throwaway test CA and leaf PEM fixtures, never linked into the daemon binary; accepted 2026-12-06 on the operator's decision for WI#1053 (!3053) against advisory-db 7720381b; clearing would mean dropping the crate for the PemObject API in rustls-pki-types; clearing owner docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md" },
+
     # WI#787 (2026-11-19): the two Wasmtime acceptances that stood here,
     # added earlier the same day on the maintainer's order (WI#781), were
     # removed after their clearing condition was met. RustSec corrected both

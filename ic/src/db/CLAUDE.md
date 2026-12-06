@@ -35,6 +35,20 @@ are optional overrides.
   `routines`, `sandbox`, `settings`, `tool_failures`, `users`, `workspace`.
 - Migrations: `ic/src/db/libsql_migrations.rs`.
 
+## PostgreSQL TLS (WI#1053)
+
+- `ic/src/db/tls.rs` is the only TLS connector. It builds rustls with the
+  **aws-lc-rs** provider (not ring) so the client can offer hybrid
+  `X25519MLKEM768`; it reimplements `tokio-postgres-rustls`'s small
+  `MakeTlsConnect`/`TlsStream` surface to observe the negotiated group.
+- `LUNARWING_DB_TLS_KEX_POLICY` (`ic/src/db/tls_kex.rs`; `hybrid-first`
+  default, `hybrid-required`, `classical-only`) pins the provider's
+  `kx_groups`. `hybrid-required` fails the handshake against a classical-only
+  server instead of downgrading. Algorithm names only are logged.
+- The process-wide rustls default in `main.rs` stays ring (tokio-xmpp needs a
+  provider installed globally); this connector always passes its provider
+  explicitly, never touching the process default.
+
 ## libSQL remote replicas / Turso sync (WI#331, v2.1.6.0)
 
 - The `libsql` dependency is compiled with `features = ["core"]` only.

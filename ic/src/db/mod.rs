@@ -15,6 +15,9 @@ pub mod postgres;
 #[cfg(feature = "postgres")]
 pub mod tls;
 
+#[cfg(feature = "postgres")]
+pub mod tls_kex;
+
 #[cfg(feature = "libsql")]
 pub mod libsql;
 
