@@ -169,19 +169,20 @@ pub(crate) async fn gateway_channel_errors(
     let Some(endpoint) = local_gateway_status_url(&gateway.host, gateway.port) else {
         return GatewayChannelState::Unavailable;
     };
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::net::tls_kex::observed_client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
         return GatewayChannelState::Unavailable;
     };
-    let response = match client
-        .get(endpoint)
-        .bearer_auth(token.trim())
-        .timeout(std::time::Duration::from_secs(3))
-        .send()
-        .await
+    let response = match crate::net::tls_kex::send_observed(
+        client
+            .get(endpoint)
+            .bearer_auth(token.trim())
+            .timeout(std::time::Duration::from_secs(3)),
+    )
+    .await
     {
         Ok(response) if response.status().is_success() => response,
         _ => return GatewayChannelState::Unavailable,

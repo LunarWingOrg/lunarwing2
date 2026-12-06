@@ -400,7 +400,7 @@ pub async fn validate_oauth_token(
     token: &str,
     validation: &crate::tools::wasm::ValidationEndpointSchema,
 ) -> Result<(), OAuthCallbackError> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls_kex::observed_client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| OAuthCallbackError::Io(format!("Failed to build HTTP client: {}", e)))?;
@@ -417,8 +417,7 @@ pub async fn validate_oauth_token(
         request = request.header(key, value);
     }
 
-    let response = request
-        .send()
+    let response = crate::net::tls_kex::send_observed(request)
         .await
         .map_err(|e| OAuthCallbackError::Io(format!("Validation request failed: {}", e)))?;
 
@@ -782,7 +781,7 @@ pub async fn exchange_via_proxy(
     }
     let exchange_url = format!("{}/oauth/exchange", request.proxy_url.trim_end_matches('/'));
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls_kex::observed_client_builder()
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -804,15 +803,14 @@ pub async fn exchange_via_proxy(
         params.push((key.as_str(), value.clone()));
     }
 
-    let response = client
-        .post(&exchange_url)
-        .bearer_auth(request.gateway_token)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| {
-            OAuthCallbackError::Io(format!("Token exchange proxy request failed: {}", e))
-        })?;
+    let response = crate::net::tls_kex::send_observed(
+        client
+            .post(&exchange_url)
+            .bearer_auth(request.gateway_token)
+            .form(&params),
+    )
+    .await
+    .map_err(|e| OAuthCallbackError::Io(format!("Token exchange proxy request failed: {}", e)))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -845,7 +843,7 @@ pub async fn refresh_token_via_proxy(
     }
 
     let refresh_url = format!("{}/oauth/refresh", request.proxy_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls_kex::observed_client_builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -863,15 +861,14 @@ pub async fn refresh_token_via_proxy(
         params.push(("provider", provider.to_string()));
     }
 
-    let response = client
-        .post(&refresh_url)
-        .bearer_auth(request.gateway_token)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| {
-            OAuthCallbackError::Io(format!("Token refresh proxy request failed: {}", e))
-        })?;
+    let response = crate::net::tls_kex::send_observed(
+        client
+            .post(&refresh_url)
+            .bearer_auth(request.gateway_token)
+            .form(&params),
+    )
+    .await
+    .map_err(|e| OAuthCallbackError::Io(format!("Token refresh proxy request failed: {}", e)))?;
 
     if !response.status().is_success() {
         let status = response.status();
