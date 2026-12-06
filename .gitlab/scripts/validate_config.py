@@ -869,6 +869,7 @@ def validate_test_shapes(merged: dict, errors: list[str]) -> None:
         # is part of the shape: without it ssh_kex_policy self-skips.
         "rust-test-kex-policy": (
             "--test tls_kex_policy",
+            "--test tls_kex_reqwest",
             "--test ssh_kex_policy",
             "install-ssh-kex-test-server.sh",
         ),
