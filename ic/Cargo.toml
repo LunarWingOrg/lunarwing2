@@ -303,6 +303,14 @@ integration = []
 html-to-markdown = ["dep:html-to-markdown-rs", "dep:readabilityrs"]
 import = ["dep:json5", "libsql"]
 
+[[example]]
+# Manual PostgreSQL TLS KEX probe (WI#1053). It links `db::tls` and the
+# deadpool pool, so it must not be built in a postgres-less feature set:
+# `cargo test` compiles examples in every configuration, which is how the
+# libsql-only lane failed with E0432/E0433 on `lunarwing::db::tls`.
+name = "pg_tls_probe"
+required-features = ["postgres"]
+
 [[test]]
 name = "e2e_thread_scheduling"
 required-features = ["libsql", "integration"]
