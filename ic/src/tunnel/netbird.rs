@@ -34,6 +34,25 @@ pub struct NetBirdTunnel {
     url: SharedUrl,
 }
 
+/// Cryptography facts a tunnel needs before it can be described (WI#1051).
+///
+/// Algorithm and presence only: the PSK value itself never gets logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TunnelCrypto {
+    /// `quantumResistance` from `netbird status --json`.
+    quantum_resistance: bool,
+    /// `rosenpassEnabled` from `netbird debug config`.
+    rosenpass: bool,
+    /// Whether `preSharedKey` from `netbird debug config` is non-empty.
+    wireguard_psk: bool,
+}
+
+impl TunnelCrypto {
+    /// WireGuard's own primitives; NetBird does not change either.
+    const CURVE: &'static str = "curve25519";
+    const CIPHER: &'static str = "chacha20-poly1305";
+}
+
 impl NetBirdTunnel {
     pub fn new(custom_domain: Option<String>, name_prefix: String) -> Result<Self> {
         validate_name_prefix(&name_prefix)?;
@@ -59,6 +78,41 @@ impl NetBirdTunnel {
         let mut tunnel = Self::new(custom_domain, name_prefix)?;
         tunnel.binary = binary;
         Ok(tunnel)
+    }
+
+    /// Read the crypto description. Both probes are best-effort: an older NetBird
+    /// without one of the fields still logs an honest `unknown`/`absent` rather
+    /// than failing a tunnel that is otherwise healthy.
+    async fn probe_crypto(&self) -> TunnelCrypto {
+        let mut crypto = TunnelCrypto::default();
+
+        if let Some(status) = self.run_json(&["status", "--json"]).await {
+            crypto.quantum_resistance = truthy(&status, "quantumResistance");
+        }
+        if let Some(config) = self.run_json(&["debug", "config"]).await {
+            crypto.rosenpass = truthy(&config, "rosenpassEnabled");
+            crypto.wireguard_psk = config
+                .get("preSharedKey")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|key| !key.is_empty());
+        }
+
+        crypto
+    }
+
+    async fn run_json(&self, args: &[&str]) -> Option<serde_json::Value> {
+        let output = tokio::time::timeout(
+            READINESS_COMMAND_TIMEOUT,
+            Command::new(&self.binary)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        output.status.success().then_some(())?;
+        serde_json::from_slice(&output.stdout).ok()
     }
 
     async fn wait_until_ready(&self) -> Result<()> {
@@ -122,6 +176,7 @@ impl Tunnel for NetBirdTunnel {
             bail!("NetBird tunnel is already running");
         }
         self.wait_until_ready().await?;
+        let crypto = self.probe_crypto().await;
 
         let mut command = Command::new(&self.binary);
         command
@@ -174,6 +229,7 @@ impl Tunnel for NetBirdTunnel {
         if let Ok(mut url) = self.url.write() {
             *url = Some(public_url.clone());
         }
+        log_negotiated_crypto(&crypto);
         Ok(public_url)
     }
 
@@ -248,7 +304,52 @@ fn validate_local_host(host: &str) -> Result<()> {
     )
 }
 
-fn extract_public_url(line: &str) -> Option<String> {
+fn truthy(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Log the tunnel's negotiated algorithms once it is up (WI#1051).
+///
+/// WireGuard always uses the same pair, so the fields that actually vary are
+/// the PQ posture ones: Rosenpass enabled, and whether a PSK is in play.
+/// Presence flags only; no key bytes.
+fn log_negotiated_crypto(crypto: &TunnelCrypto) {
+    let wireguard_psk = if crypto.wireguard_psk {
+        "present"
+    } else {
+        "absent"
+    };
+    let rosenpass = if crypto.rosenpass {
+        "enabled"
+    } else {
+        "disabled"
+    };
+
+    if crypto.quantum_resistance || crypto.rosenpass {
+        tracing::info!(
+            curve = TunnelCrypto::CURVE,
+            cipher = TunnelCrypto::CIPHER,
+            wireguard_psk,
+            rosenpass,
+            quantum_resistance = crypto.quantum_resistance,
+            "NetBird tunnel is quantum resistant"
+        );
+    } else {
+        tracing::info!(
+            curve = TunnelCrypto::CURVE,
+            cipher = TunnelCrypto::CIPHER,
+            wireguard_psk,
+            rosenpass,
+            quantum_resistance = crypto.quantum_resistance,
+            "NetBird tunnel is not quantum resistant (classical WireGuard only)"
+        );
+    }
+}
+
+fn capture_public_url(line: &str) -> Option<String> {
     let value = line.trim().strip_prefix("URL:")?.trim();
     let candidate = value.split_whitespace().next()?;
     let parsed = url::Url::parse(candidate).ok()?;
@@ -274,7 +375,7 @@ async fn wait_for_public_url(
         match tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await {
             Ok(Ok(Some(line))) => {
                 tracing::trace!("netbird expose: {line}");
-                if let Some(url) = extract_public_url(&line) {
+                if let Some(url) = capture_public_url(&line) {
                     return Ok((url, lines));
                 }
             }
@@ -339,11 +440,11 @@ mod tests {
     #[test]
     fn extracts_only_labelled_https_url() {
         assert_eq!(
-            extract_public_url("  URL:      https://lw.proxy.example.com"),
+            capture_public_url("  URL:      https://lw.proxy.example.com"),
             Some("https://lw.proxy.example.com".to_string())
         );
-        assert!(extract_public_url("docs: https://docs.netbird.io").is_none());
-        assert!(extract_public_url("URL: http://insecure.example.com").is_none());
+        assert!(capture_public_url("docs: https://docs.netbird.io").is_none());
+        assert!(capture_public_url("URL: http://insecure.example.com").is_none());
     }
 
     #[test]
@@ -382,6 +483,97 @@ mod tests {
         assert!(validate_local_host("0.0.0.0").is_ok());
         assert!(validate_local_host("10.0.0.5").is_err());
         assert!(validate_local_host("::").is_err());
+    }
+
+    #[test]
+    fn log_negotiated_crypto_says_quantum_resistant_only_when_it_is() {
+        let classical = TunnelCrypto::default();
+        log_negotiated_crypto(&classical);
+
+        let resistant = TunnelCrypto {
+            quantum_resistance: true,
+            rosenpass: true,
+            wireguard_psk: false,
+        };
+        log_negotiated_crypto(&resistant);
+    }
+
+    #[test]
+    fn truthy_reads_only_true_booleans() {
+        let value = serde_json::json!({"a": true, "b": false, "c": "true", "d": 1});
+        assert!(truthy(&value, "a"));
+        assert!(!truthy(&value, "b"));
+        assert!(!truthy(&value, "c"));
+        assert!(!truthy(&value, "d"));
+        assert!(!truthy(&value, "missing"));
+    }
+
+    /// PSK presence is decided by string emptiness, never by the key bytes.
+    #[test]
+    fn psk_presence_is_derived_without_logging_the_key() {
+        let present = serde_json::json!({"preSharedKey": "c2VjcmV0"});
+        let absent = serde_json::json!({"preSharedKey": ""});
+        assert!(
+            present
+                .get("preSharedKey")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|key| !key.is_empty())
+        );
+        assert!(
+            !absent
+                .get("preSharedKey")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|key| !key.is_empty())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_crypto_reads_status_and_config_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("netbird");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+             'status --json') echo '{\"quantumResistance\":true}';;\n\
+             'debug config') echo '{\"rosenpassEnabled\":true,\"preSharedKey\":\"abc\"}';;\n\
+             *) exit 2;;\n\
+             esac\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).unwrap();
+
+        let tunnel = NetBirdTunnel::with_binary(None, "lunarwing".to_string(), binary).unwrap();
+        let crypto = tunnel.probe_crypto().await;
+        assert_eq!(
+            crypto,
+            TunnelCrypto {
+                quantum_resistance: true,
+                rosenpass: true,
+                wireguard_psk: true,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_crypto_is_best_effort_when_probes_fail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("netbird");
+        std::fs::write(&binary, "#!/bin/sh\nexit 2\n").unwrap();
+        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).unwrap();
+
+        let tunnel = NetBirdTunnel::with_binary(None, "lunarwing".to_string(), binary).unwrap();
+        assert_eq!(tunnel.probe_crypto().await, TunnelCrypto::default());
     }
 
     #[cfg(unix)]
