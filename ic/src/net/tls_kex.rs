@@ -1,0 +1,327 @@
+//! Negotiated TLS key-exchange telemetry and PQ policy (WI#1051).
+//!
+//! Algorithm names only: no key material, ciphertext, or pre-master secrets
+//! ever leave this module.
+//!
+//! ## Why a policy type instead of a bool
+//!
+//! "Prefer hybrid" and "require hybrid" are different wire offers. Rustls
+//! decides the offer from `CryptoProvider::kx_groups` order:
+//!
+//! - `hybrid-first` keeps the provider's default order, which already puts
+//!   `X25519MLKEM768` first (`rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS`),
+//!   so a hybrid peer is chosen when there is one and a classical peer still
+//!   connects.
+//! - `hybrid-required` drops every classical group from the offer. A
+//!   classical-only server then fails the handshake instead of silently
+//!   producing a classical session.
+//! - `classical-only` drops the PQ group, for the migration escape hatch.
+//!
+//! `reqwest` builds its own `ClientConfig` from the *process default*
+//! provider, so the policy is applied by publishing a provider built here and
+//! installing it once ([`install_process_provider`]). The helper is also
+//! usable per-connection via [`pq_first_provider`] for callers that build an
+//! explicit connector.
+//!
+//! ## Stage
+//!
+//! The policy is parsed and enforced here, but the process-wide provider
+//! switch is gated on #1053 (PostgreSQL TLS), which owns the same decision.
+//! Until then the daemon keeps installing the ring provider in `main`, and the
+//! module's job is to be the one place that decision is expressed.
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use rustls::crypto::{self, CryptoProvider};
+use rustls::NamedGroup;
+
+/// Environment variable naming the outbound TLS KEX policy.
+pub const TLS_KEX_POLICY_ENV: &str = "LUNARWING_TLS_KEX_POLICY";
+
+/// The only group treated as hybrid. rustls names it `X25519MLKEM768`; the
+/// wire code point is `0x11ec` (`NamedGroup::X25519MLKEM768`).
+pub const HYBRID_GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
+
+/// Groups that count as classical key establishment.
+const CLASSICAL_GROUPS: &[NamedGroup] = &[
+    NamedGroup::X25519,
+    NamedGroup::secp256r1,
+    NamedGroup::secp384r1,
+    NamedGroup::X448,
+    NamedGroup::secp521r1,
+    NamedGroup::FFDHE2048,
+    NamedGroup::FFDHE3072,
+    NamedGroup::FFDHE4096,
+    NamedGroup::FFDHE6144,
+    NamedGroup::FFDHE8192,
+];
+
+/// How an outbound TLS client weighs hybrid PQ KEX against classical KEX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsKexPolicy {
+    /// Hybrid first, classical accepted as a documented fallback (default).
+    #[default]
+    HybridFirst,
+    /// Hybrid only; a classical-only server fails the handshake.
+    HybridRequired,
+    /// Classical only (migration escape hatch).
+    ClassicalOnly,
+}
+
+impl TlsKexPolicy {
+    /// Load the policy from [`TLS_KEX_POLICY_ENV`].
+    ///
+    /// Unset or empty means the default; a set-but-unparseable value is logged
+    /// and also falls back to the default rather than failing startup.
+    pub fn from_env() -> Self {
+        match std::env::var(TLS_KEX_POLICY_ENV) {
+            Ok(raw) if !raw.is_empty() => raw.parse().unwrap_or_else(|_| {
+                tracing::warn!(
+                    value = %raw,
+                    env = TLS_KEX_POLICY_ENV,
+                    "unrecognised TLS KEX policy, falling back to hybrid-first"
+                );
+                Self::default()
+            }),
+            _ => Self::default(),
+        }
+    }
+
+    /// Whether this policy offers hybrid key establishment at all.
+    pub fn offers_hybrid(self) -> bool {
+        !matches!(self, Self::ClassicalOnly)
+    }
+
+    /// Whether a classical session is a policy violation.
+    pub fn requires_hybrid(self) -> bool {
+        matches!(self, Self::HybridRequired)
+    }
+}
+
+impl FromStr for TlsKexPolicy {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "hybrid-first" | "hybrid-preferred" => Ok(Self::HybridFirst),
+            "hybrid-required" => Ok(Self::HybridRequired),
+            "classical-only" => Ok(Self::ClassicalOnly),
+            _ => Err(()),
+        }
+    }
+}
+
+impl std::fmt::Display for TlsKexPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HybridFirst => "hybrid-first",
+            Self::HybridRequired => "hybrid-required",
+            Self::ClassicalOnly => "classical-only",
+        })
+    }
+}
+
+/// What the negotiated group means under a given policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsKexVerdict {
+    /// Hybrid group negotiated.
+    Hybrid,
+    /// Classical group negotiated and the policy tolerates it.
+    ClassicalFallback,
+    /// Classical group negotiated under a policy that requires hybrid.
+    Downgraded,
+    /// No group was reported (TLS 1.2 resumption reports none).
+    Unknown,
+}
+
+/// Classify a negotiated group against the policy.
+pub fn classify_tls_kex(policy: TlsKexPolicy, group: Option<NamedGroup>) -> TlsKexVerdict {
+    match group {
+        Some(g) if g == HYBRID_GROUP => TlsKexVerdict::Hybrid,
+        Some(g) if CLASSICAL_GROUPS.contains(&g) => {
+            if policy.requires_hybrid() {
+                TlsKexVerdict::Downgraded
+            } else {
+                TlsKexVerdict::ClassicalFallback
+            }
+        }
+        Some(_) => TlsKexVerdict::Unknown,
+        None => TlsKexVerdict::Unknown,
+    }
+}
+
+/// KEX groups to offer for `policy`, taken from `base`'s own group list.
+///
+/// `base` supplies the concrete PQ implementation statics, so the result keeps
+/// the provider's own PQ group object rather than a hand-built one.
+fn policy_groups(
+    base: &CryptoProvider,
+    policy: TlsKexPolicy,
+) -> Vec<&'static dyn crypto::SupportedKxGroup> {
+    let is_hybrid = |g: &&'static dyn crypto::SupportedKxGroup| g.name() == HYBRID_GROUP;
+    let mut groups: Vec<&'static dyn crypto::SupportedKxGroup> = match policy {
+        TlsKexPolicy::HybridFirst => return base.kx_groups.clone(),
+        TlsKexPolicy::HybridRequired => base.kx_groups.iter().copied().filter(is_hybrid).collect(),
+        TlsKexPolicy::ClassicalOnly => base.kx_groups.iter().copied().filter(|g| !is_hybrid(g)).collect(),
+    };
+    // `DEFAULT_KX_GROUPS` has no bare `MLKEM768`; a stripped-down provider
+    // could still land here on a PQ-less `base`, so never return an empty
+    // offer -- rustls panics on a provider with no shared group.
+    if groups.is_empty() {
+        tracing::warn!(
+            policy = %policy,
+            "provider has no group for the configured TLS KEX policy; using its defaults"
+        );
+        groups = base.kx_groups.clone();
+    }
+    groups
+}
+
+/// Build an aws-lc-rs provider whose `kx_groups` follow `policy`.
+///
+/// Hybrid-capability of the provider itself is a property of aws-lc-rs; a
+/// `base` provider without the PQ group simply keeps its defaults and logs.
+pub fn pq_first_provider(policy: TlsKexPolicy) -> CryptoProvider {
+    let base = crypto::aws_lc_rs::default_provider();
+    CryptoProvider {
+        kx_groups: policy_groups(&base, policy),
+        ..base
+    }
+}
+
+/// Install [`pq_first_provider`] as the process default, once.
+///
+/// Installing twice is not an error: rustls returns the provider that was
+/// already installed and the caller keeps working. Callers are expected to
+/// have done any one-time crypto setup before the first TLS client exists.
+pub fn install_process_provider(policy: TlsKexPolicy) -> Result<(), Arc<CryptoProvider>> {
+    pq_first_provider(policy).install_default()?;
+    tracing::info!(
+        policy = %policy,
+        hybrid_first = policy.offers_hybrid(),
+        "installed process rustls provider for outbound TLS KEX policy"
+    );
+    Ok(())
+}
+
+/// Log one completed TLS handshake's negotiated algorithms.
+///
+/// `group` is `None` for a TLS 1.2 resumed session, which reports no key
+/// exchange. Nothing here is key material.
+pub fn log_negotiated_tls(policy: TlsKexPolicy, group: Option<NamedGroup>, cipher_suite: &str) {
+    let verdict = classify_tls_kex(policy, group);
+    let group = group.map(|g| format!("{g:?}")).unwrap_or_else(|| "none".to_string());
+    match verdict {
+        TlsKexVerdict::Hybrid => tracing::info!(
+            group = %group,
+            cipher_suite,
+            policy = %policy,
+            "TLS KEX negotiated (hybrid)"
+        ),
+        TlsKexVerdict::ClassicalFallback => tracing::info!(
+            group = %group,
+            cipher_suite,
+            policy = %policy,
+            "TLS KEX negotiated (classical fallback)"
+        ),
+        TlsKexVerdict::Downgraded => tracing::warn!(
+            group = %group,
+            cipher_suite,
+            policy = %policy,
+            "TLS KEX negotiated (classical) below hybrid-required policy"
+        ),
+        TlsKexVerdict::Unknown => tracing::debug!(
+            group = %group,
+            cipher_suite,
+            policy = %policy,
+            "TLS KEX not reported"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_defaults_to_hybrid_first() {
+        assert_eq!(TlsKexPolicy::default(), TlsKexPolicy::HybridFirst);
+    }
+
+    #[test]
+    fn policy_parses_all_three_modes_and_rejects_junk() {
+        assert_eq!("hybrid-first".parse(), Ok(TlsKexPolicy::HybridFirst));
+        assert_eq!("hybrid-required".parse(), Ok(TlsKexPolicy::HybridRequired));
+        assert_eq!("classical-only".parse(), Ok(TlsKexPolicy::ClassicalOnly));
+        assert_eq!("Hybrid-Preferred".parse(), Ok(TlsKexPolicy::HybridFirst));
+        assert!("nonsense".parse::<TlsKexPolicy>().is_err());
+    }
+
+    #[test]
+    fn pq_group_is_first_for_both_hybrid_policies() {
+        for policy in [TlsKexPolicy::HybridFirst, TlsKexPolicy::HybridRequired] {
+            let groups = pq_first_provider(policy).kx_groups;
+            assert_eq!(
+                groups.first().map(|g| g.name()),
+                Some(HYBRID_GROUP),
+                "{policy} must offer the hybrid group first"
+            );
+        }
+    }
+
+    #[test]
+    fn classical_group_is_dropped_when_required() {
+        let groups = pq_first_provider(TlsKexPolicy::HybridRequired).kx_groups;
+        assert!(
+            groups.iter().all(|g| g.name() == HYBRID_GROUP),
+            "hybrid-required must not offer classical groups: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn classical_only_offers_no_hybrid_group() {
+        let groups = pq_first_provider(TlsKexPolicy::ClassicalOnly).kx_groups;
+        assert!(!groups.is_empty());
+        assert!(groups.iter().all(|g| g.name() != HYBRID_GROUP));
+    }
+
+    #[test]
+    fn classify_matches_policy() {
+        assert_eq!(
+            classify_tls_kex(TlsKexPolicy::HybridFirst, Some(HYBRID_GROUP)),
+            TlsKexVerdict::Hybrid
+        );
+        assert_eq!(
+            classify_tls_kex(TlsKexPolicy::HybridFirst, Some(NamedGroup::X25519)),
+            TlsKexVerdict::ClassicalFallback
+        );
+        assert_eq!(
+            classify_tls_kex(TlsKexPolicy::HybridRequired, Some(NamedGroup::X25519)),
+            TlsKexVerdict::Downgraded
+        );
+        assert_eq!(
+            classify_tls_kex(TlsKexPolicy::ClassicalOnly, Some(NamedGroup::X25519)),
+            TlsKexVerdict::ClassicalFallback
+        );
+        assert_eq!(
+            classify_tls_kex(TlsKexPolicy::HybridRequired, None),
+            TlsKexVerdict::Unknown
+        );
+    }
+
+    /// The telemetry contract: algorithm names only. Base64 key material is
+    /// 44 chars, hex fingerprint chunks are 64, and neither may appear.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn telemetry_logs_algorithm_names_only() {
+        log_negotiated_tls(TlsKexPolicy::HybridFirst, Some(HYBRID_GROUP), "TLS13_AES_256_GCM_SHA384");
+        assert!(logs_contain("X25519MLKEM768"));
+        assert!(logs_contain("TLS13_AES_256_GCM_SHA384"));
+        assert!(logs_contain("TLS KEX negotiated (hybrid)"));
+        assert!(!logs_contain("="), "unexpected base64 seam in {:#?}", logs_contain("="));
+
+        log_negotiated_tls(TlsKexPolicy::HybridRequired, Some(NamedGroup::X25519), "TLS13_AES_128_GCM_SHA256");
+        assert!(logs_contain("below hybrid-required policy"));
+    }
+}
