@@ -25,7 +25,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lunarwing::config::SslMode;
-use lunarwing::db::tls::create_pool_with_policy;
+use lunarwing::db::tls::create_pool_with_policy_and_roots;
 use lunarwing::db::tls_kex::{
     DbTlsKexPolicy, TlsHandshakeObservation, clear_observations, observations,
 };
@@ -163,6 +163,16 @@ impl Cluster {
         }
     }
 
+    /// DER of the throwaway self-signed server cert, trusted explicitly so
+    /// the test needs no CA installation on the host.
+    fn trust_root(&self) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        let pem = std::fs::read(&self.cert).expect("read server cert");
+        let mut reader = std::io::BufReader::new(pem.as_slice());
+        rustls_pemfile::certs(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("parse server cert")
+    }
+
     fn connection_string(&self, sslmode: &str) -> String {
         format!(
             "host=localhost port={} user=postgres dbname=postgres sslmode={sslmode}",
@@ -218,9 +228,13 @@ async fn connect(
     let url = server.connection_string("require");
     let mut config = deadpool_postgres::Config::new();
     config.url = Some(url);
-    config.pool = Some(deadpool_postgres::PoolConfig::new(1));
-    let pool =
-        create_pool_with_policy(&config, SslMode::Require, policy).map_err(|e| e.to_string())?;
+    config.pool = Some(deadpool_postgres::PoolConfig {
+        max_size: 1,
+        ..Default::default()
+    });
+    let roots = server.trust_root();
+    let pool = create_pool_with_policy_and_roots(&config, SslMode::Require, policy, &roots)
+        .map_err(|e| e.to_string())?;
     let client = pool.get().await.map_err(|e| e.to_string())?;
     client
         .simple_query("SELECT 1")

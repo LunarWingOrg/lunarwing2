@@ -225,16 +225,14 @@ pub fn record_negotiated(policy: DbTlsKexPolicy, group: Option<rustls::NamedGrou
     }
 }
 
-/// Drop all recorded observations. Test-only; live code should not call this.
-#[cfg(any(test, feature = "integration"))]
+/// Drop all recorded observations.
 pub fn clear_observations() {
     if let Ok(mut observations) = observation_sink().lock() {
         observations.clear();
     }
 }
 
-/// Take the recorded observations. Test-only.
-#[cfg(any(test, feature = "integration"))]
+/// Take the recorded observations.
 pub fn observations() -> Vec<TlsHandshakeObservation> {
     observation_sink()
         .lock()

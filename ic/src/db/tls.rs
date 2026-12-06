@@ -30,9 +30,22 @@ pub enum CreatePoolError {
     TlsConfig(#[from] rustls::Error),
 }
 
-/// Build a rustls `ClientConfig` with the policy's provider and the platform's
-/// root certificate store.
-fn client_config(policy: DbTlsKexPolicy) -> Result<rustls::ClientConfig, rustls::Error> {
+/// Build a rustls `ClientConfig` with the policy's provider, the platform's
+/// root certificate store, and any additional trusted roots.
+///
+/// `extra_roots` is for self-contained live tests with a throwaway
+/// self-signed server certificate; production passes an empty slice.
+pub fn client_config_with_extra_roots_for_tests(
+    policy: DbTlsKexPolicy,
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    client_config_with_extra_roots(policy, extra_roots)
+}
+
+fn client_config_with_extra_roots(
+    policy: DbTlsKexPolicy,
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::ClientConfig, rustls::Error> {
     let mut root_store = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     for e in &native.errors {
@@ -42,6 +55,13 @@ fn client_config(policy: DbTlsKexPolicy) -> Result<rustls::ClientConfig, rustls:
         if let Err(e) = root_store.add(cert) {
             tracing::warn!("skipping invalid system root cert: {e}");
         }
+    }
+    for cert in extra_roots {
+        // Caller-provided test root; any error is a caller bug, not a server
+        // problem, so propagate rather than silently trusting nothing.
+        root_store
+            .add(cert.clone())
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
     }
     if root_store.is_empty() {
         tracing::error!("no system root certificates found -- TLS connections will fail");
@@ -277,7 +297,19 @@ pub fn create_pool(
     config: &deadpool_postgres::Config,
     ssl_mode: SslMode,
 ) -> Result<Pool, CreatePoolError> {
-    create_pool_with_policy(config, ssl_mode, DbTlsKexPolicy::from_env())
+    create_pool_with_policy_and_roots(config, ssl_mode, DbTlsKexPolicy::from_env(), &[])
+}
+
+/// [`create_pool_with_policy`] plus explicit trusted roots.
+///
+/// Live tests use this to trust their throwaway self-signed server.
+pub fn create_pool_with_policy_and_roots(
+    config: &deadpool_postgres::Config,
+    ssl_mode: SslMode,
+    policy: DbTlsKexPolicy,
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<Pool, CreatePoolError> {
+    create_pool_with_policy_impl(config, ssl_mode, policy, extra_roots)
 }
 
 /// [`create_pool`] with an explicit KEX policy instead of the environment.
@@ -286,12 +318,24 @@ pub fn create_pool_with_policy(
     ssl_mode: SslMode,
     policy: DbTlsKexPolicy,
 ) -> Result<Pool, CreatePoolError> {
+    create_pool_with_policy_impl(config, ssl_mode, policy, &[])
+}
+
+fn create_pool_with_policy_impl(
+    config: &deadpool_postgres::Config,
+    ssl_mode: SslMode,
+    policy: DbTlsKexPolicy,
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<Pool, CreatePoolError> {
     match ssl_mode {
         SslMode::Disable => config
             .create_pool(Some(Runtime::Tokio1), NoTls)
             .map_err(CreatePoolError::from),
         SslMode::Prefer | SslMode::Require => {
-            let tls = MakeObservedRustlsConnect::new(client_config(policy)?, policy);
+            let tls = MakeObservedRustlsConnect::new(
+                client_config_with_extra_roots(policy, extra_roots)?,
+                policy,
+            );
             config
                 .create_pool(Some(Runtime::Tokio1), tls)
                 .map_err(CreatePoolError::from)
@@ -335,7 +379,7 @@ mod tests {
             DbTlsKexPolicy::HybridRequired,
             DbTlsKexPolicy::ClassicalOnly,
         ] {
-            let config = client_config(policy).expect("client config builds");
+            let config = client_config_with_extra_roots(policy, &[]).expect("client config builds");
             let provider = config.crypto_provider();
             let groups = policy_groups(policy);
             assert_eq!(provider.kx_groups.len(), groups.len());
