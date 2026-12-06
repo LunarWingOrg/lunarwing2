@@ -98,7 +98,7 @@ intentionally omitted because they drift as adjacent code changes.
 | `bridge/ssh_api.rs` | **HTTP REST management surface (axum).** Process-local host CRUD, persistent encrypted-key upload/delete/status, and agent status/keys. |
 | `bridge/ssh_client.rs` | **In-process russh client.** `connect_and_exec` used by the built-in and WASM `ssh` tools. Wires `HostKeyVerifier` via russh's `Handler::check_server_key`, pins the KEX order from `ssh_kex`, and records every negotiated KEX in `Handler::kex_done`. |
 | `config/ssh.rs` | **Startup config deserialization.** `SshConfig` / `SshHostEntry` map `[ssh]` / `[[ssh.hosts]]` TOML into typed config; `to_host_map()` flattens global defaults against per-host overrides. |
-| `bridge/ssh_kex.rs` | **KEX policy.** `SshKexPolicy` parsed from `LUNARWING_SSH_KEX_POLICY` (default `hybrid-first`), the explicit preference lists, the post-KEX verdict, and the OpenSSH `KexAlgorithms` rendering used by `ssh_git`. |
+| `bridge/ssh_kex.rs` | **KEX policy.** `SshKexPolicy` parsed from `LUNARWING_SSH_KEX_POLICY` (default `hybrid-first`), the explicit preference lists, the post-KEX verdict, and the OpenSSH `KexAlgorithms` rendering used by `ssh_git`. The rendering is gated on a cached `ssh -Q kex` probe ([`OpensshKexSupport`]) so a pre-9.9 client is never handed a name it cannot parse (WI#1070). |
 
 Module registration: `bridge/mod.rs` declares all seven submodules (no feature
 gate); public types are re-exported from `lib.rs`.
@@ -373,9 +373,16 @@ PascalCase (`"Strict"`) — clients must match the casing.
   is the migration escape hatch. Every completed key exchange, including
   rekeys, logs the negotiated KEX name (`hybrid` / `classical fallback` /
   downgrade warn) — algorithm names only, never key material. `ssh_git` passes
-  the same policy to its OpenSSH connection via `-o KexAlgorithms`. Proof lives
-  in `tests/ssh_kex_policy.rs`, which drives throwaway loopback `sshd`
-  instances.
+  the same policy to its OpenSSH connection via `-o KexAlgorithms`, but gated
+  on the local client (WI#1070): OpenSSH validates a client-side KEX list
+  against its own table at config-parse time, before any connection, and
+  `mlkem768x25519-sha256` only exists from 9.9. The client is probed once
+  (`ssh -Q kex`) and cached; an older client gets the NTRU Prime hybrid
+  (`sntrup761x25519-sha512@openssh.com`, present since 8.5) and then the
+  explicit classical list, while `hybrid-required` fails closed with an error
+  naming the client version. Proof lives in `tests/ssh_kex_policy.rs`, which
+  drives throwaway loopback `sshd` instances and runs `ssh -G` over the emitted
+  command string against the installed binary.
 
 ### Hardening notes / current sharp edges
 
