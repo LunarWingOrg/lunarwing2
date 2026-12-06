@@ -1039,6 +1039,14 @@ notice is stamped on the mission row as `pending_outcome_notification`
 (keyed by thread id) and the boot-time
 `deliver_pending_outcome_notifications` sweep emits it once the bridge
 consumer is wired, with the stamp removal as the acknowledgement (WI#339).
+The same stamp covers post-publication channel delivery failures (WI#1060):
+the bridge only writes mission history and the SSE `AppEvent::Response`
+after at least one notify channel accepts the broadcast; when every channel
+rejects it, the notice is handed back via
+`MissionManager::record_undelivered_outcome_notification` instead of being
+recorded as delivered. `Channel::broadcast`'s trait default is an explicit
+`MissingRoutingTarget` error, so a channel with no override never reports
+silent acceptance.
 A run that finished during the shutdown window has its real outcome
 recorded too. A run that does not settle within the grace cannot have its
 thread row written (its own final save lands during teardown), so the
