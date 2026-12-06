@@ -411,6 +411,11 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     An unreadable file (planted FIFO/dir, bad bytes — WI#1047) is also a hard
     failure carried in ``error``, never a pass: ``None`` means "absent", and
     scoring an unreadable file as absent would turn a corrupt config green.
+
+    WI#1071: that applies to the discovered project documents as well. A
+    document the walk finds but cannot read may carry a repointing provider
+    that never reaches ``effective``, so it fails like an unreadable config; a
+    document that is simply absent still does not fail.
     """
     reader = reader or LocalReader()
     config = config_path(env)
@@ -420,14 +425,16 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         parsed, error = None, str(exc)
     if parsed is None:
         if error is not None:
-            detail = f"config {config} is unreadable: {error}"
+            detail = f"config {config} is unreadable: {_document_error(config, error)}"
         else:
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
-    overlaid = _documents(reader, env)
-    state, model, unreadable_documents = _fold(reader, parsed, overlaid)
+    regular, not_regular = _documents(reader, env)
+    state, model = _fold(reader, parsed, regular, not_regular)
     effective = state.urls
     cleared = state.still_cleared()
+    unreadable_documents = state.unreadable
+    overlaid = state.applied
 
     expected = None
     record_error = None
@@ -445,17 +452,24 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         and not unresolved
         and unknown_model is None
         and record_error is None
+        and not unreadable_documents
     )
     if record_error is not None:
         detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
+        if mismatched or unresolved or unknown_model is not None:
+            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
+        if unreadable_documents:
+            detail += f"; project documents unreadable: {unreadable_documents}"
+    elif unreadable_documents:
+        # WI#1071: name the document and say "unreadable" on the failing line
+        # itself rather than as a suffix on a passing one.
+        detail = f"project documents unreadable: {unreadable_documents}"
         if mismatched or unresolved or unknown_model is not None:
             detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
     else:
         detail = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared)
     if overlaid:
         detail += f"; project documents: {overlaid}"
-    if unreadable_documents:
-        detail += f"; unreadable project documents: {unreadable_documents}"
     report: dict[str, object] = {
         "ok": ok,
         "config": config,
@@ -470,4 +484,6 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     }
     if record_error is not None:
         report["error"] = detail
+    elif unreadable_documents:
+        report["error"] = f"project documents unreadable: {unreadable_documents}"
     return report
