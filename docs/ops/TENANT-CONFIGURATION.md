@@ -583,6 +583,25 @@ Each new TLS connection logs the negotiated group name (algorithm only, never
 key material) so `hybrid-required` rollouts and classical fallbacks are
 visible in the daemon log.
 
+## Outbound HTTPS TLS Key Exchange (WI#1073)
+
+The daemon installs its rustls provider once at startup (aws-lc-rs, hybrid
+`X25519MLKEM768` offered first) and offers groups according to
+`LUNARWING_TLS_KEX_POLICY`. Set it in the tenant's `lunarwing.env`; tenant
+environment regeneration preserves it and a restart applies a change. The
+resolved policy is logged at startup, so a set value is never silently inert.
+
+| Value | Behavior |
+|-------|----------|
+| `hybrid-first` (default) | Offer hybrid first, accept a classical session as a documented fallback. |
+| `hybrid-required` | Offer hybrid only. A classical-only server fails the handshake. |
+| `classical-only` | Offer classical groups only (migration escape hatch). |
+
+The provider is process-wide, so this policy also governs the XMPP client TLS
+path. It does not apply to the PostgreSQL connector, which has its own
+variable above. Callers that log KEX (`ic/src/net/tls_kex.rs`) emit the
+negotiated group and cipher suite names only.
+
 ## Sandbox Tunnel Networking (WI#248/592)
 
 `SANDBOX_NETWORK=tunnel` gives the generic shell sandbox outbound access to a
