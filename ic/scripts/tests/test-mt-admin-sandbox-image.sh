@@ -21,6 +21,10 @@ SANDBOX_IMAGE_TAG="lunarwing-sandbox:latest"
 # NOTE: sourcing mt-admin redefines SCRIPT_DIR to ic/scripts, so derive the
 # Dockerfile from the repo root the sourced script exports.
 sandbox_dockerfile="$REPO_ROOT/docker/sandbox.Dockerfile"
+# The harness asserts the snapshot *contract*, not one timestamp: the single
+# valued ARG is read back and every build invocation and source line must use
+# exactly that value (WI#1062 — the four literals used to lock in a stale pin).
+sandbox_snapshot="$(sed -n 's/^ARG DEBIAN_SNAPSHOT=//p' "$sandbox_dockerfile" | head -n 1)"
 
 # Runtime mock: record every invocation, succeed unless FAIL_BUILD is set.
 podman() {
@@ -62,7 +66,7 @@ if build_sandbox_image; then
 else
   bad "build_sandbox_image must succeed when the runtime build succeeds"
 fi
-expected="podman build --network=host --build-arg DEBIAN_SNAPSHOT=20261105T082236Z --label org.lunarwing.sandbox.inputs=$sandbox_digest -t lunarwing-sandbox:latest -f $SANDBOX_DOCKERFILE $REPO_ROOT/docker"
+expected="podman build --network=host --build-arg DEBIAN_SNAPSHOT=$sandbox_snapshot --label org.lunarwing.sandbox.inputs=$sandbox_digest -t lunarwing-sandbox:latest -f $SANDBOX_DOCKERFILE $REPO_ROOT/docker"
 if [[ "${CALLS[0]:-}" == "$expected" ]]; then
   ok "podman build uses host networking and labels the digest of its Dockerfile and snapshot"
 else
@@ -75,7 +79,7 @@ sandbox_container_runtime() { printf docker; }
 CONTAINER_RT="docker"
 CALLS=()
 build_sandbox_image >/dev/null
-if [[ "${CALLS[0]:-}" == "docker build --build-arg DEBIAN_SNAPSHOT=20261105T082236Z --label org.lunarwing.sandbox.inputs=$sandbox_digest -t lunarwing-sandbox:latest -f $SANDBOX_DOCKERFILE $REPO_ROOT/docker" ]]; then
+if [[ "${CALLS[0]:-}" == "docker build --build-arg DEBIAN_SNAPSHOT=$sandbox_snapshot --label org.lunarwing.sandbox.inputs=$sandbox_digest -t lunarwing-sandbox:latest -f $SANDBOX_DOCKERFILE $REPO_ROOT/docker" ]]; then
   ok "docker-only fallback builds in the Docker store with the same input label"
 else
   bad "unexpected docker invocation: [${CALLS[0]:-}]"
@@ -151,7 +155,7 @@ printf 'SANDBOX_RUNTIME=docker\nSANDBOX_IMAGE=%s\n' "$SANDBOX_IMAGE_TAG" \
 CALLS=()
 build_sandbox_image tenant-a
 ensure_tenant_sandbox_image tenant-a
-if [[ "${CALLS[0]:-}" == "docker build --build-arg DEBIAN_SNAPSHOT=20261105T082236Z --label org.lunarwing.sandbox.inputs=$sandbox_digest -t lunarwing-sandbox:latest -f $SANDBOX_DOCKERFILE $REPO_ROOT/docker" \
+if [[ "${CALLS[0]:-}" == "docker build --build-arg DEBIAN_SNAPSHOT=$sandbox_snapshot --label org.lunarwing.sandbox.inputs=$sandbox_digest -t lunarwing-sandbox:latest -f $SANDBOX_DOCKERFILE $REPO_ROOT/docker" \
       && "${CALLS[1]:-}" == "ensure-image:tenant-a:lunarwing-sandbox:latest:docker:false" ]]; then
   ok "explicit Docker sandbox runtime builds and checks the Docker store"
 else
@@ -671,12 +675,22 @@ if [[ "${#missing_python_packages[@]}" -eq 0 ]]; then
 else
   bad "sandbox image is missing Python package pins: ${missing_python_packages[*]}"
 fi
-if [[ "$(grep -c '^ARG DEBIAN_SNAPSHOT=20261105T082236Z$' "$sandbox_dockerfile" || true)" -eq 1 ]] \
-    && [[ "$(grep -c '"deb https://snapshot\.debian\.org/' "$sandbox_dockerfile" || true)" -eq 3 ]] \
+if [[ "$sandbox_snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] \
+    && [[ "$(grep -c '^ARG DEBIAN_SNAPSHOT=' "$sandbox_dockerfile" || true)" -eq 1 ]] \
+    && [[ "$(grep -c '^      "deb https://snapshot\.debian\.org/archive/[^/]*/${DEBIAN_SNAPSHOT}/' "$sandbox_dockerfile" || true)" -eq 3 ]] \
     && ! grep -Fq '"deb http://' "$sandbox_dockerfile"; then
-  ok 'sandbox image uses the fixed Debian snapshot exclusively over HTTPS'
+  ok 'sandbox image uses its single fixed Debian snapshot exclusively over HTTPS'
 else
   bad 'sandbox image Debian snapshot or HTTPS source contract drifted'
+fi
+# The Dockerfile pin is the one CI gate that a mixed-snapshot refresh trips
+# (validate_config.validate_worker_snapshots); keep the harness tied to it so
+# a silent drift is caught here too instead of only in the protected pipeline.
+ci_snapshot="$(sed -n 's/^  CI_DEBIAN_SNAPSHOT: "\{0,1\}\([0-9]\{8\}T[0-9]\{6\}Z\)"\{0,1\}$/\1/p' "$REPO_ROOT/../.gitlab/ci/defaults.yml" | head -n 1)"
+if [[ -z "$ci_snapshot" || "$sandbox_snapshot" == "$ci_snapshot" ]]; then
+  ok 'sandbox Debian snapshot matches CI_DEBIAN_SNAPSHOT (or is not readable here)'
+else
+  bad "sandbox Debian snapshot $sandbox_snapshot differs from CI_DEBIAN_SNAPSHOT $ci_snapshot"
 fi
 if [[ "$(grep -c 'Acquire::Retries=0' "$sandbox_dockerfile" || true)" -eq 2 ]] \
     && [[ "$(grep -c 'Acquire::Retries=3' "$sandbox_dockerfile" || true)" -eq 1 ]] \

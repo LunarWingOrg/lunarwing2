@@ -108,9 +108,10 @@ Keep `ARG SOURCE_DATE_EPOCH=0` in the runtime stage before `useradd` and keep
 the same-layer shadow-day assertion. Shadow-utils records the epoch day in
 `/etc/shadow`; without the ARG a candidate and rebuild spanning UTC midnight
 have different file contents, which BuildKit's timestamp rewrite cannot fix
-(WI#510). All five workers and `CI_DEBIAN_SNAPSHOT` use `20261205T023315Z` (WI#1040;
-the earlier `20261105T082236Z` carried the Bookworm/Trixie Brotli security
-fixes); bump them together.
+(WI#510). All five workers, the `ic/docker/sandbox.Dockerfile` sixth pin and
+`CI_DEBIAN_SNAPSHOT` use `20261205T023315Z` (WI#1040; the earlier
+`20261105T082236Z` carried the Bookworm/Trixie Brotli security fixes); bump them
+together.
 Snapshot sources stay HTTPS and every APT call sets `Acquire::https::Timeout=60`
 (WI#561). The old client's update and apt-only bootstrap install use
 `Acquire::Retries=0`; after the `dpkg --compare-versions` `3.0.4` floor passes,
