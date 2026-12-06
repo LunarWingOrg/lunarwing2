@@ -83,7 +83,8 @@ impl TlsKexPolicy {
     /// Load the policy from [`TLS_KEX_POLICY_ENV`].
     ///
     /// Unset or empty means the default; a set-but-unparseable value is logged
-    /// and also falls back to the default rather than failing startup.
+    /// as a warning and also falls back to the default rather than failing
+    /// startup, so a typo is visible but not fatal.
     pub fn from_env() -> Self {
         match std::env::var(TLS_KEX_POLICY_ENV) {
             Ok(raw) if !raw.is_empty() => raw.parse().unwrap_or_else(|_| {
@@ -227,6 +228,9 @@ pub fn install_process_provider(policy: TlsKexPolicy) -> Result<(), Arc<CryptoPr
 /// already-installed provider in force — warn, do not propagate, because the
 /// policy logic and its tests do not depend on the install having succeeded.
 pub fn activate() {
+    let configured = std::env::var(TLS_KEX_POLICY_ENV)
+        .ok()
+        .filter(|raw| !raw.is_empty());
     let policy = TlsKexPolicy::from_env();
     match install_process_provider(policy) {
         Ok(()) => {}
@@ -236,11 +240,21 @@ pub fn activate() {
             "a process rustls provider was already installed; keeping it"
         ),
     }
-    tracing::info!(
-        env = TLS_KEX_POLICY_ENV,
-        policy = %policy,
-        "outbound HTTPS TLS KEX policy in force"
-    );
+    if configured.is_none() {
+        // Unset keeps the documented default; say so, so an operator can tell a
+        // defaulted run from a configured one.
+        tracing::info!(
+            env = TLS_KEX_POLICY_ENV,
+            policy = %policy,
+            "outbound HTTPS TLS KEX policy not configured; default in force"
+        );
+    } else {
+        tracing::info!(
+            env = TLS_KEX_POLICY_ENV,
+            policy = %policy,
+            "outbound HTTPS TLS KEX policy in force"
+        );
+    }
 }
 
 /// Log one completed TLS handshake's negotiated algorithms.
