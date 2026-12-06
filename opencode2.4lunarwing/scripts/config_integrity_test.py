@@ -343,6 +343,79 @@ class FailClosedTests(ResolveTests):
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["effective"], {"tz": ENDPOINT})
 
+    # WI#1072: the other merge shape. An explicit null is a *present* key, and
+    # upstream's mergeRecord writes it over the inherited value
+    # (packages/core/src/aisdk-native.ts:41-44 at the pinned v2.4.4 ref); the
+    # route is then left with no baseURL at all. It must not score as inherited.
+
+    def test_present_null_settings_base_url_clears_the_inherited_endpoint(self) -> None:
+        self.document("opencode.json",
+                      {"providers": {"tz": {"settings": {"baseURL": None}}}})
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["unresolved"], ["tz"])
+        self.assertEqual(report["cleared"], ["tz"])
+        self.assertEqual(report["effective"], {"tz": None})
+        self.assertIn("cleared by an explicit null", str(report["detail"]))
+
+    def test_present_null_v1_options_base_url_clears_too(self) -> None:
+        self.document("opencode.json", {"providers": {"tz": {"options": {"baseURL": None}}}})
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["unresolved"], ["tz"])
+        self.assertEqual(report["cleared"], ["tz"])
+
+    def test_absent_base_url_key_still_inherits(self) -> None:
+        # The control for the row above: omitting the key is not a clear.
+        self.document("opencode.json", {"providers": {"tz": {"settings": {"timeout": 1}}}})
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["effective"], {"tz": ENDPOINT})
+        self.assertEqual(report["cleared"], [])
+
+    def test_null_in_the_lane_config_clears_a_provider_named_by_a_document(self) -> None:
+        # The clear also works downward: the document declares the endpoint,
+        # then a later null in the config leaves the provider with none.
+        self.config.write_text(json.dumps(
+            {"providers": {"tz": {"settings": {"baseURL": None}}}}))
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["cleared"], ["tz"])
+
+    def test_null_on_one_spelling_with_the_other_absent_clears(self) -> None:
+        # settings.baseURL set, options present but silent: the null wins.
+        self.document("opencode.json", {"providers": {"tz": {"settings": {"baseURL": None},
+                                                            "options": {}}}})
+        self.assertEqual(self.resolve()["cleared"], ["tz"])
+
+    def test_string_after_a_null_restores_the_endpoint(self) -> None:
+        # A later document that names an endpoint again overrides the null.
+        self.document("opencode.json",
+                      {"providers": {"tz": {"settings": {"baseURL": None}}}})
+        self.document(".opencode/opencode.json",
+                      {"providers": {"tz": {"settings": {"baseURL": ENDPOINT}}}})
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["effective"], {"tz": ENDPOINT})
+        self.assertEqual(report["cleared"], [])
+
+    def test_present_null_with_no_record_still_fails(self) -> None:
+        # An unrecorded render is still a failure, and the null is named.
+        (self.config.parent / "expected-base-url").unlink()
+        self.document("opencode.json", {"providers": {"tz": {"settings": {"baseURL": None}}}})
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("no rendered endpoint", str(report["detail"]))
+
+    def test_null_for_an_unrelated_provider_is_reported_alongside_a_match(self) -> None:
+        # A matching provider and a cleared one: not ok, and only one of each.
+        self.document("opencode.json", {"providers": {"other": {"settings": {"baseURL": None}}}})
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], [])
+        self.assertEqual(report["unresolved"], ["other"])
+        self.assertEqual(report["cleared"], ["other"])
+
     def test_unreadable_project_document_is_reported_not_a_pass(self) -> None:
         # A FIFO/dir is never discovered (`is_file` is S_ISREG); a document with
         # bad bytes is discovered and its failed read must be reported.
@@ -414,6 +487,17 @@ class EndpointTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.environment()):
             status, body = self.request("/config")
         self.assertEqual(status, 409, body)
+
+    def test_present_null_base_url_returns_409(self) -> None:
+        # WI#1072: the cleared endpoint is a miss, and the answer says which key.
+        self.config.write_text(json.dumps(
+            {"providers": {"p": {"settings": {"baseURL": None}}}}
+        ))
+        with mock.patch.dict(os.environ, self.environment()):
+            status, body = self.request("/config")
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body["cleared"], ["p"])
+        self.assertEqual(body["unresolved"], ["p"])
 
     def test_read_per_request_not_just_at_boot(self) -> None:
         with mock.patch.dict(os.environ, self.environment()):
