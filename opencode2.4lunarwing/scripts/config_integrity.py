@@ -454,20 +454,22 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         and record_error is None
         and not unreadable_documents
     )
+    comparison = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared)
+    # The failing rung goes first; the comparison follows only when it says
+    # something beyond "matches", so no fact is lost (WI#1071).
+    spread = comparison if comparison != "baseURL matches the rendered endpoint" else ""
     if record_error is not None:
         detail = f"rendered endpoint record {record_path} is unreadable: {_document_error(record_path, record_error)}"
-        if mismatched or unresolved or unknown_model is not None:
-            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
+        if spread:
+            detail += f"; {spread}"
         if unreadable_documents:
             detail += f"; project documents unreadable: {unreadable_documents}"
     elif unreadable_documents:
-        # WI#1071: name the document and say "unreadable" on the failing line
-        # itself rather than as a suffix on a passing one.
         detail = f"project documents unreadable: {unreadable_documents}"
-        if mismatched or unresolved or unknown_model is not None:
-            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
+        if spread:
+            detail += f"; {spread}"
     else:
-        detail = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared)
+        detail = comparison
     if overlaid:
         detail += f"; project documents: {overlaid}"
     report: dict[str, object] = {
