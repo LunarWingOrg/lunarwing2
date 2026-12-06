@@ -550,7 +550,7 @@ impl OutboundWebhookHook {
             return Err(HookBundleError::InvalidWebhookMaxInFlight { hook: scoped_name });
         }
 
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -805,7 +805,7 @@ async fn dispatch_client_for_target(
         }
     }
 
-    reqwest::Client::builder()
+    crate::net::tls_kex::observed_client_builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(normalized_host, &addrs)

@@ -717,7 +717,7 @@ async fn validate_channel_credentials(
     let validation_url = substitute_validation_placeholders(secrets, validation_endpoint).await?;
     let (parsed, resolved_addrs) = validate_public_https_url(&validation_url).await?;
     let target = validation_target_display(&parsed);
-    let mut client_builder = reqwest::Client::builder()
+    let mut client_builder = crate::net::tls_kex::observed_client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none());
 
@@ -731,7 +731,9 @@ async fn validate_channel_credentials(
         .build()
         .map_err(|e| ChannelSetupError::Network(format!("Failed to build HTTP client: {}", e)))?;
 
-    let response = client.get(parsed.clone()).send().await.map_err(|e| {
+    let response = crate::net::tls_kex::send_observed(client.get(parsed.clone()))
+        .await
+        .map_err(|e| {
         ChannelSetupError::Network(format!(
             "Validation request to {} failed: {}",
             target,

@@ -65,7 +65,7 @@ impl SessionManager {
     pub fn new(config: SessionConfig) -> Self {
         let manager = Self {
             config,
-            client: Client::builder()
+            client: crate::net::tls_kex::observed_client_builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
@@ -96,7 +96,7 @@ impl SessionManager {
     pub async fn new_async(config: SessionConfig) -> Self {
         let manager = Self {
             config,
-            client: Client::builder()
+            client: crate::net::tls_kex::observed_client_builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
@@ -173,13 +173,13 @@ impl SessionManager {
         let token = self.get_token().await?;
         let url = format!("{}/v1/users/me", self.config.auth_base_url);
 
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", token.expose_secret()))
-            .send()
-            .await
-            .map_err(|e| LlmError::SessionRenewalFailed {
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", token.expose_secret())),
+        )
+        .await
+        .map_err(|e| LlmError::SessionRenewalFailed {
                 provider: "lunarwing_cloud".to_string(),
                 reason: format!("Validation request failed: {}", e),
             })?;

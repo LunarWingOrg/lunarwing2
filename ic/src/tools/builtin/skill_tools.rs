@@ -477,7 +477,7 @@ fn validate_resolved_addrs(host: &str, addrs: &[std::net::SocketAddr]) -> Result
 }
 
 fn build_fetch_client_builder() -> reqwest::ClientBuilder {
-    configure_fetch_client_builder(reqwest::Client::builder())
+    configure_fetch_client_builder(crate::net::tls_kex::observed_client_builder())
 }
 
 fn configure_fetch_client_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
@@ -537,9 +537,11 @@ pub async fn fetch_skill_content(url: &str) -> Result<String, ToolError> {
     let parsed = validate_fetch_url(url)?;
     let client = build_safe_fetch_client(&parsed).await?;
 
-    let response = client.get(parsed.clone()).send().await.map_err(|e| {
-        ToolError::ExecutionFailed(format!("Failed to fetch skill from {}: {}", url, e))
-    })?;
+    let response = crate::net::tls_kex::send_observed(client.get(parsed.clone()))
+        .await
+        .map_err(|e| {
+            ToolError::ExecutionFailed(format!("Failed to fetch skill from {}: {}", url, e))
+        })?;
 
     if !response.status().is_success() {
         return Err(ToolError::ExecutionFailed(format!(
@@ -1178,7 +1180,9 @@ mod tests {
             .expect("runtime");
         let body = runtime.block_on(async {
             let client =
-                super::configure_fetch_client_builder(reqwest::Client::builder().proxy(proxy))
+                super::configure_fetch_client_builder(
+                    crate::net::tls_kex::observed_client_builder().proxy(proxy),
+                )
                     .resolve_to_addrs("pinned.test", &addresses)
                     .build()
                     .expect("client");

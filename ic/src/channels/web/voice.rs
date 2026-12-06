@@ -192,7 +192,7 @@ impl VoiceProxyClient {
         model: &str,
         timeout: Duration,
     ) -> Result<Self, crate::llm::transcription::LunarVoiceConfigError> {
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(timeout)
             .no_proxy()
@@ -252,14 +252,14 @@ impl VoiceProxyClient {
         body: &impl Serialize,
         max_bytes: usize,
     ) -> Result<Vec<u8>, VoiceProxyError> {
-        let mut response = self
-            .client
-            .post(endpoint.clone())
-            .bearer_auth(self.auth_token.expose_secret())
-            .json(body)
-            .send()
-            .await
-            .map_err(VoiceProxyError::Request)?;
+        let mut response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(endpoint.clone())
+                .bearer_auth(self.auth_token.expose_secret())
+                .json(body),
+        )
+        .await
+        .map_err(VoiceProxyError::Request)?;
         let status = response.status();
         if !status.is_success() {
             let detail = response

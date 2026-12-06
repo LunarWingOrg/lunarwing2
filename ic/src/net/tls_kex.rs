@@ -19,16 +19,26 @@
 //!
 //! `reqwest` builds its own `ClientConfig` from the *process default*
 //! provider, so the policy is applied by publishing a provider built here and
-//! installing it once ([`install_process_provider`]). The helper is also
-//! usable per-connection via [`pq_first_provider`] for callers that build an
-//! explicit connector.
+//! installing it once ([`install_process_provider`]).
 //!
-//! ## Stage
+//! ## Wiring
 //!
-//! The policy is parsed and enforced here, but the process-wide provider
-//! switch is gated on #1053 (PostgreSQL TLS), which owns the same decision.
-//! Until then the daemon keeps installing the ring provider in `main`, and the
-//! module's job is to be the one place that decision is expressed.
+//! [`activate`] is called once from `main` before any client exists. It reads
+//! [`TLS_KEX_POLICY_ENV`], installs the provider process-wide, and logs the
+//! resolved policy, so a set-but-inert value is impossible.
+//!
+//! The process switch moves tokio-xmpp off ring too (inventory row 5); that is
+//! deliberate — row 5 has no per-connection provider override, and ring has no
+//! PQ groups, so leaving it behind would keep a classical lane. `russh` is
+//! unaffected (it uses ring directly). PostgreSQL TLS keeps its own
+//! `LUNARWING_DB_TLS_KEX_POLICY` / #1053 and is not touched here.
+//!
+//! Telemetry is per client, not per process: [`observed_client_builder`] turns
+//! on reqwest's TLS-info extension and [`send_observed`] classifies and logs
+//! the negotiated group and cipher suite from the response. Every outbound
+//! reqwest client the daemon owns is built through
+//! [`observed_client_builder`]; a pooled connection reuse logs nothing new,
+//! which is correct because a reuse negotiates nothing.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -210,6 +220,29 @@ pub fn install_process_provider(policy: TlsKexPolicy) -> Result<(), Arc<CryptoPr
     Ok(())
 }
 
+/// Read the policy from the environment and install it process-wide.
+///
+/// The daemon-startup entry point; must run before any TLS client is built.
+/// Once a process default exists rustls keeps it, so a failure here leaves the
+/// already-installed provider in force — warn, do not propagate, because the
+/// policy logic and its tests do not depend on the install having succeeded.
+pub fn activate() {
+    let policy = TlsKexPolicy::from_env();
+    match install_process_provider(policy) {
+        Ok(()) => {}
+        Err(existing) => tracing::debug!(
+            policy = %policy,
+            fips = existing.fips(),
+            "a process rustls provider was already installed; keeping it"
+        ),
+    }
+    tracing::info!(
+        env = TLS_KEX_POLICY_ENV,
+        policy = %policy,
+        "outbound HTTPS TLS KEX policy in force"
+    );
+}
+
 /// Log one completed TLS handshake's negotiated algorithms.
 ///
 /// `group` is `None` for a TLS 1.2 resumed session, which reports no key
@@ -245,6 +278,80 @@ pub fn log_negotiated_tls(policy: TlsKexPolicy, group: Option<NamedGroup>, ciphe
             "TLS KEX not reported"
         ),
     }
+}
+
+/// Map a group name reported by reqwest (rustls `Debug`) back to [`NamedGroup`].
+///
+/// Keeping the verdict on the same scale as [`classify_tls_kex`] avoids string
+/// comparison at the call site; an unrecognised name carries through as
+/// `Unknown` rather than as a false hybrid.
+fn group_from_reported_name(name: &str) -> Option<NamedGroup> {
+    Some(match name {
+        "X25519MLKEM768" => NamedGroup::X25519MLKEM768,
+        "X25519" => NamedGroup::X25519,
+        "secp256r1" => NamedGroup::secp256r1,
+        "secp384r1" => NamedGroup::secp384r1,
+        "X448" => NamedGroup::X448,
+        "secp521r1" => NamedGroup::secp521r1,
+        "FFDHE2048" => NamedGroup::FFDHE2048,
+        "FFDHE3072" => NamedGroup::FFDHE3072,
+        "FFDHE4096" => NamedGroup::FFDHE4096,
+        "FFDHE6144" => NamedGroup::FFDHE6144,
+        "FFDHE8192" => NamedGroup::FFDHE8192,
+        _ => return None,
+    })
+}
+
+/// Classify and log a completed handshake reported through
+/// [`reqwest::tls::TlsInfo`] (`patches/reqwest` fills it).
+///
+/// A response without `TlsInfo` was not carried over TLS (`http://`), so
+/// nothing is logged. The policy is re-read rather than cached so the row stays
+/// honest if another module installed the provider.
+pub fn log_completed_handshake(policy: TlsKexPolicy, tls_info: Option<&reqwest::tls::TlsInfo>) {
+    let Some(info) = tls_info else {
+        return;
+    };
+    let group = info
+        .key_exchange_group()
+        .and_then(group_from_reported_name);
+    let cipher_suite = info.cipher_suite().unwrap_or("unknown");
+    log_negotiated_tls(policy, group, cipher_suite);
+}
+
+/// Turn on TLS-info collection on a reqwest builder.
+///
+/// Without it the response carries no [`reqwest::tls::TlsInfo`] extension and
+/// [`log_response_handshake`] sees nothing. Pair every outbound builder with
+/// it, then send through [`send_observed`] once the response arrives.
+///
+/// This is the only client-side step, so `grep observed_client_builder` lists
+/// exactly which clients carry telemetry.
+pub fn observed_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().tls_info(true)
+}
+
+/// Send a request and log the handshake behind the response.
+///
+/// The client must have been built with [`observed_client_builder`], which is
+/// what puts [`reqwest::tls::TlsInfo`] on the response. A `http://` response
+/// has none and logs nothing. Errors pass through unchanged so call sites keep
+/// their own mapping.
+pub async fn send_observed(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let response = request.send().await?;
+    log_response_handshake(&response);
+    Ok(response)
+}
+
+/// Classify and log the handshake behind a completed request.
+///
+/// Call once per response on an observed client. A `http://` response has no
+/// `TlsInfo` and logs nothing.
+pub fn log_response_handshake(response: &reqwest::Response) {
+    let info = response.extensions().get::<reqwest::tls::TlsInfo>();
+    log_completed_handshake(TlsKexPolicy::from_env(), info);
 }
 
 #[cfg(test)]

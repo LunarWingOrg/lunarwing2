@@ -3323,7 +3323,7 @@ impl ExtensionManager {
         // 50 MB cap to prevent disk-fill DoS
         const MAX_DOWNLOAD_SIZE: usize = 50 * 1024 * 1024;
 
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| ExtensionError::DownloadFailed(e.to_string()))?;
@@ -3331,7 +3331,9 @@ impl ExtensionManager {
         let sanitized_url = sanitize_url_for_logging(url);
         tracing::debug!(extension = %name, url = %sanitized_url, "Downloading WASM extension");
 
-        let response = client.get(url).send().await.map_err(|e| {
+        let response = crate::net::tls_kex::send_observed(client.get(url))
+            .await
+            .map_err(|e| {
             tracing::error!(extension = %name, url = %sanitized_url, error = %e, "Download request failed");
             ExtensionError::DownloadFailed(e.to_string())
         })?;

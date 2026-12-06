@@ -103,7 +103,7 @@ impl SignalChannel {
         let mut config = config;
         config.http_url = config.http_url.trim_end_matches('/').to_string();
 
-        let client = Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| ChannelError::Http(e.to_string()))?;
@@ -239,7 +239,7 @@ impl SignalChannel {
         recipient: &str,
         message: &str,
     ) -> Result<(), ChannelError> {
-        let client = Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| ChannelError::Http(e.to_string()))?;
@@ -257,14 +257,15 @@ impl SignalChannel {
             "id": id,
         });
 
-        let resp = client
-            .post(&url)
-            .timeout(Duration::from_secs(30))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ChannelError::SendFailed {
+        let resp = crate::net::tls_kex::send_observed(
+            client
+                .post(&url)
+                .timeout(Duration::from_secs(30))
+                .header("Content-Type", "application/json")
+                .json(&body),
+        )
+        .await
+        .map_err(|e| ChannelError::SendFailed {
                 name: "signal".to_string(),
                 reason: format!("RPC request failed to {}: {e}", Self::redact_url(&url)),
             })?;
@@ -406,15 +407,15 @@ impl SignalChannel {
             "id": id,
         });
 
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(Duration::from_secs(30))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ChannelError::SendFailed {
+        let resp = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .timeout(Duration::from_secs(30))
+                .header("Content-Type", "application/json")
+                .json(&body),
+        )
+        .await
+        .map_err(|e| ChannelError::SendFailed {
                 name: "signal".to_string(),
                 reason: format!("RPC request failed to {}: {e}", Self::redact_url(&url)),
             })?;
@@ -1074,13 +1075,11 @@ impl Channel for SignalChannel {
 
     async fn health_check(&self) -> Result<(), ChannelError> {
         let url = format!("{}{}", self.config.http_url, SIGNAL_HEALTH_ENDPOINT);
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|e| ChannelError::HealthCheckFailed {
+        let resp = crate::net::tls_kex::send_observed(
+            self.client.get(&url).timeout(Duration::from_secs(10)),
+        )
+        .await
+        .map_err(|e| ChannelError::HealthCheckFailed {
                 name: "signal".to_string(),
                 reason: format!("{}: {e}", Self::redact_url(&url)),
             })?;
@@ -1155,12 +1154,13 @@ async fn sse_listener(
     let max_delay = Duration::from_secs(60);
 
     loop {
-        let resp = channel
-            .client
-            .get(url.clone())
-            .header("Accept", "text/event-stream")
-            .send()
-            .await;
+        let resp = crate::net::tls_kex::send_observed(
+            channel
+                .client
+                .get(url.clone())
+                .header("Accept", "text/event-stream"),
+        )
+        .await;
 
         let resp = match resp {
             Ok(r) if r.status().is_success() => r,

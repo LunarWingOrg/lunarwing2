@@ -166,7 +166,7 @@ impl SkillCatalog {
             .or_else(|_| std::env::var("CLAWDHUB_REGISTRY"))
             .unwrap_or_else(|_| DEFAULT_REGISTRY_URL.to_string());
 
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(REQUEST_TIMEOUT)
             .user_agent(concat!("lunarwing/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -240,7 +240,11 @@ impl SkillCatalog {
     async fn fetch_search(&self, query: &str) -> CatalogSearchOutcome {
         let url = format!("{}/api/v1/search", self.registry_url);
 
-        let response = match self.client.get(&url).query(&[("q", query)]).send().await {
+        let response = match crate::net::tls_kex::send_observed(
+            self.client.get(&url).query(&[("q", query)]),
+        )
+        .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!("Catalog search failed (network): {}", e);
@@ -327,7 +331,9 @@ impl SkillCatalog {
             urlencoding::encode(slug)
         );
 
-        let response = self.client.get(&url).send().await.ok()?;
+        let response = crate::net::tls_kex::send_observed(self.client.get(&url))
+            .await
+            .ok()?;
         if !response.status().is_success() {
             tracing::debug!(
                 "Skill detail for '{}' returned status {}",
