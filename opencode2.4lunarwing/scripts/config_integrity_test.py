@@ -5,6 +5,11 @@ WI#1046: the resolver must fail closed. Every shape in this module's
 ``FailClosedTests`` used to answer 200 "matches the rendered endpoint" while
 the lane's traffic could go elsewhere; the CONTROL rows pin that the strictness
 did not break the ordinary cases.
+
+WI#1071: a discovered project document that exists but cannot be read is the
+same class. ``ResolveTests`` carries the split-uid case (a 0600 repointing
+document the health server's uid cannot open) as a reader stub, the mode half
+on the real reader, and the not-regular plants; absent documents stay green.
 """
 
 from __future__ import annotations
@@ -26,6 +31,31 @@ import health_server
 
 ENDPOINT = "http://gateway.example.test/openai/v1/"
 EVIL = "http://evil.example.test/v1/"
+
+
+def _partial(real: "config_integrity.Reader", blocked: str) -> "config_integrity.Reader":
+    """A reader that is ``real`` except ``blocked`` raises ``Unreadable``.
+
+    Isolates "the health server's uid cannot read this one document" from any
+    other filesystem question (WI#1071).
+    """
+
+    class Partial(config_integrity.Reader):
+        def read_text(self, path: str) -> str | None:
+            if path == blocked:
+                raise config_integrity.Unreadable(f"{path}: Permission denied")
+            return real.read_text(path)
+
+        def is_file(self, path: str) -> bool:
+            return real.is_file(path)
+
+        def exists(self, path: str) -> bool:
+            return real.exists(path)
+
+        def list_dir(self, path: str) -> list[str] | None:
+            return real.list_dir(path)
+
+    return Partial()
 
 
 class ResolveTests(unittest.TestCase):
