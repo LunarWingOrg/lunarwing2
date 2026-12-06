@@ -586,6 +586,8 @@ SANDBOX_TUNNEL_PROVIDER=netbird
 SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>  # nft + provider tools
 SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://netbird.example.com
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=<dedicated-setup-key>  # secret
+SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true   # opt-in post-quantum KEX; false when unset
+# SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=true  # also accept non-Rosenpass peers
 SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90  # 1-600 seconds
 # SANDBOX_TUNNEL_DNS stays unset; use NetBird nameserver groups instead.
 ```
