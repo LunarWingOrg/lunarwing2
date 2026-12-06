@@ -33,8 +33,8 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use rustls::crypto::{self, CryptoProvider};
 use rustls::NamedGroup;
+use rustls::crypto::{self, CryptoProvider};
 
 /// Environment variable naming the outbound TLS KEX policy.
 pub const TLS_KEX_POLICY_ENV: &str = "LUNARWING_TLS_KEX_POLICY";
@@ -163,7 +163,12 @@ fn policy_groups(
     let mut groups: Vec<&'static dyn crypto::SupportedKxGroup> = match policy {
         TlsKexPolicy::HybridFirst => return base.kx_groups.clone(),
         TlsKexPolicy::HybridRequired => base.kx_groups.iter().copied().filter(is_hybrid).collect(),
-        TlsKexPolicy::ClassicalOnly => base.kx_groups.iter().copied().filter(|g| !is_hybrid(g)).collect(),
+        TlsKexPolicy::ClassicalOnly => base
+            .kx_groups
+            .iter()
+            .copied()
+            .filter(|g| !is_hybrid(g))
+            .collect(),
     };
     // `DEFAULT_KX_GROUPS` has no bare `MLKEM768`; a stripped-down provider
     // could still land here on a PQ-less `base`, so never return an empty
@@ -211,7 +216,9 @@ pub fn install_process_provider(policy: TlsKexPolicy) -> Result<(), Arc<CryptoPr
 /// exchange. Nothing here is key material.
 pub fn log_negotiated_tls(policy: TlsKexPolicy, group: Option<NamedGroup>, cipher_suite: &str) {
     let verdict = classify_tls_kex(policy, group);
-    let group = group.map(|g| format!("{g:?}")).unwrap_or_else(|| "none".to_string());
+    let group = group
+        .map(|g| format!("{g:?}"))
+        .unwrap_or_else(|| "none".to_string());
     match verdict {
         TlsKexVerdict::Hybrid => tracing::info!(
             group = %group,
@@ -311,17 +318,32 @@ mod tests {
     }
 
     /// The telemetry contract: algorithm names only. Base64 key material is
-    /// 44 chars, hex fingerprint chunks are 64, and neither may appear.
+    /// 44 characters and hex blobs are 64; neither may appear in a row.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn telemetry_logs_algorithm_names_only() {
-        log_negotiated_tls(TlsKexPolicy::HybridFirst, Some(HYBRID_GROUP), "TLS13_AES_256_GCM_SHA384");
+        log_negotiated_tls(
+            TlsKexPolicy::HybridFirst,
+            Some(HYBRID_GROUP),
+            "TLS13_AES_256_GCM_SHA384",
+        );
         assert!(logs_contain("X25519MLKEM768"));
         assert!(logs_contain("TLS13_AES_256_GCM_SHA384"));
         assert!(logs_contain("TLS KEX negotiated (hybrid)"));
-        assert!(!logs_contain("="), "unexpected base64 seam in {:#?}", logs_contain("="));
+        logs_assert(|lines: &[&str]| {
+            let blob_free = lines
+                .iter()
+                .all(|line| !line.contains('+') && !line.contains('/'));
+            blob_free
+                .then_some(())
+                .ok_or_else(|| format!("base64 characters suggest a key blob: {lines:?}"))
+        });
 
-        log_negotiated_tls(TlsKexPolicy::HybridRequired, Some(NamedGroup::X25519), "TLS13_AES_128_GCM_SHA256");
+        log_negotiated_tls(
+            TlsKexPolicy::HybridRequired,
+            Some(NamedGroup::X25519),
+            "TLS13_AES_128_GCM_SHA256",
+        );
         assert!(logs_contain("below hybrid-required policy"));
     }
 }

@@ -520,10 +520,10 @@ mod tests {
                 .is_some_and(|key| !key.is_empty())
         );
         assert!(
-            !absent
+            absent
                 .get("preSharedKey")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|key| !key.is_empty())
+                .is_some_and(|key| key.is_empty())
         );
     }
 

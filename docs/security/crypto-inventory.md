@@ -58,7 +58,9 @@ resistant`), and fails the connection under `hybrid-required`.
 Two independent checks, both fail closed:
 
 - **SSH:** `kex_done` classifies every completed key exchange (initial *and*
-  rekey) with `classify_negotiated_kex`. A classical session under
+  rekey) with `classify_negotiated_kex` and records the negotiated `kex`,
+  host-key algorithm, and cipher on the session
+  (`VerifiedSession::negotiated_algorithms`). A classical session under
   `hybrid-required` returns `KexVerdict::Downgraded`, logs
   `SSH KEX negotiated (classical) below hybrid-required policy` at `warn`, and
   aborts the handshake with `SshBridgeError::KexPolicyViolation`.
@@ -108,8 +110,18 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 |---|---|---|
 | SSH | `ClientHandler::kex_done` | `host`, `kex`, `host_key_alg`, `cipher`, `policy` |
 | NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
-| TLS | `ic/src/net/tls_kex.rs` helpers, called by whichever client builds the connector | `negotiated_group`, `cipher_suite`, `policy`, verdict |
+| TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, called by whichever client builds the connector | `group`, `cipher_suite`, `policy`, verdict |
 
-`ic/src/net/tls_kex.rs` has a `#[traced_test]` that asserts a classified log line
-carries algorithm names and no long base64/hex blobs, and the SSH probe asserts
-the same for `kex_done`.
+Three tests back that:
+
+- `ic/tests/tls_kex_policy.rs` runs a rustls server pinned to one group per case
+  and drives the policy provider against it: hybrid under both hybrid policies,
+  classical fallback under `hybrid-first`, and both mismatch pairs failing closed.
+- `ic/tests/ssh_kex_policy.rs::negotiated_algorithms_are_recorded_without_key_material`
+  reads `VerifiedSession::negotiated_algorithms()` and asserts the recorded
+  `kex`, `host_key_alg`, and `cipher` fields carry no host or user key blob.
+  It asserts on state rather than captured log output because sibling tests
+  install process-global subscribers.
+- `ic/src/net/tls_kex.rs::telemetry_logs_algorithm_names_only` asserts the
+  emitted row carries the group and cipher names and no base64 characters.
+

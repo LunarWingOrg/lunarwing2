@@ -114,6 +114,9 @@ pub struct ClientHandler {
     policy: SshKexPolicy,
     /// Latest negotiated KEX name, recorded by `kex_done`.
     negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
+    /// Algorithm names of the latest key exchange (`kex`, host key, cipher),
+    /// recorded by `kex_done` so callers can assert on them.
+    negotiated_algorithms: Arc<std::sync::Mutex<Option<NegotiatedAlgorithms>>>,
     /// Records host-key and KEX policy rejections for the connection caller.
     reject_reason: Arc<std::sync::Mutex<Option<SshBridgeError>>>,
     /// Set once a policy downgrade has been reported.
@@ -180,6 +183,13 @@ impl Handler for ClientHandler {
         // cipher round out the row without any key material.
         let host_key_alg = names.key.to_string();
         let cipher = names.cipher.as_ref().to_string();
+        if let Ok(mut slot) = self.negotiated_algorithms.lock() {
+            *slot = Some(NegotiatedAlgorithms {
+                kex: negotiated.clone(),
+                host_key_alg: host_key_alg.clone(),
+                cipher: cipher.clone(),
+            });
+        }
         // A rekey can downgrade too, so re-check on every KEX.
         let failure = if verdict == KexVerdict::Downgraded
             && !self.policy_checked.swap(true, Ordering::SeqCst)
@@ -232,6 +242,14 @@ impl Handler for ClientHandler {
     }
 }
 
+/// Algorithm names of one completed key exchange. Never key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedAlgorithms {
+    pub kex: String,
+    pub host_key_alg: String,
+    pub cipher: String,
+}
+
 /// A verified SSH session plus its negotiated-KEX state, as observed by the
 /// client handler.
 ///
@@ -240,6 +258,7 @@ impl Handler for ClientHandler {
 pub struct VerifiedSession {
     handle: Handle<ClientHandler>,
     negotiated_kex: Arc<std::sync::Mutex<Option<String>>>,
+    negotiated_algorithms: Arc<std::sync::Mutex<Option<NegotiatedAlgorithms>>>,
     kex_completions: Arc<AtomicUsize>,
     authenticated: bool,
 }
@@ -248,6 +267,14 @@ impl VerifiedSession {
     /// KEX name of the most recent completed key exchange.
     pub fn negotiated_kex(&self) -> Option<String> {
         self.negotiated_kex
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    /// Algorithm names of the most recent key exchange.
+    pub fn negotiated_algorithms(&self) -> Option<NegotiatedAlgorithms> {
+        self.negotiated_algorithms
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
@@ -297,12 +324,14 @@ pub async fn connect_verified_with_policy(
 ) -> Result<VerifiedSession, SshBridgeError> {
     let reject_reason = Arc::new(std::sync::Mutex::new(None));
     let negotiated_kex = Arc::new(std::sync::Mutex::new(None));
+    let negotiated_algorithms = Arc::new(std::sync::Mutex::new(None));
     let kex_completions = Arc::new(AtomicUsize::new(0));
     let handler = ClientHandler {
         verifier,
         host: host.clone(),
         policy,
         negotiated_kex: Arc::clone(&negotiated_kex),
+        negotiated_algorithms: Arc::clone(&negotiated_algorithms),
         reject_reason: Arc::clone(&reject_reason),
         policy_checked: Arc::new(AtomicBool::new(false)),
         kex_completions: Arc::clone(&kex_completions),
@@ -330,6 +359,7 @@ pub async fn connect_verified_with_policy(
         Ok(Ok(session)) => Ok(VerifiedSession {
             handle: session,
             negotiated_kex,
+            negotiated_algorithms,
             kex_completions,
             authenticated: false,
         }),

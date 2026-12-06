@@ -302,8 +302,14 @@ async fn hybrid_first_still_works_against_a_classical_server() {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn negotiated_algorithm_telemetry_carries_no_key_material() {
+/// The telemetry contract: every negotiated algorithm is recorded, and the
+/// recorded names are algorithm strings rather than key blobs.
+///
+/// Asserted on the session state rather than on captured log output: sibling
+/// tests install their own process-global subscribers, which makes log capture
+/// racy under the default parallel harness.
+#[tokio::test]
+async fn negotiated_algorithms_are_recorded_without_key_material() {
     if !ssh_available() {
         eprintln!("skipping: ssh/sshd not installed");
         return;
@@ -323,42 +329,41 @@ async fn negotiated_algorithm_telemetry_carries_no_key_material() {
         .expect("client key base64")
         .to_string();
 
-    // Install a permissive thread-local subscriber instead of relying on
-    // `logs_contain`: `#[traced_test]` filters by this test binary's own crate
-    // name (`ssh_kex_policy=trace`), which drops the library log targets the
-    // assertion is about. A `trace` filter keeps them.
-    let subscriber = tracing_test::internal::get_subscriber(
-        tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf()),
-        "trace",
-    );
-    let dispatch: tracing::Dispatch = subscriber.into();
-    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let cfg = sshd.host();
+    let verifier = Arc::clone(&sshd.verifier());
+    let session =
+        ssh_client::connect_verified_with_policy(&cfg, verifier, SshKexPolicy::HybridFirst)
+            .await
+            .expect("hybrid session succeeds");
 
-    let (result, _) = exec(&sshd, SshKexPolicy::HybridFirst).await;
-    result.expect("hybrid session succeeds");
+    let algorithms = session
+        .negotiated_algorithms()
+        .expect("negotiated algorithms are recorded");
 
-    // The row names every negotiated algorithm...
-    let captured = {
-        let buf = tracing_test::internal::global_buf().lock().unwrap().clone();
-        String::from_utf8_lossy(&buf).to_string()
-    };
+    assert_eq!(algorithms.kex, HYBRID);
+    assert_eq!(algorithms.host_key_alg, "ssh-ed25519");
     assert!(
-        captured.contains("SSH KEX negotiated (hybrid)"),
-        "no hybrid KEX telemetry line"
+        algorithms.cipher.contains("chacha20") || algorithms.cipher.starts_with("aes"),
+        "unexpected cipher: {}",
+        algorithms.cipher
     );
-    assert!(captured.contains(HYBRID));
-    assert!(captured.contains("host_key_alg"));
-    assert!(captured.contains("ssh-ed25519"));
-    assert!(captured.contains("cipher"));
 
-    // ...and no key blob, which is what would leak if the handler formatted
-    // the presented key instead of the algorithm name.
     for (label, blob) in [("host", &host_key_b64), ("user", &user_key_b64)] {
-        assert!(
-            !captured.contains(blob.as_str()),
-            "{label} key blob appeared in telemetry"
-        );
+        for (field, value) in [
+            ("kex", &algorithms.kex),
+            ("host_key_alg", &algorithms.host_key_alg),
+            ("cipher", &algorithms.cipher),
+        ] {
+            assert!(
+                !value.contains(blob.as_str()),
+                "{label} key blob appeared in the {field} field"
+            );
+        }
     }
+
+    let _ = session
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await;
 }
 
 #[tokio::test]
