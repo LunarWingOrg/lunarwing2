@@ -130,5 +130,9 @@ Three tests back that:
   It asserts on state rather than captured log output because sibling tests
   install process-global subscribers.
 - `ic/src/net/tls_kex.rs::telemetry_logs_algorithm_names_only` asserts the
-  emitted row carries the group and cipher names and no base64 characters.
+  emitted row carries exactly the negotiated group, cipher-suite and policy
+  names, and that no token in it has the shape of key material (a >= 32
+  character run over the base64/hex alphabet); `blob_detector_separates_key_material_from_names`
+  pins that detector against a real 44-character base64 body and a 64-character
+  hex body.
 
