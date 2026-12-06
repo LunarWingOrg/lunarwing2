@@ -341,8 +341,9 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     overlaid, not_regular = _documents(reader, env)
     effective: dict[str, str | None] = {}
     model = _model_provider(parsed.get("model"))
-    unreadable_documents: list[str] = [f"{document}: not a regular file"
-                                       for document in not_regular]
+    unreadable_documents: list[str] = [
+        _document_error(document, "not a regular file") for document in not_regular
+    ]
 
     def apply(entries: dict[str, object]) -> None:
         for provider_id, entry in entries.items():
