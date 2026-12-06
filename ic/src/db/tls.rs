@@ -96,6 +96,11 @@ impl MakeObservedRustlsConnect {
             policy,
         }
     }
+
+    /// Production-shaped connector for tests that drive it directly.
+    pub fn for_tests(config: rustls::ClientConfig, policy: DbTlsKexPolicy) -> Self {
+        Self::new(config, policy)
+    }
 }
 
 /// Per-connection connector handed to `tokio-postgres`.

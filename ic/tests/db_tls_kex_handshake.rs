@@ -18,8 +18,8 @@
 
 use std::sync::Arc;
 
-use lunarwing::db::tls::client_config_with_extra_roots_for_tests;
-use lunarwing::db::tls_kex::DbTlsKexPolicy;
+use lunarwing::db::tls::{MakeObservedRustlsConnect, client_config_with_extra_roots_for_tests};
+use lunarwing::db::tls_kex::{DbTlsKexPolicy, clear_observations, observations};
 use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
@@ -58,15 +58,45 @@ fn server_config(groups: Vec<&'static dyn SupportedKxGroup>) -> rustls::ServerCo
         .expect("server certificate installs")
 }
 
-/// Run one handshake against `server`; return the group the client
-/// negotiated, or the client-side failure text.
+/// Last group the connector recorded for `policy`, as a `NamedGroup`.
+///
+/// The observation sink is process-wide and tests run in parallel, so the
+/// search is filtered by policy and takes the newest match.
+fn negotiated_from_observations(policy: DbTlsKexPolicy) -> rustls::NamedGroup {
+    let observed = observations();
+    let name = observed
+        .iter()
+        .rev()
+        .find(|observation| observation.policy == policy)
+        .and_then(|observation| observation.group.clone())
+        .expect("connector recorded a negotiated group");
+    match name.as_str() {
+        "X25519MLKEM768" => rustls::NamedGroup::X25519MLKEM768,
+        "secp256r1MLKEM768" => rustls::NamedGroup::secp256r1MLKEM768,
+        "X25519" => rustls::NamedGroup::X25519,
+        "secp256r1" => rustls::NamedGroup::secp256r1,
+        "secp384r1" => rustls::NamedGroup::secp384r1,
+        other => panic!("unexpected negotiated group {other}"),
+    }
+}
+
+/// Run one handshake against `server`; return the group the connector
+/// recorded, or the client-side failure text.
 async fn handshake_group(
     policy: DbTlsKexPolicy,
     server: rustls::ServerConfig,
 ) -> Result<rustls::NamedGroup, String> {
+    clear_observations();
     let client_config =
         client_config_with_extra_roots_for_tests(policy, &certs(CA_PEM)).expect("client config");
-    let client = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    // Drive the real connector so the recorded observation and log path run.
+    let mut connector = MakeObservedRustlsConnect::for_tests(client_config, policy);
+    let tls_connect =
+        tokio_postgres::tls::MakeTlsConnect::<tokio::io::DuplexStream>::make_tls_connect(
+            &mut connector,
+            "localhost",
+        )
+        .expect("connector builds");
 
     let (client_io, server_io) = tokio::io::duplex(16 * 1024);
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
@@ -76,20 +106,32 @@ async fn handshake_group(
         let _ = acceptor.accept(server_io).await;
     });
 
-    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
-    let result = client.connect(name, client_io).await;
+    let result = tokio_postgres::tls::TlsConnect::connect(tls_connect, client_io).await;
     let outcome = match &result {
-        Ok(tls) => tls
-            .get_ref()
-            .1
-            .negotiated_key_exchange_group()
-            .map(|group| group.name())
-            .ok_or_else(|| "handshake completed without a key-exchange group".to_string()),
+        Ok(_) => Ok(negotiated_from_observations(policy)),
         Err(error) => Err(error.to_string()),
     };
     drop(result);
     let _ = server_task.await;
     outcome
+}
+
+/// The connector itself (not raw rustls) must record the negotiated group,
+/// because that is what feeds the WI#1051 inventory log line.
+#[tokio::test]
+async fn connector_records_negotiated_group() {
+    clear_observations();
+    let server = server_config(vec![kx_group::X25519MLKEM768]);
+    let group = handshake_group(DbTlsKexPolicy::HybridFirst, server)
+        .await
+        .expect("handshake succeeds");
+    assert_eq!(group, HYBRID_GROUP);
+    let last = observations()
+        .into_iter()
+        .rev()
+        .find(|observation| observation.policy == DbTlsKexPolicy::HybridFirst)
+        .expect("one handshake, one observation");
+    assert_eq!(last.group.as_deref(), Some("X25519MLKEM768"));
 }
 
 #[tokio::test]
