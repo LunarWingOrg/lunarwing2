@@ -1763,9 +1763,12 @@ Every managed build carries an `org.lunarwing.sandbox.inputs` label. Its
 SHA-256 digest covers the target revision's `sandbox.Dockerfile` and the
 resolved `DEBIAN_SNAPSHOT` build argument. The Dockerfile's `ARG` value is the
 default; `LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT` is an explicit operator
-override and is included in the digest. It must equal `CI_DEBIAN_SNAPSHOT` to
-keep the single-value contract (WI#1062); the build path warns when a local
-override diverges from the Dockerfile default. `add-tenant` and `upgrade-tenant`
+override and is included in the digest, so a differing value rebuilds the
+image rather than silently reusing one built from the default. It must equal
+`CI_DEBIAN_SNAPSHOT` to keep the single-value contract (WI#1062); the build
+path warns on stderr when a local override diverges from the Dockerfile
+default, and the override must be a single-line snapshot timestamp.
+`add-tenant` and `upgrade-tenant`
 default to `auto`: they build when the admin image is absent, unlabelled, or
 has a different digest, and skip the build when it matches. `always` forces a
 build and `never` suppresses it. Set the policy on an upgrade with
