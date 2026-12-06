@@ -160,7 +160,9 @@ fn gateway_message(thread_id: Uuid, content: &str) -> IncomingMessage {
 /// Bound for an event-driven barrier wait: the barrier itself wakes the test, so
 /// only a genuinely stuck dispatcher/watcher spends this. A loaded runner stalls
 /// a little between events but never has to fit the whole turn in this window.
-const BARRIER_BOUND: Duration = Duration::from_secs(10);
+/// Shared runners have needed far longer than the first 10 s for the 258-message
+/// drain below (WI#1067), so the bound is a stall guard, not a throughput budget.
+const BARRIER_BOUND: Duration = Duration::from_secs(30);
 
 /// Poll `check` until it holds, with `bound` serving as a stuck-system guard.
 ///
@@ -535,9 +537,14 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
     let dropped = Arc::new(AtomicUsize::new(0));
     let provider = Arc::new(FirstPendingThenReplyLlm::new(Arc::clone(&dropped)));
     let llm: Arc<dyn LlmProvider> = provider.clone();
+    // The second user's turn is queued behind the first and only starts when
+    // the first soft-times out, so its 2 s call budget has to survive a loaded
+    // runner too. At 2 s the reply itself timed out before it was delivered
+    // (WI#1067); 5 s still detaches the first handler quickly but leaves the
+    // second turn enough room to answer.
     let rig = TestRigBuilder::new()
         .with_channel_name("gateway")
-        .with_handle_message_timeout(Duration::from_secs(2))
+        .with_handle_message_timeout(Duration::from_secs(5))
         .with_llm(llm)
         .build()
         .await;
@@ -555,7 +562,9 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
     ))
     .await;
 
-    let responses = rig.wait_for_responses(2, Duration::from_secs(6)).await;
+    // This wait spans the first turn's soft timeout plus the queued second
+    // turn, so it is a stall guard over two turns rather than one deadline.
+    let responses = rig.wait_for_responses(2, BARRIER_BOUND).await;
     assert_eq!(
         responses[0].content,
         "Sorry, your request timed out. Please try again."
