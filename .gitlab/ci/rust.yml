@@ -260,8 +260,10 @@ rust-test-libsql-integration:
 # bookworm's OpenSSH 9.2 predates mlkem768x25519-sha256). The helper also
 # unlocks root and sets USER, because sshd will not authenticate the image's
 # `*`-locked root and an unset USER falls back to the shellless `nobody`.
-# A failure here means the offer, the classification, or the negotiated-
-# algorithm recording regressed.
+# `tls_kex_reqwest` is the only proof that the *reqwest* path honours the
+# policy end to end; it mints its own CA and needs nothing else. A failure
+# here means the offer, the classification, or the negotiated-algorithm
+# recording regressed.
 rust-test-kex-policy:
   extends:
     - .rust-job
@@ -290,6 +292,7 @@ rust-test-kex-policy:
       bash .gitlab/scripts/cargo-ci.sh test -j1 --locked --no-default-features
       --no-fail-fast
       --test tls_kex_policy
+      --test tls_kex_reqwest
       --test ssh_kex_policy
       -- --test-threads=1 --nocapture
 

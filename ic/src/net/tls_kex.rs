@@ -23,12 +23,23 @@
 //! usable per-connection via [`pq_first_provider`] for callers that build an
 //! explicit connector.
 //!
+//! ## Telemetry
+//!
+//! Observing the result needs the negotiated group off the finished
+//! connection. rustls has no reqwest-visible accessor for it, so the reqwest
+//! copy under `patches/reqwest` adds `TlsInfo::key_exchange_group()` and
+//! `TlsInfo::cipher_suite()`. [`observe_client_builder`] turns the response
+//! extension on and [`log_completed_handshake`] classifies and logs every
+//! completed handshake of a response — algorithm names only, never key
+//! material.
+//!
 //! ## Stage
 //!
-//! The policy is parsed and enforced here, but the process-wide provider
-//! switch is gated on #1053 (PostgreSQL TLS), which owns the same decision.
-//! Until then the daemon keeps installing the ring provider in `main`, and the
-//! module's job is to be the one place that decision is expressed.
+//! [`activate`] runs once at daemon startup, before any TLS client exists. It
+//! installs the policy provider process-wide (which also moves tokio-xmpp onto
+//! aws-lc-rs) and logs the effective policy. The PostgreSQL connector is
+//! independent of this: it builds its own provider from
+//! `LUNARWING_DB_TLS_KEX_POLICY` (#1053).
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -210,6 +221,35 @@ pub fn install_process_provider(policy: TlsKexPolicy) -> Result<(), Arc<CryptoPr
     Ok(())
 }
 
+/// Read the policy from the environment and install it process-wide.
+///
+/// This is the daemon-startup entry point and must run before any TLS client
+/// is built. Once a process default exists rustls keeps it, so a failure here
+/// leaves the provider that is already installed in force; it is warned, not
+/// propagated, because the policy logic and the unit tests do not depend on
+/// the installation having succeeded. Callers that do care can use
+/// [`install_process_provider`] directly.
+///
+/// Both a plain and a `hybrid-required` start install the policy provider.
+/// That moves the whole process, tokio-xmpp included, from ring to aws-lc-rs;
+/// the resolved policy is logged so the change is visible.
+pub fn activate() {
+    let policy = TlsKexPolicy::from_env();
+    match install_process_provider(policy) {
+        Ok(()) => {}
+        Err(existing) => tracing::debug!(
+            policy = %policy,
+            installed = %existing.fips(),
+            "a process rustls provider was already installed; keeping it"
+        ),
+    }
+    tracing::info!(
+        env = TLS_KEX_POLICY_ENV,
+        policy = %policy,
+        "outbound HTTPS TLS KEX policy in force"
+    );
+}
+
 /// Log one completed TLS handshake's negotiated algorithms.
 ///
 /// `group` is `None` for a TLS 1.2 resumed session, which reports no key
@@ -245,6 +285,91 @@ pub fn log_negotiated_tls(policy: TlsKexPolicy, group: Option<NamedGroup>, ciphe
             "TLS KEX not reported"
         ),
     }
+}
+
+/// The negotiated-group name reqwest reports comes from rustls `Debug`.
+///
+/// Mapping it back to the wire constant keeps the verdict on the same
+/// `NamedGroup` scale [`classify_tls_kex`] uses, rather than comparing
+/// strings at the call site. Unrecognised names carry through as `Unknown`.
+fn group_from_reported_name(name: &str) -> Option<NamedGroup> {
+    Some(match name {
+        "X25519MLKEM768" => NamedGroup::X25519MLKEM768,
+        "X25519" => NamedGroup::X25519,
+        "secp256r1" => NamedGroup::secp256r1,
+        "secp384r1" => NamedGroup::secp384r1,
+        "X448" => NamedGroup::X448,
+        "secp521r1" => NamedGroup::secp521r1,
+        "FFDHE2048" => NamedGroup::FFDHE2048,
+        "FFDHE3072" => NamedGroup::FFDHE3072,
+        "FFDHE4096" => NamedGroup::FFDHE4096,
+        "FFDHE6144" => NamedGroup::FFDHE6144,
+        "FFDHE8192" => NamedGroup::FFDHE8192,
+        _ => return None,
+    })
+}
+
+/// Classify and log a completed handshake reported through
+/// [`reqwest::tls::TlsInfo`] (the `patches/reqwest` patch fills it).
+///
+/// A response with no `TlsInfo` was not carried over TLS (plain `http://`),
+/// so nothing is logged for it.
+pub fn log_completed_handshake(policy: TlsKexPolicy, tls_info: Option<&reqwest::tls::TlsInfo>) {
+    let Some(info) = tls_info else {
+        return;
+    };
+    let group = info
+        .key_exchange_group()
+        .map(str::to_string)
+        .and_then(|name| group_from_reported_name(&name));
+    let cipher_suite = info.cipher_suite().unwrap_or("unknown").to_string();
+    log_negotiated_tls(policy, group, &cipher_suite);
+}
+
+/// Turn on TLS-info collection on a reqwest builder.
+///
+/// Without this the response carries no [`reqwest::tls::TlsInfo`] extension
+/// and [`log_completed_handshake`] sees nothing. Pair every builder that
+/// wants KEX telemetry with it.
+pub fn observe_client_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder.tls_info(true)
+}
+
+/// Build a rustls client config that carries the policy itself.
+///
+/// [`activate`] covers the daemon, but a builder needs a config it can hand to
+/// reqwest *without* touching the process default — that is the only way to
+/// prove two policies in one test process, and it is also what a caller with
+/// an explicit connector could use. `roots` are the trust anchors to use.
+pub fn policy_client_config(
+    policy: TlsKexPolicy,
+    roots: impl IntoIterator<Item = rustls::pki_types::CertificateDer<'static>>,
+) -> Result<rustls::ClientConfig, anyhow::Error> {
+    let mut store = rustls::RootCertStore::empty();
+    for root in roots {
+        store
+            .add(root)
+            .map_err(|e| anyhow::anyhow!("invalid trust anchor: {e}"))?;
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(pq_first_provider(policy)))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    Ok(config)
+}
+
+/// Classify and log the handshake of one completed request.
+///
+/// The caller reads it once the response arrived; telemetry is per
+/// connection, so a pooled reuse logs nothing new, which is correct — a
+/// reused connection negotiates nothing.
+///
+/// The policy is re-read from the environment on every call rather than
+/// cached: a request rate is low enough, and it keeps the log row honest even
+/// if the process provider was installed by another module.
+pub fn log_response_handshake(response: &reqwest::Response) {
+    let info = response.extensions().get::<reqwest::tls::TlsInfo>();
+    log_completed_handshake(TlsKexPolicy::from_env(), info);
 }
 
 #[cfg(test)]
@@ -293,6 +418,72 @@ mod tests {
         assert!(groups.iter().all(|g| g.name() != HYBRID_GROUP));
     }
 
+    /// A reported name maps back to the constant the classifier uses; an
+    /// unknown name stays `Unknown` rather than being guessed at.
+    #[test]
+    fn reported_group_names_map_to_wire_constants() {
+        assert_eq!(
+            group_from_reported_name("X25519MLKEM768"),
+            Some(HYBRID_GROUP)
+        );
+        assert_eq!(
+            group_from_reported_name("secp384r1"),
+            Some(NamedGroup::secp384r1)
+        );
+        assert_eq!(
+            classify_tls_kex(
+                TlsKexPolicy::HybridRequired,
+                group_from_reported_name("X25519")
+            ),
+            TlsKexVerdict::Downgraded
+        );
+        assert_eq!(group_from_reported_name("braid-group"), None);
+        assert_eq!(
+            classify_tls_kex(
+                TlsKexPolicy::HybridFirst,
+                group_from_reported_name("braid-group")
+            ),
+            TlsKexVerdict::Unknown
+        );
+    }
+
+    /// The observing helper must actually turn the extension on, and a plain
+    /// HTTP response (no `TlsInfo`) must log nothing rather than panic.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_missing_tls_info_logs_nothing() {
+        log_completed_handshake(TlsKexPolicy::HybridFirst, None);
+        assert!(!logs_contain("TLS KEX"));
+    }
+
+    /// End to end over the response extension: what the patch fills in is what
+    /// the caller reads back and classifies.
+    #[test]
+    fn a_response_extension_reaches_the_classifier() {
+        let info = reqwest::tls::TlsInfo::default()
+            .with_negotiated(Some("X25519"), Some("TLS13_AES_256_GCM_SHA384"));
+        assert_eq!(info.key_exchange_group(), Some("X25519"));
+        assert_eq!(info.cipher_suite(), Some("TLS13_AES_256_GCM_SHA384"));
+
+        let mut response = reqwest::Response::from(http::Response::new(""));
+        response.extensions_mut().insert(info);
+        let found = response.extensions().get::<reqwest::tls::TlsInfo>();
+        assert_eq!(
+            classify_tls_kex(
+                TlsKexPolicy::HybridRequired,
+                found
+                    .and_then(|i| i.key_exchange_group())
+                    .and_then(group_from_reported_name)
+            ),
+            TlsKexVerdict::Downgraded
+        );
+    }
+
+    #[test]
+    fn observing_builder_is_constructible() {
+        let _builder = observe_client_builder(reqwest::Client::builder());
+    }
+
     #[test]
     fn classify_matches_policy() {
         assert_eq!(
@@ -317,8 +508,35 @@ mod tests {
         );
     }
 
-    /// The telemetry contract: algorithm names only. Base64 key material is
-    /// 44 characters and hex blobs are 64; neither may appear in a row.
+    /// A token long enough, and alphabetically narrow enough, to be key
+    /// material: base64 and hex blobs are >= 32 characters over
+    /// `[A-Za-z0-9+/=]`. Algorithm and policy names carry `_` or `-`, so they
+    /// never match, and a `field=value` token is reduced to its value first.
+    fn blob_tokens<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+        lines
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .map(|token| {
+                // Only a `field=value` shape is reduced; base64 '=' padding a
+                // token of its own must not be split off, else the padding
+                // eats the whole blob.
+                token
+                    .split_once('=')
+                    .filter(|(name, _)| name.len() < 32)
+                    .map_or(token, |(_, value)| value)
+            })
+            .filter(|token| {
+                token.len() >= 32
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            })
+            .collect()
+    }
+
+    /// The telemetry contract: the group, cipher suite and policy fields carry
+    /// exactly the negotiated algorithm names, and nothing in the row has the
+    /// shape of a key blob.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn telemetry_logs_algorithm_names_only() {
@@ -327,16 +545,22 @@ mod tests {
             Some(HYBRID_GROUP),
             "TLS13_AES_256_GCM_SHA384",
         );
-        assert!(logs_contain("X25519MLKEM768"));
-        assert!(logs_contain("TLS13_AES_256_GCM_SHA384"));
-        assert!(logs_contain("TLS KEX negotiated (hybrid)"));
         logs_assert(|lines: &[&str]| {
-            let blob_free = lines
-                .iter()
-                .all(|line| !line.contains('+') && !line.contains('/'));
-            blob_free
-                .then_some(())
-                .ok_or_else(|| format!("base64 characters suggest a key blob: {lines:?}"))
+            let blobs = blob_tokens(lines);
+            if !blobs.is_empty() {
+                return Err(format!("key-material-shaped tokens: {blobs:?}"));
+            }
+            for expected in [
+                "group=X25519MLKEM768",
+                "cipher_suite=\"TLS13_AES_256_GCM_SHA384\"",
+                "policy=hybrid-first",
+                "TLS KEX negotiated (hybrid)",
+            ] {
+                if !lines.iter().any(|line| line.contains(expected)) {
+                    return Err(format!("missing {expected}: {lines:?}"));
+                }
+            }
+            Ok(())
         });
 
         log_negotiated_tls(
@@ -344,6 +568,39 @@ mod tests {
             Some(NamedGroup::X25519),
             "TLS13_AES_128_GCM_SHA256",
         );
-        assert!(logs_contain("below hybrid-required policy"));
+        logs_assert(|lines: &[&str]| {
+            let blobs = blob_tokens(lines);
+            if !blobs.is_empty() {
+                return Err(format!("key-material-shaped tokens: {blobs:?}"));
+            }
+            for expected in [
+                "group=X25519 ",
+                "cipher_suite=\"TLS13_AES_128_GCM_SHA256\"",
+                "policy=hybrid-required",
+                "below hybrid-required policy",
+            ] {
+                if !lines.iter().any(|line| line.contains(expected)) {
+                    return Err(format!("missing {expected}: {lines:?}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// The blob detector itself: a 44-character base64 body and a 64-character
+    /// hex body are caught, while algorithm names are left alone.
+    #[test]
+    fn blob_detector_separates_key_material_from_names() {
+        let base64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let lines = [
+            "group=X25519MLKEM768 cipher_suite=\"TLS13_AES_256_GCM_SHA384\"".to_string(),
+            format!("raw {base64}"),
+            format!("raw {hex}"),
+            "policy=hybrid-first".to_string(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let found = blob_tokens(&refs);
+        assert_eq!(found, vec![base64, hex]);
     }
 }

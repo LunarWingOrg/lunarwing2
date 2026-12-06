@@ -350,11 +350,15 @@ class FullValidationTests(unittest.TestCase):
                 self.assertTrue(any(job in error for error in errors), errors)
 
     def test_dropping_a_required_target_from_the_kex_lane_is_rejected(self):
-        # WI#1074: both wire proofs must stay in the list, together with the
+        # WI#1074: every wire proof must stay in the list, together with the
         # sshd bootstrap that lets ssh_kex_policy run instead of self-skip.
         job = "rust-test-kex-policy"
         original = self.merged[job]["script"]
-        for removed in (" --test tls_kex_policy", " --test ssh_kex_policy"):
+        for removed in (
+            " --test tls_kex_policy",
+            " --test tls_kex_reqwest",
+            " --test ssh_kex_policy",
+        ):
             with self.subTest(removed=removed):
                 self.merged[job]["script"] = [
                     command.replace(removed, "") for command in original
