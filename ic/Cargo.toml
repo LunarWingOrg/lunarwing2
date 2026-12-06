@@ -340,6 +340,10 @@ name = "workspace_integration"
 required-features = ["postgres", "integration"]
 
 [[test]]
+name = "db_tls_kex_policy"
+required-features = ["postgres", "integration"]
+
+[[test]]
 name = "html_to_markdown"
 required-features = ["html-to-markdown"]
 
