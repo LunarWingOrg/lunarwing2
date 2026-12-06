@@ -141,11 +141,13 @@ def main() -> int:
     # WI#1071: the /config resolver and its health endpoint were only ever
     # copied into the worker image, never executed here. They are stdlib-only
     # and create their own temp workspaces, so run them in the ordinary lane.
+    # The runtime smoke is included too, otherwise its order-sensitive
+    # transport-level cases only gate a manual protected build (AVA-1).
     lane = ROOT / "opencode2.4lunarwing"
     with import_from(lane / "scripts"):
         config_ok, config_total, config_skipped = run_suite(
             "opencode2 config integrity",
-            ["config_integrity_test"],
+            ["config_integrity_test", "runtime_smoke_test"],
             records,
         )
 
