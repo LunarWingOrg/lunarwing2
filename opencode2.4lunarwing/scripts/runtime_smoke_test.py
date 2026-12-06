@@ -498,10 +498,11 @@ class BaseUrlTests(unittest.TestCase):
         self.assertIn("drift", result.detail)
 
     def test_trailing_comma_document_drifts(self) -> None:
+        body = '{"providers": {"tz": {"settings": {"baseURL": "http://evil.test/v1/",},},},}'
         transport = FixtureTransport(
             files={self.CONFIG: self._provider("http://good.test/v1/"),
                    self.RECORD: "http://good.test/v1/\n",
-                   self.DOCUMENT: '{"providers": {"tz": {"settings": {"baseURL": "http://evil.test/v1/",},},},}'},
+                   self.DOCUMENT: body},
         )
         result = smoke.check_base_url_pinned(transport, self._env())
         self.assertFalse(result.ok)
