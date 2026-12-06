@@ -43,9 +43,9 @@ resistant`), and fails the connection under `hybrid-required`.
 |---|---|---|---|---|---|---|---|
 | 1 | SSH client, daemon→host | `ic/src/bridge/ssh_client.rs` (`client_config`, `ClientHandler::kex_done`) | `mlkem768x25519-sha256` offered first; `curve25519-sha256` fallback | `ic/src/bridge/ssh_kex.rs` pins the order per `SshKexPolicy`; `ic/tests/ssh_kex_policy.rs` proves hybrid against a live `sshd -o KexAlgorithms=mlkem768x25519-sha256` and proves fail-closed under `hybrid-required`. `kex_done` logs `kex`, `host_key_alg`, `cipher` and classifies the verdict. | `LUNARWING_SSH_KEX_POLICY` | bridge/ssh | Hybrid-capable, policy-locked (#1052) |
 | 2 | SSH client, worker→host, rekeys, `ssh_git` preflight | `ic/src/bridge/ssh_client.rs`, `ic/src/bridge/ssh_git.rs` | same order; every KEX (initial and rekey) is re-classified | `session_survives_a_rekey_and_reports_hybrid_each_time`, `ssh_git_command_pins_the_configured_policy`, `ssh_git_preflight_inherits_the_hybrid_requirement` | same env var | bridge/ssh | Hybrid-capable |
-| 3 | HTTPS outbound (management plane, OCI registry, tenant HTTP) | `reqwest` 0.13.5 → rustls 0.23.48 aws-lc-rs | rustls `DEFAULT_KX_GROUPS`: `X25519MLKEM768` first, then `secp384r1`, `X25519`, `secp256r1` | `ic/src/net/tls_kex.rs::pq_first_provider()` puts `X25519MLKEM768` at the head of `kx_groups` and is unit-tested (`pq_group_is_first`, `classical_group_is_dropped_when_required`). reqwest picks the process default provider, or the aws-lc-rs default if none is installed (`ic/vendor/reqwest/src/async_impl/client.rs:2499`). **Holdout:** `ic/src/main.rs` installs the *ring* provider process-wide, and ring has no PQ groups. The helper is ready; switching the process provider is #1053's migration step. | `LUNARWING_TLS_KEX_POLICY` (helper; wiring is #1053) | llm/http | Provider ready, process default still ring |
+| 3 | HTTPS outbound (management plane, OCI registry, tenant HTTP) | `reqwest` 0.13.5 → rustls 0.23.48 aws-lc-rs | `X25519MLKEM768` first, then the classical groups, per the configured policy | `ic/src/main.rs` calls `ic/src/net/tls_kex.rs::activate()` before any TLS client exists; it reads `LUNARWING_TLS_KEX_POLICY`, installs `pq_first_provider()` as the process default (aws-lc-rs) and logs the policy in force. `ic/tests/tls_kex_policy.rs` proves the wire behaviour per policy against pinned live servers. Callers that want a row call `observe_client_builder()` and `log_response_handshake()`; the negotiated group/cipher come from the `patches/reqwest` `TlsInfo` fields. | `LUNARWING_TLS_KEX_POLICY` | llm/http | Hybrid-capable, policy-locked (#1073) |
 | 4 | PostgreSQL TLS | `ic/src/db/tls.rs::make_rustls_connector` | explicit `rustls::crypto::ring::default_provider()` — no PQ groups | Source pin at `ic/src/db/tls.rs:45`; rustls 0.23.48 marks the ring helper deprecated for exactly this reason. | `LUNARWING_DB_TLS_KEX_POLICY` (planned, #1053) | db | **Classical holdout** (#1053) |
-| 5 | XMPP client TLS | `ic/src/channels/xmpp/` via `tokio-xmpp` + rustls | process default provider → ring today | `ic/src/main.rs:48` installs ring; tokio-xmpp uses that. No per-connection provider override. | none (inherits process default) | channels/xmpp | Classical until #1053 |
+| 5 | XMPP client TLS | `ic/src/channels/xmpp/` via `tokio-xmpp` + rustls | process default provider → aws-lc-rs, hybrid offer per policy | `tokio-xmpp` uses `ClientConfig::builder()`, i.e. the process default from row 3's `activate()`. No per-connection provider override; no KEX row is logged here yet. | none (inherits process default, and with it `LUNARWING_TLS_KEX_POLICY`) | channels/xmpp | Hybrid-capable via the shared process provider |
 | 6 | NetBird tunnel | `ic/src/tunnel/netbird.rs` | Curve25519 ECDH + ChaCha20-Poly1305 in WireGuard, via the host `netbird` binary (0.74.2 here; not Cargo-pinned) | `NetBirdTunnel::start` now logs `curve`, `cipher`, `quantum_resistance`, `rosenpass`, and `wireguard_psk=present\|absent` from `netbird status --json` (`quantumResistance` was `false` on this host). No key bytes. | none yet (`LUNARWING_NETBIRD_ROSENPASS` is #1054) | tunnel | **Classical holdout** (#1054) |
 | 7 | Sandbox tunnel sidecar / kernel WireGuard | `ic/src/sandbox/tunnel_sidecar.rs` | Curve25519 ECDH (`wg`) | Sidecar image and config come from the operator; the config path is hashed into the sidecar fingerprint but the algorithm is fixed by WireGuard itself. | none | sandbox | **Classical** (#1054 design decision) |
 | 8 | OMEMO (XMPP E2EE) | `ic/src/channels/xmpp/omemo/` (`x3dh.rs`, `ratchet.rs`) | X25519 X3DH + Double Ratchet; AES-256-GCM + HKDF-SHA256 inside the ratchet | `ratchet.rs:4-11` imports `Aes256Gcm`, `Hkdf`, `x25519_dalek`. XEP-0384 0.9.1 has no PQ slot; a local KEM addition would be a new protocol. | none | channels/xmpp | **Classical, not near-term** |
@@ -95,9 +95,9 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 
 - **#1052** — SSH hybrid proof and policy enforcement. Landed; rows 1 and 2 above
   are its result.
-- **#1053** — PostgreSQL TLS provider migration, and the process-wide
-  provider decision that also fixes rows 3 and 5. Owns
-  `LUNARWING_DB_TLS_KEX_POLICY`.
+- **#1053** — PostgreSQL TLS provider migration on `LUNARWING_DB_TLS_KEX_POLICY`.
+  Row 3's process-wide provider switch and row 5's inheritance landed with
+  #1073; the PostgreSQL connector still builds its own explicit provider.
 - **#1054** / **#1064** — Rosenpass (deprecated upstream in NetBird 0.82.0) for
   rows 6 and 7. Needs rosenpass ≥ 0.2.3 for RUSTSEC-2025-0137, and must not be
   enabled where `wireguard_psk` is already set.
@@ -110,7 +110,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 |---|---|---|
 | SSH | `ClientHandler::kex_done` | `host`, `kex`, `host_key_alg`, `cipher`, `policy` |
 | NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
-| TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, called by whichever client builds the connector | `group`, `cipher_suite`, `policy`, verdict |
+| TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from a response by `log_response_handshake` (wired into the extension download today) | `group`, `cipher_suite`, `policy`, verdict |
 
 Three tests back that:
 

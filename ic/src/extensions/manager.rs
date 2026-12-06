@@ -3323,7 +3323,7 @@ impl ExtensionManager {
         // 50 MB cap to prevent disk-fill DoS
         const MAX_DOWNLOAD_SIZE: usize = 50 * 1024 * 1024;
 
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observe_client_builder(reqwest::Client::builder())
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| ExtensionError::DownloadFailed(e.to_string()))?;
@@ -3335,6 +3335,7 @@ impl ExtensionManager {
             tracing::error!(extension = %name, url = %sanitized_url, error = %e, "Download request failed");
             ExtensionError::DownloadFailed(e.to_string())
         })?;
+        crate::net::tls_kex::log_response_handshake(&response);
 
         if !response.status().is_success() {
             let status = response.status();

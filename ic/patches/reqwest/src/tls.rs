@@ -819,6 +819,20 @@ impl TlsInfo {
         self.cipher_suite.as_deref()
     }
 
+    /// Builder for the two LUNARWING PATCH fields.
+    ///
+    /// The fields are `pub(crate)` (they are filled by the connector), so a
+    /// downstream test or a synthetic row needs this to construct one.
+    pub fn with_negotiated(
+        mut self,
+        key_exchange_group: Option<impl Into<String>>,
+        cipher_suite: Option<impl Into<String>>,
+    ) -> Self {
+        self.key_exchange_group = key_exchange_group.map(Into::into);
+        self.cipher_suite = cipher_suite.map(Into::into);
+        self
+    }
+
     /// Get the TLS protocol version negotiated with the peer.
     ///
     /// Returns `None` if the TLS backend cannot report it. The `native-tls`
