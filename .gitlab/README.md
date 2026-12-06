@@ -601,6 +601,19 @@ host's concurrent builds before retrying manually.
   `rust-test-wasm-channels` runs the DarkIRC, WeeChat, XMPP, and Multica unit
   suites natively. Both jobs are required on MRs into the release branch;
   no WI#935 suites are deliberately omitted.
+- WI#1074: `rust-test-kex-policy` runs the two on-the-wire KEX proofs,
+  `tls_kex_policy` and `ssh_kex_policy`. They were implemented but in no job's
+  `--test` list, so a regression in the outbound KEX offer, in
+  `classify_tls_kex`, or in the negotiated-algorithm recording passed every
+  pipeline. `tls_kex_policy` mints a throwaway CA with the image's `openssl`
+  and needs no server. `ssh_kex_policy` spawns a real `sshd` and self-skips
+  without one, so the lane installs the server through
+  `.gitlab/scripts/install-ssh-kex-test-server.sh` rather than accept a
+  vacuous green: the plain Rust image has no `sshd`, bookworm's OpenSSH 9.2
+  predates `mlkem768x25519-sha256` (backports has 10.0), root's shadow field
+  is `*` (sshd refuses a locked account, pubkey included), and `$USER` is
+  unset (the suite would fall back to the shellless `nobody`). Both targets
+  and the bootstrap are pinned in `validate_test_shapes`.
 - Explicit onboarding, web, Kawarimi, and DarkIRC Python suites with zero skips.
 - Fixture-only shell harnesses for mt-admin rendering, build policy, and health.
 - `python-unit`, `shell-harnesses`, and `cavepony-wasm` (cavepony version assert
