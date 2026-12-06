@@ -18,6 +18,15 @@ selection naming a provider that does not exist is a failure, an unparseable
 lane config is a failure, and documents in a workspace session subdirectory are
 discovered too.
 
+WI#1072: an explicit ``"baseURL": null`` in an entry *clears* the endpoint
+instead of inheriting the parent document's. Upstream's ``mergeOverlay``
+writes the ``null`` over the inherited value (``mergeRecord``,
+``packages/core/src/aisdk-native.ts:41-44`` in the pinned v2.4.4 source), and
+``Endpoint.merge``'s ``patch.baseURL ?? base.baseURL`` then falls back only
+over a missing route default (``packages/ai/src/route/endpoint.ts:44``), so
+the provider is left with no endpoint at all. A present null is therefore
+scored ``unresolved`` and reported as cleared, never as inherited.
+
 Reads go through a tiny protocol so the same logic serves the local filesystem,
 a live container (mt-admin's remote smoke) and test fixtures.
 """
@@ -178,17 +187,31 @@ def _providers(parsed: dict[str, object] | None) -> dict[str, object]:
     return providers if isinstance(providers, dict) else {}
 
 
-def _entry_urls(entry: object) -> list[str]:
-    """Every ``baseURL`` spelling a provider entry supplies (v2 first, then v1)."""
+# A ``baseURL`` value an entry can carry: the string it names, or ``null`` when
+# the key is present and explicitly cleared.
+Endpoint = str | None
+
+
+def _entry_urls(entry: object) -> list[Endpoint]:
+    """Every ``baseURL`` a provider entry supplies (v2 first, then v1).
+
+    A key that is present with ``null`` contributes ``None``: upstream's
+    ``mergeOverlay`` writes the null over the inherited value rather than
+    keeping it (``mergeRecord``, ``packages/core/src/aisdk-native.ts:41-44``),
+    so a later ``None`` clears an inherited endpoint (WI#1072). A key that is
+    absent, or whose block is not an object, contributes nothing and inherits.
+    """
     if not isinstance(entry, dict):
         return []
-    urls: list[str] = []
+    urls: list[Endpoint] = []
     for key in BASE_URL_KEYS:
         block = entry.get(key)
-        if isinstance(block, dict):
-            url = block.get("baseURL")
+        if isinstance(block, dict) and "baseURL" in block:
+            url = block["baseURL"]
             if isinstance(url, str):
                 urls.append(url)
+            elif url is None:
+                urls.append(None)
     return urls
 
 
@@ -247,7 +270,8 @@ def _compare(effective: dict[str, str | None], expected: str | None) -> tuple[li
 
 
 def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | None,
-            expected: str | None, effective: dict[str, str | None]) -> str:
+            expected: str | None, effective: dict[str, str | None],
+            cleared: list[str] | None = None) -> str:
     parts: list[str] = []
     if not effective:
         parts.append("no providers in the effective config")
@@ -255,11 +279,67 @@ def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | N
         parts.append(f"baseURL drift: {mismatched}")
     if unresolved:
         parts.append(f"baseURL unresolvable for: {unresolved}")
+    if cleared:
+        parts.append(f"baseURL cleared by an explicit null: {cleared}")
     if unknown_model is not None:
         parts.append(f"model selects unknown provider: {unknown_model}")
     if expected is None:
         parts.append("no rendered endpoint recorded")
     return "; ".join(parts) or "baseURL matches the rendered endpoint"
+
+
+class _Effective:
+    """The folded provider endpoints and which of them an explicit null cleared.
+
+    Later documents apply over earlier ones, matching upstream's merge order.
+    A string endpoint replaces the inherited one; a present ``None`` records a
+    clear; an entry that names no endpoint inherits (``setdefault``).
+    """
+
+    def __init__(self) -> None:
+        self.urls: dict[str, str | None] = {}
+        self.cleared: set[str] = set()
+
+    def apply(self, entries: dict[str, object]) -> None:
+        for provider_id, entry in entries.items():
+            found = _entry_urls(entry)
+            if not found:
+                self.urls.setdefault(provider_id, None)
+                continue
+            self.urls[provider_id] = found[0]
+            if found[0] is None:
+                self.cleared.add(provider_id)
+            else:
+                self.cleared.discard(provider_id)
+
+    def still_cleared(self) -> list[str]:
+        return sorted(provider for provider in self.cleared if self.urls.get(provider) is None)
+
+
+def _fold(reader: Reader, parsed: dict[str, object], overlaid: list[str]) -> tuple[_Effective, object, list[str]]:
+    """Apply the lane config then every document; return endpoints, model, bad documents.
+
+    A malformed overlay document supplies nothing and is reported rather than
+    failing the whole answer; a ``model`` selection from a later document wins.
+    """
+    state = _Effective()
+    state.apply(_providers(parsed))
+    model = _model_provider(parsed.get("model"))
+    unreadable: list[str] = []
+    for document in overlaid:
+        try:
+            document_parsed, document_error = _load(reader, document)
+        except Unreadable as exc:
+            document_parsed, document_error = None, str(exc)
+        if document_parsed is None:
+            if document_error is not None:
+                unreadable.append(f"{document}: {document_error}")
+            continue
+        state.apply(_providers(document_parsed))
+        selected = _model_provider(document_parsed.get("model"))
+        if selected is not None:
+            model = selected
+    return state, model, unreadable
 
 
 def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
@@ -272,6 +352,10 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     so "cannot see the URL" is no longer scored as a match. An absent or empty
     provider set, an unparseable config, and a selected model whose provider
     does not exist all fail as well.
+
+    An explicit ``"baseURL": null`` also fails: it is a present key, and
+    upstream's merge writes it over the inherited value instead of keeping the
+    parent's (WI#1072). An entry that omits the key still inherits.
 
     An unreadable file (planted FIFO/dir, bad bytes — WI#1047) is also a hard
     failure carried in ``error``, never a pass: ``None`` means "absent", and
@@ -290,35 +374,9 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
     overlaid = _documents(reader, env)
-    effective: dict[str, str | None] = {}
-    model = _model_provider(parsed.get("model"))
-    unreadable_documents: list[str] = []
-
-    def apply(entries: dict[str, object]) -> None:
-        for provider_id, entry in entries.items():
-            urls = _entry_urls(entry)
-            if urls:
-                effective[provider_id] = urls[0]
-            else:
-                # Upstream deep-merges a document over its parent, so an entry
-                # that names no endpoint leaves the inherited one standing; a
-                # provider first declared without one stays unresolved.
-                effective.setdefault(provider_id, None)
-
-    apply(_providers(parsed))
-    for document in overlaid:
-        try:
-            overlaid_parsed, document_error = _load(reader, document)
-        except Unreadable as exc:
-            overlaid_parsed, document_error = None, str(exc)
-        if overlaid_parsed is None:
-            if document_error is not None:
-                unreadable_documents.append(f"{document}: {document_error}")
-            continue
-        apply(_providers(overlaid_parsed))
-        selected = _model_provider(overlaid_parsed.get("model"))
-        if selected is not None:
-            model = selected
+    state, model, unreadable_documents = _fold(reader, parsed, overlaid)
+    effective = state.urls
+    cleared = state.still_cleared()
 
     expected = None
     record_error = None
@@ -340,9 +398,9 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     if record_error is not None:
         detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
         if mismatched or unresolved or unknown_model is not None:
-            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective)}"
+            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
     else:
-        detail = _detail(mismatched, unresolved, unknown_model, expected, effective)
+        detail = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared)
     if overlaid:
         detail += f"; project documents: {overlaid}"
     if unreadable_documents:
@@ -354,6 +412,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         "effective": effective,
         "mismatched": mismatched,
         "unresolved": unresolved,
+        "cleared": cleared,
         "model": model,
         "overlaid": overlaid,
         "detail": detail,
