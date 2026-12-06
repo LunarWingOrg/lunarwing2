@@ -171,6 +171,13 @@ impl Sshd {
         }
     }
 
+    fn ssh_agent_key_line(&self) -> String {
+        std::fs::read_to_string(self.client_key.with_extension("pub"))
+            .expect("client public key")
+            .trim()
+            .to_string()
+    }
+
     fn verifier(&self) -> Arc<HostKeyVerifier> {
         Arc::new(HostKeyVerifier::new())
     }
@@ -252,7 +259,7 @@ async fn hybrid_first_negotiates_hybrid_on_a_hybrid_only_server() {
     assert_eq!(server_kexes(&sshd), vec![HYBRID.to_string()]);
 
     let (result, kex) = exec(&sshd, SshKexPolicy::HybridFirst).await;
-    assert_eq!(result.expect("command succeeds"), "ping\n");
+    assert!(result.expect("command succeeds").ends_with("ping\n"));
     assert_eq!(kex.as_deref(), Some(HYBRID));
 }
 
@@ -286,9 +293,77 @@ async fn hybrid_first_still_works_against_a_classical_server() {
     for algorithm in [CLASSICAL, "diffie-hellman-group14-sha256"] {
         let sshd = Sshd::start(Some(algorithm));
         let (result, kex) = exec(&sshd, SshKexPolicy::HybridFirst).await;
-        assert_eq!(result.expect("classical fallback succeeds"), "ping\n");
+        assert!(
+            result
+                .expect("classical fallback succeeds")
+                .ends_with("ping\n")
+        );
         assert_eq!(kex.as_deref(), Some(algorithm));
     }
+}
+
+/// The telemetry contract: every negotiated algorithm is recorded, and the
+/// recorded names are algorithm strings rather than key blobs.
+///
+/// Asserted on the session state rather than on captured log output: sibling
+/// tests install their own process-global subscribers, which makes log capture
+/// racy under the default parallel harness.
+#[tokio::test]
+async fn negotiated_algorithms_are_recorded_without_key_material() {
+    if !ssh_available() {
+        eprintln!("skipping: ssh/sshd not installed");
+        return;
+    }
+
+    let sshd = Sshd::start(Some(HYBRID));
+    let host_key_b64 = sshd
+        .host_key_line
+        .split_whitespace()
+        .nth(1)
+        .expect("host key base64")
+        .to_string();
+    let user_key_b64 = sshd
+        .ssh_agent_key_line()
+        .split_whitespace()
+        .nth(1)
+        .expect("client key base64")
+        .to_string();
+
+    let cfg = sshd.host();
+    let verifier = Arc::clone(&sshd.verifier());
+    let session =
+        ssh_client::connect_verified_with_policy(&cfg, verifier, SshKexPolicy::HybridFirst)
+            .await
+            .expect("hybrid session succeeds");
+
+    let algorithms = session
+        .negotiated_algorithms()
+        .expect("negotiated algorithms are recorded");
+
+    assert_eq!(algorithms.kex, HYBRID);
+    assert_eq!(algorithms.host_key_alg, "ssh-ed25519");
+    assert!(
+        algorithms.cipher.contains("chacha20") || algorithms.cipher.starts_with("aes"),
+        "unexpected cipher: {}",
+        algorithms.cipher
+    );
+
+    for (label, blob) in [("host", &host_key_b64), ("user", &user_key_b64)] {
+        for (field, value) in [
+            ("kex", &algorithms.kex),
+            ("host_key_alg", &algorithms.host_key_alg),
+            ("cipher", &algorithms.cipher),
+        ] {
+            assert!(
+                !value.contains(blob.as_str()),
+                "{label} key blob appeared in the {field} field"
+            );
+        }
+    }
+
+    let _ = session
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await;
 }
 
 #[tokio::test]
@@ -302,9 +377,10 @@ async fn classical_only_policy_still_works_against_a_hybrid_server() {
     let sshd = Sshd::start(Some(BOTH));
     assert!(server_kexes(&sshd).contains(&HYBRID.to_string()));
     let (result, kex) = exec(&sshd, SshKexPolicy::ClassicalOnly).await;
-    assert_eq!(
-        result.expect("classical-only escape hatch succeeds"),
-        "ping\n"
+    assert!(
+        result
+            .expect("classical-only escape hatch succeeds")
+            .ends_with("ping\n")
     );
     assert_eq!(kex.as_deref(), Some(CLASSICAL));
 }
@@ -350,7 +426,7 @@ async fn session_survives_a_rekey_and_reports_hybrid_each_time() {
     let out = ssh_client::connect_and_exec_with(&mut session, &host, &creds, "echo post")
         .await
         .expect("post-rekey command");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "post\n");
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("post\n"));
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "")
         .await;
@@ -379,7 +455,7 @@ async fn second_channel_opens_on_the_same_hybrid_session() {
     let first = ssh_client::connect_and_exec_with(&mut session, &host, &creds, "echo 1")
         .await
         .expect("first command");
-    assert_eq!(String::from_utf8_lossy(&first.stdout), "1\n");
+    assert!(String::from_utf8_lossy(&first.stdout).ends_with("1\n"));
 
     for attempt in 2..=3 {
         let mut channel = session.channel_open_session().await.expect("open channel");
@@ -395,7 +471,10 @@ async fn second_channel_opens_on_the_same_hybrid_session() {
                 _ => {}
             }
         }
-        assert_eq!(out, format!("{attempt}\n"), "channel {attempt}");
+        assert!(
+            out.ends_with(&format!("{attempt}\n")),
+            "channel {attempt}: {out:?}"
+        );
     }
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "")

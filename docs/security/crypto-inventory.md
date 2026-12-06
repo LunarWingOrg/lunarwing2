@@ -1,0 +1,127 @@
+# Cryptographic algorithm inventory (WI#1051)
+
+Single source of truth for every cryptographic key-establishment path in LunarWing:
+what algorithm each path negotiates today, how that was verified, who owns it, and
+which follow-up item removes the classical holdouts.
+
+Companion research brief: `docs/research/post-quantum-cryptography.md`.
+
+## Rules this document follows
+
+- **Evidence, not capability.** A row records what the shipped code actually
+  negotiates, proven by source pin, live probe, or a test — never "the library
+  supports it". Capability-only claims are marked as such.
+- **Algorithm names only.** Nothing here records key material, ciphertext,
+  pre-master secrets, or PSK bytes.
+- **No secrets in telemetry.** Log lines below carry algorithm names, curve
+  names, and presence flags (`wireguard_psk=present|absent`) only.
+- Every row names an owner. Owners are the subsystem that must sign off on a
+  policy change for that path.
+- Non-goals (recorded once, not re-litigated per row): no algorithm swaps, no
+  WireGuard/OMEMO protocol changes, no version pinning. Those belong to
+  #1052/#1053/#1054.
+
+## Policy vocabulary
+
+All three policy names are the *same* three-valued scale, per path, so the
+inventory and the env vars line up:
+
+| Policy | Meaning |
+|---|---|
+| `hybrid-first` | Offer hybrid PQ KEX first, accept a classical session as a documented fallback. Default. |
+| `hybrid-required` | Offer hybrid only; a classical session fails closed. |
+| `classical-only` | Offer classical KEX only (migration escape hatch). |
+
+A downgrade is never silent: the negotiated result is classified against the
+configured policy and logged at `warn` (SSH: `SSH KEX negotiated (classical)
+below hybrid-required policy`, NetBird: `NetBird tunnel is not quantum
+resistant`), and fails the connection under `hybrid-required`.
+
+## Inventory
+
+| # | Path | Where | Key establishment today | Evidence | Policy control | Owner | Status |
+|---|---|---|---|---|---|---|---|
+| 1 | SSH client, daemon→host | `ic/src/bridge/ssh_client.rs` (`client_config`, `ClientHandler::kex_done`) | `mlkem768x25519-sha256` offered first; `curve25519-sha256` fallback | `ic/src/bridge/ssh_kex.rs` pins the order per `SshKexPolicy`; `ic/tests/ssh_kex_policy.rs` proves hybrid against a live `sshd -o KexAlgorithms=mlkem768x25519-sha256` and proves fail-closed under `hybrid-required`. `kex_done` logs `kex`, `host_key_alg`, `cipher` and classifies the verdict. | `LUNARWING_SSH_KEX_POLICY` | bridge/ssh | Hybrid-capable, policy-locked (#1052) |
+| 2 | SSH client, worker→host, rekeys, `ssh_git` preflight | `ic/src/bridge/ssh_client.rs`, `ic/src/bridge/ssh_git.rs` | same order; every KEX (initial and rekey) is re-classified | `session_survives_a_rekey_and_reports_hybrid_each_time`, `ssh_git_command_pins_the_configured_policy`, `ssh_git_preflight_inherits_the_hybrid_requirement` | same env var | bridge/ssh | Hybrid-capable |
+| 3 | HTTPS outbound (management plane, OCI registry, tenant HTTP) | `reqwest` 0.13.5 → rustls 0.23.48 aws-lc-rs | rustls `DEFAULT_KX_GROUPS`: `X25519MLKEM768` first, then `secp384r1`, `X25519`, `secp256r1` | `ic/src/net/tls_kex.rs::pq_first_provider()` puts `X25519MLKEM768` at the head of `kx_groups` and is unit-tested (`pq_group_is_first`, `classical_group_is_dropped_when_required`). reqwest picks the process default provider, or the aws-lc-rs default if none is installed (`ic/vendor/reqwest/src/async_impl/client.rs:2499`). **Holdout:** `ic/src/main.rs` installs the *ring* provider process-wide, and ring has no PQ groups. The helper is ready; switching the process provider is #1053's migration step. | `LUNARWING_TLS_KEX_POLICY` (helper; wiring is #1053) | llm/http | Provider ready, process default still ring |
+| 4 | PostgreSQL TLS | `ic/src/db/tls.rs::make_rustls_connector` | explicit `rustls::crypto::ring::default_provider()` — no PQ groups | Source pin at `ic/src/db/tls.rs:45`; rustls 0.23.48 marks the ring helper deprecated for exactly this reason. | `LUNARWING_DB_TLS_KEX_POLICY` (planned, #1053) | db | **Classical holdout** (#1053) |
+| 5 | XMPP client TLS | `ic/src/channels/xmpp/` via `tokio-xmpp` + rustls | process default provider → ring today | `ic/src/main.rs:48` installs ring; tokio-xmpp uses that. No per-connection provider override. | none (inherits process default) | channels/xmpp | Classical until #1053 |
+| 6 | NetBird tunnel | `ic/src/tunnel/netbird.rs` | Curve25519 ECDH + ChaCha20-Poly1305 in WireGuard, via the host `netbird` binary (0.74.2 here; not Cargo-pinned) | `NetBirdTunnel::start` now logs `curve`, `cipher`, `quantum_resistance`, `rosenpass`, and `wireguard_psk=present\|absent` from `netbird status --json` (`quantumResistance` was `false` on this host). No key bytes. | none yet (`LUNARWING_NETBIRD_ROSENPASS` is #1054) | tunnel | **Classical holdout** (#1054) |
+| 7 | Sandbox tunnel sidecar / kernel WireGuard | `ic/src/sandbox/tunnel_sidecar.rs` | Curve25519 ECDH (`wg`) | Sidecar image and config come from the operator; the config path is hashed into the sidecar fingerprint but the algorithm is fixed by WireGuard itself. | none | sandbox | **Classical** (#1054 design decision) |
+| 8 | OMEMO (XMPP E2EE) | `ic/src/channels/xmpp/omemo/` (`x3dh.rs`, `ratchet.rs`) | X25519 X3DH + Double Ratchet; AES-256-GCM + HKDF-SHA256 inside the ratchet | `ratchet.rs:4-11` imports `Aes256Gcm`, `Hkdf`, `x25519_dalek`. XEP-0384 0.9.1 has no PQ slot; a local KEM addition would be a new protocol. | none | channels/xmpp | **Classical, not near-term** |
+| 9 | Tenant Traefik + ACME | `ic/scripts/` (mt-admin tenant templates) | TLS termination algorithm family and key size are Traefik/Go defaults; ACME account key algorithm is ACME-client default | Deployment-side, outside the rustls configuration. A separate proxy termination hop cannot be upgraded by LunarWing client changes. | none | ops/multi-tenant | **External, unverified from here** |
+| 10 | At-rest secrets | `ic/src/secrets/crypto.rs` | AES-256-GCM + HKDF-SHA256 under a random ≥32-byte master secret | `crypto.rs:3` documents the scheme; no KEM involved, so PQ changes nothing. | n/a | secrets | **In scope, correct** |
+| 11 | SSH host-key and user authentication | `ic/src/bridge/ssh_hostkeys.rs` | Ed25519 / ECDSA host keys, RSA rejected; Ed25519 user keys | `HOST_KEY_ALGORITHMS` in `ssh_client.rs` and `map_connect_error`'s RSA rejection message. | n/a | bridge/ssh | **Classical signatures** (PQ KEX does not cover authentication) |
+
+## Downgrade detection
+
+Two independent checks, both fail closed:
+
+- **SSH:** `kex_done` classifies every completed key exchange (initial *and*
+  rekey) with `classify_negotiated_kex` and records the negotiated `kex`,
+  host-key algorithm, and cipher on the session
+  (`VerifiedSession::negotiated_algorithms`). A classical session under
+  `hybrid-required` returns `KexVerdict::Downgraded`, logs
+  `SSH KEX negotiated (classical) below hybrid-required policy` at `warn`, and
+  aborts the handshake with `SshBridgeError::KexPolicyViolation`.
+- **TLS:** `ic/src/net/tls_kex.rs::classify_tls_kex` maps a negotiated group to
+  `Hybrid` / `ClassicalFallback` / `Downgraded` against the configured policy.
+  Under `hybrid-required` the provider's `kx_groups` list drops every classical
+  group, so a classical-only server produces a handshake failure rather than a
+  silent classical session.
+
+## `cargo audit` delta (lockfile at the time of writing)
+
+Run: `.ci-bin/cargo-audit audit --file ic/Cargo.lock` on 2026-12-06.
+
+Versions in `ic/Cargo.lock` for the crypto-relevant crates named by this work
+item:
+
+| Crate | Version | Advisories |
+|---|---|---|
+| russh | 0.65.4 (vendored, `SAFE_KEX_ORDER` at `ic/vendor/russh/src/negotiation.rs:165`) | none |
+| rustls | 0.23.48 (current) and 0.22.4 (libsql remote-replica chain) | RUSTSEC-2026-0346, RUSTSEC-2026-0349 — both on 0.22.4 only, reachable only with the opt-in `libsql-remote-replica` feature |
+| rustls-webpki | 0.103.17 (current) and 0.102.8 | RUSTSEC-2026-0098, -0049, -0382, -0099, -0104 — all on 0.102.8, same opt-in feature |
+| aws-lc-rs | 1.19.0 | none |
+| ring | 0.17.14 | none |
+| snow | not in the tree (no Noise implementation in `ic/`) | n/a |
+| netbird-manager | not a crate here — `netbird` is an external binary, host-supplied | n/a |
+| rosenpass | not in `ic/Cargo.lock` (transitive of the NetBird binary, not of the daemon) | n/a; RUSTSEC-2025-0137 against 0.2.2 is tracked by #1054 |
+
+Pre-existing, unrelated to these paths: RUSTSEC-2026-0258 (`h2` 0.3.27 under the
+libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
+
+## Follow-ups that own the holdouts
+
+- **#1052** — SSH hybrid proof and policy enforcement. Landed; rows 1 and 2 above
+  are its result.
+- **#1053** — PostgreSQL TLS provider migration, and the process-wide
+  provider decision that also fixes rows 3 and 5. Owns
+  `LUNARWING_DB_TLS_KEX_POLICY`.
+- **#1054** / **#1064** — Rosenpass (deprecated upstream in NetBird 0.82.0) for
+  rows 6 and 7. Needs rosenpass ≥ 0.2.3 for RUSTSEC-2025-0137, and must not be
+  enabled where `wireguard_psk` is already set.
+- **OMEMO** — versioned hybrid X3DH extension, namespace + bundle format, no
+  local protocol fork. No item number yet.
+
+## Telemetry
+
+| Path | Emitting site | Fields |
+|---|---|---|
+| SSH | `ClientHandler::kex_done` | `host`, `kex`, `host_key_alg`, `cipher`, `policy` |
+| NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
+| TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, called by whichever client builds the connector | `group`, `cipher_suite`, `policy`, verdict |
+
+Three tests back that:
+
+- `ic/tests/tls_kex_policy.rs` runs a rustls server pinned to one group per case
+  and drives the policy provider against it: hybrid under both hybrid policies,
+  classical fallback under `hybrid-first`, and both mismatch pairs failing closed.
+- `ic/tests/ssh_kex_policy.rs::negotiated_algorithms_are_recorded_without_key_material`
+  reads `VerifiedSession::negotiated_algorithms()` and asserts the recorded
+  `kex`, `host_key_alg`, and `cipher` fields carry no host or user key blob.
+  It asserts on state rather than captured log output because sibling tests
+  install process-global subscribers.
+- `ic/src/net/tls_kex.rs::telemetry_logs_algorithm_names_only` asserts the
+  emitted row carries the group and cipher names and no base64 characters.
+
