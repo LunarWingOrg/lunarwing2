@@ -296,6 +296,11 @@ def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | N
     return "; ".join(parts) or "baseURL matches the rendered endpoint"
 
 
+def _document_error(document: str, error: str) -> str:
+    """One report entry, without repeating a path the reader message has."""
+    return error if document in error else f"{document}: {error}"
+
+
 def _document_detail(unreadable_documents: list[str]) -> str:
     """Detail rung for a project document that exists but cannot be scored."""
     return f"project document unreadable: {unreadable_documents}"
@@ -329,7 +334,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         parsed, error = None, str(exc)
     if parsed is None:
         if error is not None:
-            detail = f"config {config} is unreadable: {error}"
+            detail = f"config {config} is unreadable: {error.removeprefix(config).lstrip(': ')}"
         else:
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
@@ -358,7 +363,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
             overlaid_parsed, document_error = None, str(exc)
         if overlaid_parsed is None:
             if document_error is not None:
-                unreadable_documents.append(f"{document}: {document_error}")
+                unreadable_documents.append(_document_error(document, document_error))
             continue
         apply(_providers(overlaid_parsed))
         selected = _model_provider(overlaid_parsed.get("model"))
