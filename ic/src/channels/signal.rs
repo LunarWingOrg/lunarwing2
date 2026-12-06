@@ -266,9 +266,9 @@ impl SignalChannel {
         )
         .await
         .map_err(|e| ChannelError::SendFailed {
-                name: "signal".to_string(),
-                reason: format!("RPC request failed to {}: {e}", Self::redact_url(&url)),
-            })?;
+            name: "signal".to_string(),
+            reason: format!("RPC request failed to {}: {e}", Self::redact_url(&url)),
+        })?;
 
         let status = resp.status();
         let is_success = status.is_success();
@@ -416,9 +416,9 @@ impl SignalChannel {
         )
         .await
         .map_err(|e| ChannelError::SendFailed {
-                name: "signal".to_string(),
-                reason: format!("RPC request failed to {}: {e}", Self::redact_url(&url)),
-            })?;
+            name: "signal".to_string(),
+            reason: format!("RPC request failed to {}: {e}", Self::redact_url(&url)),
+        })?;
 
         // 201 = success with no body (e.g. typing indicators).
         if resp.status().as_u16() == 201 {
@@ -1080,9 +1080,9 @@ impl Channel for SignalChannel {
         )
         .await
         .map_err(|e| ChannelError::HealthCheckFailed {
-                name: "signal".to_string(),
-                reason: format!("{}: {e}", Self::redact_url(&url)),
-            })?;
+            name: "signal".to_string(),
+            reason: format!("{}: {e}", Self::redact_url(&url)),
+        })?;
 
         if resp.status().is_success() {
             Ok(())

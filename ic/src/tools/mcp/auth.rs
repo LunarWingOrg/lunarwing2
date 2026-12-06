@@ -650,9 +650,10 @@ pub async fn register_client(
         token_endpoint_auth_method: "none".to_string(), // Public client (no secret)
     };
 
-    let response = crate::net::tls_kex::send_observed(client.post(registration_endpoint).json(&request))
-        .await
-        .map_err(|e| AuthError::DiscoveryFailed(format!("DCR request failed: {}", e)))?;
+    let response =
+        crate::net::tls_kex::send_observed(client.post(registration_endpoint).json(&request))
+            .await
+            .map_err(|e| AuthError::DiscoveryFailed(format!("DCR request failed: {}", e)))?;
 
     if !response.status().is_success() {
         let status = response.status();

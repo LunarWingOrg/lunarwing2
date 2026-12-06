@@ -133,13 +133,14 @@ impl OnlineDiscovery {
             urlencoding::encode(query)
         );
 
-        let response = match crate::net::tls_kex::send_observed(self.http_client.get(&search_url)).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!("GitHub search failed: {}", e);
-                return Vec::new();
-            }
-        };
+        let response =
+            match crate::net::tls_kex::send_observed(self.http_client.get(&search_url)).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::debug!("GitHub search failed: {}", e);
+                    return Vec::new();
+                }
+            };
 
         if !response.status().is_success() {
             tracing::debug!("GitHub search returned {}", response.status());

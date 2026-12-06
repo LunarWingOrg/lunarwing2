@@ -734,12 +734,12 @@ async fn validate_channel_credentials(
     let response = crate::net::tls_kex::send_observed(client.get(parsed.clone()))
         .await
         .map_err(|e| {
-        ChannelSetupError::Network(format!(
-            "Validation request to {} failed: {}",
-            target,
-            describe_validation_request_error(&e)
-        ))
-    })?;
+            ChannelSetupError::Network(format!(
+                "Validation request to {} failed: {}",
+                target,
+                describe_validation_request_error(&e)
+            ))
+        })?;
 
     if response.status().is_success() {
         Ok(())

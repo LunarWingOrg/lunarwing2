@@ -1179,13 +1179,12 @@ mod tests {
             .build()
             .expect("runtime");
         let body = runtime.block_on(async {
-            let client =
-                super::configure_fetch_client_builder(
-                    crate::net::tls_kex::observed_client_builder().proxy(proxy),
-                )
-                    .resolve_to_addrs("pinned.test", &addresses)
-                    .build()
-                    .expect("client");
+            let client = super::configure_fetch_client_builder(
+                crate::net::tls_kex::observed_client_builder().proxy(proxy),
+            )
+            .resolve_to_addrs("pinned.test", &addresses)
+            .build()
+            .expect("client");
             client
                 .get(format!("http://pinned.test:{port}/"))
                 .send()

@@ -240,20 +240,19 @@ impl SkillCatalog {
     async fn fetch_search(&self, query: &str) -> CatalogSearchOutcome {
         let url = format!("{}/api/v1/search", self.registry_url);
 
-        let response = match crate::net::tls_kex::send_observed(
-            self.client.get(&url).query(&[("q", query)]),
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                tracing::warn!("Catalog search failed (network): {}", e);
-                return CatalogSearchOutcome {
-                    results: Vec::new(),
-                    error: Some("Registry unreachable".to_string()),
-                };
-            }
-        };
+        let response =
+            match crate::net::tls_kex::send_observed(self.client.get(&url).query(&[("q", query)]))
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    tracing::warn!("Catalog search failed (network): {}", e);
+                    return CatalogSearchOutcome {
+                        results: Vec::new(),
+                        error: Some("Registry unreachable".to_string()),
+                    };
+                }
+            };
 
         if !response.status().is_success() {
             let status = response.status();

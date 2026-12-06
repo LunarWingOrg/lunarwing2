@@ -231,9 +231,10 @@ async fn get(
         .build()
         .map_err(|e| e.to_string())?;
     // Drive the production telemetry path, not just the extension.
-    let response = tls_kex::send_observed(client.get(format!("https://localhost:{}/", address.port())))
-        .await
-        .map_err(|e| e.to_string())?;
+    let response =
+        tls_kex::send_observed(client.get(format!("https://localhost:{}/", address.port())))
+            .await
+            .map_err(|e| e.to_string())?;
     let info = response
         .extensions()
         .get::<reqwest::tls::TlsInfo>()

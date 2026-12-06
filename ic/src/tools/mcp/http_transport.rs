@@ -151,14 +151,14 @@ impl McpTransport for HttpMcpTransport {
         let response = crate::net::tls_kex::send_observed(req_builder)
             .await
             .map_err(|e| {
-            let mut chain = format!("[{}] MCP HTTP request failed: {}", self.server_name, e);
-            let mut source = std::error::Error::source(&e);
-            while let Some(cause) = source {
-                chain.push_str(&format!(" -> {}", cause));
-                source = cause.source();
-            }
-            ToolError::ExternalService(chain)
-        })?;
+                let mut chain = format!("[{}] MCP HTTP request failed: {}", self.server_name, e);
+                let mut source = std::error::Error::source(&e);
+                while let Some(cause) = source {
+                    chain.push_str(&format!(" -> {}", cause));
+                    source = cause.source();
+                }
+                ToolError::ExternalService(chain)
+            })?;
 
         // Extract session ID from response headers before consuming the body.
         if let Some(ref session_manager) = self.session_manager
@@ -390,16 +390,15 @@ impl HttpMcpTransport {
                 request = request.header(key.as_str(), value.as_str());
             }
         }
-        let response = crate::net::tls_kex::send_observed(
-            request.header("Mcp-Session-Id", session_id),
-        )
-        .await
-        .map_err(|error| {
-                ToolError::ExternalService(format!(
-                    "[{}] Failed to terminate MCP HTTP session: {}",
-                    self.server_name, error
-                ))
-            })?;
+        let response =
+            crate::net::tls_kex::send_observed(request.header("Mcp-Session-Id", session_id))
+                .await
+                .map_err(|error| {
+                    ToolError::ExternalService(format!(
+                        "[{}] Failed to terminate MCP HTTP session: {}",
+                        self.server_name, error
+                    ))
+                })?;
         if response.status().is_success()
             || response.status() == reqwest::StatusCode::NOT_FOUND
             || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED

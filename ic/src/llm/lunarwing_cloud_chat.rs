@@ -273,9 +273,9 @@ impl LunarWingCloudChatProvider {
         )
         .await
         .map_err(|e| LlmError::RequestFailed {
-                provider: "lunarwing_cloud_chat".to_string(),
-                reason: e.to_string(),
-            })?;
+            provider: "lunarwing_cloud_chat".to_string(),
+            reason: e.to_string(),
+        })?;
 
         let status = response.status();
         // Extract Retry-After header before consuming the response body.
@@ -364,9 +364,9 @@ impl LunarWingCloudChatProvider {
         )
         .await
         .map_err(|e| LlmError::RequestFailed {
-                provider: "lunarwing_cloud_chat".to_string(),
-                reason: format!("Failed to fetch models: {}", e),
-            })?;
+            provider: "lunarwing_cloud_chat".to_string(),
+            reason: format!("Failed to fetch models: {}", e),
+        })?;
 
         let status = response.status();
         let response_text = response.text().await.map_err(|e| LlmError::RequestFailed {
@@ -866,9 +866,9 @@ async fn fetch_pricing(
     )
     .await
     .map_err(|e| LlmError::RequestFailed {
-            provider: "lunarwing_cloud_chat".to_string(),
-            reason: format!("Failed to fetch pricing: {}", e),
-        })?;
+        provider: "lunarwing_cloud_chat".to_string(),
+        reason: format!("Failed to fetch pricing: {}", e),
+    })?;
 
     if !response.status().is_success() {
         return Err(LlmError::RequestFailed {

@@ -616,22 +616,22 @@ impl ChannelStoreData {
             let response = crate::net::tls_kex::send_observed(request.timeout(timeout))
                 .await
                 .map_err(|e| {
-                // reqwest's Display appends the full URL (`... for url (...)`);
-                // for a query-param credential injection that URL carries the
-                // encoded secret, so it is stripped before walking the chain.
-                // The boundary redaction remains a second layer (WI#408).
-                let e = e.without_url();
-                // Walk the full error chain so we get the actual root cause
-                // (DNS, TLS, connection refused, etc.) instead of just
-                // "error sending request for url (...)".
-                let mut chain = format!("HTTP request failed: {}", e);
-                let mut source = std::error::Error::source(&e);
-                while let Some(cause) = source {
-                    chain.push_str(&format!(" -> {}", cause));
-                    source = cause.source();
-                }
-                chain
-            })?;
+                    // reqwest's Display appends the full URL (`... for url (...)`);
+                    // for a query-param credential injection that URL carries the
+                    // encoded secret, so it is stripped before walking the chain.
+                    // The boundary redaction remains a second layer (WI#408).
+                    let e = e.without_url();
+                    // Walk the full error chain so we get the actual root cause
+                    // (DNS, TLS, connection refused, etc.) instead of just
+                    // "error sending request for url (...)".
+                    let mut chain = format!("HTTP request failed: {}", e);
+                    let mut source = std::error::Error::source(&e);
+                    while let Some(cause) = source {
+                        chain.push_str(&format!(" -> {}", cause));
+                        source = cause.source();
+                    }
+                    chain
+                })?;
 
             let status = response.status().as_u16();
             let response_headers = guest_response_headers(response.headers());

@@ -180,9 +180,9 @@ impl SessionManager {
         )
         .await
         .map_err(|e| LlmError::SessionRenewalFailed {
-                provider: "lunarwing_cloud".to_string(),
-                reason: format!("Validation request failed: {}", e),
-            })?;
+            provider: "lunarwing_cloud".to_string(),
+            reason: format!("Validation request failed: {}", e),
+        })?;
 
         if response.status().is_success() {
             return Ok(());

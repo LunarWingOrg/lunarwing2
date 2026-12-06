@@ -312,9 +312,7 @@ pub fn log_completed_handshake(policy: TlsKexPolicy, tls_info: Option<&reqwest::
     let Some(info) = tls_info else {
         return;
     };
-    let group = info
-        .key_exchange_group()
-        .and_then(group_from_reported_name);
+    let group = info.key_exchange_group().and_then(group_from_reported_name);
     let cipher_suite = info.cipher_suite().unwrap_or("unknown");
     log_negotiated_tls(policy, group, cipher_suite);
 }
@@ -359,9 +357,7 @@ pub fn observed_client_builder() -> reqwest::ClientBuilder {
 /// what puts [`reqwest::tls::TlsInfo`] on the response. A `http://` response
 /// has none and logs nothing. Errors pass through unchanged so call sites keep
 /// their own mapping.
-pub async fn send_observed(
-    request: reqwest::RequestBuilder,
-) -> reqwest::Result<reqwest::Response> {
+pub async fn send_observed(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
     let response = request.send().await?;
     log_response_handshake(&response);
     Ok(response)
@@ -429,7 +425,10 @@ mod tests {
             Some(HYBRID_GROUP)
         );
         assert_eq!(group_from_reported_name("X25519"), Some(NamedGroup::X25519));
-        assert_eq!(group_from_reported_name("secp384r1"), Some(NamedGroup::secp384r1));
+        assert_eq!(
+            group_from_reported_name("secp384r1"),
+            Some(NamedGroup::secp384r1)
+        );
         assert_eq!(group_from_reported_name("not-a-group"), None);
     }
 

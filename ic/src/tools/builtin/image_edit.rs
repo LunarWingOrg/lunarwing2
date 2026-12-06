@@ -248,7 +248,9 @@ impl ImageEditTool {
                 .json(&request_body),
         )
         .await
-        .map_err(|e| ToolError::ExecutionFailed(format!("Fallback image generation failed: {e}")))?;
+        .map_err(|e| {
+            ToolError::ExecutionFailed(format!("Fallback image generation failed: {e}"))
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();
