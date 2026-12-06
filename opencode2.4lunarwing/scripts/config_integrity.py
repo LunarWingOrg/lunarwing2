@@ -455,7 +455,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         and not unreadable_documents
     )
     if record_error is not None:
-        detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
+        detail = f"rendered endpoint record {record_path} is unreadable: {_document_error(record_path, record_error)}"
         if mismatched or unresolved or unknown_model is not None:
             detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
         if unreadable_documents:
