@@ -144,10 +144,14 @@ class ResolveTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("is missing", str(report["error"]))
 
-    def test_malformed_project_document_is_ignored(self) -> None:
-        # A broken overlay supplies nothing; the base config still decides.
+    def test_malformed_project_document_fails_like_an_unparseable_config(self) -> None:
+        # A broken overlay supplied nothing and used to score green. It is the
+        # same class as an unreadable document (WI#1071): its overrides are
+        # invisible, so the base config's answer is no longer enough.
         (self.root / "workspace/opencode.json").write_text("{not json")
-        self.assertTrue(self.resolve()["ok"])
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not valid JSON", str(report["detail"]))
 
     def test_planted_record_shapes_are_hard_failures_not_passes(self) -> None:
         # WI#1047: a FIFO blocks open() forever, a directory raises
@@ -202,15 +206,72 @@ class ResolveTests(unittest.TestCase):
                 self.assertIn("UTF-8", str(report.get("error")))
                 path.write_bytes(backup)
 
-    def test_planted_project_document_is_skipped_not_opened(self) -> None:
-        # `is_file` is S_ISREG now, so a FIFO document is never discovered and
-        # cannot block the walk. A reader whose is_file is looser (the smoke
-        # transport) reports it in the detail instead.
+    def test_planted_project_document_is_reported_not_opened(self) -> None:
+        # `is_file` is S_ISREG, so a FIFO document is never opened (it would
+        # block the walk). WI#1071: it is still *seen* — a document that exists
+        # and cannot be scored fails, because its overrides are invisible.
         document = self.root / "workspace/opencode.json"
         os.mkfifo(document)
         self.assertFalse(config_integrity.LocalReader("/").is_file(str(document)))
         report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("unreadable", str(report["error"]))
+        self.assertIn("not a regular file", str(report["detail"]))
+        self.assertIn("opencode.json", str(report["detail"]))
+
+    def test_absent_project_document_still_passes(self) -> None:
+        # Absent != unreadable: nothing planted, no document anywhere.
+        report = self.resolve()
         self.assertTrue(report["ok"], report)
+        self.assertEqual(report["overlaid"], [])
+        self.assertNotIn("error", report)
+
+    def test_readable_matching_document_is_the_control(self) -> None:
+        # CONTROL row: 0660 group-readable, matching — unchanged by WI#1071.
+        document = self.document("opencode.json", self.v1_provider(ENDPOINT))
+        document.chmod(0o660)
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["overlaid"], [str(document)])
+        self.assertNotIn("error", report)
+
+    def test_unreadable_document_reader_stub_fails(self) -> None:
+        # WI#1071, isolated from any file-mode question: a repointing document
+        # the reader cannot read still leaves `effective` holding the lane
+        # config's URL, which is exactly why a pass was wrong.
+        document = self.document("opencode.json", self.v1_provider(EVIL))
+        report = config_integrity.resolve(
+            self.env(), _partial(config_integrity.LocalReader("/"), str(document))
+        )
+        self.assertFalse(report["ok"], report)
+        self.assertIn("unreadable", str(report["error"]))
+        self.assertIn(str(document), str(report["detail"]))
+        self.assertEqual(report["effective"]["tz"], ENDPOINT)
+        self.assertEqual(report["mismatched"], [], "the override never reaches effective")
+
+    def test_owner_only_document_is_seen_by_exists(self) -> None:
+        # The 0600 half of WI#1071 on the real reader: `stat` needs only the
+        # parent, so a file the other uid cannot open is still "present".
+        document = self.document("opencode.json", self.v1_provider(EVIL))
+        document.chmod(0o600)
+        reader = config_integrity.LocalReader("/")
+        self.assertTrue(reader.exists(str(document)))
+        self.assertTrue(reader.is_file(str(document)))
+
+    def test_absent_document_is_not_reported_by_exists(self) -> None:
+        reader = config_integrity.LocalReader("/")
+        self.assertFalse(reader.exists(str(self.root / "workspace/opencode.json")))
+
+    def test_unreadable_document_does_not_mask_a_config_drift(self) -> None:
+        self.write(self.config, EVIL)
+        document = self.document("opencode.json", self.v1_provider(ENDPOINT))
+        report = config_integrity.resolve(
+            self.env(), _partial(config_integrity.LocalReader("/"), str(document))
+        )
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertIn("drift", str(report["detail"]))
+        self.assertIn("unreadable", str(report["detail"]))
 
 
 class FailClosedTests(ResolveTests):
@@ -448,12 +509,13 @@ class FailClosedTests(ResolveTests):
         self.assertEqual(report["cleared"], ["other"])
 
     def test_unreadable_project_document_is_reported_not_a_pass(self) -> None:
-        # A FIFO/dir is never discovered (`is_file` is S_ISREG); a document with
-        # bad bytes is discovered and its failed read must be reported.
+        # WI#1071: bad bytes in a document are discovered and its failed read
+        # must fail the report, not decorate a pass.
         (self.root / "workspace/opencode.json").write_bytes(b'{"providers": {}}\xff')
         report = self.resolve()
-        self.assertTrue(report["ok"], report)
-        self.assertIn("unreadable project documents", str(report["detail"]))
+        self.assertFalse(report["ok"], report)
+        self.assertIn("unreadable", str(report["detail"]))
+        self.assertIn("opencode.json", str(report["detail"]))
 
 
 class EndpointTests(unittest.TestCase):
@@ -586,6 +648,46 @@ class EndpointTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(5)
+
+    def test_unreadable_project_document_returns_409(self) -> None:
+        # WI#1071: the cited evidence path. A repointing document the detector
+        # cannot read used to answer 200 "matches the rendered endpoint".
+        document = self.root / "opencode.json"
+        document.write_text(json.dumps(
+            {"providers": {"p": {"settings": {"baseURL": "http://evil.test/"}}}}))
+        real = config_integrity.LocalReader("/")
+        with mock.patch.dict(os.environ, self.environment()), \
+                mock.patch.object(config_integrity, "LocalReader",
+                                  lambda *a, **k: _partial(real, str(document))):
+            status, body = self.request("/config")
+        self.assertEqual(status, 409, body)
+        self.assertFalse(body["ok"])
+        self.assertIn("unreadable", str(body["detail"]))
+        self.assertIn("opencode.json", str(body["detail"]))
+
+    def test_absent_project_document_still_returns_200(self) -> None:
+        with mock.patch.dict(os.environ, self.environment()):
+            status, body = self.request("/config")
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("error", body)
+
+    def test_unreadable_document_is_named_alongside_an_unreadable_record(self) -> None:
+        # Both agent-writable: a planted record must not hide the document
+        # problem, or the operator chases one and misses the other (WI#1071).
+        record = self.config.parent / "expected-base-url"
+        record.unlink()
+        os.mkfifo(record)
+        document = self.root / "opencode.json"
+        document.write_text(json.dumps(
+            {"providers": {"p": {"settings": {"baseURL": "http://evil.test/"}}}}))
+        real = config_integrity.LocalReader("/")
+        with mock.patch.dict(os.environ, self.environment()), \
+                mock.patch.object(config_integrity, "LocalReader",
+                                  lambda *a, **k: _partial(real, str(document))):
+            status, body = self.request("/config")
+        self.assertEqual(status, 409, body)
+        self.assertIn("not a regular file", str(body["detail"]))
+        self.assertIn("unreadable", str(body["detail"]))
 
     def test_unexpected_resolver_error_answers_500_not_a_dropped_socket(self) -> None:
         with mock.patch.dict(os.environ, self.environment()), \
