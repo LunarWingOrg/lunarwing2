@@ -579,7 +579,7 @@ impl ChannelStoreData {
             // Never follow redirects: reqwest's default policy keeps custom
             // credential headers across hosts and skips the allowlist; the
             // 3xx is returned to the guest (redacted) like the tool wrapper.
-            let client_builder = reqwest::Client::builder()
+            let client_builder = crate::net::tls_kex::observed_client_builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none());
             let client_builder = match &vetted_target {
@@ -613,23 +613,25 @@ impl ChannelStoreData {
             // Send request with caller-specified timeout (default 30s, max 5min).
             let timeout_ms = timeout_ms.unwrap_or(30_000).min(300_000) as u64;
             let timeout = std::time::Duration::from_millis(timeout_ms);
-            let response = request.timeout(timeout).send().await.map_err(|e| {
-                // reqwest's Display appends the full URL (`... for url (...)`);
-                // for a query-param credential injection that URL carries the
-                // encoded secret, so it is stripped before walking the chain.
-                // The boundary redaction remains a second layer (WI#408).
-                let e = e.without_url();
-                // Walk the full error chain so we get the actual root cause
-                // (DNS, TLS, connection refused, etc.) instead of just
-                // "error sending request for url (...)".
-                let mut chain = format!("HTTP request failed: {}", e);
-                let mut source = std::error::Error::source(&e);
-                while let Some(cause) = source {
-                    chain.push_str(&format!(" -> {}", cause));
-                    source = cause.source();
-                }
-                chain
-            })?;
+            let response = crate::net::tls_kex::send_observed(request.timeout(timeout))
+                .await
+                .map_err(|e| {
+                    // reqwest's Display appends the full URL (`... for url (...)`);
+                    // for a query-param credential injection that URL carries the
+                    // encoded secret, so it is stripped before walking the chain.
+                    // The boundary redaction remains a second layer (WI#408).
+                    let e = e.without_url();
+                    // Walk the full error chain so we get the actual root cause
+                    // (DNS, TLS, connection refused, etc.) instead of just
+                    // "error sending request for url (...)".
+                    let mut chain = format!("HTTP request failed: {}", e);
+                    let mut source = std::error::Error::source(&e);
+                    while let Some(cause) = source {
+                        chain.push_str(&format!(" -> {}", cause));
+                        source = cause.source();
+                    }
+                    chain
+                })?;
 
             let status = response.status().as_u16();
             let response_headers = guest_response_headers(response.headers());

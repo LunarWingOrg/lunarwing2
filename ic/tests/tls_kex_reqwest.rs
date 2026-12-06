@@ -226,15 +226,15 @@ async fn get(
     ca: &CertificateDer<'static>,
 ) -> Result<String, String> {
     let config = tls_kex::policy_client_config(policy, [ca.clone()]).map_err(|e| e.to_string())?;
-    let client = tls_kex::observe_client_builder(reqwest::Client::builder())
+    let client = tls_kex::observed_client_builder()
         .tls_backend_preconfigured(config)
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .get(format!("https://localhost:{}/", address.port()))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    // Drive the production telemetry path, not just the extension.
+    let response =
+        tls_kex::send_observed(client.get(format!("https://localhost:{}/", address.port())))
+            .await
+            .map_err(|e| e.to_string())?;
     let info = response
         .extensions()
         .get::<reqwest::tls::TlsInfo>()
@@ -249,6 +249,7 @@ async fn get(
 }
 
 /// Serve one request, run one client attempt, and collect both outcomes.
+#[tracing_test::traced_test]
 fn run(
     server_group: rustls::NamedGroup,
     policy: TlsKexPolicy,
@@ -264,6 +265,21 @@ fn run(
         .expect("runtime");
     let client_result = runtime.block_on(get(policy, address, &certs.2));
     let server_handshake_ok = server.join().expect("server thread");
+    // The telemetry row must carry the group and cipher suite and no key
+    // material (base64 blobs are the only thing that would show up).
+    if client_result.is_ok() {
+        logs_assert(|lines: &[&str]| {
+            let row = lines
+                .iter()
+                .find(|line| line.contains("TLS KEX negotiated"))
+                .ok_or_else(|| format!("no KEX telemetry row: {lines:?}"))?;
+            if row.contains("cipher_suite") && !row.contains('+') && !row.contains('/') {
+                Ok(())
+            } else {
+                Err(format!("row lacks fields or has key material: {row}"))
+            }
+        });
+    }
     (client_result, server_handshake_ok)
 }
 

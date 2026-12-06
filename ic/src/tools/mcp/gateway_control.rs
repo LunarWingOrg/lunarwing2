@@ -448,7 +448,7 @@ fn router_with_timeouts(
     // Connect/time-to-headers is bounded explicitly at the call site and
     // `read_timeout` resets after every chunk, so only genuinely stalled
     // upstreams are cut; buffered bodies get their own overall deadline.
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls_kex::observed_client_builder()
         .connect_timeout(timeouts.overall)
         .read_timeout(timeouts.read)
         .build()
@@ -620,12 +620,13 @@ async fn proxy_mcp(State(state): State<Arc<GatewayState>>, request: Request) -> 
     // bounded per chunk by the client's read timeout.
     let upstream = tokio::time::timeout(
         state.timeouts.overall,
-        state
-            .client
-            .request(method, &route.upstream)
-            .headers(upstream_headers)
-            .body(body)
-            .send(),
+        crate::net::tls_kex::send_observed(
+            state
+                .client
+                .request(method, &route.upstream)
+                .headers(upstream_headers)
+                .body(body),
+        ),
     )
     .await;
     let response = match upstream {

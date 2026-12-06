@@ -28,7 +28,7 @@ impl ChatCompletionsTranscriptionProvider {
     /// Create a new provider with the given API key.
     pub fn new(api_key: SecretString) -> Self {
         Self {
-            client: match reqwest::Client::builder()
+            client: match crate::net::tls_kex::observed_client_builder()
                 .timeout(std::time::Duration::from_secs(120))
                 .build()
             {
@@ -107,17 +107,17 @@ impl TranscriptionProvider for ChatCompletionsTranscriptionProvider {
 
         let url = format!("{}/v1/chat/completions", self.base_url);
 
-        let response = self
-            .client
-            .post(&url)
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.api_key.expose_secret()),
-            )
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| TranscriptionError::RequestFailed(e.to_string()))?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.api_key.expose_secret()),
+                )
+                .json(&body),
+        )
+        .await
+        .map_err(|e| TranscriptionError::RequestFailed(e.to_string()))?;
 
         let status = response.status();
         if !status.is_success() {

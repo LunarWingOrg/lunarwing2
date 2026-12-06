@@ -66,7 +66,7 @@ impl VisionEnrichmentMiddleware {
         auth_token: Option<SecretString>,
     ) -> Result<Self, VisionEnrichmentConfigError> {
         let endpoint = vision_endpoint(service_url)?;
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .no_proxy()
@@ -161,7 +161,7 @@ impl VisionEnrichmentMiddleware {
             request = request.bearer_auth(token.expose_secret());
         }
 
-        let response = request.send().await?;
+        let response = crate::net::tls_kex::send_observed(request).await?;
         if !response.status().is_success() {
             return Err(VisionEnrichmentError::HttpStatus(
                 response.status().as_u16(),

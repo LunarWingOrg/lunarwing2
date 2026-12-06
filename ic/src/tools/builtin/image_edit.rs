@@ -38,7 +38,7 @@ impl ImageEditTool {
         model: String,
         base_dir: Option<PathBuf>,
     ) -> Self {
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(std::time::Duration::from_secs(180))
             .build()
             .unwrap_or_default();
@@ -171,14 +171,14 @@ impl Tool for ImageEditTool {
                     .file_name("image"),
             );
 
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(self.api_key.expose_secret())
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("Image edit request failed: {e}")))?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .bearer_auth(self.api_key.expose_secret())
+                .multipart(form),
+        )
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Image edit request failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -241,16 +241,16 @@ impl ImageEditTool {
             "n": 1
         });
 
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(self.api_key.expose_secret())
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| {
-                ToolError::ExecutionFailed(format!("Fallback image generation failed: {e}"))
-            })?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .bearer_auth(self.api_key.expose_secret())
+                .json(&request_body),
+        )
+        .await
+        .map_err(|e| {
+            ToolError::ExecutionFailed(format!("Fallback image generation failed: {e}"))
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();

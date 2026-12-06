@@ -187,7 +187,7 @@ impl WorkerHttpClient {
     }
 
     fn build_client() -> reqwest::Client {
-        reqwest::Client::builder()
+        crate::net::tls_kex::observed_client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()
@@ -216,16 +216,14 @@ impl WorkerHttpClient {
         path: &str,
         context: &str,
     ) -> Result<T, WorkerError> {
-        let resp = self
-            .client
-            .get(self.url(path))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| WorkerError::ConnectionFailed {
-                url: self.orchestrator_url.clone(),
-                reason: e.to_string(),
-            })?;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client.get(self.url(path)).bearer_auth(&self.token),
+        )
+        .await
+        .map_err(|e| WorkerError::ConnectionFailed {
+            url: self.orchestrator_url.clone(),
+            reason: e.to_string(),
+        })?;
 
         if !resp.status().is_success() {
             return Err(WorkerError::OrchestratorRejected {
@@ -246,16 +244,16 @@ impl WorkerHttpClient {
         body: &B,
         context: &str,
     ) -> Result<T, WorkerError> {
-        let resp = self
-            .client
-            .post(self.url(path))
-            .bearer_auth(&self.token)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| WorkerError::LlmProxyFailed {
-                reason: format!("{}: {}", context, e),
-            })?;
+        let resp = crate::net::tls_kex::send_observed(
+            self.client
+                .post(self.url(path))
+                .bearer_auth(&self.token)
+                .json(body),
+        )
+        .await
+        .map_err(|e| WorkerError::LlmProxyFailed {
+            reason: format!("{}: {}", context, e),
+        })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
