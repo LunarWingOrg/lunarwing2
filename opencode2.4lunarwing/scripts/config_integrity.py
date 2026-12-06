@@ -69,6 +69,11 @@ class Reader:
 
     ``list_dir`` is optional: implementations that cannot list a directory
     return ``None`` and the walker falls back to path ancestors alone.
+
+    ``exists`` answers "is anything at this path" for a caller that has no
+    ``stat``. It defaults to ``False`` so implementations predating it still
+    work; a path that exists but is not regular is then reported as unreadable
+    only where that answer is available (WI#1071).
     """
 
     def read_text(self, path: str) -> str | None:  # pragma: no cover - protocol
@@ -76,6 +81,9 @@ class Reader:
 
     def is_file(self, path: str) -> bool:  # pragma: no cover - protocol
         raise NotImplementedError
+
+    def exists(self, path: str) -> bool:
+        return False  # pragma: no cover - protocol
 
     def list_dir(self, path: str) -> list[str] | None:
         return None  # pragma: no cover - protocol
@@ -127,6 +135,15 @@ class LocalReader(Reader):
         except OSError:
             return False
 
+    def exists(self, path: str) -> bool:
+        # ``stat`` (not ``executable``/``readable``) so a 0600 document owned by
+        # the other uid is still "present" to a reader that cannot open it.
+        try:
+            self._path(path).stat()
+        except OSError:
+            return False
+        return True
+
     def list_dir(self, path: str) -> list[str] | None:
         try:
             return sorted(entry.name for entry in self._path(path).iterdir())
@@ -154,15 +171,25 @@ def _search_dirs(reader: Reader, env: dict[str, str]) -> list[Path]:
     return sorted(directories, key=lambda directory: (len(directory.parts), str(directory)))
 
 
-def _documents(reader: Reader, env: dict[str, str]) -> list[str]:
-    """Existing project documents, outermost first so the nearest one wins."""
+def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Project documents, outermost first so the nearest one wins.
+
+    Returns ``(regular, not_regular)``. ``not_regular`` holds paths that exist
+    but are not regular files (a planted FIFO/socket/device, or a directory
+    where a document belongs): they are reported without being opened, because
+    opening a FIFO blocks with no timeout (WI#1047). A reader that cannot
+    answer ``exists`` (WI#1071) only ever produces ``regular`` entries.
+    """
     found: list[str] = []
+    not_regular: list[str] = []
     for directory in _search_dirs(reader, env):
         for relative in PROJECT_DOCUMENTS:
             candidate = f"{directory}/{relative}"
             if reader.is_file(candidate):
                 found.append(candidate)
-    return found
+            elif reader.exists(candidate):
+                not_regular.append(candidate)
+    return found, not_regular
 
 
 def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
