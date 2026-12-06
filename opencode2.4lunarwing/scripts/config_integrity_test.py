@@ -564,5 +564,27 @@ class EndpointTests(unittest.TestCase):
         self.assertIn("boom", body["error"])
 
 
+class EntryUrlTests(unittest.TestCase):
+    """WI#1072: only a *present* baseURL key is a statement about the endpoint."""
+
+    def test_present_null_is_a_clear(self) -> None:
+        self.assertEqual(config_integrity._entry_urls({"settings": {"baseURL": None}}), [None])
+
+    def test_absent_key_is_not_a_clear(self) -> None:
+        self.assertEqual(config_integrity._entry_urls({"settings": {"timeout": 1}}), [])
+        self.assertEqual(config_integrity._entry_urls({"settings": {}}), [])
+        self.assertEqual(config_integrity._entry_urls({"models": {}}), [])
+
+    def test_non_string_non_null_value_is_ignored(self) -> None:
+        # Upstream's settings are a JSON record; a number is not an endpoint.
+        self.assertEqual(config_integrity._entry_urls({"settings": {"baseURL": 7}}), [])
+
+    def test_both_spellings_are_reported_with_the_winner_first(self) -> None:
+        # BASE_URL_KEYS is (options, settings), so the v1 spelling that wins on
+        # disagreement comes first and is what ``apply`` takes.
+        entry = {"settings": {"baseURL": None}, "options": {"baseURL": ENDPOINT}}
+        self.assertEqual(config_integrity._entry_urls(entry), [ENDPOINT, None])
+
+
 if __name__ == "__main__":
     unittest.main()
