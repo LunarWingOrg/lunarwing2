@@ -211,6 +211,7 @@ FULL_VALIDATION_JOBS = (
     "rust-test-libsql",
     "rust-test-libsql-integration",
     "rust-test-wasm-channels",
+    "rust-test-kex-policy",
     "rust-test-postgres-integration",
     "cavepony-wasm",
     "architecture-boundaries",
@@ -863,6 +864,14 @@ def validate_test_shapes(merged: dict, errors: list[str]) -> None:
     expected = {
         "rust-check-postgres": ("--tests", "--features postgres"),
         "rust-check-libsql": ("--tests", "--features libsql"),
+        # WI#1074: the KEX wire proofs were implemented but in no job's
+        # --test list, so nothing compiled or ran them. The sshd bootstrap
+        # is part of the shape: without it ssh_kex_policy self-skips.
+        "rust-test-kex-policy": (
+            "--test tls_kex_policy",
+            "--test ssh_kex_policy",
+            "install-ssh-kex-test-server.sh",
+        ),
         "rust-test-postgres-integration": (
             "--features postgres,integration",
             "--test workspace_integration",

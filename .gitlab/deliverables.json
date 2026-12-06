@@ -22,7 +22,7 @@
       "manifest": "ic/Cargo.toml",
       "lockfile": "ic/Cargo.lock",
       "targets": ["lunarwing", "lunarwing_common", "lunarwing_safety", "lunarwing_skills", "lunarwing_engine", "lunarwing_health_metrics"],
-      "ci": ["rust-check-default", "rust-check-postgres", "rust-check-libsql", "rust-check-all-features", "rust-test-lib", "rust-test-libsql", "rust-test-libsql-integration", "rust-test-postgres-integration", "rustfmt", "rust-clippy-all", "cargo-deny", "cargo-metadata", "rust-msrv-check"],
+      "ci": ["rust-check-default", "rust-check-postgres", "rust-check-libsql", "rust-check-all-features", "rust-test-lib", "rust-test-libsql", "rust-test-libsql-integration", "rust-test-kex-policy", "rust-test-postgres-integration", "rustfmt", "rust-clippy-all", "cargo-deny", "cargo-metadata", "rust-msrv-check"],
       "triggers": ["ic/**", ".cargo/config.toml"]
     },
     {
