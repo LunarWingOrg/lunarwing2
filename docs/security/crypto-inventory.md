@@ -72,7 +72,9 @@ Two independent checks, both fail closed:
 
 ## `cargo audit` delta (lockfile at the time of writing)
 
-Run: `.ci-bin/cargo-audit audit --file ic/Cargo.lock` on 2026-12-06.
+Run: `cargo audit --file ic/Cargo.lock` on 2026-12-06 (CI installs it via
+`.gitlab/scripts/install-cargo-audit.sh`; `--file` selects the lock to scan, so
+run it from the repo root).
 
 Versions in `ic/Cargo.lock` for the crypto-relevant crates named by this work
 item:
@@ -86,7 +88,8 @@ item:
 | ring | 0.17.14 | none |
 | snow | not in the tree (no Noise implementation in `ic/`) | n/a |
 | netbird-manager | not a crate here — `netbird` is an external binary, host-supplied | n/a |
-| rosenpass | not in `ic/Cargo.lock` (transitive of the NetBird binary, not of the daemon) | n/a; RUSTSEC-2025-0137 against 0.2.2 is tracked by #1054 |
+| rosenpass | not in `ic/Cargo.lock` — it ships inside the NetBird binary, not the daemon, so `cargo audit` cannot see it at all | rosenpass's own advisory is RUSTSEC-2023-0077 (DoS, patched ≥ 0.2.1); the ≥ 0.2.3 floor sometimes quoted for it comes from no advisory. RUSTSEC-2025-0137 is against **ruint** (patched ≥ 1.17.1), a transitive dep of some Rosenpass/NetBird builds, and is likewise invisible to this lockfile — neither `rosenpass` nor `ruint` is resolved in any tracked lock. |
+| ruint | not in any tracked `Cargo.lock` | RUSTSEC-2025-0137 (soundness in `reciprocal_mg10`, patched ≥ 1.17.1); re-check if a future lockfile pulls it in. |
 
 Pre-existing, unrelated to these paths: RUSTSEC-2026-0258 (`h2` 0.3.27 under the
 libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
@@ -99,8 +102,12 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
   Row 3's process-wide provider switch and row 5's inheritance landed with
   #1073; the PostgreSQL connector still builds its own explicit provider.
 - **#1054** / **#1064** — Rosenpass (deprecated upstream in NetBird 0.82.0) for
-  rows 6 and 7. Needs rosenpass ≥ 0.2.3 for RUSTSEC-2025-0137, and must not be
-  enabled where `wireguard_psk` is already set.
+  rows 6 and 7. Both are closed; #1064 re-scoped the enablement as
+  permissive-by-default config plumbing. The live tracker for the upstream
+  replacement mechanism is #1029's 2.2.4.0 release-notes draft plus the
+  2027-01-05 re-check recorded in `docs/ops/WI1064_ROSENPASS_SCOPE.md` — no
+  item number of its own. Must not be enabled where `wireguard_psk` is already
+  set. (No advisory drives a rosenpass version floor here: see the audit table.)
 - **OMEMO** — versioned hybrid X3DH extension, namespace + bundle format, no
   local protocol fork. No item number yet.
 
