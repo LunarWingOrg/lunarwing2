@@ -386,7 +386,6 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     except Unreadable as exc:
         record_error = str(exc)
     mismatched, unresolved = _compare(effective, expected)
-    cleared_providers = cleared
     unknown_model = model if model is not None and model not in effective else None
     ok = (
         expected is not None
@@ -399,9 +398,9 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     if record_error is not None:
         detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
         if mismatched or unresolved or unknown_model is not None:
-            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared_providers)}"
+            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
     else:
-        detail = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared_providers)
+        detail = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared)
     if overlaid:
         detail += f"; project documents: {overlaid}"
     if unreadable_documents:
@@ -413,7 +412,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         "effective": effective,
         "mismatched": mismatched,
         "unresolved": unresolved,
-        "cleared": cleared_providers,
+        "cleared": cleared,
         "model": model,
         "overlaid": overlaid,
         "detail": detail,
