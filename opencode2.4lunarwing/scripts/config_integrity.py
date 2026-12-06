@@ -392,6 +392,8 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
         if mismatched or unresolved or unknown_model is not None:
             detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective)}"
+        if unreadable_documents:
+            detail += f"; {_document_detail(unreadable_documents)}"
     elif unreadable_documents:
         # WI#1071: name the document and say "unreadable" on the failing line
         # itself rather than as a suffix on a passing one.
