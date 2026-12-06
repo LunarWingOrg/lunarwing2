@@ -27,6 +27,18 @@ over a missing route default (``packages/ai/src/route/endpoint.ts:44``), so
 the provider is left with no endpoint at all. A present null is therefore
 scored ``unresolved`` and reported as cleared, never as inherited.
 
+WI#1080: upstream does not parse config documents as strict JSON. Every source,
+the ``opencode.json`` name included, goes through ``jsonc-parser``'s
+``parse(text, errors, {allowTrailingComma: true})``
+(``packages/core/src/config.ts:163``), so comments and trailing commas are
+legal in all of them. A strict ``json.loads`` therefore scored a repointing
+``opencode.jsonc`` as absent and answered green. Documents are uncommented and
+trailing-comma-tolerant here before ``json.loads`` remains the final
+validator, and a document that still fails to parse is now a hard failure
+folded into ``ok`` rather than a detail-only note (the WI#1071 half): an
+unreadable or corrupt overlay must not leave the base config's answer
+standing.
+
 Reads go through a tiny protocol so the same logic serves the local filesystem,
 a live container (mt-admin's remote smoke) and test fixtures.
 """
@@ -158,18 +170,74 @@ def _documents(reader: Reader, env: dict[str, str]) -> list[str]:
     return found
 
 
+def strip_jsonc(raw: str) -> str:
+    """Remove JSONC comments and trailing commas outside strings.
+
+    Mirrors the only parsing difference that matters for the detector:
+    upstream runs every document through ``jsonc-parser`` with
+    ``allowTrailingComma: true`` (``packages/core/src/config.ts:163`` at the
+    pinned v2.4.4 ref), so ``//`` and ``/* */`` comments and one trailing
+    comma before ``}``/``]`` are legal even in ``opencode.json``. Nothing else
+    is relaxed: ``json.loads`` stays the final validator, so a genuine syntax
+    error still errors.
+    """
+    out: list[str] = []
+    index = 0
+    size = len(raw)
+    in_string = False
+    while index < size:
+        char = raw[index]
+        if in_string:
+            out.append(char)
+            if char == "\\" and index + 1 < size:
+                index += 1
+                out.append(raw[index])
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if raw.startswith("//", index):
+            newline = raw.find("\n", index)
+            index = size if newline < 0 else newline
+            continue
+        if raw.startswith("/*", index):
+            close = raw.find("*/", index + 2)
+            # An unterminated block comment swallows the rest; json.loads then
+            # reports the truncation at the point the comment started.
+            index = size if close < 0 else close + 2
+            out.append(" ")
+            continue
+        if char in "}]":
+            while out and out[-1].isspace():
+                out.pop()
+            if out and out[-1] == ",":
+                out.pop()
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
     """Parse a config document, or say why it could not be parsed.
 
     ``None``/``None`` means absent or unreadable. An unparseable document is an
     error rather than an empty provider set: folding it into ``{}`` scored a
-    truncated write as a match (WI#1046 addendum).
+    truncated write as a match (WI#1046 addendum), and WI#1080 makes the caller
+    fail ``ok`` on it instead of only noting it.
     """
     raw = reader.read_text(document)
     if raw is None:
         return None, None
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(strip_jsonc(raw))
     except json.JSONDecodeError as exc:
         return None, f"not valid JSON ({exc.lineno}:{exc.colno})"
     if not isinstance(parsed, dict):
@@ -360,6 +428,13 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     An unreadable file (planted FIFO/dir, bad bytes — WI#1047) is also a hard
     failure carried in ``error``, never a pass: ``None`` means "absent", and
     scoring an unreadable file as absent would turn a corrupt config green.
+
+    Documents are parsed the way upstream parses them, through a JSONC pass
+    that drops comments and trailing commas before ``json.loads`` (WI#1080),
+    and a document that is still unreadable or unparseable is a failure
+    folded into ``ok``: ``unreadable_documents`` no longer only decorates
+    ``detail``, so a corrupt overlay cannot leave the base answer green
+    (WI#1071).
     """
     reader = reader or LocalReader()
     config = config_path(env)
@@ -394,6 +469,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         and not unresolved
         and unknown_model is None
         and record_error is None
+        and not unreadable_documents
     )
     if record_error is not None:
         detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"

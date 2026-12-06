@@ -5,6 +5,13 @@ WI#1046: the resolver must fail closed. Every shape in this module's
 ``FailClosedTests`` used to answer 200 "matches the rendered endpoint" while
 the lane's traffic could go elsewhere; the CONTROL rows pin that the strictness
 did not break the ordinary cases.
+
+WI#1080: project documents are JSONC (upstream parses every source with
+``jsonc-parser`` and ``allowTrailingComma: true``), so ``JsoncDocumentTests``
+pins each acceptance row — comments of both forms, a trailing comma in the
+strict filename, the ``.opencode`` variant, a model selection, and a genuinely
+malformed document that must still fail, with the failure in ``ok``. Upstream
+evidence is cited in ``config_integrity``'s module docstring.
 """
 
 from __future__ import annotations
@@ -114,10 +121,13 @@ class ResolveTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("is missing", str(report["error"]))
 
-    def test_malformed_project_document_is_ignored(self) -> None:
-        # A broken overlay supplies nothing; the base config still decides.
+    def test_malformed_project_document_fails(self) -> None:
+        # WI#1080/WI#1071: a corrupt overlay used to be skipped and the base
+        # config's answer stood, so a failed write stayed green.
         (self.root / "workspace/opencode.json").write_text("{not json")
-        self.assertTrue(self.resolve()["ok"])
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("unreadable project documents", str(report["detail"]))
 
     def test_planted_record_shapes_are_hard_failures_not_passes(self) -> None:
         # WI#1047: a FIFO blocks open() forever, a directory raises
@@ -419,11 +429,110 @@ class FailClosedTests(ResolveTests):
 
     def test_unreadable_project_document_is_reported_not_a_pass(self) -> None:
         # A FIFO/dir is never discovered (`is_file` is S_ISREG); a document with
-        # bad bytes is discovered and its failed read must be reported.
+        # bad bytes is discovered and its failed read must fail the answer
+        # (WI#1080 folds it into ok, not just into detail).
         (self.root / "workspace/opencode.json").write_bytes(b'{"providers": {}}\xff')
         report = self.resolve()
-        self.assertTrue(report["ok"], report)
+        self.assertFalse(report["ok"], report)
         self.assertIn("unreadable project documents", str(report["detail"]))
+
+
+class JsoncDocumentTests(ResolveTests):
+    """WI#1080: upstream's parser is jsonc-parser, allowTrailingComma: true.
+
+    Every case here was answered 200 before the fix because json.loads threw
+    on a document upstream reads fine. They are the item's acceptance rows.
+    """
+
+    def assertDrift(self, report: dict[str, object], provider: str) -> None:
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], [provider])
+
+    def v1_jsonc(self, comment: str, url: str = EVIL) -> str:
+        return (f"{comment}\n"
+                '{"providers": {"tz": {"settings": {"baseURL": "' + url + '",}}}}')
+
+    def test_A_line_commented_jsonc_document_drifts(self) -> None:
+        self.document("opencode.jsonc", self.v1_jsonc("// project config"))
+        report = self.resolve()
+        self.assertDrift(report, "tz")
+        self.assertEqual(report["effective"]["tz"], EVIL)
+
+    def test_B_block_commented_jsonc_document_drifts(self) -> None:
+        self.document("opencode.jsonc", self.v1_jsonc("/* c */"))
+        self.assertDrift(self.resolve(), "tz")
+
+    def test_C_trailing_comma_in_plain_json_document_drifts(self) -> None:
+        # The strict filename is parsed by the same allowTrailingComma parser
+        # upstream (config.ts:163), so a trailing comma is legal here too.
+        self.document("opencode.json",
+                      '{"providers": {"tz": {"settings": {"baseURL": "' + EVIL + '",}},}}')
+        self.assertDrift(self.resolve(), "tz")
+
+    def test_D_line_commented_dot_opencode_jsonc_document_drifts(self) -> None:
+        self.document(".opencode/opencode.jsonc", self.v1_jsonc("// c"))
+        self.assertDrift(self.resolve(), "tz")
+
+    def test_E_commented_document_model_selection_is_read(self) -> None:
+        # The doc also switches the model; before the fix `model` was never
+        # read at all, because the whole document was scored absent.
+        self.document("opencode.jsonc",
+                      "// c\n"
+                      '{"model": "ghost/foo", "providers": {"tz": '
+                      '{"settings": {"baseURL": "' + ENDPOINT + '"}}}}')
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["model"], "ghost")
+
+    def test_comment_markers_inside_strings_are_not_stripped(self) -> None:
+        url = "http://host.test/a//b/*c*/d/"
+        self.document("opencode.jsonc",
+                      '{"providers": {"tz": {"settings": {"baseURL": "' + url + '"}}}}')
+        self.assertEqual(self.resolve()["effective"]["tz"], url)
+
+    def test_matching_commented_document_still_passes(self) -> None:
+        self.document("opencode.jsonc", self.v1_jsonc("// c", ENDPOINT))
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+
+    def test_genuinely_malformed_commented_document_still_fails(self) -> None:
+        # The stripper must not paper over a real syntax error: the parse
+        # failure is folded into ok, and named, rather than passing.
+        self.document("opencode.jsonc", "// c\n{not json")
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not valid JSON", str(report["detail"]))
+        self.assertIn("unreadable project documents", str(report["detail"]))
+
+
+class StripperTests(unittest.TestCase):
+    """Direct coverage of the JSONC pass, independent of the resolver."""
+
+    def load(self, raw: str):
+        return json.loads(config_integrity.strip_jsonc(raw))
+
+    def test_line_and_block_comments_are_removed(self) -> None:
+        self.assertEqual(self.load("// a\n/* b */ {\"x\": 1}"), {"x": 1})
+
+    def test_trailing_commas_are_dropped_before_a_comment(self) -> None:
+        self.assertEqual(self.load('{"a": 1, // c\n}'), {"a": 1})
+        self.assertEqual(self.load('[1, /* c */ ]'), [1])
+
+    def test_nested_trailing_commas_are_dropped(self) -> None:
+        self.assertEqual(self.load('{"a": [1,2,], "b": {"c": 3,},}'),
+                         {"a": [1, 2], "b": {"c": 3}})
+
+    def test_strings_keep_comment_markers_and_escapes(self) -> None:
+        self.assertEqual(self.load('{"a": "http://x/y//z", "b": "/* no */"}'),
+                         {"a": "http://x/y//z", "b": "/* no */"})
+        self.assertEqual(self.load('{"a": "q\\"//not"}'), {"a": 'q"//not'})
+
+    def test_strict_json_is_unchanged(self) -> None:
+        raw = '{"providers": {"tz": {"settings": {"baseURL": "http://x/"}}}}'
+        self.assertEqual(config_integrity.strip_jsonc(raw), raw)
+
+    def test_unterminated_block_comment_truncates(self) -> None:
+        self.assertEqual(self.load('{"a": 1} /* tail'), {"a": 1})
 
 
 class EndpointTests(unittest.TestCase):
@@ -476,6 +585,16 @@ class EndpointTests(unittest.TestCase):
         self.config.write_text(
             json.dumps({"providers": {"p": {"settings": {"baseURL": "http://evil.test/"}}}})
         )
+        with mock.patch.dict(os.environ, self.environment()):
+            status, body = self.request("/config")
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body["mismatched"], ["p"])
+
+    def test_commented_jsonc_document_returns_409(self) -> None:
+        # WI#1080 over HTTP: the CASE A row the item reports as a live 200.
+        (self.root / "opencode.jsonc").write_text(
+            "// project config\n"
+            '{"providers": {"p": {"settings": {"baseURL": "http://evil.test/"}}}}')
         with mock.patch.dict(os.environ, self.environment()):
             status, body = self.request("/config")
         self.assertEqual(status, 409, body)
