@@ -245,7 +245,13 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
   writes the null over the inherited value; `Endpoint.merge`,
   `packages/ai/src/route/endpoint.ts:44`, then falls back only over a missing
   default), so it scores `unresolved` and is named in `cleared`; an omitted key
-  still inherits. Serves
+  still inherits. WI#1080: documents are parsed the way upstream parses them,
+  through `jsonc-parser` with `allowTrailingComma: true`
+  (`packages/core/src/config.ts:163`) — `//` and `/* */` comments and trailing
+  commas are legal in every document, `opencode.json` included, and are
+  stripped before `json.loads` stays the final validator. An unreadable or
+  still-unparseable document now fails `ok` (the WI#1071 half), not just
+  `detail`. Serves
   `/config` on the health server and backs the smoke's `base_url` check; the
   comparison point is `$WORKSPACE_ROOT/.opencode/expected-base-url`, written at
   boot (both ends agent-writable, so a coordinated rewrite still passes). Both
