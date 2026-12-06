@@ -288,6 +288,60 @@ def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | N
     return "; ".join(parts) or "baseURL matches the rendered endpoint"
 
 
+class _Effective:
+    """The folded provider endpoints and which of them an explicit null cleared.
+
+    Later documents apply over earlier ones, matching upstream's merge order.
+    A string endpoint replaces the inherited one; a present ``None`` records a
+    clear; an entry that names no endpoint inherits (``setdefault``).
+    """
+
+    def __init__(self) -> None:
+        self.urls: dict[str, str | None] = {}
+        self.cleared: set[str] = set()
+
+    def apply(self, entries: dict[str, object]) -> None:
+        for provider_id, entry in entries.items():
+            found = _entry_urls(entry)
+            if not found:
+                self.urls.setdefault(provider_id, None)
+                continue
+            self.urls[provider_id] = found[0]
+            if found[0] is None:
+                self.cleared.add(provider_id)
+            else:
+                self.cleared.discard(provider_id)
+
+    def still_cleared(self) -> list[str]:
+        return sorted(provider for provider in self.cleared if self.urls.get(provider) is None)
+
+
+def _fold(reader: Reader, parsed: dict[str, object], overlaid: list[str]) -> tuple[_Effective, object, list[str]]:
+    """Apply the lane config then every document; return endpoints, model, bad documents.
+
+    A malformed overlay document supplies nothing and is reported rather than
+    failing the whole answer; a ``model`` selection from a later document wins.
+    """
+    state = _Effective()
+    state.apply(_providers(parsed))
+    model = _model_provider(parsed.get("model"))
+    unreadable: list[str] = []
+    for document in overlaid:
+        try:
+            document_parsed, document_error = _load(reader, document)
+        except Unreadable as exc:
+            document_parsed, document_error = None, str(exc)
+        if document_parsed is None:
+            if document_error is not None:
+                unreadable.append(f"{document}: {document_error}")
+            continue
+        state.apply(_providers(document_parsed))
+        selected = _model_provider(document_parsed.get("model"))
+        if selected is not None:
+            model = selected
+    return state, model, unreadable
+
+
 def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
     """Resolve each provider's effective baseURL and compare it to the render.
 
@@ -320,43 +374,9 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
     overlaid = _documents(reader, env)
-    effective: dict[str, str | None] = {}
-    cleared: set[str] = set()
-    model = _model_provider(parsed.get("model"))
-    unreadable_documents: list[str] = []
-
-    def apply(entries: dict[str, object]) -> None:
-        for provider_id, entry in entries.items():
-            urls = _entry_urls(entry)
-            if urls:
-                effective[provider_id] = urls[0]
-                # A present null clears the endpoint; a string (even the empty
-                # one upstream treats as absent) replaces it.
-                if urls[0] is None:
-                    cleared.add(provider_id)
-                else:
-                    cleared.discard(provider_id)
-            else:
-                # An entry that names no endpoint at all leaves the inherited
-                # one standing; a provider first declared without one stays
-                # unresolved. A present null is different: mergeRecord writes
-                # it over the parent value (WI#1072).
-                effective.setdefault(provider_id, None)
-
-    apply(_providers(parsed))
-    for document in overlaid:
-        try:
-            overlaid_parsed, document_error = _load(reader, document)
-        except Unreadable as exc:
-            overlaid_parsed, document_error = None, str(exc)
-        if overlaid_parsed is None:
-            if document_error is not None:
-                unreadable_documents.append(f"{document}: {document_error}")
-            continue
-        apply(_providers(overlaid_parsed))
-        selected = _model_provider(overlaid_parsed.get("model"))
-        if selected is not None:
-            model = selected
+    state, model, unreadable_documents = _fold(reader, parsed, overlaid)
+    effective = state.urls
+    cleared = state.still_cleared()
 
     expected = None
     record_error = None
@@ -366,7 +386,7 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     except Unreadable as exc:
         record_error = str(exc)
     mismatched, unresolved = _compare(effective, expected)
-    cleared_providers = sorted(provider for provider in cleared if effective.get(provider) is None)
+    cleared_providers = cleared
     unknown_model = model if model is not None and model not in effective else None
     ok = (
         expected is not None
