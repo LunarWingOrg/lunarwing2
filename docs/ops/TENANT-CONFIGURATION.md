@@ -564,6 +564,21 @@ preserves this setting. Restart the tenant daemon to apply a change.
 | `hybrid-required` | Require ML-KEM-768 with X25519. Servers without it fail key exchange. |
 | `classical-only` | Offer classical algorithms only. |
 
+The in-process `ssh` tool needs nothing extra. `ssh_git` shells out to the
+host's `openssh-client`, whose `KexAlgorithms` list is validated against its
+own algorithm table at config-parse time, so the policy is gated on the client
+(WI#1070):
+
+| Host `openssh-client` | `ssh_git` under `hybrid-first` | `ssh_git` under `hybrid-required` |
+|-----------------------|-------------------------------|-----------------------------------|
+| >= 9.9 | ML-KEM-768 + X25519 first | ML-KEM-768 only |
+| 8.5 – 9.8 | NTRU Prime hybrid first, then classical | explicit "client too old" error |
+| < 8.5 | explicit classical list | explicit "client too old" error |
+
+The client is probed once with `ssh -Q kex` and cached. Debian 12 (9.2) and
+Ubuntu 24.04 (9.6) therefore work out of the box under the default policy, and
+`mt-admin doctor` reports the client version plus a hard failure below 8.5.
+
 ## PostgreSQL TLS Key Exchange (WI#1053)
 
 The PostgreSQL TLS connector builds rustls with the aws-lc-rs provider and
