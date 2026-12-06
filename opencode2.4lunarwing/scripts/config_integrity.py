@@ -29,6 +29,13 @@ scored ``unresolved`` and reported as cleared, never as inherited.
 
 Reads go through a tiny protocol so the same logic serves the local filesystem,
 a live container (mt-admin's remote smoke) and test fixtures.
+
+WI#1071: the fail-closed rule covers the discovered project documents too, not
+only the config and the boot record. A document the walk finds but cannot read
+(a 0600 file owned by the other split uid, a planted FIFO, one bad byte) may
+carry a repointing provider that never reaches ``effective``, so it fails
+instead of decorating a passing line. ``exists`` is the separate protocol
+answer that tells "present but unreadable" apart from "absent".
 """
 
 from __future__ import annotations
