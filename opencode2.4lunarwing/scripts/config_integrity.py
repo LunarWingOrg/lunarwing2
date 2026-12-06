@@ -459,7 +459,10 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     # something beyond "matches", so no fact is lost (WI#1071).
     spread = comparison if comparison != "baseURL matches the rendered endpoint" else ""
     if record_error is not None:
-        detail = f"rendered endpoint record {record_path} is unreadable: {_document_error(record_path, record_error)}"
+        detail = (
+            f"rendered endpoint record {record_path} is unreadable: "
+            f"{_document_error(record_path, record_error)}"
+        )
         if spread:
             detail += f"; {spread}"
         if unreadable_documents:
