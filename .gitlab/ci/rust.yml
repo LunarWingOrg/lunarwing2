@@ -252,6 +252,47 @@ rust-test-libsql-integration:
       --test html_to_markdown
       -- --test-threads=1
 
+# WI#1074: the on-the-wire KEX proofs nobody ran. Both suites compile in
+# every feature shape and need no database, so this lane takes the cheapest
+# one (--no-default-features) and only their targets. `tls_kex_policy` mints
+# its throwaway CA through the image's `openssl`; `ssh_kex_policy` needs a
+# real sshd, installed by the helper (the plain image has none, and gray
+# bookworm's OpenSSH 9.2 predates mlkem768x25519-sha256). The helper also
+# unlocks root and sets USER, because sshd will not authenticate the image's
+# `*`-locked root and an unset USER falls back to the shellless `nobody`.
+# A failure here means the offer, the classification, or the negotiated-
+# algorithm recording regressed.
+rust-test-kex-policy:
+  extends:
+    - .rust-job
+    - .full-validation-context
+  stage: test
+  needs:
+    - job: rust-check-default
+      artifacts: false
+      optional: true
+    - job: rust-cache-refresh
+      artifacts: false
+      optional: true
+  timeout: 1h
+  variables:
+    # The suite skips itself when no sshd is on PATH, and a skip would pass
+    # the job without proving anything, so require the server.
+    USER: root
+    LUNARWING_CLOUD_AUTH_URL: "http://127.0.0.1"
+    LUNARWING_CLOUD_BASE_URL: "http://127.0.0.1"
+    CARGO_PROFILE_TEST_DEBUG: "0"
+  script:
+    - bash .gitlab/scripts/install-ssh-kex-test-server.sh
+    # Serial: the cases bind loopback ports and spawn sshd children, and
+    # --no-fail-fast makes every case report even when an earlier one fails.
+    - >-
+      bash .gitlab/scripts/cargo-ci.sh test -j1 --locked --no-default-features
+      --no-fail-fast
+      --test tls_kex_policy
+      --test ssh_kex_policy
+      -- --test-threads=1 --nocapture
+
 rust-test-postgres-integration:
   extends:
     - .rust-job

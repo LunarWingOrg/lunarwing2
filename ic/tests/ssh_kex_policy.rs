@@ -508,6 +508,53 @@ async fn ssh_git_preflight_inherits_the_hybrid_requirement() {
 
 #[test]
 fn ssh_git_command_pins_the_configured_policy() {
+    let host_cfg = SSHHostConfig {
+        host: "h".to_string(),
+        port: 2222,
+        user: "u".to_string(),
+        key_type: SSHKeyType::Ed25519,
+        host_key_mode: HostKeyMode::Strict,
+        known_host_key: None,
+        connect_timeout_secs: 10,
+        operation_timeout_secs: 20,
+        keepalive_interval_secs: 0,
+        keepalive_max_misses: 0,
+    };
+    let rendered = lunarwing::tools::builtin::git_ssh_command_for_test(
+        &host_cfg,
+        Path::new("/kh"),
+        SshKexPolicy::HybridRequired,
+    );
+    match rendered {
+        // The installed client knows mlkem; the policy reaches OpenSSH verbatim.
+        Ok(command) => assert!(
+            command.contains("KexAlgorithms=mlkem768x25519-sha256"),
+            "{command}"
+        ),
+        // Pre-9.9 client: hybrid-required must fail closed naming the version
+        // rather than emit a name ssh will reject.
+        Err(error) => {
+            let text = error.to_string();
+            assert!(text.contains("9.9"), "{text}");
+            assert!(!text.contains("Unsupported KEX algorithm"), "{text}");
+        }
+    }
+
+    // hybrid-first always renders, and never with a name this client lacks.
+    let command = lunarwing::tools::builtin::git_ssh_command_for_test(
+        &host_cfg,
+        Path::new("/kh"),
+        SshKexPolicy::HybridFirst,
+    )
+    .expect("hybrid-first must render on every client");
+    assert!(command.contains("KexAlgorithms="), "{command}");
+}
+
+/// The pre-9.9 client is the defect (WI#1070): the hybrid-first spelling this
+/// tool emits must be one the *installed* OpenSSH can parse. A future OpenSSH
+/// naming or feature change then fails here instead of at a tenant.
+#[test]
+fn emitted_hybrid_first_command_parses_against_the_installed_client() {
     let command = lunarwing::tools::builtin::git_ssh_command_for_test(
         &SSHHostConfig {
             host: "h".to_string(),
@@ -522,10 +569,52 @@ fn ssh_git_command_pins_the_configured_policy() {
             keepalive_max_misses: 0,
         },
         Path::new("/kh"),
-        SshKexPolicy::HybridRequired,
-    );
+        SshKexPolicy::HybridFirst,
+    )
+    .expect("hybrid-first renders on every client");
+
+    // Run the emitted ssh invocation in parse-only mode (`-G`) against the real
+    // binary. Anything ssh would reject at config-parse time fails here.
+    let output = Command::new("ssh")
+        .args(["-F", "/dev/null", "-G"])
+        .args(kex_arguments(&command))
+        .arg("localhost")
+        .output();
+    let Ok(output) = output else {
+        eprintln!("skipping: ssh not installed");
+        return;
+    };
     assert!(
-        command.contains("KexAlgorithms=mlkem768x25519-sha256"),
-        "{command}"
+        output.status.success(),
+        "installed OpenSSH rejected the emitted command {command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
+
+    // NEGATIVE CONTROL: the check really is a check.
+    let bogus = Command::new("ssh")
+        .args([
+            "-F",
+            "/dev/null",
+            "-G",
+            "-o",
+            "KexAlgorithms=^bogus-kex-xyz,curve25519-sha256",
+            "localhost",
+        ])
+        .output()
+        .expect("ssh");
+    assert!(!bogus.status.success(), "unknown KEX name must be rejected");
+}
+
+/// Copy the `-o ...` argument pairs out of a rendered GIT_SSH_COMMAND so they
+/// can be handed to `ssh` directly.
+fn kex_arguments(command: &str) -> Vec<String> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let mut out = Vec::new();
+    for pair in words.windows(2) {
+        if pair[0] == "-o" {
+            out.push("-o".to_string());
+            out.push(pair[1].to_string());
+        }
+    }
+    out
 }

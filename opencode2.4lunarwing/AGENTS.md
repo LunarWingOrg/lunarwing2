@@ -240,7 +240,12 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
   the boot-recorded render. WI#1046: both endpoint spellings (`settings.baseURL`,
   v1 `options.baseURL`, the latter winning), and fail closed — unresolved
   endpoint, empty provider set, unparseable config and an unknown selected
-  provider are mismatches. Serves
+  provider are mismatches. WI#1072: an explicit `"baseURL": null` clears the
+  endpoint (upstream `mergeRecord`, `packages/core/src/aisdk-native.ts:41-44`,
+  writes the null over the inherited value; `Endpoint.merge`,
+  `packages/ai/src/route/endpoint.ts:44`, then falls back only over a missing
+  default), so it scores `unresolved` and is named in `cleared`; an omitted key
+  still inherits. Serves
   `/config` on the health server and backs the smoke's `base_url` check; the
   comparison point is `$WORKSPACE_ROOT/.opencode/expected-base-url`, written at
   boot (both ends agent-writable, so a coordinated rewrite still passes). Both

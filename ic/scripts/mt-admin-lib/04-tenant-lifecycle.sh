@@ -2744,6 +2744,20 @@ doctor() {
   _check "sshd listening on 127.0.0.1:22 (needed for loopback SSH tenants)" \
     bash -c 'timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/22"'
 
+  # ssh_git runs the HOST's openssh-client. Its KexAlgorithms list is
+  # validated by that binary at config-parse time, so a client missing the
+  # hybrid names breaks every git-over-SSH call before the network (WI#1070).
+  _check "openssh-client installed (ssh_git)" command -v ssh
+  if command -v ssh >/dev/null 2>&1; then
+    _check "openssh-client speaks a hybrid KEX (needs >= 8.5 for ssh_git hybrid-first)" \
+      bash -c 'ssh -Q kex 2>/dev/null | grep -q "^sntrup761x25519-sha512@openssh.com$"'
+    printf '[info] openssh-client: %s\n' "$(ssh -V 2>&1)"
+    if ! ssh -Q kex 2>/dev/null | grep -qx 'mlkem768x25519-sha256'; then
+      printf '[info] openssh-client lacks mlkem768x25519-sha256 (< 9.9): ssh_git %s; hybrid-required is unusable there\n' \
+        'falls back to the NTRUP hybrid'
+    fi
+  fi
+
   ensure_container_runtime
   if [[ "$MT_ROOTLESS" == "true" ]]; then
     _check "rootless: newuidmap setuid" bash -c '[ -u "$(command -v newuidmap 2>/dev/null)" ]'

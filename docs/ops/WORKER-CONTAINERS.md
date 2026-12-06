@@ -739,6 +739,19 @@ Three parts, all naive-use guards of the same class:
   `opencode.json` documents above the workspace; a broken *overlay* document,
   which is skipped so the base config's answer stands; and a provider whose
   document the walk cannot see because listing its directory is denied.
+
+  An explicit `"baseURL": null` in an entry *clears* the endpoint rather than
+  inheriting the parent's (WI#1072). Upstream's `mergeOverlay` writes the null
+  over the inherited value (`mergeRecord`,
+  `packages/core/src/aisdk-native.ts:41-44` at the pinned ref), and the route's
+  endpoint falls back only over a *missing* default (`Endpoint.merge`,
+  `packages/ai/src/route/endpoint.ts:44`), so a cleared provider has no
+  endpoint at all. The detector therefore scores it `unresolved` with the
+  provider named in `cleared`, never as inherited. An entry that omits the key
+  still inherits. Measured against the pinned v2.4.4 source at
+  `5b84793faccfc258d866080ae3d9bdc3586c6ae9`; the AUN-1 assumption in the
+  `apply()` comment that an unendpointed entry always inherits was wrong for
+  the present-null shape.
 - **Assertions.** `exposure_policy_assert.py` pins both boot guards, the
   record write and its plant guard in both launchers;
   `runtime_smoke_entrypoint.sh` requires `/config` to answer 200 with

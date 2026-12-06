@@ -34,7 +34,7 @@ use tokio::sync::RwLock;
 use crate::bridge::ssh::{HostKeyMode, SSHBridge, SSHHostConfig, SshBridgeError};
 use crate::bridge::ssh_client;
 use crate::bridge::ssh_hostkeys::{HostKeyVerifier, StoredHostKey};
-use crate::bridge::ssh_kex::SshKexPolicy;
+use crate::bridge::ssh_kex::{OpensshKexSupport, SshKexPolicy};
 use crate::context::JobContext;
 use crate::tools::builtin::path_utils::validate_path;
 use crate::tools::builtin::shell::SAFE_ENV_VARS;
@@ -223,7 +223,7 @@ impl Tool for SshGitTool {
 
         // --- build the command ---
         let git_ssh_command =
-            build_git_ssh_command(&host_cfg, &known_hosts_path, SshKexPolicy::from_env());
+            build_git_ssh_command(&host_cfg, &known_hosts_path, SshKexPolicy::from_env())?;
         let url = repo
             .map(|r| build_remote_url(&host_cfg, r))
             .unwrap_or_default();
@@ -374,25 +374,33 @@ fn map_host_key_preflight_error(error: SshBridgeError) -> ToolError {
 /// AcceptFirst trust is resolved and persisted by `resolve_known_hosts_line`
 /// before OpenSSH starts. The known_hosts path is quoted because
 /// GIT_SSH_COMMAND is shell-parsed.
+///
+/// The `KexAlgorithms` list is gated on the local client's capabilities: an
+/// OpenSSH older than 9.9 rejects the ML-KEM name at config-parse time, before
+/// any connection, so the policy cannot be spelled unconditionally (WI#1070).
 fn build_git_ssh_command(
     cfg: &SSHHostConfig,
     known_hosts_path: &Path,
     policy: SshKexPolicy,
-) -> String {
+) -> Result<String, ToolError> {
+    let support = OpensshKexSupport::probe();
+    // A client too old for the policy is a host precondition, not a bad call.
+    let kex = policy
+        .kex_config(support)
+        .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
     // `-F /dev/null` makes ssh ignore the system-wide /etc/ssh/ssh_config (and its
     // Include of ssh_config.d/*) as well as the user's ~/.ssh/config, so this tool is
     // hermetic: it uses only the options set here plus the agent via SSH_AUTH_SOCK, and
     // is immune to host-side ssh_config breakage (e.g. a drop-in with bad owner/perms,
     // which ssh treats as fatal). Everything ssh_git needs comes from [[ssh.hosts]].
-    format!(
+    Ok(format!(
         "ssh -F /dev/null -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\"{ukhf}\" \
          -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout={ct} \
          -o KexAlgorithms={kex} -p {port}",
         ukhf = known_hosts_path.display(),
         ct = cfg.connect_timeout_secs,
-        kex = policy.kex_config(),
         port = cfg.port,
-    )
+    ))
 }
 
 /// [`build_git_ssh_command`] for integration tests that assert the KEX policy
@@ -401,7 +409,7 @@ pub fn git_ssh_command_for_test(
     cfg: &SSHHostConfig,
     known_hosts: &Path,
     policy: SshKexPolicy,
-) -> String {
+) -> Result<String, ToolError> {
     build_git_ssh_command(cfg, known_hosts, policy)
 }
 
@@ -681,7 +689,8 @@ mod tests {
             &cfg("h", 2222, HostKeyMode::AcceptFirst, None),
             Path::new("/root/kh"),
             SshKexPolicy::HybridFirst,
-        );
+        )
+        .expect("hybrid-first renders on every client");
         // AcceptFirst is completed by the russh preflight. The Git connection
         // must enforce the materialized pin instead of opening another TOFU race.
         assert!(command.contains("StrictHostKeyChecking=yes"));
@@ -694,8 +703,15 @@ mod tests {
         assert!(command.contains("-p 2222"));
         assert!(command.contains("UserKnownHostsFile=\"/root/kh\""));
         // The KEX policy pinned on the russh client must also reach the Git
-        // OpenSSH connection.
-        assert!(command.contains("-o KexAlgorithms="));
+        // OpenSSH connection — gated on what this client can actually parse
+        // (WI#1070), never an unconditional mlkem spelling.
+        let expected = SshKexPolicy::HybridFirst
+            .kex_config(OpensshKexSupport::probe())
+            .expect("hybrid-first renders on every client");
+        assert!(
+            command.contains(&format!("-o KexAlgorithms={expected}")),
+            "{command}"
+        );
         assert!(command.contains("KexAlgorithms=^") || command.contains("KexAlgorithms=mlkem"));
     }
 
