@@ -18,8 +18,9 @@ Companion research brief: `docs/research/post-quantum-cryptography.md`.
 - Every row names an owner. Owners are the subsystem that must sign off on a
   policy change for that path.
 - Non-goals (recorded once, not re-litigated per row): no algorithm swaps, no
-  WireGuard/OMEMO protocol changes, no version pinning. Those belong to
-  #1052/#1053/#1054.
+  WireGuard/OMEMO protocol changes, no version pinning. Those belonged to
+  #1052/#1053/#1054 and the first two have since landed; this document records
+  their result rather than re-opening them.
 
 ## Policy vocabulary
 
