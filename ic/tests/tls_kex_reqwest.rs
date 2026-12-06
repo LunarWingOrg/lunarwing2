@@ -109,12 +109,18 @@ fn certificate() -> Certs {
     ]);
 
     (
-        CertificateDer::from(pem_body(&std::fs::read(&leaf_cert).expect("read cert"), "CERTIFICATE")),
+        CertificateDer::from(pem_body(
+            &std::fs::read(&leaf_cert).expect("read cert"),
+            "CERTIFICATE",
+        )),
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem_body(
             &std::fs::read(&leaf_key).expect("read key"),
             "PRIVATE KEY",
         ))),
-        CertificateDer::from(pem_body(&std::fs::read(&ca_cert).expect("read ca"), "CERTIFICATE")),
+        CertificateDer::from(pem_body(
+            &std::fs::read(&ca_cert).expect("read ca"),
+            "CERTIFICATE",
+        )),
     )
 }
 
@@ -219,11 +225,7 @@ async fn get(
     address: std::net::SocketAddr,
     ca: &CertificateDer<'static>,
 ) -> Result<String, String> {
-    let config = tls_kex::policy_client_config(
-        policy,
-        reqwest::tls::Certificate::from_der(&ca.to_vec()).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let config = tls_kex::policy_client_config(policy, [ca.clone()]).map_err(|e| e.to_string())?;
     let client = tls_kex::observe_client_builder(reqwest::Client::builder())
         .tls_backend_preconfigured(config)
         .build()

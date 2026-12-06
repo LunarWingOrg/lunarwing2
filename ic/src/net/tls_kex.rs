@@ -311,6 +311,7 @@ fn group_from_reported_name(name: &str) -> Option<NamedGroup> {
 
 /// Classify and log a completed handshake reported through
 /// [`reqwest::tls::TlsInfo`] (the `patches/reqwest` patch fills it).
+///
 /// A response with no `TlsInfo` was not carried over TLS (plain `http://`),
 /// so nothing is logged for it.
 pub fn log_completed_handshake(policy: TlsKexPolicy, tls_info: Option<&reqwest::tls::TlsInfo>) {
@@ -342,13 +343,14 @@ pub fn observe_client_builder(builder: reqwest::ClientBuilder) -> reqwest::Clien
 /// an explicit connector could use. `roots` are the trust anchors to use.
 pub fn policy_client_config(
     policy: TlsKexPolicy,
-    roots: reqwest::tls::Certificate,
+    roots: impl IntoIterator<Item = rustls::pki_types::CertificateDer<'static>>,
 ) -> Result<rustls::ClientConfig, anyhow::Error> {
-    let root = roots.into_der();
     let mut store = rustls::RootCertStore::empty();
-    store
-        .add(root)
-        .map_err(|e| anyhow::anyhow!("invalid trust anchor: {e}"))?;
+    for root in roots {
+        store
+            .add(root)
+            .map_err(|e| anyhow::anyhow!("invalid trust anchor: {e}"))?;
+    }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(pq_first_provider(policy)))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(store)
@@ -469,7 +471,9 @@ mod tests {
         assert_eq!(
             classify_tls_kex(
                 TlsKexPolicy::HybridRequired,
-                found.and_then(|i| i.key_exchange_group()).and_then(group_from_reported_name)
+                found
+                    .and_then(|i| i.key_exchange_group())
+                    .and_then(group_from_reported_name)
             ),
             TlsKexVerdict::Downgraded
         );
