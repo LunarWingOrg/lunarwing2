@@ -5934,12 +5934,11 @@ impl ExtensionManager {
                 // SSRF defense: block private IPs, localhost, cloud metadata endpoints
                 crate::tools::builtin::skill_tools::validate_fetch_url(&url)
                     .map_err(|e| ExtensionError::Other(format!("SSRF blocked: {}", e)))?;
-                let resp = reqwest::Client::builder()
+                let client = crate::net::tls_kex::observed_client_builder()
                     .timeout(std::time::Duration::from_secs(10))
                     .build()
-                    .map_err(|e| ExtensionError::Other(e.to_string()))?
-                    .get(&url)
-                    .send()
+                    .map_err(|e| ExtensionError::Other(e.to_string()))?;
+                let resp = crate::net::tls_kex::send_observed(client.get(&url))
                     .await
                     // Transport errors are infrastructure failures, not token issues
                     .map_err(|e| {
