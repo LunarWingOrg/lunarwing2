@@ -31,6 +31,11 @@ strip = true
 [patch.crates-io]
 wasmtime-internal-cache = { path = "../../patches/wasmtime-internal-cache" }
 
+# WI#1073: reqwest that exposes the negotiated TLS KEX group and cipher
+# suite on `TlsInfo`, so outbound HTTPS can log and classify them (see
+# patches/reqwest/LUNARWING-PATCH.md).
+reqwest = { path = "../../patches/reqwest" }
+
 # WI#934: Monty with postcard's default features off (see
 # patches/monty/LUNARWING-PATCH.md). Keep the git pin in lunarwing_engine.
 [patch."https://github.com/pydantic/monty.git"]
