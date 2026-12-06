@@ -887,15 +887,14 @@ impl RevocationStore {
                 reason: "revocation lists must be fetched over HTTPS".to_string(),
             });
         }
-        let response = client
-            .get(url)
-            .timeout(REVOCATION_FETCH_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| MarketplaceError::RevocationFetch {
-                url: url.to_string(),
-                reason: error.to_string(),
-            })?;
+        let response = crate::net::tls_kex::send_observed(
+            client.get(url).timeout(REVOCATION_FETCH_TIMEOUT),
+        )
+        .await
+        .map_err(|error| MarketplaceError::RevocationFetch {
+            url: url.to_string(),
+            reason: error.to_string(),
+        })?;
         if !response.status().is_success() {
             return Err(MarketplaceError::RevocationFetch {
                 url: url.to_string(),

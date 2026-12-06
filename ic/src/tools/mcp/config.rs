@@ -1763,7 +1763,7 @@ pub async fn refresh_marketplace_revocations(
         }
     };
     if let Some(url) = &marketplace.revocation_url {
-        let client = reqwest::Client::new();
+        let client = crate::net::tls_kex::observed_client();
         match store.fetch_and_apply(url, &client).await {
             Ok(Some(sequence)) => {
                 tracing::info!(sequence, "Applied newer marketplace revocation list");
