@@ -591,8 +591,8 @@ mod tests {
     /// hex body are caught, while algorithm names are left alone.
     #[test]
     fn blob_detector_separates_key_material_from_names() {
-        let base64 = "aGVsbG8gd29ybGQgdGhpcyBpcyBhIGtleSBibG9iISEhIQ==";
-        let hex = "9f2c1a0d4b6e8f3a5c7d9e1b2a4c6e8f0a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d";
+        let base64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let lines = [
             "group=X25519MLKEM768 cipher_suite=\"TLS13_AES_256_GCM_SHA384\"".to_string(),
             format!("raw {base64}"),
