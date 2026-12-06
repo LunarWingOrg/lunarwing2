@@ -34,9 +34,10 @@ inventory and the env vars line up:
 | `classical-only` | Offer classical KEX only (migration escape hatch). |
 
 A downgrade is never silent: the negotiated result is classified against the
-configured policy and logged at `warn` (SSH: `SSH KEX negotiated (classical)
-below hybrid-required policy`, NetBird: `NetBird tunnel is not quantum
-resistant`), and fails the connection under `hybrid-required`.
+configured policy. Under `hybrid-required` it fails the connection; under
+`hybrid-first` it is logged (SSH: `SSH KEX negotiated (classical) below
+hybrid-required policy` at `warn`; TLS: `TLS KEX negotiated (classical
+fallback)`; PostgreSQL: `PostgreSQL TLS negotiated classical key exchange`).
 
 ## Inventory
 
