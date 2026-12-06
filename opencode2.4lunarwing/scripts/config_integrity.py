@@ -265,7 +265,11 @@ def _strip_trailing_commas(text: str) -> str:
 
     ``jsonc-parser``'s ``allowTrailingComma`` option does exactly this and
     nothing more (``packages/core/src/config.ts``), so the strict ``json.loads``
-    that follows still rejects every other syntax error.
+    that follows still rejects every other syntax error. Differential-tested
+    against the pinned ``jsonc-parser`` 3.3.1 on comments in strings, escaped
+    quotes, both comment forms and trailing commas; the one divergence is the
+    degenerate ``{,}``, which upstream rejects with ``ValueExpected`` and which
+    is accepted here (a superset, so never a false 409).
     """
     out: list[str] = []
     index, length = 0, len(text)

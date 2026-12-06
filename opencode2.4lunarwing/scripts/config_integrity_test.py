@@ -809,5 +809,59 @@ class EntryUrlTests(unittest.TestCase):
         self.assertEqual(config_integrity._entry_urls(entry), [ENDPOINT, None])
 
 
+class JsoncTests(unittest.TestCase):
+    """The two allowances, differential-tested against jsonc-parser 3.3.1.
+
+    Parsing is asserted through ``_load`` so the test covers what callers
+    actually get, not the helpers in isolation.
+    """
+
+    def load(self, body: str) -> tuple[object, str | None]:
+        class One(config_integrity.Reader):
+            def read_text(self, path: str) -> str | None:
+                return body
+
+            def is_file(self, path: str) -> bool:
+                return True
+
+        return config_integrity._load(One(), "/doc")
+
+    def test_line_comment_is_blanked(self) -> None:
+        parsed, error = self.load('// hi\n{"a": 1}')
+        self.assertEqual((parsed, error), ({"a": 1}, None))
+
+    def test_block_comment_is_blanked(self) -> None:
+        parsed, error = self.load('{"a": /* mid */ 1}')
+        self.assertEqual((parsed, error), ({"a": 1}, None))
+
+    def test_double_slash_inside_a_string_is_kept(self) -> None:
+        # The common case: a URL scheme. It must not be read as a comment.
+        parsed, _ = self.load('{"a": "http://x//y"}')
+        self.assertEqual(parsed, {"a": "http://x//y"})
+
+    def test_comment_marker_after_an_escaped_quote_is_kept(self) -> None:
+        parsed, _ = self.load('{"a": "he said \\"// c\\""}')
+        self.assertEqual(parsed, {"a": 'he said "// c"'})
+
+    def test_trailing_comma_before_each_bracket_is_dropped(self) -> None:
+        self.assertEqual(self.load('{"a": [1,],}'), ({"a": [1]}, None))
+
+    def test_comma_inside_a_string_is_kept(self) -> None:
+        self.assertEqual(self.load('{"a": "x,}"}'), ({"a": "x,}"}, None))
+
+    def test_double_comma_still_errors(self) -> None:
+        # allowTrailingComma covers one comma; the strict parse rejects two.
+        self.assertIsNotNone(self.load('{"a": 1,,}')[1])
+
+    def test_unterminated_string_and_block_comment_still_error(self) -> None:
+        self.assertIsNotNone(self.load('{"a": "unterminated')[1])
+        self.assertIsNotNone(self.load('{"a": /* unterminated')[1])
+
+    def test_error_position_is_the_original_line(self) -> None:
+        # Blanks replace the comment, so the offset still points at line 3.
+        _, error = self.load("// one\n// two\n{not json")
+        self.assertEqual(error, "not valid JSON (3:2)")
+
+
 if __name__ == "__main__":
     unittest.main()
