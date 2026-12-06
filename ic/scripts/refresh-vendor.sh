@@ -23,6 +23,10 @@
 #     wiped. The one case that still fails loudly is a rig-core version bump:
 #     re-apply the patch onto the new sources and commit it first
 #     (LUNARWING-PATCH.md describes the flow).
+#   - vendor/reqwest is NOT in use: reqwest is selected through [patch.crates-io]
+#     from patches/reqwest (WI#1073, algorithm telemetry). It is kept as the
+#     pristine re-apply base when the pin moves, so the set check tolerates it
+#     and its version is compared against patches/reqwest.
 #   - The post-vendor set check compares vendor/ against the committed Cargo.lock
 #     files (the approved pins), never re-resolving them. By default any stray
 #     fails the check. --prune-removed explicitly removes crate names absent
@@ -159,6 +163,29 @@ while IFS= read -r marked; do
 done < <(grep -rl "$RIGCORE_MARKER" "$RIGCORE_DIR")
 rigcore_committed_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$RIGCORE_DIR/Cargo.toml" | head -n1)"
 
+# --- WI#1073 reqwest patch (path patched into patches/, not vendor/) ---
+# reqwest is selected through [patch.crates-io] from patches/reqwest, so cargo
+# vendor vendors the PRISTINE crate as well without any consumer: a stray. That
+# stray must stay, because it is the re-apply base when the pin moves. The
+# patch itself (see patches/reqwest/LUNARWING-PATCH.md) is a path patch and
+# needs no restore; this only asserts the two halves have not drifted apart.
+REQWEST_PATCHED_DIR="$PWD/patches/reqwest"
+if [[ -f "$REQWEST_PATCHED_DIR/Cargo.toml" ]]; then
+  reqwest_patch_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$REQWEST_PATCHED_DIR/Cargo.toml" | head -n1)"
+  reqwest_vendor_dir="$VENDOR_DIR/reqwest"
+  if [[ -f "$reqwest_vendor_dir/Cargo.toml" ]]; then
+    reqwest_vendor_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$reqwest_vendor_dir/Cargo.toml" | head -n1)"
+    if [[ "$reqwest_patch_version" != "$reqwest_vendor_version" ]]; then
+      echo "refresh-vendor: WARNING patches/reqwest ($reqwest_patch_version) and vendor/reqwest ($reqwest_vendor_version) differ." >&2
+      echo "  Re-apply the WI#1073 patch (patches/reqwest/LUNARWING-PATCH.md) onto the new" >&2
+      echo "  version and delete the superseded vendor dir." >&2
+    fi
+  else
+    echo "refresh-vendor: WARNING vendor/reqwest is gone; patches/reqwest has no pristine re-apply base." >&2
+  fi
+fi
+
+
 # An interrupted cargo vendor also leaves its .vendor-staging* temp dirs in the
 # vendor dir. cargo ignores dot dirs in a directory source and never deletes
 # them (--no-delete, and its own cleanup skips dot entries), but the set check
@@ -263,6 +290,10 @@ lockfiles = sys.argv[2:]
 lock_names = set()
 lock_packages = set()
 patched_names = set()
+# WI#1073: reqwest is path-patched; vendor/reqwest is kept as the re-apply
+# base, so the stray check must tolerate it. (Path patches are skipped, so the
+# patched copy itself is never a vendor dir candidate.)
+patched_names.add("reqwest")
 for lock in lockfiles:
     with open(lock, "rb") as fh:
         for pkg in tomllib.load(fh).get("package", []):
