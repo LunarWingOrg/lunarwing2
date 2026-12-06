@@ -508,8 +508,35 @@ mod tests {
         );
     }
 
-    /// The telemetry contract: algorithm names only. Base64 key material is
-    /// 44 characters and hex blobs are 64; neither may appear in a row.
+    /// A token long enough, and alphabetically narrow enough, to be key
+    /// material: base64 and hex blobs are >= 32 characters over
+    /// `[A-Za-z0-9+/=]`. Algorithm and policy names carry `_` or `-`, so they
+    /// never match, and a `field=value` token is reduced to its value first.
+    fn blob_tokens<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+        lines
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .map(|token| {
+                // Only a `field=value` shape is reduced; base64 '=' padding a
+                // token of its own must not be split off, else the padding
+                // eats the whole blob.
+                token
+                    .split_once('=')
+                    .filter(|(name, _)| name.len() < 32)
+                    .map_or(token, |(_, value)| value)
+            })
+            .filter(|token| {
+                token.len() >= 32
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            })
+            .collect()
+    }
+
+    /// The telemetry contract: the group, cipher suite and policy fields carry
+    /// exactly the negotiated algorithm names, and nothing in the row has the
+    /// shape of a key blob.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn telemetry_logs_algorithm_names_only() {
@@ -518,16 +545,22 @@ mod tests {
             Some(HYBRID_GROUP),
             "TLS13_AES_256_GCM_SHA384",
         );
-        assert!(logs_contain("X25519MLKEM768"));
-        assert!(logs_contain("TLS13_AES_256_GCM_SHA384"));
-        assert!(logs_contain("TLS KEX negotiated (hybrid)"));
         logs_assert(|lines: &[&str]| {
-            let blob_free = lines
-                .iter()
-                .all(|line| !line.contains('+') && !line.contains('/'));
-            blob_free
-                .then_some(())
-                .ok_or_else(|| format!("base64 characters suggest a key blob: {lines:?}"))
+            let blobs = blob_tokens(lines);
+            if !blobs.is_empty() {
+                return Err(format!("key-material-shaped tokens: {blobs:?}"));
+            }
+            for expected in [
+                "group=X25519MLKEM768",
+                "cipher_suite=\"TLS13_AES_256_GCM_SHA384\"",
+                "policy=hybrid-first",
+                "TLS KEX negotiated (hybrid)",
+            ] {
+                if !lines.iter().any(|line| line.contains(expected)) {
+                    return Err(format!("missing {expected}: {lines:?}"));
+                }
+            }
+            Ok(())
         });
 
         log_negotiated_tls(
@@ -535,6 +568,39 @@ mod tests {
             Some(NamedGroup::X25519),
             "TLS13_AES_128_GCM_SHA256",
         );
-        assert!(logs_contain("below hybrid-required policy"));
+        logs_assert(|lines: &[&str]| {
+            let blobs = blob_tokens(lines);
+            if !blobs.is_empty() {
+                return Err(format!("key-material-shaped tokens: {blobs:?}"));
+            }
+            for expected in [
+                "group=X25519 ",
+                "cipher_suite=\"TLS13_AES_128_GCM_SHA256\"",
+                "policy=hybrid-required",
+                "below hybrid-required policy",
+            ] {
+                if !lines.iter().any(|line| line.contains(expected)) {
+                    return Err(format!("missing {expected}: {lines:?}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// The blob detector itself: a 44-character base64 body and a 64-character
+    /// hex body are caught, while algorithm names are left alone.
+    #[test]
+    fn blob_detector_separates_key_material_from_names() {
+        let base64 = "aGVsbG8gd29ybGQgdGhpcyBpcyBhIGtleSBibG9iISEhIQ==";
+        let hex = "9f2c1a0d4b6e8f3a5c7d9e1b2a4c6e8f0a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d";
+        let lines = [
+            "group=X25519MLKEM768 cipher_suite=\"TLS13_AES_256_GCM_SHA384\"".to_string(),
+            format!("raw {base64}"),
+            format!("raw {hex}"),
+            "policy=hybrid-first".to_string(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let found = blob_tokens(&refs);
+        assert_eq!(found, vec![base64, hex]);
     }
 }
