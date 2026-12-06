@@ -108,6 +108,9 @@ impl Cluster {
             .arg(&cert)
             .args(["-days", "1", "-subj", "/CN=localhost"])
             .args(["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"])
+            // OpenSSL >= 3.5 emits CA:TRUE on `req -x509`; rustls-webpki
+            // then refuses it as an end-entity (CaUsedAsEndEntity).
+            .args(["-addext", "basicConstraints=critical,CA:FALSE"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -234,7 +237,17 @@ async fn connect(
     let roots = server.trust_root();
     let pool = create_pool_with_policy_and_roots(&config, SslMode::Require, policy, &roots)
         .map_err(|e| e.to_string())?;
-    let client = pool.get().await.map_err(|e| e.to_string())?;
+    // Walk the source chain: deadpool/r2d2 wrap the pool error and
+    // `to_string()` alone drops the rustls cause the fail-closed test asserts.
+    let client = pool.get().await.map_err(|e| {
+        let mut message = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            message.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        message
+    })?;
     client
         .simple_query("SELECT 1")
         .await
@@ -300,8 +313,11 @@ async fn classical_server_fails_closed_under_hybrid_required() {
     // rustls reports no shared key-exchange group; assert on the real cause
     // rather than any error string, so a TLS-version or cert problem is
     // reported distinctly.
+    // The alert name is capitalised (`HandshakeFailure`), so compare
+    // case-insensitively rather than pinning a formatter's casing.
+    let lowered = error.to_lowercase();
     assert!(
-        error.contains("key exchange") || error.contains("handshake failure"),
+        lowered.contains("key exchange") || lowered.contains("handshakefailure"),
         "expected a key-exchange failure, got: {error}"
     );
 }
