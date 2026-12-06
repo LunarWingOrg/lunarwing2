@@ -242,16 +242,22 @@ async fn connect(
     Ok(observations())
 }
 
-fn require_tools() {
-    assert!(
-        tools_available(),
-        "skipping: initdb/postgres/psql or openssl not available"
-    );
+/// Returns `true` when the live harness cannot run, so each test returns early
+/// (a skip, not a failure) when `initdb`/`postgres`/`psql` or `openssl` is
+/// absent — CI without a PostgreSQL install stays green, as the module docs say.
+fn skip_without_tools() -> bool {
+    if tools_available() {
+        return false;
+    }
+    eprintln!("skipping: initdb/postgres/psql or openssl not available");
+    true
 }
 
 #[tokio::test]
 async fn hybrid_server_negotiates_hybrid_under_hybrid_first() {
-    require_tools();
+    if skip_without_tools() {
+        return;
+    }
     let server = Cluster::start_with_curves(HYBRID_CAPABLE_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::HybridFirst)
         .await
@@ -267,7 +273,9 @@ async fn hybrid_server_negotiates_hybrid_under_hybrid_first() {
 
 #[tokio::test]
 async fn classical_server_falls_back_under_hybrid_first() {
-    require_tools();
+    if skip_without_tools() {
+        return;
+    }
     let server = Cluster::start_with_curves(CLASSICAL_ONLY_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::HybridFirst)
         .await
@@ -282,7 +290,9 @@ async fn classical_server_falls_back_under_hybrid_first() {
 
 #[tokio::test]
 async fn classical_server_fails_closed_under_hybrid_required() {
-    require_tools();
+    if skip_without_tools() {
+        return;
+    }
     let server = Cluster::start_with_curves(CLASSICAL_ONLY_CURVES);
     let error = connect(&server, DbTlsKexPolicy::HybridRequired)
         .await
@@ -298,7 +308,9 @@ async fn classical_server_fails_closed_under_hybrid_required() {
 
 #[tokio::test]
 async fn classical_server_connects_under_classical_only() {
-    require_tools();
+    if skip_without_tools() {
+        return;
+    }
     let server = Cluster::start_with_curves(CLASSICAL_ONLY_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::ClassicalOnly)
         .await
@@ -310,7 +322,9 @@ async fn classical_server_connects_under_classical_only() {
 
 #[tokio::test]
 async fn hybrid_required_succeeds_against_hybrid_server() {
-    require_tools();
+    if skip_without_tools() {
+        return;
+    }
     let server = Cluster::start_with_curves(HYBRID_CAPABLE_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::HybridRequired)
         .await
