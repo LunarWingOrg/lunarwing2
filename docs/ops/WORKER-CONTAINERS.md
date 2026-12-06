@@ -714,7 +714,10 @@ Three parts, all naive-use guards of the same class:
   `ThreadingHTTPServer` so a slow `/config` cannot wedge `/health` and
   `/ready`. A non-regular or non-UTF-8 file is a hard 409 saying so, never a
   pass: `None` means "absent", and scoring it as absent would turn a corrupt
-  file green.
+  file green. Project documents follow the same rule (WI#1071), and their
+  discovery never opens a non-regular candidate: `is_file` is `S_ISREG` and a
+  separate `stat`-only `exists` answer keeps a present-but-unreadable
+  document visible so the resolver can fail on it.
 - **Detection at runtime.** The entrypoint records the rendered
   `OPENCODE2_BASE_URL` to `$WORKSPACE_ROOT/.opencode/expected-base-url`; the
   health server's `GET /config` (`scripts/config_integrity.py`) re-reads the
@@ -728,7 +731,15 @@ Three parts, all naive-use guards of the same class:
   a provider with neither spelling is reported `unresolved` rather than
   matched, and an absent or emptied `providers` object, an unparseable config,
   a non-object `providers` value and a `model` selection naming a provider
-  that does not exist are all 409. Discovery walks up from the session
+  that does not exist are all 409. The same holds for a discovered project
+  document (WI#1071): one that exists but cannot be scored — a 0600 file the
+  health server's uid cannot open, a planted FIFO/socket/device, a directory,
+  bad bytes or a truncated write — is a 409 naming the document, never a
+  suffix on a 200. `stat` (not open) separates "present" from "absent", so an
+  absent document still passes while a present-but-unreadable one cannot
+  silently supply nothing; its overrides would otherwise never reach
+  `effective` and the lane config's correct-looking URL would be reported
+  while traffic went to the document. Discovery walks up from the session
   directory and includes workspace subdirectories, matching upstream's
   session-rooted walk (`OPENCODE_SESSION_DIR` when set). What it still does
   **not** cover (WI#1046): an agent that rewrites the record in lockstep; a
@@ -736,8 +747,7 @@ Three parts, all naive-use guards of the same class:
   lets carry its own route and endpoint; a non-literal endpoint — URL
   variables such as `${HOST}` are compared unexpanded, and a provider package
   that builds its own URL from other settings has no value here to compare;
-  `opencode.json` documents above the workspace; a broken *overlay* document,
-  which is skipped so the base config's answer stands; and a provider whose
+  `opencode.json` documents above the workspace; and a provider whose
   document the walk cannot see because listing its directory is denied.
 - **Assertions.** `exposure_policy_assert.py` pins both boot guards, the
   record write and its plant guard in both launchers;

@@ -33,7 +33,9 @@ internal opencode headless server.
   and fails closed — an unresolvable provider, an empty/absent provider set, an
   unparseable config, a non-object `providers` and a `model` naming an unknown
   provider are all 409; documents in a session/workspace subdirectory are found
-  too. It does not see a per-model `baseURL` override, URL variables (compared
+  too, and a discovered document that exists but cannot be read is a 409 rather
+  than a passing suffix (WI#1071). It does not see a per-model `baseURL`
+  override, URL variables (compared
   unexpanded), a package that builds its own URL, documents above the
   workspace, or a coordinated record rewrite. Full list:
   `docs/ops/WORKER-CONTAINERS.md` § "Runtime LLM endpoint is an agent-writable
@@ -247,7 +249,11 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
   launchers `rm -rf` the record before writing it and `LocalReader` only opens
   regular files, so an agent plant at the record path (FIFO/dir/symlink) cannot
   crash-loop the boot or wedge `/config`; an unreadable config or record is a
-  hard 409, never a pass (WI#1047). The lane config path is `OPENCODE_CONFIG` or, absent that,
+  hard 409, never a pass (WI#1047). A discovered project document that exists
+  but cannot be read is a hard 409 too (WI#1071): its overrides never reach
+  `effective`, so `ok` includes `not unreadable_documents` and a detail names
+  the document; a `stat`-only `Reader.exists` keeps such a document visible
+  without opening it, and absent stays a pass. The lane config path is `OPENCODE_CONFIG` or, absent that,
   `$WORKSPACE_ROOT/.opencode/opencode2.json` (the entrypoint's default; the
   build-time started-entrypoint smoke exports `WORKSPACE_ROOT` but not
   `OPENCODE_CONFIG`, WI#1042).

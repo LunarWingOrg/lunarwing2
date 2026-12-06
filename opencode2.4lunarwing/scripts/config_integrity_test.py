@@ -5,6 +5,12 @@ WI#1046: the resolver must fail closed. Every shape in this module's
 ``FailClosedTests`` used to answer 200 "matches the rendered endpoint" while
 the lane's traffic could go elsewhere; the CONTROL rows pin that the strictness
 did not break the ordinary cases.
+
+WI#1071: a discovered project document that exists but cannot be read is the
+same class. `ResolveTests` carries the split-uid case (a 0600 repointing
+document that the health server's uid cannot open) as a reader stub, the 0600
+mode half on the real reader, and the not-regular plants; absent documents
+stay green.
 """
 
 from __future__ import annotations
