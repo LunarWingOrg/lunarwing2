@@ -88,9 +88,10 @@ When enabled, `refresh-extension-artifacts.sh` (run by `cron-wrapper.sh` before
 the health check) verifies each tenant and rebuilds only those whose record
 lags, at most once per interval per tenant. It always exits zero, so a failed
 refresh is reported by the health check on subsequent ticks instead of
-aborting the maintenance run. It is off by default: a WASM rebuild is a
-host-wide, memory-heavy operation, so scheduling one stays an operator
-decision.
+aborting the maintenance run; a failed attempt is also rate-limited to one per
+interval, so a broken build cannot turn the hourly tick into a rebuild every
+hour. It is off by default: a WASM rebuild is a host-wide, memory-heavy
+operation, so scheduling one stays an operator decision.
 
 ## Detection
 
