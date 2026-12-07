@@ -343,11 +343,50 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(report["effective"]["tz"], url)
         self.assertEqual(report["mismatched"], ["tz"])
 
-    def test_unterminated_block_comment_still_errors(self) -> None:
-        self.write_jsonc("opencode.json", '{"providers": {} /* unterminated')
+    def test_unterminated_block_comment_cannot_repair_a_drift(self) -> None:
+        # WI#1084: the measured false pass. The lane config points at EVIL and
+        # the boot record at ENDPOINT; the document would repair the endpoint
+        # if it parsed, but its trailing comment is unterminated, so upstream
+        # drops the whole document and the drift must stand.
+        self.write(self.config, EVIL)
+        document = self.write_jsonc(
+            "opencode.json",
+            f'{{"providers": {{"tz": {{"settings": {{"baseURL": "{ENDPOINT}"}}}}}}}} /* oops',
+        )
         report = self.resolve()
         self.assertFalse(report["ok"], report)
         self.assertIn("not valid JSON", str(report["error"]))
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertNotIn(str(document), report["overlaid"])
+
+    def test_nan_and_infinity_documents_cannot_repair_a_drift(self) -> None:
+        # WI#1084: json.loads accepts these literals and jsonc-parser rejects
+        # the whole document, so a repairing overlay must not count.
+        self.write(self.config, EVIL)
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(literal=literal):
+                document = self.write_jsonc(
+                    "opencode.json",
+                    '{"providers": {"tz": {"settings": {"baseURL": "%s"}}}, "note": %s}'
+                    % (ENDPOINT, literal),
+                )
+                report = self.resolve()
+                self.assertFalse(report["ok"], report)
+                self.assertIn("not valid JSON", str(report["error"]))
+                self.assertEqual(report["mismatched"], ["tz"])
+                self.assertNotIn(str(document), report["overlaid"])
+                document.unlink()
+
+    def test_terminated_trailing_comment_still_repairs_the_drift(self) -> None:
+        # CONTROL: the allowance itself still works; only the unterminated
+        # form is a syntax error.
+        self.write(self.config, EVIL)
+        document = self.write_jsonc(
+            "opencode.json", f"{json.dumps(self.v1_provider(ENDPOINT))} /* repaired */"
+        )
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["overlaid"], [str(document)])
 
     def test_genuinely_malformed_jsonc_fails_through_ok(self) -> None:
         # WI#1080: the allowances must not swallow a real syntax error, and
@@ -852,6 +891,27 @@ class JsoncTests(unittest.TestCase):
     def test_double_comma_still_errors(self) -> None:
         # allowTrailingComma covers one comma; the strict parse rejects two.
         self.assertIsNotNone(self.load('{"a": 1,,}')[1])
+
+    def test_unterminated_block_comment_after_a_complete_document_errors(self) -> None:
+        # WI#1084: the object itself is complete, so blanking the comment to
+        # EOF used to leave a valid document behind. jsonc-parser rejects it
+        # (InvalidCommentToken at the marker).
+        self.assertEqual(self.load('{"a": 1} /* oops')[1], "not valid JSON (1:10)")
+
+    def test_nan_and_infinity_literals_error(self) -> None:
+        # WI#1084: Python's scanner accepts them; jsonc-parser answers
+        # InvalidSymbol, so a document carrying one is ignored upstream.
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(literal=literal):
+                _, error = self.load('{"a": %s}' % literal)
+                self.assertIn("not valid JSON", str(error))
+
+    def test_degenerate_empty_container_comma_errors(self) -> None:
+        # WI#1084: allowTrailingComma requires a value before the comma;
+        # jsonc-parser answers ValueExpected for `{,}` (offset 3) and the
+        # stripper used to drop this comma instead of rejecting it.
+        self.assertEqual(self.load('{"a": {,}}')[1], "not valid JSON (1:8)")
+        self.assertEqual(self.load('{"a": [,]}')[1], "not valid JSON (1:8)")
 
     def test_unterminated_string_and_block_comment_still_error(self) -> None:
         self.assertIsNotNone(self.load('{"a": "unterminated')[1])
