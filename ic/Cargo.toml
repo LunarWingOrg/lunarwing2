@@ -260,7 +260,10 @@ lunarwing_safety = { path = "crates/lunarwing_safety", features = ["test-support
 tokio-test = "0.4"
 # Test/example-only PEM parsing (ic/tests/db_tls_kex_*.rs, ic/examples/pg_tls_probe.rs).
 rustls-pemfile = "2"
-tracing-test = "0.2"
+# `no-env-filter`: the macro's default filter is `<module_path crate>=trace`,
+# which inside an integration test is the test binary's own name, so events
+# from `lunarwing::…` (the KEX telemetry) would be filtered out.
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
 tokio-tungstenite = "0.26"
 pretty_assertions = "1"
 insta = "1.46.3"

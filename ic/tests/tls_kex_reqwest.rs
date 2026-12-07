@@ -251,32 +251,25 @@ async fn get(
         .ok_or_else(|| "no negotiated group".to_string())
 }
 
-/// Serve one request, run one client attempt, and collect both outcomes.
-#[tracing_test::traced_test]
-fn run(
-    server_group: rustls::NamedGroup,
-    policy: TlsKexPolicy,
-    certs: &Certs,
-) -> (Result<String, String>, bool) {
-    let (address, server) = serve_once(
-        server_group,
-        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let client_result = runtime.block_on(get(policy, address, &certs.2));
-    let server_handshake_ok = server.join().expect("server thread");
-    // The telemetry row must carry the negotiated group, cipher suite, the
-    // policy actually in force and its verdict, and no key material.
-    if let Ok(group) = &client_result {
-        let expected_verdict = match (policy, group.as_str()) {
-            (TlsKexPolicy::HybridRequired, "X25519") => "below hybrid-required policy",
-            (_, "X25519MLKEM768") => "TLS KEX negotiated (hybrid)",
-            _ => "TLS KEX negotiated (classical fallback)",
-        };
+/// The verdict text the classifier logs for a policy/group pair.
+fn verdict_text(policy: TlsKexPolicy, group: &str) -> &'static str {
+    match (policy, group) {
+        (TlsKexPolicy::HybridRequired, "X25519") => "below hybrid-required policy",
+        (_, "X25519MLKEM768") => "TLS KEX negotiated (hybrid)",
+        _ => "TLS KEX negotiated (classical fallback)",
+    }
+}
+
+/// Assert the telemetry row for one completed case.
+///
+/// A macro because `logs_assert!` resolves `logs_handle` in *its caller's*
+/// scope, which `#[traced_test]` sets up per test, not inside `run`.
+macro_rules! assert_kex_row {
+    ($policy:expr, $group:expr) => {{
+        let policy = $policy;
+        let group = $group;
         let policy_text = policy.to_string();
+        let expected_verdict = verdict_text(policy, group);
         logs_assert(|lines: &[&str]| {
             let row = lines
                 .iter()
@@ -299,51 +292,77 @@ fn run(
                 ))
             }
         });
-    }
+    }};
+}
+
+/// Serve one request, run one client attempt, and collect both outcomes.
+///
+/// Async and `traced_test`-annotated so the telemetry the reqwest client
+/// emits is captured on the test's own thread; a hand-built runtime inside a
+/// sync `#[test]` leaves the capture empty.
+async fn run(
+    server_group: rustls::NamedGroup,
+    policy: TlsKexPolicy,
+    certs: &Certs,
+) -> (Result<String, String>, bool) {
+    let (address, server) = serve_once(
+        server_group,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+    );
+    let client_result = get(policy, address, &certs.2).await;
+    let server_handshake_ok = server.join().expect("server thread");
     (client_result, server_handshake_ok)
 }
 
-#[test]
-fn classical_server_fails_closed_under_hybrid_required() {
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn classical_server_fails_closed_under_hybrid_required() {
     tls_kex::activate();
     let certs = certificate();
-    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridRequired, &certs);
+    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridRequired, &certs).await;
     assert!(!server_ok, "the server side must reject the offer too");
     assert!(client.is_err(), "client must fail: {client:?}");
 }
 
-#[test]
-fn hybrid_server_negotiates_hybrid_under_hybrid_required() {
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn hybrid_server_negotiates_hybrid_under_hybrid_required() {
     tls_kex::activate();
     let certs = certificate();
-    let (client, server_ok) = run(HYBRID, TlsKexPolicy::HybridRequired, &certs);
+    let (client, server_ok) = run(HYBRID, TlsKexPolicy::HybridRequired, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519MLKEM768".to_string()), client);
+    assert_kex_row!(TlsKexPolicy::HybridRequired, "X25519MLKEM768");
 }
 
-#[test]
-fn classical_server_is_reported_under_hybrid_first() {
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn classical_server_is_reported_under_hybrid_first() {
     tls_kex::activate();
     let certs = certificate();
-    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridFirst, &certs);
+    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridFirst, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519".to_string()), client);
+    assert_kex_row!(TlsKexPolicy::HybridFirst, "X25519");
 }
 
-#[test]
-fn classical_server_is_reported_under_classical_only() {
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn classical_server_is_reported_under_classical_only() {
     tls_kex::activate();
     let certs = certificate();
-    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::ClassicalOnly, &certs);
+    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::ClassicalOnly, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519".to_string()), client);
+    assert_kex_row!(TlsKexPolicy::ClassicalOnly, "X25519");
 }
 
-#[test]
-fn hybrid_server_is_rejected_under_classical_only() {
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn hybrid_server_is_rejected_under_classical_only() {
     tls_kex::activate();
     let certs = certificate();
-    let (client, server_ok) = run(HYBRID, TlsKexPolicy::ClassicalOnly, &certs);
+    let (client, server_ok) = run(HYBRID, TlsKexPolicy::ClassicalOnly, &certs).await;
     assert!(!server_ok);
     assert!(client.is_err(), "client must fail: {client:?}");
 }
