@@ -39,14 +39,6 @@ use lunarwing::setup::{SetupConfig, SetupWizard};
 /// Synchronous entry point. Loads `.env` files before the Tokio runtime
 /// starts so that `std::env::set_var` is safe (no worker threads yet).
 fn main() -> anyhow::Result<()> {
-    // rustls 0.23 requires an explicit crypto provider installed process-wide.
-    // tokio-xmpp uses rustls directly and panics without this. The provider is
-    // the one `LUNARWING_TLS_KEX_POLICY` describes (aws-lc-rs, hybrid PQ KEX by
-    // default), so the policy both governs the offer and fixes the provider for
-    // every rustls user in the process (WI#1073). `activate` logs the resolved
-    // policy, so a set-but-inert value cannot happen.
-    lunarwing::net::tls_kex::activate()?;
-
     std::panic::set_hook(Box::new(|info| {
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
             (*s).to_string()
@@ -66,6 +58,11 @@ fn main() -> anyhow::Result<()> {
 
     let _ = dotenvy::dotenv();
     lunarwing::bootstrap::load_lunarwing_env();
+    // Must be the first rustls provider installation, after the layered env is
+    // loaded and before any TLS client exists. A configured policy that
+    // conflicts with a preinstalled provider is a hard startup error.
+    lunarwing::net::tls_kex::activate()?;
+
     #[cfg(any(feature = "postgres", feature = "libsql"))]
     lunarwing::setup::maybe_seed_default_instance_assets();
 
