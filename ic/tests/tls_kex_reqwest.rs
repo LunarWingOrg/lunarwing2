@@ -419,3 +419,79 @@ async fn hybrid_server_is_rejected_under_classical_only() {
     assert!(!server_ok);
     assert!(client.is_err(), "client must fail: {client:?}");
 }
+
+fn rig_client(
+    policy: TlsKexPolicy,
+    address: std::net::SocketAddr,
+    ca: &CertificateDer<'static>,
+) -> reqwest::Client {
+    let config = tls_kex::policy_client_config(policy, [ca.clone()]).expect("test TLS config");
+    tls_kex::observed_client_builder()
+        .tls_backend_preconfigured(config)
+        .http1_only()
+        .resolve("localhost", address)
+        .build()
+        .expect("rig observed client")
+}
+
+fn assert_rig_kex_row(lines: &[&str]) {
+    let row = lines
+        .iter()
+        .find(|line| line.contains("TLS KEX negotiated (hybrid)"))
+        .expect("rig must emit a completed-handshake row");
+    assert!(row.contains("group=X25519MLKEM768"), "{row}");
+    assert!(row.contains("cipher_suite="), "{row}");
+    assert!(row.contains("policy=hybrid-required"), "{row}");
+    assert!(
+        !row.split_ascii_whitespace().any(|token| {
+            token.len() >= 32
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        }),
+        "no key-material-shaped field may be logged: {row}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[tracing_test::traced_test]
+async fn rig_openai_completion_emits_negotiated_tls_KEX() {
+    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
+    let certs = certificate();
+    let body = r#"{
+        "id": "kex-proof", "model": "test-model", "system_fingerprint": null,
+        "choices": [{"index": 0, "logprobs": null, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "rig TLS observed"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 3, "total_tokens": 4,
+        "prompt_tokens_details": null}
+    }"#;
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "200 OK",
+        body,
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let model = rig_core::providers::openai::Client::builder()
+        .api_key("test-key")
+        .base_url("https://localhost/v1")
+        .http_client(client)
+        .build()
+        .expect("rig client builds")
+        .completions_api()
+        .completion_model("test-model");
+    let response = model
+        .completion("Say hello".parse().expect("prompt"))
+        .await
+        .expect("real hybrid rig completion succeeds");
+    let request = server.join().expect("server thread").expect("server");
+    assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+    assert_eq!(
+        response.choice.first(),
+        &AssistantContent::text("rig TLS observed")
+    );
+    logs_assert(|lines: &[&str]| {
+        assert_rig_kex_row(lines);
+        Ok(())
+    });
+}
