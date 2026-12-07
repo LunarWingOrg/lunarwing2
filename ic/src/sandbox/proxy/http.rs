@@ -624,7 +624,7 @@ async fn forward_request(
     }
 
     // Send the request
-    match builder.send().await {
+    match crate::net::tls_kex::send_observed(builder).await {
         Ok(response) => {
             let status = response.status();
             let headers = response.headers().clone();
@@ -958,7 +958,7 @@ async fn forwarding_client(
     public_only: bool,
     private_egress: &super::egress::PrivateEgress,
 ) -> std::result::Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::net::tls_kex::observed_client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30));

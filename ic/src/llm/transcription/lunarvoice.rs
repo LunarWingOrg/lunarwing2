@@ -36,7 +36,7 @@ pub struct LunarVoiceTranscriptionProvider {
 impl LunarVoiceTranscriptionProvider {
     pub fn new(service_url: &str, auth_token: SecretString) -> Result<Self, LunarVoiceConfigError> {
         let endpoint = transcription_endpoint(service_url)?;
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(120))
             .no_proxy()
@@ -74,14 +74,14 @@ impl TranscriptionProvider for LunarVoiceTranscriptionProvider {
             language: "auto",
             model: &self.model,
         };
-        let mut response = self
-            .client
-            .post(self.endpoint.clone())
-            .bearer_auth(self.auth_token.expose_secret())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| TranscriptionError::RequestFailed(error.to_string()))?;
+        let mut response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(self.endpoint.clone())
+                .bearer_auth(self.auth_token.expose_secret())
+                .json(&body),
+        )
+        .await
+        .map_err(|error| TranscriptionError::RequestFailed(error.to_string()))?;
         if !response.status().is_success() {
             return Err(TranscriptionError::RequestFailed(format!(
                 "LunarVoice returned HTTP {}",

@@ -80,7 +80,7 @@ impl OpenAiEmbeddings {
     /// Uses text-embedding-3-small which has 1536 dimensions.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::net::tls_kex::observed_client(),
             api_key: api_key.into(),
             model: "text-embedding-3-small".to_string(),
             dimension: 1536,
@@ -91,7 +91,7 @@ impl OpenAiEmbeddings {
     /// Use text-embedding-ada-002 model.
     pub fn ada_002(api_key: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::net::tls_kex::observed_client(),
             api_key: api_key.into(),
             model: "text-embedding-ada-002".to_string(),
             dimension: 1536,
@@ -102,7 +102,7 @@ impl OpenAiEmbeddings {
     /// Use text-embedding-3-large model.
     pub fn large(api_key: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::net::tls_kex::observed_client(),
             api_key: api_key.into(),
             model: "text-embedding-3-large".to_string(),
             dimension: 3072,
@@ -117,7 +117,7 @@ impl OpenAiEmbeddings {
         dimension: usize,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::net::tls_kex::observed_client(),
             api_key: api_key.into(),
             model: model.into(),
             dimension,
@@ -211,13 +211,13 @@ impl EmbeddingProvider for OpenAiEmbeddings {
 
         let url = format!("{}/v1/embeddings", self.base_url);
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&request)
-            .send()
-            .await?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .json(&request),
+        )
+        .await?;
 
         let status = response.status();
 
@@ -268,7 +268,7 @@ impl LunarWingCloudEmbeddings {
         session: std::sync::Arc<crate::llm::SessionManager>,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::net::tls_kex::observed_client(),
             base_url: base_url.into(),
             session,
             model: "text-embedding-3-small".to_string(),
@@ -349,13 +349,13 @@ impl EmbeddingProvider for LunarWingCloudEmbeddings {
 
         let url = format!("{}/v1/embeddings", self.base_url);
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", token.expose_secret()))
-            .json(&request)
-            .send()
-            .await?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", token.expose_secret()))
+                .json(&request),
+        )
+        .await?;
 
         let status = response.status();
 
@@ -403,7 +403,7 @@ impl OllamaEmbeddings {
     /// Defaults to `nomic-embed-text` (768 dimensions).
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::net::tls_kex::observed_client(),
             base_url: base_url.into(),
             model: "nomic-embed-text".to_string(),
             dimension: 768,
@@ -471,7 +471,8 @@ impl EmbeddingProvider for OllamaEmbeddings {
 
         let url = format!("{}/api/embed", self.base_url);
 
-        let response = self.client.post(&url).json(&request).send().await?;
+        let response =
+            crate::net::tls_kex::send_observed(self.client.post(&url).json(&request)).await?;
 
         let status = response.status();
 

@@ -96,7 +96,7 @@ impl LunarWingCloudChatProvider {
         flatten_tool_messages: bool,
         request_timeout_secs: u64,
     ) -> Result<Self, LlmError> {
-        let client = Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(std::time::Duration::from_secs(request_timeout_secs))
             .build()
             .map_err(|e| LlmError::RequestFailed {
@@ -264,18 +264,18 @@ impl LunarWingCloudChatProvider {
             tracing::debug!("LunarWing Cloud Chat request body: {}", json);
         }
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Content-Type", "application/json")
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| LlmError::RequestFailed {
-                provider: "lunarwing_cloud_chat".to_string(),
-                reason: e.to_string(),
-            })?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", token))
+                .header("Content-Type", "application/json")
+                .json(body),
+        )
+        .await
+        .map_err(|e| LlmError::RequestFailed {
+            provider: "lunarwing_cloud_chat".to_string(),
+            reason: e.to_string(),
+        })?;
 
         let status = response.status();
         // Extract Retry-After header before consuming the response body.
@@ -357,16 +357,16 @@ impl LunarWingCloudChatProvider {
 
         tracing::debug!("Fetching models from: {}", url);
 
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", token))
-            .send()
-            .await
-            .map_err(|e| LlmError::RequestFailed {
-                provider: "lunarwing_cloud_chat".to_string(),
-                reason: format!("Failed to fetch models: {}", e),
-            })?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", token)),
+        )
+        .await
+        .map_err(|e| LlmError::RequestFailed {
+            provider: "lunarwing_cloud_chat".to_string(),
+            reason: format!("Failed to fetch models: {}", e),
+        })?;
 
         let status = response.status();
         let response_text = response.text().await.map_err(|e| LlmError::RequestFailed {
@@ -858,16 +858,17 @@ async fn fetch_pricing(
         tok.expose_secret().to_string()
     };
 
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", token))
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| LlmError::RequestFailed {
-            provider: "lunarwing_cloud_chat".to_string(),
-            reason: format!("Failed to fetch pricing: {}", e),
-        })?;
+    let response = crate::net::tls_kex::send_observed(
+        client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .timeout(std::time::Duration::from_secs(15)),
+    )
+    .await
+    .map_err(|e| LlmError::RequestFailed {
+        provider: "lunarwing_cloud_chat".to_string(),
+        reason: format!("Failed to fetch pricing: {}", e),
+    })?;
 
     if !response.status().is_success() {
         return Err(LlmError::RequestFailed {

@@ -3100,7 +3100,7 @@ async fn http_put_file(
     content_type: &str,
     data: &[u8],
 ) -> Result<(), ChannelError> {
-    let http = reqwest::Client::builder()
+    let http = crate::net::tls_kex::observed_client_builder()
         .timeout(std::time::Duration::from_secs(HTTP_UPLOAD_PUT_TIMEOUT_SECS))
         .build()
         .map_err(|e| ChannelError::SendFailed {
@@ -3116,10 +3116,12 @@ async fn http_put_file(
         request = request.header(header.name.as_str(), header.value.clone());
     }
 
-    let response = request.send().await.map_err(|e| ChannelError::SendFailed {
-        name: "xmpp".into(),
-        reason: format!("HTTP upload PUT failed: {e}"),
-    })?;
+    let response = crate::net::tls_kex::send_observed(request)
+        .await
+        .map_err(|e| ChannelError::SendFailed {
+            name: "xmpp".into(),
+            reason: format!("HTTP upload PUT failed: {e}"),
+        })?;
     if !response.status().is_success() {
         return Err(ChannelError::SendFailed {
             name: "xmpp".into(),
@@ -3635,7 +3637,7 @@ async fn policy_checked_download_client(
         return Err("attachment host resolves to a non-public address".to_string());
     }
 
-    reqwest::Client::builder()
+    crate::net::tls_kex::observed_client_builder()
         .timeout(Duration::from_secs(OOB_DOWNLOAD_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -3766,9 +3768,7 @@ async fn download_oob_file(url: &str) -> Result<IncomingAttachment, String> {
     }
 
     let client = policy_checked_download_client(url, allow_private_attachment_ips()).await?;
-    let response = client
-        .get(url)
-        .send()
+    let response = crate::net::tls_kex::send_observed(client.get(url))
         .await
         .map_err(|e| format!("HTTP GET failed: {}", sanitize_reqwest_error(&e)))?;
 
@@ -3829,9 +3829,7 @@ async fn download_aesgcm_file(url: &str) -> Result<IncomingAttachment, String> {
     // sender-chosen fetch URL — the same egress policy applies.
     let client = policy_checked_download_client(&https_url, allow_private_attachment_ips()).await?;
 
-    let response = client
-        .get(&https_url)
-        .send()
+    let response = crate::net::tls_kex::send_observed(client.get(&https_url))
         .await
         .map_err(|e| format!("HTTP GET failed: {}", sanitize_reqwest_error(&e)))?;
     if !response.status().is_success() {

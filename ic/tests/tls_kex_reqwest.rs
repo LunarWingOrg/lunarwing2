@@ -14,7 +14,12 @@
 //! One test owns the process provider because rustls allows a single
 //! install per process, so all three cases live in that one test.
 
+use std::io::{Read, Write};
 use std::sync::Arc;
+
+use rig_core::client::CompletionClient;
+use rig_core::completion::{AssistantContent, CompletionModel};
+use rig_core::http_client::{HttpClientExt, MultipartForm, NoBody, Request};
 
 use lunarwing::net::tls_kex::{self, TlsKexPolicy};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -172,14 +177,64 @@ fn provider_for(group: rustls::NamedGroup) -> Arc<rustls::crypto::CryptoProvider
     })
 }
 
-/// Serve one HTTPS request on a blocking thread; answer `200` and stop.
-///
-/// The blocking rustls server keeps the harness free of a second runtime next
-/// to the one the async reqwest client uses.
-fn serve_once(
+fn read_request(stream: &mut (impl Read + Write)) -> Result<String, String> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 2048];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let count = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 || request.len() > 65_536 {
+            return Err("incomplete or unbounded request header".to_string());
+        }
+        request.extend_from_slice(&buffer[..count]);
+    }
+    let text = String::from_utf8_lossy(&request).into_owned();
+    let content_length = text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length").then_some(value)
+        })
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let header_end = text
+        .find("\r\n\r\n")
+        .map(|end| end + 4)
+        .ok_or("request has no header terminator")?;
+    let mut remaining = request.split_off(header_end);
+    while remaining.len() < content_length {
+        let count = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            return Err("body ended before content-length".to_string());
+        }
+        remaining.extend_from_slice(&buffer[..count]);
+    }
+    Ok(text)
+}
+
+fn write_response(
+    stream: &mut (impl Read + Write),
+    status: &str,
+    body: &str,
+) -> Result<(), String> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+fn serve_once_with_response(
     group: rustls::NamedGroup,
     certs: Certs,
-) -> (std::net::SocketAddr, std::thread::JoinHandle<bool>) {
+    status: &'static str,
+    body: &'static str,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Result<String, String>>,
+) {
     let (cert, key, _ca) = certs;
     let config = ServerConfig::builder_with_provider(provider_for(group))
         .with_safe_default_protocol_versions()
@@ -191,29 +246,28 @@ fn serve_once(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("local addr");
     let handle = std::thread::spawn(move || {
-        let Ok((socket, _)) = listener.accept() else {
-            return false;
-        };
-        let Ok(conn) = ServerConnection::new(Arc::new(config)) else {
-            return false;
-        };
+        let (socket, _) = listener.accept().map_err(|e| e.to_string())?;
+        let conn = ServerConnection::new(Arc::new(config)).map_err(|e| e.to_string())?;
         let mut stream = StreamOwned::new(conn, socket);
-        let mut request = [0u8; 2048];
-        // `read` drives the handshake and, on an accepted offer, also collects
-        // the request header in the same call.
-        if std::io::Read::read(&mut stream, &mut request).is_err() {
-            return false;
-        }
+        let request = read_request(&mut stream)?;
         if stream.conn.is_handshaking() {
-            return false;
+            return Err("server handshake is unfinished".to_string());
         }
-        let _ = std::io::Write::write_all(
-            &mut stream,
-            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-        );
-        std::io::Write::flush(&mut stream).is_ok()
+        write_response(&mut stream, status, body)?;
+        Ok(request)
     });
     (address, handle)
+}
+
+fn serve_once(
+    group: rustls::NamedGroup,
+    certs: Certs,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<bool>) {
+    let (address, handle) = serve_once_with_response(group, certs, "200 OK", "");
+    (
+        address,
+        std::thread::spawn(move || handle.join().expect("TLS server thread").is_ok()),
+    )
 }
 
 /// One real reqwest GET against a server pinned to `server_group`, with a
@@ -226,15 +280,18 @@ async fn get(
     ca: &CertificateDer<'static>,
 ) -> Result<String, String> {
     let config = tls_kex::policy_client_config(policy, [ca.clone()]).map_err(|e| e.to_string())?;
-    let client = tls_kex::observe_client_builder(reqwest::Client::builder())
+    let client = tls_kex::observed_client_builder()
         .tls_backend_preconfigured(config)
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .get(format!("https://localhost:{}/", address.port()))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    // Drive the production telemetry path, under the explicit policy so the
+    // row names the policy this client was actually pinned to.
+    let response = tls_kex::send_observed_with_policy(
+        policy,
+        client.get(format!("https://localhost:{}/", address.port())),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let info = response
         .extensions()
         .get::<reqwest::tls::TlsInfo>()
@@ -248,8 +305,57 @@ async fn get(
         .ok_or_else(|| "no negotiated group".to_string())
 }
 
+/// The verdict text the classifier logs for a policy/group pair.
+fn verdict_text(policy: TlsKexPolicy, group: &str) -> &'static str {
+    match (policy, group) {
+        (TlsKexPolicy::HybridRequired, "X25519") => "below hybrid-required policy",
+        (_, "X25519MLKEM768") => "TLS KEX negotiated (hybrid)",
+        _ => "TLS KEX negotiated (classical fallback)",
+    }
+}
+
+/// Assert the telemetry row for one completed case.
+///
+/// A macro because `logs_assert!` resolves `logs_handle` in *its caller's*
+/// scope, which `#[traced_test]` sets up per test, not inside `run`.
+macro_rules! assert_kex_row {
+    ($policy:expr, $group:expr) => {{
+        let policy = $policy;
+        let group = $group;
+        let policy_text = policy.to_string();
+        let expected_verdict = verdict_text(policy, group);
+        logs_assert(|lines: &[&str]| {
+            let row = lines
+                .iter()
+                .rev()
+                .find(|line| line.contains(&policy_text))
+                .ok_or_else(|| format!("no row for {policy_text}: {lines:?}"))?;
+            for expected in [
+                format!("group={group}"),
+                format!("policy={policy_text}"),
+                expected_verdict.to_string(),
+            ] {
+                if !row.contains(&expected) {
+                    return Err(format!("row lacks {expected}: {row}"));
+                }
+            }
+            if row.contains("cipher_suite") && !row.contains('+') && !row.contains('/') {
+                Ok(())
+            } else {
+                Err(format!(
+                    "row lacks the cipher field or has key material: {row}"
+                ))
+            }
+        });
+    }};
+}
+
 /// Serve one request, run one client attempt, and collect both outcomes.
-fn run(
+///
+/// Async and `traced_test`-annotated so the telemetry the reqwest client
+/// emits is captured on the test's own thread; a hand-built runtime inside a
+/// sync `#[test]` leaves the capture empty.
+async fn run(
     server_group: rustls::NamedGroup,
     policy: TlsKexPolicy,
     certs: &Certs,
@@ -258,56 +364,212 @@ fn run(
         server_group,
         (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let client_result = runtime.block_on(get(policy, address, &certs.2));
+    let client_result = get(policy, address, &certs.2).await;
     let server_handshake_ok = server.join().expect("server thread");
     (client_result, server_handshake_ok)
 }
 
-#[test]
-fn classical_server_fails_closed_under_hybrid_required() {
-    tls_kex::activate();
+#[tokio::test(flavor = "current_thread")]
+#[tracing_test::traced_test]
+async fn explicit_reqwest_policy_cases_pass_with_one_process_provider() {
+    tls_kex::activate().expect("test process provider activates");
     let certs = certificate();
-    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridRequired, &certs);
+    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridRequired, &certs).await;
     assert!(!server_ok, "the server side must reject the offer too");
     assert!(client.is_err(), "client must fail: {client:?}");
-}
 
-#[test]
-fn hybrid_server_negotiates_hybrid_under_hybrid_required() {
-    tls_kex::activate();
-    let certs = certificate();
-    let (client, server_ok) = run(HYBRID, TlsKexPolicy::HybridRequired, &certs);
+    let (client, server_ok) = run(HYBRID, TlsKexPolicy::HybridRequired, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519MLKEM768".to_string()), client);
-}
+    assert_kex_row!(TlsKexPolicy::HybridRequired, "X25519MLKEM768");
 
-#[test]
-fn classical_server_is_reported_under_hybrid_first() {
-    tls_kex::activate();
-    let certs = certificate();
-    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridFirst, &certs);
+    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridFirst, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519".to_string()), client);
-}
+    assert_kex_row!(TlsKexPolicy::HybridFirst, "X25519");
 
-#[test]
-fn classical_server_is_reported_under_classical_only() {
-    tls_kex::activate();
-    let certs = certificate();
-    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::ClassicalOnly, &certs);
+    let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::ClassicalOnly, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519".to_string()), client);
-}
+    assert_kex_row!(TlsKexPolicy::ClassicalOnly, "X25519");
 
-#[test]
-fn hybrid_server_is_rejected_under_classical_only() {
-    tls_kex::activate();
-    let certs = certificate();
-    let (client, server_ok) = run(HYBRID, TlsKexPolicy::ClassicalOnly, &certs);
+    let (client, server_ok) = run(HYBRID, TlsKexPolicy::ClassicalOnly, &certs).await;
     assert!(!server_ok);
     assert!(client.is_err(), "client must fail: {client:?}");
+}
+
+struct RigObserverGuard;
+
+impl Drop for RigObserverGuard {
+    fn drop(&mut self) {
+        tls_kex::observe_rig_environment_tls();
+    }
+}
+
+fn observe_rig_hybrid_required() -> RigObserverGuard {
+    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
+    RigObserverGuard
+}
+
+fn rig_client(
+    policy: TlsKexPolicy,
+    address: std::net::SocketAddr,
+    ca: &CertificateDer<'static>,
+) -> reqwest::Client {
+    let config = tls_kex::policy_client_config(policy, [ca.clone()]).expect("test TLS config");
+    tls_kex::observed_client_builder()
+        .tls_backend_preconfigured(config)
+        .http1_only()
+        .resolve("localhost", address)
+        .build()
+        .expect("rig observed client")
+}
+
+fn assert_rig_kex_row(lines: &[&str]) {
+    let row = lines
+        .iter()
+        .find(|line| line.contains("TLS KEX negotiated (hybrid)"))
+        .expect("rig must emit a completed-handshake row");
+    assert!(row.contains("group=X25519MLKEM768"), "{row}");
+    assert!(row.contains("cipher_suite="), "{row}");
+    assert!(row.contains("policy=hybrid-required"), "{row}");
+    assert!(
+        !row.split_ascii_whitespace().any(|token| {
+            token.len() >= 32
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        }),
+        "no key-material-shaped field may be logged: {row}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[tracing_test::traced_test]
+async fn rig_openai_completion_emits_negotiated_tls_kex() {
+    let _observer_guard = observe_rig_hybrid_required();
+    let certs = certificate();
+    let body = r#"{
+        "id": "kex-proof", "model": "test-model", "system_fingerprint": null,
+        "choices": [{"index": 0, "logprobs": null, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "rig TLS observed"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 3, "total_tokens": 4,
+        "prompt_tokens_details": null}
+    }"#;
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "200 OK",
+        body,
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let model = rig_core::providers::openai::Client::builder()
+        .api_key("test-key")
+        .base_url("https://localhost/v1")
+        .http_client(client)
+        .build()
+        .expect("rig client builds")
+        .completions_api()
+        .completion_model("test-model");
+    let response = model
+        .completion_request("Say hello")
+        .send()
+        .await
+        .expect("real hybrid rig completion succeeds");
+    let request = server.join().expect("server thread").expect("server");
+    assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+    assert_eq!(
+        response.choice.first(),
+        AssistantContent::text("rig TLS observed")
+    );
+    logs_assert(|lines: &[&str]| {
+        assert_rig_kex_row(lines);
+        Ok(())
+    });
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[tracing_test::traced_test]
+async fn rig_streaming_and_http_errors_report_their_handshakes() {
+    let _observer_guard = observe_rig_hybrid_required();
+    let certs = certificate();
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "200 OK",
+        "data: [DONE]\n\n",
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let (parts, _body) = client
+        .send_streaming(
+            Request::post("https://localhost/v1/chat/completions")
+                .body(NoBody)
+                .expect("stream request"),
+        )
+        .await
+        .expect("stream request reaches hybrid server")
+        .into_parts();
+    assert_eq!(parts.status, 200);
+    assert!(server.join().expect("server thread").is_ok());
+
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "500 Internal Server Error",
+        r#"{"error":{"message":"test error","type":"server_error"}}"#,
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let result = client
+        .send_streaming(
+            Request::post("https://localhost/v1/chat/completions")
+                .body(NoBody)
+                .expect("stream request"),
+        )
+        .await;
+    match result {
+        Err(error) => assert!(error.to_string().contains("500")),
+        Ok(_) => panic!("non-success keeps its rig HTTP error contract"),
+    }
+    assert!(server.join().expect("server thread").is_ok());
+
+    logs_assert(|lines: &[&str]| {
+        let rows = lines
+            .iter()
+            .filter(|line| line.contains("TLS KEX negotiated (hybrid)"))
+            .count();
+        assert_eq!(
+            rows, 2,
+            "one row per rig streaming/error response: {lines:?}"
+        );
+        assert_rig_kex_row(lines);
+        Ok(())
+    });
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[tracing_test::traced_test]
+async fn rig_multipart_and_unary_handshakes_use_one_policy_verdict() {
+    let _observer_guard = observe_rig_hybrid_required();
+    let certs = certificate();
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "200 OK",
+        r#"{"ok":true}"#,
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let response = client
+        .send_multipart::<Vec<u8>>(
+            Request::post("https://localhost/v1/transcriptions")
+                .body(MultipartForm::new())
+                .expect("multipart request"),
+        )
+        .await
+        .expect("rig multipart succeeds");
+    assert!(response.status().is_success());
+    assert!(server.join().expect("server thread").is_ok());
+    logs_assert(|lines: &[&str]| {
+        assert_rig_kex_row(lines);
+        Ok(())
+    });
 }
