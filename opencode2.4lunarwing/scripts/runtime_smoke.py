@@ -435,6 +435,14 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
             except OSError:
                 return False
 
+        def exists(self, path: str) -> bool:
+            # `test -e` needs only to traverse the parent, so a 0600 document
+            # the bridge uid cannot open is still seen and reported (WI#1071).
+            try:
+                return transport.exists(path)
+            except OSError:
+                return False
+
         def list_dir(self, path: str) -> list[str] | None:
             # WI#1046: upstream discovers project documents from the session
             # directory, and a session workdir is a workspace child. Without a

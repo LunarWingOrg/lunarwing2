@@ -3,8 +3,6 @@
 ## Official LunarWing2 Roadmap (targets are subject to change):
 | Feature | Target |
 |---------|--------|
-| Agent Team Coordination improvements | v2.2.5.0 |
-| Polishing of Wayland Desktop Computer Use Capability with upgraded multimodal capable MCP server | v2.2.5.0 |
 | TPM 2.0 Secret Master Key Storage/Decryption Integration via Clevis | v2.2.6.0 |
 | Lunarvision support for multimodal models | v2.2.6.0 |
 | TensorMoon integration as a first-class, self-maintained LunarWing component (packaging/lifecycle, managed config, vendor posture, observability unification) Unified Inference Routing and evaluations | v2.2.6.0 |
