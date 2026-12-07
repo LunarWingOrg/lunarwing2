@@ -1173,16 +1173,20 @@ build-tenant <name>              Build one tenant (flock-serialized)
 build-all                        Build registered tenants sequentially
   --with-wasm                    Also build WASM extensions
   --require-wasm                 Fail rather than preserve stale WASM (build-tenant)
+  --with-pebble                  Also build the shared Pebble image (operator archive of validated tenant commit)
+  --with-opencode                Also build the shared OpenCode image
+  --with-kimi                    Also build the shared Kimi Code image
+  --with-toolchains              Use full toolchain OpenCode/Kimi images
 
 install-wasm <name>              Install built WASM artifacts and refresh the
                                  installed-artifact provenance record
 verify-extensions <name>         Prove every installed WASM artifact is current
                                  against its build release, source commit and
                                  registry baseline (WI#1085)
-  --with-pebble                  Also build the shared Pebble image (operator archive of validated tenant commit)
-  --with-opencode                Also build the shared OpenCode image
-  --with-kimi                    Also build the shared Kimi Code image
-  --with-toolchains              Use full toolchain OpenCode/Kimi images
+refresh-extensions <name>        Rebuild and reinstall WASM artifacts, refreshing
+                                 the record even when no source changed
+refresh-extensions-all           Refresh every registered tenant (one failure
+                                 does not stop the others)
 
 build-pebble-worker              Build the Pebble image
 build-opencode-worker            Build the OpenCode image
