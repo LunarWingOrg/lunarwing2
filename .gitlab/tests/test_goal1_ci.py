@@ -1587,6 +1587,47 @@ class TrustSensitiveImagePinTests(unittest.TestCase):
                     errors,
                 )
 
+    def test_pg_tls_kex_image_cannot_use_an_unsupported_toolchain(self):
+        for tag in (
+            f"{config.EXPECTED_RUST_VERSION}-bookworm",
+            "1.70.0-trixie",
+        ):
+            with self.subTest(tag=tag):
+                variables = dict(self.BASE)
+                variables["CI_PG_TLS_KEX_IMAGE"] = (
+                    f"docker.io/library/rust:{tag}@sha256:" + "0" * 64
+                )
+                errors = self.errors(variables)
+                self.assertTrue(
+                    any("CI_PG_TLS_KEX_IMAGE" in error and "trixie" in error for error in errors),
+                    errors,
+                )
+
+    def test_postgres_lane_cannot_detach_from_the_pg_tls_kex_image(self):
+        merged = {
+            "rust-test-postgres-integration": {
+                "image": {"name": "$CI_RUST_IMAGE"},
+                "services": [{"name": config.REVIEWED_PG_IMAGE}],
+            },
+        }
+        errors = []
+        config.validate_ci_tool_image_pins(merged, dict(self.BASE), errors)
+        self.assertTrue(
+            any("must use CI_PG_TLS_KEX_IMAGE" in error for error in errors),
+            errors,
+        )
+
+    def test_postgres_lane_image_reference_is_accepted(self):
+        merged = {
+            "rust-test-postgres-integration": {
+                "image": {"name": "$CI_PG_TLS_KEX_IMAGE"},
+                "services": [{"name": config.REVIEWED_PG_IMAGE}],
+            },
+        }
+        errors = []
+        config.validate_ci_tool_image_pins(merged, dict(self.BASE), errors)
+        self.assertFalse(any("must use CI_PG_TLS_KEX_IMAGE" in error for error in errors))
+
     def test_main_runs_the_image_pin_validator(self):
         # Same class as the GV-2 pin for the TS lanes: deleting the main()
         # call must not pass the suite.

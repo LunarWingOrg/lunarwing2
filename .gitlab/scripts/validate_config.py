@@ -4113,6 +4113,23 @@ def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors:
                 f"{template_name} image {image!r} differs from the reviewed pin {expected!r}"
             )
 
+    pg_integration = merged.get("rust-test-postgres-integration", {})
+    pg_integration_image = image_name(pg_integration.get("image"))
+    if pg_integration_image != "$CI_PG_TLS_KEX_IMAGE":
+        errors.append(
+            "rust-test-postgres-integration must use CI_PG_TLS_KEX_IMAGE so its "
+            "local TLS KEX server has the reviewed Rust/OpenSSL toolchain"
+        )
+
+    expected_pg_kex_image = (
+        f"docker.io/library/rust:{EXPECTED_RUST_VERSION}-trixie@sha256:"
+    )
+    if not variables.get("CI_PG_TLS_KEX_IMAGE", "").startswith(expected_pg_kex_image):
+        errors.append(
+            "CI_PG_TLS_KEX_IMAGE must use "
+            f"rust:{EXPECTED_RUST_VERSION}-trixie for PostgreSQL 18/OpenSSL 3.5+"
+        )
+
     pg_service = merged.get("rust-test-postgres-integration", {}).get("services", [])
     if not any(
         isinstance(service, dict) and service.get("name") == REVIEWED_PG_IMAGE

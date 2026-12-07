@@ -18,7 +18,7 @@ There is no single version. The surfaces differ, and only one is enforced:
 |---|---|---|---|
 | Daemon / setup prerequisite | any server, plus `vector` available | PostgreSQL **15 or later** | `ic/src/db/mod.rs:252`, `ic/src/setup/wizard.rs:944` |
 | Multi-tenant production default | `docker.io/pgvector/pgvector:pg16@sha256:484e8380…` | **16.16**, pgvector **0.8.7** | `ic/scripts/lunarwing-mt-admin.sh:163-164`; floor gate `ic/scripts/mt-admin-lib/11-postgres.sh:424-437` |
-| CI PostgreSQL integration lane | same pinned digest as production | **16.16** | `.gitlab/ci/rust.yml:177`; `.gitlab/scripts/validate_config.py:28-31,3098-3120` |
+| CI PostgreSQL integration lane | same pinned digest as production | **16.16** | `.gitlab/ci/rust.yml` `rust-test-postgres-integration` service; `.gitlab/scripts/validate_config.py` `REVIEWED_PG_IMAGE` and its service cross-check |
 | CI PostgreSQL TLS KEX proof (`ic/tests/db_tls_kex_policy.rs`) | pgdg `trixie-pgdg` `postgresql-18`, installed per job by `.gitlab/scripts/install-pg-tls-kex-test-server.sh` | **18.x** (job-local, loopback only; not a service) | the same script; the harness fails (not skips) below 18 |
 | Dev compose (`ic/docker-compose.yml:4`) | `pgvector/pgvector:pg16` | floating tag — whatever the registry currently serves | nothing |
 | XMPP test env (`ic/scripts/lunarwing-xmpp-test-env.sh:744`) | `pgvector/pgvector:pg16` | floating tag | nothing |
@@ -245,7 +245,7 @@ down; that means *uninspected*, not patched.
 Keep the three references identical and land them in one change:
 
 1. `PG_IMAGE` default in `ic/scripts/lunarwing-mt-admin.sh:164`.
-2. The `rust-test-postgres-integration` service in `.gitlab/ci/rust.yml:177`.
+2. The `rust-test-postgres-integration` service in `.gitlab/ci/rust.yml` (the job-local TLS KEX server in the row above is a separate PostgreSQL 18 installation, not this service).
 3. `REVIEWED_PG_IMAGE` in `.gitlab/scripts/validate_config.py:28-31`.
 
 Then run `refresh-pg-image <tenant>` per tenant and record the before/after
