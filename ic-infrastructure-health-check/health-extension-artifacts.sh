@@ -82,7 +82,9 @@ checkout_release() {  # <repo>
 }
 
 checkout_commit() {  # <repo>
-  git -C "$1" rev-parse HEAD 2>/dev/null || true
+  # The health tick runs as root over tenant-owned checkouts, so a scoped
+  # safe.directory entry is needed for the read (read-only, one path).
+  git -c safe.directory="$1" -C "$1" rev-parse HEAD 2>/dev/null || true
 }
 
 registry_baseline() {  # <repo> <tools|channels> <registry_name>

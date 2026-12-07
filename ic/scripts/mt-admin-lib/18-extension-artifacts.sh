@@ -60,7 +60,10 @@ extension_release_version() {  # <repo>
 # Source commit of the tenant checkout, or "unknown" outside a git tree.
 extension_source_commit() {  # <repo>
   local commit=""
-  commit="$(git -C "$1" rev-parse HEAD 2>/dev/null || true)"
+  # mt-admin runs as root and tenant checkouts are tenant-owned, so git's
+  # dubious-ownership guard refuses the read without a safe.directory entry
+  # for exactly this path (read-only, scoped to one command).
+  commit="$(git -c safe.directory="$1" -C "$1" rev-parse HEAD 2>/dev/null || true)"
   printf '%s' "${commit:-unknown}"
 }
 

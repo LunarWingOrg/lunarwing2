@@ -55,6 +55,24 @@ JSON
 printf 'auth-token\n' >"$state/tools/unrelated-tenant-config"
 before_config="$(cat "$state/tools/unrelated-tenant-config")"
 
+# --- Root reads a tenant-owned checkout through a scoped safe.directory ---
+# mt-admin runs as root; the tenant checkout is tenant-owned, so a bare
+# `git rev-parse` is refused as dubious ownership and the commit would be
+# recorded as "unknown", silently disabling commit-lag detection.
+real_git="$(command -v git)"
+mkdir -p "$ROOT/bin"
+cat >"$ROOT/bin/git" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GIT_ARGV_LOG"
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$ROOT/bin/git"
+mkdir -p "$repo/.git"
+GIT_ARGV_LOG="$ROOT/git-argv.log" REAL_GIT="$real_git" PATH="$ROOT/bin:$PATH"   extension_source_commit "$repo" >/dev/null
+assert_contains "$(cat "$ROOT/git-argv.log")" "safe.directory=$repo" \
+  "the checkout commit is read with a scoped safe.directory"
+rm -rf "$repo/.git"
+
 # --- A fresh record captures artifact identity, not the daemon version ---
 extension_artifacts_write "$state" "$repo"
 record="$(extension_artifacts_file "$state")"
