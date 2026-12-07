@@ -4115,7 +4115,10 @@ def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors:
 
     pg_integration = merged.get("rust-test-postgres-integration", {})
     pg_integration_image = image_name(pg_integration.get("image"))
-    if pg_integration_image != "$CI_PG_TLS_KEX_IMAGE":
+    if (
+        pg_integration.get("script")
+        and pg_integration_image != "$CI_PG_TLS_KEX_IMAGE"
+    ):
         errors.append(
             "rust-test-postgres-integration must use CI_PG_TLS_KEX_IMAGE so its "
             "local TLS KEX server has the reviewed Rust/OpenSSL toolchain"

@@ -1607,6 +1607,7 @@ class TrustSensitiveImagePinTests(unittest.TestCase):
         merged = {
             "rust-test-postgres-integration": {
                 "image": {"name": "$CI_RUST_IMAGE"},
+                "script": ["bash .gitlab/scripts/install-pg-tls-kex-test-server.sh"],
                 "services": [{"name": config.REVIEWED_PG_IMAGE}],
             },
         }
@@ -1621,6 +1622,7 @@ class TrustSensitiveImagePinTests(unittest.TestCase):
         merged = {
             "rust-test-postgres-integration": {
                 "image": {"name": "$CI_PG_TLS_KEX_IMAGE"},
+                "script": ["bash .gitlab/scripts/install-pg-tls-kex-test-server.sh"],
                 "services": [{"name": config.REVIEWED_PG_IMAGE}],
             },
         }
