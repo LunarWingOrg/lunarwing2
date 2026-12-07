@@ -234,7 +234,7 @@ pub fn activate() -> anyhow::Result<()> {
         .is_some_and(|raw| !raw.is_empty());
     let policy = TlsKexPolicy::from_env();
     let provider = pq_first_provider(policy);
-    rig_core::http_client::set_tls_info_observer(log_completed_tls_info);
+    rig_core::http_client::set_tls_info_observer(log_completed_tls_algorithms);
     if let Err(existing) = provider.clone().install_default()
         && existing
             .kx_groups
@@ -332,9 +332,7 @@ pub fn log_completed_handshake(policy: TlsKexPolicy, tls_info: Option<&reqwest::
     let Some(info) = tls_info else {
         return;
     };
-    let group = info.key_exchange_group().and_then(group_from_reported_name);
-    let cipher_suite = info.cipher_suite().unwrap_or("unknown");
-    log_negotiated_tls(policy, group, cipher_suite);
+    log_completed_tls_algorithms(policy, info.key_exchange_group(), info.cipher_suite());
 }
 
 /// Build a rustls client config that carries the policy itself.
@@ -415,8 +413,13 @@ pub async fn send_observed_with_policy(
 ///
 /// Call once per response on an observed client. A `http://` response has no
 /// `TlsInfo` and logs nothing.
-fn log_completed_tls_info(info: &reqwest::tls::TlsInfo) {
-    log_completed_handshake(TlsKexPolicy::from_env(), Some(info));
+fn log_completed_tls_algorithms(
+    policy: TlsKexPolicy,
+    group: Option<&str>,
+    cipher_suite: Option<&str>,
+) {
+    let group = group.and_then(group_from_reported_name);
+    log_negotiated_tls(policy, group, cipher_suite.unwrap_or("unknown"));
 }
 
 pub fn log_response_handshake(response: &reqwest::Response) {
@@ -430,8 +433,8 @@ pub fn log_response_handshake(response: &reqwest::Response) {
 /// can use the same observer without mutating the process environment.
 #[doc(hidden)]
 pub fn observe_rig_tls_with_policy(policy: TlsKexPolicy) {
-    rig_core::http_client::set_tls_info_observer(move |info| {
-        log_completed_handshake(policy, Some(info));
+    rig_core::http_client::set_tls_info_observer(move |group, cipher_suite| {
+        log_completed_tls_algorithms(policy, group, cipher_suite);
     });
 }
 
