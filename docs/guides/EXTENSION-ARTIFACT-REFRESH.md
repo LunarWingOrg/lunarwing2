@@ -59,6 +59,14 @@ step for an artifact whose build was skipped: an unbuilt source artifact no
 longer leaves the previous install in place silently — `install-wasm` prints a
 warning naming the artifact, its recorded release, and these two commands.
 
+Cadence: a refresh runs at every daemon release transition, because the
+upgrade wrappers require a fresh WASM build. There is deliberately no
+background timer that rebuilds extensions: a WASM rebuild is a host-wide,
+memory-heavy operation, so scheduling one is an operator decision. To add a
+periodic check without rebuilding, schedule `verify-extensions <tenant>` from
+the host's maintenance tick and act on a nonzero exit. A periodic *rebuild*
+tick, where wanted, is the same two commands above.
+
 ## Detection
 
 ```bash

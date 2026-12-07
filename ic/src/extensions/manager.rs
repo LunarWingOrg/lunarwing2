@@ -2119,10 +2119,7 @@ impl ExtensionManager {
     /// separate from the running daemon's build so an extension version (for
     /// example a shell tool built by an older release) is never read as the
     /// daemon's version.
-    fn extension_artifact_identity(
-        artifact: &std::path::Path,
-        bytes: u64,
-    ) -> serde_json::Value {
+    fn extension_artifact_identity(artifact: &std::path::Path, bytes: u64) -> serde_json::Value {
         serde_json::json!({
             "file": artifact
                 .file_name()
