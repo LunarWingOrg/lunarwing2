@@ -41,6 +41,14 @@ WI#1080: project documents are parsed in the dialect upstream parses them in —
 ``jsonc-parser`` with ``allowTrailingComma`` — so a comment or a trailing comma
 is an override, not an unreadable document. Without that, folding documents
 into ``ok`` alone would false-409 every legitimate ``.jsonc``.
+
+WI#1084: the allowances must be a subset of upstream's, not a superset. An
+unterminated block comment (blanked to EOF), a bare ``NaN``/``Infinity``
+(Python's scanner accepts them) and a degenerate ``{,}`` (the comma stripper
+dropped it) all parse here while ``jsonc-parser`` rejects the whole document.
+A document that *repairs* a drift then counted as valid although the real
+server ignores it, so the detector answered ok=True on a live drift. Each is
+now rejected like any other syntax error.
 """
 
 from __future__ import annotations
@@ -206,6 +214,25 @@ def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str
     return found, not_regular
 
 
+class _InvalidDocument(ValueError):
+    """A shape strict JSON rejects but a stripped parse would accept (WI#1084).
+
+    Carries a 1-based position when the rejecting check knows one. The
+    message is the reason; ``_load`` formats both into the report.
+    """
+
+    def __init__(self, message: str, lineno: int | None = None,
+                 colno: int | None = None) -> None:
+        super().__init__(message)
+        self.lineno = lineno
+        self.colno = colno
+
+
+def _position(text: str, index: int) -> tuple[int, int]:
+    """The 1-based ``(line, column)`` of ``index`` in ``text``."""
+    return text.count("\n", 0, index) + 1, index - text.rfind("\n", 0, index)
+
+
 def _strip_jsonc(text: str) -> str:
     """Blank ``//`` and ``/* */`` comments, preserving offsets and newlines.
 
@@ -221,6 +248,11 @@ def _strip_jsonc(text: str) -> str:
     therefore :class:`json.JSONDecodeError`'s ``lineno``/``colno``, still point
     at the original line and column. A ``//`` or ``/*`` inside a string literal
     is left alone by tracking the escapes that open and close one.
+
+    WI#1084: an unterminated ``/*`` is a hard error instead of being blanked to
+    EOF. ``jsonc-parser`` rejects the document (``InvalidCommentToken`` at the
+    marker), so blanking it made the rest of a complete document parse and a
+    repairing overlay count where upstream would drop the document.
     """
     out: list[str] = []
     index, length = 0, len(text)
@@ -243,14 +275,19 @@ def _strip_jsonc(text: str) -> str:
             index += 1
             continue
         if text.startswith("//", index):
-            end = text.find("\n", index)
-            end = length if end == -1 else end
+            # jsonc-parser ends a line comment at CR or LF; blanking to EOF on
+            # a CR-only file would swallow the rest of a document upstream
+            # reads.
+            line_ends = (text.find("\n", index), text.find("\r", index), length)
+            end = min(position for position in line_ends if position != -1)
             out.extend(" " * (end - index))
             index = end
             continue
         if text.startswith("/*", index):
             end = text.find("*/", index + 2)
-            end = length if end == -1 else end + 2
+            if end == -1:
+                raise _InvalidDocument("unterminated block comment", *_position(text, index))
+            end += 2
             # Keep the span's newlines so line numbers survive the blanking.
             out.extend(char if char == "\n" else " " for char in text[index:end])
             index = end
@@ -267,9 +304,13 @@ def _strip_trailing_commas(text: str) -> str:
     nothing more (``packages/core/src/config.ts``), so the strict ``json.loads``
     that follows still rejects every other syntax error. Differential-tested
     against the pinned ``jsonc-parser`` 3.3.1 on comments in strings, escaped
-    quotes, both comment forms and trailing commas; the one divergence is the
-    degenerate ``{,}``, which upstream rejects with ``ValueExpected`` and which
-    is accepted here (a superset, so never a false 409).
+    quotes, both comment forms and trailing commas.
+
+    WI#1084: the comma is only dropped when a value precedes it in the
+    container. The degenerate ``{,}``/``[,]`` carries no value, and
+    ``jsonc-parser`` rejects it with ``ValueExpected``; the earlier stripper
+    dropped the comma and let the document parse, which is the false-pass
+    direction this module must not take.
     """
     out: list[str] = []
     index, length = 0, len(text)
@@ -293,12 +334,28 @@ def _strip_trailing_commas(text: str) -> str:
             look = index + 1
             while look < length and text[look] in " \t\r\n":
                 look += 1
-            if look >= length or text[look] not in "}]":
-                out.append(char)
+            previous = index - 1
+            while previous >= 0 and text[previous] in " \t\r\n":
+                previous -= 1
+            has_value = previous >= 0 and text[previous] not in "{[,"
+            if look < length and text[look] in "}]" and has_value:
+                index += 1
+                continue
+            out.append(char)
         else:
             out.append(char)
         index += 1
     return "".join(out)
+
+
+def _reject_constant(name: str) -> None:
+    """Reject what Python's scanner accepts and ``jsonc-parser`` does not.
+
+    ``json.loads`` parses bare ``NaN``, ``Infinity`` and ``-Infinity``; strict
+    JSON and ``jsonc-parser`` answer ``InvalidSymbol`` (WI#1084). A document
+    carrying one is ignored upstream, so it must not repair the endpoint here.
+    """
+    raise _InvalidDocument(f"{name} is not a JSON value")
 
 
 def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
@@ -311,15 +368,24 @@ def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str 
     The dialect is the upstream one (WI#1080): ``jsonc-parser`` with
     ``allowTrailingComma``. ``_strip_jsonc`` and ``_strip_trailing_commas``
     apply the two allowances and strict ``json.loads`` remains the validator,
-    so a genuinely malformed document still errors.
+    so a genuinely malformed document still errors. WI#1084: the allowances
+    reject exactly what upstream rejects too — an unterminated block comment,
+    the ``NaN``/``Infinity`` literals Python's scanner would otherwise take,
+    and a degenerate ``{,}`` — so a document upstream ignores cannot pass.
     """
     raw = reader.read_text(document)
     if raw is None:
         return None, None
     try:
-        parsed = json.loads(_strip_trailing_commas(_strip_jsonc(raw)))
+        parsed = json.loads(
+            _strip_trailing_commas(_strip_jsonc(raw)), parse_constant=_reject_constant
+        )
     except json.JSONDecodeError as exc:
         return None, f"not valid JSON ({exc.lineno}:{exc.colno})"
+    except _InvalidDocument as exc:
+        if exc.lineno is not None:
+            return None, f"not valid JSON ({exc.lineno}:{exc.colno})"
+        return None, f"not valid JSON ({exc})"
     if not isinstance(parsed, dict):
         return None, "not a JSON object"
     providers = parsed.get("providers", {})
@@ -535,6 +601,11 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     parsed in upstream's dialect (``jsonc-parser`` with ``allowTrailingComma``),
     so a ``//`` comment or a trailing comma is an override; a genuine syntax
     error is still an unreadable document.
+
+    WI#1084: the allowances are a subset of upstream's. An unterminated block
+    comment, a bare ``NaN``/``Infinity`` and a degenerate ``{,}`` are syntax
+    errors like any other, so a document upstream ignores never repairs a
+    drift here.
     """
     reader = reader or LocalReader()
     config = config_path(env)

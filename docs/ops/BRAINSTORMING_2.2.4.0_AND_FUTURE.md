@@ -9,3 +9,5 @@
 * catch up on mobile/desktop development
 * create list of components to perform security audit on
 * revive and consolidate lw notes vault from 1.1.9.0 release era
+* MMTP
+* FS

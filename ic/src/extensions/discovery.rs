@@ -20,11 +20,17 @@ pub struct OnlineDiscovery {
 
 impl OnlineDiscovery {
     pub fn new() -> Self {
-        let http_client = reqwest::Client::builder()
+        let http_client = crate::net::tls_kex::observed_client_builder()
             .timeout(Duration::from_secs(10))
             .user_agent("LunarWing/1.0")
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %error,
+                    "could not build an observed extension-discovery client"
+                );
+                crate::net::tls_kex::observed_client()
+            });
 
         Self { http_client }
     }
@@ -133,13 +139,14 @@ impl OnlineDiscovery {
             urlencoding::encode(query)
         );
 
-        let response = match self.http_client.get(&search_url).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!("GitHub search failed: {}", e);
-                return Vec::new();
-            }
-        };
+        let response =
+            match crate::net::tls_kex::send_observed(self.http_client.get(&search_url)).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::debug!("GitHub search failed: {}", e);
+                    return Vec::new();
+                }
+            };
 
         if !response.status().is_success() {
             tracing::debug!("GitHub search returned {}", response.status());
@@ -216,7 +223,7 @@ async fn validate_mcp_url_with_client(client: &reqwest::Client, url: &str) -> bo
 
     // Check .well-known/oauth-protected-resource
     let well_known_url = format!("{}/.well-known/oauth-protected-resource", origin);
-    match client.get(&well_known_url).send().await {
+    match crate::net::tls_kex::send_observed(client.get(&well_known_url)).await {
         Ok(resp) if resp.status().is_success() => {
             // Try to parse as JSON to confirm it's a real MCP endpoint
             if let Ok(text) = resp.text().await {
@@ -227,7 +234,7 @@ async fn validate_mcp_url_with_client(client: &reqwest::Client, url: &str) -> bo
     }
 
     // Fallback: try a HEAD request on the URL itself to check if it's alive
-    match client.head(url).send().await {
+    match crate::net::tls_kex::send_observed(client.head(url)).await {
         Ok(resp) => {
             // Accept various status codes that indicate the server exists
             let status = resp.status().as_u16();

@@ -21,6 +21,7 @@ RIGCORE_TREE="${RIGCORE_TREE:-$TEST_DIR/../../vendor/rig-core}"
 MARKER=LUNARWING_WI292_FINISH_REASON_PATCH
 MARKER_FILES=(
   src/completion/request.rs
+  src/http_client/mod.rs
   src/providers/copilot/mod.rs
   src/providers/internal/openai_chat_completions_compatible.rs
   src/providers/openai/completion/mod.rs
@@ -179,7 +180,7 @@ check 'cargo vendor ran once with --locked --no-delete' grep -qx 'vendor --locke
 check 'restore is reported' output_has 'restored rig-core WI#292 patch from git'
 check 'vendor set check ran' output_has 'vendor set matches synced Cargo.lock files'
 check 'advisory gate ran' output_has 'stub cargo-deny gate ok'
-check 'all five markers and LUNARWING-PATCH.md are back' patch_present
+check 'all six markers and LUNARWING-PATCH.md are back' patch_present
 check 'rig-core is clean after the refresh' rig_clean
 check 'LUNARWING-PATCH.md is not reported as list drift' output_lacks 'WARNING'
 

@@ -614,8 +614,16 @@ resolved policy is logged at startup, so a set value is never silently inert.
 
 The provider is process-wide, so this policy also governs the XMPP client TLS
 path. It does not apply to the PostgreSQL connector, which has its own
-variable above. Callers that log KEX (`ic/src/net/tls_kex.rs`) emit the
-negotiated group and cipher suite names only.
+variable above. Daemon-owned reqwest clients are built through
+`ic/src/net/tls_kex.rs`'s observed builder and send through the observed send
+helper, which emits the negotiated group, cipher suite, policy and verdict
+(algorithm names only, never key material). Rig-based LLM clients also use an
+observed reqwest client; the vendored rig response boundary forwards TLS-info
+to the observer installed by `tls_kex::activate()`, before rig builds its lazy
+response body. Unary, streaming, multipart, and error responses are observed.
+The `rig_openai_completion_emits_negotiated_tls_kex` test drives a real hybrid
+LLM completion in `ic/tests/tls_kex_reqwest.rs`. A client that bypasses all of
+these observation paths gets the process-provider policy but emits no row.
 
 ## Sandbox Tunnel Networking (WI#248/592)
 

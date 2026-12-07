@@ -180,26 +180,27 @@ fn tail_file(path: &Path, n: usize) -> anyhow::Result<Vec<String>> {
 async fn cmd_follow(cmd: &LogsCommand, params: &GatewayParams) -> anyhow::Result<()> {
     let timeout_dur = std::time::Duration::from_millis(cmd.timeout);
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls_kex::observed_client_builder()
         .connect_timeout(timeout_dur)
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
     let url = format!("{}/api/logs/events", params.base_url);
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", params.token))
-        .header("Accept", "text/event-stream")
-        // No per-request timeout: SSE streams are long-lived.
-        .timeout(std::time::Duration::from_secs(u64::MAX / 2))
-        .send()
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to connect to gateway at {url}: {e}\n\
+    let resp = crate::net::tls_kex::send_observed(
+        client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", params.token))
+            .header("Accept", "text/event-stream")
+            // No per-request timeout: SSE streams are long-lived.
+            .timeout(std::time::Duration::from_secs(u64::MAX / 2)),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to connect to gateway at {url}: {e}\n\
                  Is the gateway running? Try `lunarwing gateway status`."
-            )
-        })?;
+        )
+    })?;
 
     if !resp.status().is_success() {
         anyhow::bail!(
@@ -250,23 +251,24 @@ async fn cmd_follow(cmd: &LogsCommand, params: &GatewayParams) -> anyhow::Result
 async fn cmd_get_level(cmd: &LogsCommand, params: &GatewayParams) -> anyhow::Result<()> {
     let timeout_dur = std::time::Duration::from_millis(cmd.timeout);
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls_kex::observed_client_builder()
         .timeout(timeout_dur)
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
     let url = format!("{}/api/logs/level", params.base_url);
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", params.token))
-        .send()
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to connect to gateway at {url}: {e}\n\
+    let resp = crate::net::tls_kex::send_observed(
+        client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", params.token)),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to connect to gateway at {url}: {e}\n\
                  Is the gateway running? Try `lunarwing gateway status`."
-            )
-        })?;
+        )
+    })?;
 
     if !resp.status().is_success() {
         anyhow::bail!(
@@ -315,24 +317,25 @@ async fn cmd_set_level(
 
     let timeout_dur = std::time::Duration::from_millis(cmd.timeout);
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls_kex::observed_client_builder()
         .timeout(timeout_dur)
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
     let url = format!("{}/api/logs/level", params.base_url);
-    let resp = client
-        .put(&url)
-        .header("Authorization", format!("Bearer {}", params.token))
-        .json(&serde_json::json!({ "level": level_lower }))
-        .send()
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to connect to gateway at {url}: {e}\n\
+    let resp = crate::net::tls_kex::send_observed(
+        client
+            .put(&url)
+            .header("Authorization", format!("Bearer {}", params.token))
+            .json(&serde_json::json!({ "level": level_lower })),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to connect to gateway at {url}: {e}\n\
                  Is the gateway running? Try `lunarwing gateway status`."
-            )
-        })?;
+        )
+    })?;
 
     if !resp.status().is_success() {
         anyhow::bail!(

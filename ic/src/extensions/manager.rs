@@ -114,6 +114,40 @@ pub(crate) fn extension_sort_key(extension: &InstalledExtension) -> (u8, String,
     )
 }
 
+/// An installed WASM extension whose build is older than the version the
+/// release's registry catalog pins.
+///
+/// WIT compatibility only gates the guest↔host interface; it does not force a
+/// rebuild for fixes inside a channel/tool. Without this comparison a release
+/// can re-pin a channel while the stale installed guest keeps running
+/// silently (WI#1077).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleExtension {
+    /// Extension name (the `.wasm`/capabilities file stem).
+    pub name: String,
+    /// Whether this is a WASM tool or channel.
+    pub kind: ExtensionKind,
+    /// Version reported by the installed capabilities file.
+    pub installed_version: String,
+    /// Version declared by the release's registry catalog.
+    pub registry_version: String,
+}
+
+/// Whether an installed build is strictly older than the registry version.
+///
+/// Only comparable semver pairs are reported: unversioned installs
+/// (pre-versioning capabilities files) and non-semver strings are skipped
+/// rather than flagged, because the check cannot prove them stale.
+fn installed_build_is_older(installed: &str, registry: &str) -> bool {
+    let (Ok(installed), Ok(registry)) = (
+        semver::Version::parse(installed),
+        semver::Version::parse(registry),
+    ) else {
+        return false;
+    };
+    installed < registry
+}
+
 /// Runtime infrastructure needed for hot-activating WASM channels.
 ///
 /// Set after construction via [`ExtensionManager::set_channel_runtime`] once the
@@ -2115,6 +2149,124 @@ impl ExtensionManager {
         }
     }
 
+    /// Compare installed WASM tools and channels against the registry catalog
+    /// bundled with this release and return entries whose build is older.
+    ///
+    /// This is the build-identity check from WI#1077: WIT compatibility gates
+    /// the guest↔host interface, not fixes inside a channel, so a release can
+    /// re-pin a channel and still leave a stale guest running silently.
+    pub async fn stale_extension_builds(&self) -> Vec<StaleExtension> {
+        let mut stale = Vec::new();
+
+        if self.wasm_tools_dir.exists()
+            && let Ok(tools) = discover_tools(&self.wasm_tools_dir).await
+        {
+            for (name, discovered) in tools {
+                let installed_version = match discovered.capabilities_path {
+                    Some(cap_path) => tokio::fs::read(&cap_path)
+                        .await
+                        .ok()
+                        .and_then(|bytes| {
+                            crate::tools::wasm::CapabilitiesFile::from_bytes(&bytes).ok()
+                        })
+                        .and_then(|cap| cap.version),
+                    None => None,
+                };
+                self.record_stale_build(
+                    &mut stale,
+                    &name,
+                    ExtensionKind::WasmTool,
+                    installed_version,
+                )
+                .await;
+            }
+        }
+
+        if self.wasm_channels_dir.exists()
+            && let Ok(channels) =
+                crate::channels::wasm::discover_channels(&self.wasm_channels_dir).await
+        {
+            for (name, discovered) in channels {
+                let installed_version = match discovered.capabilities_path {
+                    Some(cap_path) => tokio::fs::read(&cap_path)
+                        .await
+                        .ok()
+                        .and_then(|bytes| {
+                            crate::channels::wasm::ChannelCapabilitiesFile::from_bytes(&bytes).ok()
+                        })
+                        .and_then(|cap| cap.version),
+                    None => None,
+                };
+                self.record_stale_build(
+                    &mut stale,
+                    &name,
+                    ExtensionKind::WasmChannel,
+                    installed_version,
+                )
+                .await;
+            }
+        }
+
+        stale
+    }
+
+    /// Append the extension if its installed build predates the registry pin.
+    async fn record_stale_build(
+        &self,
+        stale: &mut Vec<StaleExtension>,
+        name: &str,
+        kind: ExtensionKind,
+        installed_version: Option<String>,
+    ) {
+        let Some(installed_version) = installed_version else {
+            return;
+        };
+        let Some(registry_version) = self
+            .registry
+            .get_with_kind(name, Some(kind))
+            .await
+            .and_then(|entry| entry.version)
+        else {
+            return;
+        };
+        if installed_build_is_older(&installed_version, &registry_version) {
+            stale.push(StaleExtension {
+                name: name.to_string(),
+                kind,
+                installed_version,
+                registry_version,
+            });
+        }
+    }
+
+    /// Log a warning for each installed WASM extension whose build is older
+    /// than the registry version bundled with this release.
+    ///
+    /// Returns the number of stale builds found.
+    pub async fn warn_on_stale_extension_builds(&self) -> usize {
+        let stale = self.stale_extension_builds().await;
+        for extension in &stale {
+            tracing::warn!(
+                extension = %extension.name,
+                kind = %extension.kind,
+                installed_version = %extension.installed_version,
+                registry_version = %extension.registry_version,
+                "Installed WASM extension build is older than the registry version bundled \
+                 with this release; reinstall it to activate channel-side fixes \
+                 (WIT compatibility alone does not force a rebuild)"
+            );
+        }
+        if !stale.is_empty() {
+            let names: Vec<&str> = stale.iter().map(|e| e.name.as_str()).collect();
+            tracing::warn!(
+                count = stale.len(),
+                extensions = %names.join(", "),
+                "Stale WASM extension builds detected at startup"
+            );
+        }
+        stale.len()
+    }
+
     /// Get detailed info about an installed extension (version, wit_version, host compatibility).
     pub async fn extension_info(
         &self,
@@ -3323,7 +3475,7 @@ impl ExtensionManager {
         // 50 MB cap to prevent disk-fill DoS
         const MAX_DOWNLOAD_SIZE: usize = 50 * 1024 * 1024;
 
-        let client = crate::net::tls_kex::observe_client_builder(reqwest::Client::builder())
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| ExtensionError::DownloadFailed(e.to_string()))?;
@@ -3331,11 +3483,12 @@ impl ExtensionManager {
         let sanitized_url = sanitize_url_for_logging(url);
         tracing::debug!(extension = %name, url = %sanitized_url, "Downloading WASM extension");
 
-        let response = client.get(url).send().await.map_err(|e| {
+        let response = crate::net::tls_kex::send_observed(client.get(url))
+            .await
+            .map_err(|e| {
             tracing::error!(extension = %name, url = %sanitized_url, error = %e, "Download request failed");
             ExtensionError::DownloadFailed(e.to_string())
         })?;
-        crate::net::tls_kex::log_response_handshake(&response);
 
         if !response.status().is_success() {
             let status = response.status();
@@ -3401,7 +3554,7 @@ impl ExtensionManager {
             // Download capabilities separately if URL provided
             if let Some(caps_url) = capabilities_url {
                 const MAX_CAPS_SIZE: usize = 1024 * 1024; // 1 MB
-                match client.get(caps_url).send().await {
+                match crate::net::tls_kex::send_observed(client.get(caps_url)).await {
                     Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                         Ok(caps_bytes) if caps_bytes.len() <= MAX_CAPS_SIZE => {
                             if let Err(e) = tokio::fs::write(&caps_path, &caps_bytes).await {
@@ -5933,12 +6086,11 @@ impl ExtensionManager {
                 // SSRF defense: block private IPs, localhost, cloud metadata endpoints
                 crate::tools::builtin::skill_tools::validate_fetch_url(&url)
                     .map_err(|e| ExtensionError::Other(format!("SSRF blocked: {}", e)))?;
-                let resp = reqwest::Client::builder()
+                let client = crate::net::tls_kex::observed_client_builder()
                     .timeout(std::time::Duration::from_secs(10))
                     .build()
-                    .map_err(|e| ExtensionError::Other(e.to_string()))?
-                    .get(&url)
-                    .send()
+                    .map_err(|e| ExtensionError::Other(e.to_string()))?;
+                let resp = crate::net::tls_kex::send_observed(client.get(&url))
                     .await
                     // Transport errors are infrastructure failures, not token issues
                     .map_err(|e| {
@@ -10907,5 +11059,23 @@ done
 
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["ALPHA", "Alpha", "alpha", "beta"]);
+    }
+
+    #[test]
+    fn installed_build_is_older_compares_semver_only() {
+        use crate::extensions::manager::installed_build_is_older;
+
+        // WI#1077: a stale installed guest (e.g. weechat 0.2.0 against a
+        // 0.2.21 registry pin) must be flagged even though its WIT version
+        // matches and nothing else forces a rebuild.
+        assert!(installed_build_is_older("0.2.0", "0.2.21"));
+        assert!(installed_build_is_older("0.1.0", "0.1.28"));
+        assert!(installed_build_is_older("0.2.9", "0.2.10"));
+        // Equal and locally newer builds are not stale.
+        assert!(!installed_build_is_older("0.2.21", "0.2.21"));
+        assert!(!installed_build_is_older("0.3.0", "0.2.21"));
+        // Unparseable versions cannot be proven stale.
+        assert!(!installed_build_is_older("unknown", "0.2.21"));
+        assert!(!installed_build_is_older("0.2.0", "not-a-version"));
     }
 }

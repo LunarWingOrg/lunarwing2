@@ -212,6 +212,27 @@ consumers) still returns full structs; only the agent-facing `tool_list`
 output is bounded. The same pagination contract is the model for fixing
 `mission_list` and `list_issues`, which share the truncation family.
 
+### Stale WASM extension builds at startup (WI#1077)
+
+WIT compatibility is deliberately decoupled from the runtime version. A
+release can upgrade Wasmtime or ship channel/tool-side fixes without moving
+`WIT_CHANNEL_VERSION`/`WIT_TOOL_VERSION`. When the WIT version still matches,
+`check_wit_version_compat()` passes, `needs_upgrade` stays false, and nothing
+forces an installed channel or tool to be rebuilt — so a tenant can keep
+running a stale guest while the release's registry pins a newer one. That
+gap made channel-side fixes ship silently inert on 2.2.3 tenants.
+
+At startup the extension manager therefore compares each installed WASM
+extension's capabilities `version` against the registry entry's `version`
+for the same name and kind (`ExtensionManager::stale_extension_builds()`).
+When the installed semver is strictly older, it emits one `warn!` per
+extension naming both versions and a summarizing warning with the affected
+names; the operator response is to reinstall the extension so the release
+build replaces the stale guest. The check is advisory only: it does not
+block startup, auto-upgrade, or change install state, and it skips entries
+whose versions are missing or non-semver because those cannot be proven
+stale. A locally newer build is not reported.
+
 ### Tool-result images (multimodal tool output)
 
 A tool can return validated images next to its text result

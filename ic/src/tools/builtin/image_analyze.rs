@@ -39,7 +39,7 @@ impl ImageAnalyzeTool {
         model: String,
         base_dir: Option<PathBuf>,
     ) -> Self {
-        let client = reqwest::Client::builder()
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap_or_default();
@@ -174,14 +174,14 @@ impl Tool for ImageAnalyzeTool {
             "max_tokens": 2048
         });
 
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(self.api_key.expose_secret())
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("Vision API request failed: {e}")))?;
+        let response = crate::net::tls_kex::send_observed(
+            self.client
+                .post(&url)
+                .bearer_auth(self.api_key.expose_secret())
+                .json(&request_body),
+        )
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Vision API request failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
