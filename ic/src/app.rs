@@ -1002,8 +1002,12 @@ impl AppBuilder {
             manager.start_mcp_supervisor().await;
             // Build-identity check (WI#1077): WIT compatibility alone does not
             // force a channel rebuild, so flag installed guests that predate
-            // the registry pins bundled with this release.
-            manager.warn_on_stale_extension_builds().await;
+            // the registry pins bundled with this release. The audit only
+            // reads capabilities files and logs, so run it off the boot path.
+            let stale_audit_manager = Arc::clone(&manager);
+            tokio::spawn(async move {
+                stale_audit_manager.warn_on_stale_extension_builds().await;
+            });
 
             Some(manager)
         };

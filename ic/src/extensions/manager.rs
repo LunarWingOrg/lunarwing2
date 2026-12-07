@@ -148,6 +148,31 @@ fn installed_build_is_older(installed: &str, registry: &str) -> bool {
     installed < registry
 }
 
+/// Outcome of the startup build-identity audit (WI#1077).
+///
+/// The counters exist so a clean result can be told apart from a scan that
+/// could not look: an empty `stale` list alongside a non-zero `scan_failures`,
+/// `unverifiable` or `absent_from_registry` is not proof that every installed
+/// build matches this release.
+#[derive(Debug, Default)]
+pub struct StaleBuildReport {
+    /// Installed builds strictly older than the bundled registry pin.
+    pub stale: Vec<StaleExtension>,
+    /// Installed builds with a comparable installed and registry version.
+    pub compared: usize,
+    /// Installed builds skipped because a version was missing or not semver.
+    pub unverifiable: usize,
+    /// Installed builds whose name the bundled registry does not pin.
+    ///
+    /// A custom/local build or an extension removed from this release's
+    /// catalog lands here. Neither can be proven stale against a pin that
+    /// does not exist, so they are counted for the operator instead of being
+    /// reported as stale.
+    pub absent_from_registry: usize,
+    /// Installed extension directories that could not be scanned.
+    pub scan_failures: usize,
+}
+
 /// Runtime infrastructure needed for hot-activating WASM channels.
 ///
 /// Set after construction via [`ExtensionManager::set_channel_runtime`] once the
@@ -2150,87 +2175,151 @@ impl ExtensionManager {
     }
 
     /// Compare installed WASM tools and channels against the registry catalog
-    /// bundled with this release and return entries whose build is older.
+    /// bundled with this release and return a report of entries whose build is
+    /// older.
     ///
     /// This is the build-identity check from WI#1077: WIT compatibility gates
     /// the guest↔host interface, not fixes inside a channel, so a release can
-    /// re-pin a channel and still leave a stale guest running silently.
-    pub async fn stale_extension_builds(&self) -> Vec<StaleExtension> {
-        let mut stale = Vec::new();
+    /// re-pin a channel and still leave a stale guest running silently. The
+    /// report also records what could not be compared, because an empty stale
+    /// list must not be mistaken for a clean scan (see [`StaleBuildReport`]).
+    ///
+    /// The audit proves the build half of a stale-channel symptom only; a
+    /// wrong stored credential or setup error is invisible to a version
+    /// comparison and is not reported here.
+    pub async fn stale_extension_builds(&self) -> StaleBuildReport {
+        let mut report = StaleBuildReport::default();
 
-        if self.wasm_tools_dir.exists()
-            && let Ok(tools) = discover_tools(&self.wasm_tools_dir).await
-        {
-            for (name, discovered) in tools {
-                let installed_version = match discovered.capabilities_path {
-                    Some(cap_path) => tokio::fs::read(&cap_path)
-                        .await
-                        .ok()
-                        .and_then(|bytes| {
-                            crate::tools::wasm::CapabilitiesFile::from_bytes(&bytes).ok()
-                        })
-                        .and_then(|cap| cap.version),
+        for (kind, dir) in [
+            (ExtensionKind::WasmTool, &self.wasm_tools_dir),
+            (ExtensionKind::WasmChannel, &self.wasm_channels_dir),
+        ] {
+            if !dir.exists() {
+                continue;
+            }
+            let builds = match Self::discover_wasm_builds(kind, dir).await {
+                Ok(builds) => builds,
+                Err(error) => {
+                    report.scan_failures += 1;
+                    tracing::warn!(
+                        kind = %kind,
+                        error = %error,
+                        "Stale-build audit could not scan an installed extension directory; \
+                         stale builds there may go unreported"
+                    );
+                    continue;
+                }
+            };
+            for (name, capabilities_path) in builds {
+                let installed_version = match capabilities_path {
+                    Some(path) => match Self::installed_build_version(kind, &path).await {
+                        Ok(version) => version,
+                        Err(error) => {
+                            report.unverifiable += 1;
+                            tracing::warn!(
+                                extension = %name,
+                                kind = %kind,
+                                error = %error,
+                                "Stale-build audit could not read an installed extension's \
+                                 capabilities file; its build cannot be compared"
+                            );
+                            continue;
+                        }
+                    },
                     None => None,
                 };
-                self.record_stale_build(
-                    &mut stale,
-                    &name,
-                    ExtensionKind::WasmTool,
-                    installed_version,
-                )
-                .await;
+                self.record_stale_build(&mut report, &name, kind, installed_version)
+                    .await;
             }
         }
 
-        if self.wasm_channels_dir.exists()
-            && let Ok(channels) =
-                crate::channels::wasm::discover_channels(&self.wasm_channels_dir).await
-        {
-            for (name, discovered) in channels {
-                let installed_version = match discovered.capabilities_path {
-                    Some(cap_path) => tokio::fs::read(&cap_path)
-                        .await
-                        .ok()
-                        .and_then(|bytes| {
-                            crate::channels::wasm::ChannelCapabilitiesFile::from_bytes(&bytes).ok()
-                        })
-                        .and_then(|cap| cap.version),
-                    None => None,
-                };
-                self.record_stale_build(
-                    &mut stale,
-                    &name,
-                    ExtensionKind::WasmChannel,
-                    installed_version,
-                )
-                .await;
-            }
-        }
-
-        stale
+        report
     }
 
-    /// Append the extension if its installed build predates the registry pin.
+    /// List installed WASM builds for one kind, or the discovery error.
+    async fn discover_wasm_builds(
+        kind: ExtensionKind,
+        dir: &std::path::Path,
+    ) -> Result<Vec<(String, Option<PathBuf>)>, String> {
+        match kind {
+            ExtensionKind::WasmTool => discover_tools(dir)
+                .await
+                .map(|tools| {
+                    tools
+                        .into_iter()
+                        .map(|(name, discovered)| (name, discovered.capabilities_path))
+                        .collect()
+                })
+                .map_err(|error| error.to_string()),
+            ExtensionKind::WasmChannel => crate::channels::wasm::discover_channels(dir)
+                .await
+                .map(|channels| {
+                    channels
+                        .into_iter()
+                        .map(|(name, discovered)| (name, discovered.capabilities_path))
+                        .collect()
+                })
+                .map_err(|error| error.to_string()),
+            ExtensionKind::McpServer => Ok(Vec::new()),
+        }
+    }
+
+    /// Read the installed version from an extension's capabilities file.
+    ///
+    /// `Ok(None)` means the file parsed but carries no version (a
+    /// pre-versioning build). `Err` means the file exists but could not be
+    /// read or parsed; the caller reports that instead of skipping silently.
+    async fn installed_build_version(
+        kind: ExtensionKind,
+        capabilities_path: &std::path::Path,
+    ) -> Result<Option<String>, String> {
+        let bytes = tokio::fs::read(capabilities_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        match kind {
+            ExtensionKind::WasmTool => crate::tools::wasm::CapabilitiesFile::from_bytes(&bytes)
+                .map(|capabilities| capabilities.version)
+                .map_err(|error| error.to_string()),
+            ExtensionKind::WasmChannel => {
+                crate::channels::wasm::ChannelCapabilitiesFile::from_bytes(&bytes)
+                    .map(|capabilities| capabilities.version)
+                    .map_err(|error| error.to_string())
+            }
+            ExtensionKind::McpServer => Ok(None),
+        }
+    }
+
+    /// Append the extension to the report if its installed build predates the
+    /// registry pin, and count every entry the comparison could not cover.
     async fn record_stale_build(
         &self,
-        stale: &mut Vec<StaleExtension>,
+        report: &mut StaleBuildReport,
         name: &str,
         kind: ExtensionKind,
         installed_version: Option<String>,
     ) {
         let Some(installed_version) = installed_version else {
+            report.unverifiable += 1;
             return;
         };
-        let Some(registry_version) = self
-            .registry
-            .get_with_kind(name, Some(kind))
-            .await
-            .and_then(|entry| entry.version)
-        else {
+        let Some(entry) = self.registry.get_with_kind(name, Some(kind)).await else {
+            report.absent_from_registry += 1;
+            tracing::debug!(
+                extension = %name,
+                kind = %kind,
+                installed_version = %installed_version,
+                "Stale-build audit: installed extension is not pinned by the bundled registry \
+                 (custom build or removed from this release); it cannot be proven stale"
+            );
             return;
         };
+        let Some(registry_version) = entry.version else {
+            report.unverifiable += 1;
+            return;
+        };
+        report.compared += 1;
         if installed_build_is_older(&installed_version, &registry_version) {
-            stale.push(StaleExtension {
+            report.stale.push(StaleExtension {
                 name: name.to_string(),
                 kind,
                 installed_version,
@@ -2238,14 +2327,15 @@ impl ExtensionManager {
             });
         }
     }
-
-    /// Log a warning for each installed WASM extension whose build is older
-    /// than the registry version bundled with this release.
+    /// Log the outcome of the build-identity audit.
     ///
-    /// Returns the number of stale builds found.
+    /// Returns the number of stale builds found. Discovery and capabilities
+    /// failures are logged individually, and the summary always states how
+    /// many builds were compared, so a clean result is distinguishable from
+    /// an audit that could not look.
     pub async fn warn_on_stale_extension_builds(&self) -> usize {
-        let stale = self.stale_extension_builds().await;
-        for extension in &stale {
+        let report = self.stale_extension_builds().await;
+        for extension in &report.stale {
             tracing::warn!(
                 extension = %extension.name,
                 kind = %extension.kind,
@@ -2256,15 +2346,36 @@ impl ExtensionManager {
                  (WIT compatibility alone does not force a rebuild)"
             );
         }
-        if !stale.is_empty() {
-            let names: Vec<&str> = stale.iter().map(|e| e.name.as_str()).collect();
+        if report.stale.is_empty() && report.scan_failures == 0 {
+            tracing::info!(
+                compared = report.compared,
+                unverifiable = report.unverifiable,
+                absent_from_registry = report.absent_from_registry,
+                "Stale-build audit: no comparable installed WASM extension build is older \
+                 than this release's registry pins"
+            );
+        } else if report.stale.is_empty() {
             tracing::warn!(
-                count = stale.len(),
+                compared = report.compared,
+                unverifiable = report.unverifiable,
+                absent_from_registry = report.absent_from_registry,
+                scan_failures = report.scan_failures,
+                "Stale-build audit could not scan every installed extension directory; \
+                 stale builds may go unreported"
+            );
+        } else {
+            let names: Vec<&str> = report.stale.iter().map(|e| e.name.as_str()).collect();
+            tracing::warn!(
+                count = report.stale.len(),
+                compared = report.compared,
+                unverifiable = report.unverifiable,
+                absent_from_registry = report.absent_from_registry,
+                scan_failures = report.scan_failures,
                 extensions = %names.join(", "),
                 "Stale WASM extension builds detected at startup"
             );
         }
-        stale.len()
+        report.stale.len()
     }
 
     /// Get detailed info about an installed extension (version, wit_version, host compatibility).
@@ -6751,6 +6862,7 @@ mod tests {
     };
     use crate::extensions::{
         ExtensionError, ExtensionKind, ExtensionSource, InstallResult, InstalledExtension,
+        RegistryEntry,
     };
     use crate::tools::{Tool, ToolError, ToolOutput};
 
@@ -9586,6 +9698,15 @@ done
         channels_dir: std::path::PathBuf,
         db: Option<Arc<dyn crate::db::Database>>,
     ) -> ExtensionManager {
+        make_manager_custom_dirs_with_catalog(tools_dir, channels_dir, db, Vec::new())
+    }
+
+    fn make_manager_custom_dirs_with_catalog(
+        tools_dir: std::path::PathBuf,
+        channels_dir: std::path::PathBuf,
+        db: Option<Arc<dyn crate::db::Database>>,
+        catalog_entries: Vec<RegistryEntry>,
+    ) -> ExtensionManager {
         use crate::secrets::{InMemorySecretsStore, SecretsCrypto};
         use crate::testing::credentials::TEST_CRYPTO_KEY;
         use crate::tools::ToolRegistry;
@@ -9613,8 +9734,128 @@ done
             None,
             "test".to_string(),
             db,
-            Vec::new(),
+            catalog_entries,
         )
+    }
+
+    /// A bundled-registry entry with just enough shape for the audit tests.
+    fn stale_audit_registry_entry(
+        name: &str,
+        kind: ExtensionKind,
+        version: Option<&str>,
+    ) -> RegistryEntry {
+        RegistryEntry {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            kind,
+            description: String::new(),
+            keywords: Vec::new(),
+            source: ExtensionSource::WasmBuildable {
+                source_dir: name.to_string(),
+                build_dir: None,
+                crate_name: None,
+            },
+            fallback_source: None,
+            auth_hint: crate::extensions::AuthHint::None,
+            version: version.map(str::to_string),
+            hidden: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_extension_audit_flags_old_builds_and_counts_coverage() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+        std::fs::write(tools_dir.join("old-tool.wasm"), b"wasm").expect("old tool wasm");
+        std::fs::write(
+            tools_dir.join("old-tool.capabilities.json"),
+            r#"{"version":"0.1.0"}"#,
+        )
+        .expect("old tool capabilities");
+        std::fs::write(tools_dir.join("fresh-tool.wasm"), b"wasm").expect("fresh tool wasm");
+        std::fs::write(
+            tools_dir.join("fresh-tool.capabilities.json"),
+            r#"{"version":"1.2.3"}"#,
+        )
+        .expect("fresh tool capabilities");
+        std::fs::write(channels_dir.join("weechat.wasm"), b"wasm").expect("channel wasm");
+        std::fs::write(
+            channels_dir.join("weechat.capabilities.json"),
+            r#"{"name":"weechat","type":"channel","version":"0.2.0"}"#,
+        )
+        .expect("channel capabilities");
+
+        let manager = make_manager_custom_dirs_with_catalog(
+            tools_dir,
+            channels_dir,
+            None,
+            vec![
+                stale_audit_registry_entry("old-tool", ExtensionKind::WasmTool, Some("0.1.1")),
+                stale_audit_registry_entry("fresh-tool", ExtensionKind::WasmTool, Some("1.2.3")),
+                stale_audit_registry_entry("weechat", ExtensionKind::WasmChannel, Some("0.2.21")),
+            ],
+        );
+
+        let report = manager.stale_extension_builds().await;
+        assert_eq!(report.compared, 3);
+        assert_eq!(report.unverifiable, 0);
+        assert_eq!(report.absent_from_registry, 0);
+        assert_eq!(report.scan_failures, 0);
+        let mut names: Vec<&str> = report.stale.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["old-tool", "weechat"]);
+        assert_eq!(manager.warn_on_stale_extension_builds().await, 2);
+    }
+
+    #[tokio::test]
+    async fn stale_extension_audit_counts_what_it_cannot_compare() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+        // No capabilities file: the installed version is unknown.
+        std::fs::write(tools_dir.join("bare-tool.wasm"), b"wasm").expect("bare tool");
+        // Capabilities file exists but is not valid JSON.
+        std::fs::write(tools_dir.join("broken-tool.wasm"), b"wasm").expect("broken tool wasm");
+        std::fs::write(tools_dir.join("broken-tool.capabilities.json"), "{not json")
+            .expect("broken capabilities");
+        // Version present but no registry pin for this name.
+        std::fs::write(tools_dir.join("custom-tool.wasm"), b"wasm").expect("custom tool wasm");
+        std::fs::write(
+            tools_dir.join("custom-tool.capabilities.json"),
+            r#"{"version":"0.1.0"}"#,
+        )
+        .expect("custom capabilities");
+        // Registry pin without a version cannot be compared either.
+        std::fs::write(channels_dir.join("unpinned.wasm"), b"wasm").expect("unpinned wasm");
+        std::fs::write(
+            channels_dir.join("unpinned.capabilities.json"),
+            r#"{"name":"unpinned","type":"channel","version":"1.0.0"}"#,
+        )
+        .expect("unpinned capabilities");
+
+        let manager = make_manager_custom_dirs_with_catalog(
+            tools_dir,
+            channels_dir,
+            None,
+            vec![stale_audit_registry_entry(
+                "unpinned",
+                ExtensionKind::WasmChannel,
+                None,
+            )],
+        );
+
+        let report = manager.stale_extension_builds().await;
+        assert!(report.stale.is_empty());
+        assert_eq!(report.compared, 0);
+        assert_eq!(report.unverifiable, 3);
+        assert_eq!(report.absent_from_registry, 1);
+        assert_eq!(report.scan_failures, 0);
+        assert_eq!(manager.warn_on_stale_extension_builds().await, 0);
     }
 
     async fn manager_with_multica_runtime() -> Result<
