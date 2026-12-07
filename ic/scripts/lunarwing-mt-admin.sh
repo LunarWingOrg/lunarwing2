@@ -542,6 +542,10 @@ Commands:
   verify-extensions <name>        Compare installed WASM artifacts with their
                                    install record, the tenant checkout release and
                                    the registry baseline (WI#1085)
+  refresh-extensions <name>       Rebuild and reinstall WASM artifacts, refreshing
+                                   the install record even when no source changed
+  refresh-extensions-all          Refresh every registered tenant (one failure
+                                   does not stop the others)
 
   start-tenant <name>             Start all services for a tenant
   stop-tenant <name>              Stop all services for a tenant
@@ -1582,6 +1586,17 @@ main() {
       require_root
       [[ -n "${1:-}" ]] || die "usage: verify-extensions <name>"
       verify_extensions_tenant "$1"
+      ;;
+
+    refresh-extensions)
+      require_root
+      [[ -n "${1:-}" ]] || die "usage: refresh-extensions <name>"
+      refresh_extensions_tenant "$1"
+      ;;
+
+    refresh-extensions-all)
+      require_root
+      refresh_extensions_all
       ;;
 
     start-tenant)

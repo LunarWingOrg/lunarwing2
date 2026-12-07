@@ -274,3 +274,69 @@ verify_extensions_tenant() {  # <name>
   [[ -d "$state_dir" ]] || die "tenant state directory not found: $state_dir"
   extension_artifacts_verify "$state_dir" "$repo"
 }
+
+# Operator verb: rebuild one tenant's extensions from its checkout and reinstall
+# them, refreshing the provenance record even when no extension source changed
+# (WI#1085). A daemon release transition does this through `build-tenant
+# --with-wasm`, but a tenant that stays on one release still needs a periodic
+# reinstall so its artifacts cannot strand on an older identity. Repeatable:
+# only `.wasm` files, capabilities files and the record are replaced.
+refresh_extensions_tenant() {  # <name>
+  local name="$1"
+  name="$(sanitize_name "$name")"
+  tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  local repo state_dir
+  repo="$(tenant_repo "$name")"
+  state_dir="$(tenant_state_dir "$name")"
+  [[ -d "$state_dir" ]] || die "tenant state directory not found: $state_dir"
+  [[ -d "$repo" ]] || die "tenant checkout not found: $repo"
+
+  # Build and install under the same host-wide lock as build-tenant so a
+  # periodic refresh cannot race a tenant build. The record write happens inside
+  # install, so the lock is held through it.
+  (
+    local build_lock_fd
+    _lw_lock_open_fd "$BUILD_LOCK" build_lock_fd \
+      || die "failed to open build lock for extension refresh"
+    flock -x "$build_lock_fd" || die "failed to acquire build lock for extension refresh"
+
+    ensure_tenant_wasm_toolchain "$name" \
+      || die "WASM toolchain incomplete for $name; installed artifacts were left unchanged"
+    say "rebuilding WASM extensions for $name (unchanged sources are recompiled too) ..."
+    local cargo_env="if [ -f \"\$HOME/.cargo/env\" ]; then . \"\$HOME/.cargo/env\"; else export PATH=\"\$HOME/.cargo/bin:\$PATH\"; fi;"
+    _run_tenant_build "$name" \
+      "$cargo_env cd '$repo' && CARGO_BUILD_JOBS=$BUILD_JOBS bash scripts/build-wasm-extensions.sh" \
+      || die "WASM extension build failed for $name; installed artifacts were left unchanged"
+    install_wasm_tenant "$name"
+    eval "exec $build_lock_fd>&-"
+  ) || return 1
+
+  extension_artifacts_verify "$state_dir" "$repo"
+}
+
+# Rebuild and reinstall every registered tenant's extensions, tolerating one
+# tenant's failure so the rest still refresh. Returns nonzero if any failed.
+refresh_extensions_all() {
+  local names
+  names="$(all_tenant_names)"
+  if [[ -z "$names" ]]; then
+    say "no tenants registered"
+    return 0
+  fi
+
+  local failures=() name
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    say ""
+    say "=== Refreshing extensions for tenant: $name ==="
+    if ! ( set +e; refresh_extensions_tenant "$name" ); then
+      failures+=("$name")
+    fi
+  done <<<"$names"
+
+  if ((${#failures[@]} > 0)); then
+    say "WARNING: extension refresh failed for: ${failures[*]}" >&2
+    return 1
+  fi
+  return 0
+}
