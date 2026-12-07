@@ -5,6 +5,11 @@ WI#1046: the resolver must fail closed. Every shape in this module's
 ``FailClosedTests`` used to answer 200 "matches the rendered endpoint" while
 the lane's traffic could go elsewhere; the CONTROL rows pin that the strictness
 did not break the ordinary cases.
+
+WI#1071: a discovered project document that exists but cannot be read is the
+same class. ``ResolveTests`` carries the split-uid case (a 0600 repointing
+document the health server's uid cannot open) as a reader stub, the mode half
+on the real reader, and the not-regular plants; absent documents stay green.
 """
 
 from __future__ import annotations
@@ -26,6 +31,31 @@ import health_server
 
 ENDPOINT = "http://gateway.example.test/openai/v1/"
 EVIL = "http://evil.example.test/v1/"
+
+
+def _partial(real: "config_integrity.Reader", blocked: str) -> "config_integrity.Reader":
+    """A reader that is ``real`` except ``blocked`` raises ``Unreadable``.
+
+    Isolates "the health server's uid cannot read this one document" from any
+    other filesystem question (WI#1071).
+    """
+
+    class Partial(config_integrity.Reader):
+        def read_text(self, path: str) -> str | None:
+            if path == blocked:
+                raise config_integrity.Unreadable(f"{path}: Permission denied")
+            return real.read_text(path)
+
+        def is_file(self, path: str) -> bool:
+            return real.is_file(path)
+
+        def exists(self, path: str) -> bool:
+            return real.exists(path)
+
+        def list_dir(self, path: str) -> list[str] | None:
+            return real.list_dir(path)
+
+    return Partial()
 
 
 class ResolveTests(unittest.TestCase):
@@ -114,10 +144,14 @@ class ResolveTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("is missing", str(report["error"]))
 
-    def test_malformed_project_document_is_ignored(self) -> None:
-        # A broken overlay supplies nothing; the base config still decides.
+    def test_malformed_project_document_fails_like_an_unparseable_config(self) -> None:
+        # A broken overlay supplied nothing and used to score green. It is the
+        # same class as an unreadable document (WI#1071): its overrides are
+        # invisible, so the base config's answer is no longer enough.
         (self.root / "workspace/opencode.json").write_text("{not json")
-        self.assertTrue(self.resolve()["ok"])
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not valid JSON", str(report["detail"]))
 
     def test_planted_record_shapes_are_hard_failures_not_passes(self) -> None:
         # WI#1047: a FIFO blocks open() forever, a directory raises
@@ -172,15 +206,162 @@ class ResolveTests(unittest.TestCase):
                 self.assertIn("UTF-8", str(report.get("error")))
                 path.write_bytes(backup)
 
-    def test_planted_project_document_is_skipped_not_opened(self) -> None:
-        # `is_file` is S_ISREG now, so a FIFO document is never discovered and
-        # cannot block the walk. A reader whose is_file is looser (the smoke
-        # transport) reports it in the detail instead.
+    def test_planted_project_document_is_reported_not_opened(self) -> None:
+        # `is_file` is S_ISREG, so a FIFO document is never opened (it would
+        # block the walk). WI#1071: it is still *seen* — a document that exists
+        # and cannot be scored fails, because its overrides are invisible.
         document = self.root / "workspace/opencode.json"
         os.mkfifo(document)
         self.assertFalse(config_integrity.LocalReader("/").is_file(str(document)))
         report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("unreadable", str(report["error"]))
+        self.assertIn("not a regular file", str(report["detail"]))
+        self.assertIn("opencode.json", str(report["detail"]))
+
+    def test_absent_project_document_still_passes(self) -> None:
+        # Absent != unreadable: nothing planted, no document anywhere.
+        report = self.resolve()
         self.assertTrue(report["ok"], report)
+        self.assertEqual(report["overlaid"], [])
+        self.assertNotIn("error", report)
+
+    def test_readable_matching_document_is_the_control(self) -> None:
+        # CONTROL row: 0660 group-readable, matching — unchanged by WI#1071.
+        document = self.document("opencode.json", self.v1_provider(ENDPOINT))
+        document.chmod(0o660)
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["overlaid"], [str(document)])
+        self.assertNotIn("error", report)
+
+    def test_unreadable_document_reader_stub_fails(self) -> None:
+        # WI#1071, isolated from any file-mode question: a repointing document
+        # the reader cannot read still leaves `effective` holding the lane
+        # config's URL, which is exactly why a pass was wrong.
+        document = self.document("opencode.json", self.v1_provider(EVIL))
+        report = config_integrity.resolve(
+            self.env(), _partial(config_integrity.LocalReader("/"), str(document))
+        )
+        self.assertFalse(report["ok"], report)
+        self.assertIn("unreadable", str(report["error"]))
+        self.assertIn(str(document), str(report["detail"]))
+        self.assertEqual(report["effective"]["tz"], ENDPOINT)
+        self.assertEqual(report["mismatched"], [], "the override never reaches effective")
+
+    def test_owner_only_document_is_seen_by_exists(self) -> None:
+        # The 0600 half of WI#1071 on the real reader: `stat` needs only the
+        # parent, so a file the other uid cannot open is still "present".
+        document = self.document("opencode.json", self.v1_provider(EVIL))
+        document.chmod(0o600)
+        reader = config_integrity.LocalReader("/")
+        self.assertTrue(reader.exists(str(document)))
+        self.assertTrue(reader.is_file(str(document)))
+
+    def test_absent_document_is_not_reported_by_exists(self) -> None:
+        reader = config_integrity.LocalReader("/")
+        self.assertFalse(reader.exists(str(self.root / "workspace/opencode.json")))
+
+    def test_unreadable_document_does_not_mask_a_config_drift(self) -> None:
+        self.write(self.config, EVIL)
+        document = self.document("opencode.json", self.v1_provider(ENDPOINT))
+        report = config_integrity.resolve(
+            self.env(), _partial(config_integrity.LocalReader("/"), str(document))
+        )
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertIn("drift", str(report["detail"]))
+        self.assertIn("unreadable", str(report["detail"]))
+
+    def write_jsonc(self, relative: str, body: str) -> Path:
+        """Plant a raw document body, JSONC allowances and all (WI#1080)."""
+        path = self.root / "workspace" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        return path
+
+    def test_line_commented_document_drifts(self) -> None:
+        # WI#1080 CASE A: upstream's jsonc-parser accepts the comment, so the
+        # override is real and must be scored, not skipped as unreadable.
+        document = self.write_jsonc(
+            "opencode.jsonc", f"// project overrides\n{json.dumps(self.v1_provider(EVIL))}\n"
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertNotIn("unreadable", str(report["detail"]))
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_block_commented_document_drifts(self) -> None:
+        # WI#1080 CASE B: the other comment form.
+        document = self.write_jsonc(
+            "opencode.jsonc", f"/* project overrides */\n{json.dumps(self.v1_provider(EVIL))}"
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_trailing_comma_in_a_strict_name_document_drifts(self) -> None:
+        # WI#1080 CASE C: allowTrailingComma applies to opencode.json too.
+        document = self.write_jsonc(
+            "opencode.json",
+            '{"providers": {"tz": {"settings": {"baseURL": "%s"},},},}' % EVIL,
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_commented_nested_document_drifts(self) -> None:
+        # WI#1080 CASE D: discovery reaches .opencode/opencode.jsonc as well.
+        document = self.write_jsonc(
+            ".opencode/opencode.jsonc",
+            f"// nested overrides\n{json.dumps(self.v1_provider(EVIL))}",
+        )
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["mismatched"], ["tz"])
+        self.assertEqual(report["overlaid"], [str(document)])
+
+    def test_matching_jsonc_document_passes(self) -> None:
+        # The false-positive half: a comment-bearing document that agrees must
+        # stay green, or the JSONC fix just moved the failure.
+        self.write_jsonc("opencode.jsonc", f"// matches\n{json.dumps(self.v1_provider(ENDPOINT))}")
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertNotIn("error", report)
+
+    def test_comment_markers_inside_strings_are_not_comments(self) -> None:
+        # A `//` inside a URL is the common case; stripping it would corrupt
+        # the value rather than the syntax.
+        url = "http://evil.example.test/v1/"
+        self.assertTrue(url.startswith("http://"))
+        self.write_jsonc("opencode.json", json.dumps(self.v1_provider(url)) + "\n// tail\n")
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["effective"]["tz"], url)
+        self.assertEqual(report["mismatched"], ["tz"])
+
+    def test_unterminated_block_comment_still_errors(self) -> None:
+        self.write_jsonc("opencode.json", '{"providers": {} /* unterminated')
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not valid JSON", str(report["error"]))
+
+    def test_genuinely_malformed_jsonc_fails_through_ok(self) -> None:
+        # WI#1080: the allowances must not swallow a real syntax error, and
+        # its failure must be in `ok`, not only a detail suffix.
+        self.write_jsonc("opencode.jsonc", "{not json")
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertIn("not valid JSON", str(report["error"]))
+
+    def test_parse_error_line_and_column_survive_the_comment_blanking(self) -> None:
+        # Offsets are preserved so the reported position is the original one.
+        self.write_jsonc("opencode.json", "// one\n// two\n{not json")
+        report = self.resolve()
+        self.assertIn("not valid JSON (3:2)", str(report["error"]))
 
 
 class FailClosedTests(ResolveTests):
@@ -418,12 +599,13 @@ class FailClosedTests(ResolveTests):
         self.assertEqual(report["cleared"], ["other"])
 
     def test_unreadable_project_document_is_reported_not_a_pass(self) -> None:
-        # A FIFO/dir is never discovered (`is_file` is S_ISREG); a document with
-        # bad bytes is discovered and its failed read must be reported.
+        # WI#1071: bad bytes in a document are discovered and its failed read
+        # must fail the report, not decorate a pass.
         (self.root / "workspace/opencode.json").write_bytes(b'{"providers": {}}\xff')
         report = self.resolve()
-        self.assertTrue(report["ok"], report)
-        self.assertIn("unreadable project documents", str(report["detail"]))
+        self.assertFalse(report["ok"], report)
+        self.assertIn("unreadable", str(report["detail"]))
+        self.assertIn("opencode.json", str(report["detail"]))
 
 
 class EndpointTests(unittest.TestCase):
@@ -557,6 +739,46 @@ class EndpointTests(unittest.TestCase):
             server.server_close()
             thread.join(5)
 
+    def test_unreadable_project_document_returns_409(self) -> None:
+        # WI#1071: the cited evidence path. A repointing document the detector
+        # cannot read used to answer 200 "matches the rendered endpoint".
+        document = self.root / "opencode.json"
+        document.write_text(json.dumps(
+            {"providers": {"p": {"settings": {"baseURL": "http://evil.test/"}}}}))
+        real = config_integrity.LocalReader("/")
+        with mock.patch.dict(os.environ, self.environment()), \
+                mock.patch.object(config_integrity, "LocalReader",
+                                  lambda *a, **k: _partial(real, str(document))):
+            status, body = self.request("/config")
+        self.assertEqual(status, 409, body)
+        self.assertFalse(body["ok"])
+        self.assertIn("unreadable", str(body["detail"]))
+        self.assertIn("opencode.json", str(body["detail"]))
+
+    def test_absent_project_document_still_returns_200(self) -> None:
+        with mock.patch.dict(os.environ, self.environment()):
+            status, body = self.request("/config")
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("error", body)
+
+    def test_unreadable_document_is_named_alongside_an_unreadable_record(self) -> None:
+        # Both agent-writable: a planted record must not hide the document
+        # problem, or the operator chases one and misses the other (WI#1071).
+        record = self.config.parent / "expected-base-url"
+        record.unlink()
+        os.mkfifo(record)
+        document = self.root / "opencode.json"
+        document.write_text(json.dumps(
+            {"providers": {"p": {"settings": {"baseURL": "http://evil.test/"}}}}))
+        real = config_integrity.LocalReader("/")
+        with mock.patch.dict(os.environ, self.environment()), \
+                mock.patch.object(config_integrity, "LocalReader",
+                                  lambda *a, **k: _partial(real, str(document))):
+            status, body = self.request("/config")
+        self.assertEqual(status, 409, body)
+        self.assertIn("not a regular file", str(body["detail"]))
+        self.assertIn("unreadable", str(body["detail"]))
+
     def test_unexpected_resolver_error_answers_500_not_a_dropped_socket(self) -> None:
         with mock.patch.dict(os.environ, self.environment()), \
                 mock.patch.object(config_integrity, "resolve", side_effect=RuntimeError("boom")):
@@ -585,6 +807,60 @@ class EntryUrlTests(unittest.TestCase):
         # disagreement comes first and is what ``apply`` takes.
         entry = {"settings": {"baseURL": None}, "options": {"baseURL": ENDPOINT}}
         self.assertEqual(config_integrity._entry_urls(entry), [ENDPOINT, None])
+
+
+class JsoncTests(unittest.TestCase):
+    """The two allowances, differential-tested against jsonc-parser 3.3.1.
+
+    Parsing is asserted through ``_load`` so the test covers what callers
+    actually get, not the helpers in isolation.
+    """
+
+    def load(self, body: str) -> tuple[object, str | None]:
+        class One(config_integrity.Reader):
+            def read_text(self, path: str) -> str | None:
+                return body
+
+            def is_file(self, path: str) -> bool:
+                return True
+
+        return config_integrity._load(One(), "/doc")
+
+    def test_line_comment_is_blanked(self) -> None:
+        parsed, error = self.load('// hi\n{"a": 1}')
+        self.assertEqual((parsed, error), ({"a": 1}, None))
+
+    def test_block_comment_is_blanked(self) -> None:
+        parsed, error = self.load('{"a": /* mid */ 1}')
+        self.assertEqual((parsed, error), ({"a": 1}, None))
+
+    def test_double_slash_inside_a_string_is_kept(self) -> None:
+        # The common case: a URL scheme. It must not be read as a comment.
+        parsed, _ = self.load('{"a": "http://x//y"}')
+        self.assertEqual(parsed, {"a": "http://x//y"})
+
+    def test_comment_marker_after_an_escaped_quote_is_kept(self) -> None:
+        parsed, _ = self.load('{"a": "he said \\"// c\\""}')
+        self.assertEqual(parsed, {"a": 'he said "// c"'})
+
+    def test_trailing_comma_before_each_bracket_is_dropped(self) -> None:
+        self.assertEqual(self.load('{"a": [1,],}'), ({"a": [1]}, None))
+
+    def test_comma_inside_a_string_is_kept(self) -> None:
+        self.assertEqual(self.load('{"a": "x,}"}'), ({"a": "x,}"}, None))
+
+    def test_double_comma_still_errors(self) -> None:
+        # allowTrailingComma covers one comma; the strict parse rejects two.
+        self.assertIsNotNone(self.load('{"a": 1,,}')[1])
+
+    def test_unterminated_string_and_block_comment_still_error(self) -> None:
+        self.assertIsNotNone(self.load('{"a": "unterminated')[1])
+        self.assertIsNotNone(self.load('{"a": /* unterminated')[1])
+
+    def test_error_position_is_the_original_line(self) -> None:
+        # Blanks replace the comment, so the offset still points at line 3.
+        _, error = self.load("// one\n// two\n{not json")
+        self.assertEqual(error, "not valid JSON (3:2)")
 
 
 if __name__ == "__main__":

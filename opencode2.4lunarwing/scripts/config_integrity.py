@@ -29,6 +29,18 @@ scored ``unresolved`` and reported as cleared, never as inherited.
 
 Reads go through a tiny protocol so the same logic serves the local filesystem,
 a live container (mt-admin's remote smoke) and test fixtures.
+
+WI#1071: the fail-closed rule covers the discovered project documents too, not
+only the config and the boot record. A document the walk finds but cannot read
+(a 0600 file owned by the other split uid, a planted FIFO, one bad byte) may
+carry a repointing provider that never reaches ``effective``, so it fails
+instead of decorating a passing line. ``exists`` is the separate protocol
+answer that tells "present but unreadable" apart from "absent".
+
+WI#1080: project documents are parsed in the dialect upstream parses them in —
+``jsonc-parser`` with ``allowTrailingComma`` — so a comment or a trailing comma
+is an override, not an unreadable document. Without that, folding documents
+into ``ok`` alone would false-409 every legitimate ``.jsonc``.
 """
 
 from __future__ import annotations
@@ -62,6 +74,11 @@ class Reader:
 
     ``list_dir`` is optional: implementations that cannot list a directory
     return ``None`` and the walker falls back to path ancestors alone.
+
+    ``exists`` answers "is anything at this path" for a caller that has no
+    ``stat``. It defaults to ``False`` so implementations predating it still
+    work; a path that exists but is not regular is then reported as unreadable
+    only where that answer is available (WI#1071).
     """
 
     def read_text(self, path: str) -> str | None:  # pragma: no cover - protocol
@@ -69,6 +86,9 @@ class Reader:
 
     def is_file(self, path: str) -> bool:  # pragma: no cover - protocol
         raise NotImplementedError
+
+    def exists(self, path: str) -> bool:
+        return False  # pragma: no cover - protocol
 
     def list_dir(self, path: str) -> list[str] | None:
         return None  # pragma: no cover - protocol
@@ -120,6 +140,15 @@ class LocalReader(Reader):
         except OSError:
             return False
 
+    def exists(self, path: str) -> bool:
+        # ``stat`` (not ``executable``/``readable``) so a 0600 document owned by
+        # the other uid is still "present" to a reader that cannot open it.
+        try:
+            self._path(path).stat()
+        except OSError:
+            return False
+        return True
+
     def list_dir(self, path: str) -> list[str] | None:
         try:
             return sorted(entry.name for entry in self._path(path).iterdir())
@@ -147,15 +176,129 @@ def _search_dirs(reader: Reader, env: dict[str, str]) -> list[Path]:
     return sorted(directories, key=lambda directory: (len(directory.parts), str(directory)))
 
 
-def _documents(reader: Reader, env: dict[str, str]) -> list[str]:
-    """Existing project documents, outermost first so the nearest one wins."""
+def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Project documents, outermost first so the nearest one wins.
+
+    Returns ``(regular, not_regular)``. ``not_regular`` holds paths that exist
+    but are not regular files (a planted FIFO/socket/device, or a directory
+    where a document belongs): they are reported without being opened, because
+    opening a FIFO blocks with no timeout (WI#1047). A reader that cannot
+    answer ``exists`` (WI#1071) only ever produces ``regular`` entries.
+
+    A path is reached twice when a directory is both an ancestor and a listed
+    workspace child (``.opencode`` is the config's own home), so both lists
+    dedupe on first sight.
+    """
     found: list[str] = []
+    not_regular: list[str] = []
+    seen: set[str] = set()
     for directory in _search_dirs(reader, env):
         for relative in PROJECT_DOCUMENTS:
             candidate = f"{directory}/{relative}"
+            if candidate in seen:
+                continue
             if reader.is_file(candidate):
                 found.append(candidate)
-    return found
+                seen.add(candidate)
+            elif reader.exists(candidate):
+                not_regular.append(candidate)
+                seen.add(candidate)
+    return found, not_regular
+
+
+def _strip_jsonc(text: str) -> str:
+    """Blank ``//`` and ``/* */`` comments, preserving offsets and newlines.
+
+    WI#1080: upstream reads every config source, this lane's project documents
+    included, with ``jsonc-parser``'s ``parse(text, errors, {allowTrailingComma:
+    true})`` (``packages/core/src/config.ts`` at the pinned v2.4.4 ref), so a
+    document with a comment or a trailing comma is valid upstream. Strict
+    ``json.loads`` rejected both, and a document the detector could not parse
+    was scored as if absent — the same failure the ``Unreadable`` docstring
+    forbids.
+
+    Comments are replaced by spaces rather than removed so the offsets, and
+    therefore :class:`json.JSONDecodeError`'s ``lineno``/``colno``, still point
+    at the original line and column. A ``//`` or ``/*`` inside a string literal
+    is left alone by tracking the escapes that open and close one.
+    """
+    out: list[str] = []
+    index, length = 0, len(text)
+    in_string = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            end = length if end == -1 else end
+            out.extend(" " * (end - index))
+            index = end
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            end = length if end == -1 else end + 2
+            # Keep the span's newlines so line numbers survive the blanking.
+            out.extend(char if char == "\n" else " " for char in text[index:end])
+            index = end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Drop a comma that sits before ``}``/``]`` with only whitespace between.
+
+    ``jsonc-parser``'s ``allowTrailingComma`` option does exactly this and
+    nothing more (``packages/core/src/config.ts``), so the strict ``json.loads``
+    that follows still rejects every other syntax error. Differential-tested
+    against the pinned ``jsonc-parser`` 3.3.1 on comments in strings, escaped
+    quotes, both comment forms and trailing commas; the one divergence is the
+    degenerate ``{,}``, which upstream rejects with ``ValueExpected`` and which
+    is accepted here (a superset, so never a false 409).
+    """
+    out: list[str] = []
+    index, length = 0, len(text)
+    in_string = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+        elif char == ",":
+            look = index + 1
+            while look < length and text[look] in " \t\r\n":
+                look += 1
+            if look >= length or text[look] not in "}]":
+                out.append(char)
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str | None]:
@@ -164,12 +307,17 @@ def _load(reader: Reader, document: str) -> tuple[dict[str, object] | None, str 
     ``None``/``None`` means absent or unreadable. An unparseable document is an
     error rather than an empty provider set: folding it into ``{}`` scored a
     truncated write as a match (WI#1046 addendum).
+
+    The dialect is the upstream one (WI#1080): ``jsonc-parser`` with
+    ``allowTrailingComma``. ``_strip_jsonc`` and ``_strip_trailing_commas``
+    apply the two allowances and strict ``json.loads`` remains the validator,
+    so a genuinely malformed document still errors.
     """
     raw = reader.read_text(document)
     if raw is None:
         return None, None
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(_strip_trailing_commas(_strip_jsonc(raw)))
     except json.JSONDecodeError as exc:
         return None, f"not valid JSON ({exc.lineno}:{exc.colno})"
     if not isinstance(parsed, dict):
@@ -289,16 +437,21 @@ def _detail(mismatched: list[str], unresolved: list[str], unknown_model: str | N
 
 
 class _Effective:
-    """The folded provider endpoints and which of them an explicit null cleared.
+    """The folded provider endpoints, cleared ids and unscorable documents.
 
     Later documents apply over earlier ones, matching upstream's merge order.
     A string endpoint replaces the inherited one; a present ``None`` records a
-    clear; an entry that names no endpoint inherits (``setdefault``).
+    clear; an entry that names no endpoint inherits (``setdefault``). A
+    document the walk found but could not read is recorded in ``unreadable``:
+    its overrides never reach ``urls``, so it cannot be allowed to pass
+    (WI#1071), and ``applied`` lists only the documents that did reach them.
     """
 
     def __init__(self) -> None:
         self.urls: dict[str, str | None] = {}
         self.cleared: set[str] = set()
+        self.unreadable: list[str] = []
+        self.applied: list[str] = []
 
     def apply(self, entries: dict[str, object]) -> None:
         for provider_id, entry in entries.items():
@@ -316,30 +469,42 @@ class _Effective:
         return sorted(provider for provider in self.cleared if self.urls.get(provider) is None)
 
 
-def _fold(reader: Reader, parsed: dict[str, object], overlaid: list[str]) -> tuple[_Effective, object, list[str]]:
-    """Apply the lane config then every document; return endpoints, model, bad documents.
+def _document_error(document: str, error: str) -> str:
+    """One report entry, without repeating a path the reader message has."""
+    return error if document in error else f"{document}: {error}"
 
-    A malformed overlay document supplies nothing and is reported rather than
-    failing the whole answer; a ``model`` selection from a later document wins.
+
+def _fold(reader: Reader, parsed: dict[str, object],
+          regular: list[str], not_regular: list[str]) -> tuple[_Effective, object]:
+    """Apply the lane config then every document; return endpoints and model.
+
+    A document that is discovered but cannot be scored — a planted non-regular
+    path, a read failure, a malformed body — supplies nothing and is recorded
+    in ``state.unreadable`` rather than failing the fold outright, so a drift
+    and an unreadable document are named together. A ``model`` selection from
+    a later *readable* document wins.
     """
     state = _Effective()
     state.apply(_providers(parsed))
     model = _model_provider(parsed.get("model"))
-    unreadable: list[str] = []
-    for document in overlaid:
+    state.unreadable.extend(
+        _document_error(document, "not a regular file") for document in not_regular
+    )
+    for document in regular:
         try:
             document_parsed, document_error = _load(reader, document)
         except Unreadable as exc:
             document_parsed, document_error = None, str(exc)
         if document_parsed is None:
             if document_error is not None:
-                unreadable.append(f"{document}: {document_error}")
+                state.unreadable.append(_document_error(document, document_error))
             continue
+        state.applied.append(document)
         state.apply(_providers(document_parsed))
         selected = _model_provider(document_parsed.get("model"))
         if selected is not None:
             model = selected
-    return state, model, unreadable
+    return state, model
 
 
 def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, object]:
@@ -360,6 +525,16 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     An unreadable file (planted FIFO/dir, bad bytes — WI#1047) is also a hard
     failure carried in ``error``, never a pass: ``None`` means "absent", and
     scoring an unreadable file as absent would turn a corrupt config green.
+
+    WI#1071: that applies to the discovered project documents as well. A
+    document the walk finds but cannot read may carry a repointing provider
+    that never reaches ``effective``, so it fails like an unreadable config; a
+    document that is simply absent still does not fail.
+
+    WI#1080: "cannot read" is not "cannot parse a comment". Documents are
+    parsed in upstream's dialect (``jsonc-parser`` with ``allowTrailingComma``),
+    so a ``//`` comment or a trailing comma is an override; a genuine syntax
+    error is still an unreadable document.
     """
     reader = reader or LocalReader()
     config = config_path(env)
@@ -369,14 +544,16 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         parsed, error = None, str(exc)
     if parsed is None:
         if error is not None:
-            detail = f"config {config} is unreadable: {error}"
+            detail = f"config {config} is unreadable: {_document_error(config, error)}"
         else:
             detail = f"config {config} is missing"
         return {"ok": False, "config": config, "error": detail, "detail": detail}
-    overlaid = _documents(reader, env)
-    state, model, unreadable_documents = _fold(reader, parsed, overlaid)
+    regular, not_regular = _documents(reader, env)
+    state, model = _fold(reader, parsed, regular, not_regular)
     effective = state.urls
     cleared = state.still_cleared()
+    unreadable_documents = state.unreadable
+    overlaid = state.applied
 
     expected = None
     record_error = None
@@ -394,17 +571,29 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
         and not unresolved
         and unknown_model is None
         and record_error is None
+        and not unreadable_documents
     )
+    comparison = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared)
+    # The failing rung goes first; the comparison follows only when it says
+    # something beyond "matches", so no fact is lost (WI#1071).
+    spread = comparison if comparison != "baseURL matches the rendered endpoint" else ""
     if record_error is not None:
-        detail = f"rendered endpoint record {record_path} is unreadable: {record_error}"
-        if mismatched or unresolved or unknown_model is not None:
-            detail += f"; {_detail(mismatched, unresolved, unknown_model, expected, effective, cleared)}"
+        detail = (
+            f"rendered endpoint record {record_path} is unreadable: "
+            f"{_document_error(record_path, record_error)}"
+        )
+        if spread:
+            detail += f"; {spread}"
+        if unreadable_documents:
+            detail += f"; project documents unreadable: {unreadable_documents}"
+    elif unreadable_documents:
+        detail = f"project documents unreadable: {unreadable_documents}"
+        if spread:
+            detail += f"; {spread}"
     else:
-        detail = _detail(mismatched, unresolved, unknown_model, expected, effective, cleared)
+        detail = comparison
     if overlaid:
         detail += f"; project documents: {overlaid}"
-    if unreadable_documents:
-        detail += f"; unreadable project documents: {unreadable_documents}"
     report: dict[str, object] = {
         "ok": ok,
         "config": config,
@@ -419,4 +608,6 @@ def resolve(env: dict[str, str], reader: Reader | None = None) -> dict[str, obje
     }
     if record_error is not None:
         report["error"] = detail
+    elif unreadable_documents:
+        report["error"] = f"project documents unreadable: {unreadable_documents}"
     return report

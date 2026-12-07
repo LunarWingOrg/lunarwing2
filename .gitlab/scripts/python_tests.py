@@ -138,6 +138,19 @@ def main() -> int:
         records,
     )
 
+    # WI#1071: the /config resolver and its health endpoint were only ever
+    # copied into the worker image, never executed here. They are stdlib-only
+    # and create their own temp workspaces, so run them in the ordinary lane.
+    # The runtime smoke is included too, otherwise its order-sensitive
+    # transport-level cases only gate a manual protected build (AVA-1).
+    lane = ROOT / "opencode2.4lunarwing"
+    with import_from(lane / "scripts"):
+        config_ok, config_total, config_skipped = run_suite(
+            "opencode2 config integrity",
+            ["config_integrity_test", "runtime_smoke_test"],
+            records,
+        )
+
     junit.write(REPORT_PATH, records)
     total += (
         adapter_total
@@ -147,6 +160,7 @@ def main() -> int:
         + scan_total
         + edge_total
         + bounded_total
+        + config_total
     )
     skipped += (
         adapter_skipped
@@ -156,6 +170,7 @@ def main() -> int:
         + scan_skipped
         + edge_skipped
         + bounded_skipped
+        + config_skipped
     )
     if skipped:
         print(f"ERROR: {skipped} Python test(s) skipped; CI prerequisites are incomplete", file=sys.stderr)
@@ -169,6 +184,7 @@ def main() -> int:
         or not scan_ok
         or not edge_ok
         or not bounded_ok
+        or not config_ok
     ):
         return 1
 
