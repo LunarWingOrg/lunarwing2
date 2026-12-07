@@ -407,7 +407,7 @@ impl Drop for RigObserverGuard {
 }
 
 fn observe_rig_hybrid_required() -> RigObserverGuard {
-    let _observer_guard = observe_rig_hybrid_required();
+    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
     RigObserverGuard
 }
 
