@@ -118,16 +118,29 @@ assert_eq "$(jq -r '.release' "$record")" "2.2.4" \
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.4" \
   "refresh records the new artifact provenance"
 
-# --- An artifact whose own version lags the registry baseline is detected ---
+# --- A moved registry baseline flags the unchanged installed artifact ---
+jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "artifact behind a moved registry baseline passed verification" "$verify_output"
+else
+  ok "an artifact behind the expected extension baseline is detected"
+fi
+assert_contains "$verify_output" "LAGGING: shell-tool: installed against registry baseline 2.2.4; checkout expects 2.2.5" \
+  "baseline diagnostic names the recorded and expected baseline"
+jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
+
+# --- Capabilities replaced without a reinstall is drift ---
 jq '.version = "2.2.3"' "$state/tools/shell-tool.capabilities.json" >"$state/tools/shell-tool.capabilities.json.tmp"
 mv "$state/tools/shell-tool.capabilities.json.tmp" "$state/tools/shell-tool.capabilities.json"
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
-  bad "lagging artifact version passed verification" "$verify_output"
+  bad "replaced capabilities passed verification" "$verify_output"
 else
-  ok "an artifact whose version lags the registry baseline is detected"
+  ok "replaced capabilities without a reinstall is detected"
 fi
 assert_contains "$verify_output" "DRIFT: shell-tool: capabilities version 2.2.3 != recorded 2.2.4" \
-  "lagging-version diagnostic names the recorded artifact version"
+  "capabilities-drift diagnostic names the recorded artifact version"
 jq '.version = "2.2.4"' "$state/tools/shell-tool.capabilities.json" >"$state/tools/shell-tool.capabilities.json.tmp"
 mv "$state/tools/shell-tool.capabilities.json.tmp" "$state/tools/shell-tool.capabilities.json"
 

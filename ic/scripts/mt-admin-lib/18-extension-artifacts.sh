@@ -156,6 +156,8 @@ extension_artifacts_write() {  # <state_dir> <repo>
         "$registry_version" "$source" \
         "$state_dir/$dir/${base}.capabilities.json" "$release" "$commit")"
       [[ -n "$entry" ]] || continue
+      entry="$(jq --arg name "$registry_name" --arg kind_dir "$dir" \
+        '. + {registry_name: $name, registry_kind: $kind_dir}' <<<"$entry")" || return 1
       artifacts="$(jq --arg key "$key" --argjson entry "$entry" \
         '. + {($key): $entry}' <<<"$artifacts")" || return 1
     done
@@ -190,9 +192,10 @@ extension_artifacts_verify() {  # <state_dir> <repo>
   fi
 
   local key file expected_sha expected_release expected_commit
-  local expected_registry expected_artifact actual_sha actual_version
+  local expected_registry expected_artifact expected_registry_name expected_registry_kind
+  local actual_sha actual_version current_registry
   while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
-    expected_registry expected_artifact; do
+    expected_registry expected_artifact expected_registry_name expected_registry_kind; do
     [[ -n "$file" ]] || continue
     checked=$((checked + 1))
     if [[ ! -f "$state_dir/tools/$file" ]] && [[ ! -f "$state_dir/channels/$file" ]]; then
@@ -229,18 +232,23 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       drift=$((drift + 1))
       continue
     fi
-    if [[ "$expected_registry" != "unknown" && "$expected_artifact" != "$expected_registry" ]]; then
-      say "LAGGING: $key: artifact version $expected_artifact lags registry baseline $expected_registry"
-      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' after a fresh build"
-      drift=$((drift + 1))
-      continue
+    if [[ "$expected_registry" != "unknown" && "$expected_registry_name" != "unknown" \
+      && "$expected_registry_kind" != "unknown" ]]; then
+      current_registry="$(extension_registry_version "$repo" "$expected_registry_kind" "$expected_registry_name")"
+      if [[ "$current_registry" != "unknown" && "$expected_registry" != "$current_registry" ]]; then
+        say "LAGGING: $key: installed against registry baseline $expected_registry; checkout expects $current_registry"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' after a fresh build"
+        drift=$((drift + 1))
+        continue
+      fi
     fi
     say "OK: $key ($actual_version)"
   done < <(jq -r '
     .artifacts // {} | to_entries[] |
     [.key, (.value.file // ""), (.value.sha256 // ""), (.value.release // "unknown"),
      (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
-     (.value.artifact_version // "unknown")] | @tsv
+     (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
+     (.value.registry_kind // "unknown")] | @tsv
   ' "$record")
 
   if [[ "$checked" -eq 0 ]]; then
