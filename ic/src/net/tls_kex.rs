@@ -427,6 +427,7 @@ pub fn log_response_handshake(response: &reqwest::Response) {
     log_completed_handshake(TlsKexPolicy::from_env(), info);
 }
 
+#[doc(hidden)]
 fn register_environment_rig_tls_observer() {
     rig_core::http_client::set_tls_info_observer(|group, cipher_suite| {
         log_completed_tls_algorithms(TlsKexPolicy::from_env(), group, cipher_suite);
