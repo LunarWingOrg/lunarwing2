@@ -233,6 +233,7 @@ pub fn activate() -> anyhow::Result<()> {
         .is_some_and(|raw| !raw.is_empty());
     let policy = TlsKexPolicy::from_env();
     let provider = pq_first_provider(policy);
+    rig_core::http_client::set_tls_info_observer(log_completed_tls_info);
     if let Err(existing) = provider.clone().install_default()
         && existing
             .kx_groups
@@ -413,6 +414,10 @@ pub async fn send_observed_with_policy(
 ///
 /// Call once per response on an observed client. A `http://` response has no
 /// `TlsInfo` and logs nothing.
+fn log_completed_tls_info(info: &reqwest::tls::TlsInfo) {
+    log_completed_handshake(TlsKexPolicy::from_env(), Some(info));
+}
+
 pub fn log_response_handshake(response: &reqwest::Response) {
     let info = response.extensions().get::<reqwest::tls::TlsInfo>();
     log_completed_handshake(TlsKexPolicy::from_env(), info);
