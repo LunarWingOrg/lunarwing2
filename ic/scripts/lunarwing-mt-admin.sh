@@ -300,6 +300,8 @@ source "$MT_ADMIN_LIB_DIR/15-worker-egress.sh"
 source "$MT_ADMIN_LIB_DIR/17-lunardepth.sh"
 # shellcheck source=mt-admin-lib/16-tui-access.sh
 source "$MT_ADMIN_LIB_DIR/16-tui-access.sh"
+# shellcheck source=mt-admin-lib/18-extension-artifacts.sh
+source "$MT_ADMIN_LIB_DIR/18-extension-artifacts.sh"
 
 usage() {
   cat <<'EOF'
@@ -537,6 +539,9 @@ Commands:
                                    (darkirc channel installs only for tenants
                                    provisioned with --enable-darkirc; use
                                    install-wasm to drop a stale darkirc channel)
+  verify-extensions <name>        Compare installed WASM artifacts with their
+                                   install record, the tenant checkout release and
+                                   the registry baseline (WI#1085)
 
   start-tenant <name>             Start all services for a tenant
   stop-tenant <name>              Stop all services for a tenant
@@ -1571,6 +1576,12 @@ main() {
     install-wasm-all)
       require_root
       install_wasm_all
+      ;;
+
+    verify-extensions)
+      require_root
+      [[ -n "${1:-}" ]] || die "usage: verify-extensions <name>"
+      verify_extensions_tenant "$1"
       ;;
 
     start-tenant)

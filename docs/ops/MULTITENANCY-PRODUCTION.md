@@ -515,6 +515,10 @@ every DarkIRC-enabled tenant a stable, unique, non-secret `darkirc_scope_id`.
     gateway-client-tokens.json   # tui-access client-token digests, no tokens (optional, mode 0600)
     channels/                    # WASM channel artifacts
     tools/                       # WASM tool artifacts
+                                 # tools/extension-artifacts.json records each
+                                 # installed artifact's version, build release,
+                                 # source commit and SHA-256 (WI#1085; see
+                                 # docs/guides/EXTENSION-ARTIFACT-REFRESH.md)
     xmpp/                        # XMPP/OMEMO state
     darkirc/                     # DarkIRC state when enabled
   nanocode-workspace/            # Preserved legacy data; never deleted automatically
@@ -1169,6 +1173,12 @@ build-tenant <name>              Build one tenant (flock-serialized)
 build-all                        Build registered tenants sequentially
   --with-wasm                    Also build WASM extensions
   --require-wasm                 Fail rather than preserve stale WASM (build-tenant)
+
+install-wasm <name>              Install built WASM artifacts and refresh the
+                                 installed-artifact provenance record
+verify-extensions <name>         Prove every installed WASM artifact is current
+                                 against its build release, source commit and
+                                 registry baseline (WI#1085)
   --with-pebble                  Also build the shared Pebble image (operator archive of validated tenant commit)
   --with-opencode                Also build the shared OpenCode image
   --with-kimi                    Also build the shared Kimi Code image
