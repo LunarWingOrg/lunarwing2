@@ -66,6 +66,9 @@ Pinned images:
 
 - Rust 1.96.1 Bookworm OCI index (primary and MSRV jobs):
   `sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+- Rust 1.96.1 Trixie OCI index (`rust-test-postgres-integration` only, for
+  OpenSSL >= 3.5 with the PostgreSQL 18 TLS KEX proof; WI#1083):
+  `sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376`
 - Python 3.12 slim Bookworm OCI index:
   `sha256:d50fb7611f86d04a3b0471b46d7557818d88983fc3136726336b2a4c657aa30b`
 - Gitleaks 8.30.1 OCI index:
@@ -83,7 +86,8 @@ Pinned images:
 `ic/rust-toolchain.toml`, and both primary/MSRV image tags. It also requires
 both Rust jobs to use same digest-pinned image and keeps README digest in sync.
 Job images are declared through the `CI_LINT_IMAGE`, `CI_RUST_IMAGE`,
-`CI_GITLEAKS_IMAGE`, `CI_BUN_IMAGE`, and `CI_NODE_IMAGE` variables in `defaults.yml`; `ci-config` expands those
+`CI_GITLEAKS_IMAGE`, `CI_BUN_IMAGE`, `CI_NODE_IMAGE`, and
+`CI_PG_TLS_KEX_IMAGE` variables in `defaults.yml`; `ci-config` expands those
 variables before checking pins, so overrides must stay digest-pinned too.
 `CI_DEBIAN_SNAPSHOT` (same file) must equal every worker Dockerfile's valued
 `ARG DEBIAN_SNAPSHOT`. `validate_worker_snapshots` rejects missing or divergent
@@ -1077,7 +1081,7 @@ Example Docker executor settings for the 16 GB host profile belong in runner-hos
 Do not mount `/var/run/docker.sock`, host service directories, tenant homes,
 `/etc/lunarwing`, SSH state, or secret files. Keep build runners unable to route
 to production or tenant networks. If runner image allowlists are enabled, allow
-only the three digest-pinned images listed above.
+only the digest-pinned images listed above.
 
 Runner egress must reach:
 

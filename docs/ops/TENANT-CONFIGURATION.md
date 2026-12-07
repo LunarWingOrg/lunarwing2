@@ -625,6 +625,15 @@ The `rig_openai_completion_emits_negotiated_tls_kex` test drives a real hybrid
 LLM completion in `ic/tests/tls_kex_reqwest.rs`. A client that bypasses all of
 these observation paths gets the process-provider policy but emits no row.
 
+If a different rustls provider is already installed process-wide before the
+daemon starts, the configured policy cannot take effect. With
+`LUNARWING_TLS_KEX_POLICY` set to a recognised value, the daemon refuses to
+start and the error names the variable: a configured policy is never allowed to
+run silently inert (see `docs/security/crypto-inventory.md`). Unset the
+variable, or remove whatever installs a provider first, to start. With the
+variable unset (or unparseable), the same conflict only logs `outbound HTTPS TLS
+KEX default policy not in force` and startup continues.
+
 ## Sandbox Tunnel Networking (WI#248/592)
 
 `SANDBOX_NETWORK=tunnel` gives the generic shell sandbox outbound access to a
