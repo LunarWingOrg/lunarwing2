@@ -421,12 +421,10 @@ async fn fetch_resource_metadata(url: &str) -> Result<ProtectedResourceMetadata,
 
     let client = oauth_http_client()?;
 
-    let response = client
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
+    let response =
+        crate::net::tls_kex::send_observed(client.get(url).timeout(Duration::from_secs(10)))
+            .await
+            .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
 
     log_redirect_if_applicable(url, &response);
 
@@ -454,14 +452,15 @@ async fn discover_via_401(server_url: &str) -> Result<AuthorizationServerMetadat
 
     let client = oauth_http_client()?;
 
-    let response = client
-        .post(server_url)
-        .timeout(Duration::from_secs(10))
-        .header("Content-Type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
+    let response = crate::net::tls_kex::send_observed(
+        client
+            .post(server_url)
+            .timeout(Duration::from_secs(10))
+            .header("Content-Type", "application/json")
+            .body("{}"),
+    )
+    .await
+    .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
 
     log_redirect_if_applicable(server_url, &response);
 
@@ -520,12 +519,11 @@ pub async fn discover_protected_resource(
 
     let well_known_url = build_well_known_uri(server_url, "oauth-protected-resource")?;
 
-    let response = client
-        .get(&well_known_url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
+    let response = crate::net::tls_kex::send_observed(
+        client.get(&well_known_url).timeout(Duration::from_secs(10)),
+    )
+    .await
+    .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
 
     log_redirect_if_applicable(&well_known_url, &response);
 
@@ -549,12 +547,11 @@ pub async fn discover_authorization_server(
 
     let well_known_url = build_well_known_uri(auth_server_url, "oauth-authorization-server")?;
 
-    let response = client
-        .get(&well_known_url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
+    let response = crate::net::tls_kex::send_observed(
+        client.get(&well_known_url).timeout(Duration::from_secs(10)),
+    )
+    .await
+    .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
 
     log_redirect_if_applicable(&well_known_url, &response);
 
