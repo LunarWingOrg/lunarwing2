@@ -2267,6 +2267,32 @@ impl ExtensionManager {
         stale.len()
     }
 
+    /// WI#1085: an installed extension reports its own build identity. Keep it
+    /// separate from the running daemon's build so an extension version (for
+    /// example a shell tool built by an older release) is never read as the
+    /// daemon's version.
+    fn extension_artifact_identity(
+        artifact: &std::path::Path,
+        bytes: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "file": artifact
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("unknown"),
+            "bytes": bytes,
+        })
+    }
+
+    /// The running daemon build, labelled separately from an extension
+    /// artifact's version.
+    fn extension_host_identity() -> serde_json::Value {
+        serde_json::json!({
+            "version": crate::build_info::VERSION,
+            "commit": crate::build_info::COMMIT,
+        })
+    }
+
     /// Get detailed info about an installed extension (version, wit_version, host compatibility).
     pub async fn extension_info(
         &self,
@@ -2300,6 +2326,15 @@ impl ExtensionManager {
                 }
 
                 info["host_wit_version"] = serde_json::json!(crate::tools::wasm::WIT_TOOL_VERSION);
+                let artifact_bytes = tokio::fs::metadata(&wasm_path)
+                    .await
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                info["artifact"] = Self::extension_artifact_identity(&wasm_path, artifact_bytes);
+                info["host"] = Self::extension_host_identity();
+                info["version_scope"] = serde_json::json!(
+                    "version and artifact describe the installed extension; host describes the running daemon build"
+                );
 
                 Ok(info)
             }
@@ -2329,6 +2364,15 @@ impl ExtensionManager {
 
                 info["host_wit_version"] =
                     serde_json::json!(crate::tools::wasm::WIT_CHANNEL_VERSION);
+                let artifact_bytes = tokio::fs::metadata(&wasm_path)
+                    .await
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                info["artifact"] = Self::extension_artifact_identity(&wasm_path, artifact_bytes);
+                info["host"] = Self::extension_host_identity();
+                info["version_scope"] = serde_json::json!(
+                    "version and artifact describe the installed extension; host describes the running daemon build"
+                );
 
                 Ok(info)
             }
@@ -11077,5 +11121,21 @@ done
         // Unparseable versions cannot be proven stale.
         assert!(!installed_build_is_older("unknown", "0.2.21"));
         assert!(!installed_build_is_older("0.2.0", "not-a-version"));
+    }
+
+    #[test]
+    fn extension_identity_separates_artifact_from_daemon_build() {
+        // WI#1085: an extension's build-time version is the artifact's
+        // identity, never an authoritative daemon-version oracle.
+        let artifact = ExtensionManager::extension_artifact_identity(
+            std::path::Path::new("/tmp/shell-tool.wasm"),
+            4096,
+        );
+        assert_eq!(artifact["file"], "shell-tool.wasm");
+        assert_eq!(artifact["bytes"], 4096);
+
+        let host = ExtensionManager::extension_host_identity();
+        assert_eq!(host["version"], crate::build_info::VERSION);
+        assert_eq!(host["commit"], crate::build_info::COMMIT);
     }
 }
