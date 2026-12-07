@@ -1379,6 +1379,8 @@ class BunImageTieTests(unittest.TestCase):
         self.variables = {
             "CI_LINT_IMAGE": f"docker.io/library/python:3.12@sha256:{self.OTHER_DIGEST}",
             "CI_RUST_IMAGE": f"docker.io/library/rust:1.96.1@sha256:{self.OTHER_DIGEST}",
+            # WI#1083: validate_ci_tool_image_pins now requires this pin too.
+            "CI_PG_TLS_KEX_IMAGE": f"docker.io/library/rust:1.96.1-trixie@sha256:{self.OTHER_DIGEST}",
             "CI_GITLEAKS_IMAGE": f"docker.io/zricethezav/gitleaks:v8.30.1@sha256:{self.OTHER_DIGEST}",
             "CI_BUN_IMAGE": pin,
             "CI_NODE_IMAGE": f"docker.io/library/node:22-bookworm-slim@sha256:{self.OTHER_DIGEST}",
@@ -1548,6 +1550,8 @@ class NodeImageTieTests(unittest.TestCase):
         self.variables = {
             "CI_LINT_IMAGE": f"docker.io/library/python:3.12@sha256:{self.OTHER_DIGEST}",
             "CI_RUST_IMAGE": f"docker.io/library/rust:1.96.1@sha256:{self.OTHER_DIGEST}",
+            # WI#1083: validate_ci_tool_image_pins now requires this pin too.
+            "CI_PG_TLS_KEX_IMAGE": f"docker.io/library/rust:1.96.1-trixie@sha256:{self.OTHER_DIGEST}",
             "CI_GITLEAKS_IMAGE": f"docker.io/zricethezav/gitleaks:v8.30.1@sha256:{self.OTHER_DIGEST}",
             "CI_BUN_IMAGE": f"docker.io/oven/bun:debian@sha256:{self.BUN_DIGEST}",
             "CI_NODE_IMAGE": f"docker.io/library/node:22-bookworm-slim@sha256:{self.NODE_DIGEST}",
@@ -1701,6 +1705,8 @@ class DebianSnapshotTieTests(unittest.TestCase):
         self.variables = {
             "CI_LINT_IMAGE": f"docker.io/library/python:3.12@sha256:{self.OTHER_DIGEST}",
             "CI_RUST_IMAGE": f"docker.io/library/rust:1.96.1@sha256:{self.OTHER_DIGEST}",
+            # WI#1083: validate_ci_tool_image_pins now requires this pin too.
+            "CI_PG_TLS_KEX_IMAGE": f"docker.io/library/rust:1.96.1-trixie@sha256:{self.OTHER_DIGEST}",
             "CI_GITLEAKS_IMAGE": f"docker.io/zricethezav/gitleaks:v8.30.1@sha256:{self.OTHER_DIGEST}",
             "CI_BUN_IMAGE": f"docker.io/oven/bun:debian@sha256:{self.BUN_DIGEST}",
             "CI_NODE_IMAGE": f"docker.io/library/node:22-bookworm-slim@sha256:{self.NODE_DIGEST}",
