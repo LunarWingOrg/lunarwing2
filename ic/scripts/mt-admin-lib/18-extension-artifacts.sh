@@ -298,8 +298,10 @@ extension_artifacts_verify() {  # <state_dir> <repo>
   ' "$record")
 
   if [[ "$checked" -eq 0 ]]; then
-    say "UNVERIFIED: the install record lists no artifacts"
-    return 1
+    # An empty record means no extensions were installed, not a stale artifact
+    # set. Report it plainly and succeed, matching the health component.
+    say "OK: the install record lists no artifacts (no extensions installed)"
+    return 0
   fi
   if [[ "$drift" -ne 0 ]]; then
     say "extension artifacts: $drift of $checked need a refresh (record release $release)"
