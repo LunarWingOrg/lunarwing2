@@ -154,7 +154,9 @@ impl Tunnel for CustomTunnel {
     async fn health_check(&self) -> bool {
         if let Some(ref url) = self.health_url {
             return crate::net::tls_kex::send_observed(
-                crate::net::tls_kex::observed_client().get(url),
+                crate::net::tls_kex::observed_client()
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(5)),
             )
             .await
             .is_ok();

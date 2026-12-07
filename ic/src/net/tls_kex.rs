@@ -35,10 +35,11 @@
 //!
 //! Telemetry is per client, not per process: [`observed_client_builder`] turns
 //! on reqwest's TLS-info extension and [`send_observed`] classifies and logs
-//! the negotiated group and cipher suite from the response. Every outbound
-//! reqwest client the daemon owns is built through
-//! [`observed_client_builder`]; a pooled connection reuse logs nothing new,
-//! which is correct because a reuse negotiates nothing.
+//! the negotiated group and cipher suite from the response. Daemon-owned
+//! reqwest clients use [`observed_client_builder`] or [`observed_client`];
+//! rig's reqwest response boundary forwards its TLS-info to the same logger
+//! before converting to lazy bodies. A pooled connection reuse logs nothing
+//! new, which is correct because a reuse negotiates nothing.
 
 use std::str::FromStr;
 use std::sync::Arc;
