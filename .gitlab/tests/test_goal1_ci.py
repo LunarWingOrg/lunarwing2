@@ -1513,17 +1513,31 @@ class BunImageTieTests(unittest.TestCase):
         self.assertIn("differs from the CI/reviewed pgvector image", errors[0])
 
 
-class PgTlsKexImagePinTests(unittest.TestCase):
-    """WI#1083: CI_PG_TLS_KEX_IMAGE must stay a trust-sensitive image pin.
+class TrustSensitiveImagePinTests(unittest.TestCase):
+    """WI#1083: every trust-sensitive image pin must stay a pin.
 
     `validate_ci_tool_image_pins` is the only thing that rejects a missing or
-    tag-only CI_PG_TLS_KEX_IMAGE — no cross-check covers this variable, unlike
-    CI_BUN_IMAGE and CI_NODE_IMAGE. Without these two tests the entry can be
-    dropped from `trust_sensitive` and the whole module stays green, which is
-    the same "gate that silently does not run" failure #1083 exists to close,
-    one layer up. The validator is called directly so the assertions do not
-    depend on any class's Dockerfile fixture.
+    tag-only image pin, and no cross-check covers most of them: dropping
+    CI_LINT_IMAGE, CI_RUST_IMAGE, CI_GITLEAKS_IMAGE, CI_BUN_IMAGE or
+    CI_PG_TLS_KEX_IMAGE from `trust_sensitive` left this module fully green.
+    These tests walk the whole set, so no entry can be dropped without
+    failing the suite — the "gate that silently does not run" failure #1083
+    exists to close, one layer up.
+
+    The validator is called directly with an empty `merged`, so the assertions
+    do not depend on any class's Dockerfile fixture; the unrelated errors that
+    empty config produces can only add noise, never satisfy an assertion,
+    because the trust-sensitive loop runs before every cross-check.
     """
+
+    TRUST_SENSITIVE = (
+        "CI_LINT_IMAGE",
+        "CI_RUST_IMAGE",
+        "CI_GITLEAKS_IMAGE",
+        "CI_BUN_IMAGE",
+        "CI_NODE_IMAGE",
+        "CI_PG_TLS_KEX_IMAGE",
+    )
 
     BASE = {
         "CI_LINT_IMAGE": "docker.io/library/python:3.12@sha256:" + "0" * 64,
@@ -1539,32 +1553,46 @@ class PgTlsKexImagePinTests(unittest.TestCase):
         config.validate_ci_tool_image_pins({}, variables, errors)
         return errors
 
-    def test_missing_variable_is_caught(self):
-        # If the entry were dropped from trust_sensitive, no error would
-        # mention the variable at all and this would fail.
-        variables = {k: v for k, v in self.BASE.items() if k != "CI_PG_TLS_KEX_IMAGE"}
-        errors = self.errors(variables)
-        self.assertTrue(
-            any(
-                "CI_PG_TLS_KEX_IMAGE" in error and "must declare" in error
-                for error in errors
-            ),
-            errors,
-        )
+    def test_base_pins_produce_no_pin_errors(self):
+        # Guards the fixture: a typo in BASE would make the subTests below
+        # pass for the wrong reason. Only the trust-sensitive loop's own
+        # errors count — the empty merged config also produces cross-check
+        # errors that merely name CI_BUN_IMAGE / CI_NODE_IMAGE.
+        errors = self.errors(dict(self.BASE))
+        pin_errors = [
+            error
+            for error in errors
+            if "must declare" in error or "is not digest-pinned" in error
+        ]
+        self.assertEqual(pin_errors, [], errors)
 
-    def test_tag_only_image_is_caught(self):
-        # Same for the digest check: a tag-only value must be rejected rather
-        # than accepted because no cross-check happens to cover this variable.
-        variables = dict(self.BASE)
-        variables["CI_PG_TLS_KEX_IMAGE"] = "docker.io/library/rust:1.96.1-trixie"
-        errors = self.errors(variables)
-        self.assertTrue(
-            any(
-                "CI_PG_TLS_KEX_IMAGE" in error and "digest-pinned" in error
-                for error in errors
-            ),
-            errors,
-        )
+    def test_each_trust_sensitive_pin_must_be_declared(self):
+        for name in self.TRUST_SENSITIVE:
+            with self.subTest(name=name):
+                variables = {k: v for k, v in self.BASE.items() if k != name}
+                errors = self.errors(variables)
+                self.assertTrue(
+                    any(name in error and "must declare" in error for error in errors),
+                    errors,
+                )
+
+    def test_each_trust_sensitive_pin_must_be_digest_pinned(self):
+        for name in self.TRUST_SENSITIVE:
+            with self.subTest(name=name):
+                variables = dict(self.BASE)
+                variables[name] = self.BASE[name].split("@sha256:")[0]
+                errors = self.errors(variables)
+                self.assertTrue(
+                    any(name in error and "digest-pinned" in error for error in errors),
+                    errors,
+                )
+
+    def test_main_runs_the_image_pin_validator(self):
+        # Same class as the GV-2 pin for the TS lanes: deleting the main()
+        # call must not pass the suite.
+        with mock.patch.object(config, "validate_ci_tool_image_pins") as pin_check:
+            self.assertEqual(config.main(), 0)
+        pin_check.assert_called_once()
 
 
 class NodeImageTieTests(unittest.TestCase):
