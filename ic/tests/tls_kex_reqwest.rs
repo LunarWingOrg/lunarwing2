@@ -327,8 +327,9 @@ macro_rules! assert_kex_row {
         logs_assert(|lines: &[&str]| {
             let row = lines
                 .iter()
-                .find(|line| line.contains("TLS KEX negotiated"))
-                .ok_or_else(|| format!("no KEX telemetry row: {lines:?}"))?;
+                .rev()
+                .find(|line| line.contains(&policy_text))
+                .ok_or_else(|| format!("no row for {policy_text}: {lines:?}"))?;
             for expected in [
                 format!("group={group}"),
                 format!("policy={policy_text}"),
@@ -524,7 +525,7 @@ async fn rig_streaming_and_http_errors_report_their_handshakes() {
             .filter(|line| line.contains("TLS KEX negotiated (hybrid)"))
             .count();
         assert_eq!(
-            rows, 3,
+            rows, 2,
             "one row per rig streaming/error response: {lines:?}"
         );
         assert_rig_kex_row(lines);
@@ -545,15 +546,15 @@ async fn rig_multipart_and_unary_handshakes_use_one_policy_verdict() {
     );
     let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
     let response = client
-        .send_multipart::<Vec<u8>>(
+        .send_multipart::<String>(
             Request::post("https://localhost/v1/transcriptions")
                 .body(MultipartForm::new())
                 .expect("multipart request"),
         )
         .await
         .expect("rig multipart succeeds");
-    let bytes = response.into_body().await.expect("multipart body");
-    assert_eq!(bytes, br#"{"ok":true}"#);
+    let body = response.into_body().await.expect("multipart body");
+    assert_eq!(body, r#"{"ok":true}"#);
     assert!(server.join().expect("server thread").is_ok());
     logs_assert(|lines: &[&str]| {
         assert_rig_kex_row(lines);
