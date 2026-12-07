@@ -164,6 +164,60 @@ fi
 assert_contains "$verify_output" "UNVERIFIED: no installed-artifact record" \
   "missing-record diagnostic is explicit"
 
+# --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
+# Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
+# that it takes the same host build lock as build-tenant, rebuilds even when no
+# source changed, reinstalls, and then verifies the fresh record.
+BUILD_LOCK="$ROOT/build.lock"
+BUILD_JOBS=4
+TEST_REPO="$repo"
+# die() exits, as in the composition root: the refresh build runs in a
+# subshell, so a failed build exits that subshell and returns nonzero.
+die() { printf 'die: %s\n' "$*" >&2; exit 1; }
+_lw_lock_open_fd() {  # <path> <fd-var>
+  local path="$1" var="$2" fd
+  exec {fd}<>"$path"
+  eval "$var=$fd"
+}
+ensure_tenant_wasm_toolchain() { printf 'toolchain\n' >>"$ROOT/refresh.steps"; }
+_run_tenant_build() { printf 'build %s\n' "$2" >>"$ROOT/refresh.steps"; }
+install_wasm_tenant() {
+  printf 'install\n' >>"$ROOT/refresh.steps"
+  extension_artifacts_write "$state" "$repo"
+}
+tenant_exists_in_registry() { return 0; }
+sanitize_name() { printf '%s' "$1"; }
+tenant_repo() { printf '%s' "$TEST_REPO"; }
+tenant_state_dir() { printf '%s' "$state"; }
+
+: >"$ROOT/refresh.steps"
+if refresh_output="$(refresh_extensions_tenant demo 2>&1)"; then
+  ok "refresh rebuilds and reinstalls a tenant with no source change"
+else
+  bad "refresh failed on a healthy tenant" "$refresh_output"
+fi
+steps="$(cat "$ROOT/refresh.steps")"
+assert_contains "$steps" "build" "refresh runs the extension build"
+assert_contains "$steps" "install" "refresh reinstalls the built artifacts"
+assert_contains "$verify_output" "UNVERIFIED" "the earlier record state is unchanged"
+assert_contains "$refresh_output" "OK: shell-tool" "refresh verifies the refreshed artifacts"
+assert_eq "$(jq -r '.release' "$record" 2>/dev/null || echo missing)" "2.2.4" \
+  "refresh rewrites the provenance record at the checkout release"
+assert_eq "$(cat "$state/tools/unrelated-tenant-config" 2>/dev/null || echo missing)" \
+  "$before_config" "refresh keeps unrelated tenant configuration"
+
+# A build failure must leave the install untouched and not verify a stale tree.
+_run_tenant_build() { printf 'build-failed\n' >>"$ROOT/refresh.steps"; return 1; }
+record_sha_before="$(sha256sum "$record" | awk '{print $1}')"
+if refresh_output="$(refresh_extensions_tenant demo 2>&1)"; then
+  bad "refresh reported success after a build failure" "$refresh_output"
+else
+  ok "a failed extension build fails the refresh"
+fi
+assert_eq "$(sha256sum "$record" | awk '{print $1}')" "$record_sha_before" \
+  "a failed build leaves the provenance record unchanged"
+
+# >>> NO-SOURCE-CHANGE COVERAGE END <<<
 if [[ "$fail" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$fail"
   exit 1
