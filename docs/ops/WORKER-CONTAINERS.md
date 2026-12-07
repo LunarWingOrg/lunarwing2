@@ -747,7 +747,11 @@ Three parts, all naive-use guards of the same class:
   the pinned ref), so `//` and `/* */` comments and a trailing comma are an
   override here too, not an unreadable document. Comments are blanked and the
   comma dropped before a strict parse, so a genuine syntax error still fails
-  and reports the original line and column. What it still does **not** cover
+  and reports the original line and column. The allowances are a subset of
+  upstream's (WI#1084): an unterminated block comment, a bare
+  `NaN`/`Infinity`, and the degenerate `{,}` are syntax errors, because
+  `jsonc-parser` rejects them and a repairing document upstream ignores must
+  not turn a live drift into a pass. What it still does **not** cover
   (WI#1046): an agent that rewrites the record in
   lockstep; a `baseURL` set only on an individual *model*'s `settings`, which
   upstream lets carry its own route and endpoint; a non-literal endpoint — URL
