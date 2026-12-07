@@ -340,4 +340,3 @@ rust-test-postgres-integration:
       setpriv --reuid pgtls --regid pgtls --clear-groups
       env HOME=/home/pgtls
       bash .gitlab/scripts/cargo-ci.sh test -j1 --locked --no-default-features --features postgres,integration --test workspace_integration --test postgres_settings_migrations --test postgres_cron_retention --test job_estimate_postgres --test db_tls_kex_policy --test db_tls_kex_handshake -- --test-threads=1
-
