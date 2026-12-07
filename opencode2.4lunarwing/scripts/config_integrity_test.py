@@ -906,6 +906,11 @@ class JsoncTests(unittest.TestCase):
                 _, error = self.load('{"a": %s}' % literal)
                 self.assertIn("not valid JSON", str(error))
 
+    def test_line_comment_ends_at_a_carriage_return(self) -> None:
+        # jsonc-parser ends a `//` comment at CR as well as LF, so a file with
+        # classic Mac line endings must not blank the rest of the document.
+        self.assertEqual(self.load('// c\r{"a": 1}'), ({"a": 1}, None))
+
     def test_degenerate_empty_container_comma_errors(self) -> None:
         # WI#1084: allowTrailingComma requires a value before the comma;
         # jsonc-parser answers ValueExpected for `{,}` (offset 3) and the

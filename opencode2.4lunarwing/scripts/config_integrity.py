@@ -275,8 +275,11 @@ def _strip_jsonc(text: str) -> str:
             index += 1
             continue
         if text.startswith("//", index):
-            end = text.find("\n", index)
-            end = length if end == -1 else end
+            # jsonc-parser ends a line comment at CR or LF; blanking to EOF on
+            # a CR-only file would swallow the rest of a document upstream
+            # reads.
+            line_ends = (text.find("\n", index), text.find("\r", index), length)
+            end = min(position for position in line_ends if position != -1)
             out.extend(" " * (end - index))
             index = end
             continue
