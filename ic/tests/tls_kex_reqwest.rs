@@ -14,7 +14,14 @@
 //! One test owns the process provider because rustls allows a single
 //! install per process, so all three cases live in that one test.
 
+use std::io::{Read, Write};
 use std::sync::Arc;
+
+use base64::Engine;
+use rig_core::client::CompletionClient;
+use rig_core::completion::{AssistantContent, CompletionModel};
+use rig_core::http_client::{HttpClientExt, Request};
+use rig_core::streaming::StreamingCompletionModel;
 
 use lunarwing::net::tls_kex::{self, TlsKexPolicy};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -172,14 +179,61 @@ fn provider_for(group: rustls::NamedGroup) -> Arc<rustls::crypto::CryptoProvider
     })
 }
 
-/// Serve one HTTPS request on a blocking thread; answer `200` and stop.
-///
-/// The blocking rustls server keeps the harness free of a second runtime next
-/// to the one the async reqwest client uses.
-fn serve_once(
+fn read_request(stream: &mut (impl Read + Write)) -> Result<String, String> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 2048];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let count = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 || request.len() > 65_536 {
+            return Err("incomplete or unbounded request header".to_string());
+        }
+        request.extend_from_slice(&buffer[..count]);
+    }
+    let text = String::from_utf8_lossy(&request).into_owned();
+    let content_length = text
+        .lines()
+        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let header_end = text
+        .find("\r\n\r\n")
+        .map(|end| end + 4)
+        .ok_or("request has no header terminator")?;
+    let mut remaining = request.split_off(header_end);
+    while remaining.len() < content_length {
+        let count = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            return Err("body ended before content-length".to_string());
+        }
+        remaining.extend_from_slice(&buffer[..count]);
+    }
+    Ok(text)
+}
+
+fn write_response(
+    stream: &mut (impl Read + Write),
+    status: &str,
+    body: &str,
+) -> Result<(), String> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+fn serve_once_with_response(
     group: rustls::NamedGroup,
     certs: Certs,
-) -> (std::net::SocketAddr, std::thread::JoinHandle<bool>) {
+    status: &'static str,
+    body: &'static str,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Result<String, String>>,
+) {
     let (cert, key, _ca) = certs;
     let config = ServerConfig::builder_with_provider(provider_for(group))
         .with_safe_default_protocol_versions()
@@ -191,29 +245,28 @@ fn serve_once(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("local addr");
     let handle = std::thread::spawn(move || {
-        let Ok((socket, _)) = listener.accept() else {
-            return false;
-        };
-        let Ok(conn) = ServerConnection::new(Arc::new(config)) else {
-            return false;
-        };
+        let (socket, _) = listener.accept().map_err(|e| e.to_string())?;
+        let conn = ServerConnection::new(Arc::new(config)).map_err(|e| e.to_string())?;
         let mut stream = StreamOwned::new(conn, socket);
-        let mut request = [0u8; 2048];
-        // `read` drives the handshake and, on an accepted offer, also collects
-        // the request header in the same call.
-        if std::io::Read::read(&mut stream, &mut request).is_err() {
-            return false;
-        }
+        let request = read_request(&mut stream)?;
         if stream.conn.is_handshaking() {
-            return false;
+            return Err("server handshake is unfinished".to_string());
         }
-        let _ = std::io::Write::write_all(
-            &mut stream,
-            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-        );
-        std::io::Write::flush(&mut stream).is_ok()
+        write_response(&mut stream, status, body)?;
+        Ok(request)
     });
     (address, handle)
+}
+
+fn serve_once(
+    group: rustls::NamedGroup,
+    certs: Certs,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<bool>) {
+    let (address, handle) = serve_once_with_response(group, certs, "200 OK", "");
+    (
+        address,
+        std::thread::spawn(move || handle.join().expect("TLS server thread").is_ok()),
+    )
 }
 
 /// One real reqwest GET against a server pinned to `server_group`, with a

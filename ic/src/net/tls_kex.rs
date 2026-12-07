@@ -423,6 +423,17 @@ pub fn log_response_handshake(response: &reqwest::Response) {
     log_completed_handshake(TlsKexPolicy::from_env(), info);
 }
 
+/// Register the rig HTTP-boundary observer under an explicit policy.
+///
+/// Production uses [`activate`]. Tests and embedders with their own provider
+/// can use the same observer without mutating the process environment.
+#[doc(hidden)]
+pub fn observe_rig_tls_with_policy(policy: TlsKexPolicy) {
+    rig_core::http_client::set_tls_info_observer(move |info| {
+        log_completed_handshake(policy, Some(info));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
