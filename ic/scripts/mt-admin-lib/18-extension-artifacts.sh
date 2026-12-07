@@ -38,6 +38,12 @@
 # rewritten. Tenant configuration, secrets and channel state live elsewhere
 # and are never touched here.
 #
+# `refresh_extensions_tenant` is the periodic rebuild path between daemon
+# releases: it recompiles every registered extension (even unchanged sources),
+# reinstalls, and rewrites the record under the same host build lock as
+# `build-tenant`. `verify_extensions_tenant` is the read-only check; both exit
+# nonzero on lagging/drifted artifacts so the maintenance tick can act.
+#
 # Init-agnostic by construction: no unit is started, stopped or probed.
 
 EXTENSION_ARTIFACTS_RECORD="extension-artifacts.json"
