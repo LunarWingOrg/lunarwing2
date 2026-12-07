@@ -61,11 +61,11 @@ impl HttpMcpTransport {
             // cannot initialize, which does not happen with the default rustls
             // feature set. Panic is acceptable here (same as reqwest's own
             // `Client::new()`).
-            http_client: reqwest::Client::builder()
+            http_client: crate::net::tls_kex::observed_client_builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("Failed to create HTTP client"), // safety: TLS init with default rustls cannot fail
-            notification_client: reqwest::Client::builder()
+            notification_client: crate::net::tls_kex::observed_client_builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .build()
                 .expect("Failed to create MCP notification HTTP client"),
@@ -148,15 +148,17 @@ impl McpTransport for HttpMcpTransport {
         }
 
         // Send the request.
-        let response = req_builder.send().await.map_err(|e| {
-            let mut chain = format!("[{}] MCP HTTP request failed: {}", self.server_name, e);
-            let mut source = std::error::Error::source(&e);
-            while let Some(cause) = source {
-                chain.push_str(&format!(" -> {}", cause));
-                source = cause.source();
-            }
-            ToolError::ExternalService(chain)
-        })?;
+        let response = crate::net::tls_kex::send_observed(req_builder)
+            .await
+            .map_err(|e| {
+                let mut chain = format!("[{}] MCP HTTP request failed: {}", self.server_name, e);
+                let mut source = std::error::Error::source(&e);
+                while let Some(cause) = source {
+                    chain.push_str(&format!(" -> {}", cause));
+                    source = cause.source();
+                }
+                ToolError::ExternalService(chain)
+            })?;
 
         // Extract session ID from response headers before consuming the body.
         if let Some(ref session_manager) = self.session_manager
@@ -388,16 +390,15 @@ impl HttpMcpTransport {
                 request = request.header(key.as_str(), value.as_str());
             }
         }
-        let response = request
-            .header("Mcp-Session-Id", session_id)
-            .send()
-            .await
-            .map_err(|error| {
-                ToolError::ExternalService(format!(
-                    "[{}] Failed to terminate MCP HTTP session: {}",
-                    self.server_name, error
-                ))
-            })?;
+        let response =
+            crate::net::tls_kex::send_observed(request.header("Mcp-Session-Id", session_id))
+                .await
+                .map_err(|error| {
+                    ToolError::ExternalService(format!(
+                        "[{}] Failed to terminate MCP HTTP session: {}",
+                        self.server_name, error
+                    ))
+                })?;
         if response.status().is_success()
             || response.status() == reqwest::StatusCode::NOT_FOUND
             || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -583,7 +584,7 @@ async fn consume_notification_stream(
 
     let response = match tokio::select! {
         () = cancel.cancelled() => return NotificationStreamResult::Stop,
-        response = request.send() => response,
+        response = crate::net::tls_kex::send_observed(request) => response,
     } {
         Ok(response) => response,
         Err(error) => {

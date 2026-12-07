@@ -787,7 +787,7 @@ impl StoreData {
         });
 
         let result = rt.block_on(async {
-            let client_builder = reqwest::Client::builder()
+            let client_builder = crate::net::tls_kex::observed_client_builder()
                 .connect_timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none());
             let client_builder = match &vetted_target {
@@ -824,9 +824,7 @@ impl StoreData {
             // Caller-specified timeout (default 30s, max 5min)
             let timeout_ms = timeout_ms.unwrap_or(30_000).min(300_000) as u64;
             let timeout = Duration::from_millis(timeout_ms);
-            let response = request
-                .timeout(timeout)
-                .send()
+            let response = crate::net::tls_kex::send_observed(request.timeout(timeout))
                 .await
                 .map_err(format_send_error)?;
 
@@ -2158,7 +2156,7 @@ async fn refresh_oauth_token(
 
     let client = match vetted_target
         .pin_client(
-            reqwest::Client::builder()
+            crate::net::tls_kex::observed_client_builder()
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none()),
         )
@@ -2184,7 +2182,11 @@ async fn refresh_oauth_token(
         params.push(("client_secret", secret.clone()));
     }
 
-    let response = match client.post(&config.token_url).form(&params).send().await {
+    let response = match crate::net::tls_kex::send_observed(
+        client.post(&config.token_url).form(&params),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "OAuth token refresh request failed");

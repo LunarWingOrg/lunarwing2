@@ -183,7 +183,7 @@ fn create_openai_compat_from_registry(
             "no-key".to_string()
         });
 
-    let http_client = rig_core::http_client::ReqwestClient::builder()
+    let http_client = crate::net::tls_kex::observed_client_builder()
         .timeout(std::time::Duration::from_secs(request_timeout_secs))
         .build()
         .map_err(|e| LlmError::RequestFailed {
@@ -230,7 +230,7 @@ fn create_ollama_from_registry(
     use rig_core::client::Nothing;
     use rig_core::providers::ollama;
 
-    let http_client = rig_core::http_client::ReqwestClient::builder()
+    let http_client = crate::net::tls_kex::observed_client_builder()
         .timeout(std::time::Duration::from_secs(request_timeout_secs))
         .build()
         .map_err(|e| LlmError::RequestFailed {

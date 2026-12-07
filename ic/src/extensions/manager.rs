@@ -3323,7 +3323,7 @@ impl ExtensionManager {
         // 50 MB cap to prevent disk-fill DoS
         const MAX_DOWNLOAD_SIZE: usize = 50 * 1024 * 1024;
 
-        let client = crate::net::tls_kex::observe_client_builder(reqwest::Client::builder())
+        let client = crate::net::tls_kex::observed_client_builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| ExtensionError::DownloadFailed(e.to_string()))?;
@@ -3331,11 +3331,12 @@ impl ExtensionManager {
         let sanitized_url = sanitize_url_for_logging(url);
         tracing::debug!(extension = %name, url = %sanitized_url, "Downloading WASM extension");
 
-        let response = client.get(url).send().await.map_err(|e| {
+        let response = crate::net::tls_kex::send_observed(client.get(url))
+            .await
+            .map_err(|e| {
             tracing::error!(extension = %name, url = %sanitized_url, error = %e, "Download request failed");
             ExtensionError::DownloadFailed(e.to_string())
         })?;
-        crate::net::tls_kex::log_response_handshake(&response);
 
         if !response.status().is_success() {
             let status = response.status();
@@ -3401,7 +3402,7 @@ impl ExtensionManager {
             // Download capabilities separately if URL provided
             if let Some(caps_url) = capabilities_url {
                 const MAX_CAPS_SIZE: usize = 1024 * 1024; // 1 MB
-                match client.get(caps_url).send().await {
+                match crate::net::tls_kex::send_observed(client.get(caps_url)).await {
                     Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                         Ok(caps_bytes) if caps_bytes.len() <= MAX_CAPS_SIZE => {
                             if let Err(e) = tokio::fs::write(&caps_path, &caps_bytes).await {
@@ -5933,12 +5934,11 @@ impl ExtensionManager {
                 // SSRF defense: block private IPs, localhost, cloud metadata endpoints
                 crate::tools::builtin::skill_tools::validate_fetch_url(&url)
                     .map_err(|e| ExtensionError::Other(format!("SSRF blocked: {}", e)))?;
-                let resp = reqwest::Client::builder()
+                let client = crate::net::tls_kex::observed_client_builder()
                     .timeout(std::time::Duration::from_secs(10))
                     .build()
-                    .map_err(|e| ExtensionError::Other(e.to_string()))?
-                    .get(&url)
-                    .send()
+                    .map_err(|e| ExtensionError::Other(e.to_string()))?;
+                let resp = crate::net::tls_kex::send_observed(client.get(&url))
                     .await
                     // Transport errors are infrastructure failures, not token issues
                     .map_err(|e| {

@@ -296,7 +296,7 @@ pub(crate) fn build_pinned_client(
     timeout: Duration,
     redirect_policy: reqwest::redirect::Policy,
 ) -> Result<Client, ToolError> {
-    let builder = Client::builder()
+    let builder = crate::net::tls_kex::observed_client_builder()
         .timeout(timeout)
         .redirect(redirect_policy)
         .user_agent(USER_AGENT)
@@ -314,13 +314,15 @@ async fn send_request(
     request: reqwest::RequestBuilder,
     timeout: Duration,
 ) -> Result<reqwest::Response, ToolError> {
-    request.send().await.map_err(|error| {
-        if error.is_timeout() {
-            ToolError::Timeout(timeout)
-        } else {
-            ToolError::ExternalService(error.without_url().to_string())
-        }
-    })
+    crate::net::tls_kex::send_observed(request)
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                ToolError::Timeout(timeout)
+            } else {
+                ToolError::ExternalService(error.without_url().to_string())
+            }
+        })
 }
 
 /// URL with query, fragment, and userinfo removed, for logging. Query-param

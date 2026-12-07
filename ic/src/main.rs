@@ -43,8 +43,9 @@ fn main() -> anyhow::Result<()> {
     // tokio-xmpp uses rustls directly and panics without this. The provider is
     // the one `LUNARWING_TLS_KEX_POLICY` describes (aws-lc-rs, hybrid PQ KEX by
     // default), so the policy both governs the offer and fixes the provider for
-    // every rustls user in the process (WI#1073).
-    lunarwing::net::tls_kex::activate();
+    // every rustls user in the process (WI#1073). `activate` logs the resolved
+    // policy, so a set-but-inert value cannot happen.
+    lunarwing::net::tls_kex::activate()?;
 
     std::panic::set_hook(Box::new(|info| {
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {

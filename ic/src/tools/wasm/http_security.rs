@@ -415,7 +415,7 @@ mod tests {
             .expect("runtime");
         let status = runtime.block_on(async {
             let client = target
-                .pin_client(reqwest::Client::builder().no_proxy())
+                .pin_client(crate::net::tls_kex::observed_client_builder().no_proxy())
                 .build()
                 .expect("client");
             client
@@ -458,7 +458,7 @@ mod tests {
             .expect("runtime");
         let body = runtime.block_on(async {
             let client = target
-                .pin_client(reqwest::Client::builder().proxy(proxy))
+                .pin_client(crate::net::tls_kex::observed_client_builder().proxy(proxy))
                 .build()
                 .expect("client");
             client

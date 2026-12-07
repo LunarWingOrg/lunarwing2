@@ -28,7 +28,7 @@ fn oauth_http_client() -> Result<&'static reqwest::Client, AuthError> {
         std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::net::tls_kex::observed_client_builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -42,6 +42,7 @@ fn oauth_http_client() -> Result<&'static reqwest::Client, AuthError> {
 /// Helps users diagnose configuration issues when legitimate servers
 /// redirect and our no-redirect policy causes a failure.
 fn log_redirect_if_applicable(url: &str, response: &reqwest::Response) {
+    crate::net::tls_kex::log_response_handshake(response);
     if response.status().is_redirection() {
         let location = response
             .headers()
@@ -649,12 +650,10 @@ pub async fn register_client(
         token_endpoint_auth_method: "none".to_string(), // Public client (no secret)
     };
 
-    let response = client
-        .post(registration_endpoint)
-        .json(&request)
-        .send()
-        .await
-        .map_err(|e| AuthError::DiscoveryFailed(format!("DCR request failed: {}", e)))?;
+    let response =
+        crate::net::tls_kex::send_observed(client.post(registration_endpoint).json(&request))
+            .await
+            .map_err(|e| AuthError::DiscoveryFailed(format!("DCR request failed: {}", e)))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -917,10 +916,7 @@ pub async fn exchange_code_for_token(
         params.push(("resource", resource.to_string()));
     }
 
-    let response = client
-        .post(token_url)
-        .form(&params)
-        .send()
+    let response = crate::net::tls_kex::send_observed(client.post(token_url).form(&params))
         .await
         .map_err(|e| AuthError::TokenExchangeFailed(e.to_string()))?;
 
@@ -1106,10 +1102,7 @@ pub async fn refresh_access_token(
         ("resource", resource),
     ];
 
-    let response = client
-        .post(&token_url)
-        .form(&params)
-        .send()
+    let response = crate::net::tls_kex::send_observed(client.post(&token_url).form(&params))
         .await
         .map_err(|e| AuthError::RefreshFailed(e.to_string()))?;
 
