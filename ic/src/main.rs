@@ -59,8 +59,10 @@ fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     lunarwing::bootstrap::load_lunarwing_env();
     // Must be the first rustls provider installation, after the layered env is
-    // loaded and before any TLS client exists. A configured policy that
-    // conflicts with a preinstalled provider is a hard startup error.
+    // loaded and before any TLS client exists. A *configured* policy that
+    // cannot be installed over a preinstalled provider is a deliberate startup
+    // error (fail closed); with no policy configured the same conflict warns
+    // and continues. See the provider-conflict section in net/tls_kex.rs.
     lunarwing::net::tls_kex::activate()?;
 
     #[cfg(any(feature = "postgres", feature = "libsql"))]
