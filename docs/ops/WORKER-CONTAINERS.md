@@ -733,8 +733,13 @@ Three parts, all naive-use guards of the same class:
   matched, and an absent or emptied `providers` object, an unparseable config,
   a non-object `providers` value and a `model` selection naming a provider
   that does not exist are all 409. Discovery walks up from the session
-  directory and includes workspace subdirectories, matching upstream's
-  session-rooted walk (`OPENCODE_SESSION_DIR` when set). A discovered
+  directory only (`OPENCODE_SESSION_DIR` when set), matching upstream's
+  `fs.up` walk; a workspace child or sibling directory is never read, so
+  neither is a document planted there (WI#1088). The discovered documents
+  merge in upstream's order (WI#1088): every direct `opencode.json`/
+  `opencode.jsonc` first, then every `.opencode` directory's documents
+  (`packages/core/src/config.ts`), so a `.opencode` document outranks a
+  nearer direct one; depth only decides inside a class. A discovered
   *document* that exists but cannot be scored is a 409 too (WI#1071): the
   health server runs as the bridge uid while the workspace is owned by the
   task uid, so a 0660 default is one `chmod 600` away from being unopenable to
@@ -757,8 +762,7 @@ Three parts, all naive-use guards of the same class:
   upstream lets carry its own route and endpoint; a non-literal endpoint — URL
   variables such as `${HOST}` are compared unexpanded, and a provider package
   that builds its own URL from other settings has no value here to compare;
-  `opencode.json` documents above the workspace; and a provider whose document
-  the walk cannot see because listing its directory is denied.
+  and `opencode.json` documents above the workspace.
 
   An explicit `"baseURL": null` in an entry *clears* the endpoint rather than
   inheriting the parent's (WI#1072). Upstream's `mergeOverlay` writes the null

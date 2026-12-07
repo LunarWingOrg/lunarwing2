@@ -80,6 +80,50 @@ downgrade is still visible:
   so a downgrade is visible in the log and assertable in tests even where the
   policy tolerated it.
 
+## Process-wide rustls provider conflicts (WI#1090)
+
+`net::tls_kex::activate()` is a one-shot process install, so a provider
+installed by anything else first wins. The WI#1090 assessment found no such
+installer in the shipped daemon:
+
+- The only first-party `CryptoProvider::install_default()` call is inside
+  `activate()`. `install_process_provider()` is the raw helper and has no
+  callers.
+- `main` runs only the panic hook, `dotenvy`, and
+  `bootstrap::load_lunarwing_env()` before `activate()`; none builds a TLS
+  client or touches rustls.
+- No dependency installs a provider at load time. `reqwest` 0.13 reads
+  `CryptoProvider::get_default()` and otherwise builds a client-local aws-lc-rs
+  provider; `bollard` only reads the default; `tokio-xmpp`/`tokio-rustls` build
+  `ClientConfig::builder()` from the default; the only `install_default()` in
+  `hyper-rustls` is its test helper; `rustls-platform-verifier` never installs;
+  and no `ctor`/`linkme` static initialiser is in the dependency graph.
+- rustls's own feature-based fallback cannot install silently here: the
+  workspace enables both `ring` and `aws_lc_rs` on rustls 0.23, so
+  `CryptoProvider::from_crate_features()` is ambiguous and a default-provider
+  use before `activate()` panics instead of installing. libsql's opt-in
+  remote-replica chain uses rustls 0.22, whose process default is a separate
+  install and cannot conflict with 0.23.
+- The `lunarwing-darkirc-key-helper` binary builds no TLS client and does not
+  call `activate()`.
+
+Decision: the hard startup failure is kept **only for an explicitly configured,
+recognised policy** (`LUNARWING_TLS_KEX_POLICY` set to a recognised value)
+whose KEX offer a preinstalled provider cannot satisfy. That is the case where
+the promise "a set value either takes effect or startup refuses to claim it"
+applies; the daemon fails closed with an error that names the variable and the
+recovery. When the variable is unset, empty, or unparseable, the same conflict
+logs a warning that the default policy is not in force and startup continues —
+nothing valid was configured, so there is no set-but-inert value to protect
+(an unparseable value already warns and falls back, per #1073 box 3). A
+provider with the same group names in the same order counts as the policy being
+in force either way.
+
+`provider_conflict()` classifies both cases, and the module's unit tests cover
+a matching offer, a configured conflict, an unconfigured conflict, and offer
+order. The operator-facing recovery is documented in
+`docs/ops/TENANT-CONFIGURATION.md`.
+
 ## `cargo audit` delta (lockfile at the time of writing)
 
 Run: `cargo audit --file ic/Cargo.lock` on 2026-12-06 (CI installs it via
