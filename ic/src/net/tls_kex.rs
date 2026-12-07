@@ -27,6 +27,30 @@
 //! [`TLS_KEX_POLICY_ENV`], installs the provider process-wide, and logs the
 //! resolved policy, so a set-but-inert value is impossible.
 //!
+//! ## Provider conflicts (WI#1090)
+//!
+//! The install is one-shot: a provider installed earlier in the process wins.
+//! The WI#1090 assessment found nothing in the shipped daemon that does that:
+//! the only first-party `install_default` call is in [`activate`], `main` runs
+//! no TLS code before it, and no dependency installs a provider at load time.
+//! With both `ring` and `aws_lc_rs` enabled, rustls also refuses to infer a
+//! default from crate features (it panics instead of installing), so a missed
+//! ordering cannot silently lock in another provider.
+//!
+//! If a different offer *is* already installed, the outcome is deliberate:
+//!
+//! - variable set and the installed offer differs: a **startup error**. The
+//!   operator asked for a policy that cannot take effect, and running with it
+//!   inert is exactly what this control exists to prevent. The error names the
+//!   variable and how to recover, because a daemon that refuses to start must
+//!   explain itself.
+//! - variable unset: the same conflict **warns** and startup continues. Nothing
+//!   was configured, so there is no set-but-inert value, and the log says the
+//!   default is not in force instead of claiming it is.
+//!
+//! A repeat activation with the same KEX offer is harmless and counts as the
+//! policy being in force.
+//!
 //! The process switch moves tokio-xmpp off ring too (inventory row 5); that is
 //! deliberate — row 5 has no per-connection provider override, and ring has no
 //! PQ groups, so leaving it behind would keep a classical lane. `russh` is
@@ -210,8 +234,9 @@ pub fn pq_first_provider(policy: TlsKexPolicy) -> CryptoProvider {
 /// Install [`pq_first_provider`] as the process default, once.
 ///
 /// Installing twice is not an error: rustls returns the provider that was
-/// already installed and the caller keeps working. Callers are expected to
-/// have done any one-time crypto setup before the first TLS client exists.
+/// already installed and the caller keeps working. This is the raw installer;
+/// it does not reconcile a preinstalled provider against `policy`. The daemon
+/// startup path is [`activate`], which owns that decision (WI#1090).
 pub fn install_process_provider(policy: TlsKexPolicy) -> Result<(), Arc<CryptoProvider>> {
     pq_first_provider(policy).install_default()?;
     tracing::info!(
@@ -222,12 +247,46 @@ pub fn install_process_provider(policy: TlsKexPolicy) -> Result<(), Arc<CryptoPr
     Ok(())
 }
 
+/// How a provider already installed process-wide relates to the desired one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderConflict {
+    /// Same KEX groups in the same order: the policy is in force.
+    SameOffer,
+    /// A different offer, and the operator configured a policy.
+    ConfiguredPolicy,
+    /// A different offer, and no policy was configured.
+    DefaultPolicy,
+}
+
+/// Classify an installed provider against the one the policy would install.
+///
+/// Only the KEX offer is compared, because that is the policy's whole surface:
+/// both providers are aws-lc-rs and differ only in `kx_groups`.
+fn provider_conflict(
+    installed: &CryptoProvider,
+    desired: &CryptoProvider,
+    policy_configured: bool,
+) -> ProviderConflict {
+    let same_offer = installed
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .eq(desired.kx_groups.iter().map(|g| g.name()));
+    match (same_offer, policy_configured) {
+        (true, _) => ProviderConflict::SameOffer,
+        (false, true) => ProviderConflict::ConfiguredPolicy,
+        (false, false) => ProviderConflict::DefaultPolicy,
+    }
+}
+
 /// Read the policy from the environment and install it process-wide.
 ///
 /// The daemon-startup entry point; must run before any TLS client is built.
-/// A repeat activation with the same KEX offer is harmless, but a provider
-/// that does not satisfy the configured policy is a startup error: silently
-/// keeping it would leave a set-but-inert value.
+/// A repeat activation with the same KEX offer is harmless, but a *configured*
+/// policy that a preinstalled provider cannot satisfy is a startup error:
+/// silently keeping it would leave a set-but-inert value. With no policy
+/// configured, the same conflict only warns — there is no configured value to
+/// be inert, and the daemon keeps the provider it already has.
 pub fn activate() -> anyhow::Result<()> {
     let configured = std::env::var(TLS_KEX_POLICY_ENV)
         .ok()
@@ -235,17 +294,27 @@ pub fn activate() -> anyhow::Result<()> {
     let policy = TlsKexPolicy::from_env();
     let provider = pq_first_provider(policy);
     register_environment_rig_tls_observer();
-    if let Err(existing) = provider.clone().install_default()
-        && existing
-            .kx_groups
-            .iter()
-            .map(|g| g.name())
-            .ne(provider.kx_groups.iter().map(|g| g.name()))
-    {
-        anyhow::bail!(
-            "{TLS_KEX_POLICY_ENV}={policy} cannot take effect: a different rustls crypto provider \
-             was already installed process-wide"
-        );
+    if let Err(installed) = provider.clone().install_default() {
+        match provider_conflict(&installed, &provider, configured) {
+            ProviderConflict::SameOffer => {}
+            ProviderConflict::ConfiguredPolicy => anyhow::bail!(
+                "{TLS_KEX_POLICY_ENV}={policy} cannot take effect: another rustls crypto \
+                 provider was already installed process-wide, so the requested outbound TLS \
+                 KEX policy would be inert. Refusing to start with a configured policy that \
+                 is not in force; unset {TLS_KEX_POLICY_ENV} to start with the provider that \
+                 is already installed."
+            ),
+            ProviderConflict::DefaultPolicy => {
+                tracing::warn!(
+                    env = TLS_KEX_POLICY_ENV,
+                    policy = %policy,
+                    "outbound HTTPS TLS KEX default policy not in force: another rustls crypto \
+                     provider was already installed process-wide; set {TLS_KEX_POLICY_ENV} to \
+                     make a policy conflict a startup error"
+                );
+                return Ok(());
+            }
+        }
     }
     if !configured {
         tracing::info!(
@@ -494,6 +563,51 @@ mod tests {
         let groups = pq_first_provider(TlsKexPolicy::ClassicalOnly).kx_groups;
         assert!(!groups.is_empty());
         assert!(groups.iter().all(|g| g.name() != HYBRID_GROUP));
+    }
+
+    #[test]
+    fn an_identical_kex_offer_counts_as_the_policy_being_in_force() {
+        let installed = pq_first_provider(TlsKexPolicy::HybridFirst);
+        let desired = pq_first_provider(TlsKexPolicy::HybridFirst);
+        for configured in [false, true] {
+            assert_eq!(
+                provider_conflict(&installed, &desired, configured),
+                ProviderConflict::SameOffer,
+                "an identical offer must never fail startup (configured={configured})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_policy_conflict_is_a_startup_error() {
+        let installed = pq_first_provider(TlsKexPolicy::HybridFirst);
+        let desired = pq_first_provider(TlsKexPolicy::HybridRequired);
+        assert_eq!(
+            provider_conflict(&installed, &desired, true),
+            ProviderConflict::ConfiguredPolicy
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_policy_conflict_only_warns() {
+        let installed = pq_first_provider(TlsKexPolicy::HybridFirst);
+        let desired = pq_first_provider(TlsKexPolicy::ClassicalOnly);
+        assert_eq!(
+            provider_conflict(&installed, &desired, false),
+            ProviderConflict::DefaultPolicy
+        );
+    }
+
+    /// The same groups in a different order are a different offer.
+    #[test]
+    fn kex_offer_order_matters_to_the_conflict_check() {
+        let mut installed = pq_first_provider(TlsKexPolicy::HybridFirst);
+        installed.kx_groups.reverse();
+        let desired = pq_first_provider(TlsKexPolicy::HybridFirst);
+        assert_eq!(
+            provider_conflict(&installed, &desired, false),
+            ProviderConflict::DefaultPolicy
+        );
     }
 
     #[test]
