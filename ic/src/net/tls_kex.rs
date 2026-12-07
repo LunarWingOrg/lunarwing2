@@ -281,6 +281,15 @@ fn provider_conflict(
     }
 }
 
+/// Whether `raw` is an explicitly configured, recognised policy.
+///
+/// Empty and unparseable values are not configured: `from_env` already warns
+/// about an unparseable value and falls back to the default, so such a value
+/// must not make an unrelated provider conflict fatal (#1073 box 3).
+fn policy_is_configured(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| !raw.is_empty() && raw.parse::<TlsKexPolicy>().is_ok())
+}
+
 /// Read the policy from the environment and install it process-wide.
 ///
 /// The daemon-startup entry point; must run before any TLS client is built.
@@ -291,15 +300,8 @@ fn provider_conflict(
 /// no configured value to be inert, and the daemon keeps the provider it
 /// already has.
 pub fn activate() -> anyhow::Result<()> {
-    let raw = std::env::var(TLS_KEX_POLICY_ENV)
-        .ok()
-        .filter(|raw| !raw.is_empty());
-    // Only a recognised value is a configured policy. An unparseable one is
-    // warned about by `from_env` and falls back to the default, so it must not
-    // turn an unrelated provider conflict into a startup failure.
-    let configured = raw
-        .as_deref()
-        .is_some_and(|raw| raw.parse::<TlsKexPolicy>().is_ok());
+    let raw = std::env::var(TLS_KEX_POLICY_ENV).ok();
+    let configured = policy_is_configured(raw.as_deref());
     let policy = TlsKexPolicy::from_env();
     let provider = pq_first_provider(policy);
     register_environment_rig_tls_observer();
@@ -572,6 +574,17 @@ mod tests {
         let groups = pq_first_provider(TlsKexPolicy::ClassicalOnly).kx_groups;
         assert!(!groups.is_empty());
         assert!(groups.iter().all(|g| g.name() != HYBRID_GROUP));
+    }
+
+    #[test]
+    fn only_a_recognised_value_counts_as_a_configured_policy() {
+        assert!(policy_is_configured(Some("hybrid-first")));
+        assert!(policy_is_configured(Some("hybrid-required")));
+        assert!(policy_is_configured(Some("classical-only")));
+        assert!(policy_is_configured(Some(" Hybrid-Preferred ")));
+        assert!(!policy_is_configured(None));
+        assert!(!policy_is_configured(Some("")));
+        assert!(!policy_is_configured(Some("nonsense")));
     }
 
     #[test]
