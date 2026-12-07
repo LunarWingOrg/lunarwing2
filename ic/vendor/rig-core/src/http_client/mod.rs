@@ -71,9 +71,9 @@ fn instance_error<E: std::error::Error + 'static>(error: E) -> Error {
 // cannot survive conversion into this crate's lazy body future. Notify the
 // embedding daemon at the boundary, before any status or body handling drops
 // the negotiated algorithms. The observer owns policy and verdict recording.
-static TLS_INFO_OBSERVER: std::sync::OnceLock<
-    std::sync::Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>,
-> = std::sync::OnceLock::new();
+static TLS_INFO_OBSERVER: std::sync::RwLock<
+    Option<std::sync::Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>>,
+> = std::sync::RwLock::new(None);
 
 /// Set the host's negotiated-TLS observer. No HTTP response, key material,
 /// request data, headers, or peer certificates cross this hook.
@@ -81,11 +81,19 @@ pub fn set_tls_info_observer<F>(observer: F)
 where
     F: Fn(Option<&str>, Option<&str>) + Send + Sync + 'static,
 {
-    let _ = TLS_INFO_OBSERVER.set(std::sync::Arc::new(observer));
+    let observer: std::sync::Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync> =
+        std::sync::Arc::new(observer);
+    *TLS_INFO_OBSERVER
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
 }
 
 fn observe_tls_info(response: &reqwest::Response) {
-    if let Some(observer) = TLS_INFO_OBSERVER.get()
+    let observer = TLS_INFO_OBSERVER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(observer) = observer
         && let Some(info) = response.extensions().get::<reqwest::tls::TlsInfo>()
     {
         observer(info.key_exchange_group(), info.cipher_suite());

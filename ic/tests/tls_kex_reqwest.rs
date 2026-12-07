@@ -398,6 +398,19 @@ async fn explicit_reqwest_policy_cases_pass_with_one_process_provider() {
     assert!(client.is_err(), "client must fail: {client:?}");
 }
 
+struct RigObserverGuard;
+
+impl Drop for RigObserverGuard {
+    fn drop(&mut self) {
+        tls_kex::observe_rig_environment_tls();
+    }
+}
+
+fn observe_rig_hybrid_required() -> RigObserverGuard {
+    let _observer_guard = observe_rig_hybrid_required();
+    RigObserverGuard
+}
+
 fn rig_client(
     policy: TlsKexPolicy,
     address: std::net::SocketAddr,
@@ -434,7 +447,7 @@ fn assert_rig_kex_row(lines: &[&str]) {
 #[tokio::test(flavor = "current_thread")]
 #[tracing_test::traced_test]
 async fn rig_openai_completion_emits_negotiated_tls_kex() {
-    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
+    let _observer_guard = observe_rig_hybrid_required();
     let certs = certificate();
     let body = r#"{
         "id": "kex-proof", "model": "test-model", "system_fingerprint": null,
@@ -478,7 +491,7 @@ async fn rig_openai_completion_emits_negotiated_tls_kex() {
 #[tokio::test(flavor = "current_thread")]
 #[tracing_test::traced_test]
 async fn rig_streaming_and_http_errors_report_their_handshakes() {
-    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
+    let _observer_guard = observe_rig_hybrid_required();
     let certs = certificate();
     let (address, server) = serve_once_with_response(
         HYBRID,
@@ -536,7 +549,7 @@ async fn rig_streaming_and_http_errors_report_their_handshakes() {
 #[tokio::test(flavor = "current_thread")]
 #[tracing_test::traced_test]
 async fn rig_multipart_and_unary_handshakes_use_one_policy_verdict() {
-    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
+    let _observer_guard = observe_rig_hybrid_required();
     let certs = certificate();
     let (address, server) = serve_once_with_response(
         HYBRID,

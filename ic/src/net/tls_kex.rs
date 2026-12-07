@@ -234,9 +234,7 @@ pub fn activate() -> anyhow::Result<()> {
         .is_some_and(|raw| !raw.is_empty());
     let policy = TlsKexPolicy::from_env();
     let provider = pq_first_provider(policy);
-    rig_core::http_client::set_tls_info_observer(|group, cipher_suite| {
-        log_completed_tls_algorithms(TlsKexPolicy::from_env(), group, cipher_suite);
-    });
+    register_environment_rig_tls_observer();
     if let Err(existing) = provider.clone().install_default()
         && existing
             .kx_groups
@@ -429,6 +427,12 @@ pub fn log_response_handshake(response: &reqwest::Response) {
     log_completed_handshake(TlsKexPolicy::from_env(), info);
 }
 
+fn register_environment_rig_tls_observer() {
+    rig_core::http_client::set_tls_info_observer(|group, cipher_suite| {
+        log_completed_tls_algorithms(TlsKexPolicy::from_env(), group, cipher_suite);
+    });
+}
+
 /// Register the rig HTTP-boundary observer under an explicit policy.
 ///
 /// Production uses [`activate`]. Tests and embedders with their own provider
@@ -438,6 +442,11 @@ pub fn observe_rig_tls_with_policy(policy: TlsKexPolicy) {
     rig_core::http_client::set_tls_info_observer(move |group, cipher_suite| {
         log_completed_tls_algorithms(policy, group, cipher_suite);
     });
+}
+
+#[doc(hidden)]
+pub fn observe_rig_environment_tls() {
+    register_environment_rig_tls_observer();
 }
 
 #[cfg(test)]
