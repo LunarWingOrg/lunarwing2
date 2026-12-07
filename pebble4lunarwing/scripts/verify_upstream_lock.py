@@ -58,6 +58,12 @@ import tomllib
 # parsing that accepted project_replace together with PinnedDrop, breaking
 # the drop guarantee). Upstream pins 0.2.17; 0.2.19 has the same (empty)
 # normal dependency set, so only its version/checksum lines change.
+# 2026-12-07 (WI#1087): serde_json 1.0.150 -> 1.0.157 clears
+# RUSTSEC-2026-0649 (RawValue from a Map of untrusted data skips JSON
+# validation) and RUSTSEC-2026-0650 (crafted "$serde_json::private::RawValue"
+# bypasses the 128-level nesting limit and overflows the stack). Both are
+# patched in 1.0.157 and the dependency set is unchanged, so only the
+# version/checksum lines move.
 ALLOWED_PACKAGES = {
     "chacha20",
     "clipboard-win",
@@ -71,6 +77,7 @@ ALLOWED_PACKAGES = {
     "rustix",
     "rustls",
     "rustls-webpki",
+    "serde_json",
     "tokio",
     "url",
     "webpki-roots",

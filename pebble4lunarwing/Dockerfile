@@ -73,12 +73,16 @@ RUN git -C /build/pebble apply --check /tmp/wi477-request-events.patch && \
 # 2026-12-02: pin-project-lite 0.2.17 -> 0.2.19 (0.2.16-0.2.18 yanked on
 # crates.io; 0.2.19 fixes macro parsing that broke the drop guarantee).
 # Only its version/checksum lines change.
+# 2026-12-07 (WI#1087): serde_json 1.0.150 -> 1.0.157 (RUSTSEC-2026-0649
+# RawValue-from-Map validation skip and RUSTSEC-2026-0650 stack overflow via
+# "$serde_json::private::RawValue"; both patched in 1.0.157, same dependency
+# set, so only its version/checksum lines change).
 # The build fails if the checked-out lock or the pinned digest drift from the
 # reviewed inputs, keeping the locked/reproducible-build guarantee.
 COPY pebble4lunarwing/upstream/Cargo.lock /tmp/pebble-upstream-Cargo.lock
 COPY pebble4lunarwing/scripts/verify_upstream_lock.py /tmp/verify-pebble-lock.py
 # Canonical reviewed pin also covers mt-admin, Compose and plain docker builds.
-ARG PEBBLE_LOCK_SHA256=9187a51e8c2f9b90c3eeeb29c9e605f63a035eddd5d1a887c6ac5df855714578
+ARG PEBBLE_LOCK_SHA256=34e34b8e0284bcc0e38e6b6a01597dcc86441d1e00f435f42f101c03070fb1d6
 RUN python3 /tmp/verify-pebble-lock.py pebble/Cargo.lock \
     /tmp/pebble-upstream-Cargo.lock "${PEBBLE_LOCK_SHA256}"
 RUN cp /tmp/pebble-upstream-Cargo.lock pebble/Cargo.lock && \
