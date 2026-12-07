@@ -338,9 +338,16 @@ class FullValidationTests(unittest.TestCase):
         self.assertTrue(any("cavepony-wasm" in error for error in errors))
 
     def test_dropping_required_target_from_postgres_lane_is_rejected(self):
+        # WI#1083: the PostgreSQL TLS KEX wire proof must stay in the lane,
+        # together with the bootstrap that gives it a PG 18 server instead of
+        # letting it self-skip.
         job = "rust-test-postgres-integration"
         original = self.merged[job]["script"]
-        for target in ("postgres_cron_retention", "job_estimate_postgres"):
+        for target in (
+            "postgres_cron_retention",
+            "job_estimate_postgres",
+            "db_tls_kex_policy",
+        ):
             with self.subTest(target=target):
                 self.merged[job]["script"] = [
                     command.replace(f" --test {target}", "") for command in original
@@ -348,6 +355,14 @@ class FullValidationTests(unittest.TestCase):
                 errors = []
                 config.validate_test_shapes(self.merged, errors)
                 self.assertTrue(any(job in error for error in errors), errors)
+        self.merged[job]["script"] = [
+            command
+            for command in original
+            if "install-pg-tls-kex-test-server.sh" not in command
+        ]
+        errors = []
+        config.validate_test_shapes(self.merged, errors)
+        self.assertTrue(any(job in error for error in errors), errors)
 
     def test_dropping_a_required_target_from_the_kex_lane_is_rejected(self):
         # WI#1074: every wire proof must stay in the list, together with the
@@ -1364,6 +1379,8 @@ class BunImageTieTests(unittest.TestCase):
         self.variables = {
             "CI_LINT_IMAGE": f"docker.io/library/python:3.12@sha256:{self.OTHER_DIGEST}",
             "CI_RUST_IMAGE": f"docker.io/library/rust:1.96.1@sha256:{self.OTHER_DIGEST}",
+            # WI#1083: validate_ci_tool_image_pins now requires this pin too.
+            "CI_PG_TLS_KEX_IMAGE": f"docker.io/library/rust:1.96.1-trixie@sha256:{self.OTHER_DIGEST}",
             "CI_GITLEAKS_IMAGE": f"docker.io/zricethezav/gitleaks:v8.30.1@sha256:{self.OTHER_DIGEST}",
             "CI_BUN_IMAGE": pin,
             "CI_NODE_IMAGE": f"docker.io/library/node:22-bookworm-slim@sha256:{self.OTHER_DIGEST}",
@@ -1496,6 +1513,88 @@ class BunImageTieTests(unittest.TestCase):
         self.assertIn("differs from the CI/reviewed pgvector image", errors[0])
 
 
+class TrustSensitiveImagePinTests(unittest.TestCase):
+    """WI#1083: every trust-sensitive image pin must stay a pin.
+
+    `validate_ci_tool_image_pins` is the only thing that rejects a missing or
+    tag-only image pin, and no cross-check covers most of them: dropping
+    CI_LINT_IMAGE, CI_RUST_IMAGE, CI_GITLEAKS_IMAGE, CI_BUN_IMAGE or
+    CI_PG_TLS_KEX_IMAGE from `trust_sensitive` left this module fully green.
+    These tests walk the whole set, so no entry can be dropped without
+    failing the suite — the "gate that silently does not run" failure #1083
+    exists to close, one layer up.
+
+    The validator is called directly with an empty `merged`, so the assertions
+    do not depend on any class's Dockerfile fixture; the unrelated errors that
+    empty config produces can only add noise, never satisfy an assertion,
+    because the trust-sensitive loop runs before every cross-check.
+    """
+
+    TRUST_SENSITIVE = (
+        "CI_LINT_IMAGE",
+        "CI_RUST_IMAGE",
+        "CI_GITLEAKS_IMAGE",
+        "CI_BUN_IMAGE",
+        "CI_NODE_IMAGE",
+        "CI_PG_TLS_KEX_IMAGE",
+    )
+
+    BASE = {
+        "CI_LINT_IMAGE": "docker.io/library/python:3.12@sha256:" + "0" * 64,
+        "CI_RUST_IMAGE": "docker.io/library/rust:1.96.1@sha256:" + "0" * 64,
+        "CI_GITLEAKS_IMAGE": "docker.io/zricethezav/gitleaks:v8.30.1@sha256:" + "0" * 64,
+        "CI_BUN_IMAGE": "docker.io/oven/bun:debian@sha256:" + "0" * 64,
+        "CI_NODE_IMAGE": "docker.io/library/node:22-bookworm-slim@sha256:" + "0" * 64,
+        "CI_PG_TLS_KEX_IMAGE": "docker.io/library/rust:1.96.1-trixie@sha256:" + "0" * 64,
+    }
+
+    def errors(self, variables):
+        errors = []
+        config.validate_ci_tool_image_pins({}, variables, errors)
+        return errors
+
+    def test_base_pins_produce_no_pin_errors(self):
+        # Guards the fixture: a typo in BASE would make the subTests below
+        # pass for the wrong reason. Only the trust-sensitive loop's own
+        # errors count — the empty merged config also produces cross-check
+        # errors that merely name CI_BUN_IMAGE / CI_NODE_IMAGE.
+        errors = self.errors(dict(self.BASE))
+        pin_errors = [
+            error
+            for error in errors
+            if "must declare" in error or "is not digest-pinned" in error
+        ]
+        self.assertEqual(pin_errors, [], errors)
+
+    def test_each_trust_sensitive_pin_must_be_declared(self):
+        for name in self.TRUST_SENSITIVE:
+            with self.subTest(name=name):
+                variables = {k: v for k, v in self.BASE.items() if k != name}
+                errors = self.errors(variables)
+                self.assertTrue(
+                    any(name in error and "must declare" in error for error in errors),
+                    errors,
+                )
+
+    def test_each_trust_sensitive_pin_must_be_digest_pinned(self):
+        for name in self.TRUST_SENSITIVE:
+            with self.subTest(name=name):
+                variables = dict(self.BASE)
+                variables[name] = self.BASE[name].split("@sha256:")[0]
+                errors = self.errors(variables)
+                self.assertTrue(
+                    any(name in error and "digest-pinned" in error for error in errors),
+                    errors,
+                )
+
+    def test_main_runs_the_image_pin_validator(self):
+        # Same class as the GV-2 pin for the TS lanes: deleting the main()
+        # call must not pass the suite.
+        with mock.patch.object(config, "validate_ci_tool_image_pins") as pin_check:
+            self.assertEqual(config.main(), 0)
+        pin_check.assert_called_once()
+
+
 class NodeImageTieTests(unittest.TestCase):
     """WI#324 (MR !1590 review GB-2) ties CI_NODE_IMAGE to the kimi worker
     Dockerfile's node FROM digest(s), failing closed like the bun tie."""
@@ -1533,6 +1632,8 @@ class NodeImageTieTests(unittest.TestCase):
         self.variables = {
             "CI_LINT_IMAGE": f"docker.io/library/python:3.12@sha256:{self.OTHER_DIGEST}",
             "CI_RUST_IMAGE": f"docker.io/library/rust:1.96.1@sha256:{self.OTHER_DIGEST}",
+            # WI#1083: validate_ci_tool_image_pins now requires this pin too.
+            "CI_PG_TLS_KEX_IMAGE": f"docker.io/library/rust:1.96.1-trixie@sha256:{self.OTHER_DIGEST}",
             "CI_GITLEAKS_IMAGE": f"docker.io/zricethezav/gitleaks:v8.30.1@sha256:{self.OTHER_DIGEST}",
             "CI_BUN_IMAGE": f"docker.io/oven/bun:debian@sha256:{self.BUN_DIGEST}",
             "CI_NODE_IMAGE": f"docker.io/library/node:22-bookworm-slim@sha256:{self.NODE_DIGEST}",
@@ -1686,6 +1787,8 @@ class DebianSnapshotTieTests(unittest.TestCase):
         self.variables = {
             "CI_LINT_IMAGE": f"docker.io/library/python:3.12@sha256:{self.OTHER_DIGEST}",
             "CI_RUST_IMAGE": f"docker.io/library/rust:1.96.1@sha256:{self.OTHER_DIGEST}",
+            # WI#1083: validate_ci_tool_image_pins now requires this pin too.
+            "CI_PG_TLS_KEX_IMAGE": f"docker.io/library/rust:1.96.1-trixie@sha256:{self.OTHER_DIGEST}",
             "CI_GITLEAKS_IMAGE": f"docker.io/zricethezav/gitleaks:v8.30.1@sha256:{self.OTHER_DIGEST}",
             "CI_BUN_IMAGE": f"docker.io/oven/bun:debian@sha256:{self.BUN_DIGEST}",
             "CI_NODE_IMAGE": f"docker.io/library/node:22-bookworm-slim@sha256:{self.NODE_DIGEST}",

@@ -19,6 +19,7 @@ There is no single version. The surfaces differ, and only one is enforced:
 | Daemon / setup prerequisite | any server, plus `vector` available | PostgreSQL **15 or later** | `ic/src/db/mod.rs:252`, `ic/src/setup/wizard.rs:944` |
 | Multi-tenant production default | `docker.io/pgvector/pgvector:pg16@sha256:484e8380…` | **16.16**, pgvector **0.8.7** | `ic/scripts/lunarwing-mt-admin.sh:163-164`; floor gate `ic/scripts/mt-admin-lib/11-postgres.sh:424-437` |
 | CI PostgreSQL integration lane | same pinned digest as production | **16.16** | `.gitlab/ci/rust.yml:177`; `.gitlab/scripts/validate_config.py:28-31,3098-3120` |
+| CI PostgreSQL TLS KEX proof (`ic/tests/db_tls_kex_policy.rs`) | pgdg `trixie-pgdg` `postgresql-18`, installed per job by `.gitlab/scripts/install-pg-tls-kex-test-server.sh` | **18.x** (job-local, loopback only; not a service) | the same script; the harness fails (not skips) below 18 |
 | Dev compose (`ic/docker-compose.yml:4`) | `pgvector/pgvector:pg16` | floating tag — whatever the registry currently serves | nothing |
 | XMPP test env (`ic/scripts/lunarwing-xmpp-test-env.sh:744`) | `pgvector/pgvector:pg16` | floating tag | nothing |
 | Multica local test server (`ic/scripts/multica-local-test-server.sh:53`) | `pgvector/pgvector:pg17` | 17.x | nothing; separate multica schema, not LunarWing |
@@ -46,6 +47,12 @@ The CI lane and mt-admin are pinned to the *same* digest, and
 other. The digest resolves to PostgreSQL 16.16 (Debian 16.16-1.pgdg12+1) and
 pgvector 0.8.7; the pull-and-report evidence is in
 [the audit](POSTGRESQL-2026-11-12-CVE-AUDIT.md#scope-and-image-verification).
+
+The TLS KEX row is deliberately a second, local server rather than a change to
+the reviewed tenant image: `ic/tests/db_tls_kex_policy.rs` steers the TLS 1.3
+group list through `ssl_ecdh_curve`, which PostgreSQL reads as a group list
+only from 18, and the hybrid group it asserts on needs OpenSSL >= 3.5. The
+job's `DATABASE_URL` still targets the reviewed 16.16 service.
 
 ## Live inventory on this host, 2026-11-17 snapshot
 
