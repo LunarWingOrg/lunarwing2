@@ -621,7 +621,7 @@ helper, which emits the negotiated group, cipher suite, policy and verdict
 observed reqwest client; the vendored rig response boundary forwards TLS-info
 to the observer installed by `tls_kex::activate()`, before rig builds its lazy
 response body. Unary, streaming, multipart, and error responses are observed.
-The `rig_openai_completion_emits_negotiated_tls_KEX` test drives a real hybrid
+The `rig_openai_completion_emits_negotiated_tls_kex` test drives a real hybrid
 LLM completion in `ic/tests/tls_kex_reqwest.rs`. A client that bypasses all of
 these observation paths gets the process-provider policy but emits no row.
 
