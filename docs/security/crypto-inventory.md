@@ -46,7 +46,7 @@ fallback)`; PostgreSQL: `PostgreSQL TLS negotiated classical key exchange`).
 |---|---|---|---|---|---|---|---|
 | 1 | SSH client, daemon→host | `ic/src/bridge/ssh_client.rs` (`client_config`, `ClientHandler::kex_done`) | `mlkem768x25519-sha256` offered first; `curve25519-sha256` fallback | `ic/src/bridge/ssh_kex.rs` pins the order per `SshKexPolicy`; `ic/tests/ssh_kex_policy.rs` proves hybrid against a live `sshd -o KexAlgorithms=mlkem768x25519-sha256` and proves fail-closed under `hybrid-required`. `kex_done` logs `kex`, `host_key_alg`, `cipher` and classifies the verdict. | `LUNARWING_SSH_KEX_POLICY` | bridge/ssh | Hybrid-capable, policy-locked (#1052) |
 | 2 | SSH client, worker→host, rekeys, `ssh_git` preflight | `ic/src/bridge/ssh_client.rs`, `ic/src/bridge/ssh_git.rs` | same order; every KEX (initial and rekey) is re-classified | `session_survives_a_rekey_and_reports_hybrid_each_time`, `ssh_git_command_pins_the_configured_policy`, `ssh_git_preflight_inherits_the_hybrid_requirement` | same env var | bridge/ssh | Hybrid-capable |
-| 3 | HTTPS outbound (management plane, OCI registry, tenant HTTP) | `reqwest` 0.13.5 → rustls 0.23.48 aws-lc-rs | `X25519MLKEM768` first, then the classical groups, per the configured policy | `ic/src/main.rs` calls `ic/src/net/tls_kex.rs::activate()` before any TLS client exists; it reads `LUNARWING_TLS_KEX_POLICY`, installs `pq_first_provider()` as the process default (aws-lc-rs) and logs the policy in force. `ic/tests/tls_kex_policy.rs` (provider level) and `ic/tests/tls_kex_reqwest.rs` (real reqwest client, one case per policy) prove the wire behaviour against pinned live servers. All three TLS suites run in `rust-test-kex-policy` (WI#1074). Daemon clients are built with `observed_client_builder()`/`observed_client()` and send through `send_observed()`, which logs the row; the negotiated group/cipher come from the `patches/reqwest` `TlsInfo` fields. Rig LLM traffic uses an observed client and the vendored rig `set_tls_info_observer` boundary forwards group/cipher to `activate()`'s observer before response bodies become lazy; `tls_kex_reqwest.rs` proves a real hybrid rig completion. | `LUNARWING_TLS_KEX_POLICY` | llm/http | Hybrid-capable, policy-locked (#1073) |
+| 3 | HTTPS outbound (management plane, OCI registry, tenant HTTP) | `reqwest` 0.13.5 → rustls 0.23.48 aws-lc-rs | `X25519MLKEM768` first, then the classical groups, per the configured policy | `ic/src/main.rs` calls `ic/src/net/tls_kex.rs::activate()` before any TLS client exists; it reads `LUNARWING_TLS_KEX_POLICY`, installs `pq_first_provider()` as the process default (aws-lc-rs) and logs the policy in force. `ic/tests/tls_kex_policy.rs` (provider level) and `ic/tests/tls_kex_reqwest.rs` (real reqwest client, one case per policy) prove the wire behaviour against pinned live servers. All three TLS suites run in `rust-test-kex-policy` (WI#1074). Daemon clients are built with `observed_client_builder()`/`observed_client()` and send through `send_observed()`, which logs the row; the negotiated group/cipher come from the `patches/reqwest` `TlsInfo` fields. Rig LLM traffic uses an observed client and the vendored rig `set_tls_info_observer` boundary forwards group/cipher to `activate()`'s observer before response bodies become lazy; `tls_kex_reqwest.rs` proves a real hybrid rig completion. A provider installed before `activate()` is reconciled: a conflict fails startup when the variable is set and warns (never claiming the policy is in force) when it is unset — see *Process-wide rustls provider conflicts (WI#1090)*. | `LUNARWING_TLS_KEX_POLICY` | llm/http | Hybrid-capable, policy-locked (#1073) |
 | 4 | PostgreSQL TLS | `ic/src/db/tls.rs::client_config_with_extra_roots` → `ic/src/db/tls_kex.rs::DbTlsKexPolicy::provider` | `aws-lc-rs` provider, `X25519MLKEM768` first by default — no longer ring | `DbTlsKexPolicy` replaces the old ring pin (`ic/src/db/tls.rs:69` builds the connector from `policy.provider()`); `ObservedConnectFuture` records the negotiated group per handshake via `negotiated_key_exchange_group()`, so the row is evidence, not capability. `ic/tests/db_tls_kex_policy.rs` and `db_tls_kex_handshake.rs` prove the wire behaviour and are in the postgres integration job's `--test` list. | `LUNARWING_DB_TLS_KEX_POLICY` | db | Hybrid-capable, policy-locked (#1053) |
 | 5 | XMPP client TLS | `ic/src/channels/xmpp/` via `tokio-xmpp` + rustls | process default provider → aws-lc-rs, hybrid offer per policy | `tokio-xmpp` uses `ClientConfig::builder()`, i.e. the process default from row 3's `activate()`. No per-connection provider override; no KEX row is logged here yet. | none (inherits process default, and with it `LUNARWING_TLS_KEX_POLICY`) | channels/xmpp | Hybrid-capable via the shared process provider |
 | 6 | NetBird tunnel | `ic/src/tunnel/netbird.rs` | Curve25519 ECDH + ChaCha20-Poly1305 in WireGuard, via the host `netbird` binary (0.74.2 on this host; not Cargo-pinned) | `NetBirdTunnel::start` logs `curve`, `cipher`, `quantum_resistance`, `rosenpass`, and `wireguard_psk=present\|absent` from `netbird status --json` (`quantumResistance` was `false` on this host). No key bytes. Gateway path only: `netbird expose` rides an enrolled peer, so this row has no policy control of its own. | none here (`SANDBOX_TUNNEL_NETBIRD_ROSENPASS` covers the sidecar, row 7) | tunnel | **Classical holdout** |
@@ -79,6 +79,48 @@ downgrade is still visible:
   handshake's group at `info` and appends it to the in-process observation sink,
   so a downgrade is visible in the log and assertable in tests even where the
   policy tolerated it.
+
+## Process-wide rustls provider conflicts (WI#1090)
+
+`net::tls_kex::activate()` is a one-shot process install, so a provider
+installed by anything else first wins. The WI#1090 assessment found no such
+installer in the shipped daemon:
+
+- The only first-party `CryptoProvider::install_default()` call is inside
+  `activate()`. `install_process_provider()` is the raw helper and has no
+  callers.
+- `main` runs only the panic hook, `dotenvy`, and
+  `bootstrap::load_lunarwing_env()` before `activate()`; none builds a TLS
+  client or touches rustls.
+- No dependency installs a provider at load time. `reqwest` 0.13 reads
+  `CryptoProvider::get_default()` and otherwise builds a client-local aws-lc-rs
+  provider; `bollard` only reads the default; `tokio-xmpp`/`tokio-rustls` build
+  `ClientConfig::builder()` from the default; the only `install_default()` in
+  `hyper-rustls` is its test helper; `rustls-platform-verifier` never installs;
+  and no `ctor`/`linkme` static initialiser is in the dependency graph.
+- rustls's own feature-based fallback cannot install silently here: the
+  workspace enables both `ring` and `aws_lc_rs` on rustls 0.23, so
+  `CryptoProvider::from_crate_features()` is ambiguous and a default-provider
+  use before `activate()` panics instead of installing. libsql's opt-in
+  remote-replica chain uses rustls 0.22, whose process default is a separate
+  install and cannot conflict with 0.23.
+- The `lunarwing-darkirc-key-helper` binary builds no TLS client and does not
+  call `activate()`.
+
+Decision: the hard startup failure is kept **only for an explicitly configured
+policy** (`LUNARWING_TLS_KEX_POLICY` set and non-empty) whose KEX offer a
+preinstalled provider cannot satisfy. That is the case where the promise "a set
+value either takes effect or startup refuses to claim it" applies; the daemon
+fails closed with an error that names the variable and the recovery. When the
+variable is unset, the same conflict logs a warning that the default policy is
+not in force and startup continues — nothing was configured, so there is no
+set-but-inert value to protect. A provider with the same group names in the
+same order counts as the policy being in force either way.
+
+`provider_conflict()` classifies both cases, and the module's unit tests cover
+a matching offer, a configured conflict, an unconfigured conflict, and offer
+order. The operator-facing recovery is documented in
+`docs/ops/TENANT-CONFIGURATION.md`.
 
 ## `cargo audit` delta (lockfile at the time of writing)
 
