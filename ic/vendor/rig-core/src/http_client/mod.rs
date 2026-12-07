@@ -66,6 +66,27 @@ fn instance_error<E: std::error::Error + 'static>(error: E) -> Error {
     Error::Instance(error.into())
 }
 
+// LUNARWING_WI1073_TLS_KEX_GATEWAY_PATCH: the reqwest response's extensions
+// cannot survive conversion into this crate's lazy body future. Notify the
+// embedding daemon at the boundary, before any status or body handling drops
+// the negotiated algorithms. The observer owns policy and verdict recording.
+static TLS_INFO_OBSERVER: std::sync::OnceLock<fn(&reqwest::tls::TlsInfo)> =
+    std::sync::OnceLock::new();
+
+/// Set the host's negotiated-TLS observer. No HTTP response, key material, or
+/// request data crosses this hook; it receives only the patched TlsInfo.
+pub fn set_tls_info_observer(observer: fn(&reqwest::tls::TlsInfo)) {
+    let _ = TLS_INFO_OBSERVER.set(observer);
+}
+
+fn observe_tls_info(response: &reqwest::Response) {
+    if let Some(observer) = TLS_INFO_OBSERVER.get()
+        && let Some(info) = response.extensions().get::<reqwest::tls::TlsInfo>()
+    {
+        observer(info);
+    }
+}
+
 async fn non_success_status_error(response: reqwest::Response) -> Error {
     let status = response.status();
     let message = response
@@ -169,6 +190,7 @@ impl HttpClientExt for reqwest::Client {
 
         async move {
             let response = req.send().await.map_err(instance_error)?;
+            observe_tls_info(&response);
             if !response.status().is_success() {
                 return Err(non_success_status_error(response).await);
             }
@@ -211,6 +233,7 @@ impl HttpClientExt for reqwest::Client {
 
         async move {
             let response = req.send().await.map_err(instance_error)?;
+            observe_tls_info(&response);
             if !response.status().is_success() {
                 return Err(non_success_status_error(response).await);
             }
@@ -254,6 +277,7 @@ impl HttpClientExt for reqwest::Client {
                 .build()
                 .map_err(|error| Error::Instance(error.into()))?;
             let response: reqwest::Response = client.execute(req).await.map_err(instance_error)?;
+            observe_tls_info(&response);
             if !response.status().is_success() {
                 return Err(non_success_status_error(response).await);
             }
@@ -303,6 +327,7 @@ impl HttpClientExt for reqwest_middleware::ClientWithMiddleware {
 
         async move {
             let response = req.send().await.map_err(instance_error)?;
+            observe_tls_info(&response);
             if !response.status().is_success() {
                 return Err(non_success_status_error(response).await);
             }
@@ -345,6 +370,7 @@ impl HttpClientExt for reqwest_middleware::ClientWithMiddleware {
 
         async move {
             let response = req.send().await.map_err(instance_error)?;
+            observe_tls_info(&response);
             if !response.status().is_success() {
                 return Err(non_success_status_error(response).await);
             }
@@ -388,6 +414,7 @@ impl HttpClientExt for reqwest_middleware::ClientWithMiddleware {
                 .build()
                 .map_err(|error| Error::Instance(error.into()))?;
             let response: reqwest::Response = client.execute(req).await.map_err(instance_error)?;
+            observe_tls_info(&response);
             if !response.status().is_success() {
                 return Err(non_success_status_error(response).await);
             }
