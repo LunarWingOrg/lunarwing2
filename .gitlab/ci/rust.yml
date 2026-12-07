@@ -305,6 +305,13 @@ rust-test-postgres-integration:
     - job: rust-check-postgres
       artifacts: false
   timeout: 2h
+  # WI#1083: the TLS KEX policy suite spawns a local PostgreSQL 18 server and
+  # steers its TLS 1.3 group list through `ssl_ecdh_curve` (a group list only
+  # from PG 18), built against OpenSSL >= 3.5. The trixie-based image supplies
+  # the OpenSSL; install-pg-tls-kex-test-server.sh installs the server. The
+  # pgvector pg16 service below stays this job's DATABASE_URL target.
+  image:
+    name: "$CI_PG_TLS_KEX_IMAGE"
   services:
     - name: "docker.io/pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f"
       alias: postgres
@@ -318,9 +325,19 @@ rust-test-postgres-integration:
     LUNARWING_CLOUD_AUTH_URL: "http://127.0.0.1"
     LUNARWING_CLOUD_BASE_URL: "http://127.0.0.1"
     CARGO_PROFILE_TEST_DEBUG: "0"
+    LUNARWING_TEST_PG_BIN: "/usr/lib/postgresql/18/bin"
   script:
+    # WI#1083: without the local server the policy suite cannot produce its
+    # wire proof; the harness now fails rather than skips when it is absent.
+    - bash .gitlab/scripts/install-pg-tls-kex-test-server.sh
     # WI#370: postgres_cron_retention pins the job_events FK semantics the
     # cron retention sweep depends on (the generic external_worker_integration
     # target is auto-discovered only by the libSQL lane).
     # WI#318: exercise the saved local-job estimate and its gateway projection.
-    - bash .gitlab/scripts/cargo-ci.sh test -j1 --locked --no-default-features --features postgres,integration --test workspace_integration --test postgres_settings_migrations --test postgres_cron_retention --test job_estimate_postgres --test db_tls_kex_policy --test db_tls_kex_handshake -- --test-threads=1
+    # `initdb` refuses root, so the suite runs as the unprivileged account the
+    # installer created, with cargo and sccache in that same account.
+    - >-
+      setpriv --reuid pgtls --regid pgtls --clear-groups
+      env HOME=/home/pgtls
+      bash .gitlab/scripts/cargo-ci.sh test -j1 --locked --no-default-features --features postgres,integration --test workspace_integration --test postgres_settings_migrations --test postgres_cron_retention --test job_estimate_postgres --test db_tls_kex_policy --test db_tls_kex_handshake -- --test-threads=1
+

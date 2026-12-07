@@ -881,6 +881,12 @@ def validate_test_shapes(merged: dict, errors: list[str]) -> None:
             # libSQL lane where the generic target is auto-discovered.
             "--test postgres_cron_retention",
             "--test job_estimate_postgres",
+            # WI#1083: the PostgreSQL TLS KEX wire proof self-skipped through
+            # the whole job. The bootstrap installs the PG 18 server (and the
+            # unprivileged account `initdb` requires); the harness now fails
+            # instead of skipping, so both must stay in the job.
+            "install-pg-tls-kex-test-server.sh",
+            "--test db_tls_kex_policy",
         ),
     }
     for job_name, fragments in expected.items():
@@ -1683,11 +1689,12 @@ GLOBAL_VARIABLE_ALLOWLIST = frozenset({
     "CARGO_HOME", "CARGO_INCREMENTAL", "CARGO_NET_GIT_FETCH_WITH_CLI",
     "CARGO_PROFILE_TEST_DEBUG", "CARGO_TERM_COLOR", "CI_BUN_IMAGE",
     "CI_DEBIAN_SNAPSHOT", "CI_GITLEAKS_IMAGE", "CI_LINT_IMAGE",
-    "CI_LINT_RUNNER_TAG", "CI_NODE_IMAGE", "CI_RUST_IMAGE",
-    "CI_RUST_RUNNER_TAG", "GET_SOURCES_ATTEMPTS", "GIT_DEPTH", "GIT_STRATEGY",
-    "GIT_SUBMODULE_STRATEGY", "PIP_CACHE_DIR", "PIP_DISABLE_PIP_VERSION_CHECK",
-    "PIP_ROOT_USER_ACTION", "PYTHONDONTWRITEBYTECODE", "RUSTC_WRAPPER",
-    "SCCACHE_CACHE_SIZE", "SCCACHE_DIR",
+    "CI_LINT_RUNNER_TAG", "CI_NODE_IMAGE", "CI_PG_TLS_KEX_IMAGE",
+    "CI_RUST_IMAGE", "CI_RUST_RUNNER_TAG", "GET_SOURCES_ATTEMPTS",
+    "GIT_DEPTH", "GIT_STRATEGY", "GIT_SUBMODULE_STRATEGY", "PIP_CACHE_DIR",
+    "PIP_DISABLE_PIP_VERSION_CHECK", "PIP_ROOT_USER_ACTION",
+    "PYTHONDONTWRITEBYTECODE", "RUSTC_WRAPPER", "SCCACHE_CACHE_SIZE",
+    "SCCACHE_DIR",
 })
 
 # MR !1658 review IA-9: the worker TS lanes (and every lint/rust job)

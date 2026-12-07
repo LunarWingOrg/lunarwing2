@@ -338,9 +338,16 @@ class FullValidationTests(unittest.TestCase):
         self.assertTrue(any("cavepony-wasm" in error for error in errors))
 
     def test_dropping_required_target_from_postgres_lane_is_rejected(self):
+        # WI#1083: the PostgreSQL TLS KEX wire proof must stay in the lane,
+        # together with the bootstrap that gives it a PG 18 server instead of
+        # letting it self-skip.
         job = "rust-test-postgres-integration"
         original = self.merged[job]["script"]
-        for target in ("postgres_cron_retention", "job_estimate_postgres"):
+        for target in (
+            "postgres_cron_retention",
+            "job_estimate_postgres",
+            "db_tls_kex_policy",
+        ):
             with self.subTest(target=target):
                 self.merged[job]["script"] = [
                     command.replace(f" --test {target}", "") for command in original
@@ -348,6 +355,14 @@ class FullValidationTests(unittest.TestCase):
                 errors = []
                 config.validate_test_shapes(self.merged, errors)
                 self.assertTrue(any(job in error for error in errors), errors)
+        self.merged[job]["script"] = [
+            command
+            for command in original
+            if "install-pg-tls-kex-test-server.sh" not in command
+        ]
+        errors = []
+        config.validate_test_shapes(self.merged, errors)
+        self.assertTrue(any(job in error for error in errors), errors)
 
     def test_dropping_a_required_target_from_the_kex_lane_is_rejected(self):
         # WI#1074: every wire proof must stay in the list, together with the

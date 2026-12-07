@@ -62,6 +62,12 @@ if ! id -u "$RUN_USER" >/dev/null 2>&1; then
     useradd --create-home --user-group --shell /bin/bash "$RUN_USER"
 fi
 
+# cargo-ci.sh asks git for the repository root, and git refuses a checkout
+# owned by another uid. The suite runs as $RUN_USER, so trust this tree there.
+setpriv --reuid "$RUN_USER" --regid "$RUN_USER" --clear-groups \
+    env HOME="/home/$RUN_USER" \
+    git config --global --add safe.directory "$CI_PROJECT_DIR"
+
 # The suite runs through cargo as $RUN_USER, so hand it the project-local
 # trees the root bootstrap and cache restore created.
 mkdir -p "${CI_PROJECT_DIR:?CI_PROJECT_DIR is required}/ic/target" "$CI_PROJECT_DIR/.ci-cache"
