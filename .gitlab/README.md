@@ -1081,7 +1081,7 @@ Example Docker executor settings for the 16 GB host profile belong in runner-hos
 Do not mount `/var/run/docker.sock`, host service directories, tenant homes,
 `/etc/lunarwing`, SSH state, or secret files. Keep build runners unable to route
 to production or tenant networks. If runner image allowlists are enabled, allow
-only the three digest-pinned images listed above.
+only the digest-pinned images listed above.
 
 Runner egress must reach:
 

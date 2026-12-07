@@ -3949,6 +3949,8 @@ def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors:
         "CI_GITLEAKS_IMAGE",
         "CI_BUN_IMAGE",
         "CI_NODE_IMAGE",
+        # WI#1083: the PostgreSQL TLS KEX lane's OpenSSL >= 3.5 image.
+        "CI_PG_TLS_KEX_IMAGE",
     )
     for name in trust_sensitive:
         value = variables.get(name, "")
