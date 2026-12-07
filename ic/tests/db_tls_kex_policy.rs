@@ -399,3 +399,38 @@ async fn hybrid_required_succeeds_against_hybrid_server() {
     assert_eq!(observed[0].group.as_deref(), Some(HYBRID_GROUP));
     assert!(!server.cert.as_os_str().is_empty());
 }
+
+#[cfg(test)]
+mod tools {
+    use super::{MIN_OPENSSL, MIN_POSTGRES_MAJOR, version_floor};
+
+    #[test]
+    fn version_floor_reads_postgres_and_openssl_banners() {
+        assert_eq!(
+            version_floor("postgres (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"),
+            Some((18, 7))
+        );
+        assert_eq!(
+            version_floor("OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026)"),
+            Some((3, 5))
+        );
+        assert_eq!(version_floor("initdb (PostgreSQL) 18"), Some((18, 0)));
+        assert_eq!(version_floor("no version here"), None);
+    }
+
+    #[test]
+    fn version_floor_rejects_the_old_toolchain() {
+        for banner in ["postgres (PostgreSQL) 17.12", "postgres (PostgreSQL) 16.16"] {
+            let version = version_floor(banner).expect("parses");
+            assert!(
+                version.0 < MIN_POSTGRES_MAJOR,
+                "{banner} must be below the floor"
+            );
+        }
+        let openssl = version_floor("OpenSSL 3.0.22 4 Nov 2025").expect("parses");
+        assert!(
+            openssl < MIN_OPENSSL,
+            "bookworm OpenSSL must be below the floor"
+        );
+    }
+}
