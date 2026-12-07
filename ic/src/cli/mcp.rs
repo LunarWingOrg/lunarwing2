@@ -1864,7 +1864,7 @@ async fn apply_live_lifecycle(
         .pop_if_empty()
         .extend(["api", "extensions", name, action_endpoint]);
     let response = match crate::net::tls_kex::send_observed(
-        reqwest::Client::new()
+        crate::net::tls_kex::observed_client()
             .post(endpoint.clone())
             .bearer_auth(token.trim())
             .timeout(std::time::Duration::from_secs(10)),
