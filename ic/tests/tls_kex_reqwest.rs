@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use rig_core::client::CompletionClient;
 use rig_core::completion::{AssistantContent, CompletionModel};
+use rig_core::http_client::{HttpClientExt, MultipartForm, Request};
+use rig_core::streaming::StreamingCompletionModel;
 
 use lunarwing::net::tls_kex::{self, TlsKexPolicy};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -428,7 +430,7 @@ fn assert_rig_kex_row(lines: &[&str]) {
 
 #[tokio::test(flavor = "current_thread")]
 #[tracing_test::traced_test]
-async fn rig_openai_completion_emits_negotiated_tls_KEX() {
+async fn rig_openai_completion_emits_negotiated_tls_kex() {
     tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
     let certs = certificate();
     let body = r#"{
@@ -463,6 +465,103 @@ async fn rig_openai_completion_emits_negotiated_tls_KEX() {
         response.choice.first(),
         &AssistantContent::text("rig TLS observed")
     );
+    logs_assert(|lines: &[&str]| {
+        assert_rig_kex_row(lines);
+        Ok(())
+    });
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[tracing_test::traced_test]
+async fn rig_openai_streaming_and_http_errors_report_their_handshakes() {
+    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
+    let certs = certificate();
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "200 OK",
+        "data: [DONE]\n\n",
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let model = rig_core::providers::openai::Client::builder()
+        .api_key("test-key")
+        .base_url("https://localhost/v1")
+        .http_client(client)
+        .build()
+        .expect("rig client builds")
+        .completions_api()
+        .completion_model("test-model");
+    let result = model.stream("Say hello".parse().expect("prompt")).await;
+    let request = server.join().expect("server thread").expect("server");
+    assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+    drop(result);
+
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "401 Unauthorized",
+        r#"{"error":{"message":"test error","type":"invalid_request_error"}}"#,
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let (parts, _body) = client
+        .send_streaming(Request::post("https://localhost/v1/chat/completions"))
+        .await
+        .expect("stream request reaches hybrid server")
+        .into_parts();
+    assert_eq!(parts.status, 401);
+    assert!(server.join().expect("server thread").is_ok());
+
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "500 Internal Server Error",
+        r#"{"error":{"message":"test error","type":"server_error"}}"#,
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let error = client
+        .send_streaming(Request::post("https://localhost/v1/chat/completions"))
+        .await
+        .expect_err("non-success keeps its rig HTTP error contract");
+    assert!(error.to_string().contains("500"));
+    assert!(server.join().expect("server thread").is_ok());
+
+    logs_assert(|lines: &[&str]| {
+        let rows = lines
+            .iter()
+            .filter(|line| line.contains("TLS KEX negotiated (hybrid)"))
+            .count();
+        assert_eq!(
+            rows, 3,
+            "one row per rig streaming/error response: {lines:?}"
+        );
+        assert_rig_kex_row(lines);
+        Ok(())
+    });
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[tracing_test::traced_test]
+async fn rig_multipart_and_unary_handshakes_use_one_policy_verdict() {
+    tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
+    let certs = certificate();
+    let (address, server) = serve_once_with_response(
+        HYBRID,
+        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
+        "200 OK",
+        r#"{"ok":true}"#,
+    );
+    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
+    let response = client
+        .send_multipart::<Vec<u8>>(
+            Request::post("https://localhost/v1/transcriptions")
+                .body(MultipartForm::new())
+                .expect("multipart request"),
+        )
+        .await
+        .expect("rig multipart succeeds");
+    let bytes = response.into_body().await.expect("multipart body");
+    assert_eq!(bytes, br#"{"ok":true}"#);
+    assert!(server.join().expect("server thread").is_ok());
     logs_assert(|lines: &[&str]| {
         assert_rig_kex_row(lines);
         Ok(())
