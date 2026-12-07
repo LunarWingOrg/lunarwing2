@@ -15,8 +15,8 @@ from ``settings.baseURL`` or the v1 ``options.baseURL`` an agent can also write
 documents by walking up from the *session* directory. A provider whose endpoint
 cannot be resolved is a mismatch, an empty provider set is a failure, a model
 selection naming a provider that does not exist is a failure, an unparseable
-lane config is a failure, and documents in a workspace session subdirectory are
-discovered too.
+lane config is a failure, and a session rooted in a workspace subdirectory is
+walked from there too (``OPENCODE_SESSION_DIR``).
 
 WI#1072: an explicit ``"baseURL": null`` in an entry *clears* the endpoint
 instead of inheriting the parent document's. Upstream's ``mergeOverlay``
@@ -49,6 +49,17 @@ dropped it) all parse here while ``jsonc-parser`` rejects the whole document.
 A document that *repairs* a drift then counted as valid although the real
 server ignores it, so the detector answered ok=True on a live drift. Each is
 now rejected like any other syntax error.
+
+WI#1088: scope and merge order match upstream's. The walk is the session
+chain alone — ``fs.up`` from ``location.directory`` reads no child or sibling
+directory (``packages/core/src/config/discovery.ts`` at the pinned v2.4.4
+ref), and this lane never sets ``OPENCODE_SESSION_DIR``, so a workspace child
+upstream never loads is no longer read (a false 409). Documents then merge as
+``[...explicit, ...direct, ...project]`` (``packages/core/src/config.ts``):
+every ``opencode.json``/``opencode.jsonc`` first, then every ``.opencode``
+directory's files, so a ``.opencode`` document outranks a nearer direct one.
+The previous depth-only sort let a deeper direct file win (a false 200: the
+drifted endpoint was the one the server actually uses).
 """
 
 from __future__ import annotations
@@ -80,9 +91,6 @@ class Reader:
     but its bytes cannot be used — a non-regular file (FIFO, socket, device),
     a decode failure, or a filesystem error other than absence.
 
-    ``list_dir`` is optional: implementations that cannot list a directory
-    return ``None`` and the walker falls back to path ancestors alone.
-
     ``exists`` answers "is anything at this path" for a caller that has no
     ``stat``. It defaults to ``False`` so implementations predating it still
     work; a path that exists but is not regular is then reported as unreadable
@@ -97,9 +105,6 @@ class Reader:
 
     def exists(self, path: str) -> bool:
         return False  # pragma: no cover - protocol
-
-    def list_dir(self, path: str) -> list[str] | None:
-        return None  # pragma: no cover - protocol
 
 
 class Unreadable(Exception):
@@ -157,35 +162,44 @@ class LocalReader(Reader):
             return False
         return True
 
-    def list_dir(self, path: str) -> list[str] | None:
-        try:
-            return sorted(entry.name for entry in self._path(path).iterdir())
-        except OSError:
-            return None
-
 
 def _ancestors(workspace: Path, limit: int = WALK_DEPTH) -> list[Path]:
     return [workspace, *workspace.parents][:limit]
 
 
-def _search_dirs(reader: Reader, env: dict[str, str]) -> list[Path]:
+def _document_class(relative: str) -> int:
+    """Merge class of a project document: 0 direct, 1 ``.opencode``.
+
+    Upstream loads ``[...explicit, ...direct, ...projectSupplementary]``
+    (``packages/core/src/config.ts`` at the pinned v2.4.4 ref): every
+    ``opencode.json``/``opencode.jsonc`` first, then every ``.opencode``
+    directory's documents. A ``.opencode`` document therefore outranks a
+    direct one regardless of depth (WI#1088), so the class is the first sort
+    term and depth only orders within a class.
+    """
+    return 1 if relative.startswith(".opencode/") else 0
+
+
+def _search_dirs(env: dict[str, str]) -> list[Path]:
     """Every directory a project document may live in, outermost first.
 
     Upstream starts at the session directory (``location.directory``) and walks
-    up. Sessions created by this lane root at the workspace, so the workspace
-    chain is the default; ``OPENCODE_SESSION_DIR`` carries a deeper session
-    workdir when one is known. Workspace children are included as well so a
-    document planted in an untracked task directory is still seen.
+    up with ``fs.up`` (``packages/core/src/config/discovery.ts`` at the pinned
+    ref); it reads no child or sibling directory. Sessions created by this lane
+    root at the workspace, so the workspace chain is the default;
+    ``OPENCODE_SESSION_DIR`` carries a deeper session workdir when one is
+    known. WI#1088: the workspace-child union is gone — a document planted in
+    an untracked task directory is never read by the server, so reading it
+    here only produced false 409s.
     """
     workspace = Path(env.get("WORKSPACE_ROOT") or DEFAULT_WORKSPACE)
     session = Path(env.get("OPENCODE_SESSION_DIR") or workspace)
     directories = set(_ancestors(session)) | set(_ancestors(workspace))
-    directories.update(workspace / child for child in reader.list_dir(str(workspace)) or [])
     return sorted(directories, key=lambda directory: (len(directory.parts), str(directory)))
 
 
 def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str]]:
-    """Project documents, outermost first so the nearest one wins.
+    """Project documents in upstream's merge order, later entries winning.
 
     Returns ``(regular, not_regular)``. ``not_regular`` holds paths that exist
     but are not regular files (a planted FIFO/socket/device, or a directory
@@ -193,24 +207,28 @@ def _documents(reader: Reader, env: dict[str, str]) -> tuple[list[str], list[str
     opening a FIFO blocks with no timeout (WI#1047). A reader that cannot
     answer ``exists`` (WI#1071) only ever produces ``regular`` entries.
 
-    A path is reached twice when a directory is both an ancestor and a listed
-    workspace child (``.opencode`` is the config's own home), so both lists
-    dedupe on first sight.
+    WI#1088: documents sort by class before depth — every direct file first,
+    then every ``.opencode`` document — matching upstream's
+    ``[...direct, ...projectSupplementary]`` load order, with the nearest
+    directory winning inside a class.
     """
     found: list[str] = []
     not_regular: list[str] = []
     seen: set[str] = set()
-    for directory in _search_dirs(reader, env):
+    candidates: list[tuple[int, int, str]] = []
+    for directory in _search_dirs(env):
         for relative in PROJECT_DOCUMENTS:
             candidate = f"{directory}/{relative}"
             if candidate in seen:
                 continue
-            if reader.is_file(candidate):
-                found.append(candidate)
-                seen.add(candidate)
-            elif reader.exists(candidate):
-                not_regular.append(candidate)
-                seen.add(candidate)
+            seen.add(candidate)
+            candidates.append((_document_class(relative), len(Path(candidate).parts), candidate))
+    candidates.sort()
+    for _, _, candidate in candidates:
+        if reader.is_file(candidate):
+            found.append(candidate)
+        elif reader.exists(candidate):
+            not_regular.append(candidate)
     return found, not_regular
 
 
