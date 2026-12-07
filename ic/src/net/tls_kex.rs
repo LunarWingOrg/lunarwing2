@@ -234,7 +234,9 @@ pub fn activate() -> anyhow::Result<()> {
         .is_some_and(|raw| !raw.is_empty());
     let policy = TlsKexPolicy::from_env();
     let provider = pq_first_provider(policy);
-    rig_core::http_client::set_tls_info_observer(log_completed_tls_algorithms);
+    rig_core::http_client::set_tls_info_observer(|group, cipher_suite| {
+        log_completed_tls_algorithms(TlsKexPolicy::from_env(), group, cipher_suite);
+    });
     if let Err(existing) = provider.clone().install_default()
         && existing
             .kx_groups
