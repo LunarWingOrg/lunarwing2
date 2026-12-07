@@ -1513,6 +1513,60 @@ class BunImageTieTests(unittest.TestCase):
         self.assertIn("differs from the CI/reviewed pgvector image", errors[0])
 
 
+class PgTlsKexImagePinTests(unittest.TestCase):
+    """WI#1083: CI_PG_TLS_KEX_IMAGE must stay a trust-sensitive image pin.
+
+    `validate_ci_tool_image_pins` is the only thing that rejects a missing or
+    tag-only CI_PG_TLS_KEX_IMAGE — no cross-check covers this variable, unlike
+    CI_BUN_IMAGE and CI_NODE_IMAGE. Without these two tests the entry can be
+    dropped from `trust_sensitive` and the whole module stays green, which is
+    the same "gate that silently does not run" failure #1083 exists to close,
+    one layer up. The validator is called directly so the assertions do not
+    depend on any class's Dockerfile fixture.
+    """
+
+    BASE = {
+        "CI_LINT_IMAGE": "docker.io/library/python:3.12@sha256:" + "0" * 64,
+        "CI_RUST_IMAGE": "docker.io/library/rust:1.96.1@sha256:" + "0" * 64,
+        "CI_GITLEAKS_IMAGE": "docker.io/zricethezav/gitleaks:v8.30.1@sha256:" + "0" * 64,
+        "CI_BUN_IMAGE": "docker.io/oven/bun:debian@sha256:" + "0" * 64,
+        "CI_NODE_IMAGE": "docker.io/library/node:22-bookworm-slim@sha256:" + "0" * 64,
+        "CI_PG_TLS_KEX_IMAGE": "docker.io/library/rust:1.96.1-trixie@sha256:" + "0" * 64,
+    }
+
+    def errors(self, variables):
+        errors = []
+        config.validate_ci_tool_image_pins({}, variables, errors)
+        return errors
+
+    def test_missing_variable_is_caught(self):
+        # If the entry were dropped from trust_sensitive, no error would
+        # mention the variable at all and this would fail.
+        variables = {k: v for k, v in self.BASE.items() if k != "CI_PG_TLS_KEX_IMAGE"}
+        errors = self.errors(variables)
+        self.assertTrue(
+            any(
+                "CI_PG_TLS_KEX_IMAGE" in error and "must declare" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_tag_only_image_is_caught(self):
+        # Same for the digest check: a tag-only value must be rejected rather
+        # than accepted because no cross-check happens to cover this variable.
+        variables = dict(self.BASE)
+        variables["CI_PG_TLS_KEX_IMAGE"] = "docker.io/library/rust:1.96.1-trixie"
+        errors = self.errors(variables)
+        self.assertTrue(
+            any(
+                "CI_PG_TLS_KEX_IMAGE" in error and "digest-pinned" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+
 class NodeImageTieTests(unittest.TestCase):
     """WI#324 (MR !1590 review GB-2) ties CI_NODE_IMAGE to the kimi worker
     Dockerfile's node FROM digest(s), failing closed like the bun tie."""

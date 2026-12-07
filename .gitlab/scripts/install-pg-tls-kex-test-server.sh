@@ -16,6 +16,13 @@ export DEBIAN_FRONTEND=noninteractive
 readonly PG_MAJOR="18"
 readonly PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin"
 readonly RUN_USER="pgtls"
+# The PGDG signing key is the trust root for everything this script installs,
+# so it is pinned by SHA-256 like every other CI download (sccache, shellcheck,
+# the Go toolchain). Fetching it unpinned would let whoever controls the URL or
+# its TLS choose what the job trusts, and would make the job unreproducible.
+readonly PGDG_KEY_URL="https://www.postgresql.org/media/keys/ACCC4CF8.asc"
+readonly PGDG_KEY_SHA256="0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76"
+readonly PGDG_KEY_PATH="/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc"
 
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "ERROR: installing the PostgreSQL TLS KEX test server needs root" >&2
@@ -38,9 +45,17 @@ if [[ "${VERSION_CODENAME:-}" != "trixie" ]]; then
 fi
 
 install -d /usr/share/postgresql-common/pgdg
-curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-    https://www.postgresql.org/media/keys/ACCC4CF8.asc
-echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc]" \
+pgdg_key_tmp="$(mktemp)"
+trap 'rm -f "${pgdg_key_tmp:-}"' EXIT
+curl -fsSL --proto '=https' --tlsv1.2 -o "$pgdg_key_tmp" "$PGDG_KEY_URL"
+pgdg_key_actual="$(sha256sum "$pgdg_key_tmp" | cut -d ' ' -f 1)"
+if [[ "$pgdg_key_actual" != "$PGDG_KEY_SHA256" ]]; then
+    echo "ERROR: $PGDG_KEY_URL hashed to $pgdg_key_actual, expected $PGDG_KEY_SHA256;" \
+        "refusing to trust it" >&2
+    exit 1
+fi
+install -m 0644 "$pgdg_key_tmp" "$PGDG_KEY_PATH"
+echo "deb [signed-by=$PGDG_KEY_PATH]" \
     "https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" \
     > /etc/apt/sources.list.d/pgdg.list
 bash "$(dirname "${BASH_SOURCE[0]}")/ci-apt-with-retry.sh" "postgresql-${PG_MAJOR}"
