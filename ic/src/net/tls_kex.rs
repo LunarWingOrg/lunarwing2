@@ -261,7 +261,8 @@ enum ProviderConflict {
 /// Classify an installed provider against the one the policy would install.
 ///
 /// Only the KEX offer is compared, because that is the policy's whole surface:
-/// both providers are aws-lc-rs and differ only in `kx_groups`.
+/// cipher suites and signature algorithms are not policy inputs, so a provider
+/// that offers the same group names in the same order satisfies the policy.
 fn provider_conflict(
     installed: &CryptoProvider,
     desired: &CryptoProvider,
