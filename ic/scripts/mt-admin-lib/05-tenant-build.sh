@@ -2974,6 +2974,13 @@ install_wasm_tenant() {
 
     if [[ ! -f "$src_wasm" ]]; then
       skipped=$((skipped + 1))
+      # WI#1085: a source artifact that was not rebuilt must not silently
+      # leave the previous install in place with no diagnostic. Its build-time
+      # version is the artifact's identity, not the daemon's.
+      if [[ -f "$dest_wasm" ]]; then
+        say "WARNING: channel $ch_name keeps the installed artifact (built by release $(extension_artifact_recorded_release "$state_dir" "$ch_name")); no freshly built source artifact was found" >&2
+        say "         refresh: $0 build-tenant $name --with-wasm --require-wasm, then $0 install-wasm $name" >&2
+      fi
       continue
     fi
 
@@ -3016,6 +3023,10 @@ install_wasm_tenant() {
 
     if [[ ! -f "$src_wasm" ]]; then
       skipped=$((skipped + 1))
+      if [[ -f "$dest_wasm" ]]; then
+        say "WARNING: tool $install_name keeps the installed artifact (built by release $(extension_artifact_recorded_release "$state_dir" "$install_name")); no freshly built source artifact was found" >&2
+        say "         refresh: $0 build-tenant $name --with-wasm --require-wasm, then $0 install-wasm $name" >&2
+      fi
       continue
     fi
 
@@ -3037,6 +3048,15 @@ install_wasm_tenant() {
     say "  installed tool: $install_name"
     installed=$((installed + 1))
   done
+
+  # WI#1085: record installed-artifact provenance (artifact version, release
+  # and source commit) before the tenant chown, so a later
+  # `verify-extensions` can prove the installed artifact is current even when
+  # the extension source did not change between daemon releases. Only .wasm,
+  # capabilities and this record are rewritten; tenant config is untouched.
+  if ! extension_artifacts_write "$state_dir" "$repo"; then
+    say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
+  fi
 
   chown -R "$name:$name" "$channels_dir" "$tools_dir"
   # The tenant-UID writer requires both the channel directory and the copied
