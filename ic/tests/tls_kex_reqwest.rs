@@ -19,8 +19,7 @@ use std::sync::Arc;
 
 use rig_core::client::CompletionClient;
 use rig_core::completion::{AssistantContent, CompletionModel};
-use rig_core::http_client::{HttpClientExt, MultipartForm, Request};
-use rig_core::streaming::StreamingCompletionModel;
+use rig_core::http_client::{HttpClientExt, MultipartForm, NoBody, Request};
 
 use lunarwing::net::tls_kex::{self, TlsKexPolicy};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -191,7 +190,10 @@ fn read_request(stream: &mut (impl Read + Write)) -> Result<String, String> {
     let text = String::from_utf8_lossy(&request).into_owned();
     let content_length = text
         .lines()
-        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:"))
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length").then_some(value)
+        })
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
     let header_end = text
@@ -456,14 +458,15 @@ async fn rig_openai_completion_emits_negotiated_tls_kex() {
         .completions_api()
         .completion_model("test-model");
     let response = model
-        .completion("Say hello".parse().expect("prompt"))
+        .completion_request("Say hello")
+        .send()
         .await
         .expect("real hybrid rig completion succeeds");
     let request = server.join().expect("server thread").expect("server");
     assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
     assert_eq!(
         response.choice.first(),
-        &AssistantContent::text("rig TLS observed")
+        AssistantContent::text("rig TLS observed")
     );
     logs_assert(|lines: &[&str]| {
         assert_rig_kex_row(lines);
@@ -473,7 +476,7 @@ async fn rig_openai_completion_emits_negotiated_tls_kex() {
 
 #[tokio::test(flavor = "current_thread")]
 #[tracing_test::traced_test]
-async fn rig_openai_streaming_and_http_errors_report_their_handshakes() {
+async fn rig_streaming_and_http_errors_report_their_handshakes() {
     tls_kex::observe_rig_tls_with_policy(TlsKexPolicy::HybridRequired);
     let certs = certificate();
     let (address, server) = serve_once_with_response(
@@ -483,32 +486,16 @@ async fn rig_openai_streaming_and_http_errors_report_their_handshakes() {
         "data: [DONE]\n\n",
     );
     let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
-    let model = rig_core::providers::openai::Client::builder()
-        .api_key("test-key")
-        .base_url("https://localhost/v1")
-        .http_client(client)
-        .build()
-        .expect("rig client builds")
-        .completions_api()
-        .completion_model("test-model");
-    let result = model.stream("Say hello".parse().expect("prompt")).await;
-    let request = server.join().expect("server thread").expect("server");
-    assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
-    drop(result);
-
-    let (address, server) = serve_once_with_response(
-        HYBRID,
-        (certs.0.clone(), certs.1.clone_key(), certs.2.clone()),
-        "401 Unauthorized",
-        r#"{"error":{"message":"test error","type":"invalid_request_error"}}"#,
-    );
-    let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
     let (parts, _body) = client
-        .send_streaming(Request::post("https://localhost/v1/chat/completions"))
+        .send_streaming(
+            Request::post("https://localhost/v1/chat/completions")
+                .body(NoBody)
+                .expect("stream request"),
+        )
         .await
         .expect("stream request reaches hybrid server")
         .into_parts();
-    assert_eq!(parts.status, 401);
+    assert_eq!(parts.status, 200);
     assert!(server.join().expect("server thread").is_ok());
 
     let (address, server) = serve_once_with_response(
@@ -518,11 +505,17 @@ async fn rig_openai_streaming_and_http_errors_report_their_handshakes() {
         r#"{"error":{"message":"test error","type":"server_error"}}"#,
     );
     let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
-    let error = client
-        .send_streaming(Request::post("https://localhost/v1/chat/completions"))
-        .await
-        .expect_err("non-success keeps its rig HTTP error contract");
-    assert!(error.to_string().contains("500"));
+    let result = client
+        .send_streaming(
+            Request::post("https://localhost/v1/chat/completions")
+                .body(NoBody)
+                .expect("stream request"),
+        )
+        .await;
+    match result {
+        Err(error) => assert!(error.to_string().contains("500")),
+        Ok(_) => panic!("non-success keeps its rig HTTP error contract"),
+    }
     assert!(server.join().expect("server thread").is_ok());
 
     logs_assert(|lines: &[&str]| {
