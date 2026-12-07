@@ -114,6 +114,7 @@ RIGCORE_MARKER="LUNARWING_WI292_FINISH_REASON_PATCH"
 # vendor/rig-core/LUNARWING-PATCH.md.
 RIGCORE_MARKER_FILES=(
   src/completion/request.rs
+  src/http_client/mod.rs
   src/providers/copilot/mod.rs
   src/providers/internal/openai_chat_completions_compatible.rs
   src/providers/openai/completion/mod.rs

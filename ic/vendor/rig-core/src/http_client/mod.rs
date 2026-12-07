@@ -66,7 +66,7 @@ fn instance_error<E: std::error::Error + 'static>(error: E) -> Error {
     Error::Instance(error.into())
 }
 
-// LUNARWING_WI1073_TLS_KEX_GATEWAY_PATCH: the reqwest response's extensions
+// LUNARWING_WI292_FINISH_REASON_PATCH host patch also carries WI#1073.: the reqwest response's extensions
 // cannot survive conversion into this crate's lazy body future. Notify the
 // embedding daemon at the boundary, before any status or body handling drops
 // the negotiated algorithms. The observer owns policy and verdict recording.

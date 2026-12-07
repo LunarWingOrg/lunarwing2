@@ -73,3 +73,26 @@ match; CI checks that all three agree):
 
 Upstream candidates: widen rig's streaming finish-reason surface so this
 patch can be dropped on the next rig upgrade.
+
+## WI#1073 — negotiated-TLS metadata at the reqwest boundary
+
+`src/http_client/mod.rs` carries the shared marker
+`LUNARWING_WI292_FINISH_REASON_PATCH` and is listed with the other marker files
+above so refresh guards cannot lose this patch independently.
+
+Problem: `HttpClientExt` converts reqwest responses into lazy bodies and drops
+the response's `TlsInfo` extension. The daemon therefore cannot see the
+negotiated key-exchange group and cipher suite on primary rig LLM requests,
+even when it builds rig's client with reqwest TLS information enabled.
+
+`set_tls_info_observer` registers one function pointer, called by
+`observe_tls_info` when each plain or middleware HTTP response arrives. It runs
+before unary, multipart, streaming, and non-success handling. Only patched
+`reqwest::tls::TlsInfo` crosses the hook: no request, response body, header,
+certificate, or key bytes are exposed by the hook itself. LunarWing installs
+its algorithm-only classifier from `net/tls_kex::activate` and retains ownership
+of policy parsing and verdict logging.
+
+Upstream candidate: expose negotiated TLS algorithms from the configured
+backend before provider response conversion, or provide an HTTP middleware hook
+that preserves them without a host-global observer.
