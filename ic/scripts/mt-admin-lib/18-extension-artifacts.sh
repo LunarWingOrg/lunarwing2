@@ -81,6 +81,41 @@ extension_artifact_sha256() {  # <file>
   sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
 }
 
+# Published version ordering only: an unparseable version cannot be proven
+# older (same rule as the daemon's WI#1077 stale-build check).
+extension_version_is_older() {  # <installed> <baseline>
+  local installed="$1" baseline="$2"
+  [[ -n "$installed" && -n "$baseline" && "$installed" != "$baseline" ]] || return 1
+  [[ "$installed" =~ ^[0-9]+(\.[0-9]+)*$ && "$baseline" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$installed" "$baseline" | sort -V | head -n 1)" == "$installed" ]]
+}
+
+# For a state dir with no provenance record (a pre-WI#1085 install), compare
+# each installed capabilities version with the registry baseline shipped by the
+# checkout. Prints one LAGGING line per artifact behind the baseline and
+# returns 1 when any lag, so the CLI surfaces the same real drift the health
+# component reports instead of only "no record".
+extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
+  local state_dir="$1" repo="$2" lagging=0
+  local kind caps name registry_name installed baseline
+  for kind in tools channels; do
+    for caps in "$state_dir/$kind"/*.capabilities.json; do
+      [[ -f "$caps" ]] || continue
+      name="$(basename -- "$caps" .capabilities.json)"
+      registry_name="$name"
+      [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
+      installed="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
+      baseline="$(extension_registry_version "$repo" "$kind" "$registry_name")"
+      if [[ "$baseline" != "unknown" ]] && extension_version_is_older "$installed" "$baseline"; then
+        say "LAGGING: $name: installed build $installed lags registry baseline $baseline"
+        say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
+        lagging=$((lagging + 1))
+      fi
+    done
+  done
+  [[ "$lagging" -eq 0 ]]
+}
+
 # Installed artifact version as reported by extension_info: the capabilities
 # file's `version`. Falls back to the registry baseline, then "unknown".
 extension_artifact_version() {  # <capabilities_file> <registry_version>
@@ -190,6 +225,7 @@ extension_artifacts_verify() {  # <state_dir> <repo>
 
   if [[ ! -f "$record" ]]; then
     say "UNVERIFIED: no installed-artifact record at $record"
+    extension_artifacts_verify_unrecorded "$state_dir" "$repo" || true
     say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to refresh installed extensions"
     return 1
   fi

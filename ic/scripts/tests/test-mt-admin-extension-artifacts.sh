@@ -174,6 +174,8 @@ assert_contains "$verify_output" "DRIFT: shell-tool: shell-tool.wasm does not ma
 
 # --- Missing install record is unverified, never a silent pass ---
 rm -f "$record"
+jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "missing record passed verification" "$verify_output"
 else
@@ -181,6 +183,10 @@ else
 fi
 assert_contains "$verify_output" "UNVERIFIED: no installed-artifact record" \
   "missing-record diagnostic is explicit"
+assert_contains "$verify_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
+  "a pre-record install is compared with the checkout baseline"
+jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
 # --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
 # Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
