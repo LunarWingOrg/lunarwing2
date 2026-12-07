@@ -39,14 +39,15 @@
 //!
 //! If a different offer *is* already installed, the outcome is deliberate:
 //!
-//! - variable set and the installed offer differs: a **startup error**. The
-//!   operator asked for a policy that cannot take effect, and running with it
-//!   inert is exactly what this control exists to prevent. The error names the
-//!   variable and how to recover, because a daemon that refuses to start must
-//!   explain itself.
-//! - variable unset: the same conflict **warns** and startup continues. Nothing
-//!   was configured, so there is no set-but-inert value, and the log says the
-//!   default is not in force instead of claiming it is.
+//! - the variable is set to a recognised policy and the installed offer
+//!   differs: a **startup error**. The operator asked for a policy that cannot
+//!   take effect, and running with it inert is exactly what this control
+//!   exists to prevent. The error names the variable and how to recover,
+//!   because a daemon that refuses to start must explain itself.
+//! - the variable is unset, empty, or unparseable: the same conflict **warns**
+//!   and startup continues. Nothing valid was configured, so there is no
+//!   set-but-inert value, and the log says the default is not in force instead
+//!   of claiming it is.
 //!
 //! A repeat activation with the same KEX offer is harmless and counts as the
 //! policy being in force.
@@ -283,15 +284,22 @@ fn provider_conflict(
 /// Read the policy from the environment and install it process-wide.
 ///
 /// The daemon-startup entry point; must run before any TLS client is built.
-/// A repeat activation with the same KEX offer is harmless, but a *configured*
+/// A repeat activation with the same KEX offer is harmless, but a *recognised*
 /// policy that a preinstalled provider cannot satisfy is a startup error:
 /// silently keeping it would leave a set-but-inert value. With no policy
-/// configured, the same conflict only warns — there is no configured value to
-/// be inert, and the daemon keeps the provider it already has.
+/// configured (or an unparseable one), the same conflict only warns — there is
+/// no configured value to be inert, and the daemon keeps the provider it
+/// already has.
 pub fn activate() -> anyhow::Result<()> {
-    let configured = std::env::var(TLS_KEX_POLICY_ENV)
+    let raw = std::env::var(TLS_KEX_POLICY_ENV)
         .ok()
-        .is_some_and(|raw| !raw.is_empty());
+        .filter(|raw| !raw.is_empty());
+    // Only a recognised value is a configured policy. An unparseable one is
+    // warned about by `from_env` and falls back to the default, so it must not
+    // turn an unrelated provider conflict into a startup failure.
+    let configured = raw
+        .as_deref()
+        .is_some_and(|raw| raw.parse::<TlsKexPolicy>().is_ok());
     let policy = TlsKexPolicy::from_env();
     let provider = pq_first_provider(policy);
     register_environment_rig_tls_observer();

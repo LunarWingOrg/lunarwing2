@@ -107,15 +107,17 @@ installer in the shipped daemon:
 - The `lunarwing-darkirc-key-helper` binary builds no TLS client and does not
   call `activate()`.
 
-Decision: the hard startup failure is kept **only for an explicitly configured
-policy** (`LUNARWING_TLS_KEX_POLICY` set and non-empty) whose KEX offer a
-preinstalled provider cannot satisfy. That is the case where the promise "a set
-value either takes effect or startup refuses to claim it" applies; the daemon
-fails closed with an error that names the variable and the recovery. When the
-variable is unset, the same conflict logs a warning that the default policy is
-not in force and startup continues — nothing was configured, so there is no
-set-but-inert value to protect. A provider with the same group names in the
-same order counts as the policy being in force either way.
+Decision: the hard startup failure is kept **only for an explicitly configured,
+recognised policy** (`LUNARWING_TLS_KEX_POLICY` set to a recognised value)
+whose KEX offer a preinstalled provider cannot satisfy. That is the case where
+the promise "a set value either takes effect or startup refuses to claim it"
+applies; the daemon fails closed with an error that names the variable and the
+recovery. When the variable is unset, empty, or unparseable, the same conflict
+logs a warning that the default policy is not in force and startup continues —
+nothing valid was configured, so there is no set-but-inert value to protect
+(an unparseable value already warns and falls back, per #1073 box 3). A
+provider with the same group names in the same order counts as the policy being
+in force either way.
 
 `provider_conflict()` classifies both cases, and the module's unit tests cover
 a matching offer, a configured conflict, an unconfigured conflict, and offer
