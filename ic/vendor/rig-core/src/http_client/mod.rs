@@ -67,16 +67,17 @@ fn instance_error<E: std::error::Error + 'static>(error: E) -> Error {
 }
 
 // LUNARWING_WI292_FINISH_REASON_PATCH: this host patch also covers WI#1073.
-// The reqwest response's extensions
-// cannot survive conversion into this crate's lazy body future. Notify the
+// The reqwest response's extensions cannot survive conversion into this
+// crate's lazy body future. Notify the
 // embedding daemon at the boundary, before any status or body handling drops
 // the negotiated algorithms. The observer owns policy and verdict recording.
 static TLS_INFO_OBSERVER: std::sync::RwLock<
     Option<std::sync::Arc<dyn Fn(Option<&str>, Option<&str>) + Send + Sync>>,
 > = std::sync::RwLock::new(None);
 
-/// Set the host's negotiated-TLS observer. No HTTP response, key material,
-/// request data, headers, or peer certificates cross this hook.
+/// Replaces the observer. LunarWing's daemon installs its environment-policy
+/// callback once before clients start; explicit-policy tests replace it and
+/// restore it after each case. No key material or request data crosses here.
 pub fn set_tls_info_observer<F>(observer: F)
 where
     F: Fn(Option<&str>, Option<&str>) + Send + Sync + 'static,

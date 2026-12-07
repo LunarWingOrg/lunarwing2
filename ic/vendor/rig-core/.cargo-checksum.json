@@ -39,7 +39,7 @@
   "src/embeddings/mod.rs": "607daec3390c07cfcdfc112338e754acf6a818bbbf668e439b23953dcc53f4e5",
   "src/embeddings/tool.rs": "45714acf82b6ce2a783d0ce837b9273a7b88abab6031cbf526bc5548031eca49",
   "src/extractor.rs": "324e64d07cf706ebd124e2699e5d97aa70b4531caa758e65ffb76fe825e6c961",
-  "src/http_client/mod.rs": "a31098cfbcc2e0c70e3417dd261e19a6738d8bddbe5c361284416146811093c3",
+  "src/http_client/mod.rs": "aa09e54c01c7bc812a478a9d35cc78cfe89ecba3c6e1ec8ddbb7ff21dd5a0a9e",
   "src/http_client/multipart.rs": "b1313cecc3c66b1feeda6b2666ff8aacae08fa221e65333de35001ef1d2013d7",
   "src/http_client/retry.rs": "916675a0816ed9d66a9b77183d2b906a80aa09909319539fbcc9e02dc20caf6a",
   "src/http_client/sse.rs": "fd6b9865a18747ff739df4042487319b2d928eda0a6613e500b648f4c8bf5cfd",
