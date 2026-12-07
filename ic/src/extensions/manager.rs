@@ -2271,10 +2271,7 @@ impl ExtensionManager {
     /// separate from the running daemon's build so an extension version (for
     /// example a shell tool built by an older release) is never read as the
     /// daemon's version.
-    fn extension_artifact_identity(
-        artifact: &std::path::Path,
-        bytes: u64,
-    ) -> serde_json::Value {
+    fn extension_artifact_identity(artifact: &std::path::Path, bytes: u64) -> serde_json::Value {
         serde_json::json!({
             "file": artifact
                 .file_name()
@@ -2291,6 +2288,54 @@ impl ExtensionManager {
             "version": crate::build_info::VERSION,
             "commit": crate::build_info::COMMIT,
         })
+    }
+
+    /// The provenance record `install-wasm` writes beside the installed
+    /// artifacts (WI#1085), reduced to the fields that establish build
+    /// identity. Best-effort: an absent or unreadable record only means the
+    /// artifact's build release is unknown, never that `extension_info` fails.
+    async fn extension_artifact_provenance(
+        artifact: &std::path::Path,
+        name: &str,
+    ) -> Option<serde_json::Value> {
+        let record_path = artifact.parent()?.join("extension-artifacts.json");
+        let bytes = tokio::fs::read(&record_path).await.ok()?;
+        let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let entry = record.get("artifacts")?.get(name)?;
+
+        let mut provenance = serde_json::Map::new();
+        for field in [
+            "release",
+            "source_commit",
+            "registry_version",
+            "artifact_version",
+            "sha256",
+        ] {
+            if let Some(value) = entry.get(field) {
+                provenance.insert(field.to_string(), value.clone());
+            }
+        }
+        if provenance.is_empty() {
+            return None;
+        }
+        Some(serde_json::Value::Object(provenance))
+    }
+
+    /// Installed-artifact identity for `extension_info`: file and size, plus the
+    /// recorded provenance when `install-wasm` left a record beside it.
+    async fn extension_artifact_report(
+        artifact: &std::path::Path,
+        name: &str,
+    ) -> serde_json::Value {
+        let bytes = tokio::fs::metadata(artifact)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let mut report = Self::extension_artifact_identity(artifact, bytes);
+        if let Some(provenance) = Self::extension_artifact_provenance(artifact, name).await {
+            report["provenance"] = provenance;
+        }
+        report
     }
 
     /// Get detailed info about an installed extension (version, wit_version, host compatibility).
@@ -2326,11 +2371,7 @@ impl ExtensionManager {
                 }
 
                 info["host_wit_version"] = serde_json::json!(crate::tools::wasm::WIT_TOOL_VERSION);
-                let artifact_bytes = tokio::fs::metadata(&wasm_path)
-                    .await
-                    .map(|meta| meta.len())
-                    .unwrap_or(0);
-                info["artifact"] = Self::extension_artifact_identity(&wasm_path, artifact_bytes);
+                info["artifact"] = Self::extension_artifact_report(&wasm_path, name).await;
                 info["host"] = Self::extension_host_identity();
                 info["version_scope"] = serde_json::json!(
                     "version and artifact describe the installed extension; host describes the running daemon build"
@@ -2364,11 +2405,7 @@ impl ExtensionManager {
 
                 info["host_wit_version"] =
                     serde_json::json!(crate::tools::wasm::WIT_CHANNEL_VERSION);
-                let artifact_bytes = tokio::fs::metadata(&wasm_path)
-                    .await
-                    .map(|meta| meta.len())
-                    .unwrap_or(0);
-                info["artifact"] = Self::extension_artifact_identity(&wasm_path, artifact_bytes);
+                info["artifact"] = Self::extension_artifact_report(&wasm_path, name).await;
                 info["host"] = Self::extension_host_identity();
                 info["version_scope"] = serde_json::json!(
                     "version and artifact describe the installed extension; host describes the running daemon build"
@@ -11137,5 +11174,52 @@ done
         let host = ExtensionManager::extension_host_identity();
         assert_eq!(host["version"], crate::build_info::VERSION);
         assert_eq!(host["commit"], crate::build_info::COMMIT);
+    }
+
+    #[tokio::test]
+    async fn extension_artifact_report_carries_recorded_provenance() {
+        // WI#1085: the install record beside the artifact establishes which
+        // release built it, so a caller does not have to guess from the
+        // capabilities version (or mistake it for the daemon version).
+        let dir = tempfile::tempdir().expect("temp dir");
+        let artifact = dir.path().join("shell-tool.wasm");
+        tokio::fs::write(&artifact, b"shell component")
+            .await
+            .expect("write artifact");
+        let record = serde_json::json!({
+            "version": 1,
+            "release": "2.2.2",
+            "artifacts": {
+                "shell-tool": {
+                    "release": "2.2.2",
+                    "source_commit": "e484a026b51125506aa85770f156debd865b2cdc",
+                    "registry_version": "2.2.2",
+                    "artifact_version": "2.2.2",
+                    "sha256": "abc"
+                }
+            }
+        });
+        tokio::fs::write(
+            dir.path().join("extension-artifacts.json"),
+            serde_json::to_vec(&record).expect("serialize record"),
+        )
+        .await
+        .expect("write record");
+
+        let report = ExtensionManager::extension_artifact_report(&artifact, "shell-tool").await;
+        assert_eq!(report["file"], "shell-tool.wasm");
+        assert_eq!(report["bytes"], 15);
+        assert_eq!(report["provenance"]["release"], "2.2.2");
+        assert_eq!(
+            report["provenance"]["source_commit"],
+            "e484a026b51125506aa85770f156debd865b2cdc"
+        );
+
+        // A missing record is not an error; provenance is simply absent.
+        let bare = dir.path().join("other-tool.wasm");
+        tokio::fs::write(&bare, b"x").await.expect("write artifact");
+        let report = ExtensionManager::extension_artifact_report(&bare, "other-tool").await;
+        assert!(report.get("provenance").is_none());
+        assert_eq!(report["bytes"], 1);
     }
 }
