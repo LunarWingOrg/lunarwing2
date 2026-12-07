@@ -24,7 +24,13 @@ impl OnlineDiscovery {
             .timeout(Duration::from_secs(10))
             .user_agent("LunarWing/1.0")
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %error,
+                    "could not build an observed extension-discovery client"
+                );
+                crate::net::tls_kex::observed_client()
+            });
 
         Self { http_client }
     }

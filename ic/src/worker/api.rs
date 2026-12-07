@@ -191,7 +191,13 @@ impl WorkerHttpClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %error,
+                    "could not build an observed worker client"
+                );
+                crate::net::tls_kex::observed_client()
+            })
     }
 
     /// Get the base orchestrator URL.
