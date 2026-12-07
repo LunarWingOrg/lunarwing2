@@ -170,6 +170,12 @@ HEALTH_EXTENSION_ARTIFACT_REFRESH=true VERIFY_RC=1 REFRESH_RC=1 \
   HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS=0 run_refresh
 assert_contains "$(cat "$FIXTURE/invocations")" "refresh-extensions alpha" \
   "a failed refresh is retried once the interval allows"
+if [[ -s "$stamp" ]]; then pass "a failed refresh also stamps its attempt"; else fail "no stamp after failure"; fi
+
+: >"$FIXTURE/invocations"
+HEALTH_EXTENSION_ARTIFACT_REFRESH=true VERIFY_RC=1 REFRESH_RC=1 run_refresh
+assert_absent "$(cat "$FIXTURE/invocations")" "refresh-extensions" \
+  "a broken build is not rebuilt on every tick"
 
 printf '%d passed, %d failed\n' "$passes" "$failures"
 ((failures == 0))

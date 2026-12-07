@@ -16,6 +16,8 @@
 #   HEALTH_EXTENSION_ARTIFACT_MT_ADMIN           mt-admin script path
 #                                                (falls back to LUNARWING_MT_ADMIN)
 #   HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS (default: 604800 = 7 days)
+#     Minimum seconds between attempts per tenant; a failed attempt also stamps,
+#     so a broken build is retried once per interval, never every tick.
 #   HEALTH_EXTENSION_ARTIFACT_REFRESH_STATE_DIR  (default:
 #     $LUNARWING_BASE_DIR/workspace/reports/extension-refresh)
 #   SELF_HEAL_TENANTS_FILE / LUNARWING_TENANTS_FILE — ports registry path
@@ -87,8 +89,12 @@ while IFS= read -r tenant; do
     refreshed=$((refreshed + 1))
     log "tenant $tenant extensions refreshed"
   else
+    # Stamp the attempt even on failure: the health check keeps reporting the
+    # lag on every tick, but a broken build must not turn the maintenance tick
+    # into a memory-heavy WASM rebuild every hour. Retried after the interval.
+    printf '%s\n' "$now" >"$stamp"
     failed=$((failed + 1))
-    log "tenant $tenant extension refresh FAILED; the issue will be reported by the health check until it is fixed"
+    log "tenant $tenant extension refresh FAILED; the health check keeps reporting it and the attempt is retried after ${INTERVAL}s"
   fi
 done < <(jq -r '(.tenants // {}) | keys[]' "$registry" 2>/dev/null)
 
