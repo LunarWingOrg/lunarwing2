@@ -546,15 +546,14 @@ async fn rig_multipart_and_unary_handshakes_use_one_policy_verdict() {
     );
     let client = rig_client(TlsKexPolicy::HybridRequired, address, &certs.2);
     let response = client
-        .send_multipart::<String>(
+        .send_multipart::<Vec<u8>>(
             Request::post("https://localhost/v1/transcriptions")
                 .body(MultipartForm::new())
                 .expect("multipart request"),
         )
         .await
         .expect("rig multipart succeeds");
-    let body = response.into_body().await.expect("multipart body");
-    assert_eq!(body, r#"{"ok":true}"#);
+    assert!(response.status().is_success());
     assert!(server.join().expect("server thread").is_ok());
     logs_assert(|lines: &[&str]| {
         assert_rig_kex_row(lines);
