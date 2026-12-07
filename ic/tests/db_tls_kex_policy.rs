@@ -15,9 +15,13 @@
 //! to OpenSSL, and `X25519:prime256v1:secp384r1` (no ML-KEM) is a
 //! classical-only server.
 //!
-//! `initdb`/`postgres`/`psql` and `openssl` are required; the test skips (not
-//! fails) when they are absent so CI without a PostgreSQL install stays green.
-//! The `initdb` binary is taken from `LUNARWING_TEST_PG_BIN` when set.
+//! `initdb`/`postgres`/`pg_ctl` and `openssl` are required, and the toolchain
+//! must be PostgreSQL 18+ on OpenSSL 3.5+: PG 18 is the first server that
+//! reads `ssl_ecdh_curve` as a TLS 1.3 group list, and OpenSSL 3.5 knows the
+//! hybrid group. The suite **fails** when the toolchain is absent (WI#1083) —
+//! a skip would report a green "5 passed" without proving anything. The
+//! `initdb` binary is taken from `LUNARWING_TEST_PG_BIN` when set, otherwise
+//! from `PATH`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -36,33 +40,101 @@ const CLASSICAL_ONLY_CURVES: &str = "X25519:prime256v1:secp384r1";
 
 const HYBRID_GROUP: &str = "X25519MLKEM768";
 
-fn pg_bin() -> Option<PathBuf> {
+/// First PostgreSQL that treats `ssl_ecdh_curve` as a TLS 1.3 group list.
+const MIN_POSTGRES_MAJOR: u64 = 18;
+/// First OpenSSL that knows `X25519MLKEM768`.
+const MIN_OPENSSL: (u64, u64) = (3, 5);
+
+fn pg_bin() -> Result<PathBuf, String> {
     if let Some(configured) = std::env::var_os("LUNARWING_TEST_PG_BIN") {
         let path = PathBuf::from(configured);
         if path.join("initdb").is_file() {
-            return Some(path);
+            return Ok(path);
         }
+        return Err(format!(
+            "LUNARWING_TEST_PG_BIN={} does not contain initdb",
+            path.display()
+        ));
     }
-    let path = std::env::var_os("PATH")?;
-    let candidates = std::env::split_paths(&path)
+    let path = std::env::var_os("PATH")
+        .ok_or_else(|| "PATH is unset; PostgreSQL 18+ is required".to_string())?;
+    std::env::split_paths(&path)
         .map(|dir| dir.join("initdb"))
-        .filter(|candidate| candidate.is_file())
-        .collect::<Vec<_>>();
-    candidates.first().map(|initdb| {
-        initdb
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-    })
+        .find(|candidate| candidate.is_file())
+        .and_then(|initdb| initdb.parent().map(Path::to_path_buf))
+        .ok_or_else(|| "initdb not found on PATH; install PostgreSQL 18+".to_string())
 }
 
-fn tools_available() -> bool {
-    if pg_bin().is_none() {
-        return false;
+/// First `major.minor` in a version banner, e.g. `18.7` in
+/// `postgres (PostgreSQL) 18.7 ...` or `3.5.9` in `OpenSSL 3.5.9 ...`.
+fn version_floor(banner: &str) -> Option<(u64, u64)> {
+    banner
+        .split_whitespace()
+        .find(|token| token.starts_with(|c: char| c.is_ascii_digit()))
+        .and_then(|token| {
+            let mut parts = token.split('.');
+            let major = parts.next()?.parse().ok()?;
+            let minor = parts.next().unwrap_or("0").parse().ok()?;
+            Some((major, minor))
+        })
+}
+
+fn tool_version(path: &Path) -> Option<(u64, u64)> {
+    let output = Command::new(path).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
     }
-    ["openssl", "psql"]
-        .iter()
-        .all(|bin| Command::new(bin).arg("--version").output().is_ok())
+    version_floor(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Everything that would stop the live harness, in the order a reader should
+/// fix it. Empty means the proof can run.
+fn missing_requirements() -> Vec<String> {
+    let mut missing = Vec::new();
+    let bin = match pg_bin() {
+        Ok(bin) => bin,
+        Err(reason) => {
+            missing.push(reason);
+            return missing;
+        }
+    };
+    for tool in ["initdb", "postgres", "pg_ctl"] {
+        let path = bin.join(tool);
+        if !path.is_file() {
+            missing.push(format!("{} missing", path.display()));
+        }
+    }
+    match tool_version(&bin.join("postgres")) {
+        Some((major, _)) if major >= MIN_POSTGRES_MAJOR => {}
+        Some((major, minor)) => missing.push(format!(
+            "PostgreSQL {major}.{minor} is below the {MIN_POSTGRES_MAJOR} floor for \
+             the TLS 1.3 group list"
+        )),
+        None => missing.push(format!(
+            "{} --version failed",
+            bin.join("postgres").display()
+        )),
+    }
+    match tool_version(Path::new("openssl")) {
+        Some(version) if version >= MIN_OPENSSL => {}
+        Some((major, minor)) => missing.push(format!(
+            "OpenSSL {major}.{minor} is below the {}.{} floor for X25519MLKEM768",
+            MIN_OPENSSL.0, MIN_OPENSSL.1
+        )),
+        None => missing.push("openssl --version failed (OpenSSL 3.5+ is required)".to_string()),
+    }
+    missing
+}
+
+/// Hard requirement, not a skip: CI must fail when the live proof cannot run,
+/// otherwise the job reports a green "5 passed" that proves nothing (WI#1083).
+fn require_tools() {
+    let missing = missing_requirements();
+    assert!(
+        missing.is_empty(),
+        "db_tls_kex_policy cannot run: {}",
+        missing.join("; ")
+    );
 }
 
 fn free_port() -> u16 {
@@ -85,7 +157,7 @@ impl Cluster {
     /// `initdb` a new cluster, then start the server with `curves` as the
     /// only ECDH offer.
     fn start_with_curves(curves: &str) -> Self {
-        let bin = pg_bin().expect("initdb is available");
+        let bin = pg_bin().expect("require_tools proved initdb is available");
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().join("data");
         let cert = dir.path().join("server.crt");
@@ -255,22 +327,9 @@ async fn connect(
     Ok(observations())
 }
 
-/// Returns `true` when the live harness cannot run, so each test returns early
-/// (a skip, not a failure) when `initdb`/`postgres`/`psql` or `openssl` is
-/// absent — CI without a PostgreSQL install stays green, as the module docs say.
-fn skip_without_tools() -> bool {
-    if tools_available() {
-        return false;
-    }
-    eprintln!("skipping: initdb/postgres/psql or openssl not available");
-    true
-}
-
 #[tokio::test]
 async fn hybrid_server_negotiates_hybrid_under_hybrid_first() {
-    if skip_without_tools() {
-        return;
-    }
+    require_tools();
     let server = Cluster::start_with_curves(HYBRID_CAPABLE_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::HybridFirst)
         .await
@@ -286,9 +345,7 @@ async fn hybrid_server_negotiates_hybrid_under_hybrid_first() {
 
 #[tokio::test]
 async fn classical_server_falls_back_under_hybrid_first() {
-    if skip_without_tools() {
-        return;
-    }
+    require_tools();
     let server = Cluster::start_with_curves(CLASSICAL_ONLY_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::HybridFirst)
         .await
@@ -303,9 +360,7 @@ async fn classical_server_falls_back_under_hybrid_first() {
 
 #[tokio::test]
 async fn classical_server_fails_closed_under_hybrid_required() {
-    if skip_without_tools() {
-        return;
-    }
+    require_tools();
     let server = Cluster::start_with_curves(CLASSICAL_ONLY_CURVES);
     let error = connect(&server, DbTlsKexPolicy::HybridRequired)
         .await
@@ -324,9 +379,7 @@ async fn classical_server_fails_closed_under_hybrid_required() {
 
 #[tokio::test]
 async fn classical_server_connects_under_classical_only() {
-    if skip_without_tools() {
-        return;
-    }
+    require_tools();
     let server = Cluster::start_with_curves(CLASSICAL_ONLY_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::ClassicalOnly)
         .await
@@ -338,13 +391,46 @@ async fn classical_server_connects_under_classical_only() {
 
 #[tokio::test]
 async fn hybrid_required_succeeds_against_hybrid_server() {
-    if skip_without_tools() {
-        return;
-    }
+    require_tools();
     let server = Cluster::start_with_curves(HYBRID_CAPABLE_CURVES);
     let observed = connect(&server, DbTlsKexPolicy::HybridRequired)
         .await
         .expect("hybrid-required connects to a hybrid server");
     assert_eq!(observed[0].group.as_deref(), Some(HYBRID_GROUP));
     assert!(!server.cert.as_os_str().is_empty());
+}
+
+#[cfg(test)]
+mod tools {
+    use super::{MIN_OPENSSL, MIN_POSTGRES_MAJOR, version_floor};
+
+    #[test]
+    fn version_floor_reads_postgres_and_openssl_banners() {
+        assert_eq!(
+            version_floor("postgres (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"),
+            Some((18, 7))
+        );
+        assert_eq!(
+            version_floor("OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026)"),
+            Some((3, 5))
+        );
+        assert_eq!(version_floor("initdb (PostgreSQL) 18"), Some((18, 0)));
+        assert_eq!(version_floor("no version here"), None);
+    }
+
+    #[test]
+    fn version_floor_rejects_the_old_toolchain() {
+        for banner in ["postgres (PostgreSQL) 17.12", "postgres (PostgreSQL) 16.16"] {
+            let version = version_floor(banner).expect("parses");
+            assert!(
+                version.0 < MIN_POSTGRES_MAJOR,
+                "{banner} must be below the floor"
+            );
+        }
+        let openssl = version_floor("OpenSSL 3.0.22 4 Nov 2025").expect("parses");
+        assert!(
+            openssl < MIN_OPENSSL,
+            "bookworm OpenSSL must be below the floor"
+        );
+    }
 }
