@@ -198,13 +198,14 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     expected_registry expected_artifact expected_registry_name expected_registry_kind; do
     [[ -n "$file" ]] || continue
     checked=$((checked + 1))
-    if [[ ! -f "$state_dir/tools/$file" ]] && [[ ! -f "$state_dir/channels/$file" ]]; then
-      say "DRIFT: $key: recorded artifact $file is missing on disk"
+    local artifact_dir="$state_dir/tools"
+    [[ "$expected_registry_kind" != "channels" ]] || artifact_dir="$state_dir/channels"
+    if [[ ! -f "$artifact_dir/$file" ]]; then
+      say "DRIFT: $key: recorded artifact $file is missing from $artifact_dir"
       drift=$((drift + 1))
       continue
     fi
-    local installed="$state_dir/tools/$file"
-    [[ -f "$installed" ]] || installed="$state_dir/channels/$file"
+    local installed="$artifact_dir/$file"
     actual_sha="$(extension_artifact_sha256 "$installed")"
     if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
       say "DRIFT: $key: $file does not match its install record (sha256 $actual_sha != $expected_sha)"
