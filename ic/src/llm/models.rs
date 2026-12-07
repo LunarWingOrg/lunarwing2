@@ -11,13 +11,12 @@ pub(crate) async fn fetch_ollama_models(base_url: &str) -> Vec<(String, String)>
     ];
 
     let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::new();
+    let client = crate::net::tls_kex::observed_client();
 
-    let resp = match client
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
+    let resp = match crate::net::tls_kex::send_observed(
+        client.get(&url).timeout(std::time::Duration::from_secs(5)),
+    )
+    .await
     {
         Ok(r) if r.status().is_success() => r,
         Ok(_) => return static_defaults,
@@ -69,13 +68,13 @@ pub(crate) async fn fetch_openai_compatible_models(
     }
 
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::new();
+    let client = crate::net::tls_kex::observed_client();
     let mut req = client.get(&url).timeout(std::time::Duration::from_secs(5));
     if let Some(key) = cached_key {
         req = req.bearer_auth(key);
     }
 
-    let resp = match req.send().await {
+    let resp = match crate::net::tls_kex::send_observed(req).await {
         Ok(r) if r.status().is_success() => r,
         _ => return vec![],
     };
