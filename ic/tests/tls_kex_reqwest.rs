@@ -17,11 +17,8 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use base64::Engine;
 use rig_core::client::CompletionClient;
 use rig_core::completion::{AssistantContent, CompletionModel};
-use rig_core::http_client::{HttpClientExt, Request};
-use rig_core::streaming::StreamingCompletionModel;
 
 use lunarwing::net::tls_kex::{self, TlsKexPolicy};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -367,54 +364,30 @@ async fn run(
     (client_result, server_handshake_ok)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[tracing_test::traced_test]
-async fn classical_server_fails_closed_under_hybrid_required() {
+async fn explicit_reqwest_policy_cases_pass_with_one_process_provider() {
     tls_kex::activate().expect("test process provider activates");
     let certs = certificate();
     let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridRequired, &certs).await;
     assert!(!server_ok, "the server side must reject the offer too");
     assert!(client.is_err(), "client must fail: {client:?}");
-}
 
-#[tokio::test]
-#[tracing_test::traced_test]
-async fn hybrid_server_negotiates_hybrid_under_hybrid_required() {
-    tls_kex::activate().expect("test process provider activates");
-    let certs = certificate();
     let (client, server_ok) = run(HYBRID, TlsKexPolicy::HybridRequired, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519MLKEM768".to_string()), client);
     assert_kex_row!(TlsKexPolicy::HybridRequired, "X25519MLKEM768");
-}
 
-#[tokio::test]
-#[tracing_test::traced_test]
-async fn classical_server_is_reported_under_hybrid_first() {
-    tls_kex::activate().expect("test process provider activates");
-    let certs = certificate();
     let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::HybridFirst, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519".to_string()), client);
     assert_kex_row!(TlsKexPolicy::HybridFirst, "X25519");
-}
 
-#[tokio::test]
-#[tracing_test::traced_test]
-async fn classical_server_is_reported_under_classical_only() {
-    tls_kex::activate().expect("test process provider activates");
-    let certs = certificate();
     let (client, server_ok) = run(CLASSICAL, TlsKexPolicy::ClassicalOnly, &certs).await;
     assert!(server_ok);
     assert_eq!(Ok("X25519".to_string()), client);
     assert_kex_row!(TlsKexPolicy::ClassicalOnly, "X25519");
-}
 
-#[tokio::test]
-#[tracing_test::traced_test]
-async fn hybrid_server_is_rejected_under_classical_only() {
-    tls_kex::activate().expect("test process provider activates");
-    let certs = certificate();
     let (client, server_ok) = run(HYBRID, TlsKexPolicy::ClassicalOnly, &certs).await;
     assert!(!server_ok);
     assert!(client.is_err(), "client must fail: {client:?}");
