@@ -32,10 +32,10 @@ internal opencode headless server.
   and the v1 `options.baseURL` upstream migrates, which wins on disagreement)
   and fails closed — an unresolvable provider, an empty/absent provider set, an
   unparseable config, a non-object `providers` and a `model` naming an unknown
-  provider are all 409; documents in a session/workspace subdirectory are found
-  too. It does not see a per-model `baseURL` override, URL variables (compared
-  unexpanded), a package that builds its own URL, documents above the
-  workspace, or a coordinated record rewrite. Full list:
+  provider are all 409; a session rooted in a workspace subdirectory is walked
+  from there too. It does not see a per-model `baseURL` override, URL
+  variables (compared unexpanded), a package that builds its own URL, documents
+  above the workspace, or a coordinated record rewrite. Full list:
   `docs/ops/WORKER-CONTAINERS.md` § "Runtime LLM endpoint is an agent-writable
   lever". WI#1071: a discovered project document that exists but cannot be
   scored (0600 against the bridge uid, a planted FIFO, one bad byte) is itself
@@ -47,7 +47,11 @@ internal opencode headless server.
   error still fails. WI#1084: the allowances are a subset of upstream's and
   reject what `jsonc-parser` rejects (an unterminated block comment, bare
   `NaN`/`Infinity`, the degenerate `{,}`), so a document upstream ignores
-  cannot repair a drift and answer 200 here.
+  cannot repair a drift and answer 200 here. WI#1088: discovery and merge
+  order match upstream — the session chain alone (no workspace child, which
+  `fs.up` never reads) and all direct files before every `.opencode` document,
+  so a `.opencode` document outranks a nearer direct one instead of the
+  depth-only sort's false 200.
 - `config/managed/opencode.json` — WI#665/WI#947: installed by the Dockerfile to `/etc/opencode/opencode.json` (root:root 0444). Managed settings outrank every other config layer, so it carries only `policies` and `automations: false`: managed wildcard allows for all eight enforced actions followed, for `integration.use`, by the `opencode*` deny (WI#745). It withholds the Console Library (instructions, skills) and the Console config merge's providers, MCP servers and web-search selection, and its managed allows outrank every Console policy statement. The automation off switch outranks project and task config; no other ordinary managed key is allowed. It does not stop the plugin's requests. `/etc/opencode` must hold this one file and nothing else: upstream also loads a sibling `opencode.jsonc` from the managed directory, above `opencode.json`. Evaluation: `scripts/console_policy_eval.py`; assertions: `scripts/exposure_policy_assert.py` (`check_managed_policy`, `check_installed_managed_policy`) and the out-of-band verifier's member check. WI#996: the Console library (instructions, skills) is per-Location plugin state, not config — `packages/core/src/config/integration.ts:32-38` allow-lists only providers, mcp, policies and websearch; the plugin adds the instruction files at `packages/core/src/plugin/provider/opencode.ts:513` and the skills at `:514-517`. That path already existed at v2.4.2; the reason the session Location stays silent after the credential is created at v2.4.3 is not identified (by source the global `Credential.Event.Switched` should refresh it, `opencode.ts:585`). The evaluator therefore reloads the Locations (`POST /api/location/reload`) after creating the credential as a workaround, re-checked at every bump, then reads the Console skill from `/api/skill` and the Console instruction from the `session.instructions.updated` events on `GET /api/event`. A PASS needs every control to observe both and the instruction baseline, and every guarded run to observe neither; a control missing either, a run missing the baseline, or run 7 lacking the Console document with both deny statements is INCONCLUSIVE (exit 2), and a guarded run showing either is a FAIL.
 
 ## Protocol Compatibility
@@ -246,7 +250,8 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
 
 - `scripts/config_integrity.py` — WI#1039: resolves each provider's effective
   `baseURL` from the lane config plus every project document discovered walking
-  up from the session directory (and workspace children), and compares it to
+  up from the session directory (`OPENCODE_SESSION_DIR` when set; no workspace
+  children, WI#1088), and compares it to
   the boot-recorded render. WI#1046: both endpoint spellings (`settings.baseURL`,
   v1 `options.baseURL`, the latter winning), and fail closed — unresolved
   endpoint, empty provider set, unparseable config and an unknown selected
@@ -267,7 +272,11 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
   comma is read, not rejected. WI#1084: the dialect is a subset of upstream's —
   an unterminated block comment, bare `NaN`/`Infinity`, and the degenerate
   `{,}` are syntax errors like any other, so a repairing document upstream
-  drops cannot mask a live drift. The lane config path is `OPENCODE_CONFIG` or, absent that,
+  drops cannot mask a live drift. WI#1088: documents merge in upstream's order
+  — every direct `opencode.json`/`.jsonc` first, then every `.opencode`
+  document, depth only within a class — so a `.opencode` document outranks a
+  deeper direct file instead of the depth-only sort's false 200, and a
+  document in an untracked workspace child is not read at all. The lane config path is `OPENCODE_CONFIG` or, absent that,
   `$WORKSPACE_ROOT/.opencode/opencode2.json` (the entrypoint's default; the
   build-time started-entrypoint smoke exports `WORKSPACE_ROOT` but not
   `OPENCODE_CONFIG`, WI#1042).

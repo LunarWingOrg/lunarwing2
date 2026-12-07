@@ -10,6 +10,10 @@ WI#1071: a discovered project document that exists but cannot be read is the
 same class. ``ResolveTests`` carries the split-uid case (a 0600 repointing
 document the health server's uid cannot open) as a reader stub, the mode half
 on the real reader, and the not-regular plants; absent documents stay green.
+
+WI#1088: discovery is the session chain alone (no workspace child) and
+documents merge direct-then-``.opencode``. The ordering cases sit next to
+``test_nearest_document_wins``; the over-scope case is pinned as *not* seen.
 """
 
 from __future__ import annotations
