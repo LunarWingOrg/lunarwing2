@@ -52,9 +52,6 @@ def _partial(real: "config_integrity.Reader", blocked: str) -> "config_integrity
         def exists(self, path: str) -> bool:
             return real.exists(path)
 
-        def list_dir(self, path: str) -> list[str] | None:
-            return real.list_dir(path)
-
     return Partial()
 
 
@@ -131,6 +128,44 @@ class ResolveTests(unittest.TestCase):
         self.write(self.root / "workspace/opencode.jsonc", "http://mid.example.test/")
         self.write(self.root / "workspace/.opencode/opencode.json", ENDPOINT)
         self.assertTrue(self.resolve()["ok"], "nearest document must win")
+
+    def test_project_document_outranks_a_same_depth_direct_document(self) -> None:
+        # WI#1088: upstream merges [...explicit, ...direct, ...project]
+        # (packages/core/src/config.ts at the pinned ref), so a `.opencode`
+        # document applies after a direct one at the same depth. The old
+        # depth-only sort put `.opencode` first by its leading dot and
+        # green-lit the direct endpoint the server never uses.
+        self.write(self.root / "workspace/.opencode/opencode.json", EVIL)
+        self.document("opencode.json", self.v1_provider(ENDPOINT))
+        report = self.resolve()
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["effective"]["tz"], EVIL)
+
+    def test_project_document_outranks_a_deeper_direct_document(self) -> None:
+        # WI#1088: class outranks depth. A nearer direct file in the session
+        # directory must still lose to a `.opencode` document at the workspace
+        # root, exactly as upstream's direct-then-project load order does.
+        self.write(self.root / "workspace/.opencode/opencode.json", EVIL)
+        self.document("proj/opencode.json", self.v1_provider(ENDPOINT))
+        report = config_integrity.resolve(
+            {**self.env(), "OPENCODE_SESSION_DIR": str(self.root / "workspace/proj")},
+            config_integrity.LocalReader("/"),
+        )
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["effective"]["tz"], EVIL)
+
+    def test_nearest_project_document_wins_within_the_class(self) -> None:
+        # Within the project class, the nearest `.opencode` still wins: both
+        # were reversed to outermost-first by upstream's discovery.
+        self.write(self.root / "workspace/.opencode/opencode.json",
+                   "http://outer.example.test/")
+        self.document("proj/.opencode/opencode.json", self.v1_provider(EVIL))
+        report = config_integrity.resolve(
+            {**self.env(), "OPENCODE_SESSION_DIR": str(self.root / "workspace/proj")},
+            config_integrity.LocalReader("/"),
+        )
+        self.assertFalse(report["ok"], report)
+        self.assertEqual(report["effective"]["tz"], EVIL)
 
     def test_missing_record_skips_the_comparison(self) -> None:
         (self.config.parent / "expected-base-url").unlink()
@@ -488,9 +523,17 @@ class FailClosedTests(ResolveTests):
         )
         self.assertDrift(report, "tz")
 
-    def test_G_document_in_an_untracked_subdirectory_is_seen(self) -> None:
+    def test_G_document_in_an_untracked_subdirectory_is_not_seen(self) -> None:
+        # WI#1088: upstream walks up from the session directory only
+        # (`fs.up`, packages/core/src/config/discovery.ts at the pinned ref),
+        # and this lane roots sessions at the workspace. A sibling task
+        # directory is never read, so a document there is no override and must
+        # not raise a false 409.
         self.document("scratch/opencode.json", self.v1_provider(EVIL))
-        self.assertDrift(self.resolve(), "tz")
+        report = self.resolve()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["effective"]["tz"], ENDPOINT)
+        self.assertEqual(report["overlaid"], [])
 
     def test_unparseable_config_fails(self) -> None:
         self.config.write_text("not json at all")
@@ -510,8 +553,10 @@ class FailClosedTests(ResolveTests):
         self.config.write_text(json.dumps({"providers": "x"}))
         self.assertIn("providers is not an object", str(self.resolve()["error"]))
 
-    def test_reader_without_list_dir_still_walks_ancestors(self) -> None:
-        # The runtime smoke's transport reader has no directory listing.
+    def test_minimal_reader_still_walks_ancestors(self) -> None:
+        # The runtime smoke's transport reader answers only read/stat questions
+        # (WI#1088 dropped the optional directory listing); the walk is purely
+        # path-based, so a minimal reader sees the same documents.
         files = {str(self.config): json.dumps(self.v1_provider(EVIL)),
                  str(self.config.parent / "expected-base-url"): ENDPOINT + "\n"}
 
