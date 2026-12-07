@@ -44,7 +44,10 @@ internal opencode headless server.
   upstream's dialect (`jsonc-parser` with `allowTrailingComma`,
   `packages/core/src/config.ts` at the pinned ref), so a comment or trailing
   comma is an override, not an unreadable document, while a genuine syntax
-  error still fails.
+  error still fails. WI#1084: the allowances are a subset of upstream's and
+  reject what `jsonc-parser` rejects (an unterminated block comment, bare
+  `NaN`/`Infinity`, the degenerate `{,}`), so a document upstream ignores
+  cannot repair a drift and answer 200 here.
 - `config/managed/opencode.json` — WI#665/WI#947: installed by the Dockerfile to `/etc/opencode/opencode.json` (root:root 0444). Managed settings outrank every other config layer, so it carries only `policies` and `automations: false`: managed wildcard allows for all eight enforced actions followed, for `integration.use`, by the `opencode*` deny (WI#745). It withholds the Console Library (instructions, skills) and the Console config merge's providers, MCP servers and web-search selection, and its managed allows outrank every Console policy statement. The automation off switch outranks project and task config; no other ordinary managed key is allowed. It does not stop the plugin's requests. `/etc/opencode` must hold this one file and nothing else: upstream also loads a sibling `opencode.jsonc` from the managed directory, above `opencode.json`. Evaluation: `scripts/console_policy_eval.py`; assertions: `scripts/exposure_policy_assert.py` (`check_managed_policy`, `check_installed_managed_policy`) and the out-of-band verifier's member check. WI#996: the Console library (instructions, skills) is per-Location plugin state, not config — `packages/core/src/config/integration.ts:32-38` allow-lists only providers, mcp, policies and websearch; the plugin adds the instruction files at `packages/core/src/plugin/provider/opencode.ts:513` and the skills at `:514-517`. That path already existed at v2.4.2; the reason the session Location stays silent after the credential is created at v2.4.3 is not identified (by source the global `Credential.Event.Switched` should refresh it, `opencode.ts:585`). The evaluator therefore reloads the Locations (`POST /api/location/reload`) after creating the credential as a workaround, re-checked at every bump, then reads the Console skill from `/api/skill` and the Console instruction from the `session.instructions.updated` events on `GET /api/event`. A PASS needs every control to observe both and the instruction baseline, and every guarded run to observe neither; a control missing either, a run missing the baseline, or run 7 lacking the Console document with both deny statements is INCONCLUSIVE (exit 2), and a guarded run showing either is a FAIL.
 
 ## Protocol Compatibility
@@ -259,7 +262,12 @@ candidate smoke; `scripts/runtime_smoke.py` also runs against a live container.
   launchers `rm -rf` the record before writing it and `LocalReader` only opens
   regular files, so an agent plant at the record path (FIFO/dir/symlink) cannot
   crash-loop the boot or wedge `/config`; an unreadable config or record is a
-  hard 409, never a pass (WI#1047). The lane config path is `OPENCODE_CONFIG` or, absent that,
+  hard 409, never a pass (WI#1047). WI#1080: documents are parsed in upstream's
+  `jsonc-parser` dialect (`allowTrailingComma`), so a comment or trailing
+  comma is read, not rejected. WI#1084: the dialect is a subset of upstream's —
+  an unterminated block comment, bare `NaN`/`Infinity`, and the degenerate
+  `{,}` are syntax errors like any other, so a repairing document upstream
+  drops cannot mask a live drift. The lane config path is `OPENCODE_CONFIG` or, absent that,
   `$WORKSPACE_ROOT/.opencode/opencode2.json` (the entrypoint's default; the
   build-time started-entrypoint smoke exports `WORKSPACE_ROOT` but not
   `OPENCODE_CONFIG`, WI#1042).
