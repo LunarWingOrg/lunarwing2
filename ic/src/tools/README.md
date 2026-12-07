@@ -229,9 +229,30 @@ When the installed semver is strictly older, it emits one `warn!` per
 extension naming both versions and a summarizing warning with the affected
 names; the operator response is to reinstall the extension so the release
 build replaces the stale guest. The check is advisory only: it does not
-block startup, auto-upgrade, or change install state, and it skips entries
-whose versions are missing or non-semver because those cannot be proven
-stale. A locally newer build is not reported.
+block startup, auto-upgrade, or change install state, so it runs as a
+background task rather than on the boot path. A locally newer build is not
+reported.
+
+The audit reports its own coverage instead of treating an empty result as a
+clean bill: `StaleBuildReport` carries `compared`, `unverifiable`,
+`absent_from_registry` and `scan_failures` alongside the stale entries.
+
+- A directory that cannot be scanned, or a capabilities file that cannot be
+  read or parsed, emits its own `warn!` and is counted; it is never silently
+  skipped.
+- A missing or non-semver version is counted as unverifiable, because the
+  audit cannot prove that build stale.
+- An installed extension whose name the bundled registry does not pin is
+  counted as absent, not flagged: it may be a custom/local build just as
+  easily as an extension removed from this release, and no registry version
+  exists to compare against. It is logged at `debug!` per entry.
+- The summary line always states the counts, so "no stale builds" is
+  distinguishable from "could not look".
+
+The audit proves the build half of a stale-channel symptom only. A wrong
+stored credential or a setup error is invisible to a version comparison and
+is not reported here; the 2.2.3 WeeChat 401 evidence needed both a rebuild
+and a corrected password/setup.
 
 ### Tool-result images (multimodal tool output)
 
