@@ -345,6 +345,7 @@ mod tests {
             "display_name": "Gotify",
             "kind": "tool",
             "version": "0.1.0",
+            "wit_version": "0.3.0",
             "description": "Send push notifications via Gotify",
             "keywords": ["messaging"],
             "source": {
@@ -369,6 +370,7 @@ mod tests {
         assert_eq!(manifest.name, "gotify");
         assert_eq!(manifest.kind, ManifestKind::Tool);
         assert_eq!(manifest.version.as_deref(), Some("0.1.0"));
+        assert_eq!(manifest.wit_version.as_deref(), Some("0.3.0"));
         assert!(manifest.tags.contains(&"default".to_string()));
 
         let entry = manifest.to_registry_entry().unwrap();
@@ -395,6 +397,7 @@ mod tests {
         assert_eq!(manifest.kind, ManifestKind::Channel);
         assert!(manifest.auth_summary.is_none());
         assert!(manifest.artifacts.is_empty());
+        assert!(manifest.wit_version.is_none());
 
         let entry = manifest.to_registry_entry().unwrap();
         assert_eq!(entry.kind, ExtensionKind::WasmChannel);
