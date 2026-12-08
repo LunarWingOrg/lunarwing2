@@ -30,9 +30,18 @@
 #       "ssh-tool": {"kind":"tool","file":"ssh-tool.wasm","sha256":"…",
 #                    "bytes":N,"artifact_version":"0.1.12",
 #                    "registry_version":"0.1.12","source":"tools-src/ssh",
-#                    "release":"2.2.4","source_commit":"…"}
+#                    "rebuilt":true,"release":"2.2.4","source_commit":"…"}
 #     }
 #   }
+#
+# `rebuilt` records whether the installed bytes were produced by the build that
+# wrote this entry. `install_wasm_tenant` names the artifacts whose source was
+# not rebuilt; their previous entry is preserved verbatim (or, with no previous
+# entry, written with `rebuilt: false` and no release/commit claim), so a record
+# written after a skipped build can never launder a stale artifact into
+# "current". Release and commit are only stamped for artifacts actually rebuilt
+# from that checkout — the record is a measurement of the install, not a copy
+# of the checkout's identity.
 #
 # A refresh is safe to repeat: only `.wasm`, capabilities and this record are
 # rewritten. Tenant configuration, secrets and channel state live elsewhere
@@ -122,15 +131,62 @@ extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
   [[ "$lagging" -eq 0 ]]
 }
 
-# Installed artifact version as reported by extension_info: the capabilities
-# file's `version`. Falls back to the registry baseline, then "unknown".
-extension_artifact_version() {  # <capabilities_file> <registry_version>
+# Installed artifact version as declared by its capabilities file. This is the
+# artifact's own identity; it is not substituted from the registry baseline
+# (doing so made a version-vs-baseline comparison circular) and is "unknown"
+# when the file declares nothing.
+extension_artifact_version() {  # <capabilities_file>
   local version=""
   if [[ -f "$1" ]]; then
     version="$(jq -r '.version // empty' "$1" 2>/dev/null || true)"
   fi
-  [[ -n "$version" ]] || version="$2"
   printf '%s' "${version:-unknown}"
+}
+
+# Recorded install directory for one artifact: `channels` only when the record
+# says so, `tools` otherwise (including records written before the field).
+extension_artifact_dir() {  # <state_dir> <registry_kind>
+  if [[ "$2" == channels ]]; then
+    printf '%s/channels' "$1"
+  else
+    printf '%s/tools' "$1"
+  fi
+}
+
+# Whether <key> is one of the artifacts whose source was not rebuilt in this
+# install. The remaining arguments are the skipped keys.
+extension_artifact_is_skipped() {  # <key> <skipped-key>...
+  local key="$1" candidate
+  shift
+  for candidate in "$@"; do
+    [[ "$candidate" == "$key" ]] && return 0
+  done
+  return 1
+}
+
+# Measured identity of one installed artifact: the bytes actually on disk and
+# the version its capabilities file declares. Nothing here comes from the
+# checkout, so the values stay true however the checkout moves. Empty when the
+# artifact file is absent.
+extension_artifact_measure() {  # <kind> <file> <registry_version> <source> <cap_file>
+  local kind="$1" file="$2" registry_version="$3" source="$4" cap_file="$5"
+  [[ -f "$file" ]] || return 0
+  local name sha bytes artifact_version
+  name="$(basename -- "$file")"
+  sha="$(extension_artifact_sha256 "$file")"
+  bytes="$(stat -c '%s' -- "$file" 2>/dev/null || printf '0')"
+  artifact_version="$(extension_artifact_version "$cap_file")"
+  jq -n \
+    --arg kind "$kind" \
+    --arg file "$name" \
+    --arg sha256 "$sha" \
+    --argjson bytes "${bytes:-0}" \
+    --arg artifact_version "$artifact_version" \
+    --arg registry_version "$registry_version" \
+    --arg source "$source" \
+    '{kind: $kind, file: $file, sha256: $sha256, bytes: $bytes,
+      artifact_version: $artifact_version, registry_version: $registry_version,
+      source: $source}'
 }
 
 # Release recorded for one installed artifact, or "unknown".
@@ -142,45 +198,48 @@ extension_artifact_recorded_release() {  # <state_dir> <artifact_key>
     || printf 'unknown'
 }
 
-# One JSON object for an installed artifact, or empty when the file is absent.
-extension_artifact_entry() {  # <kind> <key> <file> <registry_version> <source> <cap_file> <release> <commit>
-  local kind="$1" key="$2" file="$3" registry_version="$4" source="$5"
-  local cap_file="$6" release="$7" commit="$8"
-  [[ -f "$file" ]] || return 0
-  local name sha bytes artifact_version
-  name="$(basename -- "$file")"
-  sha="$(extension_artifact_sha256 "$file")"
-  bytes="$(stat -c '%s' -- "$file" 2>/dev/null || printf '0')"
-  artifact_version="$(extension_artifact_version "$cap_file" "$registry_version")"
-  jq -n \
-    --arg kind "$kind" \
-    --arg file "$name" \
-    --arg sha256 "$sha" \
-    --argjson bytes "${bytes:-0}" \
-    --arg artifact_version "$artifact_version" \
-    --arg registry_version "$registry_version" \
-    --arg source "$source" \
-    --arg release "$release" \
-    --arg source_commit "$commit" \
-    '{kind: $kind, file: $file, sha256: $sha256, bytes: $bytes,
-      artifact_version: $artifact_version, registry_version: $registry_version,
-      source: $source, release: $release, source_commit: $source_commit}'
+# One JSON record entry for an installed artifact rebuilt by this install, or
+# empty when the file is absent. Provenance is merged onto the measured fields
+# so nothing about the bytes comes from the checkout.
+extension_artifact_entry() {  # <measure-json> <registry_name> <registry_kind> <release> <commit>
+  local measured="$1" registry_name="$2" registry_kind="$3"
+  local release="$4" commit="$5"
+  [[ -n "$measured" ]] || return 0
+  jq -c --arg name "$registry_name" --arg kind_dir "$registry_kind" \
+    --arg release "$release" --arg source_commit "$commit" \
+    '. + {registry_name: $name, registry_kind: $kind_dir,
+          rebuilt: true, release: $release, source_commit: $source_commit}' \
+    <<<"$measured"
+}
+
+# Previous record entry for one key, or empty. Used to carry an artifact's real
+# provenance across an install that did not rebuild it.
+extension_artifact_prior_entry() {  # <record> <key>
+  local record="$1" key="$2"
+  [[ -f "$record" ]] || return 0
+  jq -c --arg key "$key" '(.artifacts // {})[$key] // empty' "$record" 2>/dev/null \
+    || true
 }
 
 # Record the provenance of every installed artifact. Called by
 # install_wasm_tenant after the copy step, before the tenant chown, so the
-# record ships tenant-owned with the artifacts it describes. Returns nonzero
-# only when jq or the atomic rename fails; callers warn and continue.
-extension_artifacts_write() {  # <state_dir> <repo>
+# record ships tenant-owned with the artifacts it describes. Skipped keys (the
+# artifacts whose source was not rebuilt in this install) keep their previous
+# entry verbatim; with no previous entry they are recorded as `rebuilt: false`
+# with no release/commit claim, so this write can never re-stamp a stale
+# artifact with the checkout's identity. Returns nonzero only when jq or the
+# atomic rename fails; callers warn and continue.
+extension_artifacts_write() {  # <state_dir> <repo> [skipped-key ...]
   local state_dir="$1" repo="$2"
-  local release commit installed_at record tmp
+  shift 2
+  local release commit installed_at record tmp skipped_count=0
   release="$(extension_release_version "$repo")"
   commit="$(extension_source_commit "$repo")"
   installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   record="$(extension_artifacts_file "$state_dir")"
   tmp="${record}.tmp.$$"
 
-  local artifacts='{}' dir file base key entry registry_version
+  local artifacts='{}' dir file base key entry registry_version measured prior
   for dir in tools channels; do
     local kind="tool" source_root="tools-src" suffix="-tool"
     [[ "$dir" == channels ]] && { kind="channel"; source_root="channels-src"; suffix=""; }
@@ -196,12 +255,26 @@ extension_artifacts_write() {  # <state_dir> <repo>
         source="$source_root/$registry_name"
       fi
       registry_version="$(extension_registry_version "$repo" "$dir" "$registry_name")"
-      entry="$(extension_artifact_entry "$kind" "$key" "$state_dir/$dir/$file" \
+      measured="$(extension_artifact_measure "$kind" "$state_dir/$dir/$file" \
         "$registry_version" "$source" \
-        "$state_dir/$dir/${base}.capabilities.json" "$release" "$commit")"
+        "$state_dir/$dir/${base}.capabilities.json")"
+      [[ -n "$measured" ]] || continue
+      if extension_artifact_is_skipped "$key" "$@"; then
+        skipped_count=$((skipped_count + 1))
+        prior="$(extension_artifact_prior_entry "$record" "$key")"
+        if [[ -n "$prior" ]]; then
+          entry="$prior"
+        else
+          entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
+            '. + {registry_name: $name, registry_kind: $kind_dir,
+                  rebuilt: false, release: "unknown",
+                  source_commit: "unknown"}' <<<"$measured")" || return 1
+        fi
+      else
+        entry="$(extension_artifact_entry "$measured" "$registry_name" \
+          "$dir" "$release" "$commit")" || return 1
+      fi
       [[ -n "$entry" ]] || continue
-      entry="$(jq --arg name "$registry_name" --arg kind_dir "$dir" \
-        '. + {registry_name: $name, registry_kind: $kind_dir}' <<<"$entry")" || return 1
       artifacts="$(jq --arg key "$key" --argjson entry "$entry" \
         '. + {($key): $entry}' <<<"$artifacts")" || return 1
     done
@@ -212,9 +285,10 @@ extension_artifacts_write() {  # <state_dir> <repo>
     --arg release "$release" \
     --arg source_commit "$commit" \
     --arg installed_at "$installed_at" \
+    --argjson skipped "$skipped_count" \
     --argjson artifacts "$artifacts" \
     '{version: $schema, release: $release, source_commit: $source_commit,
-      installed_at: $installed_at, artifacts: $artifacts}' >"$tmp" \
+      installed_at: $installed_at, skipped: $skipped, artifacts: $artifacts}' >"$tmp" \
     || { rm -f "$tmp"; return 1; }
   mv -f "$tmp" "$record"
 }
@@ -250,13 +324,14 @@ extension_artifacts_verify() {  # <state_dir> <repo>
 
   local key file expected_sha expected_release expected_commit
   local expected_registry expected_artifact expected_registry_name expected_registry_kind
-  local actual_sha actual_version current_registry
+  local expected_rebuilt actual_sha actual_version current_registry baseline
   while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
-    expected_registry expected_artifact expected_registry_name expected_registry_kind; do
+    expected_registry expected_artifact expected_registry_name expected_registry_kind \
+    expected_rebuilt; do
     [[ -n "$file" ]] || continue
     checked=$((checked + 1))
-    local artifact_dir="$state_dir/tools"
-    [[ "$expected_registry_kind" != "channels" ]] || artifact_dir="$state_dir/channels"
+    local artifact_dir
+    artifact_dir="$(extension_artifact_dir "$state_dir" "$expected_registry_kind")"
     if [[ ! -f "$artifact_dir/$file" ]]; then
       say "DRIFT: $key: recorded artifact $file is missing from $artifact_dir"
       drift=$((drift + 1))
@@ -270,23 +345,50 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       drift=$((drift + 1))
       continue
     fi
-    actual_version="$(extension_artifact_version "${installed%.wasm}.capabilities.json" "$expected_registry")"
-    if [[ "$actual_version" != "$expected_artifact" ]]; then
+    if [[ "$expected_rebuilt" == "false" ]]; then
+      # Kept across an install that did not rebuild it: there is no build
+      # provenance to prove it belongs to this checkout, so it cannot be
+      # reported current just because its bytes are unchanged.
+      say "LAGGING: $key: artifact was not rebuilt by the last install; its build provenance is unknown"
+      say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    actual_version="$(extension_artifact_version "${installed%.wasm}.capabilities.json")"
+    if [[ "$actual_version" != "unknown" && "$expected_artifact" != "unknown" \
+      && "$actual_version" != "$expected_artifact" ]]; then
       say "DRIFT: $key: capabilities version $actual_version != recorded $expected_artifact"
       drift=$((drift + 1))
       continue
     fi
+    # The installed artifact's own declared version is compared with the
+    # registry baseline shipped by the checkout, record or no record. Comparing
+    # it with the record's artifact_version instead would be circular: that
+    # field was copied from this same caps file at write time, and a record
+    # would then suppress the only check that still catches a stale build.
+    if [[ "$actual_version" != "unknown" && "$expected_registry_name" != "unknown" \
+      && "$expected_registry_kind" != "unknown" ]]; then
+      baseline="$(extension_registry_version "$repo" "$expected_registry_kind" \
+        "$expected_registry_name")"
+      if [[ "$baseline" != "unknown" ]] \
+        && extension_version_is_older "$actual_version" "$baseline"; then
+        say "LAGGING: $key: installed build $actual_version lags registry baseline $baseline"
+        say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
+        drift=$((drift + 1))
+        continue
+      fi
+    fi
     if [[ "$expected_release" != "unknown" && "$release" != "unknown" \
       && "$expected_release" != "$release" ]]; then
       say "LAGGING: $key: artifact built by release $expected_release; checkout is $release"
-      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
       drift=$((drift + 1))
       continue
     fi
     if [[ "$expected_commit" != "unknown" && "$commit" != "unknown" \
       && "$expected_commit" != "$commit" ]]; then
       say "LAGGING: $key: artifact built from ${expected_commit:0:12}; checkout is ${commit:0:12}"
-      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
       drift=$((drift + 1))
       continue
     fi
@@ -295,7 +397,7 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       current_registry="$(extension_registry_version "$repo" "$expected_registry_kind" "$expected_registry_name")"
       if [[ "$current_registry" != "unknown" && "$expected_registry" != "$current_registry" ]]; then
         say "LAGGING: $key: installed against registry baseline $expected_registry; checkout expects $current_registry"
-        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' after a fresh build"
+        say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>' after a fresh build"
         drift=$((drift + 1))
         continue
       fi
@@ -306,7 +408,8 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     [.key, (.value.file // ""), (.value.sha256 // ""), (.value.release // "unknown"),
      (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
      (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
-     (.value.registry_kind // "unknown")] | @tsv
+     (.value.registry_kind // "unknown"),
+     (if .value.rebuilt == false then "false" else "true" end)] | @tsv
   ' "$record")
 
   if [[ "$artifact_count" -eq 0 ]]; then
