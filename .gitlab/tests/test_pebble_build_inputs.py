@@ -259,6 +259,14 @@ class TaskShellToolchainPathTests(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, smoke)
 
+    def test_every_pebble_build_runs_the_ssh_image_smoke(self):
+        build_lib = (ROOT / "ic/scripts/mt-admin-lib/05-tenant-build.sh").read_text(encoding="utf-8")
+        self.assertIn('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$build_tag"', build_lib)
+        self.assertLess(
+            build_lib.index('"$smoke_script" ssh "$build_tag"'),
+            build_lib.index('"$smoke_script" image "$fat_candidate"'),
+        )
+
     def test_fat_pebble_builds_run_the_smoke_probe(self):
         # mt-admin wires the smoke script into WITH_TOOLCHAINS=true builds:
         # fat builds target a candidate tag, the smoke runs against it with
