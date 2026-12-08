@@ -432,7 +432,7 @@ for tool in $TOOL_NAMES; do
     echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
 
     if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
-        echo "  OK: registry pin unchanged; only the capabilities version was aligned to it."
+        echo "  OK: registry pin unchanged; only the capabilities metadata was aligned to it."
         continue
     fi
 
@@ -470,7 +470,7 @@ for channel in $CHANNEL_NAMES; do
     echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
 
     if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
-        echo "  OK: registry pin unchanged; only the capabilities version was aligned to it."
+        echo "  OK: registry pin unchanged; only the capabilities metadata was aligned to it."
         continue
     fi
 
