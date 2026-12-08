@@ -2544,18 +2544,36 @@ build_pebble_worker() {
       || die "pebble worker image build failed"
   fi
 
+  # CONTAINER_RT is passed explicitly: the smoke must probe the same store
+  # this build just wrote to (its own autodetect prefers podman, which may
+  # not be the build runtime).
+  # LUNARWING_PEBBLE_TOOLCHAIN_SMOKE is a test hook for harnesses to stub
+  # the probe; it is undocumented on purpose and only settable from the
+  # build operator's own environment.
+  #
+  # The default resolves from THIS library file's own location, not from
+  # LUNARWING_ROOT. Callers legitimately point LUNARWING_ROOT at a tenant
+  # source root, which carries no pebble4lunarwing/scripts, and the smoke is
+  # an operator-side tool: resolving through LUNARWING_ROOT made the gate
+  # fail with "No such file or directory" on a slim build whose source root
+  # was a tenant checkout (WI#1089). BASH_SOURCE is derived from the file
+  # itself, so the environment cannot redirect it the way it can
+  # LUNARWING_ROOT - which is what makes "the operator checkout, never the
+  # tenant source root" true by construction rather than by assumption.
+  local smoke_lib_dir
+  smoke_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  [[ -n "$smoke_lib_dir" ]] || die "pebble worker smoke script could not be located from ${BASH_SOURCE[0]} (WI#1089)"
+  local smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$smoke_lib_dir/../../../pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"
+  # WI#1089: the task container is given SSH_AUTH_SOCK, so every profile must
+  # ship an ssh client to use it. This is an SSH-only gate for slim images and
+  # runs before the fat toolchain gate.
+  say "smoke-checking task-container ssh client (WI#1089) ..."
+  CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$build_tag" \
+    || die "pebble worker ssh smoke check failed (WI#1089)"
   if [[ "$with_toolchains" == "true" ]]; then
     # WI#334: prove the task-shell toolchain anchors on the freshly built fat
     # image (pebble's real /bin/sh -lc spawn mode plus a sanitised shell).
-    # The slim image has no toolchains, so the probe is fat-only.
-    # CONTAINER_RT is passed explicitly: the smoke must probe the same store
-    # this build just wrote to (its own autodetect prefers podman, which may
-    # not be the build runtime).
-    # LUNARWING_PEBBLE_TOOLCHAIN_SMOKE is a test hook for harnesses to stub
-    # the probe; it is undocumented on purpose and only settable from the
-    # build operator's own environment. Production runs use the committed
-    # script from the operator checkout, never the tenant source root.
-    local smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$LUNARWING_ROOT/pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"
+    # The slim image has no toolchains, so the toolchain probe is fat-only.
     say "smoke-checking task-shell toolchain anchors (WI#334) ..."
     CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$fat_candidate" \
       || die "pebble worker task-shell toolchain smoke check failed (WI#334)"

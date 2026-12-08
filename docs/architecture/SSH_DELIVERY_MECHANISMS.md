@@ -8,7 +8,11 @@ Since the WI#454 non-root split, the agent-socket mount is attached to the
 lane's **task** container (`TASK_MOUNTS` in `09-worker-config.sh`), not a single
 worker container. WI#424 adds a separate network requirement for worker SSH: the
 tenant's egress allowlist must permit the destination host and port. The signing
-socket does not grant network reachability. Kimi and LunarDepth receive no SSH-agent mount.
+socket does not grant network reachability. Pebble, OpenCode and OpenCode2
+install `openssh-client` in their runtime images. Kimi and LunarDepth receive
+no SSH-agent mount; Kimi still ships `openssh-client` for direct SSH operations
+without harness-agent authentication, so an installed client alone does not
+imply agent-socket access.
 **Core design:** [`SSH_AGENT_HARNESS.md`](SSH_AGENT_HARNESS.md) — the per-tenant bridge, agent socket, secrets, and host-key verifier that all three mechanisms share.
 **Operator setup:** [`../ops/SSH-HARNESS-SETUP.md`](../ops/SSH-HARNESS-SETUP.md)
 
@@ -62,8 +66,10 @@ and how to enable it.
 WI#206) with `create_job(mode="opencode", …)`. Since WI#454 each lane runs as a
 non-root **bridge/task pair** rather than a single container: the task
 container — the one that runs agent code — has the harness's ssh-agent socket
-directory bind-mounted and `SSH_AUTH_SOCK` set, so ordinary `git`/`ssh` inside
-it authenticate through the daemon's agent. The bridge identity holds the hub
+directory bind-mounted and `SSH_AUTH_SOCK` set. Each of these three runtime
+images installs `openssh-client`, so ordinary `git`/`ssh` can execute and
+authenticate through the daemon's agent. The Pebble image smoke requires
+`command -v ssh` to succeed (WI#1089). The bridge identity holds the hub
 credential and does not get the agent socket, while the task container gets
 neither the bridge home nor its PID namespace; keys stay in the daemon, and only
 the task identity gets signing capability via the socket.

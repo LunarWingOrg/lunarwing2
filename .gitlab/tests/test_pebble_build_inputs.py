@@ -37,6 +37,19 @@ TOOLCHAIN_PROBE = (
 )
 
 
+class WorkerSshCapabilityTests(unittest.TestCase):
+    def test_pebble_installs_and_smoke_checks_ssh(self):
+        dockerfile = (ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(
+            "ca-certificates git curl procps tini openssh-client; \\\n"
+            "    command -v ssh >/dev/null;",
+            dockerfile,
+        )
+        smoke = (ROOT / "pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh").read_text(encoding="utf-8")
+        self.assertIn("ssh_probe='set -e; command -v ssh'", smoke)
+        self.assertIn('exec "${name}" /bin/sh -lc "${ssh_probe}"', smoke)
+
+
 class LockDeltaTests(unittest.TestCase):
     def setUp(self):
         self.upstream = {
@@ -246,6 +259,14 @@ class TaskShellToolchainPathTests(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, smoke)
 
+    def test_every_pebble_build_runs_the_ssh_image_smoke(self):
+        build_lib = (ROOT / "ic/scripts/mt-admin-lib/05-tenant-build.sh").read_text(encoding="utf-8")
+        self.assertIn('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$build_tag"', build_lib)
+        self.assertLess(
+            build_lib.index('"$smoke_script" ssh "$build_tag"'),
+            build_lib.index('"$smoke_script" image "$fat_candidate"'),
+        )
+
     def test_fat_pebble_builds_run_the_smoke_probe(self):
         # mt-admin wires the smoke script into WITH_TOOLCHAINS=true builds:
         # fat builds target a candidate tag, the smoke runs against it with
@@ -261,7 +282,13 @@ class TaskShellToolchainPathTests(unittest.TestCase):
         self.assertIn('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$fat_candidate"', build_lib)
         self.assertIn('"$CONTAINER_RT" tag "$fat_candidate" "$output_tag"', build_lib)
         self.assertIn('output_tag="$(worker_image_ref pebble)"', build_lib)
-        self.assertIn('LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$LUNARWING_ROOT/pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh', build_lib)
+        # WI#1089: the smoke helper is an operator-side tool, so its default
+        # resolves from mt-admin's own location rather than from
+        # LUNARWING_ROOT, which callers legitimately point at a tenant source
+        # root that carries no pebble4lunarwing/scripts.
+        self.assertIn('smoke_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"', build_lib)
+        self.assertIn('local smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$smoke_lib_dir/../../../pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"', build_lib)
+        self.assertNotIn('LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$LUNARWING_ROOT/', build_lib)
 
     def test_ci_image_build_tracks_the_new_inputs(self):
         build_script = (ROOT / ".gitlab/scripts/build-worker-image.sh").read_text(encoding="utf-8")
@@ -501,6 +528,17 @@ class SmokeScriptStubRuntimeTests(unittest.TestCase):
                 self.assertTrue(line.startswith("podman run --rm --pull=never --network=none --entrypoint "))
                 self.assertIn("example.invalid/pebble:test", line)
         self.assertIn("smoke: PASS", result.stdout)
+
+    def test_ssh_mode_is_a_single_offline_image_probe(self):
+        result = self.run_smoke("ssh", "example.invalid/pebble:test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.log_lines(),
+            [
+                "podman run --rm --pull=never --network=none --entrypoint /bin/sh "
+                "example.invalid/pebble:test -lc set -e; command -v ssh"
+            ],
+        )
 
     def test_container_rt_overrides_autodetect(self):
         # DV-1: mt-admin passes the build runtime through; the smoke must not
