@@ -2289,6 +2289,28 @@ impl ExtensionManager {
         }
     }
 
+    /// Resolve an installed extension's on-disk stem to its registry entry.
+    ///
+    /// Tenant tooling installs every tool with a `-tool` suffix (`mt-admin`
+    /// writes `gitlab-tool.wasm` for the registry's `gitlab`), so an exact-name
+    /// lookup alone leaves those installs out of the audit. The exact stem is
+    /// tried first because some entries are pinned under their suffixed name
+    /// (`cavepony-tool`).
+    async fn registry_entry_for_installed_stem(
+        &self,
+        name: &str,
+        kind: ExtensionKind,
+    ) -> Option<RegistryEntry> {
+        if let Some(entry) = self.registry.get_with_kind(name, Some(kind)).await {
+            return Some(entry);
+        }
+        if kind != ExtensionKind::WasmTool {
+            return None;
+        }
+        let bare = name.strip_suffix("-tool").filter(|bare| !bare.is_empty())?;
+        self.registry.get_with_kind(bare, Some(kind)).await
+    }
+
     /// Append the extension to the report if its installed build predates the
     /// registry pin, and count every entry the comparison could not cover.
     async fn record_stale_build(
@@ -2302,9 +2324,9 @@ impl ExtensionManager {
             report.unverifiable += 1;
             return;
         };
-        let Some(entry) = self.registry.get_with_kind(name, Some(kind)).await else {
+        let Some(entry) = self.registry_entry_for_installed_stem(name, kind).await else {
             report.absent_from_registry += 1;
-            tracing::debug!(
+            tracing::info!(
                 extension = %name,
                 kind = %kind,
                 installed_version = %installed_version,
