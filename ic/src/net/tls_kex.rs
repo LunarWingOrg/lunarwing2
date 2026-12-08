@@ -470,7 +470,15 @@ pub fn log_recorded_startup() {
     let Some(startup) = STARTUP_REPORT.get() else {
         return;
     };
-    if STARTUP_REPORT_LOGGED.swap(true, Ordering::Relaxed) {
+    log_startup_once(startup, &STARTUP_REPORT_LOGGED);
+}
+
+/// [`log_startup`] guarded by a once-flag.
+///
+/// Separate from [`log_recorded_startup`] so the no-duplicate guarantee is
+/// testable against a local flag without touching process state.
+fn log_startup_once(startup: &TlsKexStartup, logged: &AtomicBool) {
+    if logged.swap(true, Ordering::Relaxed) {
         return;
     }
     log_startup(startup);
@@ -1067,5 +1075,49 @@ mod tests {
         let outcome = reconcile_provider(&installed, &desired, TlsKexPolicy::HybridRequired, true)
             .expect("an identical offer must never fail startup");
         assert_eq!(outcome, ProviderOutcome::InForce);
+    }
+
+    /// WI#1092 acceptance: a CLI path that installs a subscriber and then the
+    /// daemon path installing another must not emit the policy decision twice.
+    #[test]
+    #[tracing_test::traced_test]
+    fn the_recorded_startup_report_is_emitted_only_once() {
+        let startup = TlsKexStartup::resolve(Some("hybrid-require"));
+        let logged = AtomicBool::new(false);
+        log_startup_once(&startup, &logged);
+        log_startup_once(&startup, &logged);
+        logs_assert(|lines: &[&str]| {
+            let warnings = lines
+                .iter()
+                .filter(|line| line.contains("unrecognised TLS KEX policy"))
+                .count();
+            if warnings == 1 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the startup decision must be reported once, got {warnings}: {lines:?}"
+                ))
+            }
+        });
+    }
+
+    /// A process that never ran [`activate`] (unit tests, embedders) must not
+    /// log a policy decision from an empty report slot.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_recorded_startup_report_that_was_never_set_logs_nothing() {
+        assert!(
+            STARTUP_REPORT.get().is_none(),
+            "another test in this binary ran activate(); this test needs a process \
+             that never activated the policy"
+        );
+        log_recorded_startup();
+        logs_assert(|lines: &[&str]| {
+            if lines.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("no startup report exists to log: {lines:?}"))
+            }
+        });
     }
 }
