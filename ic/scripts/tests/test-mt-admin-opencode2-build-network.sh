@@ -22,11 +22,15 @@ ensure_container_runtime() { :; }
 _worker_source_revision() { printf 'fixture-revision\n'; }
 _verify_opencode2_image_out_of_band() { printf 'verify:%s\n' "$1" >>"$calls"; }
 # WI#1097: opencode2 now runs the socket-lane ssh capability gate after
-# promotion. Stub it here; this harness tests the builder/network selection,
-# not the ssh probe (covered by .gitlab/tests/test_worker_ssh_agent_matrix.py).
-LUNARWING_PEBBLE_TOOLCHAIN_SMOKE=wi1097_ssh_smoke_stub
-wi1097_ssh_smoke_stub() { printf 'ssh-smoke:%s\n' "${2:-}" >>"$calls"; }
+# promotion. Stub it with a real executable (the helper invokes it as an
+# external command); this harness tests builder selection, not the ssh probe.
+wi1097_ssh_smoke_stub="$fixture/ssh-smoke-stub"
+printf '#!/bin/sh\nprintf "ssh-smoke:%%s\\n" "$2" >>"$WI1097_CALLS"\n' >"$wi1097_ssh_smoke_stub"
+chmod 0755 "$wi1097_ssh_smoke_stub"
+LUNARWING_PEBBLE_TOOLCHAIN_SMOKE="$wi1097_ssh_smoke_stub"
 export LUNARWING_PEBBLE_TOOLCHAIN_SMOKE
+WI1097_CALLS="$calls"
+export WI1097_CALLS
 
 formatted_version=4.5.0
 fallback_version='podman version 4.5.0'

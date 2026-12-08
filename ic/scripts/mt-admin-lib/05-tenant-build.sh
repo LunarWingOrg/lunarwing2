@@ -2514,12 +2514,15 @@ worker_receives_ssh_agent() {  # <lane>
 # matrix skip it.
 #
 # CONTAINER_RT is set explicitly so the probe hits the same store the build
-# wrote to. LUNARWING_PEBBLE_TOOLCHAIN_SMOKE remains the harness stub hook: it
-# is a shell function in the sourcing test, so call it in function scope.
+# wrote to. LUNARWING_PEBBLE_TOOLCHAIN_SMOKE remains a harness stub hook: the
+# existing hooking convention is a stub executable on disk, not a function, so
+# this runs as an external command. As in the WI#1089 fix, the default resolves
+# from THIS library's location (never the tenant LUNARWING_ROOT).
 worker_ssh_client_smoke() {  # <lane> <image-ref>
   local worker="$1" image_ref="$2" smoke_lib_dir smoke_script
   worker_receives_ssh_agent "$worker" || return 0
   smoke_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  [[ -n "$smoke_lib_dir" ]] || die "$worker worker smoke script could not be located from ${BASH_SOURCE[0]} (WI#1097)"
   smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$smoke_lib_dir/../../../pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"
   say "smoke-checking task-container ssh client for $worker (WI#1097) ..."
   CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$image_ref" \

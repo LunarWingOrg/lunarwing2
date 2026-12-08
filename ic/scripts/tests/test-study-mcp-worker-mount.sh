@@ -401,9 +401,11 @@ fi
 build_calls="$fixture/build-calls"
 podman() { printf '%s\n' "$*" >>"$build_calls"; }
 # WI#1097: opencode now runs the socket-lane ssh capability gate after build;
-# stub it (this harness checks build storage flags against a fake runtime).
-LUNARWING_PEBBLE_TOOLCHAIN_SMOKE=wi1097_ssh_smoke_stub
-wi1097_ssh_smoke_stub() { :; }
+# stub it with an executable (this harness checks build storage flags).
+wi1097_ssh_smoke_stub="$fixture/ssh-smoke-stub"
+printf '#!/bin/sh\nexit 0\n' >"$wi1097_ssh_smoke_stub"
+chmod 0755 "$wi1097_ssh_smoke_stub"
+LUNARWING_PEBBLE_TOOLCHAIN_SMOKE="$wi1097_ssh_smoke_stub"
 export LUNARWING_PEBBLE_TOOLCHAIN_SMOKE
 LUNARWING_ROOT="$fixture"
 mkdir -p "$LUNARWING_ROOT/opencode4lunarwing"
