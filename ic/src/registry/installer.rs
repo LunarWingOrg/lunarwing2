@@ -825,6 +825,7 @@ mod tests {
             display_name: name.to_string(),
             kind,
             version: Some("0.1.0".to_string()),
+            wit_version: None,
             description: "test manifest".to_string(),
             keywords: Vec::new(),
             source: Some(SourceSpec {
