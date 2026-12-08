@@ -231,15 +231,17 @@ diff -u "$expected" "$calls"
 # still fail closed on a genuine route verdict.
 (
   lib="$SCRIPT_DIR/mt-admin-lib/17-lunardepth.sh"
-  expected="$(readlink -f "$SCRIPT_DIR/../../lunardepth4lunarwing/scripts/render_overlay.py")"
+  # Portable realpath: these harnesses also run on hosts without GNU readlink.
+  canon() { printf '%s' "$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"; }
+  expected="$(canon "$SCRIPT_DIR/../../lunardepth4lunarwing/scripts/render_overlay.py")"
   # A tenant source root has no lunardepth4lunarwing/scripts; the renderer must
   # not follow LUNARWING_ROOT there.
   LUNARWING_ROOT="$TMP/tenant-source-root"
   mkdir -p "$LUNARWING_ROOT"
   [[ -f "$(_lunardepth_renderer)" ]]
-  [[ "$(readlink -f "$(_lunardepth_renderer)")" == "$expected" ]]
+  [[ "$(canon "$(_lunardepth_renderer)")" == "$expected" ]]
   LUNARWING_ROOT=/nonexistent
-  [[ "$(readlink -f "$(_lunardepth_renderer)")" == "$expected" ]]
+  [[ "$(canon "$(_lunardepth_renderer)")" == "$expected" ]]
   # The default is not derived from LUNARWING_ROOT at all.
   refute grep -Fq '$LUNARWING_ROOT/lunardepth4lunarwing' "$lib"
   # The ZP-6 isolation is kept: cleared environment, full interpreter path, -I.
