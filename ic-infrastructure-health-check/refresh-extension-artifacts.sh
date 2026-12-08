@@ -78,7 +78,10 @@ while IFS= read -r tenant; do
   fi
 
   if verify_output="$("$MT_ADMIN" verify-extensions "$tenant" 2>&1)"; then
-    printf '%s\n' "$now" >"$stamp"
+    # Deliberately no stamp on a passing verify: only a rebuild attempt is
+    # rate-limited. A tenant that verifies today can begin lagging tomorrow
+    # (a daemon upgrade without a WASM rebuild), and the next tick must see
+    # that immediately rather than wait out the interval.
     continue
   fi
   log "tenant $tenant needs an extension refresh:"
