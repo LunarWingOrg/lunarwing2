@@ -63,7 +63,10 @@ fn main() -> anyhow::Result<()> {
     // cannot be installed over a preinstalled provider is a deliberate startup
     // error (fail closed); with no policy configured the same conflict warns
     // and continues. See the provider-conflict section in net/tls_kex.rs.
-    lunarwing::net::tls_kex::activate()?;
+    //
+    // No tracing subscriber exists yet, so `activate` returns a report that is
+    // logged once `init_tracing` has run (WI#1092).
+    let tls_kex_startup = lunarwing::net::tls_kex::activate()?;
 
     #[cfg(any(feature = "postgres", feature = "libsql"))]
     lunarwing::setup::maybe_seed_default_instance_assets();
@@ -388,6 +391,9 @@ async fn async_main() -> anyhow::Result<()> {
 
     log_startup_banner();
     log_supervised_mode(config.agent.supervised_mode);
+    // `activate()` ran before any tracing subscriber existed; emit its policy
+    // decision now that the subscriber is installed (WI#1092).
+    lunarwing::net::tls_kex::log_startup(&tls_kex_startup);
     tracing::debug!("Loaded configuration for agent: {}", config.agent.name);
     tracing::debug!("LLM backend: {}", config.llm.backend);
 

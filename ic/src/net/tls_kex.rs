@@ -24,8 +24,13 @@
 //! ## Wiring
 //!
 //! [`activate`] is called once from `main` before any client exists. It reads
-//! [`TLS_KEX_POLICY_ENV`], installs the provider process-wide, and logs the
-//! resolved policy, so a set-but-inert value is impossible.
+//! [`TLS_KEX_POLICY_ENV`], installs the provider process-wide, and returns a
+//! [`TlsKexStartup`] report, so a set-but-inert value is impossible. `main`
+//! logs that report *after* the tracing subscriber exists: at `activate` time
+//! there is no subscriber yet, and anything logged there would be dropped
+//! (WI#1092). The resolved policy is cached once ([`active_policy`]) so
+//! per-response telemetry never re-reads the environment and a typo is
+//! reported once at startup rather than on every outbound response.
 //!
 //! ## Provider conflicts (WI#1090)
 //!
@@ -67,7 +72,7 @@
 //! new, which is correct because a reuse negotiates nothing.
 
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::NamedGroup;
 use rustls::crypto::{self, CryptoProvider};
@@ -108,21 +113,14 @@ pub enum TlsKexPolicy {
 impl TlsKexPolicy {
     /// Load the policy from [`TLS_KEX_POLICY_ENV`].
     ///
-    /// Unset or empty means the default; a set-but-unparseable value is logged
-    /// as a warning and also falls back to the default rather than failing
-    /// startup, so a typo is visible but not fatal.
+    /// Unset or empty means the default; an unparseable value also falls back
+    /// to the default. This resolver is silent on purpose: it runs on
+    /// per-response telemetry paths, and a warning here would repeat for the
+    /// life of the process. A typo is reported once at startup by
+    /// [`log_startup`] from the report [`activate`] returns (WI#1092).
     pub fn from_env() -> Self {
-        match std::env::var(TLS_KEX_POLICY_ENV) {
-            Ok(raw) if !raw.is_empty() => raw.parse().unwrap_or_else(|_| {
-                tracing::warn!(
-                    value = %raw,
-                    env = TLS_KEX_POLICY_ENV,
-                    "unrecognised TLS KEX policy, falling back to hybrid-first"
-                );
-                Self::default()
-            }),
-            _ => Self::default(),
-        }
+        let raw = std::env::var(TLS_KEX_POLICY_ENV).ok();
+        parsed_policy(raw.as_deref()).unwrap_or_default()
     }
 
     /// Whether this policy offers hybrid key establishment at all.
@@ -281,13 +279,105 @@ fn provider_conflict(
     }
 }
 
+/// Parse `raw` as a policy, treating unset and empty as no value.
+fn parsed_policy(raw: Option<&str>) -> Option<TlsKexPolicy> {
+    raw.filter(|value| !value.is_empty())
+        .and_then(|value| value.parse().ok())
+}
+
 /// Whether `raw` is an explicitly configured, recognised policy.
 ///
-/// Empty and unparseable values are not configured: `from_env` already warns
-/// about an unparseable value and falls back to the default, so such a value
-/// must not make an unrelated provider conflict fatal (#1073 box 3).
+/// Empty and unparseable values are not configured: [`TlsKexStartup::resolve`]
+/// reports an unparseable value as a typo and falls back to the default, so
+/// such a value must not make an unrelated provider conflict fatal (#1073
+/// box 3).
 fn policy_is_configured(raw: Option<&str>) -> bool {
-    raw.is_some_and(|raw| !raw.is_empty() && raw.parse::<TlsKexPolicy>().is_ok())
+    parsed_policy(raw).is_some()
+}
+
+/// What startup resolved for the outbound TLS KEX policy.
+///
+/// [`activate`] runs before the process has a tracing subscriber, so anything
+/// it logged would be dropped. Instead it returns this report and the caller
+/// emits it with [`log_startup`] once a subscriber exists (WI#1092).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsKexStartup {
+    /// The policy in force (or the default when no policy was configured).
+    pub policy: TlsKexPolicy,
+    /// The raw value when it was set but unparseable, i.e. a typo.
+    pub unrecognised: Option<String>,
+    /// Whether the operator configured a recognised policy.
+    pub configured: bool,
+    /// A preinstalled provider offer differs from the policy's offer and
+    /// startup tolerated it because no policy was configured, so the default
+    /// policy is *not* in force.
+    pub default_not_in_force: bool,
+}
+
+impl TlsKexStartup {
+    /// Resolve the startup report from a raw environment value.
+    ///
+    /// Pure: no process state and no logging, so the typo can be reported
+    /// exactly once by [`log_startup`] and never per response.
+    pub fn resolve(raw: Option<&str>) -> Self {
+        let parsed = parsed_policy(raw);
+        Self {
+            policy: parsed.unwrap_or_default(),
+            unrecognised: raw
+                .filter(|value| !value.is_empty() && parsed.is_none())
+                .map(str::to_owned),
+            configured: parsed.is_some(),
+            default_not_in_force: false,
+        }
+    }
+}
+
+/// The policy resolved at startup.
+///
+/// Per-response telemetry uses this instead of re-reading the environment: the
+/// value cannot change after startup without a restart, and re-reading it
+/// would repeat the startup typo warning on every outbound response. When
+/// [`activate`] has not run (tests, embedders), this falls back to a silent
+/// environment parse.
+pub fn active_policy() -> TlsKexPolicy {
+    *ACTIVE_POLICY.get_or_init(TlsKexPolicy::from_env)
+}
+
+static ACTIVE_POLICY: OnceLock<TlsKexPolicy> = OnceLock::new();
+
+/// The tolerated outcome of a provider that was already installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderOutcome {
+    /// The desired offer is in force.
+    InForce,
+    /// A different offer stays installed; no policy was configured, so this
+    /// is a warning at startup rather than an error.
+    DefaultNotInForce,
+}
+
+/// Reconcile a preinstalled provider against the desired offer.
+///
+/// A recognised, configured policy that cannot be satisfied is an error: the
+/// operator asked for a policy that would be inert. With no policy configured
+/// the same conflict is tolerated and reported, because there is no configured
+/// value to be inert (WI#1090).
+fn reconcile_provider(
+    installed: &CryptoProvider,
+    desired: &CryptoProvider,
+    policy: TlsKexPolicy,
+    configured: bool,
+) -> anyhow::Result<ProviderOutcome> {
+    match provider_conflict(installed, desired, configured) {
+        ProviderConflict::SameOffer => Ok(ProviderOutcome::InForce),
+        ProviderConflict::DefaultPolicy => Ok(ProviderOutcome::DefaultNotInForce),
+        ProviderConflict::ConfiguredPolicy => Err(anyhow::anyhow!(
+            "{TLS_KEX_POLICY_ENV}={policy} cannot take effect: another rustls crypto \
+             provider was already installed process-wide, so the requested outbound TLS \
+             KEX policy would be inert. Refusing to start with a configured policy that \
+             is not in force; unset {TLS_KEX_POLICY_ENV} to start with the provider that \
+             is already installed."
+        )),
+    }
 }
 
 /// Read the policy from the environment and install it process-wide.
@@ -296,51 +386,65 @@ fn policy_is_configured(raw: Option<&str>) -> bool {
 /// A repeat activation with the same KEX offer is harmless, but a *recognised*
 /// policy that a preinstalled provider cannot satisfy is a startup error:
 /// silently keeping it would leave a set-but-inert value. With no policy
-/// configured (or an unparseable one), the same conflict only warns — there is
-/// no configured value to be inert, and the daemon keeps the provider it
-/// already has.
-pub fn activate() -> anyhow::Result<()> {
+/// configured (or an unparseable one), the same conflict is tolerated and
+/// startup continues.
+///
+/// Returns a [`TlsKexStartup`] report instead of logging: no tracing
+/// subscriber exists yet at this point, so [`main`](crate) must call
+/// [`log_startup`] with it once one is installed (WI#1092).
+pub fn activate() -> anyhow::Result<TlsKexStartup> {
     let raw = std::env::var(TLS_KEX_POLICY_ENV).ok();
-    let configured = policy_is_configured(raw.as_deref());
-    let policy = TlsKexPolicy::from_env();
+    let mut startup = TlsKexStartup::resolve(raw.as_deref());
+    let policy = startup.policy;
     let provider = pq_first_provider(policy);
     register_environment_rig_tls_observer();
+    // First resolution wins: per-response telemetry must see the same policy
+    // startup decided on.
+    let _ = ACTIVE_POLICY.set(policy);
     if let Err(installed) = provider.clone().install_default() {
-        match provider_conflict(&installed, &provider, configured) {
-            ProviderConflict::SameOffer => {}
-            ProviderConflict::ConfiguredPolicy => anyhow::bail!(
-                "{TLS_KEX_POLICY_ENV}={policy} cannot take effect: another rustls crypto \
-                 provider was already installed process-wide, so the requested outbound TLS \
-                 KEX policy would be inert. Refusing to start with a configured policy that \
-                 is not in force; unset {TLS_KEX_POLICY_ENV} to start with the provider that \
-                 is already installed."
-            ),
-            ProviderConflict::DefaultPolicy => {
-                tracing::warn!(
-                    env = TLS_KEX_POLICY_ENV,
-                    policy = %policy,
-                    "outbound HTTPS TLS KEX default policy not in force: another rustls crypto \
-                     provider was already installed process-wide; set {TLS_KEX_POLICY_ENV} to \
-                     make a policy conflict a startup error"
-                );
-                return Ok(());
-            }
-        }
+        let outcome = reconcile_provider(&installed, &provider, policy, startup.configured)?;
+        startup.default_not_in_force = outcome == ProviderOutcome::DefaultNotInForce;
     }
-    if !configured {
+    Ok(startup)
+}
+
+/// Emit the startup policy decision.
+///
+/// Must run after a tracing subscriber is installed; [`activate`] runs before
+/// one exists, so its report is logged here instead (WI#1092). A typo and a
+/// tolerated provider conflict each warn once, and a configured policy says it
+/// is in force so an operator can confirm the policy took effect.
+pub fn log_startup(startup: &TlsKexStartup) {
+    if let Some(raw) = startup.unrecognised.as_deref() {
+        tracing::warn!(
+            value = %raw,
+            env = TLS_KEX_POLICY_ENV,
+            "unrecognised TLS KEX policy, falling back to hybrid-first"
+        );
+    }
+    if startup.default_not_in_force {
+        tracing::warn!(
+            env = TLS_KEX_POLICY_ENV,
+            policy = %startup.policy,
+            "outbound HTTPS TLS KEX default policy not in force: another rustls crypto \
+             provider was already installed process-wide; set {TLS_KEX_POLICY_ENV} to \
+             make a policy conflict a startup error"
+        );
+        return;
+    }
+    if startup.configured {
         tracing::info!(
             env = TLS_KEX_POLICY_ENV,
-            policy = %policy,
-            "outbound HTTPS TLS KEX policy not configured; default in force"
+            policy = %startup.policy,
+            "outbound HTTPS TLS KEX policy in force"
         );
     } else {
         tracing::info!(
             env = TLS_KEX_POLICY_ENV,
-            policy = %policy,
-            "outbound HTTPS TLS KEX policy in force"
+            policy = %startup.policy,
+            "outbound HTTPS TLS KEX policy not configured; default in force"
         );
     }
-    Ok(())
 }
 
 /// Log one completed TLS handshake's negotiated algorithms.
@@ -406,8 +510,8 @@ fn group_from_reported_name(name: &str) -> Option<NamedGroup> {
 /// [`reqwest::tls::TlsInfo`] (`patches/reqwest` fills it).
 ///
 /// A response without `TlsInfo` was not carried over TLS (`http://`), so
-/// nothing is logged. The policy is re-read rather than cached so the row stays
-/// honest if another module installed the provider.
+/// nothing is logged. The policy is the startup-resolved one ([`active_policy`]),
+/// cached so a typo is reported once at startup rather than per response.
 pub fn log_completed_handshake(policy: TlsKexPolicy, tls_info: Option<&reqwest::tls::TlsInfo>) {
     let Some(info) = tls_info else {
         return;
@@ -504,13 +608,13 @@ fn log_completed_tls_algorithms(
 
 pub fn log_response_handshake(response: &reqwest::Response) {
     let info = response.extensions().get::<reqwest::tls::TlsInfo>();
-    log_completed_handshake(TlsKexPolicy::from_env(), info);
+    log_completed_handshake(active_policy(), info);
 }
 
 #[doc(hidden)]
 fn register_environment_rig_tls_observer() {
     rig_core::http_client::set_tls_info_observer(|group, cipher_suite| {
-        log_completed_tls_algorithms(TlsKexPolicy::from_env(), group, cipher_suite);
+        log_completed_tls_algorithms(active_policy(), group, cipher_suite);
     });
 }
 
