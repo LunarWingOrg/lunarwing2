@@ -132,6 +132,18 @@ probe_one() {  # <tenant> <state_dir> <repo>
   local record="$state_dir/tools/extension-artifacts.json"
   if [[ "$present" == true && -f "$record" ]]; then
     record_present=true
+    # A record that does not parse as {.artifacts: object} is corrupt, not an
+    # empty install. Without this check the row loop below sees nothing and the
+    # tenant reports healthy with checked=0, hiding every unverifiable artifact.
+    local artifact_count=""
+    if ! artifact_count="$(jq -er '
+      if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
+      else error("invalid install record") end
+    ' "$record" 2>/dev/null)"; then
+      inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
+      drift=$((drift + 1))
+      artifact_count=0
+    fi
     local key file expected_sha expected_release expected_commit
     local expected_registry expected_artifact expected_name expected_kind
     local dir installed actual_sha actual_version current_registry
@@ -184,6 +196,10 @@ probe_one() {  # <tenant> <state_dir> <repo>
        (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
        (.value.registry_kind // "unknown")] | @tsv
     ' "$record" 2>/dev/null)
+    if ((checked < artifact_count)); then
+      inst_issues+=("$tenant: install record lists $artifact_count artifacts but only $checked have a recorded file (action: $ACTION <tenant>)")
+      drift=$((drift + 1))
+    fi
   elif [[ "$present" == true ]]; then
     # No record (a pre-WI#1085 install). The capabilities version is still
     # comparable with the registry baseline shipped by the checkout, which

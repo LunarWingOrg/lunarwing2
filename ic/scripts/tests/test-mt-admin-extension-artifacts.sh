@@ -188,12 +188,43 @@ assert_contains "$verify_output" "LAGGING: shell-tool: installed build 2.2.4 lag
 jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
+# --- A corrupt install record is unverified, never an empty-install pass ---
+# A truncated/unparseable record yields no rows; without an explicit integrity
+# check the verifier would see checked=0 and report the empty-record success.
+printf '{"version":1,"artifacts":{' >"$record"
+if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "corrupt JSON record passed verification" "$corrupt_output"
+else
+  ok "a corrupt JSON install record is unverified"
+fi
+assert_contains "$corrupt_output" "UNVERIFIED: install record at $record is corrupt or unreadable" \
+  "corrupt-record diagnostic is explicit"
+
+printf '{"version":1,"artifacts":[]}' >"$record"
+if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "record with non-object artifacts passed verification" "$corrupt_output"
+else
+  ok "a record whose artifacts field is not an object is unverified"
+fi
+
+# An actually empty artifacts object is a real empty install and stays healthy.
+printf '{"version":1,"release":"2.2.4","artifacts":{}}' >"$record"
+if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  ok "a valid empty record verifies as no extensions installed"
+else
+  bad "an empty install record failed verification" "$corrupt_output"
+fi
+assert_contains "$corrupt_output" "OK: the install record lists no artifacts" \
+  "empty-record diagnostic says no extensions are installed"
+rm -f "$record"
+
 # --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
 # Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
 # that it takes the same host build lock as build-tenant, rebuilds even when no
 # source changed, reinstalls, and then verifies the fresh record.
 BUILD_LOCK="$ROOT/build.lock"
 BUILD_JOBS=4
+export BUILD_LOCK BUILD_JOBS  # read by the sourced library under test (18-extension-artifacts.sh)
 TEST_REPO="$repo"
 # die() exits, as in the composition root: the refresh build runs in a
 # subshell, so a failed build exits that subshell and returns nonzero.

@@ -91,6 +91,24 @@ output="$(run_check "$state" "$repo")"; rc=$?
 assert_eq "$rc" "1" "an artifact whose bytes changed is drift"
 assert_contains "$output" "does not match its install record" "drift names the record mismatch"
 
+# ── A corrupt record is degraded, never an empty-install pass ───────────────
+printf '{"version":1,"artifacts":{' >"$state/tools/extension-artifacts.json"
+printf 'shell component\n' >"$state/tools/shell-tool.wasm"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a corrupt install record degrades the check"
+assert_eq "$(jq -r '.status' <<<"$output")" "degraded" "corrupt record status is degraded"
+assert_contains "$output" "corrupt or unreadable" "the corrupt-record diagnostic is explicit"
+assert_contains "$output" "refresh-extensions" \
+  "the corrupt-record diagnostic carries the actionable command"
+
+# A valid but empty artifacts object is a real empty install and stays healthy.
+printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
+  >"$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a valid empty record is healthy"
+assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
+  "an empty record checked nothing"
+
 # ── No record: capability version vs registry baseline ──────────────────────
 rm -f "$state/tools/extension-artifacts.json"
 printf 'shell component\n' >"$state/tools/shell-tool.wasm"
@@ -135,8 +153,8 @@ run_refresh() {
   SELF_HEAL_TENANTS_FILE="$registry" \
   HEALTH_EXTENSION_ARTIFACT_MT_ADMIN="$BIN/mt-admin" \
   HEALTH_EXTENSION_ARTIFACT_REFRESH_STATE_DIR="$refresh_state" \
-  HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS=604800 \
-    "$@" bash "$REFRESH"
+  HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS="${HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS:-604800}" \
+    bash "$REFRESH"
 }
 
 : >"$FIXTURE/invocations"

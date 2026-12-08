@@ -224,7 +224,7 @@ extension_artifacts_write() {  # <state_dir> <repo>
 # summary, and returns 1 when any artifact cannot be proven current.
 extension_artifacts_verify() {  # <state_dir> <repo>
   local state_dir="$1" repo="$2"
-  local record release commit drift=0 checked=0
+  local record release commit drift=0 checked=0 artifact_count
   record="$(extension_artifacts_file "$state_dir")"
   release="$(extension_release_version "$repo")"
   commit="$(extension_source_commit "$repo")"
@@ -233,6 +233,18 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     say "UNVERIFIED: no installed-artifact record at $record"
     extension_artifacts_verify_unrecorded "$state_dir" "$repo" || true
     say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to refresh installed extensions"
+    return 1
+  fi
+
+  # A record that does not parse as {.artifacts: object} is corrupt, not an
+  # empty install: the loop below would otherwise see no rows and report the
+  # empty-record success, hiding every artifact that cannot be verified.
+  if ! artifact_count="$(jq -er '
+    if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
+    else error("invalid install record") end
+  ' "$record" 2>/dev/null)"; then
+    say "UNVERIFIED: install record at $record is corrupt or unreadable"
+    say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite it"
     return 1
   fi
 
@@ -297,11 +309,16 @@ extension_artifacts_verify() {  # <state_dir> <repo>
      (.value.registry_kind // "unknown")] | @tsv
   ' "$record")
 
-  if [[ "$checked" -eq 0 ]]; then
-    # An empty record means no extensions were installed, not a stale artifact
-    # set. Report it plainly and succeed, matching the health component.
+  if [[ "$artifact_count" -eq 0 ]]; then
+    # A valid record with an empty artifacts object means no extensions were
+    # installed, not a stale artifact set. A corrupt record was rejected above.
     say "OK: the install record lists no artifacts (no extensions installed)"
     return 0
+  fi
+  if [[ "$checked" -lt "$artifact_count" ]]; then
+    say "DRIFT: install record lists $artifact_count artifacts but only $checked have a recorded file"
+    say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite the record"
+    drift=$((drift + 1))
   fi
   if [[ "$drift" -ne 0 ]]; then
     say "extension artifacts: $drift of $checked need a refresh (record release $release)"
