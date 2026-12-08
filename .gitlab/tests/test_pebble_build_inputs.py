@@ -32,7 +32,7 @@ guard = load_module("verify_upstream_lock", ROOT / "pebble4lunarwing/scripts/ver
 # WI#334: one probe text is shared by the Dockerfile build-time proof and the
 # standalone smoke script, so both always exercise the same commands.
 TOOLCHAIN_PROBE = (
-    "set -e; command -v ssh; command -v cargo; command -v rustc; command -v go; command -v rustup; "
+    "set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; "
     "cargo --version; rustc --version; go version; rustup --version"
 )
 
@@ -46,7 +46,8 @@ class WorkerSshCapabilityTests(unittest.TestCase):
             dockerfile,
         )
         smoke = (ROOT / "pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh").read_text(encoding="utf-8")
-        self.assertIn("probe='set -e; command -v ssh;", smoke)
+        self.assertIn("ssh_probe='set -e; command -v ssh'", smoke)
+        self.assertIn('exec "${name}" /bin/sh -lc "${ssh_probe}"', smoke)
 
 
 class LockDeltaTests(unittest.TestCase):
@@ -513,6 +514,17 @@ class SmokeScriptStubRuntimeTests(unittest.TestCase):
                 self.assertTrue(line.startswith("podman run --rm --pull=never --network=none --entrypoint "))
                 self.assertIn("example.invalid/pebble:test", line)
         self.assertIn("smoke: PASS", result.stdout)
+
+    def test_ssh_mode_is_a_single_offline_image_probe(self):
+        result = self.run_smoke("ssh", "example.invalid/pebble:test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.log_lines(),
+            [
+                "podman run --rm --pull=never --network=none --entrypoint /bin/sh "
+                "example.invalid/pebble:test -lc set -e; command -v ssh"
+            ],
+        )
 
     def test_container_rt_overrides_autodetect(self):
         # DV-1: mt-admin passes the build runtime through; the smoke must not

@@ -21,6 +21,7 @@
 #
 # usage:
 #   smoke-task-shell-toolchain.sh [image [ref]]   # default ref: lunarwing-worker-pebble:latest
+#   smoke-task-shell-toolchain.sh ssh <ref>        # explicit SSH-only image gate
 #   smoke-task-shell-toolchain.sh container <name>
 #
 # Runtime choice: ${CONTAINER_RT:-} is honoured first (mt-admin passes the
@@ -37,7 +38,8 @@
 # diagnostic, never a gate.
 set -eu
 
-probe='set -e; command -v ssh; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'
+ssh_probe='set -e; command -v ssh'
+probe='set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'
 
 if [ -n "${CONTAINER_RT:-}" ]; then
   runtime="${CONTAINER_RT}"
@@ -76,6 +78,11 @@ run_leg() {
 
 mode="${1:-image}"
 case "${mode}" in
+  ssh)
+    ref="${2:-lunarwing-worker-pebble:latest}"
+    run_leg "ssh client on image ${ref}" \
+      "${runtime}" run --rm --pull=never --network=none --entrypoint /bin/sh "${ref}" -lc "${ssh_probe}"
+    ;;
   image)
     ref="${2:-lunarwing-worker-pebble:latest}"
     run_leg "task-shell spawn mode (/bin/sh -lc, image env) on image ${ref}" \
@@ -85,15 +92,17 @@ case "${mode}" in
     ;;
   container)
     name="${2:?usage: smoke-task-shell-toolchain.sh container <name>}"
+    run_leg "ssh client in container ${name}" \
+      "${runtime}" exec "${name}" /bin/sh -lc "${ssh_probe}"
     run_leg "task-shell spawn mode (/bin/sh -lc, image env) in container ${name}" \
       "${runtime}" exec "${name}" /bin/sh -lc "${probe}"
     run_leg "sanitised shell (env -i /bin/sh -c) in container ${name}" \
       "${runtime}" exec "${name}" env -i /bin/sh -c "${probe}"
     ;;
   *)
-    echo "usage: smoke-task-shell-toolchain.sh [image [ref] | container <name>]" >&2
+    echo "usage: smoke-task-shell-toolchain.sh [ssh <ref> | image [ref] | container <name>]" >&2
     exit 2
     ;;
 esac
 
-echo "smoke: PASS — ssh/cargo/rustc/go/rustup resolve and run from the task shell, and resolve from a fully sanitised shell"
+echo "smoke: PASS — requested SSH client and toolchain probes resolved"
