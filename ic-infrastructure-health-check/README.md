@@ -27,6 +27,7 @@ cron-wrapper.sh
   │     ├── health-runtime.sh          (tenant gateway/bridge runtime diagnostics)
   │     ├── health-knowledge.sh        (knowledge sync/sweep progress monitoring)
   │     ├── health-worker-egress.sh    (host-side worker network-policy audit)
+  │     ├── health-extension-artifacts.sh (installed WASM artifact provenance)
   │     ├── health-disk.sh             (host/tenant filesystem blocks and inodes)
   │     └── health-{systemd,openrc,launchd}.sh  (service manager — one, auto-detected)
   │
@@ -125,6 +126,7 @@ Every check writes a single JSON object to stdout (logs go to stderr) and exits
 | runtime | health-runtime.sh | Per-tenant gateway `/api/gateway/status` + `/api/chat/pending-gates` and bridge `/v1/status` (ports-registry discovery, bearer tokens from tenant env files) | `gateway_reachable`, `gateway_uptime_secs`, `gateway_connections`, `channels_unhealthy` (unhealthy channels degrade the tenant), `workload_isolation` (`process-group-retrying` degrades and adds its own issue alongside other runtime reasons without overriding critical grades; settled `process-group` does not degrade), `pending_gates` (metric only — approval/auth waits are not stalled execution; an unobservable pending-gates endpoint degrades as an observability gap), `bridge_running`, `bridge_queued_messages`, `bridge_outbound_last_hour`, `bridge_omemo_enabled`, `bridge_prekeys_available` |
 | knowledge | health-knowledge.sh | Per-tenant `knowledge_sync_state.json` + `knowledge_sweep_state.json` **and the tenant's actual feature enablement** (`KNOWLEDGE_SYNC_ENABLED` default false, `KNOWLEDGE_SWEEP_ENABLED` default true, plus cadences, from the tenant env file) | `sync_enabled`, `sweep_enabled`, `sync_cadence_hours`, `sweep_cadence_hours`, `sync_consecutive_failures`, `sync_last_error_class`, `sync_deferred_notes`, `sync_last_success_age_seconds`, `sweep_last_run_age_seconds`; monitor-only — disabled features ignore their (possibly stale) state; enabled-but-never-observed degrades only past the startup grace period; overdue derives from the configured cadence |
 | worker_egress | health-worker-egress.sh | Root-owned egress state, live tenant network policy, and worker attachments | per-tenant `instances[]`; monitor-only, no firewall repair |
+| extension_artifacts | health-extension-artifacts.sh | Per-tenant installed-artifact record (`state/tools/extension-artifacts.json`) against the tenant checkout release, source commit, artifact sha256 and registry baseline | per-tenant `instances[]`: `record`, `checked`, `lagging`, `drift`; a missing record stays healthy unless a capabilities version lags the checkout baseline; every issue carries `lunarwing-mt-admin.sh refresh-extensions` (WI#1085) |
 | disk | health-disk.sh | Host, container-store, tenant, and operator-extra filesystems, deduplicated by followed device; block and inode use with bounded `df`/`stat` and an overall sweep deadline | per-mount `filesystems[]`: `size_bytes`, `free_bytes`, `used_pct`, `inodes_used_pct` (`null` when untracked), `status`, `available`, `present` (absent discovered paths stay healthy); monitor-only, never cleans up |
 | systemd / openrc / launchd | health-{systemd,openrc,launchd}.sh | Service-manager unit state (incl. per-tenant); `metrics.instances` in `systemd` reports each tenant's user manager (`user@<uid>.service`) on MT hosts; openrc `metrics.scheduler` reports the cron blind spot (`hook_installed`, `running`, `installed`, `status`) | `metrics.units` / `.services` / `.agents`, plus systemd `metrics.instances` and openrc `metrics.scheduler` |
 
@@ -228,6 +230,10 @@ workloads.
 | `HEALTH_LUNARVISION_SWEEP_DEADLINE_SECS` | health-lunarvision.sh | `22` | Fleet sweep deadline for tenant targets (same partial-results contract) |
 | `HEALTH_LUNARVOICE_SWEEP_DEADLINE_SECS` | health-lunarvoice.sh | `22` | Fleet sweep deadline for tenant targets (same partial-results contract) |
 | `HEALTH_CHECK_TIMEOUT_SECS` | infrastructure-health-check.sh | `30` | Per-component outer timeout; a component killed after emitting valid JSON keeps its partial report |
+| `HEALTH_EXTENSION_ARTIFACTS_ENABLED` | health-extension-artifacts.sh | `auto` | `false` disables the artifact-provenance component |
+| `HEALTH_EXTENSION_ARTIFACT_REFRESH` | cron-wrapper.sh | `false` | Opt in to `refresh-extension-artifacts.sh` before the health check; rebuilds only tenants whose artifacts lag, at most once per interval |
+| `HEALTH_EXTENSION_ARTIFACT_MT_ADMIN` | refresh-extension-artifacts.sh | `LUNARWING_MT_ADMIN` | Path to `lunarwing-mt-admin.sh` for the opt-in refresh step |
+| `HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS` | refresh-extension-artifacts.sh | `604800` | Per-tenant minimum seconds between refreshes (7 days) |
 | `LUNARWING_HEALTH_PATH` | cron-wrapper.sh | _(unset)_ | Appended to the safe PATH (which includes `/usr/local/sbin:/usr/sbin` for admin tools) |
 | `HEALTH_OPENRC_CRON_DIRS` | health-openrc.sh | `/etc/cron.hourly /etc/periodic/hourly` | Cron hook dirs scanned for the watchdog hook (scheduler blind-spot check) |
 | `AGENTS` | health-launchd.sh | auto-discovered | Override the launchd labels to probe |

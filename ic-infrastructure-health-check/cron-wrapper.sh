@@ -33,6 +33,24 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin${LUNARWING_HE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# ── Opt-in extension artifact refresh (WI#1085) ─────────────
+# Rebuilds and reinstalls extensions whose installed-artifact record lags the
+# tenant checkout, at most once per interval per tenant. Disabled unless
+# HEALTH_EXTENSION_ARTIFACT_REFRESH=true; a WASM rebuild is memory-heavy, so it
+# is an operator decision. Runs before the health check so the report reflects
+# the post-refresh state. Never aborts the tick.
+
+EXT_REFRESH="$SCRIPT_DIR/refresh-extension-artifacts.sh"
+
+if [[ "${HEALTH_EXTENSION_ARTIFACT_REFRESH:-false}" == "true" ]]; then
+    if [[ -x "$EXT_REFRESH" ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Refreshing stale extension artifacts..." >&2
+        "$EXT_REFRESH" || echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: extension refresh step failed (non-fatal)" >&2
+    else
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: refresh-extension-artifacts.sh not found at $EXT_REFRESH; skipping" >&2
+    fi
+fi
+
 # ── Run health check ───────────────────────────────────────
 
 HEALTH_CHECK="$SCRIPT_DIR/infrastructure-health-check.sh"

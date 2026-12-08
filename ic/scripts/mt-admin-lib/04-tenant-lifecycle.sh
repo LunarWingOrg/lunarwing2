@@ -2325,6 +2325,12 @@ upgrade_tenant_locked() {
   startup_rc=$?
   if [[ "$caller_errexit" == true ]]; then set -e; else set +e; fi
   refresh_deployed_health_pipeline
+  # WI#1085: prove the installed extension artifacts belong to the release the
+  # daemon just moved to. Advisory only — a failed check must not strand an
+  # otherwise healthy tenant, but it must not be silent either.
+  if ! extension_artifacts_verify "$(tenant_state_dir "$name")" "$repo"; then
+    say "WARNING: installed extension artifacts need a refresh for $name (see verify-extensions output above)" >&2
+  fi
   # WI#715: the root-side Study Notes sync runs from a staged copy of this
   # checkout. Refresh it when a snapshot already exists so upgrade-delivered
   # fixes reach the hourly root job; a schedule an operator removed or disabled

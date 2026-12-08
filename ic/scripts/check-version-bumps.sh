@@ -82,11 +82,6 @@ else
     CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
 fi
 
-if [[ -z "$CHANGED_FILES" ]]; then
-    echo "No changed files detected. Nothing to check."
-    exit 0
-fi
-
 # --- Helper functions ---------------------------------------------------------
 
 # Extract the version from a WIT package line like: package lunarwing:agent@1.2.3;
@@ -172,6 +167,85 @@ version_was_bumped() {
     highest=$(printf '%s\n%s\n' "$new" "$old" | sort -V | tail -n1)
     [[ "$highest" == "$new" ]]
 }
+
+# Return 0 if every changed file under $1/ is a capabilities sidecar whose
+# declared version was raised to the unchanged registry pin. Bringing a sidecar
+# in line with an existing pin is not a new release of that extension, so it
+# must not demand yet another registry bump (WI#1077).
+capabilities_alignment_only() {
+    local source_dir="$1"
+    local registry_file="$2"
+    local directory_changes
+    directory_changes=$(printf '%s\n' "$CHANGED_FILES" | grep "^${source_dir}/" || true)
+    [[ -n "$directory_changes" ]] || return 1
+
+    local changed_file
+    while IFS= read -r changed_file; do
+        [[ "$changed_file" == *.capabilities.json ]] || return 1
+    done <<< "$directory_changes"
+
+    local capabilities_file
+    capabilities_file=$(jq -r '.source.capabilities // empty' "$registry_file")
+    [[ -n "$capabilities_file" ]] || return 1
+
+    local new_caps old_caps
+    new_caps=$(extract_json_version "${source_dir}/${capabilities_file}")
+    old_caps=$(extract_json_version_base "${source_dir}/${capabilities_file}")
+    [[ "$new_caps" == "$(extract_json_version "$registry_file")" && "$old_caps" != "$new_caps" ]]
+}
+
+# --- 0. Registry/source build-identity agreement ------------------------------
+#
+# `version` in a registry manifest is the release pin for the extension built
+# from `source.dir`. Install copies the source capabilities sidecar verbatim,
+# so a source capabilities file with a stale `version` makes every rebuilt
+# guest report the old build identity: `needs_upgrade` and the startup
+# stale-build audit compare against the pin and keep flagging it, and the
+# warning can never be cleared by reinstalling. Every channel manifest had
+# drifted ahead of its source capabilities while every tool matched (WI#1077),
+# so check the agreement unconditionally rather than only for changed dirs.
+
+echo ""
+echo "=== Registry/source build-identity agreement ==="
+
+for registry_file in registry/tools/*.json registry/channels/*.json; do
+    [[ -f "$registry_file" ]] || continue
+
+    source_dir=$(jq -r '.source.dir // empty' "$registry_file")
+    capabilities=$(jq -r '.source.capabilities // empty' "$registry_file")
+    [[ -n "$source_dir" && -n "$capabilities" ]] || continue
+
+    registry_version=$(extract_json_version "$registry_file")
+    capabilities_path="${source_dir}/${capabilities}"
+
+    if [[ ! -f "$capabilities_path" ]]; then
+        echo "  ERROR: ${registry_file} points at missing ${capabilities_path}."
+        ERRORS=$((ERRORS + 1))
+        continue
+    fi
+
+    source_version=$(extract_json_version "$capabilities_path")
+    if [[ -z "$registry_version" || "$source_version" != "$registry_version" ]]; then
+        echo "  ERROR: ${registry_file} pins '${registry_version:-<missing>}' but ${capabilities_path} declares '${source_version:-<missing>}'. Install copies the sidecar verbatim, so a rebuild would still report the old build identity."
+        ERRORS=$((ERRORS + 1))
+    fi
+done
+
+if [[ $ERRORS -eq 0 ]]; then
+    echo "  OK: every registry pin matches its source capabilities version."
+fi
+
+if [[ -z "$CHANGED_FILES" ]]; then
+    echo "No changed files detected. Nothing else to check."
+    # The agreement loop above runs unconditionally, so it can have recorded
+    # errors even though nothing under this project prefix changed. Honour them
+    # here instead of exiting 0 past a red ERROR line (WI#1077).
+    if [[ $ERRORS -gt 0 ]]; then
+        echo "FAILED: ${ERRORS} version check(s) did not pass. See errors above."
+        exit 1
+    fi
+    exit 0
+fi
 
 # --- 1. WIT changes ----------------------------------------------------------
 
@@ -265,6 +339,11 @@ for tool in $TOOL_NAMES; do
 
     echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
 
+    if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
+        echo "  OK: registry pin unchanged; only the capabilities version was aligned to it."
+        continue
+    fi
+
     if ! version_was_bumped "${NEW_VER}" "${OLD_VER}"; then
         echo "  ERROR: ${REGISTRY_FILE} version was not bumped (${OLD_VER} -> ${NEW_VER:-<missing>}). Bump the version when changing ${SOURCE_DIR}/."
         ERRORS=$((ERRORS + 1))
@@ -297,6 +376,11 @@ for channel in $CHANNEL_NAMES; do
     OLD_VER=$(extract_json_version_base "$REGISTRY_FILE")
 
     echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
+
+    if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
+        echo "  OK: registry pin unchanged; only the capabilities version was aligned to it."
+        continue
+    fi
 
     if ! version_was_bumped "${NEW_VER}" "${OLD_VER}"; then
         echo "  ERROR: ${REGISTRY_FILE} version was not bumped (${OLD_VER} -> ${NEW_VER:-<missing>}). Bump the version when changing ${SOURCE_DIR}/."

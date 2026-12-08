@@ -254,6 +254,26 @@ stored credential or a setup error is invisible to a version comparison and
 is not reported here; the 2.2.3 WeeChat 401 evidence needed both a rebuild
 and a corrected password/setup.
 
+#### Build-identity source of truth
+
+An installed extension's reported version is not derived from its `.wasm`
+bytes: the install path copies the source capabilities sidecar
+(`<source.dir>/<source.capabilities>` from the registry manifest) verbatim
+next to the guest, and the audit reads it from there. A source capabilities
+file whose `version` lags the registry pin therefore makes every rebuild
+report the old identity, so `needs_upgrade` stays false and the audit warning
+can never be cleared by reinstalling.
+
+That is what the 2.2.3 tenant evidence showed: installed weechat declared
+0.2.0 against a 0.2.20 pin, and all four channel sidecars in the tree still
+carried their original 0.1.0/0.2.0 versions while every tool sidecar matched
+its pin. The channel source versions were aligned to their registry pins
+(darkirc 0.1.20, multica 0.1.26, weechat 0.2.21, xmpp 0.1.29), and
+`ic/scripts/check-version-bumps.sh` now asserts the agreement for every
+registry entry unconditionally. Aligning a sidecar to an unchanged pin is
+exempt from the script's "bump the registry version" rule; a real source
+change still requires a bump.
+
 ### Tool-result images (multimodal tool output)
 
 A tool can return validated images next to its text result
