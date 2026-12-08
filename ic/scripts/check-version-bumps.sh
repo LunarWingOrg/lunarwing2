@@ -131,6 +131,44 @@ extract_json_version_base() {
     git show "$BASE_REF:$(repo_file_path "$file")" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true
 }
 
+# Extract JSON "wit_version" field using jq (empty when absent).
+extract_json_wit_version() {
+    local file="$1"
+    if [[ ! -f "$file" ]]; then
+        echo ""
+        return
+    fi
+    jq -r '.wit_version // empty' "$file" 2>/dev/null || true
+}
+
+# Return 0 when a sidecar WIT version $1 can load on a host at WIT $2, using
+# the same rules as check_wit_version_compat(): same major, the same minor for
+# 0.x, and never newer than the host. An absent declaration is a
+# pre-versioning extension and is skipped.
+wit_version_compatible() {
+    local declared="$1"
+    local host="$2"
+    if [[ -z "$declared" ]]; then
+        return 0
+    fi
+    [[ -n "$host" ]] || return 1
+
+    local declared_major declared_minor host_major host_minor highest
+    declared_major=${declared%%.*}
+    declared_minor=${declared#*.}
+    declared_minor=${declared_minor%%.*}
+    host_major=${host%%.*}
+    host_minor=${host#*.}
+    host_minor=${host_minor%%.*}
+
+    [[ "$declared_major" == "$host_major" ]] || return 1
+    if [[ "$declared_major" == "0" && "$declared_minor" != "$host_minor" ]]; then
+        return 1
+    fi
+    highest=$(printf '%s\n%s\n' "$declared" "$host" | sort -V | tail -n1)
+    [[ "$highest" == "$host" ]]
+}
+
 find_registry_file() {
     local registry_dir="$1"
     local source_dir="$2"
@@ -204,6 +242,10 @@ capabilities_alignment_only() {
 # warning can never be cleared by reinstalling. Every channel manifest had
 # drifted ahead of its source capabilities while every tool matched (WI#1077),
 # so check the agreement unconditionally rather than only for changed dirs.
+#
+# `wit_version` is the companion pin: it must name the WIT interface the
+# shipped artifact was built against, so the registry cannot claim a contract
+# the sidecar does not declare (and vice versa).
 
 echo ""
 echo "=== Registry/source build-identity agreement ==="
@@ -229,6 +271,13 @@ for registry_file in registry/tools/*.json registry/channels/*.json; do
         echo "  ERROR: ${registry_file} pins '${registry_version:-<missing>}' but ${capabilities_path} declares '${source_version:-<missing>}'. Install copies the sidecar verbatim, so a rebuild would still report the old build identity."
         ERRORS=$((ERRORS + 1))
     fi
+
+    registry_wit=$(extract_json_wit_version "$registry_file")
+    source_wit=$(extract_json_wit_version "$capabilities_path")
+    if [[ "$registry_wit" != "$source_wit" ]]; then
+        echo "  ERROR: ${registry_file} declares WIT '${registry_wit:-<none>}' but ${capabilities_path} declares '${source_wit:-<none>}'. The WIT pin must name the interface the shipped artifact was built against."
+        ERRORS=$((ERRORS + 1))
+    fi
 done
 
 if [[ $ERRORS -eq 0 ]]; then
@@ -246,6 +295,29 @@ if [[ -z "$CHANGED_FILES" ]]; then
     fi
     exit 0
 fi
+
+# Error when any shipped sidecar under $1 declares a WIT version the host at
+# $2 cannot load. A 0.x minor WIT bump greens this gate otherwise, and every
+# channel/tool then fails to start with WitVersionMismatch (WI#1077), so the
+# bump must either stay loadable or rebuild the guests in the same change.
+check_shipped_wit_compatibility() {
+    local registry_dir="$1"
+    local host_wit="$2"
+    local registry_file source_dir capabilities capabilities_path declared
+    for registry_file in "$registry_dir"/*.json; do
+        [[ -f "$registry_file" ]] || continue
+        source_dir=$(jq -r '.source.dir // empty' "$registry_file")
+        capabilities=$(jq -r '.source.capabilities // empty' "$registry_file")
+        [[ -n "$source_dir" && -n "$capabilities" ]] || continue
+        capabilities_path="${source_dir}/${capabilities}"
+        [[ -f "$capabilities_path" ]] || continue
+        declared=$(extract_json_wit_version "$capabilities_path")
+        if ! wit_version_compatible "$declared" "$host_wit"; then
+            echo "  ERROR: ${capabilities_path} declares WIT '${declared}' but the host is moving to '${host_wit}'. Rebuild it against the new WIT and raise its wit_version before landing this bump."
+            ERRORS=$((ERRORS + 1))
+        fi
+    done
+}
 
 # --- 1. WIT changes ----------------------------------------------------------
 
@@ -282,6 +354,10 @@ if $WIT_TOOL_CHANGED; then
     elif [[ -n "$NEW_VER" ]]; then
         echo "  OK: WIT_TOOL_VERSION matches wit/tool.wit."
     fi
+
+    if [[ -n "$NEW_VER" ]]; then
+        check_shipped_wit_compatibility registry/tools "$NEW_VER"
+    fi
 fi
 
 if $WIT_CHANNEL_CHANGED; then
@@ -306,6 +382,10 @@ if $WIT_CHANNEL_CHANGED; then
         ERRORS=$((ERRORS + 1))
     elif [[ -n "$NEW_VER" ]]; then
         echo "  OK: WIT_CHANNEL_VERSION matches wit/channel.wit."
+    fi
+
+    if [[ -n "$NEW_VER" ]]; then
+        check_shipped_wit_compatibility registry/channels "$NEW_VER"
     fi
 fi
 
