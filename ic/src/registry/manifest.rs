@@ -23,6 +23,15 @@ pub struct ExtensionManifest {
     #[serde(default)]
     pub version: Option<String>,
 
+    /// WIT interface version the extension artifact was built against
+    /// (e.g. `"0.3.0"`). Optional for MCP server manifests and for
+    /// extensions that predate WIT versioning. When present it is the
+    /// release-side half of the WIT contract: the source capabilities
+    /// sidecar must declare the same value, and a host WIT bump must stay
+    /// loadable for it (`scripts/check-version-bumps.sh` enforces both).
+    #[serde(default)]
+    pub wit_version: Option<String>,
+
     /// One-line description.
     pub description: String,
 
