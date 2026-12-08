@@ -84,6 +84,36 @@ assert_contains "$output" "artifact built by release 2.2.2; checkout is 2.2.4" \
 assert_contains "$output" "refresh-extensions" \
   "the diagnostic carries the actionable refresh command"
 
+# ── An artifact kept by a skipped install has no provenance to trust ────────
+write_record 2.2.4 "$commit"
+jq '.artifacts["shell-tool"].rebuilt = false |
+    .artifacts["shell-tool"].release = "unknown" |
+    .artifacts["shell-tool"].source_commit = "unknown"' \
+  "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an artifact with no build provenance degrades the check"
+assert_contains "$output" "artifact was not rebuilt by the last install" \
+  "the unproven-provenance diagnostic is explicit"
+assert_contains "$output" "refresh-extensions" \
+  "the unproven-provenance diagnostic carries the actionable command"
+
+# ── A present record cannot silence the installed-version/baseline check ────
+# The record's artifact_version is copied from the same caps file, so a record
+# that agrees with the installed build still must not hide a baseline lag.
+write_record 2.2.4 "$commit"
+printf '%s\n' '{"version":"2.2.2","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+jq '.artifacts["shell-tool"].artifact_version = "2.2.2"' \
+  "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record that matches a lagging build still degrades the check"
+assert_contains "$output" "installed build 2.2.2 lags registry baseline 2.2.4" \
+  "the record-present diagnostic compares with the registry baseline"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+
 # ── Tampered bytes are drift ────────────────────────────────────────────────
 write_record 2.2.4 "$commit"
 printf 'tampered\n' >>"$state/tools/shell-tool.wasm"
