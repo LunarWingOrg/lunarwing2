@@ -445,12 +445,28 @@ fn collect_channel_data(messages: impl IntoIterator<Item = ChannelMsg>) -> Strin
     out
 }
 
-async fn drain_channel_data<S>(channel: &mut Channel<S>) -> String
+trait ChannelMessages {
+    async fn wait(&mut self) -> Option<ChannelMsg>;
+}
+
+impl<S> ChannelMessages for Channel<S>
 where
     S: From<(russh::ChannelId, ChannelMsg)> + Send + Sync + 'static,
 {
+    async fn wait(&mut self) -> Option<ChannelMsg> {
+        Channel::wait(self).await
+    }
+}
+
+impl ChannelMessages for mpsc::Receiver<ChannelMsg> {
+    async fn wait(&mut self) -> Option<ChannelMsg> {
+        self.recv().await
+    }
+}
+
+async fn drain_channel_data(source: &mut impl ChannelMessages) -> String {
     let mut messages = Vec::new();
-    while let Some(msg) = channel.wait().await {
+    while let Some(msg) = source.wait().await {
         let closed = matches!(msg, ChannelMsg::Close);
         messages.push(msg);
         if closed {
