@@ -40,6 +40,21 @@
 #HEALTH_WORKER_EGRESS_RUNTIME="auto"
 #HEALTH_WORKER_EGRESS_ROOTLESS="auto"
 
+# WI#1085 installed WASM extension artifacts. health-extension-artifacts.sh is
+# read-only: it compares each tenant's state/tools/extension-artifacts.json
+# against the tenant checkout (release, source commit, artifact sha256) and the
+# registry baseline. A lagging artifact degrades and every issue names
+# `lunarwing-mt-admin.sh refresh-extensions <tenant>`.
+#HEALTH_EXTENSION_ARTIFACTS_ENABLED="auto"
+#
+# Opt in to a periodic rebuild between daemon releases. cron-wrapper.sh then
+# runs refresh-extension-artifacts.sh before the health check; it verifies each
+# tenant and rebuilds ONLY those whose artifacts lag, at most once per interval
+# per tenant. A WASM rebuild is memory-heavy, so this stays off by default.
+#HEALTH_EXTENSION_ARTIFACT_REFRESH=false
+#HEALTH_EXTENSION_ARTIFACT_MT_ADMIN="/path/to/ic/scripts/lunarwing-mt-admin.sh"
+#HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS=604800   # 7 days
+
 # ═════════════════════════════════════════════════════════════════════════════
 # Notification
 # ═════════════════════════════════════════════════════════════════════════════

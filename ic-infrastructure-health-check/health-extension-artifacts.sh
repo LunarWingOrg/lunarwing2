@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# Health Check: installed WASM extension artifacts (WI#1085)
+#
+# An installed WASM tool/channel carries its own build identity. An artifact
+# left behind by an older daemon release keeps reporting that old version
+# forever, which reads like a second daemon version (the motivating case: a
+# `shell` artifact built by 2.2.2 inside a 2.2.3+ daemon). This check compares
+# each tenant's installed-artifact provenance record against its checkout
+# (release and source commit), each artifact's bytes (sha256), its capabilities
+# version and the registry baseline shipped by that checkout.
+#
+# Read-only and init-agnostic: no service is started, stopped or probed. The
+# remedy is `lunarwing-mt-admin.sh refresh-extensions <tenant>`, which rebuilds
+# the extensions from the tenant checkout and reinstalls them even when their
+# source has not changed. To run that periodically between daemon releases,
+# enable refresh-extension-artifacts.sh from the maintenance tick (see
+# docs/guides/EXTENSION-ARTIFACT-REFRESH.md).
+#
+# Status semantics:
+#   - lagging or drifted artifact -> degraded (every issue carries the action)
+#   - no provenance record        -> healthy, reported as record=false: a
+#                                    tenant installed before WI#1085 is not a
+#                                    failure, but an installed capability
+#                                    version older than the checkout baseline
+#                                    still degrades (the pre-record check)
+#   - tenant state dir missing    -> healthy, reported as present=false
+#
+# Output: JSON to stdout; exit 0=healthy, 1=degraded, 2=critical.
+#
+# Env vars:
+#   HEALTH_EXTENSION_ARTIFACTS_ENABLED   (default: auto) — false disables
+#   HEALTH_EXTENSION_ARTIFACTS_STATE_ROOT — test seam: one state dir for every
+#                                           registry tenant
+#   HEALTH_EXTENSION_ARTIFACTS_REPO_ROOT  — test seam: one checkout for every
+#                                           registry tenant
+#   SELF_HEAL_TENANTS_FILE / LUNARWING_TENANTS_FILE — ports registry path
+#   LUNARWING_BASE_DIR / IRONCLAW_BASE_DIR — single-node base dir
+set -uo pipefail
+
+TIMESTAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+ENABLED="${HEALTH_EXTENSION_ARTIFACTS_ENABLED:-auto}"
+STATE_ROOT="${HEALTH_EXTENSION_ARTIFACTS_STATE_ROOT:-}"
+REPO_ROOT="${HEALTH_EXTENSION_ARTIFACTS_REPO_ROOT:-}"
+ACTION="lunarwing-mt-admin.sh refresh-extensions"
+
+if [[ "$ENABLED" != true && "$ENABLED" != auto ]]; then
+  printf '{"component":"extension_artifacts","status":"healthy","timestamp":"%s","metrics":{"enabled":false,"reason":"disabled_by_config"},"issues":[]}\n' "$TIMESTAMP"
+  exit 0
+fi
+
+resolve_registry() {
+  local candidate base
+  for candidate in \
+    "${SELF_HEAL_TENANTS_FILE:-}" \
+    "${LUNARWING_TENANTS_FILE:-}" \
+    "${HEALTH_EXTENSION_ARTIFACTS_TENANTS_FILE:-/etc/lunarwing/ports.json}"; do
+    [[ -n "$candidate" && -f "$candidate" ]] || continue
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  base="${LUNARWING_BASE_DIR:-${IRONCLAW_BASE_DIR:-}}"
+  if [[ -n "$base" && -f "$base/tenants/ports.json" ]]; then
+    printf '%s\n' "$base/tenants/ports.json"
+    return 0
+  fi
+  return 1
+}
+
+# Published version ordering only: an unparseable version cannot be proven
+# older (same rule as the daemon's WI#1077 stale-build check).
+version_is_older() {  # <installed> <baseline>
+  local installed="$1" baseline="$2"
+  [[ -n "$installed" && -n "$baseline" && "$installed" != "$baseline" ]] || return 1
+  [[ "$installed" =~ ^[0-9]+(\.[0-9]+)*$ && "$baseline" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$installed" "$baseline" | sort -V | head -n1)" == "$installed" ]]
+}
+
+artifact_sha256() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
+
+checkout_release() {  # <repo>
+  sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" 2>/dev/null | head -n1
+}
+
+checkout_commit() {  # <repo>
+  # The health tick runs as root over tenant-owned checkouts, so a scoped
+  # safe.directory entry is needed for the read (read-only, one path).
+  git -c safe.directory="$1" -C "$1" rev-parse HEAD 2>/dev/null || true
+}
+
+registry_baseline() {  # <repo> <tools|channels> <registry_name>
+  local manifest="$1/registry/$2/$3.json"
+  [[ -f "$manifest" ]] || return 0
+  jq -r '.version // empty' "$manifest" 2>/dev/null || true
+}
+
+instances='[]'
+issues='[]'
+overall="healthy"
+exit_code=0
+
+# Emit the instance, fold its issues into the top level, and raise the overall
+# status when anything is stale.
+emit_instance() {  # <tenant> <status> <exit> <inst-json>
+  local tenant="$1" status="$2" inst_exit="$3" inst="$4"
+  instances="$(jq -c --argjson item "$inst" '. + [$item]' <<<"$instances")"
+  local inst_issues
+  inst_issues="$(jq -c '.issues // []' <<<"$inst")"
+  issues="$(jq -c --arg tenant "$tenant" --argjson more "$inst_issues" \
+    '. + ($more | map("\($tenant): \(.)"))' <<<"$issues")"
+  if [[ "$inst_exit" -gt "$exit_code" ]]; then
+    exit_code="$inst_exit"
+    overall="$([[ "$inst_exit" -eq 2 ]] && echo critical || echo degraded)"
+  fi
+}
+
+probe_one() {  # <tenant> <state_dir> <repo>
+  local tenant="$1" state_dir="$2" repo="$3"
+  local present=true record_present=false
+  local checked=0 lagging=0 drift=0
+  local -a inst_issues=()
+
+  if [[ ! -d "$state_dir" ]]; then
+    present=false
+  fi
+
+  local release="" commit=""
+  if [[ -d "$repo" ]]; then
+    release="$(checkout_release "$repo")"
+    commit="$(checkout_commit "$repo")"
+  fi
+
+  local record="$state_dir/tools/extension-artifacts.json"
+  if [[ "$present" == true && -f "$record" ]]; then
+    record_present=true
+    local key file expected_sha expected_release expected_commit
+    local expected_registry expected_artifact expected_name expected_kind
+    local dir installed actual_sha actual_version current_registry
+    while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
+      expected_registry expected_artifact expected_name expected_kind; do
+      [[ -n "${file:-}" ]] || continue
+      checked=$((checked + 1))
+      dir="$state_dir/tools"
+      [[ "$expected_kind" != "channels" ]] || dir="$state_dir/channels"
+      installed="$dir/$file"
+      if [[ ! -f "$installed" ]]; then
+        inst_issues+=("$key: recorded artifact $file is missing from $dir (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
+      actual_sha="$(artifact_sha256 "$installed")"
+      if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
+        inst_issues+=("$key: $file does not match its install record (sha256 $actual_sha != $expected_sha; action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
+      actual_version="$(jq -r '.version // empty' "${installed%.wasm}.capabilities.json" 2>/dev/null || true)"
+      if [[ -n "$actual_version" && "$actual_version" != "$expected_artifact" ]]; then
+        inst_issues+=("$key: capabilities version $actual_version != recorded $expected_artifact (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
+      if [[ -n "$release" && "$expected_release" != "unknown" && "$expected_release" != "$release" ]]; then
+        inst_issues+=("$key: artifact built by release $expected_release; checkout is $release (action: $ACTION <tenant>)")
+        lagging=$((lagging + 1))
+        continue
+      fi
+      if [[ -n "$commit" && "$expected_commit" != "unknown" && "$expected_commit" != "$commit" ]]; then
+        inst_issues+=("$key: artifact built from ${expected_commit:0:12}; checkout is ${commit:0:12} (action: $ACTION <tenant>)")
+        lagging=$((lagging + 1))
+        continue
+      fi
+      if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
+        current_registry="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
+        if [[ -n "$current_registry" && "$expected_registry" != "unknown" \
+          && "$expected_registry" != "$current_registry" ]]; then
+          inst_issues+=("$key: installed against registry baseline $expected_registry; checkout expects $current_registry (action: $ACTION <tenant>)")
+          lagging=$((lagging + 1))
+        fi
+      fi
+    done < <(jq -r '
+      .artifacts // {} | to_entries[] |
+      [.key, (.value.file // ""), (.value.sha256 // ""), (.value.release // "unknown"),
+       (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
+       (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
+       (.value.registry_kind // "unknown")] | @tsv
+    ' "$record" 2>/dev/null)
+  elif [[ "$present" == true ]]; then
+    # No record (a pre-WI#1085 install). The capabilities version is still
+    # comparable with the registry baseline shipped by the checkout, which
+    # catches an artifact stranded across a release that re-pinned it.
+    local kind caps name registry_name installed_version baseline
+    for kind in tools channels; do
+      for caps in "$state_dir/$kind"/*.capabilities.json; do
+        [[ -f "$caps" ]] || continue
+        checked=$((checked + 1))
+        name="$(basename -- "$caps" .capabilities.json)"
+        registry_name="$name"
+        [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
+        installed_version="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
+        baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
+        if [[ -n "$installed_version" && -n "$baseline" ]] \
+          && version_is_older "$installed_version" "$baseline"; then
+          inst_issues+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION <tenant>)")
+          lagging=$((lagging + 1))
+        fi
+      done
+    done
+  fi
+
+  local status="healthy" inst_exit=0
+  if ((lagging + drift > 0)); then
+    status="degraded"
+    inst_exit=1
+  fi
+
+  local inst_issues_json='[]'
+  ((${#inst_issues[@]} == 0)) \
+    || inst_issues_json="$(printf '%s\n' "${inst_issues[@]}" | jq -R . | jq -s .)"
+  local inst
+  inst="$(jq -n \
+    --arg tenant "$tenant" \
+    --arg status "$status" \
+    --argjson present "$([[ "$present" == true ]] && echo true || echo false)" \
+    --argjson record "$([[ "$record_present" == true ]] && echo true || echo false)" \
+    --argjson checked "$checked" \
+    --argjson lagging "$lagging" \
+    --argjson drift "$drift" \
+    --argjson issues "$inst_issues_json" \
+    '{tenant:$tenant,status:$status,present:$present,record:$record,
+      checked:$checked,lagging:$lagging,drift:$drift,issues:$issues}')"
+  emit_instance "$tenant" "$status" "$inst_exit" "$inst"
+}
+
+discovery="single"
+targets=()
+if registry="$(resolve_registry)"; then
+  discovery="ports-registry"
+  if ! jq -e 'type == "object" and ((.tenants // {}) | type == "object")' \
+      "$registry" >/dev/null 2>&1; then
+    printf '{"component":"extension_artifacts","status":"degraded","timestamp":"%s","metrics":{"enabled":true,"discovery":"ports-registry","target_count":0,"instances":[]},"issues":["ports registry is not valid tenant JSON"]}\n' "$TIMESTAMP"
+    exit 1
+  fi
+  while IFS=$'\t' read -r tenant user; do
+    [[ -n "$tenant" ]] || continue
+    state_dir="${STATE_ROOT:-/home/$user/lunarwing/state}"
+    repo="${REPO_ROOT:-/home/$user/lunarwing/ic}"
+    targets+=("$tenant|$state_dir|$repo")
+  done < <(jq -r '(.tenants // {}) | to_entries[] | "\(.key)\t\(.value.user // .key)"' "$registry" 2>/dev/null)
+else
+  base="${LUNARWING_BASE_DIR:-${IRONCLAW_BASE_DIR:-$HOME/.lunarwing}}"
+  targets+=("default|$base|$base/../lunarwing/ic")
+fi
+
+if [[ ${#targets[@]} -eq 0 ]]; then
+  printf '{"component":"extension_artifacts","status":"healthy","timestamp":"%s","metrics":{"enabled":false,"reason":"no_tenants","discovery":"%s","target_count":0,"instances":[]},"issues":[]}\n' \
+    "$TIMESTAMP" "$discovery"
+  exit 0
+fi
+
+for target in "${targets[@]}"; do
+  tenant="${target%%|*}"
+  rest="${target#*|}"
+  probe_one "$tenant" "${rest%%|*}" "${rest#*|}"
+done
+
+jq -n \
+  --arg status "$overall" \
+  --arg timestamp "$TIMESTAMP" \
+  --arg discovery "$discovery" \
+  --argjson instances "$instances" \
+  --argjson issues "$issues" \
+  '{component:"extension_artifacts",status:$status,timestamp:$timestamp,
+    metrics:{enabled:true,discovery:$discovery,target_count:($instances|length),
+             instances:$instances},issues:$issues}'
+exit "$exit_code"

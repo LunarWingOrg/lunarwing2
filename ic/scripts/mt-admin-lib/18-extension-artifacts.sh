@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# shellcheck disable=SC2154  # constants and helpers are defined by the composition root
+# shellcheck disable=SC2317  # functions here are only reached via the dispatcher in the composition root
+#
+# 18-extension-artifacts.sh — part of the lunarwing-mt-admin library.
+#
+# Installed WASM extension provenance and drift detection (WI#1085).
+#
+# `install_wasm_tenant` copies built `<name>.wasm` + capabilities files into
+# `<state>/tools` and `<state>/channels`. Before this module, the installed
+# artifact carried no record of the release/commit it was built from, and a
+# source artifact that was not rebuilt (build failure, skipped extension)
+# silently left the previously installed `.wasm` in place forever. An
+# extension that reports `env!("CARGO_PKG_VERSION")` then kept naming the old
+# product release — e.g. a `shell` tool from a 2.2.2 build (e484a026) in a
+# daemon already on the 2.2.3 line. Its build-time version is the *artifact's*
+# identity, not the daemon's.
+#
+# This module writes a versioned provenance record next to the installed
+# artifacts and verifies it against the tenant checkout:
+#
+#   <state>/tools/extension-artifacts.json
+#   {
+#     "version": 1,
+#     "release": "<ic/Cargo.toml version at install>",
+#     "source_commit": "<git commit of the tenant checkout at install>",
+#     "installed_at": "<UTC ISO-8601>",
+#     "artifacts": {
+#       "ssh-tool": {"kind":"tool","file":"ssh-tool.wasm","sha256":"…",
+#                    "bytes":N,"artifact_version":"0.1.12",
+#                    "registry_version":"0.1.12","source":"tools-src/ssh",
+#                    "release":"2.2.4","source_commit":"…"}
+#     }
+#   }
+#
+# A refresh is safe to repeat: only `.wasm`, capabilities and this record are
+# rewritten. Tenant configuration, secrets and channel state live elsewhere
+# and are never touched here.
+#
+# `refresh_extensions_tenant` is the periodic rebuild path between daemon
+# releases: it recompiles every registered extension (even unchanged sources),
+# reinstalls, and rewrites the record under the same host build lock as
+# `build-tenant`. `verify_extensions_tenant` is the read-only check; both exit
+# nonzero on lagging/drifted artifacts so the maintenance tick can act.
+#
+# Init-agnostic by construction: no unit is started, stopped or probed.
+
+EXTENSION_ARTIFACTS_RECORD="extension-artifacts.json"
+EXTENSION_ARTIFACTS_SCHEMA=1
+
+extension_artifacts_file() {  # <state_dir>
+  printf '%s/tools/%s' "$1" "$EXTENSION_ARTIFACTS_RECORD"
+}
+
+# Release the installed artifacts were built from: the workspace package
+# version in the tenant checkout's Cargo.toml. "unknown" when unreadable.
+extension_release_version() {  # <repo>
+  local version=""
+  if [[ -f "$1/Cargo.toml" ]]; then
+    version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" | head -n 1)"
+  fi
+  printf '%s' "${version:-unknown}"
+}
+
+# Source commit of the tenant checkout, or "unknown" outside a git tree.
+extension_source_commit() {  # <repo>
+  local commit=""
+  # mt-admin runs as root and tenant checkouts are tenant-owned, so git's
+  # dubious-ownership guard refuses the read without a safe.directory entry
+  # for exactly this path (read-only, scoped to one command).
+  commit="$(git -c safe.directory="$1" -C "$1" rev-parse HEAD 2>/dev/null || true)"
+  printf '%s' "${commit:-unknown}"
+}
+
+# Registry baseline version shipped by the checkout for one extension.
+extension_registry_version() {  # <repo> <tools|channels> <registry_name>
+  local manifest="$1/registry/$2/$3.json"
+  local version=""
+  if [[ -f "$manifest" ]]; then
+    version="$(jq -r '.version // empty' "$manifest" 2>/dev/null || true)"
+  fi
+  printf '%s' "${version:-unknown}"
+}
+
+extension_artifact_sha256() {  # <file>
+  sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
+}
+
+# Published version ordering only: an unparseable version cannot be proven
+# older (same rule as the daemon's WI#1077 stale-build check).
+extension_version_is_older() {  # <installed> <baseline>
+  local installed="$1" baseline="$2"
+  [[ -n "$installed" && -n "$baseline" && "$installed" != "$baseline" ]] || return 1
+  [[ "$installed" =~ ^[0-9]+(\.[0-9]+)*$ && "$baseline" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$installed" "$baseline" | sort -V | head -n 1)" == "$installed" ]]
+}
+
+# For a state dir with no provenance record (a pre-WI#1085 install), compare
+# each installed capabilities version with the registry baseline shipped by the
+# checkout. Prints one LAGGING line per artifact behind the baseline and
+# returns 1 when any lag, so the CLI surfaces the same real drift the health
+# component reports instead of only "no record".
+extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
+  local state_dir="$1" repo="$2" lagging=0
+  local kind caps name registry_name installed baseline
+  for kind in tools channels; do
+    for caps in "$state_dir/$kind"/*.capabilities.json; do
+      [[ -f "$caps" ]] || continue
+      name="$(basename -- "$caps" .capabilities.json)"
+      registry_name="$name"
+      [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
+      installed="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
+      baseline="$(extension_registry_version "$repo" "$kind" "$registry_name")"
+      if [[ "$baseline" != "unknown" ]] && extension_version_is_older "$installed" "$baseline"; then
+        say "LAGGING: $name: installed build $installed lags registry baseline $baseline"
+        say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
+        lagging=$((lagging + 1))
+      fi
+    done
+  done
+  [[ "$lagging" -eq 0 ]]
+}
+
+# Installed artifact version as reported by extension_info: the capabilities
+# file's `version`. Falls back to the registry baseline, then "unknown".
+extension_artifact_version() {  # <capabilities_file> <registry_version>
+  local version=""
+  if [[ -f "$1" ]]; then
+    version="$(jq -r '.version // empty' "$1" 2>/dev/null || true)"
+  fi
+  [[ -n "$version" ]] || version="$2"
+  printf '%s' "${version:-unknown}"
+}
+
+# Release recorded for one installed artifact, or "unknown".
+extension_artifact_recorded_release() {  # <state_dir> <artifact_key>
+  local record
+  record="$(extension_artifacts_file "$1")"
+  [[ -f "$record" ]] || { printf 'unknown'; return 0; }
+  jq -r --arg key "$2" '.artifacts[$key].release // "unknown"' "$record" 2>/dev/null \
+    || printf 'unknown'
+}
+
+# One JSON object for an installed artifact, or empty when the file is absent.
+extension_artifact_entry() {  # <kind> <key> <file> <registry_version> <source> <cap_file> <release> <commit>
+  local kind="$1" key="$2" file="$3" registry_version="$4" source="$5"
+  local cap_file="$6" release="$7" commit="$8"
+  [[ -f "$file" ]] || return 0
+  local name sha bytes artifact_version
+  name="$(basename -- "$file")"
+  sha="$(extension_artifact_sha256 "$file")"
+  bytes="$(stat -c '%s' -- "$file" 2>/dev/null || printf '0')"
+  artifact_version="$(extension_artifact_version "$cap_file" "$registry_version")"
+  jq -n \
+    --arg kind "$kind" \
+    --arg file "$name" \
+    --arg sha256 "$sha" \
+    --argjson bytes "${bytes:-0}" \
+    --arg artifact_version "$artifact_version" \
+    --arg registry_version "$registry_version" \
+    --arg source "$source" \
+    --arg release "$release" \
+    --arg source_commit "$commit" \
+    '{kind: $kind, file: $file, sha256: $sha256, bytes: $bytes,
+      artifact_version: $artifact_version, registry_version: $registry_version,
+      source: $source, release: $release, source_commit: $source_commit}'
+}
+
+# Record the provenance of every installed artifact. Called by
+# install_wasm_tenant after the copy step, before the tenant chown, so the
+# record ships tenant-owned with the artifacts it describes. Returns nonzero
+# only when jq or the atomic rename fails; callers warn and continue.
+extension_artifacts_write() {  # <state_dir> <repo>
+  local state_dir="$1" repo="$2"
+  local release commit installed_at record tmp
+  release="$(extension_release_version "$repo")"
+  commit="$(extension_source_commit "$repo")"
+  installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  record="$(extension_artifacts_file "$state_dir")"
+  tmp="${record}.tmp.$$"
+
+  local artifacts='{}' dir file base key entry registry_version
+  for dir in tools channels; do
+    local kind="tool" source_root="tools-src" suffix="-tool"
+    [[ "$dir" == channels ]] && { kind="channel"; source_root="channels-src"; suffix=""; }
+    for file in "$state_dir/$dir"/*.wasm; do
+      [[ -f "$file" ]] || continue
+      base="$(basename -- "$file" .wasm)"
+      key="$base"
+      file="$(basename -- "$file")"
+      # tools install as <name>-tool.wasm, channels as <name>.wasm
+      local registry_name="$base" source="$source_root/$base"
+      if [[ "$dir" == tools && "$base" == *"$suffix" ]]; then
+        registry_name="${base%"$suffix"}"
+        source="$source_root/$registry_name"
+      fi
+      registry_version="$(extension_registry_version "$repo" "$dir" "$registry_name")"
+      entry="$(extension_artifact_entry "$kind" "$key" "$state_dir/$dir/$file" \
+        "$registry_version" "$source" \
+        "$state_dir/$dir/${base}.capabilities.json" "$release" "$commit")"
+      [[ -n "$entry" ]] || continue
+      entry="$(jq --arg name "$registry_name" --arg kind_dir "$dir" \
+        '. + {registry_name: $name, registry_kind: $kind_dir}' <<<"$entry")" || return 1
+      artifacts="$(jq --arg key "$key" --argjson entry "$entry" \
+        '. + {($key): $entry}' <<<"$artifacts")" || return 1
+    done
+  done
+
+  jq -n \
+    --argjson schema "$EXTENSION_ARTIFACTS_SCHEMA" \
+    --arg release "$release" \
+    --arg source_commit "$commit" \
+    --arg installed_at "$installed_at" \
+    --argjson artifacts "$artifacts" \
+    '{version: $schema, release: $release, source_commit: $source_commit,
+      installed_at: $installed_at, artifacts: $artifacts}' >"$tmp" \
+    || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$record"
+}
+
+# Verify installed artifacts against their provenance record and the checkout.
+# Prints one line per artifact (OK / LAGGING / DRIFT / UNVERIFIED) plus a
+# summary, and returns 1 when any artifact cannot be proven current.
+extension_artifacts_verify() {  # <state_dir> <repo>
+  local state_dir="$1" repo="$2"
+  local record release commit drift=0 checked=0
+  record="$(extension_artifacts_file "$state_dir")"
+  release="$(extension_release_version "$repo")"
+  commit="$(extension_source_commit "$repo")"
+
+  if [[ ! -f "$record" ]]; then
+    say "UNVERIFIED: no installed-artifact record at $record"
+    extension_artifacts_verify_unrecorded "$state_dir" "$repo" || true
+    say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to refresh installed extensions"
+    return 1
+  fi
+
+  local key file expected_sha expected_release expected_commit
+  local expected_registry expected_artifact expected_registry_name expected_registry_kind
+  local actual_sha actual_version current_registry
+  while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
+    expected_registry expected_artifact expected_registry_name expected_registry_kind; do
+    [[ -n "$file" ]] || continue
+    checked=$((checked + 1))
+    local artifact_dir="$state_dir/tools"
+    [[ "$expected_registry_kind" != "channels" ]] || artifact_dir="$state_dir/channels"
+    if [[ ! -f "$artifact_dir/$file" ]]; then
+      say "DRIFT: $key: recorded artifact $file is missing from $artifact_dir"
+      drift=$((drift + 1))
+      continue
+    fi
+    local installed="$artifact_dir/$file"
+    actual_sha="$(extension_artifact_sha256 "$installed")"
+    if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
+      say "DRIFT: $key: $file does not match its install record (sha256 $actual_sha != $expected_sha)"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    actual_version="$(extension_artifact_version "${installed%.wasm}.capabilities.json" "$expected_registry")"
+    if [[ "$actual_version" != "$expected_artifact" ]]; then
+      say "DRIFT: $key: capabilities version $actual_version != recorded $expected_artifact"
+      drift=$((drift + 1))
+      continue
+    fi
+    if [[ "$expected_release" != "unknown" && "$release" != "unknown" \
+      && "$expected_release" != "$release" ]]; then
+      say "LAGGING: $key: artifact built by release $expected_release; checkout is $release"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    if [[ "$expected_commit" != "unknown" && "$commit" != "unknown" \
+      && "$expected_commit" != "$commit" ]]; then
+      say "LAGGING: $key: artifact built from ${expected_commit:0:12}; checkout is ${commit:0:12}"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    if [[ "$expected_registry" != "unknown" && "$expected_registry_name" != "unknown" \
+      && "$expected_registry_kind" != "unknown" ]]; then
+      current_registry="$(extension_registry_version "$repo" "$expected_registry_kind" "$expected_registry_name")"
+      if [[ "$current_registry" != "unknown" && "$expected_registry" != "$current_registry" ]]; then
+        say "LAGGING: $key: installed against registry baseline $expected_registry; checkout expects $current_registry"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' after a fresh build"
+        drift=$((drift + 1))
+        continue
+      fi
+    fi
+    say "OK: $key ($actual_version)"
+  done < <(jq -r '
+    .artifacts // {} | to_entries[] |
+    [.key, (.value.file // ""), (.value.sha256 // ""), (.value.release // "unknown"),
+     (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
+     (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
+     (.value.registry_kind // "unknown")] | @tsv
+  ' "$record")
+
+  if [[ "$checked" -eq 0 ]]; then
+    # An empty record means no extensions were installed, not a stale artifact
+    # set. Report it plainly and succeed, matching the health component.
+    say "OK: the install record lists no artifacts (no extensions installed)"
+    return 0
+  fi
+  if [[ "$drift" -ne 0 ]]; then
+    say "extension artifacts: $drift of $checked need a refresh (record release $release)"
+    return 1
+  fi
+  say "extension artifacts: all $checked verified against release $release"
+}
+
+# Operator verb: verify the installed extensions of one tenant.
+verify_extensions_tenant() {  # <name>
+  local name="$1"
+  name="$(sanitize_name "$name")"
+  tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  local state_dir repo
+  state_dir="$(tenant_state_dir "$name")"
+  repo="$(tenant_repo "$name")"
+  [[ -d "$state_dir" ]] || die "tenant state directory not found: $state_dir"
+  extension_artifacts_verify "$state_dir" "$repo"
+}
+
+# Operator verb: rebuild one tenant's extensions from its checkout and reinstall
+# them, refreshing the provenance record even when no extension source changed
+# (WI#1085). A daemon release transition does this through `build-tenant
+# --with-wasm`, but a tenant that stays on one release still needs a periodic
+# reinstall so its artifacts cannot strand on an older identity. Repeatable:
+# only `.wasm` files, capabilities files and the record are replaced.
+refresh_extensions_tenant() {  # <name>
+  local name="$1"
+  name="$(sanitize_name "$name")"
+  tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  local repo state_dir
+  repo="$(tenant_repo "$name")"
+  state_dir="$(tenant_state_dir "$name")"
+  [[ -d "$state_dir" ]] || die "tenant state directory not found: $state_dir"
+  [[ -d "$repo" ]] || die "tenant checkout not found: $repo"
+
+  # Build and install under the same host-wide lock as build-tenant so a
+  # periodic refresh cannot race a tenant build. The record write happens inside
+  # install, so the lock is held through it.
+  (
+    local build_lock_fd
+    _lw_lock_open_fd "$BUILD_LOCK" build_lock_fd \
+      || die "failed to open build lock for extension refresh"
+    flock -x "$build_lock_fd" || die "failed to acquire build lock for extension refresh"
+
+    ensure_tenant_wasm_toolchain "$name" \
+      || die "WASM toolchain incomplete for $name; installed artifacts were left unchanged"
+    say "rebuilding WASM extensions for $name (unchanged sources are recompiled too) ..."
+    local cargo_env="if [ -f \"\$HOME/.cargo/env\" ]; then . \"\$HOME/.cargo/env\"; else export PATH=\"\$HOME/.cargo/bin:\$PATH\"; fi;"
+    _run_tenant_build "$name" \
+      "$cargo_env cd '$repo' && CARGO_BUILD_JOBS=$BUILD_JOBS bash scripts/build-wasm-extensions.sh" \
+      || die "WASM extension build failed for $name; installed artifacts were left unchanged"
+    install_wasm_tenant "$name"
+    eval "exec $build_lock_fd>&-"
+  ) || return 1
+
+  extension_artifacts_verify "$state_dir" "$repo"
+}
+
+# Rebuild and reinstall every registered tenant's extensions, tolerating one
+# tenant's failure so the rest still refresh. Returns nonzero if any failed.
+refresh_extensions_all() {
+  local names
+  names="$(all_tenant_names)"
+  if [[ -z "$names" ]]; then
+    say "no tenants registered"
+    return 0
+  fi
+
+  local failures=() name
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    say ""
+    say "=== Refreshing extensions for tenant: $name ==="
+    if ! ( set +e; refresh_extensions_tenant "$name" ); then
+      failures+=("$name")
+    fi
+  done <<<"$names"
+
+  if ((${#failures[@]} > 0)); then
+    say "WARNING: extension refresh failed for: ${failures[*]}" >&2
+    return 1
+  fi
+  return 0
+}
