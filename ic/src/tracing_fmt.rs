@@ -218,6 +218,9 @@ pub fn init_cli_tracing() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
         .init();
+    // `tls_kex::activate` ran before this subscriber existed, so report its
+    // policy decision now (WI#1092); a no-op after the first subscriber.
+    crate::net::tls_kex::log_recorded_startup();
 }
 
 /// Initialize tracing for worker/bridge processes (info level).
@@ -227,6 +230,7 @@ pub fn init_worker_tracing() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("lunarwing=info")),
         )
         .init();
+    crate::net::tls_kex::log_recorded_startup();
 }
 
 /// Maximum bytes per tracing event written to the terminal.
