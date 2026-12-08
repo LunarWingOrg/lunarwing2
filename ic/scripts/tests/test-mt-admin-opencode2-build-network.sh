@@ -21,6 +21,12 @@ say() { :; }
 ensure_container_runtime() { :; }
 _worker_source_revision() { printf 'fixture-revision\n'; }
 _verify_opencode2_image_out_of_band() { printf 'verify:%s\n' "$1" >>"$calls"; }
+# WI#1097: opencode2 now runs the socket-lane ssh capability gate after
+# promotion. Stub it here; this harness tests the builder/network selection,
+# not the ssh probe (covered by .gitlab/tests/test_worker_ssh_agent_matrix.py).
+LUNARWING_PEBBLE_TOOLCHAIN_SMOKE=wi1097_ssh_smoke_stub
+wi1097_ssh_smoke_stub() { printf 'ssh-smoke:%s\n' "${2:-}" >>"$calls"; }
+export LUNARWING_PEBBLE_TOOLCHAIN_SMOKE
 
 formatted_version=4.5.0
 fallback_version='podman version 4.5.0'
@@ -106,10 +112,11 @@ run_build_case() {  # <description> <expected status> [required diagnostic]
       fail "$description touched images or missed its diagnostic"
     fi
   elif grep -Fq -- "verify:$built_image_id" "$calls" \
-      && grep -Fq -- ":tag $built_image_id lunarwing-worker-opencode2:latest" "$calls"; then
-    pass "$description builds, verifies and promotes the immutable image ID"
+      && grep -Fq -- ":tag $built_image_id lunarwing-worker-opencode2:latest" "$calls" \
+      && grep -Fq -- "ssh-smoke:lunarwing-worker-opencode2:latest" "$calls"; then
+    pass "$description builds, verifies, ssh-gates and promotes the immutable image ID"
   else
-    fail "$description did not complete guarded build and promotion"
+    fail "$description did not complete guarded build, ssh gate and promotion"
   fi
 }
 
