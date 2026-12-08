@@ -245,7 +245,12 @@ clean bill: `StaleBuildReport` carries `compared`, `unverifiable`,
 - An installed extension whose name the bundled registry does not pin is
   counted as absent, not flagged: it may be a custom/local build just as
   easily as an extension removed from this release, and no registry version
-  exists to compare against. It is logged at `debug!` per entry.
+  exists to compare against. It is logged at `info!` per entry.
+- Tools resolve through a `-tool` stem: tenant tooling installs
+  `<name>-tool.wasm`, so the audit tries the exact on-disk stem first (some
+  entries are pinned suffixed, e.g. `cavepony-tool`) and then the bare name
+  with `-tool` stripped. The fallback applies to WASM tools only; channels are
+  looked up by their exact stem.
 - The summary line always states the counts, so "no stale builds" is
   distinguishable from "could not look".
 
