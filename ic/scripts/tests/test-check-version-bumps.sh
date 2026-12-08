@@ -98,4 +98,30 @@ grep -Fq "Base commit: $base_sha" <<< "$output"
 grep -Fq "Registry version: 1.0.1 -> 1.0.2" <<< "$output"
 grep -Fq "All version checks passed." <<< "$output"
 
+# --- source capabilities version must match the registry pin (WI#1093) -------
+# Installs copy the source capabilities file verbatim, so the stale-build audit
+# compares its version against the registry pin on every boot. Run the gate
+# with HEAD as the base so only the capability/registry agreement check runs.
+printf '{"version": "1.0.2"}\n' > "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+jq '.source.capabilities = "demo-tool.capabilities.json"' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" > "$fixture_root/ic/registry/tools/demo-tool.json.tmp"
+mv "$fixture_root/ic/registry/tools/demo-tool.json.tmp" "$fixture_root/ic/registry/tools/demo-tool.json"
+git -C "$fixture_root" add -- \
+    ic/tools-src/demo/demo-tool.capabilities.json \
+    ic/registry/tools/demo-tool.json
+git -C "$fixture_root" commit -qm "add source capabilities"
+caps_base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+
+caps_output=$(BASE_SHA="$caps_base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "Checked 1 source capabilities file(s)" <<< "$caps_output"
+grep -Fq "Nothing further to check." <<< "$caps_output"
+
+printf '{"version": "1.0.1"}\n' > "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+if BASE_SHA="$caps_base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" > "$fixture_root/caps-failure.log" 2>&1; then
+    echo "expected a source capabilities version mismatch to fail" >&2
+    exit 1
+fi
+grep -Fq "does not match" "$fixture_root/caps-failure.log"
+grep -Fq "demo-tool.capabilities.json version '1.0.1'" "$fixture_root/caps-failure.log"
+
 echo "check-version-bumps tests passed"

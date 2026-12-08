@@ -2,6 +2,9 @@
 set -euo pipefail
 
 # CI script: check that version bumps accompany WIT or extension source changes.
+# Also checks that each source capabilities file's version matches its registry
+# pin, because installs copy that file verbatim and the stale-build audit
+# compares it against the pin (WI#1093).
 # Exit 0 if all checks pass, exit 1 if any version wasn't bumped.
 
 ERRORS=0
@@ -80,11 +83,6 @@ if [[ -n "$PROJECT_PREFIX" ]]; then
     CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only --relative="$PROJECT_PREFIX" "$BASE_REF...HEAD" -- "$PROJECT_PREFIX")
 else
     CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
-fi
-
-if [[ -z "$CHANGED_FILES" ]]; then
-    echo "No changed files detected. Nothing to check."
-    exit 0
 fi
 
 # --- Helper functions ---------------------------------------------------------
@@ -172,6 +170,49 @@ version_was_bumped() {
     highest=$(printf '%s\n%s\n' "$new" "$old" | sort -V | tail -n1)
     [[ "$highest" == "$new" ]]
 }
+
+# --- 0. Source capabilities version agreement ---------------------------------
+#
+# Installed extensions carry their source capabilities file verbatim, and the
+# stale-build audit compares that file's `version` against the registry pin.
+# If the two disagree, a healthy install is reported stale on every boot and
+# reinstalling copies the same mismatched file (WI#1093). This is a whole-tree
+# invariant, so it runs even when the diff is empty.
+
+echo ""
+echo "=== Source capabilities versions ==="
+
+CAPS_CHECKED=0
+for REGISTRY_FILE in registry/tools/*.json registry/channels/*.json; do
+    [[ -f "$REGISTRY_FILE" ]] || continue
+    REGISTRY_VERSION=$(extract_json_version "$REGISTRY_FILE")
+    [[ -n "$REGISTRY_VERSION" ]] || continue
+    SOURCE_DIR=$(jq -r '.source.dir // empty' "$REGISTRY_FILE" 2>/dev/null || true)
+    CAPS_NAME=$(jq -r '.source.capabilities // empty' "$REGISTRY_FILE" 2>/dev/null || true)
+    [[ -n "$SOURCE_DIR" && -n "$CAPS_NAME" ]] || continue
+    CAPS_FILE="${SOURCE_DIR}/${CAPS_NAME}"
+    [[ -f "$CAPS_FILE" ]] || continue
+    CAPS_CHECKED=$((CAPS_CHECKED + 1))
+    CAPS_VERSION=$(extract_json_version "$CAPS_FILE")
+    if [[ -z "$CAPS_VERSION" ]]; then
+        echo "  ERROR: ${CAPS_FILE} has no version but ${REGISTRY_FILE} pins ${REGISTRY_VERSION}. Installs copy this file verbatim, so the stale-build audit cannot compare the extension."
+        ERRORS=$((ERRORS + 1))
+    elif [[ "$CAPS_VERSION" != "$REGISTRY_VERSION" ]]; then
+        echo "  ERROR: ${CAPS_FILE} version '${CAPS_VERSION}' does not match ${REGISTRY_FILE} version '${REGISTRY_VERSION}'. Installs copy this file verbatim, so the stale-build audit would report the extension stale on every boot."
+        ERRORS=$((ERRORS + 1))
+    fi
+done
+
+echo "  Checked ${CAPS_CHECKED} source capabilities file(s) against their registry pins."
+
+if [[ -z "$CHANGED_FILES" ]]; then
+    echo "No changed files detected. Nothing further to check."
+    if [[ $ERRORS -gt 0 ]]; then
+        echo "FAILED: ${ERRORS} version check(s) did not pass. See errors above."
+        exit 1
+    fi
+    exit 0
+fi
 
 # --- 1. WIT changes ----------------------------------------------------------
 
