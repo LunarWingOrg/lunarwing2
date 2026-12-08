@@ -982,7 +982,10 @@ mod tests {
                     "expected exactly one typo warning, got {warnings}: {lines:?}"
                 ));
             }
-            if !lines.iter().any(|line| line.contains("value=hybrid-require")) {
+            if !lines
+                .iter()
+                .any(|line| line.contains("value=hybrid-require"))
+            {
                 return Err(format!("typo warning must name the value: {lines:?}"));
             }
             Ok(())
@@ -1022,10 +1025,7 @@ mod tests {
             {
                 return Err(format!("missing the conflict warning: {lines:?}"));
             }
-            if lines
-                .iter()
-                .any(|line| line.contains("default in force"))
-            {
+            if lines.iter().any(|line| line.contains("default in force")) {
                 return Err(format!(
                     "must not claim the default policy is in force: {lines:?}"
                 ));
