@@ -61,8 +61,32 @@ stat() {
     command stat "$@"
     return
   fi
+  # WI#1091: the real /proc cases run this function with REAL_PROC_STAT=true.
+  if [[ "${REAL_PROC_STAT:-false}" == true ]]; then
+    command stat "$@"
+    return
+  fi
   case "$*" in
-    *%d:%i*) printf '1:1\n' ;;
+    *%d:%i*)
+      # Model stat -Lc '%d:%i' on /proc/<pid>/exe: the inode of the binary that
+      # was exec'd. After a rebuild-and-mv the on-disk path has a different
+      # inode, which is exactly what the old path-string comparison missed.
+      if [[ "$*" =~ /proc/([0-9]+)/exe ]]; then
+        local _pid="${BASH_REMATCH[1]}" _exe
+        _exe="$(readlink -- "/proc/$_pid/exe" 2>/dev/null)" || return 1
+        if [[ "$_exe" == "$OLD_EXE" ]]; then
+          printf '%s\n' "$OLD_INODE"
+        else
+          printf '%s\n' "$EXPECTED_INODE"
+        fi
+        return 0
+      fi
+      if [[ "$*" == *"$EXPECTED_EXE"* ]]; then
+        printf '%s\n' "$EXPECTED_INODE"
+      else
+        printf '1:1\n'
+      fi
+      ;;
     *%u:%a*) printf '0:700\n' ;;
     *%a*) printf '700\n' ;;
     *%u*) printf '0\n' ;;
@@ -427,6 +451,8 @@ REPORTED_COMMIT=abc12345
 IDENTITY_SUPPORT=yes
 EXPECTED_EXE="$fixture/new-xmpp-bridge"
 OLD_EXE="$fixture/old-xmpp-bridge (deleted)"
+EXPECTED_INODE=7001
+OLD_INODE=6001
 _tenant_xmpp_expected_build_commit() { printf '%s\n' "$REPORTED_COMMIT"; }
 _tenant_xmpp_expected_identity_support() { printf '%s\n' "$IDENTITY_SUPPORT"; }
 _tenant_xmpp_listener_pids() { printf '%s\n' "$LISTENER_PID"; }
@@ -443,7 +469,36 @@ DAEMON_STOPS="$fixture/daemon-stops"
 _stop_tenant_daemon() { printf '%s\n' "$1" >>"$DAEMON_STOPS"; }
 ports_get() { printf '18787\n'; }
 realpath() { printf '%s\n' "$EXPECTED_EXE"; }
+# WI#1091: model unit restart. A real restart execs the on-disk binary, so with
+# RESTART_REPLACES_BRIDGE=true the managed child becomes the new build; with it
+# false the stale child survives (a foreign/failed restart) and must still fail.
+
+BRIDGE_RESTARTS="$fixture/bridge-restarts"
+: >"$BRIDGE_RESTARTS"
+_record_bridge_restart() {
+
+  printf '%s\n' "$1" >>"$BRIDGE_RESTARTS"
+  if [[ "${RESTART_REPLACES_BRIDGE:-false}" == true ]]; then
+    LISTENER_EXE="$EXPECTED_EXE"
+  fi
+}
+_systemctl_user() {
+  case "${2:-}" in
+    restart) _record_bridge_restart "$3" ;;
+    *) return 1 ;;
+  esac
+}
+_openrc_service() {
+  case "${2:-}" in
+    restart) _record_bridge_restart "$1" ;;
+    *) return 1 ;;
+  esac
+}
 readlink() {
+  if [[ "${REAL_PROC_STAT:-false}" == true ]]; then
+    command readlink "$@"
+    return
+  fi
   local path="${!#}"
   case "$path" in
     "/proc/$LISTENER_PID/exe")
@@ -453,7 +508,13 @@ readlink() {
         printf '%s\n' "$OLD_EXE"
       fi
       ;;
-    "/proc/$MANAGED_PID/exe") printf '%s\n' "$EXPECTED_EXE" ;;
+    "/proc/$MANAGED_PID/exe")
+      if [[ "$MANAGED_PID" == "$LISTENER_PID" ]]; then
+        printf '%s\n' "$LISTENER_EXE"
+      else
+        printf '%s\n' "$EXPECTED_EXE"
+      fi
+      ;;
     *) return 1 ;;
   esac
 }
@@ -472,6 +533,7 @@ run_start() {
 
 for INIT_SYSTEM in systemd openrc; do
   STATUS_COMMIT=abc12345 IDENTITY_SUPPORT=yes STATUS_FIELDS=yes
+  RESTART_REPLACES_BRIDGE=false
   LISTENER_PID=4101 MANAGED_PID=4202 LISTENER_EXE="$EXPECTED_EXE"
   run_start
   if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *"listener pid=4101"* \
@@ -494,6 +556,29 @@ for INIT_SYSTEM in systemd openrc; do
   else
     fail "$INIT_SYSTEM deleted-exe start (rc=$START_RC): $START_OUTPUT"
   fi
+
+  # WI#1091: the exact upgrade failure. The managed child outlived a rebuild,
+  # so its inode is stale; one restart must replace it so start converges
+  # instead of stopping an otherwise healthy tenant.
+  : >"$DAEMON_STOPS"
+  : >"$BRIDGE_RESTARTS"
+  LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
+  RESTART_REPLACES_BRIDGE=true
+  run_start
+  if [[ "$START_RC" -eq 0 && "$(wc -l <"$BRIDGE_RESTARTS")" -eq 1 \
+      && "$START_OUTPUT" == *'running a stale executable'* \
+      && "$START_OUTPUT" == *'commit=abc12345'* ]]; then
+    pass "$INIT_SYSTEM start replaces a stale bridge after a rebuild and verifies the new build"
+  else
+    fail "$INIT_SYSTEM stale-bridge restart (rc=$START_RC, restarts=$(wc -l <"$BRIDGE_RESTARTS")): $START_OUTPUT"
+  fi
+  if [[ ! -s "$DAEMON_STOPS" ]]; then
+    pass "$INIT_SYSTEM converged start leaves the daemon running"
+  else
+    fail "$INIT_SYSTEM converged start still stopped the daemon: $(cat "$DAEMON_STOPS")"
+  fi
+  RESTART_REPLACES_BRIDGE=false
+  : >"$DAEMON_STOPS"
 
   LISTENER_EXE="$EXPECTED_EXE"
   run_start
@@ -535,6 +620,40 @@ for INIT_SYSTEM in systemd openrc; do
   fi
   git -C "$fixture/repo" reset -q --hard "$source_rev"
 done
+
+# WI#1091: the stubbed cases above assert the comparison logic; this one proves
+# the /proc behaviour that produces " (deleted)". A real ELF is executed, then
+# replaced by an mv over the same path, and the identity helpers must report the
+# running process as deleted and as NOT the file at that path.
+live_binary="$(type -P sleep || printf '/bin/sleep')"
+if [[ -x "$live_binary" ]]; then
+  REAL_PROC_STAT=true
+  cp "$live_binary" "$fixture/live-bridge"
+  "$fixture/live-bridge" 30 &
+  live_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [[ -e "/proc/$live_pid/exe" ]] && break
+    command sleep 0.05
+  done
+  if _exe_matches_path "$live_pid" "$fixture/live-bridge"; then
+    pass 'inode identity holds for the binary actually running'
+  else
+    fail 'inode identity missed the binary actually running'
+  fi
+  cp "$live_binary" "$fixture/live-bridge.new"
+  command mv -f "$fixture/live-bridge.new" "$fixture/live-bridge"
+  if _exe_is_deleted "$live_pid" \
+      && ! _exe_matches_path "$live_pid" "$fixture/live-bridge"; then
+    pass 'a replaced binary is detected as a deleted inode, not matched by path'
+  else
+    fail "replaced binary: exe=$(command readlink -- "/proc/$live_pid/exe" 2>/dev/null)"
+  fi
+  command kill "$live_pid" 2>/dev/null || true
+  wait "$live_pid" 2>/dev/null || true
+  REAL_PROC_STAT=false
+else
+  printf 'SKIP: no sleep binary to copy; real /proc inode case not exercised\n'
+fi
 
 (( failures == 0 )) || exit 1
 printf 'ALL TESTS PASSED\n'
