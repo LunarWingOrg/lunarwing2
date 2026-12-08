@@ -1,6 +1,8 @@
 #!/bin/sh
-# WI#334 smoke probe for the pebble worker image: prove that cargo, rustc,
-# go and rustup resolve (and run) from the worker's task shell.
+# Smoke probe for the pebble worker image: prove that cargo, rustc, go and
+# rustup resolve (and run) from the worker's task shell, and that ssh is
+# available for every image profile. WI#1089 made the SSH check unconditional:
+# mt-admin gives the task container SSH_AUTH_SOCK for git-over-SSH operations.
 #
 # Upstream pebble's Bash tool spawns every task command as
 # `/bin/sh -lc <cmd>` with the process environment inherited
@@ -35,7 +37,7 @@
 # diagnostic, never a gate.
 set -eu
 
-probe='set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'
+probe='set -e; command -v ssh; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'
 
 if [ -n "${CONTAINER_RT:-}" ]; then
   runtime="${CONTAINER_RT}"
@@ -94,4 +96,4 @@ case "${mode}" in
     ;;
 esac
 
-echo "smoke: PASS — cargo/rustc/go/rustup resolve and run from the task shell, and resolve from a fully sanitised shell"
+echo "smoke: PASS — ssh/cargo/rustc/go/rustup resolve and run from the task shell, and resolve from a fully sanitised shell"
