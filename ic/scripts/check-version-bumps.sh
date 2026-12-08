@@ -237,6 +237,13 @@ fi
 
 if [[ -z "$CHANGED_FILES" ]]; then
     echo "No changed files detected. Nothing else to check."
+    # The agreement loop above runs unconditionally, so it can have recorded
+    # errors even though nothing under this project prefix changed. Honour them
+    # here instead of exiting 0 past a red ERROR line (WI#1077).
+    if [[ $ERRORS -gt 0 ]]; then
+        echo "FAILED: ${ERRORS} version check(s) did not pass. See errors above."
+        exit 1
+    fi
     exit 0
 fi
 

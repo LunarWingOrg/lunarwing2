@@ -142,4 +142,34 @@ if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bu
 fi
 grep -Fq "registry/tools/demo-tool.json version was not bumped" <<< "$output"
 
+# A drift-only state with nothing changed under the project prefix must still
+# fail. The agreement loop runs unconditionally, so it can record ERRORS even
+# when CHANGED_FILES is empty, and the early exit used to return 0 straight
+# past a red ERROR line. A root-level source dir is the realistic trigger:
+# CHANGED_FILES is scoped to -- ic, so a caps-only commit to such a lane is
+# invisible to it.
+mkdir -p "$fixture_root/outside-lane/outside" "$fixture_root/ic/registry/channels"
+cat > "$fixture_root/ic/registry/channels/outside.json" <<'JSON'
+{
+  "name": "outside",
+  "version": "0.1.20",
+  "source": {
+    "dir": "../outside-lane/outside",
+    "capabilities": "outside.capabilities.json"
+  }
+}
+JSON
+printf '{ "name": "outside", "version": "0.1.0" }\n' \
+    > "$fixture_root/outside-lane/outside/outside.capabilities.json"
+git -C "$fixture_root" add -- ic/registry/channels/outside.json outside-lane
+git -C "$fixture_root" commit -qm "add a root-level lane whose sidecar lags its pin"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected drift with an empty CHANGED_FILES to fail" >&2
+    exit 1
+fi
+grep -Fq "No changed files detected" <<< "$output"
+grep -Fq "pins '0.1.20' but ../outside-lane/outside/outside.capabilities.json declares '0.1.0'" <<< "$output"
+grep -Fq "version check(s) did not pass" <<< "$output"
+
 echo "check-version-bumps tests passed"
