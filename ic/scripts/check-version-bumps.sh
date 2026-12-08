@@ -141,6 +141,12 @@ extract_json_wit_version() {
     jq -r '.wit_version // empty' "$file" 2>/dev/null || true
 }
 
+# Extract JSON "wit_version" from the base branch copy of a file.
+extract_json_wit_version_base() {
+    local file="$1"
+    git show "$BASE_REF:$(repo_file_path "$file")" 2>/dev/null | jq -r '.wit_version // empty' 2>/dev/null || true
+}
+
 # Return 0 when a sidecar WIT version $1 can load on a host at WIT $2, using
 # the same rules as check_wit_version_compat(): same major, the same minor for
 # 0.x, and never newer than the host. An absent declaration is a
@@ -207,9 +213,10 @@ version_was_bumped() {
 }
 
 # Return 0 if every changed file under $1/ is a capabilities sidecar whose
-# declared version was raised to the unchanged registry pin. Bringing a sidecar
-# in line with an existing pin is not a new release of that extension, so it
-# must not demand yet another registry bump (WI#1077).
+# declared version and WIT pin were brought in line with the unchanged
+# registry entry. Aligning a sidecar with an existing pin — including adding
+# the `wit_version` an older sidecar omitted — is not a new release of that
+# extension, so it must not demand yet another registry bump (WI#1077).
 capabilities_alignment_only() {
     local source_dir="$1"
     local registry_file="$2"
@@ -226,10 +233,15 @@ capabilities_alignment_only() {
     capabilities_file=$(jq -r '.source.capabilities // empty' "$registry_file")
     [[ -n "$capabilities_file" ]] || return 1
 
-    local new_caps old_caps
+    local new_caps old_caps new_wit old_wit
     new_caps=$(extract_json_version "${source_dir}/${capabilities_file}")
     old_caps=$(extract_json_version_base "${source_dir}/${capabilities_file}")
-    [[ "$new_caps" == "$(extract_json_version "$registry_file")" && "$old_caps" != "$new_caps" ]]
+    new_wit=$(extract_json_wit_version "${source_dir}/${capabilities_file}")
+    old_wit=$(extract_json_wit_version_base "${source_dir}/${capabilities_file}")
+
+    [[ "$new_caps" == "$(extract_json_version "$registry_file")" && \
+       "$new_wit" == "$(extract_json_wit_version "$registry_file")" ]] || return 1
+    [[ "$old_caps" != "$new_caps" || "$old_wit" != "$new_wit" ]]
 }
 
 # --- 0. Registry/source build-identity agreement ------------------------------
