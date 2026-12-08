@@ -72,6 +72,7 @@
 //! new, which is correct because a reuse negotiates nothing.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rustls::NamedGroup;
@@ -326,7 +327,7 @@ impl TlsKexStartup {
             unrecognised: raw
                 .filter(|value| !value.is_empty() && parsed.is_none())
                 .map(str::to_owned),
-            configured: parsed.is_some(),
+            configured: policy_is_configured(raw),
             default_not_in_force: false,
         }
     }
@@ -344,6 +345,13 @@ pub fn active_policy() -> TlsKexPolicy {
 }
 
 static ACTIVE_POLICY: OnceLock<TlsKexPolicy> = OnceLock::new();
+
+/// The startup report retained by [`activate`] for later emission.
+static STARTUP_REPORT: OnceLock<TlsKexStartup> = OnceLock::new();
+
+/// Set once [`log_recorded_startup`] has emitted the report, so a second
+/// subscriber install (daemon after CLI, or a re-init) cannot duplicate it.
+static STARTUP_REPORT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// The tolerated outcome of a provider that was already installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +398,7 @@ fn reconcile_provider(
 /// startup continues.
 ///
 /// Returns a [`TlsKexStartup`] report instead of logging: no tracing
-/// subscriber exists yet at this point, so [`main`](crate) must call
+/// subscriber exists yet at this point, so the daemon entry point must call
 /// [`log_startup`] with it once one is installed (WI#1092).
 pub fn activate() -> anyhow::Result<TlsKexStartup> {
     let raw = std::env::var(TLS_KEX_POLICY_ENV).ok();
@@ -405,6 +413,9 @@ pub fn activate() -> anyhow::Result<TlsKexStartup> {
         let outcome = reconcile_provider(&installed, &provider, policy, startup.configured)?;
         startup.default_not_in_force = outcome == ProviderOutcome::DefaultNotInForce;
     }
+    // Retained for whichever subscriber install happens first: the daemon's,
+    // a CLI subcommand's, or the worker's (WI#1092).
+    let _ = STARTUP_REPORT.set(startup.clone());
     Ok(startup)
 }
 
@@ -445,6 +456,24 @@ pub fn log_startup(startup: &TlsKexStartup) {
             "outbound HTTPS TLS KEX policy not configured; default in force"
         );
     }
+}
+
+/// Emit the startup report [`activate`] retained, exactly once.
+///
+/// Call this immediately after installing a tracing subscriber. The daemon,
+/// CLI subcommands, and worker paths each install their own subscriber, and
+/// whichever runs first reports the policy; later calls are no-ops. Without
+/// this the daemon's startup decision would be invisible: `activate` runs
+/// before any subscriber exists (WI#1092). A process that never ran
+/// [`activate`] logs nothing.
+pub fn log_recorded_startup() {
+    let Some(startup) = STARTUP_REPORT.get() else {
+        return;
+    };
+    if STARTUP_REPORT_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    log_startup(startup);
 }
 
 /// Log one completed TLS handshake's negotiated algorithms.
@@ -896,5 +925,147 @@ mod tests {
         ];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         assert_eq!(blob_tokens(&refs), vec![base64, hex]);
+    }
+
+    #[test]
+    fn startup_resolution_distinguishes_typos_configured_and_default_values() {
+        let unset = TlsKexStartup::resolve(None);
+        assert_eq!(unset.policy, TlsKexPolicy::HybridFirst);
+        assert_eq!(unset.unrecognised, None);
+        assert!(!unset.configured);
+
+        let empty = TlsKexStartup::resolve(Some(""));
+        assert_eq!(empty.policy, TlsKexPolicy::HybridFirst);
+        assert_eq!(empty.unrecognised, None);
+        assert!(!empty.configured);
+
+        let configured = TlsKexStartup::resolve(Some(" Hybrid-Preferred "));
+        assert_eq!(configured.policy, TlsKexPolicy::HybridFirst);
+        assert_eq!(configured.unrecognised, None);
+        assert!(configured.configured);
+
+        let typo = TlsKexStartup::resolve(Some("hybrid-require"));
+        assert_eq!(typo.policy, TlsKexPolicy::HybridFirst);
+        assert_eq!(typo.unrecognised.as_deref(), Some("hybrid-require"));
+        assert!(!typo.configured);
+    }
+
+    /// WI#1092: resolution runs on per-response paths, so it must be silent;
+    /// the typo is reported once at startup instead.
+    #[test]
+    #[tracing_test::traced_test]
+    fn resolving_a_typo_logs_nothing_so_startup_can_report_it_once() {
+        let startup = TlsKexStartup::resolve(Some("hybrid-require"));
+        assert_eq!(startup.unrecognised.as_deref(), Some("hybrid-require"));
+        logs_assert(|lines: &[&str]| {
+            if lines.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("resolution must be silent: {lines:?}"))
+            }
+        });
+    }
+
+    /// WI#1092 acceptance: a typo'd policy produces exactly one visible warn.
+    #[test]
+    #[tracing_test::traced_test]
+    fn startup_reports_a_typo_exactly_once_with_the_offending_value() {
+        let startup = TlsKexStartup::resolve(Some("hybrid-require"));
+        log_startup(&startup);
+        logs_assert(|lines: &[&str]| {
+            let warnings = lines
+                .iter()
+                .filter(|line| line.contains("unrecognised TLS KEX policy"))
+                .count();
+            if warnings != 1 {
+                return Err(format!(
+                    "expected exactly one typo warning, got {warnings}: {lines:?}"
+                ));
+            }
+            if !lines.iter().any(|line| line.contains("value=hybrid-require")) {
+                return Err(format!("typo warning must name the value: {lines:?}"));
+            }
+            Ok(())
+        });
+    }
+
+    /// WI#1092 acceptance: a correctly configured policy says so at startup.
+    #[test]
+    #[tracing_test::traced_test]
+    fn startup_reports_a_configured_policy_in_force() {
+        let startup = TlsKexStartup::resolve(Some("hybrid-required"));
+        log_startup(&startup);
+        logs_assert(|lines: &[&str]| {
+            let in_force = lines
+                .iter()
+                .any(|line| line.contains("policy in force") && line.contains("hybrid-required"));
+            if in_force {
+                Ok(())
+            } else {
+                Err(format!("missing the in-force line: {lines:?}"))
+            }
+        });
+    }
+
+    /// WI#1092 acceptance: a tolerated provider conflict warns and must not
+    /// claim the default policy is in force.
+    #[test]
+    #[tracing_test::traced_test]
+    fn startup_warns_when_the_default_policy_is_not_in_force() {
+        let mut startup = TlsKexStartup::resolve(None);
+        startup.default_not_in_force = true;
+        log_startup(&startup);
+        logs_assert(|lines: &[&str]| {
+            if !lines
+                .iter()
+                .any(|line| line.contains("default policy not in force"))
+            {
+                return Err(format!("missing the conflict warning: {lines:?}"));
+            }
+            if lines
+                .iter()
+                .any(|line| line.contains("default in force"))
+            {
+                return Err(format!(
+                    "must not claim the default policy is in force: {lines:?}"
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    /// WI#1092 acceptance: the fatal configured-policy conflict still refuses
+    /// startup and names the variable and recovery.
+    #[test]
+    fn a_configured_policy_conflict_refuses_startup_with_an_explanation() {
+        let installed = pq_first_provider(TlsKexPolicy::HybridFirst);
+        let desired = pq_first_provider(TlsKexPolicy::HybridRequired);
+        let err = reconcile_provider(&installed, &desired, TlsKexPolicy::HybridRequired, true)
+            .expect_err("a configured policy that cannot take effect must refuse startup");
+        let message = format!("{err:#}");
+        for expected in [TLS_KEX_POLICY_ENV, "cannot take effect", "hybrid-required"] {
+            assert!(
+                message.contains(expected),
+                "startup error must mention {expected}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unconfigured_policy_conflict_is_tolerated_and_reported() {
+        let installed = pq_first_provider(TlsKexPolicy::ClassicalOnly);
+        let desired = pq_first_provider(TlsKexPolicy::HybridFirst);
+        let outcome = reconcile_provider(&installed, &desired, TlsKexPolicy::HybridFirst, false)
+            .expect("no configured policy means the conflict is not fatal");
+        assert_eq!(outcome, ProviderOutcome::DefaultNotInForce);
+    }
+
+    #[test]
+    fn an_identical_provider_offer_counts_as_in_force() {
+        let installed = pq_first_provider(TlsKexPolicy::HybridRequired);
+        let desired = pq_first_provider(TlsKexPolicy::HybridRequired);
+        let outcome = reconcile_provider(&installed, &desired, TlsKexPolicy::HybridRequired, true)
+            .expect("an identical offer must never fail startup");
+        assert_eq!(outcome, ProviderOutcome::InForce);
     }
 }
