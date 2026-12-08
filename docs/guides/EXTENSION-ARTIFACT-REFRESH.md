@@ -126,7 +126,9 @@ jq '.components[] | select(.component == "extension_artifacts")' \
 The component is read-only and init-agnostic. It reports a tenant with no
 provenance record as healthy (`record: false`) so a pre-WI#1085 install does
 not page forever, but it still degrades when an installed capabilities version
-is older than the checkout's registry baseline. Every issue string carries the
+is older than the checkout's registry baseline. A **corrupt** record (one that
+does not parse as `{artifacts: {…}}`) degrades instead: nothing in it can be
+proven, so it must not read as an empty install. Every issue string carries the
 `refresh-extensions` command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
