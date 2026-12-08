@@ -2493,6 +2493,37 @@ worker_image_ref() {  # <lane> [tag]
   printf 'lunarwing-worker-%s:%s' "$1" "${2:-$(worker_image_tag)}"
 }
 
+# WI#1097: which lanes receive the forwarded SSH agent socket? This mirrors the
+# mount matrix in mt-admin-lib/09-worker-config.sh; both must stay in step and
+# .gitlab/tests/test_worker_ssh_agent_matrix.py asserts that. The default is
+# no socket, so an unlisted lane fails safe rather than inheriting a credential
+# it cannot use. Keep kimi and lunardepth out (WI#206 / LunarDepth split).
+worker_receives_ssh_agent() {  # <lane>
+  case "$1" in
+    opencode|opencode2|pebble) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# WI#1097: the one SSH capability gate for every lane that receives the agent
+# socket. The pebble gate was WI#1089-only; a lane that mounts the socket but
+# ships no client fails at fork with 'cannot run ssh' and nothing noticed. A
+# fresh `command -v ssh` against the just-built image is the capability check
+# (not a Dockerfile string match). Lanes outside the socket matrix skip it.
+#
+# CONTAINER_RT is set explicitly so the probe hits the same store the build
+# wrote to. LUNARWING_PEBBLE_TOOLCHAIN_SMOKE remains the harness stub hook: it
+# is a shell function in the sourcing test, so call it in function scope.
+worker_ssh_client_smoke() {  # <lane> <image-ref>
+  local worker="$1" image_ref="$2" smoke_lib_dir smoke_script
+  worker_receives_ssh_agent "$worker" || return 0
+  smoke_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$smoke_lib_dir/../../../pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"
+  say "smoke-checking task-container ssh client for $worker (WI#1097) ..."
+  CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$image_ref" \
+    || die "$worker worker ssh smoke check failed (WI#1097: this lane receives SSH_AUTH_SOCK, so its image must ship an ssh client)"
+}
+
 build_pebble_worker() {
   local no_cache="${1:-false}"
   local with_toolchains="${2:-false}"
@@ -2634,6 +2665,7 @@ build_opencode_worker() {
       || die "opencode worker image build failed"
   fi
 
+  worker_ssh_client_smoke opencode "$output_tag"
   say "opencode worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
@@ -2874,6 +2906,7 @@ build_opencode2_worker() {
     || die "cannot re-tag verified $image_id as $output_tag"
   "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
 
+  worker_ssh_client_smoke opencode2 "$output_tag"
   say "opencode2 worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
@@ -2928,6 +2961,7 @@ build_kimi_worker() {
       || die "kimi worker image build failed"
   fi
 
+  worker_ssh_client_smoke kimi "$output_tag"
   say "kimi worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
