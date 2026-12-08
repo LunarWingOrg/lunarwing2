@@ -2043,6 +2043,14 @@ bridge Quadlet fails to start), but the saved configuration is not rolled back.
 Correct the startup failure and retry `start-worker <tenant> lunardepth`.
 If the pair was not running, the saved configuration applies at the next start.
 
+The validator is the operator checkout's
+`lunardepth4lunarwing/scripts/render_overlay.py`, located relative to the
+mt-admin script itself rather than to `LUNARWING_ROOT` (WI#1095). A missing or
+unloadable validator is reported with that script path as an incomplete
+operator checkout, not as an invalid tenant route, so re-running
+`configure-lunardepth` does not help; fix the checkout or the installed
+mt-admin tree instead.
+
 `LUNARDEPTH_API_KEY` is **task-visible, including to the model**. Issue a different independently revocable key per tenant, restricted to that tenant's inference. `configure-lunardepth --api-key-file` stages it only in `lunardepth-task.env`, never in the bridge, overlay, argv, logs, health, examples, or export text. The fleet command enforces the same rule: `add-tenants --lunardepth-api-key-file` is accepted for a single tenant only, and several tenants take `--lunardepth-api-key-dir <dir>` with one `<tenant>.key` file each. Two tenants with the same key are refused before the first tenant is created. `lunarwing-mt-provision-openrc.sh` has `LUNARDEPTH_API_KEY_DIR` for this. The key is not a hidden trust boundary against a model or code running with the task's authority.
 
 ### Configuration integrity and confinement
