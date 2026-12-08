@@ -550,20 +550,16 @@ prepare_worker_task_launch() {
     TASK_ENV_FLAGS+=(--env-file "$task_env")
   fi
 
-  # WI#1097: allow-list instead of a deny-list. Only these lanes get the SSH
-  # agent; kimi and lunardepth stay excluded, and an unlisted new lane fails
-  # safe (no socket) instead of inheriting a credential it cannot use. Each
-  # enabled lane's build must pass worker_ssh_client_smoke (WI#1097); the
-  # .gitlab/tests/test_worker_ssh_agent_matrix.py check derives its lane set
-  # from this case, not from a hardcoded list.
-  case "$worker" in
-    opencode|opencode2|pebble)
-      ssh_agent_dir="$(tenant_run_dir "$name")/ssh-agent"
-      TASK_MOUNTS+=(-v "${ssh_agent_dir}:/tmp/ssh-agent:ro,z" -e SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock)
-      ;;
-    kimi|lunardepth) ;;
-    *) die "worker '$worker' has no SSH agent socket matrix entry (WI#1097)" ;;
-  esac
+  # WI#1097: the socket matrix is derived from the single allow-list helper
+  # worker_receives_ssh_agent (in 05-tenant-build.sh), not a per-site deny-list.
+  # Only opencode/opencode2/pebble receive the agent; kimi and lunardepth stay
+  # excluded, and an unlisted lane fails safe (no socket). Every lane that
+  # passes this helper also runs worker_ssh_client_smoke at build time, so the
+  # socket set and the ssh-client set cannot drift apart.
+  if worker_receives_ssh_agent "$worker"; then
+    ssh_agent_dir="$(tenant_run_dir "$name")/ssh-agent"
+    TASK_MOUNTS+=(-v "${ssh_agent_dir}:/tmp/ssh-agent:ro,z" -e SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock)
+  fi
   prepare_worker_task_study_mounts "$name" "$worker"
 }
 

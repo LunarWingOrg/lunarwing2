@@ -2493,11 +2493,12 @@ worker_image_ref() {  # <lane> [tag]
   printf 'lunarwing-worker-%s:%s' "$1" "${2:-$(worker_image_tag)}"
 }
 
-# WI#1097: which lanes receive the forwarded SSH agent socket? This mirrors the
-# mount matrix in mt-admin-lib/09-worker-config.sh; both must stay in step and
-# .gitlab/tests/test_worker_ssh_agent_matrix.py asserts that. The default is
-# no socket, so an unlisted lane fails safe rather than inheriting a credential
-# it cannot use. Keep kimi and lunardepth out (WI#206 / LunarDepth split).
+# WI#1097: which lanes receive the forwarded SSH agent socket? This is the
+# SINGLE source of truth for the matrix. The mount site in
+# mt-admin-lib/09-worker-config.sh calls this helper, and the build-time gate
+# worker_ssh_client_smoke runs only for lanes it returns true for. Default is
+# no socket, so an unlisted new lane fails safe rather than inheriting a
+# credential it cannot use. Keep kimi and lunardepth out (WI#206 / LunarDepth).
 worker_receives_ssh_agent() {  # <lane>
   case "$1" in
     opencode|opencode2|pebble) return 0 ;;
@@ -2506,10 +2507,11 @@ worker_receives_ssh_agent() {  # <lane>
 }
 
 # WI#1097: the one SSH capability gate for every lane that receives the agent
-# socket. The pebble gate was WI#1089-only; a lane that mounts the socket but
-# ships no client fails at fork with 'cannot run ssh' and nothing noticed. A
-# fresh `command -v ssh` against the just-built image is the capability check
-# (not a Dockerfile string match). Lanes outside the socket matrix skip it.
+# socket. Previously the `command -v ssh` probe lived only in build_pebble_worker
+# (WI#1089), so a different lane could mount the socket while shipping no client,
+# and git-over-SSH failed at fork with 'cannot run ssh'. This probes the freshly
+# built image (capability, not a Dockerfile string match); lanes outside the
+# matrix skip it.
 #
 # CONTAINER_RT is set explicitly so the probe hits the same store the build
 # wrote to. LUNARWING_PEBBLE_TOOLCHAIN_SMOKE remains the harness stub hook: it
