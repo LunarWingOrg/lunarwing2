@@ -2289,6 +2289,28 @@ impl ExtensionManager {
         }
     }
 
+    /// Resolve an installed extension's on-disk stem to its registry entry.
+    ///
+    /// Tenant tooling installs every tool with a `-tool` suffix (`mt-admin`
+    /// writes `gitlab-tool.wasm` for the registry's `gitlab`), so an exact-name
+    /// lookup alone leaves those installs out of the audit. The exact stem is
+    /// tried first because some entries are pinned under their suffixed name
+    /// (`cavepony-tool`).
+    async fn registry_entry_for_installed_stem(
+        &self,
+        name: &str,
+        kind: ExtensionKind,
+    ) -> Option<RegistryEntry> {
+        if let Some(entry) = self.registry.get_with_kind(name, Some(kind)).await {
+            return Some(entry);
+        }
+        if kind != ExtensionKind::WasmTool {
+            return None;
+        }
+        let bare = name.strip_suffix("-tool").filter(|bare| !bare.is_empty())?;
+        self.registry.get_with_kind(bare, Some(kind)).await
+    }
+
     /// Append the extension to the report if its installed build predates the
     /// registry pin, and count every entry the comparison could not cover.
     async fn record_stale_build(
@@ -2302,9 +2324,9 @@ impl ExtensionManager {
             report.unverifiable += 1;
             return;
         };
-        let Some(entry) = self.registry.get_with_kind(name, Some(kind)).await else {
+        let Some(entry) = self.registry_entry_for_installed_stem(name, kind).await else {
             report.absent_from_registry += 1;
-            tracing::debug!(
+            tracing::info!(
                 extension = %name,
                 kind = %kind,
                 installed_version = %installed_version,
@@ -9937,6 +9959,144 @@ done
         assert_eq!(report.absent_from_registry, 1);
         assert_eq!(report.scan_failures, 0);
         assert_eq!(manager.warn_on_stale_extension_builds().await, 0);
+    }
+
+    /// Every channel this release ships copies its source capabilities file
+    /// verbatim at install time, so the installed version must equal the
+    /// registry pin. If the two numbering schemes drift, the stale-build audit
+    /// warns on every boot and reinstalling cannot clear it.
+    #[tokio::test]
+    async fn stale_extension_audit_accepts_channels_installed_from_bundled_registry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+
+        let catalog = crate::registry::catalog::RegistryCatalog::load_or_embedded()
+            .expect("bundled registry catalog");
+        let catalog_entries: Vec<RegistryEntry> = catalog
+            .all()
+            .iter()
+            .filter_map(|manifest| manifest.to_registry_entry())
+            .collect();
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let channels = ["darkirc", "multica", "weechat", "xmpp"];
+        for channel in channels {
+            let source_dir = manifest_dir.join("channels-src").join(channel);
+            let wasm_src = dir.path().join(format!("{channel}.wasm"));
+            std::fs::write(&wasm_src, b"wasm").expect("dummy channel wasm");
+            crate::registry::artifacts::install_wasm_files(
+                &wasm_src,
+                &source_dir,
+                channel,
+                &channels_dir,
+                true,
+            )
+            .await
+            .expect("install bundled channel capabilities");
+        }
+
+        let manager =
+            make_manager_custom_dirs_with_catalog(tools_dir, channels_dir, None, catalog_entries);
+
+        let report = manager.stale_extension_builds().await;
+        assert_eq!(
+            report.compared,
+            channels.len(),
+            "every bundled channel install should be compared"
+        );
+        assert_eq!(report.absent_from_registry, 0);
+        assert!(
+            report.stale.is_empty(),
+            "freshly installed bundled channels must not be stale: {:?}",
+            report.stale
+        );
+    }
+
+    /// mt-admin installs every tool as `<name>-tool` while the registry pins
+    /// the bare name for most tools. The audit must resolve the suffix instead
+    /// of silently skipping those installs.
+    #[tokio::test]
+    async fn stale_extension_audit_resolves_tool_suffix_to_registry_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+
+        let catalog = crate::registry::catalog::RegistryCatalog::load_or_embedded()
+            .expect("bundled registry catalog");
+        let gitlab_version = catalog
+            .all()
+            .iter()
+            .find(|manifest| manifest.name == "gitlab")
+            .and_then(|manifest| manifest.version.clone())
+            .expect("gitlab registry pin");
+        let catalog_entries: Vec<RegistryEntry> = catalog
+            .all()
+            .iter()
+            .filter_map(|manifest| manifest.to_registry_entry())
+            .collect();
+
+        std::fs::write(tools_dir.join("gitlab-tool.wasm"), b"wasm").expect("tool wasm");
+        let caps_path = tools_dir.join("gitlab-tool.capabilities.json");
+        std::fs::write(&caps_path, format!(r#"{{"version":"{gitlab_version}"}}"#))
+            .expect("matching capabilities");
+
+        let manager =
+            make_manager_custom_dirs_with_catalog(tools_dir, channels_dir, None, catalog_entries);
+
+        let report = manager.stale_extension_builds().await;
+        assert_eq!(report.compared, 1, "suffixed tool must be compared");
+        assert_eq!(report.absent_from_registry, 0);
+        assert!(
+            report.stale.is_empty(),
+            "tool matching its registry pin must not be stale: {:?}",
+            report.stale
+        );
+
+        std::fs::write(&caps_path, r#"{"version":"0.0.1"}"#).expect("older capabilities");
+        let report = manager.stale_extension_builds().await;
+        assert_eq!(report.compared, 1);
+        assert_eq!(report.stale.len(), 1);
+        assert_eq!(report.stale[0].name, "gitlab-tool");
+        assert_eq!(report.stale[0].registry_version, gitlab_version);
+    }
+
+    /// The suffix fallback is for tools only: a channel whose stem happens to
+    /// end in `-tool` must still be looked up under its exact name.
+    #[tokio::test]
+    async fn stale_extension_audit_does_not_strip_tool_suffix_from_channels() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+
+        std::fs::write(channels_dir.join("relay-tool.wasm"), b"wasm").expect("channel wasm");
+        std::fs::write(
+            channels_dir.join("relay-tool.capabilities.json"),
+            r#"{"name":"relay-tool","type":"channel","version":"1.0.0"}"#,
+        )
+        .expect("channel capabilities");
+
+        let manager = make_manager_custom_dirs_with_catalog(
+            tools_dir,
+            channels_dir,
+            None,
+            vec![stale_audit_registry_entry(
+                "relay",
+                ExtensionKind::WasmChannel,
+                Some("1.0.0"),
+            )],
+        );
+
+        let report = manager.stale_extension_builds().await;
+        assert_eq!(report.compared, 0);
+        assert_eq!(report.absent_from_registry, 1);
+        assert!(report.stale.is_empty());
     }
 
     async fn manager_with_multica_runtime() -> Result<
