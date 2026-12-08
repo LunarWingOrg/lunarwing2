@@ -279,6 +279,20 @@ registry entry unconditionally. Aligning a sidecar to an unchanged pin is
 exempt from the script's "bump the registry version" rule; a real source
 change still requires a bump.
 
+The registry's `wit_version` is the companion half of that pin.
+`ExtensionManifest` models it, the gate asserts it against the source
+capabilities sidecar for every entry (so a release cannot claim a contract
+the sidecar does not declare), and it refuses a WIT bump that leaves a
+shipped sidecar on an interface the new host cannot load — the same rules as
+`check_wit_version_compat()`: same major, the same minor for `0.x`, never
+newer than the host. Without that check a green pipeline could land a `0.x`
+WIT bump and every channel and tool would then fail to start with
+`WitVersionMismatch`, the same silent-inert/loud-brick swap one layer up.
+Adding a missing `wit_version` to an unchanged pin counts as metadata
+alignment, so it does not demand a release bump. Gotify and multica-bridge
+were the last two bundled sidecars that omitted the key; both now declare
+`0.3.0`.
+
 ### Tool-result images (multimodal tool output)
 
 A tool can return validated images next to its text result
