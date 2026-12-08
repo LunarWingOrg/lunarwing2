@@ -32,9 +32,21 @@ guard = load_module("verify_upstream_lock", ROOT / "pebble4lunarwing/scripts/ver
 # WI#334: one probe text is shared by the Dockerfile build-time proof and the
 # standalone smoke script, so both always exercise the same commands.
 TOOLCHAIN_PROBE = (
-    "set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; "
+    "set -e; command -v ssh; command -v cargo; command -v rustc; command -v go; command -v rustup; "
     "cargo --version; rustc --version; go version; rustup --version"
 )
+
+
+class WorkerSshCapabilityTests(unittest.TestCase):
+    def test_pebble_installs_and_smoke_checks_ssh(self):
+        dockerfile = (ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(
+            "ca-certificates git curl procps tini openssh-client; \\\n"
+            "    command -v ssh >/dev/null;",
+            dockerfile,
+        )
+        smoke = (ROOT / "pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh").read_text(encoding="utf-8")
+        self.assertIn("probe='set -e; command -v ssh;", smoke)
 
 
 class LockDeltaTests(unittest.TestCase):
