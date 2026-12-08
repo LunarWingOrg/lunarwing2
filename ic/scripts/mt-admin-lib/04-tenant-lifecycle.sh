@@ -1142,9 +1142,30 @@ _tenant_xmpp_status() {  # <tenant>; authenticated status without exposing its t
     "http://127.0.0.1:${port}/v1/status" 2>/dev/null
 }
 
+# True when <pid> now runs the executable currently on disk at <path>. Compares
+# the device and inode behind /proc/<pid>/exe with the path's, so a process
+# that outlived a rebuild of the same path is a mismatch, not a match on the
+# identical path string (WI#1091). An inode match also proves the running
+# process uses the file at that path; a " (deleted)" suffix never passes.
+_exe_matches_path() {  # <pid> <path>
+  local pid="$1" path="$2" proc_id file_id
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  proc_id="$(stat -Lc '%d:%i' -- "/proc/$pid/exe" 2>/dev/null)" || return 1
+  file_id="$(stat -Lc '%d:%i' -- "$path" 2>/dev/null)" || return 1
+  [[ -n "$proc_id" && "$proc_id" == "$file_id" ]]
+}
+
+# True when the kernel renders /proc/<pid>/exe with the " (deleted)" suffix,
+# i.e. the running executable was unlinked or replaced on disk since exec.
+_exe_is_deleted() {  # <pid>
+  local exe
+  exe="$(readlink -- "/proc/$1/exe" 2>/dev/null)" || return 1
+  [[ "$exe" == *' (deleted)' ]]
+}
+
 verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new managed build
   local name="$1" expected identity_supported expected_exe response version reported
-  local listener_pids listener_pid listener_exes managed_pid managed_exe
+  local listener_pids listener_pid listener_exes managed_pid managed_exe failure_detail
   local attempt max_attempts="${LUNARWING_MT_XMPP_VERIFY_ATTEMPTS:-15}"
   local -a listener_pid_array=()
   [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || max_attempts=15
@@ -1183,7 +1204,13 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
     if [[ -n "$managed_pid" ]]; then
       managed_exe="$(readlink -- "/proc/$managed_pid/exe" 2>/dev/null)" || managed_exe="unreadable"
     fi
-    if [[ -n "$listener_pid" && "$listener_pid" == "$managed_pid" && "$managed_exe" == "$expected_exe" ]]; then
+    # WI#1091: compare the running executable by device+inode, not by path
+    # string. A bridge that outlived a rebuild of the same path keeps the old
+    # inode, so /proc/<pid>/exe renders "<path> (deleted)" while realpath -e
+    # resolves the new file: byte equality could never hold in the window this
+    # guard exists to police. An inode match also rejects a swapped-in binary.
+    if [[ -n "$listener_pid" && "$listener_pid" == "$managed_pid" ]] \
+        && _exe_matches_path "$managed_pid" "$expected_exe"; then
       if [[ "$identity_supported" == no ]]; then
         # Pre-WI#970 bridge: it reports no version or commit, and requiring
         # them would fail every start of a tenant on an earlier release.
@@ -1205,12 +1232,49 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
     fi
   done
 
-  say "ERROR: xmpp-bridge-${name} failed post-start verification: listener pid=${listener_pids:-unknown} executable=${listener_exes:-unknown}; managed pid=${managed_pid:-unknown} executable=${managed_exe:-unknown}; expected commit=${expected}, reported commit=${reported:-unavailable}" >&2
+  # WI#1091: name the actual defect. "Deleted" and "could not reach status"
+  # are different diagnoses and need different operator responses.
+  failure_detail=""
+  if [[ -n "$managed_pid" ]] && _exe_is_deleted "$managed_pid"; then
+    failure_detail=" is running a replaced executable; it predates this build (deleted inode); repair: $0 restart-tenant $name"
+  elif [[ -n "$managed_pid" && -n "$expected_exe" ]] \
+      && ! _exe_matches_path "$managed_pid" "$expected_exe"; then
+    failure_detail=" is not running the on-disk executable ${expected_exe}; repair: $0 restart-tenant $name"
+  elif [[ -n "$listener_pid" && -n "$managed_pid" && "$listener_pid" != "$managed_pid" ]]; then
+    failure_detail=" is listening under pid ${listener_pid}, not the init-managed pid ${managed_pid}"
+  elif [[ -z "$reported" ]]; then
+    failure_detail=" did not answer its authenticated status endpoint (running build identity unavailable)"
+  fi
+  say "ERROR: xmpp-bridge-${name} failed post-start verification: listener pid=${listener_pids:-unknown} executable=${listener_exes:-unknown}; managed pid=${managed_pid:-unknown} executable=${managed_exe:-unknown}; expected commit=${expected}, reported commit=${reported:-unavailable}${failure_detail}" >&2
   return 1
 }
 
-_start_tenant_init_services() {
+# Restart the tenant's init-owned XMPP bridge unit (both inits, owner module).
+# Used when the running child predates the on-disk build (WI#1091): a plain
+# `start` is a no-op for an already-running unit, so only a restart replaces
+# the stale child and its inode with the freshly built executable.
+_restart_tenant_xmpp_bridge() {  # <tenant>
   local name="$1"
+  if [[ "$INIT_SYSTEM" == systemd ]]; then
+    _systemctl_user "$name" restart "xmpp-bridge-${name}.service"
+  else
+    _openrc_service "xmpp-bridge-${name}" restart
+  fi
+}
+
+# True when the init-managed bridge child is alive but runs an executable that
+# is not the file now on disk (or was deleted from it). Only then is a restart
+# the right remedy; a foreign process holding the port is not.
+_tenant_xmpp_bridge_is_stale() {  # <tenant> <expected_exe>
+  local name="$1" expected_exe="$2" managed_pid
+  managed_pid="$(_tenant_xmpp_managed_pid "$name" 2>/dev/null)" || return 1
+  [[ -n "$managed_pid" ]] || return 1
+  _exe_matches_path "$managed_pid" "$expected_exe" && return 1
+  return 0
+}
+
+_start_tenant_init_services() {
+  local name="$1" expected_exe
   ensure_init_system || return 1
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
     start_tenant_systemd "$name" || return 1
@@ -1218,6 +1282,18 @@ _start_tenant_init_services() {
     start_tenant_openrc "$name" || return 1
   fi
   if ! verify_tenant_xmpp_bridge "$name"; then
+    # WI#1091: a bridge child that survived a rebuild of its own path holds the
+    # old inode, and `start` on an already-running unit is a no-op, so an
+    # otherwise successful upgrade could never converge. Restart the unit once
+    # to replace the stale child, then re-verify; a genuine hijack is unaffected
+    # because the restart cannot dislodge a foreign listener.
+    expected_exe="$(realpath -e -- "$(tenant_repo "$name")/bridges/xmpp-bridge/target/${PROFILE}/xmpp-bridge" 2>/dev/null)" || expected_exe=""
+    if [[ -n "$expected_exe" ]] && _tenant_xmpp_bridge_is_stale "$name" "$expected_exe"; then
+      say "xmpp-bridge-${name} is running a stale executable; restarting the unit to pick up the new build ..." >&2
+      _restart_tenant_xmpp_bridge "$name" \
+        || say "WARNING: could not restart xmpp-bridge-${name}" >&2
+      verify_tenant_xmpp_bridge "$name" && return 0
+    fi
     # WI#970: the daemon is already polling whatever holds the bridge port. A
     # surviving old bridge hands every queued message to it, which is exactly
     # the replay the incident produced, so stop the daemon rather than leave
@@ -2459,14 +2535,14 @@ _daemon_pid_valid() {
 }
 
 _daemon_pid_belongs_to_tenant() {
-  local pid="$1" name="$2" uid expected_exe actual_exe
+  local pid="$1" name="$2" uid
   [[ -d "/proc/$pid" ]] || return 1
   uid="$(id -u "$name" 2>/dev/null)" || return 1
   [[ "$(stat -c %u "/proc/$pid" 2>/dev/null || echo -1)" == "$uid" ]] || return 1
-  expected_exe="$(realpath -e -- "$(tenant_repo "$name")/target/${PROFILE}/lunarwing" 2>/dev/null)" \
-    || return 1
-  actual_exe="$(readlink -- "/proc/$pid/exe" 2>/dev/null)" || return 1
-  [[ "$actual_exe" == "$expected_exe" ]]
+  # WI#1091: inode equality, not path-string equality. A daemon that outlived a
+  # rebuild of the same path holds the old inode and renders " (deleted)";
+  # comparing paths would reject the tenant's own post-upgrade daemon.
+  _exe_matches_path "$pid" "$(tenant_repo "$name")/target/${PROFILE}/lunarwing"
 }
 
 status_tenant() {
