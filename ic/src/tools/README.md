@@ -245,7 +245,16 @@ clean bill: `StaleBuildReport` carries `compared`, `unverifiable`,
 - An installed extension whose name the bundled registry does not pin is
   counted as absent, not flagged: it may be a custom/local build just as
   easily as an extension removed from this release, and no registry version
-  exists to compare against. It is logged at `debug!` per entry.
+  exists to compare against. It is logged at `info!` per entry so a skipped
+  extension is visible without raising the log level.
+- Tool stems installed as `<name>-tool` are resolved to the registry's bare
+  `<name>` pin before this lookup, because tenant tooling installs every tool
+  with the suffix while most registry entries pin the bare name.
+- A WASM channel's source capabilities file carries the version that every
+  install path copies verbatim, so it must equal the registry pin;
+  `scripts/check-version-bumps.sh` fails an MR when the two disagree. Without
+  that gate a healthy install was reported stale on every boot and
+  reinstalling copied the same mismatched file (WI#1093).
 - The summary line always states the counts, so "no stale builds" is
   distinguishable from "could not look".
 
