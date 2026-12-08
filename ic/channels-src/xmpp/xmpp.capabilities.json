@@ -1,5 +1,5 @@
 {
-    "version": "0.1.29",
+    "version": "0.1.30",
     "wit_version": "0.3.0",
     "type": "channel",
     "name": "xmpp",
