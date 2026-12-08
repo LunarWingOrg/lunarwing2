@@ -222,6 +222,79 @@ diff -u "$expected" "$calls"
   refute _lunardepth_overlay_size_ok "$TMP/missing.yml"
 )
 
+# ── WI#1095: the route validator is an operator-side tool ────────────────────
+# _lunardepth_renderer used to build its path from LUNARWING_ROOT, which callers
+# legitimately point at a tenant source root that carries no
+# lunardepth4lunarwing/scripts. Route validation then could not load the module
+# and the caller reported the tenant's route as invalid. It must resolve from
+# mt-admin itself, name a missing script as the operator-side tool it is, and
+# still fail closed on a genuine route verdict.
+(
+  lib="$SCRIPT_DIR/mt-admin-lib/17-lunardepth.sh"
+  expected="$(readlink -f "$SCRIPT_DIR/../../lunardepth4lunarwing/scripts/render_overlay.py")"
+  # A tenant source root has no lunardepth4lunarwing/scripts; the renderer must
+  # not follow LUNARWING_ROOT there.
+  LUNARWING_ROOT="$TMP/tenant-source-root"
+  mkdir -p "$LUNARWING_ROOT"
+  [[ -f "$(_lunardepth_renderer)" ]]
+  [[ "$(readlink -f "$(_lunardepth_renderer)")" == "$expected" ]]
+  LUNARWING_ROOT=/nonexistent
+  [[ "$(readlink -f "$(_lunardepth_renderer)")" == "$expected" ]]
+  # The default is not derived from LUNARWING_ROOT at all.
+  refute grep -Fq '$LUNARWING_ROOT/lunardepth4lunarwing' "$lib"
+  # The ZP-6 isolation is kept: cleared environment, full interpreter path, -I.
+  grep -Fq 'env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \' "$lib"
+  grep -Fq '"$python" -I - "$renderer" "$1" "$2" "$3"' "$lib"
+
+  # A checkout without the renderer names the missing script, not the route.
+  bare="$TMP/mt-admin-without-lunardepth"
+  mkdir -p "$bare/ic/scripts/mt-admin-lib"
+  cp "$lib" "$bare/ic/scripts/mt-admin-lib/"
+  if (
+    die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+    # shellcheck source=/dev/null
+    source "$bare/ic/scripts/mt-admin-lib/17-lunardepth.sh"
+    _lunardepth_validate_route https://tensormoon.example.test/openai/v1 \
+      tensormoon::function_name::lunarwing false
+  ) >"$TMP/no-renderer.out" 2>&1; then
+    echo "a checkout without the route validator passed validation" >&2
+    exit 1
+  fi
+  grep -q 'route validator is missing' "$TMP/no-renderer.out"
+  grep -q 'render_overlay.py' "$TMP/no-renderer.out"
+  refute grep -q 'is not valid' "$TMP/no-renderer.out"
+
+  # A script that exists but cannot be loaded is the same class: name it.
+  broken="$TMP/mt-admin-with-broken-lunardepth"
+  mkdir -p "$broken/ic/scripts/mt-admin-lib" "$broken/lunardepth4lunarwing/scripts"
+  cp "$lib" "$broken/ic/scripts/mt-admin-lib/"
+  printf 'this is not python\n' >"$broken/lunardepth4lunarwing/scripts/render_overlay.py"
+  if (
+    die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+    # shellcheck source=/dev/null
+    source "$broken/ic/scripts/mt-admin-lib/17-lunardepth.sh"
+    _lunardepth_validate_route https://tensormoon.example.test/openai/v1 \
+      tensormoon::function_name::lunarwing false
+  ) >"$TMP/broken-renderer.out" 2>&1; then
+    echo "an unloadable route validator passed validation" >&2
+    exit 1
+  fi
+  grep -q 'could not be loaded from' "$TMP/broken-renderer.out"
+  grep -q 'render_overlay.py' "$TMP/broken-renderer.out"
+  refute grep -q 'is not valid' "$TMP/broken-renderer.out"
+
+  # A genuine route verdict still fails closed through the same function.
+  _lunardepth_validate_route https://tensormoon.example.test/openai/v1 \
+    tensormoon::function_name::lunarwing false
+  if _lunardepth_validate_route https://tensormoon.example.test/openai/v1 \
+      openai::function_name::lunarwing false >"$TMP/bad-route.out" 2>&1; then
+    echo "the validator accepted a model id outside both gateway dialects" >&2
+    exit 1
+  fi
+  grep -q 'tensorzero::function_name::<function>' "$TMP/bad-route.out"
+  refute grep -q 'operator-side tool' "$TMP/bad-route.out"
+)
+
 # ── WI#691: a TensorZero-form route is configured, re-validated and rendered ──
 # A gateway answers only ids that carry its own prefix, so the lane accepts
 # both dialects and nothing else. Its own env directory keeps this tenant state
