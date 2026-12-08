@@ -51,6 +51,17 @@ Before v2.1.2.0 the read loop was parked inside the running task, so
 mid-task cancels queued unread and every task ran to its full timeout
 (work item #101).
 
+## Task Shell and SSH Image Smoke
+
+The Pebble runtime installs `openssh-client` for the task container's wired
+`SSH_AUTH_SOCK`. Every mt-admin build runs the SSH-only smoke below, failing
+when `command -v ssh` cannot resolve (WI#1089). It is independent of the
+optional fat toolchain profile:
+
+```bash
+pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh ssh lunarwing-worker-pebble:latest
+```
+
 ## Task-Shell Toolchain PATH (WI#334)
 
 Upstream pebble's Bash tool spawns every task command as `/bin/sh -lc <cmd>`
@@ -195,7 +206,9 @@ private, root-owned `git archive` of the selected commit in the operator
 checkout; links are refused and the archive is removed on exit. Thus tenant and
 operator working-tree edits cannot enter the image, while the image still names
 the tenant's commit. The fat-build toolchain smoke helper also executes from the
-operator checkout, never from the tenant-writable clone (WI#507/WI#539).
+operator checkout, never from the tenant-writable clone (WI#507/WI#539). The
+same operator-owned smoke script's independent `ssh` mode gates every image
+profile, including slim builds (WI#1089).
 
 ### Port Allocation
 
