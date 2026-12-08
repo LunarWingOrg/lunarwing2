@@ -264,6 +264,28 @@ diff -u "$expected" "$calls"
   grep -q 'render_overlay.py' "$TMP/no-renderer.out"
   refute grep -q 'is not valid' "$TMP/no-renderer.out"
 
+  # Through _lunardepth_route, the tenant-facing message must not claim the
+  # route is invalid: a missing operator-side script is not a route verdict.
+  mkdir -p "$TMP/no-renderer-env"
+  printf 'LUNARDEPTH_BASE_URL=https://tensormoon.example.test/openai/v1\n' >"$TMP/no-renderer-env/lunardepth.env"
+  printf 'LUNARDEPTH_MODEL=tensormoon::function_name::lunarwing\n' >>"$TMP/no-renderer-env/lunardepth.env"
+  if (
+    die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+    tenant_env_dir() { printf '%s' "$TMP/no-renderer-env"; }
+    read_tenant_env_value() {
+      [[ ! -f "$2" ]] || sed -n "s/^$3=//p" "$2"
+    }
+    # shellcheck source=/dev/null
+    source "$bare/ic/scripts/mt-admin-lib/17-lunardepth.sh"
+    _lunardepth_route demo
+  ) >"$TMP/no-renderer-route.out" 2>&1; then
+    echo "a tenant route validated against a missing renderer" >&2
+    exit 1
+  fi
+  grep -q 'route validator is missing' "$TMP/no-renderer-route.out"
+  grep -q 'render_overlay.py' "$TMP/no-renderer-route.out"
+  refute grep -q "the LunarDepth route of tenant 'demo' is not valid" "$TMP/no-renderer-route.out"
+
   # A script that exists but cannot be loaded is the same class: name it.
   broken="$TMP/mt-admin-with-broken-lunardepth"
   mkdir -p "$broken/ic/scripts/mt-admin-lib" "$broken/lunardepth4lunarwing/scripts"
