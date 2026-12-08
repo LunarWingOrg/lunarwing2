@@ -723,6 +723,14 @@ build_arg_seen() {  # <image tag> <SOURCE_REVISION value>
 # The non-root harness cannot chown the verifier's scratch work dir to nobody;
 # production keeps that ownership transition mandatory.
 chown() { :; }
+# WI#1089 made the pebble ssh smoke gate unconditional, so it now runs on the
+# slim builds this harness makes. The smoke helper is a separate process: it
+# cannot see this file's fake podman/docker shell functions, and there is no
+# real image here to probe. Stub it the way test-mt-admin-pebble-build-inputs.sh
+# does - that harness owns the gate's behaviour (mode recording, failure
+# injection); this one tests the image contract, not the container probe.
+mt_admin_smoke_stub() { return 0; }
+export LUNARWING_PEBBLE_TOOLCHAIN_SMOKE=mt_admin_smoke_stub
 CALLS=()
 LUNARWING_ROOT="$repo" build_kimi_worker false false "" "$repo"
 LUNARWING_ROOT="$repo" build_opencode_worker false false "$repo"

@@ -357,8 +357,14 @@ grep -Fq 'git -C "$LUNARWING_ROOT" merge-base --is-ancestor "$revision" "$releas
   || fail 'tenant HEAD is not checked against the operator release ref'
 grep -Fq 'git -C "$LUNARWING_ROOT" archive --format=tar --output="$archive"' "$BUILD_LIB" \
   || fail 'worker contexts are not archived from the operator checkout'
-grep -Fq 'local smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$LUNARWING_ROOT/pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"' "$BUILD_LIB" \
-  || fail 'tenant fat builds can execute the smoke helper from the tenant checkout'
+# WI#1089: the smoke helper is an operator-side tool, so it resolves from
+# mt-admin's own location, not from LUNARWING_ROOT - which callers legitimately
+# point at a tenant source root that carries no pebble4lunarwing/scripts. The
+# LUNARWING_PEBBLE_TOOLCHAIN_SMOKE hook still wins.
+grep -Fq 'smoke_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"' "$BUILD_LIB" \
+  || fail 'the smoke helper is not resolved from mt-admin itself'
+grep -Fq 'local smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$smoke_lib_dir/../../../pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"' "$BUILD_LIB" \
+  || fail 'the smoke helper default is not operator-side (BASH_SOURCE)'
 
 tenant_head="$(git -C "$tenant_root" rev-parse HEAD)"
 

@@ -282,7 +282,13 @@ class TaskShellToolchainPathTests(unittest.TestCase):
         self.assertIn('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$fat_candidate"', build_lib)
         self.assertIn('"$CONTAINER_RT" tag "$fat_candidate" "$output_tag"', build_lib)
         self.assertIn('output_tag="$(worker_image_ref pebble)"', build_lib)
-        self.assertIn('LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$LUNARWING_ROOT/pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh', build_lib)
+        # WI#1089: the smoke helper is an operator-side tool, so its default
+        # resolves from mt-admin's own location rather than from
+        # LUNARWING_ROOT, which callers legitimately point at a tenant source
+        # root that carries no pebble4lunarwing/scripts.
+        self.assertIn('smoke_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"', build_lib)
+        self.assertIn('local smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$smoke_lib_dir/../../../pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"', build_lib)
+        self.assertNotIn('LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$LUNARWING_ROOT/', build_lib)
 
     def test_ci_image_build_tracks_the_new_inputs(self):
         build_script = (ROOT / ".gitlab/scripts/build-worker-image.sh").read_text(encoding="utf-8")
