@@ -151,6 +151,7 @@ Exchange matrix (all sentinels are verbatim in the transcript):
 | 5 | group | `PROBE-GROUP-2` | `PROBE-GROUP-2` in `#fleetfoot` | pass |
 | 6 | group | `list_dir` request | model answered it has no such tool | inconclusive (tool not registered) |
 | 7 | group | `memory_search` request | `lease denied: Tool 'memory_search' cannot run in shared conversations` (twice), then `Error: Execution made no progress…` | **room gate pass** (see F4) |
+| 8 | group (final, after rebuild) | `FINAL-OK` | `FINAL-OK` in `#fleetfoot` | pass — tenant left healthy and live |
 
 Wire evidence from the fixture log:
 
@@ -162,6 +163,8 @@ PRIVMSG fleetfoot probe :PROBE-DM-2
 PRIVMSG probe #fleetfoot :probe here in the room. ...
 PRIVMSG fleetfoot #fleetfoot :PROBE-GROUP-1
 PRIVMSG fleetfoot #fleetfoot :PROBE-GROUP-2
+PRIVMSG probe #fleetfoot :Final check: reply with exactly FINAL-OK
+PRIVMSG fleetfoot #fleetfoot :FINAL-OK
 ```
 
 The adapter journal (`state/weechat-adapter-state-journal.jsonl`) carries the
