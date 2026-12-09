@@ -31,7 +31,6 @@ say() { printf '%s\n' "$*"; }
 die() { printf 'die: %s\n' "$*" >&2; exit 1; }
 EXTENSION_ARTIFACTS_TENANT="$(id -un)"
 if [[ "$EUID" == 0 ]]; then
-  EXTENSION_ARTIFACTS_TENANT=nobody
   chmod 755 "$ROOT"
   sudo() {
     [[ "$1" == -u && "$2" == nobody ]] || return 1
