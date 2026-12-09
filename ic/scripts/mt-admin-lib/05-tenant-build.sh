@@ -2559,15 +2559,9 @@ build_pebble_worker() {
   # failed probe can never replace the previous good image (WI#334).
   # WI#527: the output tag honours LUNARWING_WORKER_IMAGE_TAG (upgrade builds
   # write a candidate tag and promote after every lane succeeded).
-  local output_tag fat_candidate build_tag
+  local output_tag build_tag
   output_tag="$(worker_image_ref pebble)"
-  # run-300 TO-6: the fat staging tag is derived from this build's output tag
-  # (candidate -> wi527-<tenant>-candidate), so two concurrent builds — another
-  # tenant's upgrade or a build-pebble-worker --with-toolchains — can never
-  # retag each other's image between the smoke gate and the final retag.
-  fat_candidate="${output_tag}-candidate"
-  build_tag="$output_tag"
-  [[ "$with_toolchains" == "true" ]] && build_tag="$fat_candidate"
+  build_tag="${output_tag}-candidate-$$"
 
   if [[ "$CONTAINER_RT" == "podman" ]]; then
     # --network=host: podman's default build network
@@ -2611,12 +2605,11 @@ build_pebble_worker() {
     # image (pebble's real /bin/sh -lc spawn mode plus a sanitised shell).
     # The slim image has no toolchains, so the toolchain probe is fat-only.
     say "smoke-checking task-shell toolchain anchors (WI#334) ..."
-    CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$fat_candidate" \
+    CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$build_tag" \
       || die "pebble worker task-shell toolchain smoke check failed (WI#334)"
-    "$CONTAINER_RT" tag "$fat_candidate" "$output_tag" \
-      || die "pebble worker image tag failed"
-    "$CONTAINER_RT" rmi "$fat_candidate" >/dev/null 2>&1 || true
   fi
+  "$CONTAINER_RT" tag "$build_tag" "$output_tag" || die "pebble worker image tag failed"
+  "$CONTAINER_RT" rmi "$build_tag" >/dev/null 2>&1 || true
 
   say "pebble worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
