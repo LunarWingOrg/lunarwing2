@@ -153,6 +153,52 @@ assert_eq "$rc" "1" "a pre-record install older than the baseline is detected"
 assert_contains "$output" "installed build 2.2.2 lags registry baseline 2.2.4" \
   "the pre-record diagnostic names both versions"
 
+# ── WI#1106: a registry entry pinned under the suffixed tool name ──────────
+# The same asymmetry the daemon resolves exactly-first: tenant tooling installs
+# cavepony-tool.wasm while the registry pins it as cavepony-tool.json, so
+# stripping -tool before the lookup would leave the baseline empty.
+printf '%s\n' '{"name":"cavepony-tool","version":"0.4.18"}' \
+  >"$repo/registry/tools/cavepony-tool.json"
+printf '%s\n' '{"name":"ssh","version":"0.1.14"}' \
+  >"$repo/registry/tools/ssh.json"
+cave_state="$FIXTURE/cave-state"
+mkdir -p "$cave_state/tools"
+printf 'cavepony component\n' >"$cave_state/tools/cavepony-tool.wasm"
+printf '%s\n' '{"version":"0.4.0","wit_version":"0.3.0"}' \
+  >"$cave_state/tools/cavepony-tool.capabilities.json"
+
+# No record (a pre-WI#1085 tenant): the suffixed entry must still be found.
+output="$(run_check "$cave_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a stale cavepony-tool install degrades the health check"
+assert_contains "$output" "installed build 0.4.0 lags registry baseline 0.4.18" \
+  "the health check resolves the suffixed registry entry"
+
+# A record written before the exact-first resolution names it `cavepony`,
+# which would make the baseline lookup empty; the record's name is not trusted.
+cave_sha="$(sha256sum "$cave_state/tools/cavepony-tool.wasm" | awk '{print $1}')"
+jq -n --arg release "2.2.4" --arg commit "$commit" --arg sha "$cave_sha" \
+  '{version:1,release:$release,source_commit:$commit,artifacts:{
+      "cavepony-tool":{kind:"tool",file:"cavepony-tool.wasm",sha256:$sha,bytes:18,
+        artifact_version:"0.4.0",registry_version:"unknown",source:"tools-src/cavepony",
+        release:$release,source_commit:$commit,registry_name:"cavepony",
+        registry_kind:"tools",rebuilt:true}}}' \
+  >"$cave_state/tools/extension-artifacts.json"
+output="$(run_check "$cave_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a pre-fix record cannot silence a stale cavepony-tool"
+assert_contains "$output" "installed build 0.4.0 lags registry baseline 0.4.18" \
+  "the record branch re-resolves the suffixed registry name"
+
+# NEGATIVE CONTROL: current suffixed and bare-name artifacts stay healthy.
+printf '%s\n' '{"version":"0.4.18","wit_version":"0.3.0"}' \
+  >"$cave_state/tools/cavepony-tool.capabilities.json"
+printf 'ssh component\n' >"$cave_state/tools/ssh-tool.wasm"
+printf '%s\n' '{"version":"0.1.14","wit_version":"0.3.0"}' \
+  >"$cave_state/tools/ssh-tool.capabilities.json"
+rm -f "$cave_state/tools/extension-artifacts.json"
+output="$(run_check "$cave_state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "current suffixed and bare-name artifacts are healthy"
+assert_eq "$(jq -r '.status' <<<"$output")" "healthy" "the negative control is healthy"
+
 # ── No state directory is not a failure ─────────────────────────────────────
 output="$(run_check "$FIXTURE/missing-state" "$repo")"; rc=$?
 assert_eq "$rc" "0" "a tenant without a state directory stays healthy"
