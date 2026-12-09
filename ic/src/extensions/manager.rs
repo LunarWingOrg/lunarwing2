@@ -135,17 +135,18 @@ pub struct StaleExtension {
 
 /// Whether an installed build is strictly older than the registry version.
 ///
-/// Only comparable semver pairs are reported: unversioned installs
+/// `None` means the pair is not comparable: unversioned installs
 /// (pre-versioning capabilities files) and non-semver strings are skipped
-/// rather than flagged, because the check cannot prove them stale.
-fn installed_build_is_older(installed: &str, registry: &str) -> bool {
+/// rather than flagged, because the check cannot prove them stale. The
+/// caller counts these as `unverifiable`, never as `compared` (WI#1096).
+fn installed_build_is_older(installed: &str, registry: &str) -> Option<bool> {
     let (Ok(installed), Ok(registry)) = (
         semver::Version::parse(installed),
         semver::Version::parse(registry),
     ) else {
-        return false;
+        return None;
     };
-    installed < registry
+    Some(installed < registry)
 }
 
 /// Outcome of the startup build-identity audit (WI#1077).
@@ -2339,8 +2340,23 @@ impl ExtensionManager {
             report.unverifiable += 1;
             return;
         };
+        let Some(is_older) = installed_build_is_older(&installed_version, &registry_version) else {
+            // WI#1096: a non-semver pair cannot be proven stale, so it must
+            // not be counted as compared either - that would inflate the
+            // audit's coverage claim.
+            report.unverifiable += 1;
+            tracing::debug!(
+                extension = %name,
+                kind = %kind,
+                installed_version = %installed_version,
+                registry_version = %registry_version,
+                "Stale-build audit: version pair is not valid semver; the build cannot be \
+                 compared or proven stale"
+            );
+            return;
+        };
         report.compared += 1;
-        if installed_build_is_older(&installed_version, &registry_version) {
+        if is_older {
             report.stale.push(StaleExtension {
                 name: name.to_string(),
                 kind,
@@ -10099,6 +10115,62 @@ done
         assert!(report.stale.is_empty());
     }
 
+    /// WI#1096: a non-semver pair is unprovable, so it must count as
+    /// `unverifiable`, never as `compared` - the coverage claim depends on it.
+    #[tokio::test]
+    async fn stale_extension_audit_counts_non_semver_pairs_as_unverifiable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tools_dir = dir.path().join("tools");
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+        // Comparable pair: the only build the audit can actually prove.
+        std::fs::write(tools_dir.join("semver-tool.wasm"), b"wasm").expect("semver tool wasm");
+        std::fs::write(
+            tools_dir.join("semver-tool.capabilities.json"),
+            r#"{"version":"0.1.0"}"#,
+        )
+        .expect("semver tool capabilities");
+        // Installed version is present but not semver.
+        std::fs::write(tools_dir.join("odd-tool.wasm"), b"wasm").expect("odd tool wasm");
+        std::fs::write(
+            tools_dir.join("odd-tool.capabilities.json"),
+            r#"{"version":"unknown"}"#,
+        )
+        .expect("odd tool capabilities");
+        // Registry pin is present but not semver.
+        std::fs::write(channels_dir.join("odd-pin.wasm"), b"wasm").expect("odd pin wasm");
+        std::fs::write(
+            channels_dir.join("odd-pin.capabilities.json"),
+            r#"{"name":"odd-pin","type":"channel","version":"1.0.0"}"#,
+        )
+        .expect("odd pin capabilities");
+
+        let manager = make_manager_custom_dirs_with_catalog(
+            tools_dir,
+            channels_dir,
+            None,
+            vec![
+                stale_audit_registry_entry("semver-tool", ExtensionKind::WasmTool, Some("0.2.0")),
+                stale_audit_registry_entry("odd-tool", ExtensionKind::WasmTool, Some("0.2.0")),
+                stale_audit_registry_entry(
+                    "odd-pin",
+                    ExtensionKind::WasmChannel,
+                    Some("not-a-version"),
+                ),
+            ],
+        );
+
+        let report = manager.stale_extension_builds().await;
+        assert_eq!(report.compared, 1);
+        assert_eq!(report.unverifiable, 2);
+        assert_eq!(report.absent_from_registry, 0);
+        assert_eq!(report.scan_failures, 0);
+        let mut names: Vec<&str> = report.stale.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["semver-tool"]);
+    }
+
     async fn manager_with_multica_runtime() -> Result<
         (
             ExtensionManager,
@@ -11550,15 +11622,17 @@ done
         // WI#1077: a stale installed guest (e.g. weechat 0.2.0 against a
         // 0.2.21 registry pin) must be flagged even though its WIT version
         // matches and nothing else forces a rebuild.
-        assert!(installed_build_is_older("0.2.0", "0.2.21"));
-        assert!(installed_build_is_older("0.1.0", "0.1.28"));
-        assert!(installed_build_is_older("0.2.9", "0.2.10"));
+        assert_eq!(installed_build_is_older("0.2.0", "0.2.21"), Some(true));
+        assert_eq!(installed_build_is_older("0.1.0", "0.1.28"), Some(true));
+        assert_eq!(installed_build_is_older("0.2.9", "0.2.10"), Some(true));
         // Equal and locally newer builds are not stale.
-        assert!(!installed_build_is_older("0.2.21", "0.2.21"));
-        assert!(!installed_build_is_older("0.3.0", "0.2.21"));
-        // Unparseable versions cannot be proven stale.
-        assert!(!installed_build_is_older("unknown", "0.2.21"));
-        assert!(!installed_build_is_older("0.2.0", "not-a-version"));
+        assert_eq!(installed_build_is_older("0.2.21", "0.2.21"), Some(false));
+        assert_eq!(installed_build_is_older("0.3.0", "0.2.21"), Some(false));
+        // Unparseable versions cannot be proven stale - and must report the
+        // unprovable pair rather than a clean `false` (WI#1096).
+        assert_eq!(installed_build_is_older("unknown", "0.2.21"), None);
+        assert_eq!(installed_build_is_older("0.2.0", "not-a-version"), None);
+        assert_eq!(installed_build_is_older("", ""), None);
     }
 
     #[test]
