@@ -327,6 +327,27 @@ else
   ok "root never hashed the record's outside path"
 fi
 
+# Prove it directly: a logging sha256sum stub records every path root's
+# verifier hands to the hash tool. The rejected outside path must not appear.
+real_sha256sum="$(command -v sha256sum)"
+cat >"$ROOT/bin/sha256sum" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$SHA_ARGV_LOG"
+exec "$REAL_SHA256SUM" "$@"
+STUB
+chmod +x "$ROOT/bin/sha256sum"
+(
+  export PATH="$ROOT/bin:$PATH" REAL_SHA256SUM="$real_sha256sum" \
+    SHA_ARGV_LOG="$ROOT/sha-argv.log"
+  extension_artifacts_verify "$state" "$repo" >/dev/null 2>&1 || true
+)
+if grep -q "outside/rootonly" "$ROOT/sha-argv.log" 2>/dev/null; then
+  bad "the verifier invoked the hash tool on the outside path" "$(cat "$ROOT/sha-argv.log")"
+else
+  ok "the verifier never invokes the hash tool on the outside path"
+fi
+rm -f "$ROOT/bin/sha256sum"
+
 # A record key carrying control bytes is reported, not echoed as a forged row.
 jq -n '{version:1,release:"2.2.4",artifacts:{
     "evil\nOK: forged":{kind:"tool",file:"shell-tool.wasm",sha256:"deadbeef",

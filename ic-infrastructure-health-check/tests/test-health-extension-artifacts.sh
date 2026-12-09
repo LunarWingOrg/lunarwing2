@@ -172,6 +172,30 @@ else
   pass "root never hashed the record's outside path"
 fi
 
+# Prove it directly: a logging sha256sum stub records every path the probe
+# hands to the hash tool. The rejected outside path must not appear.
+real_sha256sum="$(command -v sha256sum)"
+mkdir -p "$FIXTURE/bin"
+cat >"$FIXTURE/bin/sha256sum" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$SHA_ARGV_LOG"
+exec "$REAL_SHA256SUM" "$@"
+STUB
+chmod +x "$FIXTURE/bin/sha256sum"
+SHA_ARGV_LOG="$FIXTURE/sha-argv.log" REAL_SHA256SUM="$real_sha256sum" \
+  PATH="$FIXTURE/bin:$PATH" \
+  SELF_HEAL_TENANTS_FILE="$registry" \
+  HEALTH_EXTENSION_ARTIFACTS_STATE_ROOT="$state" \
+  HEALTH_EXTENSION_ARTIFACTS_REPO_ROOT="$repo" \
+  HEALTH_EXTENSION_ARTIFACTS_TENANTS_FILE="$registry" \
+  bash "$CHECK" >/dev/null 2>&1 || true
+if grep -q "outside/rootonly" "$FIXTURE/sha-argv.log" 2>/dev/null; then
+  fail "the probe invoked the hash tool on the outside path"
+else
+  pass "the probe never invokes the hash tool on the outside path"
+fi
+rm -f "$FIXTURE/bin/sha256sum"
+
 # A symlinked artifact inside the directory is equally rejected: containment is
 # checked on the opened descriptor, not the retargetable pathname.
 ln -s "$outside" "$state/tools/evil-link.wasm"
