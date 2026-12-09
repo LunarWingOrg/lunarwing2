@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WI#1085: installed extension artifact provenance, refresh and drift
+# WI#1085/#1099: installed extension artifact provenance, refresh and drift
 # detection. Exercises the mt-admin-lib/18-extension-artifacts.sh helpers on a
 # fixture tenant state, with the `shell` tool as the motivating artifact: a
 # shell component built by the 2.2.2 release (e484a026) inside a checkout that
@@ -8,8 +8,16 @@ set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$(cd "$TEST_DIR/.." && pwd)"
+LIB_DIR="$SCRIPTS_DIR/mt-admin-lib"
+# shellcheck source=../mt-admin-lib/00-common.sh
+source "$LIB_DIR/00-common.sh"
 # shellcheck source=../mt-admin-lib/18-extension-artifacts.sh
-source "$SCRIPTS_DIR/mt-admin-lib/18-extension-artifacts.sh"
+source "$LIB_DIR/18-extension-artifacts.sh"
+
+# Source only these path checks rather than the whole privileged build module.
+darkirc_validate_root_owned_directory() { [[ -d "$1" && ! -L "$1" ]]; }
+eval "$(sed -n '/^darkirc_path_components_safe()/,/^}/p' "$LIB_DIR/05-tenant-build.sh")"
+eval "$(sed -n '/^write_tenant_file_atomic()/,/^}/p; /^tenant_mkdir_p()/,/^}/p' "$LIB_DIR/06-env-generation.sh")"
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-extension-artifacts.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT
@@ -21,6 +29,9 @@ assert_eq() { [[ "$1" == "$2" ]] && ok "$3" || bad "$3" "got '$1', want '$2'"; }
 assert_contains() { [[ "$1" == *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<empty>}"; }
 
 say() { printf '%s\n' "$*"; }
+die() { printf 'die: %s\n' "$*" >&2; exit 1; }
+tenant="$(id -un)"
+tenant_home() { printf '%s' "$ROOT"; }
 
 state="$ROOT/state"
 repo="$ROOT/ic"
@@ -74,7 +85,7 @@ assert_contains "$(cat "$ROOT/git-argv.log")" "safe.directory=$repo" \
 rm -rf "$repo/.git"
 
 # --- A fresh record captures artifact identity, not the daemon version ---
-extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp
 record="$(extension_artifacts_file "$state")"
 assert_eq "$(jq -r '.release' "$record")" "2.2.4" "record carries checkout release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].artifact_version' "$record")" "2.2.4" \
@@ -88,9 +99,29 @@ assert_eq "$(jq -r '.artifacts["xmpp"].artifact_version' "$record")" "0.1.28" \
 assert_eq "$(cat "$state/tools/unrelated-tenant-config")" "$before_config" \
   "recording does not touch unrelated tenant configuration"
 
+# --- WI#1099: a predictable temp symlink must not redirect the record write ---
+# The old writer reopened "<record>.tmp.$$" inside the tenant-owned directory.
+# Plant a small PID range and this shell's exact PID (inherited by the
+# subshell), then prove an outside victim stays byte-identical.
+victim="$ROOT/outside-critical.conf"
+printf 'root victim\n' >"$victim"
+victim_sha="$(sha256sum "$victim" | awk '{print $1}')"
+for pid in $(seq 1 8); do
+  ln -sfn "$victim" "$record.tmp.$pid"
+done
+ln -s "$victim" "$record.tmp.$$"
+( extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp ) \
+  && ok "recording succeeds behind planted temp-name links" \
+  || bad "recording was redirected by a planted temp-name link" "write failed"
+assert_eq "$(sha256sum "$victim" | awk '{print $1}')" "$victim_sha" \
+  "a planted <record>.tmp.<pid> link never redirects the record write"
+assert_eq "$(jq -r '.release' "$record")" "2.2.4" \
+  "the record still lands at its real path behind planted links"
+rm -f "$record.tmp."{1..8} "$record.tmp.$$"
+
 # --- Repeating the write is safe and keeps the same artifact bytes ---
 shell_sha="$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")"
-extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp
 assert_eq "$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")" "$shell_sha" \
   "repeated refresh keeps installed artifact bytes"
 assert_eq "$(jq -r '.artifacts | length' "$record")" "2" \
@@ -123,7 +154,7 @@ assert_contains "$verify_output" "refresh-extensions <tenant>" \
 
 # A refresh (install-wasm copies the unchanged bytes, then records them)
 # clears the lag without discarding tenant configuration.
-extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   ok "refresh after a no-source-change release transition verifies"
 else
@@ -136,6 +167,29 @@ assert_eq "$(jq -r '.release' "$record")" "2.2.4" \
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.4" \
   "refresh records the new artifact provenance"
 
+# --- A final jq failure discards staging and preserves the committed record ---
+prior_record="$(mktemp)"
+cp -- "$record" "$prior_record"
+printf 'control record\n' >"$record"
+staged="$(mktemp -d)"
+(
+  jq() {
+    [[ " $* " == *' installed_at '* ]] || command jq "$@"
+    return 1
+  }
+  TMPDIR="$staged"
+  export TMPDIR
+  if extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp; then
+    exit 1
+  fi
+) && ok "a final producer failure propagates" || bad "a failed producer returned success" "rc=0"
+assert_eq "$(cat "$record")" "control record" "a failed producer cannot replace the prior record"
+assert_eq "$(find "$state/tools" -name '*.tmp.*' -print)" "" \
+  "a failed producer creates no tenant-side temp file"
+assert_eq "$(find "$staged" -mindepth 1 -print)" "" \
+  "a failed producer cleans its root-private staging file"
+mv -- "$prior_record" "$record"
+
 # --- A skipped build must not launder a stale artifact into "current" ---
 # install_wasm_tenant passes the artifacts whose source was not rebuilt; the
 # record must keep their previous provenance instead of re-stamping them with
@@ -144,7 +198,7 @@ jq '.artifacts["shell-tool"].release = "2.2.2" |
     .artifacts["shell-tool"].source_commit = "e484a026b51125506aa85770f156debd865b2cdc"' \
   "$record" >"$record.tmp"
 mv "$record.tmp" "$record"
-extension_artifacts_write "$state" "$repo" channels/xmpp
+extension_artifacts_write "$tenant" "$state" "$repo" channels/xmpp
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.2" \
   "a skipped artifact keeps its recorded build release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "true" \
@@ -163,7 +217,7 @@ assert_contains "$verify_output" "LAGGING: shell-tool: artifact built by release
 
 # --- A skipped artifact with no prior entry has no provenance to trust ---
 rm -f "$record"
-extension_artifacts_write "$state" "$repo" channels/xmpp
+extension_artifacts_write "$tenant" "$state" "$repo" channels/xmpp
 assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "false" \
   "an unrecorded skipped artifact is marked as not rebuilt"
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "unknown" \
@@ -182,7 +236,7 @@ assert_contains "$verify_output" "LAGGING: shell-tool: artifact was not rebuilt 
 # registry baseline the checkout actually ships.
 jq '.version = "0.1.0"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
 mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
-extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp
 assert_eq "$(jq -r '.artifacts["xmpp"].artifact_version' "$record")" "0.1.0" \
   "the record carries the installed build's own version"
 assert_eq "$(jq -r '.artifacts["xmpp"].registry_version' "$record")" "0.1.28" \
@@ -196,7 +250,7 @@ assert_contains "$verify_output" "LAGGING: xmpp: installed build 0.1.0 lags regi
   "the lag is reported against the registry baseline, not the record"
 jq '.version = "0.1.28"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
 mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
-extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp
 
 # --- A moved registry baseline flags the unchanged installed artifact ---
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
@@ -301,7 +355,7 @@ _run_tenant_build() { printf 'build %s\n' "$2" >>"$ROOT/refresh.steps"; }
 install_wasm_tenant() {
   [[ "${2:-}" == built ]] || return 1
   printf 'install\n' >>"$ROOT/refresh.steps"
-  extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+  extension_artifacts_write "$tenant" "$state" "$repo" tools/shell-tool channels/xmpp
 }
 tenant_exists_in_registry() { return 0; }
 sanitize_name() { printf '%s' "$1"; }
