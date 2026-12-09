@@ -2499,11 +2499,16 @@ worker_image_ref() {  # <lane> [tag]
 # worker_ssh_client_smoke runs only for lanes it returns true for. Default is
 # no socket, so an unlisted new lane fails safe rather than inheriting a
 # credential it cannot use. Keep kimi and lunardepth out (WI#206 / LunarDepth).
+worker_ssh_agent_lanes() {
+  printf '%s\n' opencode opencode2 pebble
+}
+
 worker_receives_ssh_agent() {  # <lane>
-  case "$1" in
-    opencode|opencode2|pebble) return 0 ;;
-    *) return 1 ;;
-  esac
+  local lane
+  while IFS= read -r lane; do
+    [[ "$1" != "$lane" ]] || return 0
+  done < <(worker_ssh_agent_lanes)
+  return 1
 }
 
 # WI#1097: the one SSH capability gate for every lane that receives the agent

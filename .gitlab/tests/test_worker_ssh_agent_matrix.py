@@ -13,12 +13,9 @@ gate (worker_ssh_client_smoke) both call that one helper, so:
   * every such image also carries an in-Dockerfile `command -v ssh` proof, so
     the protected CI image build fails if openssh-client is dropped.
 
-The candidate lane universe is discovered from the tree (one lane directory
-per repo-root `*4lunarwing` directory that holds a Dockerfile), so a brand-new
-lane is fed through worker_receives_ssh_agent WITHOUT anyone remembering to
-register it here; the socket-enabled subset is derived from the helper itself,
-never a hardcoded list. Adding a lane that receives the socket without the ssh
-proofs fails this test at discovery time. No container runtime is required:
+The enabled lanes come from the production allowlist independently of
+Dockerfile discovery. An enabled lane must match a repo-root `*4lunarwing`
+Dockerfile and provide the SSH capability proofs. No container runtime is required:
 capability resolution is proven by executing the exact `command -v ssh` probe
 against a PATH shim, which is the same decision the in-image probe makes.
 """
@@ -37,8 +34,7 @@ MOUNT_LIB = ROOT / "ic/scripts/mt-admin-lib/09-worker-config.sh"
 # must remember to extend) is the point: a new *4lunarwing lane directory with
 # a Dockerfile is automatically consulted against the helper. Lane names are
 # the helper's vocabulary ("kimi", not "kimicode"); the directory -> lane-name
-# normalization is minimal and any lane it cannot reduce cleanly is caught by
-# test_helper_lane_names_exist... checks below, not silently dropped.
+# normalization is minimal. Enabled lanes with no match fail validation.
 LANE_NAME_ALIASES = {"kimicode": "kimi"}
 
 
@@ -53,29 +49,19 @@ LANE_DIRS = {
 }
 
 
-def _bash(script: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, check=False
+def socket_lanes(build_lib: pathlib.Path = BUILD_LIB) -> list[str]:
+    """Enumerate the production allowlist without consulting Dockerfiles."""
+    result = subprocess.run(
+        ["bash", "-ec", '. "$1"; worker_ssh_agent_lanes', "bash", str(build_lib)],
+        capture_output=True, text=True, check=True,
     )
+    return result.stdout.splitlines()
 
 
-def socket_lanes() -> list:
-    """Source the real helper and ask it, per discovered lane, whether it gets
-    the socket. Returns the enabled lanes in sorted lane-name order."""
-    lines = []
-    for lane in sorted(LANE_DIRS):
-        script = (
-            f'set -e; . "{BUILD_LIB}"; '
-            f'if worker_receives_ssh_agent "{lane}"; then echo enabled; else echo disabled; fi'
-        )
-        result = _bash(script)
-        if result.returncode != 0:
-            raise AssertionError(
-                f"worker_receives_ssh_agent {lane} errored: {result.stderr}"
-            )
-        if result.stdout.strip() == "enabled":
-            lines.append(lane)
-    return lines
+def require_socket_lane_dockerfiles(enabled: list[str]) -> None:
+    missing = sorted(set(enabled) - LANE_DIRS.keys())
+    if missing:
+        raise AssertionError(f"SSH agent lanes without a discovered Dockerfile: {', '.join(missing)}")
 
 
 # Lanes the helper is contractually expected to EXCLUDE, per the WI#1097
@@ -88,6 +74,7 @@ class SshAgentMatrixTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.enabled = socket_lanes()
+        require_socket_lane_dockerfiles(cls.enabled)
         cls.mount_site = MOUNT_LIB.read_text(encoding="utf-8")
         cls.build_lib = BUILD_LIB.read_text(encoding="utf-8")
 
@@ -111,7 +98,7 @@ class SshAgentMatrixTests(unittest.TestCase):
         # The whole matrix exists to give SOME lane the socket; an empty
         # enabled set would make every proof below pass with nothing proven.
         self.assertTrue(self.enabled,
-                        "worker_receives_ssh_agent enables no discovered lane")
+                        "the production SSH agent allowlist is empty")
 
     def test_mount_site_uses_the_shared_helper(self):
         # The deny-list must be gone: the mount site derives from the helper,
@@ -155,14 +142,16 @@ class SshAgentMatrixTests(unittest.TestCase):
         self.assertNotIn("lunardepth", self.enabled)
         self.assertNotIn("worker_ssh_client_smoke lunardepth ", self.build_lib)
 
-    def test_helper_enables_only_lanes_that_exist_in_the_universe(self):
-        # A lane enabled by the helper must have a lane directory with a
-        # Dockerfile — otherwise the mount/build proofs below would pass for a
-        # lane that cannot exist. Catches a stale case arm in the helper.
-        for lane in self.enabled:
-            with self.subTest(lane=lane):
-                self.assertIn(lane, LANE_DIRS,
-                              "helper enables a lane with no *4lunarwing lane directory")
+    def test_enabled_lane_without_dockerfile_fails_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = pathlib.Path(tmp) / "build.sh"
+            fixture.write_text(
+                f'. "{BUILD_LIB}"\n'
+                "worker_ssh_agent_lanes() { printf '%s\\n' missing-fixture-lane; }\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "without a discovered Dockerfile: missing-fixture-lane"):
+                require_socket_lane_dockerfiles(socket_lanes(fixture))
 
 
 class SshProbeCapabilityShimTests(unittest.TestCase):
