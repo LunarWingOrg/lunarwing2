@@ -33,6 +33,9 @@ SCRIPTS_DIR="$(cd "$TEST_DIR/.." && pwd)"
 source "$SCRIPTS_DIR/mt-admin-lib/05-tenant-build.sh"
 # shellcheck source=../mt-admin-lib/18-extension-artifacts.sh
 source "$SCRIPTS_DIR/mt-admin-lib/18-extension-artifacts.sh"
+# WI#1099: the record now publishes through the tenant-side atomic writer;
+# extract it from 06-env-generation.sh without sourcing the whole module.
+eval "$(sed -n '/^write_tenant_file_atomic()/,/^}/p' "$SCRIPTS_DIR/mt-admin-lib/06-env-generation.sh")"
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-install-wasm.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT
@@ -51,7 +54,22 @@ assert_contains() { [[ "$1" == *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<e
 # them at run time, so plain functions that read the fixture globals suffice.
 say() { printf '%s\n' "$*"; }
 die() { printf 'die: %s\n' "$*" >&2; exit 1; }
-sanitize_name() { printf '%s' "$1"; }
+# The atomic record writer drops privileges to the tenant for the publish.
+# Under root the fixture tenant is `nobody` (the CI image ships no sudo, so
+# route the drop through runuser); the installer's `demo` label maps onto it
+# via sanitize_name so the drop target is a real user in every mode.
+if [[ "$(id -un)" == root ]]; then
+  fixture_tenant=nobody
+  chmod 755 "$ROOT"
+  sudo() {
+    [[ "$1" == -u && "$2" == nobody ]] || return 1
+    shift 2
+    runuser -u nobody -- "$@"
+  }
+else
+  fixture_tenant="$(id -un)"
+fi
+sanitize_name() { printf '%s' "$fixture_tenant"; }
 tenant_exists_in_registry() { return 0; }
 tenant_repo() { printf '%s' "$fixture_repo"; }
 tenant_state_dir() { printf '%s' "$fixture_state"; }
@@ -113,6 +131,12 @@ git -C "$fixture_repo" init -q
 git -C "$fixture_repo" -c user.name=fixture -c user.email=fixture@example.invalid add -A
 git -C "$fixture_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
 fixture_commit="$(git -C "$fixture_repo" rev-parse HEAD)"
+
+# The record writer's publish step requires tenant-owned state directories and
+# files (the real installer's final chown does the same in production).
+if [[ "$(id -un)" == root ]]; then
+  chown -R "$fixture_tenant" "$fixture_state"
+fi
 
 # A wasm-tools that always fails pins the install to the byte-for-byte copy
 # fallback (component-new failure -> cp, strip failure -> ignored) even on a
