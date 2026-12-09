@@ -19,6 +19,7 @@ ok() { printf 'PASS: %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL: %s (%s)\n' "$1" "$2"; fail=$((fail + 1)); }
 assert_eq() { [[ "$1" == "$2" ]] && ok "$3" || bad "$3" "got '$1', want '$2'"; }
 assert_contains() { [[ "$1" == *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<empty>}"; }
+assert_not_contains() { [[ "$1" != *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<empty>}"; }
 
 say() { printf '%s\n' "$*"; }
 
@@ -268,6 +269,28 @@ if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
 else
   ok "a record whose artifacts field is not an object is unverified"
 fi
+
+# --- A corrupt record stays fail-closed without the privileged scan --------
+# The record-independent baseline scan opens tenant-owned capabilities files as
+# root. WI#1100 owns giving that scan a containment boundary; until it lands,
+# the corrupt case must not reach it (AWL-1 on !3120). Pin the handoff: a
+# lagging artifact behind a corrupt record is named only by the corrupt-record
+# diagnostic. When #1100 lands, flip this to expect the baseline line after
+# enabling the scan for this case.
+jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
+printf '{"version":1,"artifacts":{' >"$record"
+if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "corrupt record behind a lagging baseline passed verification" "$corrupt_output"
+else
+  ok "a corrupt record behind a lagging baseline is unverified"
+fi
+assert_contains "$corrupt_output" "UNVERIFIED: install record at $record is corrupt or unreadable" \
+  "the corrupt record is the reported cause"
+assert_not_contains "$corrupt_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
+  "a corrupt record does not run the privileged baseline scan"
+jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
 # An actually empty artifacts object is a real empty install and stays healthy.
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' >"$record"

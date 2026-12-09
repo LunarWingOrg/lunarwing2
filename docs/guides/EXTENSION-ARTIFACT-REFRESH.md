@@ -76,7 +76,17 @@ All of these are safe to repeat. `install-wasm` prints a warning when an
 extension's source artifact was not rebuilt, naming the artifact, its recorded
 release and the refresh command; it no longer leaves the previous install in
 place silently, and it does not re-record that artifact as built by the new
-release.
+release. Refresh safety is regression-covered over the real
+`refresh-extensions` → `install-wasm` chain
+(`ic/scripts/tests/test-mt-admin-extension-refresh-preserves-state.sh`), which
+asserts that a refresh and a repeated refresh leave an unrelated tool config,
+an ssh credential file, workspace config and an uninstalled channel's
+capabilities file byte-identical. That fixture installs a shell tool only and
+stubs the channel patchers: it proves the install does not replace files it
+does not install over, not a patcher round-trip for a rebuilt credential-bearing
+lane. For a rebuilt extension the capabilities file is replaced by the source
+copy and then re-patched with tenant ports (WeeChat, the ssh allowlist, gotify);
+manual edits inside that one file are not preserved by a refresh.
 
 ### Periodic refresh between daemon releases
 
@@ -141,8 +151,11 @@ is older than the checkout's registry baseline — and it keeps that comparison
 when a record *is* present: the record's version field was copied from the same
 capabilities file, so comparing the two would be circular. A **corrupt** record
 (one that does not parse as `{artifacts: {…}}`) degrades instead: nothing in it
-can be proven, so it must not read as an empty install. Every issue string
-carries the `refresh-extensions` command.
+can be proven, so it must not read as an empty install. The corrupt case stops
+there by design — it does not fall back to the record-independent baseline
+scan, because that scan opens tenant-owned capabilities files as root and
+stays behind the WI#1100 containment boundary before it may run for this case.
+Every issue string carries the `refresh-extensions` command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
 or probe a service unit, so they behave identically on systemd-user and OpenRC
