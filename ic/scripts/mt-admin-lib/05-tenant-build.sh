@@ -2943,8 +2943,14 @@ build_kimi_worker() {
 
   local -a version_args=()
   [[ -z "$kimi_code_version" ]] || version_args=(--build-arg KIMI_CODE_VERSION="${kimi_code_version}")
-  local output_tag
+  # WI#1097: build to a candidate tag and promote only after the ssh gate, so a
+  # future "kimi receives the socket" matrix edit probes the fresh image
+  # instead of an $output_tag that already replaced the last-good one. Today
+  # kimi is outside the matrix, so worker_ssh_client_smoke is a no-op and the
+  # promote is a plain retag.
+  local output_tag candidate_tag
   output_tag="$(worker_image_ref kimi)"
+  candidate_tag="${output_tag}-ssh-check-$$"
 
   if [[ "$CONTAINER_RT" == "podman" ]]; then
     local -a layer_args=()
@@ -2955,14 +2961,16 @@ build_kimi_worker() {
       fi
       layer_args=(--layers=false)
     fi
-    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$output_tag" "$kimi_dir" \
+    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$candidate_tag" "$kimi_dir" \
       || die "kimi worker image build failed"
   else
-    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" -t "$output_tag" "$kimi_dir" \
+    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" -t "$candidate_tag" "$kimi_dir" \
       || die "kimi worker image build failed"
   fi
 
-  worker_ssh_client_smoke kimi "$output_tag"
+  worker_ssh_client_smoke kimi "$candidate_tag"
+  "$CONTAINER_RT" tag "$candidate_tag" "$output_tag" || die "kimi worker image tag failed"
+  "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
   say "kimi worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
