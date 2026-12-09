@@ -327,6 +327,24 @@ else
   ok "root never hashed the record's outside path"
 fi
 
+# A record key carrying control bytes is reported, not echoed as a forged row.
+jq -n '{version:1,release:"2.2.4",artifacts:{
+    "evil\nOK: forged":{kind:"tool",file:"shell-tool.wasm",sha256:"deadbeef",
+      artifact_version:"1.0.0",registry_kind:"tools",registry_name:"shell",
+      rebuilt:true}}}' >"$record"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a record with a control-byte key verified" "$verify_output"
+else
+  ok "a record with a control-byte key is drift"
+fi
+assert_contains "$verify_output" "is not a plain artifact key" \
+  "the control-byte key is rejected"
+if grep -qx 'OK: forged' <<<"$verify_output"; then
+  bad "a record key forged a verification row" "$verify_output"
+else
+  ok "a record key cannot forge a verification row"
+fi
+
 # A symlinked artifact inside the directory is equally rejected: containment is
 # checked on the opened descriptor, not on the pathname a tenant can retarget.
 ln -s "$outside" "$state/tools/evil-link.wasm"
@@ -417,6 +435,22 @@ else
 fi
 rm -f "$state/tools/shell-tool.capabilities.json"
 mv "$ROOT/shell-caps.stash" "$state/tools/shell-tool.capabilities.json"
+
+# The writer measures through contained descriptors too: a symlinked artifact
+# is left out of the rewritten record instead of hashing its target.
+ln -s "$outside" "$state/tools/link-plant.wasm"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+if jq -e '.artifacts["link-plant"]' "$record" >/dev/null 2>&1; then
+  bad "the writer recorded a symlinked artifact" "$(jq -c '.artifacts["link-plant"]' "$record")"
+else
+  ok "the writer leaves a symlinked artifact out of the record"
+fi
+if grep -q "$outside_sha" "$record"; then
+  bad "the writer hashed the symlink target" "$(cat "$record")"
+else
+  ok "the writer never hashed the symlink target"
+fi
+rm -f "$state/tools/link-plant.wasm"
 
 # A pre-record install reads its sidecars through the same containment rule.
 rm -f "$record"

@@ -271,20 +271,21 @@ extension_artifact_was_built() {  # <key> <built-key>...
 }
 
 # Measured identity of one installed artifact: the bytes actually on disk and
-# the version its capabilities file declares. Nothing here comes from the
-# checkout, so the values stay true however the checkout moves. Empty when the
-# artifact file is absent.
-extension_artifact_measure() {  # <kind> <file> <registry_version> <source> <cap_file>
-  local kind="$1" file="$2" registry_version="$3" source="$4" cap_file="$5"
-  [[ -f "$file" ]] || return 0
-  local name sha bytes artifact_version
-  name="$(basename -- "$file")"
-  sha="$(extension_artifact_sha256 "$file")"
-  bytes="$(stat -c '%s' -- "$file" 2>/dev/null || printf '0')"
-  artifact_version="$(extension_artifact_version "$cap_file")"
+# the version its capabilities file declares. `read_path` is the descriptor
+# path of an artifact already checked to resolve inside the artifact directory
+# (the writer never hashes a tenant path directly, WI#1100). Nothing here comes
+# from the checkout, so the values stay true however the checkout moves. Empty
+# when the artifact file is absent.
+extension_artifact_measure() {  # <kind> <read_path> <file> <registry_version> <source> <cap_read_path>
+  local kind="$1" read_path="$2" file="$3" registry_version="$4" source="$5" cap_read_path="$6"
+  [[ -f "$read_path" ]] || return 0
+  local sha bytes artifact_version
+  sha="$(extension_artifact_sha256 "$read_path")"
+  bytes="$(stat -Lc '%s' -- "$read_path" 2>/dev/null || printf '0')"
+  artifact_version="$(extension_artifact_version "$cap_read_path")"
   jq -n \
     --arg kind "$kind" \
-    --arg file "$name" \
+    --arg file "$file" \
     --arg sha256 "$sha" \
     --argjson bytes "${bytes:-0}" \
     --arg artifact_version "$artifact_version" \
@@ -348,22 +349,38 @@ extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
       base="$(basename -- "$file" .wasm)"
       key="$base"
       file="$(basename -- "$file")"
-      # Only a plain artifact file is measured: a tenant-planted symlink named
-      # `<name>.wasm` must not make root hash a path outside the state
-      # directory (WI#1100). The verify path re-checks containment on the
-      # opened descriptor; this keeps the writer from hashing the link target.
-      [[ ! -L "$state_dir/$dir/$file" ]] \
-        || { say "WARNING: skipping symlinked installed artifact $dir/$file (WI#1100)" >&2; continue; }
       # tools install as <name>-tool.wasm, channels as <name>.wasm; the
       # registry pins either the exact stem or the -tool-stripped tool name.
       local registry_name source
       registry_name="$(extension_artifact_registry_name "$repo" "$dir" "$base")"
       source="$(extension_artifact_source "$repo" "$dir" "$registry_name")"
       registry_version="$(extension_registry_version "$repo" "$dir" "$registry_name")"
-      local cap_file="$state_dir/$dir/${base}.capabilities.json"
-      [[ ! -L "$cap_file" ]] || cap_file=""
-      measured="$(extension_artifact_measure "$kind" "$state_dir/$dir/$file" \
-        "$registry_version" "$source" "$cap_file")"
+      # Measure only through descriptors checked to resolve inside the
+      # artifact directory: a tenant-planted symlink named `<name>.wasm` (or a
+      # sidecar) must not make root hash a path outside the state directory
+      # (WI#1100). A file that is not a contained regular file is left out of
+      # the record, so verify reports it as unrecorded.
+      local artifact_fd="" caps_fd="" caps_read="" open_rc=0
+      if extension_artifact_open_contained "$state_dir" "$dir" "$file" artifact_fd; then
+        open_rc=0
+      else
+        open_rc=$?
+      fi
+      if [[ "$open_rc" -ne 0 ]]; then
+        say "WARNING: skipping installed artifact $dir/$file that is not a contained regular file (WI#1100)" >&2
+        continue
+      fi
+      if extension_artifact_open_contained "$state_dir" "$dir" "${base}.capabilities.json" caps_fd; then
+        caps_read="/proc/self/fd/$caps_fd"
+      elif [[ "$?" -eq 2 ]]; then
+        extension_artifact_release_fd "$artifact_fd"
+        say "WARNING: skipping installed artifact $dir/$file whose capabilities sidecar is outside the artifact directory (WI#1100)" >&2
+        continue
+      fi
+      measured="$(extension_artifact_measure "$kind" "/proc/self/fd/$artifact_fd" "$file" \
+        "$registry_version" "$source" "$caps_read")"
+      extension_artifact_release_fd "$artifact_fd"
+      extension_artifact_release_fd "$caps_fd"
       [[ -n "$measured" ]] || continue
       if ! extension_artifact_was_built "$dir/$key" "$@"; then
         skipped_count=$((skipped_count + 1))
@@ -473,6 +490,14 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     expected_rebuilt="$(extension_artifact_record_field "$row_rebuilt")"
     checked=$((checked + 1))
     artifact_dir="$(extension_artifact_dir "$state_dir" "$expected_registry_kind")"
+    if [[ ! "$key" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+      # The key is display text in every row below; a value carrying control
+      # bytes could forge log lines. Installed artifact names are plain tokens.
+      say "DRIFT: install record entry key '$(printf '%q' "$key")' is not a plain artifact key"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
     if [[ -z "$file" ]]; then
       say "DRIFT: ${key:-<empty key>}: install record entry names no artifact file"
       say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"

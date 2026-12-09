@@ -244,6 +244,13 @@ probe_one() {  # <tenant> <state_dir> <repo>
       expected_rebuilt="$(record_field "$row_rebuilt")"
       checked=$((checked + 1))
       artifact_dir="$(artifact_dir_for "$state_dir" "$expected_kind")"
+      if [[ ! "$key" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+        # The key is display text in every issue below; a value carrying
+        # control bytes could forge report lines.
+        inst_issues+=("install record entry key '$(printf '%q' "$key")' is not a plain artifact key (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
       if [[ -z "$file" ]]; then
         inst_issues+=("${key:-<empty key>}: install record entry names no artifact file (action: $ACTION <tenant>)")
         drift=$((drift + 1))
@@ -252,7 +259,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
       if ! artifact_file_is_safe "$file"; then
         # Report instead of resolving: root must never stat or hash a path the
         # tenant-authored record points at outside the artifact directory.
-        inst_issues+=("${key:-<empty key>}: recorded file '$file' is not a bare <name>.wasm artifact (action: $ACTION <tenant>)")
+        inst_issues+=("$key: recorded file '$(printf '%q' "$file")' is not a bare <name>.wasm artifact (action: $ACTION <tenant>)")
         drift=$((drift + 1))
         continue
       fi
