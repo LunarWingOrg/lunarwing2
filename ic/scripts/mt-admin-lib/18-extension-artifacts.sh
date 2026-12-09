@@ -87,6 +87,42 @@ extension_registry_version() {  # <repo> <tools|channels> <registry_name>
   printf '%s' "${version:-unknown}"
 }
 
+# Registry name for one installed artifact stem. Tenant tooling installs every
+# tool as `<name>-tool`, but some registry entries are pinned under the
+# suffixed name itself (`cavepony-tool.json`). Try the exact stem first and
+# strip `-tool` only on a miss, mirroring the daemon's
+# `registry_entry_for_installed_stem` (src/extensions/manager.rs) so the record
+# writer and the runtime audit agree on which baseline applies. A stem with no
+# manifest under either name keeps the historical stripped name.
+extension_artifact_registry_name() {  # <repo> <tools|channels> <stem>
+  local repo="$1" kind="$2" stem="$3"
+  if [[ -f "$repo/registry/$kind/$stem.json" ]]; then
+    printf '%s' "$stem"
+    return 0
+  fi
+  if [[ "$kind" == tools && "$stem" == *-tool && "$stem" != "-tool" ]]; then
+    printf '%s' "${stem%-tool}"
+    return 0
+  fi
+  printf '%s' "$stem"
+}
+
+# Source directory recorded for one installed artifact: the registry entry's
+# own `.source.dir` when it exists, else the conventional branch directory.
+extension_artifact_source() {  # <repo> <tools|channels> <registry_name>
+  local manifest="$1/registry/$2/$3.json" declared=""
+  if [[ -f "$manifest" ]]; then
+    declared="$(jq -r '.source.dir // empty' "$manifest" 2>/dev/null || true)"
+  fi
+  if [[ -n "$declared" ]]; then
+    printf '%s' "$declared"
+  elif [[ "$2" == channels ]]; then
+    printf 'channels-src/%s' "$3"
+  else
+    printf 'tools-src/%s' "$3"
+  fi
+}
+
 extension_artifact_sha256() {  # <file>
   sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
 }
@@ -112,8 +148,7 @@ extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
     for caps in "$state_dir/$kind"/*.capabilities.json; do
       [[ -f "$caps" ]] || continue
       name="$(basename -- "$caps" .capabilities.json)"
-      registry_name="$name"
-      [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
+      registry_name="$(extension_artifact_registry_name "$repo" "$kind" "$name")"
       installed="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
       baseline="$(extension_registry_version "$repo" "$kind" "$registry_name")"
       if [[ "$baseline" != "unknown" ]] && extension_version_is_older "$installed" "$baseline"; then
@@ -229,19 +264,18 @@ extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
 
   local artifacts='{}' dir file base key entry registry_version measured prior
   for dir in tools channels; do
-    local kind="tool" source_root="tools-src" suffix="-tool"
-    [[ "$dir" == channels ]] && { kind="channel"; source_root="channels-src"; suffix=""; }
+    local kind="tool"
+    [[ "$dir" == channels ]] && kind="channel"
     for file in "$state_dir/$dir"/*.wasm; do
       [[ -f "$file" ]] || continue
       base="$(basename -- "$file" .wasm)"
       key="$base"
       file="$(basename -- "$file")"
-      # tools install as <name>-tool.wasm, channels as <name>.wasm
-      local registry_name="$base" source="$source_root/$base"
-      if [[ "$dir" == tools && "$base" == *"$suffix" ]]; then
-        registry_name="${base%"$suffix"}"
-        source="$source_root/$registry_name"
-      fi
+      # tools install as <name>-tool.wasm, channels as <name>.wasm; the
+      # registry pins either the exact stem or the -tool-stripped tool name.
+      local registry_name source
+      registry_name="$(extension_artifact_registry_name "$repo" "$dir" "$base")"
+      source="$(extension_artifact_source "$repo" "$dir" "$registry_name")"
       registry_version="$(extension_registry_version "$repo" "$dir" "$registry_name")"
       measured="$(extension_artifact_measure "$kind" "$state_dir/$dir/$file" \
         "$registry_version" "$source" \
