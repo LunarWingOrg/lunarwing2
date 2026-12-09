@@ -18,6 +18,8 @@
 #   - an installed-only `.wasm` no source loop visits,
 #   - prior provenance preserved only for matching sha256/kind/version,
 #   - the managed `built` path stamping the checkout's release and commit,
+#   - build evidence keyed by the registry crate name, not a naming convention,
+#     with verify, rebuild-skipped and real health-check outcomes,
 #   - a `-tool`-suffixed registry entry (cavepony-tool) whose installed build
 #     lags the registry baseline,
 #   - a negative control proving the fixture fails if the standalone path
@@ -64,6 +66,7 @@ chown() { :; }
 mkdir -p "$fixture_repo/registry/tools" "$fixture_repo/registry/channels" "$fixture_home" \
   "$fixture_repo/channels-src/xmpp/target/wasm32-wasip2/release" \
   "$fixture_repo/tools-src/shell/target/wasm32-wasip2/release" \
+  "$fixture_repo/tools-src/custom/target/wasm32-wasip2/release" \
   "$fixture_repo/tools-src/cavepony" \
   "$fixture_state/tools" "$fixture_state/channels"
 
@@ -75,6 +78,9 @@ TOML
 
 cat >"$fixture_repo/registry/tools/shell.json" <<'JSON'
 {"name":"shell","version":"2.2.4","source":{"dir":"tools-src/shell","crate_name":"shell-tool"}}
+JSON
+cat >"$fixture_repo/registry/tools/custom.json" <<'JSON'
+{"name":"custom","version":"1.2.3","source":{"dir":"tools-src/custom","crate_name":"custom-extension"}}
 JSON
 # Pinned under its suffixed name: stripping "-tool" unconditionally would read
 # registry/tools/cavepony.json, miss, and silence the baseline comparison.
@@ -89,6 +95,8 @@ JSON
 # behind; the standalone installer has no proof they were built this run.
 printf 'shell component\n' >"$fixture_repo/tools-src/shell/target/wasm32-wasip2/release/shell_tool.wasm"
 printf '{"version":"2.2.4","wit_version":"0.3.0"}\n' >"$fixture_repo/tools-src/shell/shell-tool.capabilities.json"
+printf 'custom extension component\n' >"$fixture_repo/tools-src/custom/target/wasm32-wasip2/release/custom_extension.wasm"
+printf '{"version":"1.2.3","wit_version":"0.3.0"}\n' >"$fixture_repo/tools-src/custom/custom-tool.capabilities.json"
 printf 'xmpp channel component\n' >"$fixture_repo/channels-src/xmpp/target/wasm32-wasip2/release/xmpp_channel.wasm"
 printf '{"version":"0.1.28","wit_version":"0.3.0"}\n' >"$fixture_repo/channels-src/xmpp/xmpp.capabilities.json"
 
@@ -119,7 +127,7 @@ fixture_path="$ROOT/bin:$PATH"
 
 record="$(extension_artifacts_file "$fixture_state")"
 artifact_json() { jq -c --arg k "$2" '.artifacts[$k] // empty' "$(extension_artifacts_file "$1")"; }
-artifact_field() { jq -r --arg k "$2" --arg f "$3" '.artifacts[$k][$f] // "missing"' "$(extension_artifacts_file "$1")"; }
+artifact_field() { jq -r --arg k "$2" --arg f "$3" 'if .artifacts[$k][$f] == null then "missing" else .artifacts[$k][$f] end' "$(extension_artifacts_file "$1")"; }
 
 # Whether an install that had no build evidence left the entry unverified.
 check_copied_bytes_are_unverified() {  # <fixture_state> <key>
@@ -265,6 +273,64 @@ else
 fi
 assert_contains "$verify_output" "OK: cavepony-tool (0.4.18)" \
   "the current suffixed tool verifies against its baseline"
+
+# ── Managed evidence comes from the registry, not a directory-name guess ────
+# The build script compiles `custom-extension`, not the conventional
+# `<directory>_tool`. Both the evidence lookup and the source artifact must
+# therefore use the matching registry record's crate name.
+PATH="$fixture_path" install_wasm_tenant demo built >/dev/null
+assert_eq "$(jq -r '.skipped' "$record")" "0" \
+  "a complete managed build records zero skipped artifacts"
+custom_installed="$fixture_state/tools/custom-tool.wasm"
+custom_caps="$fixture_state/tools/custom-tool.capabilities.json"
+if [[ ! -f "$custom_installed" ]]; then
+  bad "the managed installer copies a registry-declared crate name" \
+    "custom-tool.wasm is missing; expected custom_extension.wasm as the source"
+else
+  ok "the managed installer copies a registry-declared crate name"
+  assert_eq "$(artifact_field "$fixture_state" custom-tool rebuilt)" "true" \
+    "a nonstandard registry crate name receives build evidence"
+  assert_eq "$(artifact_field "$fixture_state" custom-tool release)" "2.2.4" \
+    "the nonstandard registry crate carries the checkout release"
+  assert_eq "$(artifact_field "$fixture_state" custom-tool source_commit)" "$fixture_commit" \
+    "the nonstandard registry crate carries the checkout commit"
+
+  if verify_output="$(extension_artifacts_verify "$fixture_state" "$fixture_repo" 2>&1)"; then
+    ok "the nonstandard registry crate passes verification after its managed build"
+  else
+    bad "the nonstandard registry crate failed verification after its managed build" "$verify_output"
+  fi
+
+  printf '%s\n' '{"version":1,"tenants":{"fixture":{"user":"fixture"}}}' >"$ROOT/ports.json"
+  health_status=0
+  health_output="$(
+    SELF_HEAL_TENANTS_FILE="$ROOT/ports.json" \
+    HEALTH_EXTENSION_ARTIFACTS_STATE_ROOT="$fixture_state" \
+    HEALTH_EXTENSION_ARTIFACTS_REPO_ROOT="$fixture_repo" \
+    HEALTH_EXTENSION_ARTIFACTS_TENANTS_FILE="$ROOT/ports.json" \
+      bash "$SCRIPTS_DIR/../../ic-infrastructure-health-check/health-extension-artifacts.sh"
+  )" || health_status="$?"
+  assert_eq "$health_status" "0" "the real health component accepts the current managed build"
+  assert_eq "$(jq -r '.metrics.instances[0].status' <<<"$health_output")" "healthy" \
+    "the real health component reports the current managed build healthy"
+
+  mv "$custom_installed" "$ROOT/custom-tool.installed.wasm"
+  mv "$custom_caps" "$ROOT/custom-tool.installed.capabilities.json"
+  printf 'custom retained bytes\n' >"$custom_installed"
+  printf '{"version":"0.4.0"}\n' >"$custom_caps"
+  rm "$fixture_repo/tools-src/custom/target/wasm32-wasip2/release/custom_extension.wasm"
+  PATH="$fixture_path" install_wasm_tenant demo built >/dev/null
+  assert_eq "$(artifact_field "$fixture_state" custom-tool rebuilt)" "false" \
+    "an artifact skipped by the next managed build loses fresh-build provenance"
+  verify_status=0
+  verify_output="$(extension_artifacts_verify "$fixture_state" "$fixture_repo" 2>&1)" \
+    || verify_status="$?"
+  assert_eq "$verify_status" "1" "a rebuild that skipped an artifact fails verification"
+  assert_contains "$verify_output" "LAGGING: custom-tool: artifact was not rebuilt by the last install" \
+    "the verification reports the skipped artifact's missing build evidence"
+  mv "$ROOT/custom-tool.installed.wasm" "$custom_installed"
+  mv "$ROOT/custom-tool.installed.capabilities.json" "$custom_caps"
+fi
 
 # ── Negative control: the fixture rejects build evidence for cached bytes ───
 # Simulate the regression this item exists to catch: the standalone path
