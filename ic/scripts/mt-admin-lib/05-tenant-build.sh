@@ -3011,6 +3011,9 @@ install_wasm_artifact() {  # <tenant> <source> <destination> [wasm-tools]
 # with a no-follow chown before owner-only publishing, never its descendants.
 prepare_wasm_install_dir() {  # <tenant> <directory>
   local name="$1" dir="$2"
+  # mkdir -p follows an existing symlink to a directory. Check the complete
+  # chain first so a tenant cannot move root's ownership handover elsewhere.
+  darkirc_path_components_safe "$dir" || return 1
   tenant_mkdir_p "$name" "$dir" || return 1
   [[ -d "$dir" && ! -L "$dir" ]] || return 1
   if [[ "$(stat -c '%u' -- "$dir" 2>/dev/null)" != "$(id -u "$name")" ]]; then
