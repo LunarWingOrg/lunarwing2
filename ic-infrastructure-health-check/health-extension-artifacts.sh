@@ -14,6 +14,13 @@
 # artifact recorded as `rebuilt: false` (kept by an install that skipped its
 # build) is reported as unproven rather than current.
 #
+# The record is tenant-writable, so it is not trusted as the definition of what
+# is installed (WI#1100). A `file` value that is not a bare `<name>.wasm` is
+# reported instead of resolved (a tenant must not be able to point root's
+# hashing at an arbitrary host path), a recorded artifact whose capabilities
+# file is missing is drift, and every installed `.wasm` with no record entry is
+# reported as unrecorded.
+#
 # Read-only and init-agnostic: no service is started, stopped or probed. The
 # remedy is `lunarwing-mt-admin.sh refresh-extensions <tenant>`, which rebuilds
 # the extensions from the tenant checkout and reinstalls them even when their
@@ -81,6 +88,15 @@ version_is_older() {  # <installed> <baseline>
 }
 
 artifact_sha256() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
+
+# Whether a record's `file` field names one artifact inside its own artifact
+# directory. The record is tenant-writable and this check runs as root, so a
+# `file` with a path component (e.g. `../../id_ed25519`) must be rejected
+# before it is resolved: otherwise root hashes an arbitrary host path named by
+# the tenant (WI#1100).
+artifact_file_is_safe() {  # <file>
+  [[ -n "$1" && "$1" != */* && "$1" == *.wasm ]]
+}
 
 checkout_release() {  # <repo>
   sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" 2>/dev/null | head -n1
@@ -152,13 +168,26 @@ probe_one() {  # <tenant> <state_dir> <repo>
     local key file expected_sha expected_release expected_commit
     local expected_registry expected_artifact expected_name expected_kind expected_rebuilt
     local dir installed actual_sha actual_version current_registry
+    local -A accounted_paths=()
     while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
       expected_registry expected_artifact expected_name expected_kind expected_rebuilt; do
-      [[ -n "${file:-}" ]] || continue
       checked=$((checked + 1))
+      if [[ -z "${file:-}" ]]; then
+        inst_issues+=("$key: install record entry names no artifact file (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
+      if ! artifact_file_is_safe "$file"; then
+        # Report instead of resolving: root must never hash or stat a path the
+        # tenant-authored record points at outside the artifact directory.
+        inst_issues+=("$key: recorded file '$file' is not a bare artifact name (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
       dir="$state_dir/tools"
       [[ "$expected_kind" != "channels" ]] || dir="$state_dir/channels"
       installed="$dir/$file"
+      accounted_paths["$installed"]=1
       if [[ ! -f "$installed" ]]; then
         inst_issues+=("$key: recorded artifact $file is missing from $dir (action: $ACTION <tenant>)")
         drift=$((drift + 1))
@@ -175,6 +204,14 @@ probe_one() {  # <tenant> <state_dir> <repo>
         # exists to prove it belongs to this checkout.
         inst_issues+=("$key: artifact was not rebuilt by the last install; its build provenance is unknown (action: $ACTION <tenant>)")
         lagging=$((lagging + 1))
+        continue
+      fi
+      if [[ ! -f "${installed%.wasm}.capabilities.json" && "$expected_artifact" != "unknown" ]]; then
+        # The record names a version that only the capabilities file declares,
+        # but the file is gone. A missing capabilities file loads the runtime's
+        # defaults, so the installed artifact cannot be reported current.
+        inst_issues+=("$key: capabilities file $(basename -- "${installed%.wasm}.capabilities.json") is missing (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
         continue
       fi
       actual_version="$(jq -r '.version // empty' "${installed%.wasm}.capabilities.json" 2>/dev/null || true)"
@@ -223,6 +260,20 @@ probe_one() {  # <tenant> <state_dir> <repo>
       inst_issues+=("$tenant: install record lists $artifact_count artifacts but only $checked have a recorded file (action: $ACTION <tenant>)")
       drift=$((drift + 1))
     fi
+    # The record is tenant-writable, so an artifact it does not mention must
+    # not become invisible to this check (WI#1100). Enumerate what is actually
+    # installed and report every artifact with no record entry.
+    local wasm unrecorded_name
+    for kind in tools channels; do
+      for wasm in "$state_dir/$kind"/*.wasm; do
+        [[ -f "$wasm" ]] || continue
+        [[ -z "${accounted_paths["$wasm"]+set}" ]] || continue
+        unrecorded_name="$(basename -- "$wasm" .wasm)"
+        inst_issues+=("$unrecorded_name: installed artifact has no entry in the install record (action: $ACTION <tenant>)")
+        checked=$((checked + 1))
+        drift=$((drift + 1))
+      done
+    done
   elif [[ "$present" == true ]]; then
     # No record (a pre-WI#1085 install). The capabilities version is still
     # comparable with the registry baseline shipped by the checkout, which
