@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # WI#1085/#1099: installed extension artifact provenance, refresh and drift
+# shellcheck disable=SC2034 # fixture contract: read by extension_artifacts_write
 # detection. Exercises the mt-admin-lib/18-extension-artifacts.sh helpers on a
 # fixture tenant state, with the `shell` tool as the motivating artifact: a
 # shell component built by the 2.2.2 release (e484a026) inside a checkout that
