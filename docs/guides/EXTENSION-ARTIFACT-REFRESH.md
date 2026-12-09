@@ -76,7 +76,11 @@ All of these are safe to repeat. `install-wasm` prints a warning when an
 extension's source artifact was not rebuilt, naming the artifact, its recorded
 release and the refresh command; it no longer leaves the previous install in
 place silently, and it does not re-record that artifact as built by the new
-release.
+release. Refresh safety is regression-covered over the real
+`refresh-extensions` → `install-wasm` chain
+(`ic/scripts/tests/test-mt-admin-extension-refresh-preserves-state.sh`), which
+asserts that tenant configuration and channel credentials outside the extension
+artifacts are byte-identical after a refresh and after a repeated refresh.
 
 ### Periodic refresh between daemon releases
 
@@ -123,7 +127,7 @@ line per artifact is printed:
 | `DRIFT: <key>: capabilities version X != recorded Y` | Capabilities replaced without a reinstall | `refresh-extensions` |
 | `DRIFT: <key>: recorded artifact <file> is missing on disk` | Record describes an artifact that is gone | `refresh-extensions` |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
-| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {…}}`; nothing in it can be proven | `install-wasm` to rewrite it |
+| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {…}}`; nothing in it can be proven. The installed artifacts are still scanned against the checkout baseline, so their lag lines appear after this one | `install-wasm` to rewrite it |
 
 The same comparison runs on the health tick as the `extension_artifacts`
 component (`health-extension-artifacts.sh`), so a lagging artifact is surfaced
@@ -141,8 +145,11 @@ is older than the checkout's registry baseline — and it keeps that comparison
 when a record *is* present: the record's version field was copied from the same
 capabilities file, so comparing the two would be circular. A **corrupt** record
 (one that does not parse as `{artifacts: {…}}`) degrades instead: nothing in it
-can be proven, so it must not read as an empty install. Every issue string
-carries the `refresh-extensions` command.
+can be proven, so it must not read as an empty install. The installed artifacts
+are still on disk, so the corrupt case also runs the same capabilities-vs-
+baseline scan a missing record gets; the output names every lagging artifact
+after the corrupt-record line. Every issue string carries the
+`refresh-extensions` command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
 or probe a service unit, so they behave identically on systemd-user and OpenRC
