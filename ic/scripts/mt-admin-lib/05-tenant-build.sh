@@ -2982,6 +2982,21 @@ tool_binary_name() {
 
 EXTENSION_ARTIFACTS_TENANT=""
 
+install_wasm_prepare_directories() {  # <tenant> <channels-dir> <tools-dir>
+  local name="$1" dir
+  local -a drop=(sudo -u "$name")
+  [[ "$(id -un)" != "$name" ]] || drop=()
+  for dir in "$2" "$3"; do
+    # Root may lstat a path through a 0700 tenant home. mkdir then runs as the
+    # tenant, who can create only within directories that already belong to it.
+    darkirc_path_components_safe "$dir" || return 1
+  done
+  "${drop[@]}" mkdir -p -- "$2" "$3" || return 1
+  for dir in "$2" "$3"; do
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  done
+}
+
 # Transform into root-private staging, then publish as the tenant. A host tool
 # is optional; without it the raw component is installed as before.
 install_wasm_artifact() {  # <tenant> <source> <destination> [wasm-tools]
@@ -3023,7 +3038,7 @@ install_wasm_tenant() {
 
   darkirc_path_components_safe "$state_dir" \
     || die "unsafe WASM state directory for $name: $state_dir"
-  tenant_mkdir_p "$name" "$channels_dir" && tenant_mkdir_p "$name" "$tools_dir" \
+  install_wasm_prepare_directories "$name" "$channels_dir" "$tools_dir" \
     || die "could not safely create WASM install directories for $name"
 
   # Only an operator-controlled transformer may run with the installer's
