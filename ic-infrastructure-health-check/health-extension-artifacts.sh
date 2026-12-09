@@ -285,7 +285,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
     # installed and report every artifact with no record entry. A corrupt
     # record is already one issue; its rows cannot be attributed, so it is not
     # also swept for omissions.
-    local wasm unrecorded_name
+    local wasm unrecorded_name kind
     if [[ "$record_corrupt" != true ]]; then
       for kind in tools channels; do
         for wasm in "$state_dir/$kind"/*.wasm; do
