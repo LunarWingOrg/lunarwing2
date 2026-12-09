@@ -279,6 +279,15 @@ registry entry unconditionally. Aligning a sidecar to an unchanged pin is
 exempt from the script's "bump the registry version" rule; a real source
 change still requires a bump.
 
+Three lanes — darkirc, weechat and gotify — are git symlinks (mode 120000)
+into root-level sibling trees. A project-scoped `git diff` cannot see changes
+inside those targets, and `git show` cannot read a sidecar beneath a symlink,
+so those lanes used to get no bump gate and no alignment exemption at all. The
+gate now resolves each symlinked lane at both the comparison base and `HEAD`,
+maps target changes back onto the logical `channels-src/<lane>` /
+`tools-src/<lane>` path, and reads base-side copies through the link target.
+Those lanes are held to the same rule as in-tree sources.
+
 The registry's `wit_version` is the companion half of that pin.
 `ExtensionManifest` models it, the gate asserts it against the source
 capabilities sidecar for every entry (so a release cannot claim a contract
