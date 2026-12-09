@@ -38,12 +38,19 @@ _(to be filled in from the live run)_
 
 ## Host
 
-Arch Linux cloud VM `colgatev` (systemd — tenant units are `systemctl --user`
-units on the tenant's own manager, rootless podman), 18 threads.
+Gentoo cloud VM `colgatev` (**OpenRC**), rootless podman, 18 threads.
 Pre-existing tenants: `antelope` (10010 block), `dash` (10000 block),
 `fleetfoot` (10020 block, WI#1104). `soarin` took **10030-10039**.
 
-WeeChat 4.10.0 is installed on the host at `/usr/bin/weechat`.
+WeeChat 4.10.0 is installed on the host at `/usr/bin/weechat`; the relay API
+reports version 0.6.0.
+
+> The !3125 report says this host is "Arch Linux … (systemd — tenant units are
+> `systemctl --user`)". That is wrong: PID 1 is OpenRC and every fleetfoot
+> start line is OpenRC (`OpenRC services started for fleetfoot`,
+> `Starting lunarwing-weechat-fleetfoot ... [ ok ]`). The tenant lifecycle
+> itself is init-agnostic through mt-admin, so nothing else in that report is
+> affected — the host description is the only stale part (finding F0).
 
 ## Provisioning record (add-tenant)
 
@@ -53,8 +60,25 @@ sudo bash ic/scripts/lunarwing-mt-admin.sh add-tenant soarin \
   --llm-api-key dummy-key
 ```
 
-_(run log `/tmp/add-tenant-soarin.log`; fill in exit + port facts after the
-run completes)_
+(`ADD_EXIT=0`; run log `/tmp/add-tenant-soarin.log`.) The tenant clone was
+taken from this branch at `c406a4da7`.
+
+- Port block **10030-10039**: gateway 10030, http 10031, bridge 10032,
+  postgres 10033, proxy 10034 (disabled), weechat 10035, orchestrator 10036,
+  weechat_adapter 10039.
+- No external workers selected — `workers: none` in the add-tenant summary.
+- The TensorZero upstream was probed before provisioning
+  (`POST /openai/v1/chat/completions` with model
+  `tensorzero::function_name::lunarwing` returned a completion), so the URL
+  is known-good from this host.
+- WeeChat relay auto-bootstrap: **configured** — relay.conf generated and
+  validated for tenant port 10035 (loopback) at add time.
+- SSH harness provisioned (ed25519 keypair, uploaded to the secrets store at
+  start).
+- Sandbox image: flagged "not rebuilt: tenant is behind the operator checkout"
+  — the managed `lunarwing-sandbox:latest` is reused; irrelevant to this
+  verification.
+- Study Notes MCP not selected (not needed for this verification).
 
 ## Build record (build-tenant)
 
