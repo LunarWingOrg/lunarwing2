@@ -1238,14 +1238,14 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
   # are different diagnoses and need different operator responses.
   failure_detail=""
   if [[ -n "$managed_pid" ]] && _exe_is_deleted "$managed_pid"; then
-    failure_detail=" is running a replaced executable; it predates this build (deleted inode); repair: $0 restart-tenant $name"
+    failure_detail="; the bridge is running a replaced executable; it predates this build (deleted inode); repair: $0 restart-tenant $name"
   elif [[ -n "$managed_pid" && -n "$expected_exe" ]] \
       && ! _exe_matches_path "$managed_pid" "$expected_exe"; then
-    failure_detail=" is not running the on-disk executable ${expected_exe}; repair: $0 restart-tenant $name"
+    failure_detail="; the bridge is not running the on-disk executable ${expected_exe}; repair: $0 restart-tenant $name"
   elif [[ -n "$listener_pid" && -n "$managed_pid" && "$listener_pid" != "$managed_pid" ]]; then
-    failure_detail=" is listening under pid ${listener_pid}, not the init-managed pid ${managed_pid}"
+    failure_detail="; the registry port is held by pid ${listener_pid}, not the init-managed pid ${managed_pid}"
   elif [[ -z "$reported" ]]; then
-    failure_detail=" did not answer its authenticated status endpoint (running build identity unavailable)"
+    failure_detail="; the bridge did not answer its authenticated status endpoint (running build identity unavailable)"
   fi
   say "ERROR: xmpp-bridge-${name} failed post-start verification: listener pid=${listener_pids:-unknown} executable=${listener_exes:-unknown}; managed pid=${managed_pid:-unknown} executable=${managed_exe:-unknown}; expected commit=${expected}, reported commit=${reported:-unavailable}${failure_detail}" >&2
   return 1
@@ -1277,9 +1277,25 @@ _tenant_xmpp_bridge_is_stale() {  # <tenant> <expected_exe>
   [[ "$rc" -eq 1 ]]
 }
 
+# WI#1091: replace a bridge child that outlived a rebuild of its own path
+# BEFORE the daemon starts. `start` is a no-op for an already-running unit, so
+# without this an upgrade starts the daemon against the stale bridge and only
+# the post-start restart replaces it (the WI#970 replay window). Only a
+# positively measured inode mismatch on the sole init-managed listener
+# qualifies; anything unproven is left to fail-closed post-start verification.
+_repair_stale_tenant_xmpp_bridge_before_start() {  # <tenant>
+  local name="$1" expected_exe
+  expected_exe="$(realpath -e -- "$(tenant_repo "$name")/bridges/xmpp-bridge/target/${PROFILE}/xmpp-bridge" 2>/dev/null)" || return 0
+  _tenant_xmpp_bridge_is_stale "$name" "$expected_exe" || return 0
+  say "xmpp-bridge-${name} is running a stale executable; restarting it before the daemon starts ..." >&2
+  _restart_tenant_xmpp_bridge "$name" \
+    || say "WARNING: could not restart xmpp-bridge-${name}; post-start verification decides" >&2
+}
+
 _start_tenant_init_services() {
   local name="$1" expected_exe
   ensure_init_system || return 1
+  _repair_stale_tenant_xmpp_bridge_before_start "$name"
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
     start_tenant_systemd "$name" || return 1
   else
