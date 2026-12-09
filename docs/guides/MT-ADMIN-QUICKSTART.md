@@ -215,8 +215,9 @@ child, its executable must be the on-disk build at
 inode, not path), and an identity-reporting build must return the expected
 `build_commit` from its authenticated `/v1/status`. A bridge child that
 outlived a rebuild of its own path holds the old, now-deleted inode; MT admin
-restarts the bridge unit **before** the daemon starts so the daemon never polls
-a stale bridge, then verifies the replacement. If verification still fails the
+attempts to restart the bridge unit **before** starting the stack when it
+can confirm the stale executable. This is best-effort: inconclusive checks
+or failed restarts still go through post-start verification. If verification still fails the
 daemon is stopped rather than left polling an unverified bridge, and the error
 names the defect: a replaced executable (repair:
 `restart-tenant <name>`), a foreign listener holding the port, or an
