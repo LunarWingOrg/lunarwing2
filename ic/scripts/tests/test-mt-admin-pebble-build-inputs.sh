@@ -18,8 +18,6 @@ actual_digest="$(sha256sum "$LUNARWING_ROOT/pebble4lunarwing/upstream/Cargo.lock
 [[ "$default_digest" == "$actual_digest" ]] || fail 'reviewed default does not match committed lock'
 
 built_tag=""
-tag_calls=()
-rmi_calls=()
 expected_root="$LUNARWING_ROOT"
 expected_archive=false
 expected_lane=pebble4lunarwing
@@ -67,8 +65,8 @@ capture_container_cmd() {
       [[ -z "$build_log" ]] || printf '%s\n' "$build_context" >>"$build_log"
       [[ "$build_should_fail" != true ]] || return 1
       ;;
-    tag) tag_calls+=("$2 $3") ;;
-    rmi) rmi_calls+=("$2") ;;
+    tag) printf 'tag %s %s\n' "$2" "$3" >>"$smoke_trace" ;;
+    rmi) printf 'rmi %s\n' "$2" >>"$smoke_trace" ;;
     *) fail "unexpected container command: $1" ;;
   esac
 }
@@ -77,20 +75,14 @@ podman() { capture_container_cmd "$@"; }
 
 # WI#1089: every build must smoke-check the task container's ssh client.
 # WI#334: fat builds additionally check the toolchain anchors before promotion.
-smoke_calls=0
-smoke_ref=""
-smoke_rt=""
 smoke_should_fail=false
 ssh_smoke_should_fail=false
 smoke_trace="$(mktemp)"
 trap 'rm -f "$smoke_trace"' EXIT
 mt_admin_smoke_stub() {
   local mode="${1:-}"
-  smoke_calls=$((smoke_calls + 1))
-  smoke_modes+=("$mode")
-  printf '%s\n' "$mode" >>"$smoke_trace"
-  smoke_ref="${2:-}"
-  smoke_rt="${CONTAINER_RT:-}"
+  printf '%s %s\n' "$mode" "${2:-}" >>"$smoke_trace"
+  [[ "${CONTAINER_RT:-}" == "$build_runtime" ]] || fail 'smoke used a different container runtime'
   [[ "$mode" == ssh || "$mode" == image ]] || fail 'wrong smoke invocation'
   if [[ "$mode" == ssh && "$ssh_smoke_should_fail" == true ]]; then
     return 1
@@ -102,81 +94,52 @@ mt_admin_smoke_stub() {
 }
 export LUNARWING_PEBBLE_TOOLCHAIN_SMOKE=mt_admin_smoke_stub
 
+output_tag=lunarwing-worker-pebble:latest
+candidate_tag="${output_tag}-candidate-$$"
 for CONTAINER_RT in docker podman; do
+  build_runtime="$CONTAINER_RT"
   for profile in false true; do
     for no_cache in false true; do
-      smoke_before=$smoke_calls
-      smoke_modes=()
-      tag_before=${#tag_calls[@]}
-      rmi_before=${#rmi_calls[@]}
+      : >"$smoke_trace"
       build_pebble_worker "$no_cache" "$profile"
       [[ "$effective_digest" == "$actual_digest" ]] || fail "$CONTAINER_RT missing effective digest"
       [[ "$effective_toolchains" == "$profile" ]] || fail "$CONTAINER_RT wrong toolchain profile"
-      [[ "${smoke_modes[*]}" == ssh || "${smoke_modes[*]}" == 'ssh image' ]] \
-        || fail "$CONTAINER_RT wrong smoke sequence: ${smoke_modes[*]}"
+      [[ "$built_tag" == "$candidate_tag" ]] || fail "$CONTAINER_RT built '$built_tag' instead of the candidate"
+      expected_trace=("ssh $candidate_tag")
       if [[ "$profile" == true ]]; then
-        [[ $smoke_calls -eq $((smoke_before + 2)) ]] \
-          || fail "$CONTAINER_RT fat build skipped ssh or toolchain smoke"
-        [[ "${smoke_modes[*]}" == 'ssh image' ]] \
-          || fail "$CONTAINER_RT fat toolchain gate did not follow ssh: ${smoke_modes[*]}"
-        [[ "$built_tag" == lunarwing-worker-pebble:latest-candidate ]] \
-          || fail "$CONTAINER_RT fat build did not target the candidate tag"
-        [[ "$smoke_ref" == lunarwing-worker-pebble:latest-candidate ]] \
-          || fail "$CONTAINER_RT smoke probed '$smoke_ref', not the candidate"
-        [[ "$smoke_rt" == "$CONTAINER_RT" ]] \
-          || fail "$CONTAINER_RT smoke ran with CONTAINER_RT='$smoke_rt'"
-        [[ ${#tag_calls[@]} -eq $((tag_before + 1)) ]] \
-          || fail "$CONTAINER_RT fat build did not re-tag :latest after the smoke"
-        [[ "${tag_calls[-1]}" == "lunarwing-worker-pebble:latest-candidate lunarwing-worker-pebble:latest" ]] \
-          || fail "$CONTAINER_RT unexpected tag: ${tag_calls[-1]}"
-        [[ ${#rmi_calls[@]} -eq $((rmi_before + 1)) && "${rmi_calls[-1]}" == "lunarwing-worker-pebble:latest-candidate" ]] \
-          || fail "$CONTAINER_RT fat build did not drop the candidate tag"
-      else
-        [[ $smoke_calls -eq $((smoke_before + 1)) ]] \
-          || fail "$CONTAINER_RT slim build skipped ssh or ran the toolchain smoke"
-        [[ "$built_tag" == lunarwing-worker-pebble:latest ]] \
-          || fail "$CONTAINER_RT slim build did not target :latest directly"
-        [[ ${#tag_calls[@]} -eq $tag_before && ${#rmi_calls[@]} -eq $rmi_before ]] \
-          || fail "$CONTAINER_RT slim build unexpectedly re-tagged"
+        expected_trace+=("image $candidate_tag")
       fi
+      expected_trace+=("tag $candidate_tag $output_tag" "rmi $candidate_tag")
+      [[ "$(<"$smoke_trace")" == "$(printf '%s\n' "${expected_trace[@]}")" ]] \
+        || fail "$CONTAINER_RT wrong smoke and promotion sequence: $(<"$smoke_trace")"
     done
   done
 done
 
-# A failed smoke must fail the build and must NOT re-tag :latest.
+# Read the trace after the subshell exits so a premature promotion is visible.
 smoke_should_fail=true
-tag_before=${#tag_calls[@]}
+: >"$smoke_trace"
 if ( build_pebble_worker false true ); then
   fail 'fat build survived a failing toolchain smoke check'
 fi
-[[ ${#tag_calls[@]} -eq $tag_before ]] \
-  || fail 'failing smoke still re-tagged :latest'
+[[ "$(<"$smoke_trace")" == "$(printf '%s\n' "ssh $candidate_tag" "image $candidate_tag")" ]] \
+  || fail "fat build did not stop at the failed toolchain probe: $(<"$smoke_trace")"
 smoke_should_fail=false
 
-# WI#1089: a slim-image ssh failure is fatal; a fat-image ssh failure must stop
-# before the toolchain probe and before the candidate is promoted.
 ssh_smoke_should_fail=true
-if ( build_pebble_worker false false ); then
-  fail 'slim build survived a failing ssh smoke check'
-fi
-tag_before=${#tag_calls[@]}
-rmi_before=${#rmi_calls[@]}
-: >"$smoke_trace"
-if ( build_pebble_worker false true ); then
-  fail 'fat build survived a failing ssh smoke check'
-fi
-[[ "$(<"$smoke_trace")" == ssh ]] \
-  || fail "ssh failure did not stop the fat toolchain probe: $(<"$smoke_trace")"
-[[ ${#tag_calls[@]} -eq $tag_before ]] \
-  || fail 'failed ssh smoke still re-tagged :latest'
-[[ ${#rmi_calls[@]} -eq $rmi_before ]] \
-  || fail 'failed ssh smoke removed the fat candidate tag'
+for profile in false true; do
+  : >"$smoke_trace"
+  if ( build_pebble_worker false "$profile" ); then
+    fail "build (with toolchains: $profile) survived a failing ssh smoke check"
+  fi
+  [[ "$(<"$smoke_trace")" == "ssh $candidate_tag" ]] \
+    || fail "build (with toolchains: $profile) did not stop at the failed ssh probe: $(<"$smoke_trace")"
+done
 ssh_smoke_should_fail=false
-smoke_calls=0
 
 # WI#539: tenant revisions select the image, but only operator-archived bytes build.
 fixture_dir="$(mktemp -d)"
-trap 'rm -rf "$fixture_dir"' EXIT
+trap 'rm -f "$smoke_trace"; rm -rf "$fixture_dir"' EXIT
 harness_isolate_mt_state "$fixture_dir"
 git_fixture() { git -C "$1" -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "${@:2}"; }
 reviewed_root="$LUNARWING_ROOT"
