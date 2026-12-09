@@ -456,7 +456,7 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       [[ -z "${accounted_paths["$wasm"]+set}" ]] || continue
       unrecorded_name="$(basename -- "$wasm" .wasm)"
       say "UNRECORDED: $unrecorded_name: installed artifact has no entry in the install record"
-      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite the record"
+      say "  action: remove it if it is no longer built, or re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to record it"
       checked=$((checked + 1))
       drift=$((drift + 1))
     done

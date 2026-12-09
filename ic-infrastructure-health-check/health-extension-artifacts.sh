@@ -156,20 +156,24 @@ probe_one() {  # <tenant> <state_dir> <repo>
     # A record that does not parse as {.artifacts: object} is corrupt, not an
     # empty install. Without this check the row loop below sees nothing and the
     # tenant reports healthy with checked=0, hiding every unverifiable artifact.
-    local artifact_count=""
+    local record_corrupt=false artifact_count=""
     if ! artifact_count="$(jq -er '
       if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
       else error("invalid install record") end
     ' "$record" 2>/dev/null)"; then
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
+      record_corrupt=true
       artifact_count=0
     fi
     local key file expected_sha expected_release expected_commit
     local expected_registry expected_artifact expected_name expected_kind expected_rebuilt
     local dir installed actual_sha actual_version current_registry
+    # Fields are separated by US (0x1f), not tab: `read` collapses runs of
+    # whitespace IFS characters, which would shift every column after an empty
+    # `file` and make a fileless entry look like it names the next column.
     local -A accounted_paths=()
-    while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
+    while IFS=$'\x1f' read -r key file expected_sha expected_release expected_commit \
       expected_registry expected_artifact expected_name expected_kind expected_rebuilt; do
       checked=$((checked + 1))
       if [[ -z "${file:-}" ]]; then
@@ -254,7 +258,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
        (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
        (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
        (.value.registry_kind // "unknown"),
-       (if .value.rebuilt == false then "false" else "true" end)] | @tsv
+       (if .value.rebuilt == false then "false" else "true" end)] | join("\u001f")
     ' "$record" 2>/dev/null)
     if ((checked < artifact_count)); then
       inst_issues+=("$tenant: install record lists $artifact_count artifacts but only $checked have a recorded file (action: $ACTION <tenant>)")
@@ -262,18 +266,22 @@ probe_one() {  # <tenant> <state_dir> <repo>
     fi
     # The record is tenant-writable, so an artifact it does not mention must
     # not become invisible to this check (WI#1100). Enumerate what is actually
-    # installed and report every artifact with no record entry.
+    # installed and report every artifact with no record entry. A corrupt
+    # record is already one issue; its rows cannot be attributed, so it is not
+    # also swept for omissions.
     local wasm unrecorded_name
-    for kind in tools channels; do
-      for wasm in "$state_dir/$kind"/*.wasm; do
-        [[ -f "$wasm" ]] || continue
-        [[ -z "${accounted_paths["$wasm"]+set}" ]] || continue
-        unrecorded_name="$(basename -- "$wasm" .wasm)"
-        inst_issues+=("$unrecorded_name: installed artifact has no entry in the install record (action: $ACTION <tenant>)")
-        checked=$((checked + 1))
-        drift=$((drift + 1))
+    if [[ "$record_corrupt" != true ]]; then
+      for kind in tools channels; do
+        for wasm in "$state_dir/$kind"/*.wasm; do
+          [[ -f "$wasm" ]] || continue
+          [[ -z "${accounted_paths["$wasm"]+set}" ]] || continue
+          unrecorded_name="$(basename -- "$wasm" .wasm)"
+          inst_issues+=("$unrecorded_name: installed artifact has no entry in the install record (action: remove it if it is no longer built, else $ACTION <tenant>)")
+          checked=$((checked + 1))
+          drift=$((drift + 1))
+        done
       done
-    done
+    fi
   elif [[ "$present" == true ]]; then
     # No record (a pre-WI#1085 install). The capabilities version is still
     # comparable with the registry baseline shipped by the checkout, which
