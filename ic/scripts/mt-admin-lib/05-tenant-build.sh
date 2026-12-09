@@ -3141,7 +3141,7 @@ install_wasm_tenant() {
   # `verify-extensions` can prove the installed artifact is current even when
   # the extension source did not change between daemon releases. Only .wasm,
   # capabilities and this record are rewritten; tenant config is untouched.
-  if ! extension_artifacts_write "$state_dir" "$repo" \
+  if ! extension_artifacts_write "$state_dir" "$repo" "$name" \
     "${built_keys[@]}"; then
     say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
   fi
