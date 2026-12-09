@@ -30,7 +30,6 @@ assert_contains() { [[ "$1" == *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<e
 say() { printf '%s\n' "$*"; }
 die() { printf 'die: %s\n' "$*" >&2; exit 1; }
 EXTENSION_ARTIFACTS_TENANT="$(id -un)"
-tenant="$EXTENSION_ARTIFACTS_TENANT"
 if [[ "$EUID" == 0 ]]; then
   EXTENSION_ARTIFACTS_TENANT=nobody
   chmod 755 "$ROOT"

@@ -80,9 +80,6 @@ fi
 
 env_file="$fixture/env/lunarwing.env"
 if [[ "$EUID" == 0 ]]; then
-  # Fresh install-wasm copies the shipped caps as root. The tenant-UID writer
-  # must see tenant ownership on both the destination and its parent before
-  # replacing the generic ports; start-tenant must not be needed to fix them.
   fixture_repo="$fixture/repo"
   tenant_repo() { printf '%s\n' "$fixture_repo"; }
   tenant_exists_in_registry() { :; }
@@ -91,24 +88,11 @@ if [[ "$EUID" == 0 ]]; then
   printf 'fixture wasm\n' >"$fixture_repo/channels-src/weechat/target/wasm32-wasip2/release/weechat_relay_channel.wasm"
   printf '{"config":{"relay_url":"http://127.0.0.1:9001","ws_adapter_url":"http://127.0.0.1:6681"}}\n' \
     >"$fixture_repo/channels-src/weechat/weechat.capabilities.json"
-  rm -rf -- "$fixture/state/channels" "$fixture/state/tools"
-  mkdir -p "$fixture/state/channels"
-  cp "$fixture_repo/channels-src/weechat/weechat.capabilities.json" "$wc_caps"
-  [[ "$(stat -c %U "$fixture/state/channels")" == root ]]
-  [[ "$(stat -c %U "$wc_caps")" == root ]]
-  patch_weechat_caps "$name" >/dev/null 2>&1
-  [[ "$(jq -r '.config.relay_url' "$wc_caps")" == http://127.0.0.1:9001 ]]
-  # Real tenants have a matching group, but some CI images provide nobody
-  # only with a different primary group (e.g. nogroup). Translate just the
-  # install fixture's tenant:tenant chown; still perform a real chown so the
-  # tenant-UID writer and ownership assertions exercise the actual boundary.
-  if ! getent group "$name" >/dev/null; then
-    chown() {
-      [[ "$1" == -R && "$2" == "$name:$name" ]] || return 1
-      shift 2
-      command chown -R "$name:$(id -g "$name")" "$@"
-    }
-  fi
+
+  # New installs use the existing tenant-owned state created by add-tenant.
+  chown "nobody:$(id -g "$name")" "$fixture" "$fixture/state" "$fixture/env"
+  chmod 700 "$fixture/state"
+  rm -rf "$fixture/state/channels" "$fixture/state/tools"
   install_wasm_tenant "$name"
   [[ "$(stat -c %U "$fixture/state/channels")" == "$name" ]]
   [[ "$(stat -c %U "$wc_caps")" == "$name" ]]
@@ -117,9 +101,24 @@ if [[ "$EUID" == 0 ]]; then
   [[ "$(jq -r '.config.ws_adapter_url' "$wc_caps")" == http://127.0.0.1:18006 ]]
   install_wasm_tenant "$name"
   [[ "$(jq -r '.config.relay_url' "$wc_caps")" == http://127.0.0.1:18005 ]]
-  # The rotation/worker tests cover root -> unprivileged tenant. Keep this
-  # fixture focused on owner-side secret generation under a real login UID.
-  printf 'PASS: fresh root-created WASM caps patched, tenant capability rewrites, symlink rejection, and producer-failure containment\n'
+
+  # Keep the first-install legacy shape explicit: an operator must repair it;
+  # install-wasm must never repair ownership through a mutable tenant path.
+  legacy_root="$fixture/legacy"
+  mkdir -p "$legacy_root/state/channels"
+  cp "$fixture_repo/channels-src/weechat/weechat.capabilities.json" \
+    "$legacy_root/state/channels/weechat.capabilities.json"
+  chown root:root "$legacy_root/state/channels" "$legacy_root/state/channels/weechat.capabilities.json"
+  chmod 711 "$legacy_root" "$legacy_root/state"
+  chown -R "nobody:$(id -g "$name")" "$fixture/state" "$fixture/env"
+  if (set +e; tenant_state_dir() { printf '%s' "$legacy_root/state"; }
+       install_wasm_tenant "$name" >/dev/null 2>&1); then
+    echo 'FAIL: install accepted legacy foreign-owned capabilities' >&2
+    exit 1
+  fi
+  [[ "$(stat -c %U "$legacy_root/state/channels/weechat.capabilities.json")" == root ]] \
+    || { echo 'FAIL: install changed legacy capabilities ownership' >&2; exit 1; }
+  printf 'PASS: tenant WASM installs refuse legacy root-owned paths, patch owned caps, and reject symlinks\n'
   exit 0
 fi
 printf 'KIMI_MODEL=coder\nKIMI_API_KEY=fixture-key\nWORKER_AUTH_TOKEN=fixture-token\n' >"$env_file"

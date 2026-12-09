@@ -33,13 +33,13 @@ source "$SCRIPTS_DIR/lunarwing-mt-admin.sh"
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-install-wasm.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT
+chmod 755 "$ROOT"
 install_tenant="$(id -un)"
 safety_root="$ROOT/safety"
 mkdir -p "$safety_root"
 chmod 755 "$safety_root"
 if [[ "$EUID" == 0 ]]; then
   install_tenant=nobody
-  chown nobody "$safety_root"
   sudo() {
     [[ "$1" == -u && "$2" == nobody ]] || return 1
     shift 2
@@ -47,6 +47,8 @@ if [[ "$EUID" == 0 ]]; then
   }
   darkirc_validate_root_owned_directory() { return 0; }
 fi
+fixture_jq() { sudo -u "$install_tenant" jq "$@"; }
+fixture_file() { sudo -u "$install_tenant" "$@"; }
 fixture_repo="$ROOT/ic"
 fixture_state="$ROOT/fixture_state"
 fixture_home="$ROOT/fixture_home"
@@ -78,7 +80,6 @@ mkdir -p "$fixture_repo/registry/tools" "$fixture_repo/registry/channels" "$fixt
   "$fixture_repo/tools-src/shell/target/wasm32-wasip2/release" \
   "$fixture_repo/tools-src/cavepony" \
   "$fixture_state/tools" "$fixture_state/channels"
-
 cat >"$fixture_repo/Cargo.toml" <<'TOML'
 [package]
 name = "lunarwing"
@@ -110,13 +111,16 @@ printf 'legacy installed bytes\n' >"$fixture_state/tools/legacy-tool.wasm"
 printf '{"version":"0.1.0"}\n' >"$fixture_state/tools/legacy-tool.capabilities.json"
 printf 'cavepony stale build\n' >"$fixture_state/tools/cavepony-tool.wasm"
 printf '{"version":"0.4.0"}\n' >"$fixture_state/tools/cavepony-tool.capabilities.json"
+if [[ "$EUID" == 0 ]]; then
+  chown -R nobody "$fixture_state" "$fixture_repo"
+fi
 legacy_sha_before="$(sha256sum "$fixture_state/tools/legacy-tool.wasm" | awk '{print $1}')"
 cavepony_sha_before="$(sha256sum "$fixture_state/tools/cavepony-tool.wasm" | awk '{print $1}')"
 
-git -C "$fixture_repo" init -q
-git -C "$fixture_repo" -c user.name=fixture -c user.email=fixture@example.invalid add -A
-git -C "$fixture_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
-fixture_commit="$(git -C "$fixture_repo" rev-parse HEAD)"
+fixture_file git -C "$fixture_repo" init -q
+fixture_file git -C "$fixture_repo" -c user.name=fixture -c user.email=fixture@example.invalid add -A
+fixture_file git -C "$fixture_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
+fixture_commit="$(git -C "$fixture_repo" -c safe.directory="$fixture_repo" rev-parse HEAD)"
 
 # A wasm-tools that always fails pins the install to the byte-for-byte copy
 # fallback (component-new failure -> cp, strip failure -> ignored) even on a
@@ -195,12 +199,13 @@ assert_contains "$verify_output" "LAGGING: shell-tool: artifact was not rebuilt 
   "verification names the cached shell artifact as unproven"
 
 # ── Prior provenance survives only when sha256, kind and version all match ──
-jq --arg sha "$shell_dest_sha" \
+fixture_jq --arg sha "$shell_dest_sha" \
   '.artifacts["shell-tool"] += {sha256:$sha, kind:"tool", artifact_version:"2.2.4",
     rebuilt:true, release:"2.2.2",
     source_commit:"e484a026b51125506aa85770f156debd865b2cdc"}' \
   "$record" >"$record.tmp"
-mv "$record.tmp" "$record"
+chown "$install_tenant" "$record.tmp"
+fixture_file mv "$record.tmp" "$record"
 PATH="$fixture_path" install_wasm_tenant demo
 assert_eq "$(artifact_field "$fixture_state" shell-tool release)" "2.2.2" \
   "matching prior provenance is preserved across an unchanged-byte install"
@@ -211,7 +216,7 @@ assert_eq "$(artifact_field "$fixture_state" shell-tool source_commit)" \
   "the preserved prior entry keeps its build commit"
 
 # Same declared version, different bytes: the old entry may not be reused.
-printf 'shell component v2\n' >"$fixture_repo/tools-src/shell/target/wasm32-wasip2/release/shell_tool.wasm"
+printf 'shell component v2\n' | fixture_file tee "$fixture_repo/tools-src/shell/target/wasm32-wasip2/release/shell_tool.wasm" >/dev/null
 PATH="$fixture_path" install_wasm_tenant demo
 shell_v2_sha="$(sha256sum "$fixture_state/tools/shell-tool.wasm" | awk '{print $1}')"
 assert_eq "$(jq -r '.artifacts["shell-tool"].artifact_version' "$record")" "2.2.4" \
@@ -227,9 +232,9 @@ assert_eq "$(sha256sum "$fixture_repo/tools-src/shell/target/wasm32-wasip2/relea
 # ── Managed install: `built` evidence stamps only source-built artifacts ────
 # Give cavepony a built source artifact; its committed capabilities still
 # declare 0.4.0, which lags the 0.4.18 registry baseline.
-mkdir -p "$fixture_repo/tools-src/cavepony/target/wasm32-wasip2/release"
-printf 'cavepony built component\n' >"$fixture_repo/tools-src/cavepony/target/wasm32-wasip2/release/cavepony_tool.wasm"
-printf '{"version":"0.4.0","wit_version":"0.3.0"}\n' >"$fixture_repo/tools-src/cavepony/cavepony-tool.capabilities.json"
+fixture_file mkdir -p "$fixture_repo/tools-src/cavepony/target/wasm32-wasip2/release"
+printf 'cavepony built component\n' | fixture_file tee "$fixture_repo/tools-src/cavepony/target/wasm32-wasip2/release/cavepony_tool.wasm" >/dev/null
+printf '{"version":"0.4.0","wit_version":"0.3.0"}\n' | fixture_file tee "$fixture_repo/tools-src/cavepony/cavepony-tool.capabilities.json" >/dev/null
 
 PATH="$fixture_path" install_wasm_tenant demo built
 assert_eq "$(artifact_field "$fixture_state" shell-tool rebuilt)" "true" \
@@ -267,8 +272,8 @@ assert_contains "$verify_output" "LAGGING: legacy-tool: artifact was not rebuilt
 # The fixture can reach a clean verify: bring cavepony current and drop the
 # unbuilt installed-only artifact. This proves the assertions above are not
 # satisfied by breaking verification outright.
-printf '{"version":"0.4.18","wit_version":"0.3.0"}\n' >"$fixture_repo/tools-src/cavepony/cavepony-tool.capabilities.json"
-rm -f "$fixture_state/tools/legacy-tool.wasm" "$fixture_state/tools/legacy-tool.capabilities.json"
+printf '{"version":"0.4.18","wit_version":"0.3.0"}\n' | fixture_file tee "$fixture_repo/tools-src/cavepony/cavepony-tool.capabilities.json" >/dev/null
+fixture_file rm -f "$fixture_state/tools/legacy-tool.wasm" "$fixture_state/tools/legacy-tool.capabilities.json"
 PATH="$fixture_path" install_wasm_tenant demo built
 if verify_output="$(extension_artifacts_verify "$fixture_state" "$fixture_repo" 2>&1)"; then
   ok "a current installed set verifies after the managed install"
@@ -282,7 +287,6 @@ assert_contains "$verify_output" "OK: cavepony-tool (0.4.18)" \
 # Simulate the regression this item exists to catch: the standalone path
 # supplies the checkout's build evidence for bytes it only copied. Exercise
 # the real managed entry point as the negative control, not a fake writer.
-mkdir -p "$ROOT/fixture_state-mutant/tools" "$ROOT/fixture_state-mutant/channels"
 if (
   fixture_state="$ROOT/fixture_state-mutant"
   PATH="$fixture_path" install_wasm_tenant demo built >/dev/null 2>&1 || exit 2
@@ -299,6 +303,9 @@ fi
 # ── WI#1099: installs never write through tenant-planted pathnames ─────────
 # The real tenant-side writer and privilege drop are used; safety_root has the
 # shape created by add-tenant rather than a root-owned test bypass.
+if [[ "$EUID" == 0 ]]; then
+  chown nobody "$safety_root"
+fi
 fixture_repo="$ROOT/safety-ic"
 fixture_state="$safety_root/state"
 fixture_home="$ROOT/safety-home"
@@ -307,6 +314,12 @@ mkdir -p "$fixture_repo/registry/tools" "$fixture_repo/registry/channels" \
   "$fixture_repo/tools-src/shell/target/wasm32-wasip2/release" \
   "$fixture_home/.cargo/bin"
 printf '[package]\nversion = "2.2.4"\n' >"$fixture_repo/Cargo.toml"
+cat >"$fixture_repo/registry/tools/shell.json" <<'JSON'
+{"version":"2.2.4","source":{"dir":"tools-src/shell","crate_name":"shell-tool"}}
+JSON
+cat >"$fixture_repo/registry/channels/xmpp.json" <<'JSON'
+{"version":"0.1.28","source":{"dir":"channels-src/xmpp","crate_name":"xmpp-channel"}}
+JSON
 printf 'safe xmpp\n' >"$fixture_repo/channels-src/xmpp/target/wasm32-wasip2/release/xmpp_channel.wasm"
 printf '{"version":"0.1.28"}\n' >"$fixture_repo/channels-src/xmpp/xmpp.capabilities.json"
 printf 'safe shell\n' >"$fixture_repo/tools-src/shell/target/wasm32-wasip2/release/shell_tool.wasm"
