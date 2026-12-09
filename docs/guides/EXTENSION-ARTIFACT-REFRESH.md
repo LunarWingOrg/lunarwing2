@@ -124,6 +124,7 @@ line per artifact is printed:
 | `DRIFT: <key>: capabilities file <name> is missing` | The capabilities sidecar was deleted; the runtime would load capability defaults, losing the declared configuration | `install-wasm`, then re-verify |
 | `DRIFT: <key>: recorded artifact <file> is missing on disk` | Record describes an artifact that is gone | `refresh-extensions` |
 | `DRIFT: <key>: recorded file '<file>' is not a bare artifact name` | The record names a path (`../…`, an absolute path, a subdirectory). It is reported and never resolved: the record is tenant-writable and the verifier runs as root | `install-wasm` to rewrite it |
+| `DRIFT: <key>: recorded artifact <file> resolves outside <dir>` | The recorded path (or a symlink planted at it) resolves outside the artifact directory; root does not hash it | `install-wasm` to rewrite it |
 | `DRIFT: <key>: install record entry names no artifact file` | A record entry has an empty `file`, so it cannot prove anything | `install-wasm` to rewrite it |
 | `UNRECORDED: <key>: installed artifact has no entry in the install record` | A `.wasm` is installed that the record does not mention (dropped in after install, or left over from a removed extension). The record is not the definition of what is installed | remove it if it is no longer built, or `install-wasm` to record it |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
@@ -132,9 +133,10 @@ line per artifact is printed:
 The record is tenant-writable (`install_wasm_tenant` chowns it to the tenant)
 while `verify-extensions` and the health tick run as root, so it is treated as
 a claim to corroborate, never as ground truth. Only a bare `<name>.wasm` `file`
-is resolved, inside its own `tools`/`channels` directory, and the installed
-directories are enumerated independently of the record so an omitted artifact
-cannot be hidden from the audit.
+is resolved, inside its own `tools`/`channels` directory, and its resolved path
+must stay there (a symlink to a host file is drift, not a hash), and the
+installed directories are enumerated independently of the record so an omitted
+artifact cannot be hidden from the audit.
 
 The same comparison runs on the health tick as the `extension_artifacts`
 component (`health-extension-artifacts.sh`), so a lagging artifact is surfaced
