@@ -74,7 +74,7 @@ assert_contains "$(cat "$ROOT/git-argv.log")" "safe.directory=$repo" \
 rm -rf "$repo/.git"
 
 # --- A fresh record captures artifact identity, not the daemon version ---
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 record="$(extension_artifacts_file "$state")"
 assert_eq "$(jq -r '.release' "$record")" "2.2.4" "record carries checkout release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].artifact_version' "$record")" "2.2.4" \
@@ -90,7 +90,7 @@ assert_eq "$(cat "$state/tools/unrelated-tenant-config")" "$before_config" \
 
 # --- Repeating the write is safe and keeps the same artifact bytes ---
 shell_sha="$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")"
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 assert_eq "$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")" "$shell_sha" \
   "repeated refresh keeps installed artifact bytes"
 assert_eq "$(jq -r '.artifacts | length' "$record")" "2" \
@@ -123,7 +123,7 @@ assert_contains "$verify_output" "refresh-extensions <tenant>" \
 
 # A refresh (install-wasm copies the unchanged bytes, then records them)
 # clears the lag without discarding tenant configuration.
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   ok "refresh after a no-source-change release transition verifies"
 else
@@ -144,7 +144,7 @@ jq '.artifacts["shell-tool"].release = "2.2.2" |
     .artifacts["shell-tool"].source_commit = "e484a026b51125506aa85770f156debd865b2cdc"' \
   "$record" >"$record.tmp"
 mv "$record.tmp" "$record"
-extension_artifacts_write "$state" "$repo" shell-tool
+extension_artifacts_write "$state" "$repo" channels/xmpp
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.2" \
   "a skipped artifact keeps its recorded build release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "true" \
@@ -163,7 +163,7 @@ assert_contains "$verify_output" "LAGGING: shell-tool: artifact built by release
 
 # --- A skipped artifact with no prior entry has no provenance to trust ---
 rm -f "$record"
-extension_artifacts_write "$state" "$repo" shell-tool
+extension_artifacts_write "$state" "$repo" channels/xmpp
 assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "false" \
   "an unrecorded skipped artifact is marked as not rebuilt"
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "unknown" \
@@ -182,7 +182,7 @@ assert_contains "$verify_output" "LAGGING: shell-tool: artifact was not rebuilt 
 # registry baseline the checkout actually ships.
 jq '.version = "0.1.0"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
 mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 assert_eq "$(jq -r '.artifacts["xmpp"].artifact_version' "$record")" "0.1.0" \
   "the record carries the installed build's own version"
 assert_eq "$(jq -r '.artifacts["xmpp"].registry_version' "$record")" "0.1.28" \
@@ -196,7 +196,7 @@ assert_contains "$verify_output" "LAGGING: xmpp: installed build 0.1.0 lags regi
   "the lag is reported against the registry baseline, not the record"
 jq '.version = "0.1.28"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
 mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 
 # --- A moved registry baseline flags the unchanged installed artifact ---
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
@@ -299,8 +299,9 @@ _lw_lock_open_fd() {  # <path> <fd-var>
 ensure_tenant_wasm_toolchain() { printf 'toolchain\n' >>"$ROOT/refresh.steps"; }
 _run_tenant_build() { printf 'build %s\n' "$2" >>"$ROOT/refresh.steps"; }
 install_wasm_tenant() {
+  [[ "${2:-}" == built ]] || return 1
   printf 'install\n' >>"$ROOT/refresh.steps"
-  extension_artifacts_write "$state" "$repo"
+  extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 }
 tenant_exists_in_registry() { return 0; }
 sanitize_name() { printf '%s' "$1"; }

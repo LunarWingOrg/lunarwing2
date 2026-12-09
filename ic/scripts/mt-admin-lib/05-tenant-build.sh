@@ -1225,7 +1225,7 @@ build_tenant() {
 
         if [[ "$wasm_build_ok" == "true" ]]; then
           say "installing WASM extensions for $name ..."
-          install_wasm_tenant "$name"
+          install_wasm_tenant "$name" built
           _record_build_stage "$name" wasm
         else
           say "WARNING: skipping WASM install for $name; existing installed artifacts were preserved" >&2
@@ -2946,7 +2946,7 @@ tool_binary_name() {
 }
 
 install_wasm_tenant() {
-  local name="$1"
+  local name="$1" build_result="${2:-}"
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
 
@@ -2978,11 +2978,16 @@ install_wasm_tenant() {
   fi
 
   local installed=0 skipped=0
-  # Keys whose source artifact was not rebuilt in this install. Their previous
-  # provenance is preserved by extension_artifacts_write (WI#1085), so a record
-  # written after a skipped build cannot claim the checkout's identity for
-  # bytes it did not produce.
-  local -a skipped_keys=()
+  local -a built_keys=()
+  local -A built_outputs=()
+  if [[ "$build_result" == built ]]; then
+    local output
+    while IFS= read -r output; do
+      built_outputs["$output"]=1
+    done < <(jq -r 'select(.source.dir and .source.crate_name) |
+      .source.dir + "/target/wasm32-wasip2/release/" + (.source.crate_name | gsub("-"; "_")) + ".wasm"' \
+      "$repo"/registry/{tools,channels}/*.json)
+  fi
 
   say "installing WASM channels to $channels_dir..."
   for dir in "$repo/channels-src"/*/; do
@@ -2997,7 +3002,6 @@ install_wasm_tenant() {
 
     if [[ ! -f "$src_wasm" ]]; then
       skipped=$((skipped + 1))
-      skipped_keys+=("$ch_name")
       # WI#1085: a source artifact that was not rebuilt must not silently
       # leave the previous install in place with no diagnostic. Its build-time
       # version is the artifact's identity, not the daemon's.
@@ -3032,6 +3036,9 @@ install_wasm_tenant() {
     fi
     say "  installed channel: $ch_name"
     installed=$((installed + 1))
+    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+      built_keys+=("channels/$ch_name")
+    fi
   done
 
   say "installing WASM tools to $tools_dir..."
@@ -3047,7 +3054,6 @@ install_wasm_tenant() {
 
     if [[ ! -f "$src_wasm" ]]; then
       skipped=$((skipped + 1))
-      skipped_keys+=("$install_name")
       if [[ -f "$dest_wasm" ]]; then
         say "WARNING: tool $install_name keeps the installed artifact (built by release $(extension_artifact_recorded_release "$state_dir" "$install_name")); no freshly built source artifact was found" >&2
         say "         refresh: $0 build-tenant $name --with-wasm --require-wasm, then $0 install-wasm $name" >&2
@@ -3072,6 +3078,9 @@ install_wasm_tenant() {
     fi
     say "  installed tool: $install_name"
     installed=$((installed + 1))
+    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+      built_keys+=("tools/$install_name")
+    fi
   done
 
   # WI#1085: record installed-artifact provenance (artifact version, release
@@ -3080,7 +3089,7 @@ install_wasm_tenant() {
   # the extension source did not change between daemon releases. Only .wasm,
   # capabilities and this record are rewritten; tenant config is untouched.
   if ! extension_artifacts_write "$state_dir" "$repo" \
-    ${skipped_keys[@]+"${skipped_keys[@]}"}; then
+    "${built_keys[@]}"; then
     say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
   fi
 

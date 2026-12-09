@@ -34,14 +34,9 @@
 #     }
 #   }
 #
-# `rebuilt` records whether the installed bytes were produced by the build that
-# wrote this entry. `install_wasm_tenant` names the artifacts whose source was
-# not rebuilt; their previous entry is preserved verbatim (or, with no previous
-# entry, written with `rebuilt: false` and no release/commit claim), so a record
-# written after a skipped build can never launder a stale artifact into
-# "current". Release and commit are only stamped for artifacts actually rebuilt
-# from that checkout — the record is a measurement of the install, not a copy
-# of the checkout's identity.
+# Build-and-install callers supply the installed keys from the successful
+# registry build. Standalone installs have no build evidence. They preserve
+# matching prior provenance or record the measured artifact as unverified.
 #
 # A refresh is safe to repeat: only `.wasm`, capabilities and this record are
 # rewritten. Tenant configuration, secrets and channel state live elsewhere
@@ -153,9 +148,8 @@ extension_artifact_dir() {  # <state_dir> <registry_kind>
   fi
 }
 
-# Whether <key> is one of the artifacts whose source was not rebuilt in this
-# install. The remaining arguments are the skipped keys.
-extension_artifact_is_skipped() {  # <key> <skipped-key>...
+# Whether the kind-qualified key has a successful build in this install.
+extension_artifact_was_built() {  # <key> <built-key>...
   local key="$1" candidate
   shift
   for candidate in "$@"; do
@@ -221,15 +215,9 @@ extension_artifact_prior_entry() {  # <record> <key>
     || true
 }
 
-# Record the provenance of every installed artifact. Called by
-# install_wasm_tenant after the copy step, before the tenant chown, so the
-# record ships tenant-owned with the artifacts it describes. Skipped keys (the
-# artifacts whose source was not rebuilt in this install) keep their previous
-# entry verbatim; with no previous entry they are recorded as `rebuilt: false`
-# with no release/commit claim, so this write can never re-stamp a stale
-# artifact with the checkout's identity. Returns nonzero only when jq or the
-# atomic rename fails; callers warn and continue.
-extension_artifacts_write() {  # <state_dir> <repo> [skipped-key ...]
+# Record installed artifacts. Only kind-qualified keys with a successful build
+# may claim this checkout's release and commit.
+extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
   local state_dir="$1" repo="$2"
   shift 2
   local release commit installed_at record tmp skipped_count=0
@@ -259,10 +247,13 @@ extension_artifacts_write() {  # <state_dir> <repo> [skipped-key ...]
         "$registry_version" "$source" \
         "$state_dir/$dir/${base}.capabilities.json")"
       [[ -n "$measured" ]] || continue
-      if extension_artifact_is_skipped "$key" "$@"; then
+      if ! extension_artifact_was_built "$dir/$key" "$@"; then
         skipped_count=$((skipped_count + 1))
         prior="$(extension_artifact_prior_entry "$record" "$key")"
-        if [[ -n "$prior" ]]; then
+        if [[ -n "$prior" ]] && jq -e --argjson measured "$measured" '
+            .sha256 == $measured.sha256 and .kind == $measured.kind
+            and .artifact_version == $measured.artifact_version
+          ' <<<"$prior" >/dev/null; then
           entry="$prior"
         else
           entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
@@ -474,7 +465,7 @@ refresh_extensions_tenant() {  # <name>
     _run_tenant_build "$name" \
       "$cargo_env cd '$repo' && CARGO_BUILD_JOBS=$BUILD_JOBS bash scripts/build-wasm-extensions.sh" \
       || die "WASM extension build failed for $name; installed artifacts were left unchanged"
-    install_wasm_tenant "$name"
+    install_wasm_tenant "$name" built
     eval "exec $build_lock_fd>&-"
   ) || return 1
 

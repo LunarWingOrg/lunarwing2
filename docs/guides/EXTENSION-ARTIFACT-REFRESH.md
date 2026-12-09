@@ -31,9 +31,9 @@ artifact to:
   in the tenant checkout's `ic/Cargo.toml` plus the checkout's
   `git rev-parse HEAD` at install time.
 
-Release and commit are a measurement of the install, not a copy of the
-checkout. An artifact whose source was not rebuilt keeps its previous entry
-verbatim, so its recorded release stays the one that actually built it; if it
+Release and commit are recorded for outputs from a successful managed build.
+Standalone installs preserve prior identity for matching bytes and version.
+If the installed artifact cannot be matched to an earlier entry,
 has no previous entry it is written as `rebuilt: false` with no release/commit
 claim. The record's top-level `skipped` count says how many artifacts this
 install carried over. Run `install-wasm` without a fresh build and a stale
