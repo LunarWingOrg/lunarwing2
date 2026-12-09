@@ -33,7 +33,8 @@ cat >"$repo/Cargo.toml" <<'TOML'
 name = "lunarwing"
 version = "2.2.4"
 TOML
-printf '%s\n' '{"name":"shell","version":"2.2.4"}' >"$repo/registry/tools/shell.json"
+printf '%s\n' '{"name":"shell","version":"2.2.4","source":{"dir":"tools-src/shell","capabilities":"shell-tool.capabilities.json"}}' \
+  >"$repo/registry/tools/shell.json"
 git -C "$repo" init -q
 git -C "$repo" add Cargo.toml
 git -C "$repo" -c user.name=fixture -c user.email=fixture@example.invalid \
@@ -131,13 +132,117 @@ assert_contains "$output" "corrupt or unreadable" "the corrupt-record diagnostic
 assert_contains "$output" "refresh-extensions" \
   "the corrupt-record diagnostic carries the actionable command"
 
-# A valid but empty artifacts object is a real empty install and stays healthy.
+# A valid but empty artifacts object is an empty install only when nothing is
+# installed. An installed WASM the record omits must be reported, not hidden by
+# the empty record (WI#1100).
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
   >"$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an empty record does not hide an installed artifact"
+assert_contains "$output" "shell-tool: installed artifact has no entry in the install record" \
+  "the unrecorded artifact is named"
+
+# With the artifacts actually absent it is a real empty install.
+mkdir -p "$FIXTURE/stashed"
+mv "$state/tools/shell-tool.wasm" "$state/tools/shell-tool.capabilities.json" "$FIXTURE/stashed/"
 output="$(run_check "$state" "$repo")"; rc=$?
 assert_eq "$rc" "0" "a valid empty record is healthy"
 assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
   "an empty record checked nothing"
+mv "$FIXTURE/stashed/shell-tool.wasm" "$FIXTURE/stashed/shell-tool.capabilities.json" "$state/tools/"
+
+# ── The record cannot point the privileged read outside the directory ───────
+outside="$FIXTURE/outside/rootonly"
+mkdir -p "$FIXTURE/outside"
+printf 'outside secret\n' >"$outside"
+outside_sha="$(sha256sum "$outside" | awk '{print $1}')"
+jq -n --arg sha "$outside_sha" '{version:1,release:"2.2.4",source_commit:"unknown",artifacts:{
+    "evil":{kind:"tool",file:"../outside/rootonly",sha256:$sha,bytes:15,
+      artifact_version:"9.9.9",registry_version:"9.9.9",source:"tools-src/evil",
+      release:"2.2.4",source_commit:"unknown",registry_name:"shell",
+      registry_kind:"tools",rebuilt:true}}}' \
+  >"$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record naming a path outside the artifact dir degrades"
+assert_contains "$output" "is not a bare <name>.wasm artifact" \
+  "the outside path is rejected before it is resolved"
+if [[ "$output" == *"$outside_sha"* || "$output" == *"OK"*"evil"* ]]; then
+  fail "root hashed the record's outside path"
+else
+  pass "root never hashed the record's outside path"
+fi
+
+# A symlinked artifact inside the directory is equally rejected: containment is
+# checked on the opened descriptor, not the retargetable pathname.
+ln -s "$outside" "$state/tools/evil-link.wasm"
+jq -n --arg sha "$outside_sha" '{version:1,release:"2.2.4",source_commit:"unknown",artifacts:{
+    "evil-link":{kind:"tool",file:"evil-link.wasm",sha256:$sha,bytes:15,
+      artifact_version:"9.9.9",registry_version:"9.9.9",source:"tools-src/evil",
+      release:"2.2.4",source_commit:"unknown",registry_name:"shell",
+      registry_kind:"tools",rebuilt:true}}}' \
+  >"$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a symlinked artifact escaping the state dir degrades"
+assert_contains "$output" "is not a contained regular file" \
+  "the symlink is rejected instead of followed"
+if [[ "$output" == *"$outside_sha"* ]]; then
+  fail "root hashed the symlink target"
+else
+  pass "root never hashed the symlink target"
+fi
+rm -f "$state/tools/evil-link.wasm"
+
+# ── An installed artifact the record omits degrades the check ───────────────
+write_record 2.2.4 "$commit"
+printf 'stray guest\n' >"$state/tools/stray-tool.wasm"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an unrecorded installed artifact degrades the check"
+assert_contains "$output" "stray-tool: installed artifact has no entry in the install record" \
+  "the unrecorded artifact is named"
+rm -f "$state/tools/stray-tool.wasm"
+
+# ── Missing or invalid capabilities cannot count as healthy ─────────────────
+write_record 2.2.4 "$commit"
+mv "$state/tools/shell-tool.capabilities.json" "$FIXTURE/shell-caps.stash"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a missing capabilities sidecar degrades the check"
+assert_contains "$output" "capabilities file shell-tool.capabilities.json is missing" \
+  "the missing sidecar is named"
+mv "$FIXTURE/shell-caps.stash" "$state/tools/shell-tool.capabilities.json"
+
+printf '{not json\n' >"$state/tools/shell-tool.capabilities.json"
+write_record 2.2.4 "$commit"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a malformed capabilities sidecar degrades the check"
+assert_contains "$output" "capabilities file shell-tool.capabilities.json is not valid JSON" \
+  "the malformed sidecar is named"
+
+# A valid sidecar with no declared version cannot dodge the baseline check.
+printf '%s\n' '{"wit_version":"0.3.0"}' >"$state/tools/shell-tool.capabilities.json"
+write_record 2.2.4 "$commit"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a capabilities file with no version degrades the check"
+assert_contains "$output" "capabilities declare no version; cannot compare with registry baseline 2.2.4" \
+  "the stripped version is compared with the registry baseline"
+
+# A capabilities symlink escaping the artifact directory is never read.
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+write_record 2.2.4 "$commit"
+mv "$state/tools/shell-tool.capabilities.json" "$FIXTURE/shell-caps.stash"
+ln -s "$outside" "$state/tools/shell-tool.capabilities.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a symlinked capabilities sidecar degrades the check"
+assert_contains "$output" "capabilities file shell-tool.capabilities.json is not a contained regular file" \
+  "the escaping sidecar is rejected"
+if [[ "$output" == *"$outside_sha"* ]]; then
+  fail "root hashed the capabilities symlink target"
+else
+  pass "root never hashed the capabilities symlink target"
+fi
+rm -f "$state/tools/shell-tool.capabilities.json"
+mv "$FIXTURE/shell-caps.stash" "$state/tools/shell-tool.capabilities.json"
+write_record 2.2.4 "$commit"
 
 # ── No record: capability version vs registry baseline ──────────────────────
 rm -f "$state/tools/extension-artifacts.json"

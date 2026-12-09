@@ -82,6 +82,68 @@ version_is_older() {  # <installed> <baseline>
 
 artifact_sha256() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
 
+# Whether a record's `file` field names one artifact inside its own artifact
+# directory. The record is tenant-writable and this probe runs as root, so a
+# value carrying a path component must be rejected before anything resolves it
+# (WI#1100).
+artifact_file_is_safe() {  # <file>
+  [[ -n "$1" && "$1" != */* && "$1" =~ ^[A-Za-z0-9._-]+\.wasm$ ]]
+}
+
+artifact_dir_for() {  # <state_dir> <kind>
+  if [[ "$2" == channels ]]; then
+    printf '%s/channels' "$1"
+  else
+    printf '%s/tools' "$1"
+  fi
+}
+
+# Capabilities sidecar the checkout's registry manifest declares for one
+# extension. Trusted checkout policy, unlike the tenant-writable record.
+registry_capabilities() {  # <repo> <kind> <registry_name>
+  local manifest="$1/registry/$2/$3.json"
+  [[ -f "$manifest" ]] || return 0
+  jq -r '.source.capabilities // empty' "$manifest" 2>/dev/null || true
+}
+
+# Open one tenant-owned file and bind the containment check and the read to the
+# same object (WI#1100 / AWJ-1): the directory must resolve directly under the
+# tenant state directory and the descriptor must resolve inside it. Callers
+# read through /proc/self/fd/<fd>, so a swap after the check cannot redirect
+# the read. `<>` keeps a planted FIFO from blocking the open; nothing is read
+# until the descriptor is known to be a contained regular file. Returns 0 and
+# sets <fdvar>; 1 when absent/unopenable; 2 when present but not contained.
+artifact_open_contained() {  # <state_dir> <kind> <name> <fdvar>
+  local state_dir="$1" kind="$2" name="$3" fdvar="$4"
+  local dir state_canon dir_canon new_fd resolved
+  dir="$(artifact_dir_for "$state_dir" "$kind")"
+  state_canon="$(realpath -e -- "$state_dir" 2>/dev/null)" || return 2
+  dir_canon="$(realpath -e -- "$dir" 2>/dev/null)" || return 1
+  [[ "$dir_canon" == "$state_canon/$kind" ]] || return 2
+  [[ ! -d "$dir/$name" ]] || return 2
+  # `<>` creates a missing file (O_CREAT); absence must stay absence.
+  [[ -e "$dir/$name" || -L "$dir/$name" ]] || return 1
+  exec {new_fd}<>"$dir/$name" 2>/dev/null || return 1
+  resolved="$(readlink -- "/proc/self/fd/$new_fd" 2>/dev/null || true)"
+  if [[ -z "$resolved" || "$resolved" != "$dir_canon/"* || ! -f "/proc/self/fd/$new_fd" ]]; then
+    eval "exec ${new_fd}<&-"
+    return 2
+  fi
+  eval "$fdvar=$new_fd"
+}
+
+artifact_release_fd() {  # <fd>
+  [[ -n "${1:-}" ]] || return 0
+  eval "exec ${1}<&-" 2>/dev/null || true
+}
+
+# Decode one base64 field from the record query (AWJ-3): fields are carried
+# one per line so no tenant-controlled byte can forge a column or row boundary.
+record_field() {  # <base64>
+  [[ -n "${1:-}" ]] || return 0
+  printf '%s' "$1" | base64 -d 2>/dev/null || true
+}
+
 checkout_release() {  # <repo>
   sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" 2>/dev/null | head -n1
 }
@@ -137,36 +199,113 @@ probe_one() {  # <tenant> <state_dir> <repo>
   local record="$state_dir/tools/extension-artifacts.json"
   if [[ "$present" == true && -f "$record" ]]; then
     record_present=true
-    # A record that does not parse as {.artifacts: object} is corrupt, not an
-    # empty install. Without this check the row loop below sees nothing and the
-    # tenant reports healthy with checked=0, hiding every unverifiable artifact.
+    # A record that does not parse as {.artifacts: {<key>: {…}}} is corrupt,
+    # not an empty install. Without this check the row loop below sees nothing
+    # and the tenant reports healthy with checked=0, hiding every unverifiable
+    # artifact.
     local artifact_count=""
     if ! artifact_count="$(jq -er '
-      if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
+      if type == "object" and (.artifacts | type) == "object"
+         and ([.artifacts[] | type] | all(. == "object")) then (.artifacts | length)
       else error("invalid install record") end
     ' "$record" 2>/dev/null)"; then
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0
     fi
+    local row_key row_file row_sha row_release row_commit row_registry
+    local row_artifact row_name row_kind row_rebuilt
     local key file expected_sha expected_release expected_commit
     local expected_registry expected_artifact expected_name expected_kind expected_rebuilt
-    local dir installed actual_sha actual_version current_registry
-    while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
-      expected_registry expected_artifact expected_name expected_kind expected_rebuilt; do
-      [[ -n "${file:-}" ]] || continue
+    local dir artifact_dir actual_sha actual_version current_registry baseline
+    local caps_name caps_required declared_caps caps_fd fd open_rc
+    local -A accounted_paths=()
+    # Rows are base64 fields, one per line (AWJ-3): the record is
+    # tenant-writable and no field byte may forge a column or row boundary.
+    while IFS= read -r row_key \
+      && IFS= read -r row_file \
+      && IFS= read -r row_sha \
+      && IFS= read -r row_release \
+      && IFS= read -r row_commit \
+      && IFS= read -r row_registry \
+      && IFS= read -r row_artifact \
+      && IFS= read -r row_name \
+      && IFS= read -r row_kind \
+      && IFS= read -r row_rebuilt; do
+      key="$(record_field "$row_key")"
+      file="$(record_field "$row_file")"
+      expected_sha="$(record_field "$row_sha")"
+      expected_release="$(record_field "$row_release")"
+      expected_commit="$(record_field "$row_commit")"
+      expected_registry="$(record_field "$row_registry")"
+      expected_artifact="$(record_field "$row_artifact")"
+      expected_name="$(record_field "$row_name")"
+      expected_kind="$(record_field "$row_kind")"
+      expected_rebuilt="$(record_field "$row_rebuilt")"
       checked=$((checked + 1))
-      dir="$state_dir/tools"
-      [[ "$expected_kind" != "channels" ]] || dir="$state_dir/channels"
-      installed="$dir/$file"
-      if [[ ! -f "$installed" ]]; then
-        inst_issues+=("$key: recorded artifact $file is missing from $dir (action: $ACTION <tenant>)")
+      artifact_dir="$(artifact_dir_for "$state_dir" "$expected_kind")"
+      if [[ -z "$file" ]]; then
+        inst_issues+=("${key:-<empty key>}: install record entry names no artifact file (action: $ACTION <tenant>)")
         drift=$((drift + 1))
         continue
       fi
-      actual_sha="$(artifact_sha256 "$installed")"
+      if ! artifact_file_is_safe "$file"; then
+        # Report instead of resolving: root must never stat or hash a path the
+        # tenant-authored record points at outside the artifact directory.
+        inst_issues+=("${key:-<empty key>}: recorded file '$file' is not a bare <name>.wasm artifact (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
+      accounted_paths["$artifact_dir/$file"]=1
+      fd=""
+      artifact_open_contained "$state_dir" "$expected_kind" "$file" fd
+      open_rc=$?
+      if [[ "$open_rc" -ne 0 ]]; then
+        if [[ "$open_rc" -eq 1 ]]; then
+          inst_issues+=("$key: recorded artifact $file is missing from $artifact_dir (action: $ACTION <tenant>)")
+        else
+          inst_issues+=("$key: recorded artifact $file is not a contained regular file inside $artifact_dir (action: $ACTION <tenant>)")
+        fi
+        drift=$((drift + 1))
+        continue
+      fi
+      actual_sha="$(artifact_sha256 "/proc/self/fd/$fd")"
+      artifact_release_fd "$fd"
       if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
         inst_issues+=("$key: $file does not match its install record (sha256 $actual_sha != $expected_sha; action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
+      # The capabilities sidecar is the artifact's declared identity. Require
+      # it when trusted registry policy says the extension ships one, or when
+      # the record claims a version only the sidecar can corroborate; the
+      # tenant-writable record cannot waive the requirement (AWJ-2).
+      caps_name="${file%.wasm}.capabilities.json"
+      caps_required=false
+      if [[ "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
+        declared_caps="$(registry_capabilities "$repo" "$expected_kind" "$expected_name")"
+        [[ -z "$declared_caps" ]] || caps_required=true
+      fi
+      [[ "$expected_artifact" == "unknown" ]] || caps_required=true
+      caps_fd=""
+      actual_version=""
+      artifact_open_contained "$state_dir" "$expected_kind" "$caps_name" caps_fd
+      open_rc=$?
+      if [[ "$open_rc" -eq 0 ]]; then
+        if ! jq -e 'type == "object"' "/proc/self/fd/$caps_fd" >/dev/null 2>&1; then
+          artifact_release_fd "$caps_fd"
+          inst_issues+=("$key: capabilities file $caps_name is not valid JSON (action: $ACTION <tenant>)")
+          drift=$((drift + 1))
+          continue
+        fi
+        actual_version="$(jq -r '.version // empty' "/proc/self/fd/$caps_fd" 2>/dev/null || true)"
+        artifact_release_fd "$caps_fd"
+      elif [[ "$open_rc" -eq 2 ]]; then
+        inst_issues+=("$key: capabilities file $caps_name is not a contained regular file inside $artifact_dir (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      elif [[ "$caps_required" == "true" ]]; then
+        inst_issues+=("$key: capabilities file $caps_name is missing (action: $ACTION <tenant>)")
         drift=$((drift + 1))
         continue
       fi
@@ -177,11 +316,31 @@ probe_one() {  # <tenant> <state_dir> <repo>
         lagging=$((lagging + 1))
         continue
       fi
-      actual_version="$(jq -r '.version // empty' "${installed%.wasm}.capabilities.json" 2>/dev/null || true)"
       if [[ -n "$actual_version" && "$expected_artifact" != "unknown" \
         && "$actual_version" != "$expected_artifact" ]]; then
         inst_issues+=("$key: capabilities version $actual_version != recorded $expected_artifact (action: $ACTION <tenant>)")
         drift=$((drift + 1))
+        continue
+      fi
+      baseline=""
+      if [[ "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
+        baseline="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
+      fi
+      if [[ -z "$actual_version" ]]; then
+        # No declared version while the checkout ships a baseline: the
+        # artifact's identity cannot be compared with anything trusted, so it
+        # is not current (AWJ-2).
+        if [[ -n "$baseline" ]]; then
+          inst_issues+=("$key: capabilities declare no version; cannot compare with registry baseline $baseline (action: $ACTION <tenant>)")
+          drift=$((drift + 1))
+          continue
+        fi
+      elif [[ -n "$baseline" ]] && version_is_older "$actual_version" "$baseline"; then
+        # The installed build's own version against the baseline the checkout
+        # ships. Comparing it with the record instead is circular: that field
+        # was copied from this same caps file when the record was written.
+        inst_issues+=("$key: installed build $actual_version lags registry baseline $baseline (action: $ACTION <tenant>)")
+        lagging=$((lagging + 1))
         continue
       fi
       if [[ -n "$release" && "$expected_release" != "unknown" && "$expected_release" != "$release" ]]; then
@@ -196,15 +355,6 @@ probe_one() {  # <tenant> <state_dir> <repo>
       fi
       if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
         current_registry="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
-        # The installed build's own version against the baseline the checkout
-        # ships. Comparing it with the record instead is circular: that field
-        # was copied from this same caps file when the record was written.
-        if [[ -n "$actual_version" && -n "$current_registry" ]] \
-          && version_is_older "$actual_version" "$current_registry"; then
-          inst_issues+=("$key: installed build $actual_version lags registry baseline $current_registry (action: $ACTION <tenant>)")
-          lagging=$((lagging + 1))
-          continue
-        fi
         if [[ -n "$current_registry" && "$expected_registry" != "unknown" \
           && "$expected_registry" != "$current_registry" ]]; then
           inst_issues+=("$key: installed against registry baseline $expected_registry; checkout expects $current_registry (action: $ACTION <tenant>)")
@@ -217,8 +367,25 @@ probe_one() {  # <tenant> <state_dir> <repo>
        (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
        (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
        (.value.registry_kind // "unknown"),
-       (if .value.rebuilt == false then "false" else "true" end)] | @tsv
+       (if .value.rebuilt == false then "false" else "true" end)] |
+      .[] | @base64
     ' "$record" 2>/dev/null)
+    # An installed artifact the record omits must not become invisible: the
+    # record is tenant-writable, and this component exists to prove the
+    # installed set is current, not to vouch for the record with itself
+    # (WI#1100). Enumerate the directories and report every unrecorded file.
+    local wasm wasm_name
+    for dir in tools channels; do
+      artifact_dir="$(artifact_dir_for "$state_dir" "$dir")"
+      for wasm in "$artifact_dir"/*.wasm; do
+        [[ -e "$wasm" || -L "$wasm" ]] || continue
+        wasm_name="$(basename -- "$wasm")"
+        [[ -z "${accounted_paths["$artifact_dir/$wasm_name"]+set}" ]] || continue
+        inst_issues+=("${wasm_name%.wasm}: installed artifact has no entry in the install record (action: $ACTION <tenant>)")
+        checked=$((checked + 1))
+        drift=$((drift + 1))
+      done
+    done
     if ((checked < artifact_count)); then
       inst_issues+=("$tenant: install record lists $artifact_count artifacts but only $checked have a recorded file (action: $ACTION <tenant>)")
       drift=$((drift + 1))
@@ -226,16 +393,29 @@ probe_one() {  # <tenant> <state_dir> <repo>
   elif [[ "$present" == true ]]; then
     # No record (a pre-WI#1085 install). The capabilities version is still
     # comparable with the registry baseline shipped by the checkout, which
-    # catches an artifact stranded across a release that re-pinned it.
-    local kind caps name registry_name installed_version baseline
+    # catches an artifact stranded across a release that re-pinned it. The
+    # sidecars are tenant-owned, so they are read through the same contained
+    # descriptor rule as a recorded artifact.
+    local kind caps name registry_name installed_version baseline caps_fd open_rc
     for kind in tools channels; do
       for caps in "$state_dir/$kind"/*.capabilities.json; do
-        [[ -f "$caps" ]] || continue
-        checked=$((checked + 1))
+        [[ -e "$caps" || -L "$caps" ]] || continue
         name="$(basename -- "$caps" .capabilities.json)"
+        caps_fd=""
+        artifact_open_contained "$state_dir" "$kind" "${name}.capabilities.json" caps_fd
+        open_rc=$?
+        if [[ "$open_rc" -eq 2 ]]; then
+          inst_issues+=("$name: capabilities file ${name}.capabilities.json is not a contained regular file (action: $ACTION <tenant>)")
+          drift=$((drift + 1))
+          continue
+        elif [[ "$open_rc" -ne 0 ]]; then
+          continue
+        fi
+        checked=$((checked + 1))
+        installed_version="$(jq -r '.version // empty' "/proc/self/fd/$caps_fd" 2>/dev/null || true)"
+        artifact_release_fd "$caps_fd"
         registry_name="$name"
         [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
-        installed_version="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
         baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
         if [[ -n "$installed_version" && -n "$baseline" ]] \
           && version_is_older "$installed_version" "$baseline"; then
