@@ -9,7 +9,9 @@ mkdir -p \
     "$fixture_root/.gitlab/scripts" \
     "$fixture_root/ic/scripts" \
     "$fixture_root/ic/tools-src/demo" \
-    "$fixture_root/ic/registry/tools"
+    "$fixture_root/ic/registry/tools" \
+    "$fixture_root/ic/wit" \
+    "$fixture_root/ic/src/tools/wasm"
 cp "$repo_root/ic/scripts/check-version-bumps.sh" "$fixture_root/ic/scripts/"
 cp "$repo_root/.gitlab/scripts/version-policy.sh" "$fixture_root/.gitlab/scripts/"
 
@@ -27,6 +29,7 @@ cat > "$fixture_root/ic/registry/tools/demo-tool.json" <<'JSON'
 {
   "name": "demo-tool",
   "version": "1.0.0",
+  "wit_version": "0.3.0",
   "source": {
     "dir": "tools-src/demo",
     "capabilities": "demo-tool.capabilities.json"
@@ -36,9 +39,13 @@ JSON
 cat > "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json" <<'JSON'
 {
   "name": "demo-tool",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "wit_version": "0.3.0"
 }
 JSON
+printf 'package lunarwing:agent@0.3.0;\n' > "$fixture_root/ic/wit/tool.wit"
+printf 'pub const WIT_TOOL_VERSION: &str = "0.3.0";\n' \
+    > "$fixture_root/ic/src/tools/wasm/mod.rs"
 git -C "$fixture_root" add .
 git -C "$fixture_root" commit -qm "base"
 base_sha=$(git -C "$fixture_root" rev-parse HEAD)
@@ -48,6 +55,7 @@ cat > "$fixture_root/ic/registry/tools/demo-tool.json" <<'JSON'
 {
   "name": "demo-tool",
   "version": "1.0.1",
+  "wit_version": "0.3.0",
   "source": {
     "dir": "tools-src/demo",
     "capabilities": "demo-tool.capabilities.json"
@@ -127,7 +135,7 @@ sed -i 's/"version": "0.9.0"/"version": "1.0.2"/' "$fixture_root/ic/tools-src/de
 git -C "$fixture_root" add -- ic/tools-src/demo/demo-tool.capabilities.json
 git -C "$fixture_root" commit -qm "align capabilities to registry pin"
 output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
-grep -Fq "only the capabilities version was aligned to it" <<< "$output"
+grep -Fq "only the capabilities metadata was aligned to it" <<< "$output"
 grep -Fq "All version checks passed." <<< "$output"
 
 # The alignment exemption must not cover a real source change.
@@ -171,5 +179,120 @@ fi
 grep -Fq "No changed files detected" <<< "$output"
 grep -Fq "pins '0.1.20' but ../outside-lane/outside/outside.capabilities.json declares '0.1.0'" <<< "$output"
 grep -Fq "version check(s) did not pass" <<< "$output"
+
+# The exemption case above left the demo sidecar at 1.0.1; restore it to its
+# pin so the WIT cases start from a clean agreement.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "1.0.1"/"version": "1.0.2"/' \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" add -- ic/tools-src/demo/demo-tool.capabilities.json
+git -C "$fixture_root" commit -qm "restore demo sidecar to its pin"
+
+# Align the root-level lane to its pin too. A caps-only alignment outside the
+# project prefix changes nothing in CHANGED_FILES and must exit 0.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "0.1.0"/"version": "0.1.20"/' \
+    "$fixture_root/outside-lane/outside/outside.capabilities.json"
+git -C "$fixture_root" add -- outside-lane
+git -C "$fixture_root" commit -qm "align outside sidecar to its pin"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "No changed files detected" <<< "$output"
+
+# The registry's wit_version pin must agree with the sidecar, not just the
+# release version: the runtime checks the sidecar copy and hard-fails on a
+# 0.x minor mismatch.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"wit_version": "0.3.0"/"wit_version": "0.4.0"/' \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" add -- ic/tools-src/demo/demo-tool.capabilities.json
+git -C "$fixture_root" commit -qm "drift sidecar wit_version"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected wit_version drift to fail" >&2
+    exit 1
+fi
+grep -Fq "declares WIT '0.3.0' but tools-src/demo/demo-tool.capabilities.json declares '0.4.0'" <<< "$output"
+
+# Restore agreement before the WIT-bump cases.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"wit_version": "0.4.0"/"wit_version": "0.3.0"/' \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" add -- ic/tools-src/demo/demo-tool.capabilities.json
+git -C "$fixture_root" commit -qm "restore sidecar wit_version"
+
+# A 0.x WIT minor bump makes every shipped guest declaring the old minor
+# unloadable. A green pipeline that leaves them behind is the loud-brick swap
+# this item exists to close, so the bump must fail.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/@0.3.0/@0.4.0/' "$fixture_root/ic/wit/tool.wit"
+sed -i 's/"0.3.0"/"0.4.0"/' "$fixture_root/ic/src/tools/wasm/mod.rs"
+git -C "$fixture_root" add -- ic/wit/tool.wit ic/src/tools/wasm/mod.rs
+git -C "$fixture_root" commit -qm "bump WIT to 0.4.0 without rebuilding guests"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a WIT bump with stale sidecars to fail" >&2
+    exit 1
+fi
+grep -Fq "tools-src/demo/demo-tool.capabilities.json declares WIT '0.3.0' but the host supports '0.4.0'" <<< "$output"
+
+# Rebuilding the guest in the same change makes the bump loadable again.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "1.0.2"/"version": "1.0.3"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+sed -i 's/"wit_version": "0.3.0"/"wit_version": "0.4.0"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" add -- ic/registry/tools/demo-tool.json ic/tools-src/demo/demo-tool.capabilities.json
+git -C "$fixture_root" commit -qm "rebuild demo tool against WIT 0.4.0"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "All version checks passed." <<< "$output"
+
+# A patch-level WIT bump stays loadable for a 0.x guest on the same minor, so
+# it must not demand a rebuild.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/@0.4.0/@0.4.1/' "$fixture_root/ic/wit/tool.wit"
+sed -i 's/"0.4.0"/"0.4.1"/' "$fixture_root/ic/src/tools/wasm/mod.rs"
+git -C "$fixture_root" add -- ic/wit/tool.wit ic/src/tools/wasm/mod.rs
+git -C "$fixture_root" commit -qm "patch-bump the WIT"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "All version checks passed." <<< "$output"
+
+# A release bump that moves the registry's WIT pin while the rebuilt sidecar
+# still declares the old one is the same silent drift, caught by agreement.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "1.0.3"/"version": "1.0.4"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+sed -i 's/"wit_version": "0.4.0"/"wit_version": "0.4.1"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json"
+git -C "$fixture_root" add -- ic/registry/tools/demo-tool.json ic/tools-src/demo/demo-tool.capabilities.json
+git -C "$fixture_root" commit -qm "release bump with lagging sidecar WIT"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a release bump with sidecar WIT drift to fail" >&2
+    exit 1
+fi
+grep -Fq "declares WIT '0.4.1' but tools-src/demo/demo-tool.capabilities.json declares '0.4.0'" <<< "$output"
+
+# Aligning the sidecar WIT to the unchanged pin is metadata alignment and
+# must pass without a further release bump.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"wit_version": "0.4.0"/"wit_version": "0.4.1"/' \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" add -- ic/tools-src/demo/demo-tool.capabilities.json
+git -C "$fixture_root" commit -qm "align sidecar WIT to the registry pin"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "only the capabilities metadata was aligned to it" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+
+# Registry and sidecar agreement cannot authorize an incompatible pin.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"wit_version": "0.4.1"/"wit_version": "0.5.0"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "align both declarations to incompatible WIT"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected incompatible agreed WIT to fail with unchanged host" >&2
+    exit 1
+fi
+grep -Fq "declares WIT '0.5.0' but the host supports '0.4.1'" <<< "$output"
 
 echo "check-version-bumps tests passed"
