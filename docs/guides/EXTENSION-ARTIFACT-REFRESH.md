@@ -43,6 +43,14 @@ has not changed. Only `.wasm` files, capabilities files and this record are
 replaced: tenant configuration, channel credentials and stored secrets live
 elsewhere and are never touched by a refresh.
 
+Writes into the tenant-owned install directories are staged outside them and
+published by the tenant-side atomic writer. A planted symlink at a component,
+capabilities file, record, install directory, or historical `*.tmp.*` name is
+not followed by root. Unsafe existing paths are refused; legacy root-owned
+regular files are handed over only after non-symlink, single-link checks. A
+record-generation failure leaves the previous record intact and removes its
+private staging file.
+
 ## Refresh policy between daemon releases
 
 `upgrade-tenant` (and the `upgrade-tenant*.sh` wrappers) already requires a
