@@ -2514,9 +2514,6 @@ start_tenant_opencode() {
     local host_health_port
     host_health_port="$(ports_get "$name" opencode_health)" || true
     [[ -n "$host_health_port" ]] && health_publish=(-p "127.0.0.1:${host_health_port}:8443")
-    local ssh_agent_dir
-    ssh_agent_dir="$(tenant_run_dir "$name")/ssh-agent"
-    local -a ssh_mount=(-v "${ssh_agent_dir}:/tmp/ssh-agent:ro,z" -e SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock)
     _ctr "$name" run -d \
       --name "$container_name" \
       "${healthcheck_args[@]}" \
@@ -2733,9 +2730,6 @@ start_tenant_opencode2() {
     local host_health_port
     host_health_port="$(ports_get "$name" opencode2_health)" || true
     [[ -n "$host_health_port" ]] && health_publish=(-p "127.0.0.1:${host_health_port}:8443")
-    local ssh_agent_dir
-    ssh_agent_dir="$(tenant_run_dir "$name")/ssh-agent"
-    local -a ssh_mount=(-v "${ssh_agent_dir}:/tmp/ssh-agent:ro,z" -e SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock)
     _ctr "$name" run -d \
       --name "$container_name" \
       "${healthcheck_args[@]}" \
@@ -3392,14 +3386,6 @@ start_tenant_pebble() {
     local host_health_port
     host_health_port="$(ports_get "$name" pebble_health)" || true
     [[ -n "$host_health_port" ]] && health_publish=(-p "127.0.0.1:${host_health_port}:8443")
-    # SSH agent socket (always included — daemon creates it at startup).
-    # Directory mount so daemon restarts self-heal (fresh socket inode is
-    # resolved at connect time). :ro blocks socket replacement by workers;
-    # :z shares the SELinux label across worker lanes.
-    local -a ssh_mount=()
-    local ssh_agent_dir
-    ssh_agent_dir="$(tenant_run_dir "$name")/ssh-agent"
-    ssh_mount=(-v "${ssh_agent_dir}:/tmp/ssh-agent:ro,z" -e SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock)
     # Rootless keep-id maps the task identity to the tenant account. Rootful
     # hosts use the same image uid/group and setgid workspace instead.
     local -a pebble_userns_args=()

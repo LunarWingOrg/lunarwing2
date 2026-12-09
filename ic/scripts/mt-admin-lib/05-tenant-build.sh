@@ -2648,8 +2648,9 @@ build_opencode_worker() {
   local -a toolchain_args=()
   [[ "$with_toolchains" == "true" ]] && toolchain_args=(--build-arg WITH_TOOLCHAINS=true)
 
-  local output_tag
+  local output_tag candidate_tag
   output_tag="$(worker_image_ref opencode)"
+  candidate_tag="${output_tag}-ssh-check-$$"
 
   if [[ "$CONTAINER_RT" == "podman" ]]; then
     local -a layer_args=()
@@ -2663,14 +2664,16 @@ build_opencode_worker() {
       fi
       layer_args=(--layers=false)
     fi
-    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$output_tag" "$opencode_dir" \
+    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$candidate_tag" "$opencode_dir" \
       || die "opencode worker image build failed"
   else
-    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" -t "$output_tag" "$opencode_dir" \
+    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" -t "$candidate_tag" "$opencode_dir" \
       || die "opencode worker image build failed"
   fi
 
-  worker_ssh_client_smoke opencode "$output_tag"
+  worker_ssh_client_smoke opencode "$candidate_tag"
+  "$CONTAINER_RT" tag "$candidate_tag" "$output_tag" || die "opencode worker image tag failed"
+  "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
   say "opencode worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
@@ -2907,11 +2910,11 @@ build_opencode2_worker() {
     "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
     die "out-of-band opencode2 image verification FAILED for $image_id (WI#425)"
   fi
+  worker_ssh_client_smoke opencode2 "$image_id"
   "$CONTAINER_RT" tag "$image_id" "$output_tag" \
     || die "cannot re-tag verified $image_id as $output_tag"
   "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
 
-  worker_ssh_client_smoke opencode2 "$output_tag"
   say "opencode2 worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }

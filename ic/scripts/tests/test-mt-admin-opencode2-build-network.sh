@@ -117,7 +117,8 @@ run_build_case() {  # <description> <expected status> [required diagnostic]
     fi
   elif grep -Fq -- "verify:$built_image_id" "$calls" \
       && grep -Fq -- ":tag $built_image_id lunarwing-worker-opencode2:latest" "$calls" \
-      && grep -Fq -- "ssh-smoke:lunarwing-worker-opencode2:latest" "$calls"; then
+      && awk -v smoke="ssh-smoke:$built_image_id" -v tag=":tag $built_image_id lunarwing-worker-opencode2:latest" \
+        '$0 == smoke { probe = NR } index($0, tag) { promotion = NR } END { exit !(probe && promotion > probe) }' "$calls"; then
     pass "$description builds, verifies, ssh-gates and promotes the immutable image ID"
   else
     fail "$description did not complete guarded build, ssh gate and promotion"
