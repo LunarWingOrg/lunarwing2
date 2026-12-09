@@ -144,7 +144,7 @@ Exchange matrix (all sentinels are verbatim in the transcript):
 
 | # | Scope | Sent | Reply observed | Result |
 |---|-------|------|----------------|--------|
-| 1 | DM | `PROBE-DM-1` | `To pair with this agent, run: lunarwing pairing approve weechat PTEX8NGQ` | pairing gate fired as designed |
+| 1 | DM | `PROBE-DM-1` | Pairing approval prompt (code omitted) | pairing gate fired as designed |
 | 2 | DM (after approve) | `PROBE-DM-2` | `PROBE-DM-2` | pass |
 | 3 | DM | `memory_search("lunarwing")` | tool result table (5 matches) | pass — private tool allowed |
 | 4 | group | `PROBE-GROUP-1` | `PROBE-GROUP-1` in `#fleetfoot` | pass |
@@ -304,7 +304,6 @@ requires:
 ```bash
 sudo bash ic/scripts/lunarwing-mt-admin.sh status fleetfoot
 uid="$(id -u fleetfoot)"
-sudo -u fleetfoot XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user status lunarwing-fleetfoot.service
 sudo -u fleetfoot XDG_RUNTIME_DIR="/run/user/$uid" podman ps
 ```
 
