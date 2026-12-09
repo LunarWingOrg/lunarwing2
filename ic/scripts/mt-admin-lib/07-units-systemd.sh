@@ -515,50 +515,14 @@ render_worker_quadlet() {
   agent_token="${agent_token//%/%%}"
   tz_key="${tz_key//%/%%}"
 
-  # SSH agent socket: the gateway creates an SSH agent server at startup,
-  # with its socket at <tenant_home>/lunarwing/run/ssh-agent/ssh-agent.sock
-  # (NOT /tmp: podman workers can only see a bind-mounted path, and the
-  # daemon's /tmp is not a durable host location shared with containers; and
-  # in a dedicated run/ssh-agent/ subdir so mounting the directory exposes
-  # ONLY the agent — run/ also holds the daemon's REPL control socket
-  # lunarwing.sock, which workers must not reach). Non-kimi workers always
-  # include the DIRECTORY mount + env var in
-  # the quadlet, even if the socket doesn't exist yet at render time — the
-  # daemon creates it before the worker needs it (workers only use SSH when a
-  # create_job with SSH commands is invoked, well after startup). Workers
-  # resolve the socket fresh at connect time, so a daemon restart that binds
-  # a new socket inode needs NO worker recreate (the stale-inode fix; the
-  # file-mount shape pinned the dead inode until recreation). If SSH is not
-  # configured for the tenant, the socket simply won't exist and SSH commands
-  # from the worker will fail with a clear "no agent" error. The kimi lane
-  # does not mount it at all (WI#206): it is an auto-approved headless
-  # executor, and forwarded host credentials are an unacceptable blast radius
-  # there.
-  local ssh_agent_dir
-  ssh_agent_dir="$(tenant_run_dir "$name")/ssh-agent"
-  local study_notes_home="" study_notes_state_home="" study_notes_allow_write=""
-  if [[ "$worker" == "opencode" || "$worker" == "opencode2" ]]; then
-    study_notes_home="$(tenant_study_notes_home "$name")"
-    [[ -z "$study_notes_home" ]] || validate_study_notes_home "$study_notes_home"
-    if [[ -n "$study_notes_home" ]] && ! study_notes_sync_home_trusted "$study_notes_home"; then
-      # WI#445 LV-8: the tenant account chooses this value, and the rendered
-      # mount source is re-resolved at every container start. An untrusted
-      # home renders no Study Notes mount at all — the worker starts without
-      # Study Notes rather than under a tenant-controlled host path.
-      say "WARNING: tenant '$name' LW2STUDYMCP_HOME is not trusted for the worker mount: $study_notes_home (expected the operator default or a root-owned directory); worker starts without Study Notes"
-      study_notes_home=""
-    fi
-    if [[ -n "$study_notes_home" ]]; then
-      study_notes_state_home="$(tenant_study_notes_state_home "$name")"
-      study_notes_allow_write="$(tenant_study_notes_allow_write "$name")"
-      if study_notes_write_enabled "$study_notes_allow_write"; then
-        [[ -n "$study_notes_state_home" ]] \
-          || die "Study Notes write mode requires LW2STUDYMCP_STATE_HOME"
-      fi
-      [[ -z "$study_notes_state_home" ]] \
-        || validate_study_notes_state_home "$study_notes_state_home"
-    fi
-  fi
+  # NOTE: the SSH agent socket mount and the Study Notes mounts are NOT
+  # assembled here. Both reach the task container through TASK_MOUNTS, which
+  # prepare_worker_task_launch / prepare_worker_task_study_mounts build in
+  # 09-worker-config.sh (the socket set comes from the shared allow-list
+  # helper worker_receives_ssh_agent — WI#1097). This function renders the
+  # bridge quadlet body only; do not reintroduce per-lane mount logic here.
+
+  # WI#424 control 1: the container joins the tenant's egress network, and the
 
   # WI#424 control 1: the container joins the tenant's egress network, and the
   # tenant's rootless netns gets the allowlist loaded before the container
