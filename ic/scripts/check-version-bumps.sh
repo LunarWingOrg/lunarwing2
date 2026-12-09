@@ -268,7 +268,7 @@ capabilities_alignment_only() {
     local source_dir="$1"
     local registry_file="$2"
     local directory_changes capabilities_file sidecar old_sidecar old_registry
-    directory_changes=$(printf '%s\n' "$CHANGED_FILES" | grep -F "${source_dir}/" || true)
+    directory_changes=$(printf '%s\n' "$CHANGED_FILES" | awk -v dir="$source_dir" '$0 == dir || index($0, dir "/") == 1' || true)
     capabilities_file=$(jq -r '.source.capabilities // empty' "$registry_file")
     [[ -n "$capabilities_file" ]] || return 1
     sidecar="${source_dir}/${capabilities_file}"
@@ -432,7 +432,7 @@ fi
 
 # --- 2. Tool source changes ---------------------------------------------------
 
-TOOL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^tools-src/\([^/]*\)/.*|\1|p' | sort -u)
+TOOL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^tools-src/\([^/]*\)\(/.*\)\?$|\1|p' | sort -u)
 
 if [[ -n "$TOOL_NAMES" ]]; then
     echo ""
@@ -470,7 +470,7 @@ done
 
 # --- 3. Channel source changes ------------------------------------------------
 
-CHANNEL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^channels-src/\([^/]*\)/.*|\1|p' | sort -u)
+CHANNEL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^channels-src/\([^/]*\)\(/.*\)\?$|\1|p' | sort -u)
 
 if [[ -n "$CHANNEL_NAMES" ]]; then
     echo ""

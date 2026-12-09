@@ -345,6 +345,29 @@ output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps
 grep -Fq "Registry version: 2.0.0 -> 2.0.1" <<< "$output"
 grep -Fq "All version checks passed." <<< "$output"
 
+# Retargeting the lane to an existing tracked tree is itself a source change.
+cp -R "$fixture_root/linked-lane" "$fixture_root/alternate-lane"
+printf 'different source\n' > "$fixture_root/alternate-lane/src/lib.rs"
+git -C "$fixture_root" add -- alternate-lane
+git -C "$fixture_root" commit -qm "add a second source tree"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+ln -sfn ../../alternate-lane "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" add -- ic/tools-src/linked
+git -C "$fixture_root" commit -qm "retarget linked lane"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a retargeted lane without a registry bump to fail" >&2
+    exit 1
+fi
+grep -Fq "registry/tools/linked-tool.json version was not bumped" <<< "$output"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "2.0.1"/"version": "2.0.2"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json" \
+    "$fixture_root/alternate-lane/linked-tool.capabilities.json"
+git -C "$fixture_root" add -- ic/registry/tools/linked-tool.json alternate-lane
+git -C "$fixture_root" commit -qm "bump the retargeted lane pin"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "All version checks passed." <<< "$output"
+
 # Registry and sidecar agreement cannot authorize an incompatible pin.
 base_sha=$(git -C "$fixture_root" rev-parse HEAD)
 sed -i 's/"wit_version": "0.4.1"/"wit_version": "0.5.0"/' \
