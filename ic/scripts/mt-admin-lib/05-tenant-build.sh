@@ -3052,7 +3052,8 @@ install_wasm_tenant() {
   # Resolve wasm-tools. add-tenant installs it for the *tenant* user under
   # ~/.cargo/bin; this function runs as root/admin, so prefer the tenant's copy
   # (otherwise we'd miss it and warn spuriously) before falling back to the
-  # admin PATH. Output is chowned to the tenant at the end either way.
+  # admin PATH. Transformation runs in root-private staging and publication
+  # drops to the tenant, so neither path opens a destination as root.
   local wasm_tools="" tenant_wasm_tools
   tenant_wasm_tools="$(tenant_home "$name")/.cargo/bin/wasm-tools"
   if [[ -x "$tenant_wasm_tools" ]]; then
@@ -3061,10 +3062,8 @@ install_wasm_tenant() {
     wasm_tools="wasm-tools"
   fi
 
-  local has_wasm_tools=true
   if [[ -z "$wasm_tools" ]]; then
     say "note: wasm-tools not installed — installing raw WASM components (works fine; skipping optional debug-info strip)"
-    has_wasm_tools=false
   fi
 
   local installed=0 skipped=0
