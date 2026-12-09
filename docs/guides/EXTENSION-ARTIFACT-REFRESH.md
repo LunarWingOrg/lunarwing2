@@ -43,6 +43,24 @@ has not changed. Only `.wasm` files, capabilities files and this record are
 replaced: tenant configuration, channel credentials and stored secrets live
 elsewhere and are never touched by a refresh.
 
+Copies and transformations are staged outside the tenant state directory and
+published atomically as the tenant. An existing symlink, hard link, or
+foreign-owned file at an installed destination is refused; the outside target
+is never opened for writing. A root-private temporary file also ensures a
+failed record generator cannot publish partial JSON. `wasm-tools` is only
+invoked from the operator-controlled host `PATH`, never from the tenant home.
+Raw components are installed when the host tool is unavailable.
+
+Tenant state normally already belongs to the tenant because `add-tenant`
+creates it. The installer creates missing `channels` and `tools` directories as
+the tenant and does not change ownership of an existing tree. Installations
+with legacy root-owned WASM files cannot be repaired safely by following their
+tenant-controlled pathnames: inspect each reported path and repair ownership
+or replace it as the operator before rerunning `install-wasm`. A failure while
+publishing one artifact can leave earlier artifacts from the same command
+installed; a failed record generation or record publication leaves the
+previous record intact.
+
 ## Refresh policy between daemon releases
 
 `upgrade-tenant` (and the `upgrade-tenant*.sh` wrappers) already requires a
