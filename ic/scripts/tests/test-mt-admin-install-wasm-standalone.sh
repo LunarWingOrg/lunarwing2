@@ -268,23 +268,20 @@ assert_contains "$verify_output" "OK: cavepony-tool (0.4.18)" \
 
 # ── Negative control: the fixture rejects build evidence for cached bytes ───
 # Simulate the regression this item exists to catch: the standalone path
-# supplies the checkout's build evidence for bytes it only copied. The mutant
-# writer reports every installed artifact as built.
-cp "$SCRIPTS_DIR/mt-admin-lib/18-extension-artifacts.sh" "$ROOT/mutant-18.sh"
-cat >>"$ROOT/mutant-18.sh" <<'MUTANT'
-extension_artifact_was_built() { return 0; }
-MUTANT
+# supplies the checkout's build evidence for bytes it only copied. Exercise
+# the real managed entry point as the negative control, not a fake writer.
 mkdir -p "$ROOT/fixture_state-mutant/tools" "$ROOT/fixture_state-mutant/channels"
-if ( set +e
-  source "$ROOT/mutant-18.sh"
+if (
   fixture_state="$ROOT/fixture_state-mutant"
-  PATH="$fixture_path" install_wasm_tenant demo >/dev/null 2>&1
+  PATH="$fixture_path" install_wasm_tenant demo built >/dev/null 2>&1 || exit 2
   check_copied_bytes_are_unverified "$fixture_state" shell-tool
 ); then
   bad "the fixture accepts build evidence for cached standalone bytes" \
     "$(artifact_json "$ROOT/fixture_state-mutant" shell-tool)"
-else
+elif [[ "$?" -eq 1 ]]; then
   ok "the fixture fails when the standalone path supplies build evidence for cached bytes"
+else
+  bad "the managed negative control failed to install" "expected a successful install"
 fi
 
 if [[ "$fail" -ne 0 ]]; then
