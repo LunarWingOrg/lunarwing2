@@ -332,8 +332,11 @@ extension_artifacts_verify() {  # <state_dir> <repo>
   local key file expected_sha expected_release expected_commit
   local expected_registry expected_artifact expected_registry_name expected_registry_kind
   local expected_rebuilt actual_sha actual_version current_registry baseline
+  # Fields are separated by US (0x1f), not tab: `read` collapses runs of
+  # whitespace IFS characters, which would shift every column after an empty
+  # `file` and make a fileless entry look like it names the next column.
   local -A accounted_paths=()
-  while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
+  while IFS=$'\x1f' read -r key file expected_sha expected_release expected_commit \
     expected_registry expected_artifact expected_registry_name expected_registry_kind \
     expected_rebuilt; do
     checked=$((checked + 1))
@@ -440,7 +443,7 @@ extension_artifacts_verify() {  # <state_dir> <repo>
      (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
      (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
      (.value.registry_kind // "unknown"),
-     (if .value.rebuilt == false then "false" else "true" end)] | @tsv
+     (if .value.rebuilt == false then "false" else "true" end)] | join("\u001f")
   ' "$record")
 
   # The record is tenant-writable, so an artifact it does not mention must not

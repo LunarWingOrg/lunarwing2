@@ -19,6 +19,7 @@ ok() { printf 'PASS: %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL: %s (%s)\n' "$1" "$2"; fail=$((fail + 1)); }
 assert_eq() { [[ "$1" == "$2" ]] && ok "$3" || bad "$3" "got '$1', want '$2'"; }
 assert_contains() { [[ "$1" == *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<empty>}"; }
+assert_absent() { [[ "$1" != *"$2"* ]] && ok "$3" || bad "$3" "unexpected: $2"; }
 
 say() { printf '%s\n' "$*"; }
 
@@ -269,9 +270,41 @@ else
   ok "a record whose artifacts field is not an object is unverified"
 fi
 
-# An actually empty artifacts object is a real empty install and stays healthy.
+# A record with an empty artifacts object is not ground truth either: the
+# record is tenant-writable, so with an artifact actually on disk the empty
+# object must not hide it (WI#1100).
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' >"$record"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "an empty record hid installed artifacts" "$corrupt_output"
+else
+  ok "an empty record cannot hide installed artifacts"
+fi
+assert_contains "$corrupt_output" "UNRECORDED: shell-tool" \
+  "an omitted installed tool is reported"
+assert_contains "$corrupt_output" "UNRECORDED: xmpp" \
+  "an omitted installed channel is reported"
+
+# An artifact with no entry is reported, never silently skipped, and the run
+# still verifies the recorded artifacts it can prove. The artifact is planted
+# after the record is written: the record must be what is compared.
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+printf 'planted\n' >"$state/tools/planted-tool.wasm"
+if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "an unrecorded artifact passed verification" "$corrupt_output"
+else
+  ok "an artifact missing from the record is detected"
+fi
+assert_contains "$corrupt_output" "UNRECORDED: planted-tool" \
+  "the unrecorded artifact is named"
+rm -f "$state/tools/planted-tool.wasm"
+
+# An actually empty artifacts object with nothing installed is a real empty
+# install and stays healthy.
+empty_state="$ROOT/empty-state"
+mkdir -p "$empty_state/tools" "$empty_state/channels"
+printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
+  >"$empty_state/tools/extension-artifacts.json"
+if corrupt_output="$(extension_artifacts_verify "$empty_state" "$repo" 2>&1)"; then
   ok "a valid empty record verifies as no extensions installed"
 else
   bad "an empty install record failed verification" "$corrupt_output"
@@ -279,6 +312,102 @@ fi
 assert_contains "$corrupt_output" "OK: the install record lists no artifacts" \
   "empty-record diagnostic says no extensions are installed"
 rm -f "$record"
+
+# --- WI#1100: the record is tenant-writable, not ground truth --------------
+# mt-admin runs as root; the record is chowned to the tenant. The `file` field
+# must never be resolved outside the artifact directory, the record must not be
+# able to hide an installed artifact by omitting it, and a recorded artifact
+# whose capabilities file is gone cannot verify.
+state2="$ROOT/state1100"
+mkdir -p "$state2/tools" "$state2/channels"
+printf 'shell component\n' >"$state2/tools/shell-tool.wasm"
+cat >"$state2/tools/shell-tool.capabilities.json" <<'JSON'
+{"version":"2.2.4","wit_version":"0.3.0"}
+JSON
+extension_artifacts_write "$state2" "$repo" tools/shell-tool
+record2="$(extension_artifacts_file "$state2")"
+
+mkdir -p "$ROOT/outside"
+printf 'outside host file\n' >"$ROOT/outside/rootonly.wasm"
+outside_sha="$(extension_artifact_sha256 "$ROOT/outside/rootonly.wasm")"
+jq --arg sha "$outside_sha" '.artifacts["evil"] = {kind:"tool",
+    file:"../../outside/rootonly.wasm", sha256:$sha, artifact_version:"9.9.9",
+    rebuilt:true}' "$record2" >"$record2.tmp"
+mv "$record2.tmp" "$record2"
+if verify_output="$(extension_artifacts_verify "$state2" "$repo" 2>&1)"; then
+  bad "a record naming an outside path passed verification" "$verify_output"
+else
+  ok "a record naming an outside path is drift"
+fi
+assert_contains "$verify_output" "DRIFT: evil: recorded file '../../outside/rootonly.wasm' is not a bare artifact name" \
+  "the outside path is reported, not resolved"
+assert_contains "$verify_output" "OK: shell-tool (2.2.4)" \
+  "the genuinely recorded artifact still verifies"
+assert_absent "$verify_output" "$outside_sha" \
+  "root never hashes the outside path"
+
+# The same rule rejects an absolute path and a subdirectory path.
+jq '.artifacts["evil"].file = "/etc/hostname"' "$record2" >"$record2.tmp"
+mv "$record2.tmp" "$record2"
+if verify_output="$(extension_artifacts_verify "$state2" "$repo" 2>&1)"; then
+  bad "a record naming an absolute path passed verification" "$verify_output"
+else
+  ok "a record naming an absolute path is drift"
+fi
+assert_contains "$verify_output" "DRIFT: evil: recorded file '/etc/hostname' is not a bare artifact name" \
+  "the absolute path is reported, not resolved"
+jq '.artifacts["evil"].file = "sub/shell-tool.wasm"' "$record2" >"$record2.tmp"
+mv "$record2.tmp" "$record2"
+if verify_output="$(extension_artifacts_verify "$state2" "$repo" 2>&1)"; then
+  bad "a record naming a subdirectory path passed verification" "$verify_output"
+else
+  ok "a record naming a subdirectory path is drift"
+fi
+
+# A record entry with no file cannot count as checked either.
+extension_artifacts_write "$state2" "$repo" tools/shell-tool
+jq '.artifacts["shell-tool"].file = ""' "$record2" >"$record2.tmp"
+mv "$record2.tmp" "$record2"
+if verify_output="$(extension_artifacts_verify "$state2" "$repo" 2>&1)"; then
+  bad "a record entry with no file passed verification" "$verify_output"
+else
+  ok "a record entry naming no artifact file is drift"
+fi
+assert_contains "$verify_output" "DRIFT: shell-tool: install record entry names no artifact file" \
+  "the fileless entry is reported"
+
+# A skipped install carries prior provenance, but the carried entry is rebound
+# to the artifact actually measured on disk: a stale path never survives a
+# record rewrite.
+extension_artifacts_write "$state2" "$repo" tools/shell-tool
+jq '.artifacts["shell-tool"].file = "../../outside/rootonly.wasm"' \
+  "$record2" >"$record2.tmp"
+mv "$record2.tmp" "$record2"
+extension_artifacts_write "$state2" "$repo"
+assert_eq "$(jq -r '.artifacts["shell-tool"].file' "$record2")" "shell-tool.wasm" \
+  "a carried provenance entry is rebound to the measured artifact name"
+
+# A recorded artifact whose capabilities file is gone must not verify: the
+# runtime loads capability defaults, so the declared configuration is lost
+# even though the wasm bytes are unchanged.
+rm -f "$state2/tools/shell-tool.capabilities.json"
+if verify_output="$(extension_artifacts_verify "$state2" "$repo" 2>&1)"; then
+  bad "a missing capabilities file passed verification" "$verify_output"
+else
+  ok "a missing capabilities file is drift"
+fi
+assert_contains "$verify_output" "DRIFT: shell-tool: capabilities file shell-tool.capabilities.json is missing" \
+  "the missing capabilities file is named"
+cat >"$state2/tools/shell-tool.capabilities.json" <<'JSON'
+{"version":"2.2.4","wit_version":"0.3.0"}
+JSON
+extension_artifacts_write "$state2" "$repo" tools/shell-tool
+if verify_output="$(extension_artifacts_verify "$state2" "$repo" 2>&1)"; then
+  ok "restoring the capabilities file and record verifies again"
+else
+  bad "a repaired install still fails verification" "$verify_output"
+fi
+rm -rf "$state2" "$ROOT/outside"
 
 # --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
 # Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
@@ -317,7 +446,7 @@ fi
 steps="$(cat "$ROOT/refresh.steps")"
 assert_contains "$steps" "build" "refresh runs the extension build"
 assert_contains "$steps" "install" "refresh reinstalls the built artifacts"
-assert_contains "$verify_output" "UNVERIFIED" "the earlier record state is unchanged"
+assert_contains "$refresh_output" "all 2 verified" "refresh verifies the full installed set"
 assert_contains "$refresh_output" "OK: shell-tool" "refresh verifies the refreshed artifacts"
 assert_eq "$(jq -r '.release' "$record" 2>/dev/null || echo missing)" "2.2.4" \
   "refresh rewrites the provenance record at the checkout release"
