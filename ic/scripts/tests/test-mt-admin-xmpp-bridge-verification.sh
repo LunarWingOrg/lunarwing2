@@ -301,7 +301,7 @@ fi
 # and asserts one request, one Authorization line, and no injected header.
 # The helper is also checked statically: every -K header site in the library
 # must write the shared escaped value, never the raw credential.
-unescaped_sites="$(command grep -rnE -- '-K <\(printf .header = ' "$SCRIPT_DIR/../../mt-admin-lib" \
+unescaped_sites="$(command grep -rnE -- '-K <\(printf .header = ' "${MT_ADMIN_LIB_DIR:-$SCRIPT_DIR/../mt-admin-lib}" \
   | command grep -v 'auth_config' || true)"
 if [[ -z "$unescaped_sites" ]]; then
   pass 'every curl -K header site writes the shared escaped value'
