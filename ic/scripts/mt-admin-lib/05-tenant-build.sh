@@ -3030,7 +3030,7 @@ install_wasm_tenant() {
     local ch_name crate_name src_wasm dest_wasm caps_src caps_dest
     ch_name="$(basename "$dir")"
     crate_name="$(channel_crate_name "$ch_name")"
-    src_wasm="$dir/target/wasm32-wasip2/release/${crate_name}.wasm"
+    src_wasm="${dir%/}/target/wasm32-wasip2/release/${crate_name}.wasm"
     dest_wasm="$channels_dir/${ch_name}.wasm"
     caps_src="$dir/${ch_name}.capabilities.json"
     caps_dest="$channels_dir/${ch_name}.capabilities.json"
@@ -3083,7 +3083,7 @@ install_wasm_tenant() {
     t_name="$(basename "$dir")"
     bin_name="$(tool_binary_name "$t_name")"
     install_name="${t_name}-tool"
-    src_wasm="$dir/target/wasm32-wasip2/release/${bin_name}.wasm"
+    src_wasm="${dir%/}/target/wasm32-wasip2/release/${bin_name}.wasm"
     dest_wasm="$tools_dir/${install_name}.wasm"
     caps_dest="$tools_dir/${install_name}.capabilities.json"
 
