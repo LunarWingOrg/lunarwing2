@@ -47,6 +47,13 @@ has not changed. Only `.wasm` files, capabilities files and this record are
 replaced: tenant configuration, channel credentials and stored secrets live
 elsewhere and are never touched by a refresh.
 
+`<state>/tools` is tenant-owned, so the record is never written by a root
+reopen of a path inside it (WI#1099): the writer stages the complete record
+in a root-private `mktemp`, then publishes it through the fleet-standard
+`write_tenant_file_atomic` tenant-side writer, which refuses a pre-planted
+symlink at the temp name or the destination and renames into place. A failed
+producer leaves the committed record untouched and no temp file behind.
+
 ## Refresh policy between daemon releases
 
 `upgrade-tenant` (and the `upgrade-tenant*.sh` wrappers) already requires a
