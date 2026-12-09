@@ -1,8 +1,8 @@
 # WI#1107 — Test tenant `soarin` (repeat of the !3125 / WI#1104 WeeChat verification)
 
 > Provisioned 2026-12-09 by Rarity (autonomous), branch
-> `rarity/kimi-wi1107-20261209-1730`. Tenant units are `systemctl --user`
-> units on the tenant's own manager (rootless podman).
+> `rarity/kimi-wi1107-20261209-1730`. Tenant units are OpenRC services on this
+> host (see Host), with rootless podman.
 >
 > **This tenant is deliberately left running.** `soarin` comes from the
 > sanctioned test-tenant list in
@@ -306,9 +306,10 @@ supplied at add-tenant.
 Writing plain `/server add …` to the tenant's `weechat_fifo_<pid>` produces
 `fifo: invalid text received in pipe`; the format is `*/server add …`
 (`/help fifo`: "the expected format is … `*text or command here`"). The
-`!3125` report shows bare commands through the FIFO, which cannot have
-worked as written. This matters to anyone scripting the tenant's WeeChat:
-prefix every FIFO line with `*`.
+`!3125` report describes bare commands through the FIFO, which is not what
+this WeeChat build accepts (the previous run's commands may have gone
+through tmux instead). Anyone scripting the tenant's WeeChat must prefix
+each FIFO line with `*`.
 
 ### Minor observation — a DM tool answer referenced "reported above"
 
