@@ -33,8 +33,7 @@ artifact to:
 
 Release and commit are recorded for outputs from a successful managed build.
 Standalone installs preserve prior identity for matching bytes and version.
-If the installed artifact cannot be matched to an earlier entry,
-has no previous entry it is written as `rebuilt: false` with no release/commit
+An artifact without a matching earlier entry is recorded as `rebuilt: false` with no release/commit
 claim. The record's top-level `skipped` count says how many artifacts this
 install carried over. Run `install-wasm` without a fresh build and a stale
 artifact still reads as stale — it is never re-stamped with the new release.
