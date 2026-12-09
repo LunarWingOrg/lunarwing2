@@ -98,17 +98,8 @@ if [[ "$EUID" == 0 ]]; then
   [[ "$(stat -c %U "$wc_caps")" == root ]]
   patch_weechat_caps "$name" >/dev/null 2>&1
   [[ "$(jq -r '.config.relay_url' "$wc_caps")" == http://127.0.0.1:9001 ]]
-  # Real tenants have a matching group, but some CI images provide nobody
-  # only with a different primary group (e.g. nogroup). Translate just the
-  # install fixture's tenant:tenant chown; still perform a real chown so the
-  # tenant-UID writer and ownership assertions exercise the actual boundary.
-  if ! getent group "$name" >/dev/null; then
-    chown() {
-      [[ "$1" == -R && "$2" == "$name:$name" ]] || return 1
-      shift 2
-      command chown -R "$name:$(id -g "$name")" "$@"
-    }
-  fi
+  # The narrow no-follow handover uses $(id -gn), so nobody's group need not
+  # have the same name as its account (for example, nogroup on Debian CI).
   install_wasm_tenant "$name"
   [[ "$(stat -c %U "$fixture/state/channels")" == "$name" ]]
   [[ "$(stat -c %U "$wc_caps")" == "$name" ]]
@@ -185,6 +176,48 @@ if [[ "$EUID" == 0 ]]; then
   printf 'PASS: fresh root-created WASM caps patched, tenant capability rewrites, symlink rejection, and producer-failure containment\n'
   exit 0
 fi
+
+# Unprivileged CI exercises the same real installer and atomic writer. The
+# tenant fixture is owned by this account, and root must not be needed to
+# stop a planted component, capability, record, or temp link from winning.
+fixture_repo="$fixture/repo"
+tenant_repo() { printf '%s\n' "$fixture_repo"; }
+tenant_home() { printf '%s\n' "$fixture"; }
+tenant_exists_in_registry() { :; }
+tenant_darkirc_enabled() { return 1; }
+mkdir -p "$fixture_repo/channels-src/weechat/target/wasm32-wasip2/release"
+printf 'fixture wasm\n' >"$fixture_repo/channels-src/weechat/target/wasm32-wasip2/release/weechat_relay_channel.wasm"
+printf '{"config":{"relay_url":"http://127.0.0.1:9001","ws_adapter_url":"http://127.0.0.1:6681"}}\n' \
+  >"$fixture_repo/channels-src/weechat/weechat.capabilities.json"
+install_wasm_tenant "$name" >/dev/null
+channel_wasm="$fixture/state/channels/weechat.wasm"
+record="$fixture/state/tools/extension-artifacts.json"
+set +e
+for wi1099_dest in "$wc_caps" "$channel_wasm" "$record" "$record.tmp.$$"; do
+  rm -f "$wi1099_dest"
+  ln -s "$sentinel" "$wi1099_dest"
+  # A record-destination refusal is handled by install_wasm_tenant; an unused
+  # *.tmp.* link also leaves the real record alone, and the install succeeds.
+  # Only component/capability refusals abort the command through die.
+  if [[ "$wi1099_dest" != "$record" && "$wi1099_dest" != *.tmp.* ]] \
+    && ( install_wasm_tenant "$name" ) >"$fixture/install-refusal.log" 2>&1; then
+    echo "FAIL: unprivileged symlinked install accepted: $wi1099_dest" >&2
+    exit 1
+  fi
+  if [[ "$wi1099_dest" == "$record" || "$wi1099_dest" == *.tmp.* ]]; then
+    ( install_wasm_tenant "$name" ) >"$fixture/install-refusal.log" 2>&1
+  fi
+  [[ "$(<"$sentinel")" == untouched && -L "$wi1099_dest" ]] || {
+    echo "FAIL: unprivileged install followed: $wi1099_dest" >&2
+    exit 1
+  }
+  rm -f "$wi1099_dest"
+done
+set -e
+install_wasm_tenant "$name" >/dev/null
+[[ "$(jq -r '.config.relay_url' "$wc_caps")" == http://127.0.0.1:18005 ]]
+printf 'PASS: unprivileged full installs refuse planted record, component, and capability links\n'
+
 printf 'KIMI_MODEL=coder\nKIMI_API_KEY=fixture-key\nWORKER_AUTH_TOKEN=fixture-token\n' >"$env_file"
 chmod 600 "$env_file"
 runtime="$(write_kimi_runtime_env "$name")"
