@@ -72,6 +72,7 @@ stat() {
       # was exec'd. After a rebuild-and-mv the on-disk path has a different
       # inode, which is exactly what the old path-string comparison missed.
       if [[ "$*" =~ /proc/([0-9]+)/exe ]]; then
+        [[ "${FAIL_PROC_STAT:-false}" != true ]] || return 1
         local _pid="${BASH_REMATCH[1]}" _exe
         _exe="$(readlink -- "/proc/$_pid/exe" 2>/dev/null)" || return 1
         if [[ "$_exe" == "$OLD_EXE" ]]; then
@@ -451,8 +452,8 @@ REPORTED_COMMIT=abc12345
 IDENTITY_SUPPORT=yes
 EXPECTED_EXE="$fixture/new-xmpp-bridge"
 OLD_EXE="$fixture/old-xmpp-bridge (deleted)"
-EXPECTED_INODE=7001
-OLD_INODE=6001
+EXPECTED_INODE=1:7001
+OLD_INODE=1:6001
 _tenant_xmpp_expected_build_commit() { printf '%s\n' "$REPORTED_COMMIT"; }
 _tenant_xmpp_expected_identity_support() { printf '%s\n' "$IDENTITY_SUPPORT"; }
 _tenant_xmpp_listener_pids() { printf '%s\n' "$LISTENER_PID"; }
@@ -534,10 +535,11 @@ run_start() {
 for INIT_SYSTEM in systemd openrc; do
   STATUS_COMMIT=abc12345 IDENTITY_SUPPORT=yes STATUS_FIELDS=yes
   RESTART_REPLACES_BRIDGE=false
+  : >"$BRIDGE_RESTARTS"
   LISTENER_PID=4101 MANAGED_PID=4202 LISTENER_EXE="$EXPECTED_EXE"
   run_start
   if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *"listener pid=4101"* \
-      && "$START_OUTPUT" == *"$OLD_EXE"* ]]; then
+      && "$START_OUTPUT" == *"$OLD_EXE"* && ! -s "$BRIDGE_RESTARTS" ]]; then
     pass "$INIT_SYSTEM start rejects an old deleted bridge holding the port"
   else
     fail "$INIT_SYSTEM stale-listener start (rc=$START_RC): $START_OUTPUT"
@@ -557,6 +559,16 @@ for INIT_SYSTEM in systemd openrc; do
     fail "$INIT_SYSTEM deleted-exe start (rc=$START_RC): $START_OUTPUT"
   fi
 
+  : >"$BRIDGE_RESTARTS"
+  FAIL_PROC_STAT=true
+  run_start
+  if [[ "$START_RC" -ne 0 && ! -s "$BRIDGE_RESTARTS" ]]; then
+    pass "$INIT_SYSTEM unreadable identity fails verification without restarting"
+  else
+    fail "$INIT_SYSTEM unreadable identity authorized a restart or passed verification"
+  fi
+  FAIL_PROC_STAT=false
+
   # WI#1091: the exact upgrade failure. The managed child outlived a rebuild,
   # so its inode is stale; one restart must replace it so start converges
   # instead of stopping an otherwise healthy tenant.
@@ -565,7 +577,9 @@ for INIT_SYSTEM in systemd openrc; do
   LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
   RESTART_REPLACES_BRIDGE=true
   run_start
-  if [[ "$START_RC" -eq 0 && "$(wc -l <"$BRIDGE_RESTARTS")" -eq 1 \
+  expected_unit=xmpp-bridge-fixture
+  [[ "$INIT_SYSTEM" != systemd ]] || expected_unit+=.service
+  if [[ "$START_RC" -eq 0 && "$(cat "$BRIDGE_RESTARTS")" == "$expected_unit" \
       && "$START_OUTPUT" == *'running a stale executable'* \
       && "$START_OUTPUT" == *'commit=abc12345'* ]]; then
     pass "$INIT_SYSTEM start replaces a stale bridge after a rebuild and verifies the new build"
@@ -632,7 +646,7 @@ if [[ -x "$live_binary" ]]; then
   "$fixture/live-bridge" 30 &
   live_pid=$!
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    [[ -e "/proc/$live_pid/exe" ]] && break
+    [[ "$(command readlink -- "/proc/$live_pid/exe" 2>/dev/null)" == "$fixture/live-bridge" ]] && break
     command sleep 0.05
   done
   if _exe_matches_path "$live_pid" "$fixture/live-bridge"; then

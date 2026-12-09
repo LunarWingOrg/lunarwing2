@@ -1142,17 +1142,19 @@ _tenant_xmpp_status() {  # <tenant>; authenticated status without exposing its t
     "http://127.0.0.1:${port}/v1/status" 2>/dev/null
 }
 
-# True when <pid> now runs the executable currently on disk at <path>. Compares
-# the device and inode behind /proc/<pid>/exe with the path's, so a process
-# that outlived a rebuild of the same path is a mismatch, not a match on the
-# identical path string (WI#1091). An inode match also proves the running
-# process uses the file at that path; a " (deleted)" suffix never passes.
-_exe_matches_path() {  # <pid> <path>
+# Compare the device and inode of the running executable with the file on disk.
+# Return 1 for a proven mismatch and 2 when identity is unavailable.
+_exe_identity() {  # <pid> <path>; return 2 when either identity cannot be read
   local pid="$1" path="$2" proc_id file_id
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  proc_id="$(stat -Lc '%d:%i' -- "/proc/$pid/exe" 2>/dev/null)" || return 1
-  file_id="$(stat -Lc '%d:%i' -- "$path" 2>/dev/null)" || return 1
-  [[ -n "$proc_id" && "$proc_id" == "$file_id" ]]
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 2
+  proc_id="$(stat -Lc '%d:%i' -- "/proc/$pid/exe" 2>/dev/null)" || return 2
+  file_id="$(stat -Lc '%d:%i' -- "$path" 2>/dev/null)" || return 2
+  [[ "$proc_id" =~ ^[0-9]+:[0-9]+$ && "$file_id" =~ ^[0-9]+:[0-9]+$ ]] || return 2
+  [[ "$proc_id" == "$file_id" ]]
+}
+
+_exe_matches_path() {
+  _exe_identity "$@"
 }
 
 # True when the kernel renders /proc/<pid>/exe with the " (deleted)" suffix,
@@ -1266,11 +1268,13 @@ _restart_tenant_xmpp_bridge() {  # <tenant>
 # is not the file now on disk (or was deleted from it). Only then is a restart
 # the right remedy; a foreign process holding the port is not.
 _tenant_xmpp_bridge_is_stale() {  # <tenant> <expected_exe>
-  local name="$1" expected_exe="$2" managed_pid
+  local name="$1" expected_exe="$2" managed_pid listener_pids port rc=0
   managed_pid="$(_tenant_xmpp_managed_pid "$name" 2>/dev/null)" || return 1
-  [[ -n "$managed_pid" ]] || return 1
-  _exe_matches_path "$managed_pid" "$expected_exe" && return 1
-  return 0
+  port="$(ports_get "$name" bridge)" || return 1
+  listener_pids="$(_tenant_xmpp_listener_pids "$port" 2>/dev/null)" || return 1
+  [[ -n "$managed_pid" && "$listener_pids" == "$managed_pid" ]] || return 1
+  _exe_identity "$managed_pid" "$expected_exe" || rc=$?
+  [[ "$rc" -eq 1 ]]
 }
 
 _start_tenant_init_services() {
@@ -2476,7 +2480,7 @@ openrc_service_state() {
 #
 # PID records are checked as byte streams BEFORE command substitution can
 # discard NULs; only surrounding whitespace is stripped. A resolved PID must
-# also be tenant-owned and /proc/<pid>/exe must match the canonical launch path
+# also be tenant-owned and /proc/<pid>/exe must match the device and inode at
 # $(tenant_repo)/target/${PROFILE}/lunarwing used by both service renderers.
 # Neither a tenant path in arbitrary arguments nor a forged argv[0] establishes
 # daemon identity (WI#268 / !1276 review). Use the same LUNARWING_MT_PROFILE as
@@ -2539,9 +2543,7 @@ _daemon_pid_belongs_to_tenant() {
   [[ -d "/proc/$pid" ]] || return 1
   uid="$(id -u "$name" 2>/dev/null)" || return 1
   [[ "$(stat -c %u "/proc/$pid" 2>/dev/null || echo -1)" == "$uid" ]] || return 1
-  # WI#1091: inode equality, not path-string equality. A daemon that outlived a
-  # rebuild of the same path holds the old inode and renders " (deleted)";
-  # comparing paths would reject the tenant's own post-upgrade daemon.
+  # A daemon running the replaced inode must still fail verification.
   _exe_matches_path "$pid" "$(tenant_repo "$name")/target/${PROFILE}/lunarwing"
 }
 
