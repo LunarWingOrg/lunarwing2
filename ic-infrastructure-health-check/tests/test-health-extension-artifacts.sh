@@ -199,6 +199,14 @@ output="$(run_check "$cave_state" "$repo")"; rc=$?
 assert_eq "$rc" "0" "current suffixed and bare-name artifacts are healthy"
 assert_eq "$(jq -r '.status' <<<"$output")" "healthy" "the negative control is healthy"
 
+# The bare-name pin reports lagging too, matching the CLI verdict.
+printf '%s\n' '{"version":"0.1.13","wit_version":"0.3.0"}' \
+  >"$cave_state/tools/ssh-tool.capabilities.json"
+output="$(run_check "$cave_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a stale bare-name ssh-tool degrades the health check"
+assert_contains "$output" "ssh-tool: installed build 0.1.13 lags registry baseline 0.1.14" \
+  "the health check still resolves the bare-name registry entry"
+
 # ── No state directory is not a failure ─────────────────────────────────────
 output="$(run_check "$FIXTURE/missing-state" "$repo")"; rc=$?
 assert_eq "$rc" "0" "a tenant without a state directory stays healthy"

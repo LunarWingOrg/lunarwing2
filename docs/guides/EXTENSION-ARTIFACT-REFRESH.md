@@ -32,8 +32,12 @@ artifact to:
   `git rev-parse HEAD` at install time.
 
 Release and commit are recorded for outputs from a successful managed build.
-Standalone installs preserve prior identity for matching bytes and version.
-An artifact without a matching earlier entry is recorded as `rebuilt: false` with no release/commit
+Standalone installs preserve the prior build provenance (`release`,
+`source_commit`, `rebuilt`) for matching bytes and version, but re-resolve the
+registry identity (`registry_name`, `registry_version`, `source`) from the
+checkout, so a record written before the exact-name registry lookup cannot
+keep an `unknown` baseline forever (WI#1106). An artifact without a matching
+earlier entry is recorded as `rebuilt: false` with no release/commit
 claim. The record's top-level `skipped` count says how many artifacts this
 install carried over. Run `install-wasm` without a fresh build and a stale
 artifact still reads as stale — it is never re-stamped with the new release.
