@@ -26,7 +26,7 @@ trap 'rm -rf "$ROOT"' EXIT
 # no sudo, so route the drop through runuser. As the invoking user there is no
 # drop at all (the writer detects id -un == tenant).
 if [[ "$(id -un)" == root ]]; then
-  name=nobody
+  FIXTURE_TENANT=nobody
   chmod 755 "$ROOT"
   sudo() {
     [[ "$1" == -u && "$2" == nobody ]] || return 1
@@ -34,7 +34,7 @@ if [[ "$(id -un)" == root ]]; then
     runuser -u nobody -- "$@"
   }
 else
-  name="$(id -un)"
+  FIXTURE_TENANT="$(id -un)"
 fi
 pass=0
 fail=0
@@ -50,8 +50,8 @@ state="$ROOT/state"
 repo="$ROOT/ic"
 mkdir -p "$state/tools" "$state/channels" "$repo/registry/tools" "$repo/registry/channels"
 # The atomic writer's parent policy: tenant-owned directories, no root writes.
-if [[ "$name" == nobody ]]; then
-  chown -R "$name" "$ROOT"
+if [[ "$FIXTURE_TENANT" == nobody ]]; then
+  chown -R "$FIXTURE_TENANT" "$ROOT"
 fi
 chmod 755 "$state" "$state/tools" "$state/channels"
 
@@ -103,7 +103,7 @@ assert_contains "$(cat "$ROOT/git-argv.log")" "safe.directory=$repo" \
 rm -rf "$repo/.git"
 
 # --- A fresh record captures artifact identity, not the daemon version ---
-extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
 record="$(extension_artifacts_file "$state")"
 assert_eq "$(jq -r '.release' "$record")" "2.2.4" "record carries checkout release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].artifact_version' "$record")" "2.2.4" \
@@ -128,7 +128,7 @@ for pid in 1 2 3 4 5 6 7 8; do
   ln -s "$victim" "$record.tmp.$pid"
 done
 ln -s "$victim" "$record.tmp.$$"
-( extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp ) \
+( extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp ) \
   && ok "recording succeeds behind planted temp-name links" \
   || bad "recording was redirected by a planted temp-name link" "write failed"
 assert_eq "$(sha256sum "$victim" | awk '{print $1}')" "$victim_sha" \
@@ -144,7 +144,7 @@ record_link_victim="$ROOT/record-link-victim"
 printf 'record destination must stay unchanged\n' >"$record_link_victim"
 mv "$record" "$ROOT/prior-record"
 ln -s "$record_link_victim" "$record"
-if extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp; then
+if extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp; then
   bad "recording accepted a symlink at the record destination" "write succeeded"
 else
   ok "recording refuses a symlink at the record destination"
@@ -169,7 +169,7 @@ staged_dir="$(mktemp -d)"
   }
   TMPDIR="$staged_dir"
   export TMPDIR
-  if extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp; then
+  if extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp; then
     exit 1
   fi
 ) && ok "a final producer failure propagates" || bad "a failed producer returned success" "rc=0"
@@ -182,7 +182,7 @@ mv -- "$prior_record" "$record"
 
 # --- Repeating the write is safe and keeps the same artifact bytes ---
 shell_sha="$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")"
-extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
 assert_eq "$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")" "$shell_sha" \
   "repeated refresh keeps installed artifact bytes"
 assert_eq "$(jq -r '.artifacts | length' "$record")" "2" \
@@ -215,7 +215,7 @@ assert_contains "$verify_output" "refresh-extensions <tenant>" \
 
 # A refresh (install-wasm copies the unchanged bytes, then records them)
 # clears the lag without discarding tenant configuration.
-extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   ok "refresh after a no-source-change release transition verifies"
 else
@@ -236,7 +236,7 @@ jq '.artifacts["shell-tool"].release = "2.2.2" |
     .artifacts["shell-tool"].source_commit = "e484a026b51125506aa85770f156debd865b2cdc"' \
   "$record" >"$record.tmp"
 mv "$record.tmp" "$record"
-extension_artifacts_write "$state" "$repo" "$name" channels/xmpp
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" channels/xmpp
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.2" \
   "a skipped artifact keeps its recorded build release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "true" \
@@ -255,7 +255,7 @@ assert_contains "$verify_output" "LAGGING: shell-tool: artifact built by release
 
 # --- A skipped artifact with no prior entry has no provenance to trust ---
 rm -f "$record"
-extension_artifacts_write "$state" "$repo" "$name" channels/xmpp
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" channels/xmpp
 assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "false" \
   "an unrecorded skipped artifact is marked as not rebuilt"
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "unknown" \
@@ -274,7 +274,7 @@ assert_contains "$verify_output" "LAGGING: shell-tool: artifact was not rebuilt 
 # registry baseline the checkout actually ships.
 jq '.version = "0.1.0"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
 mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
-extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
 assert_eq "$(jq -r '.artifacts["xmpp"].artifact_version' "$record")" "0.1.0" \
   "the record carries the installed build's own version"
 assert_eq "$(jq -r '.artifacts["xmpp"].registry_version' "$record")" "0.1.28" \
@@ -288,7 +288,7 @@ assert_contains "$verify_output" "LAGGING: xmpp: installed build 0.1.0 lags regi
   "the lag is reported against the registry baseline, not the record"
 jq '.version = "0.1.28"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
 mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
-extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
 
 # --- A moved registry baseline flags the unchanged installed artifact ---
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
@@ -402,7 +402,7 @@ rm -f "$record"
 cave_state="$ROOT/cave-state"
 mkdir -p "$cave_state/tools"
 chmod 755 "$cave_state" "$cave_state/tools"
-if [[ "$name" == nobody ]]; then chown -R "$name" "$cave_state"; fi
+if [[ "$FIXTURE_TENANT" == nobody ]]; then chown -R "$FIXTURE_TENANT" "$cave_state"; fi
 cat >"$repo/registry/tools/cavepony-tool.json" <<'JSON'
 {"name":"cavepony-tool","version":"0.4.18"}
 JSON
@@ -411,7 +411,7 @@ cat >"$repo/registry/tools/ssh.json" <<'JSON'
 JSON
 printf 'cavepony component\n' >"$cave_state/tools/cavepony-tool.wasm"
 printf '{"version":"0.4.0"}\n' >"$cave_state/tools/cavepony-tool.capabilities.json"
-extension_artifacts_write "$cave_state" "$repo" "$name" tools/cavepony-tool
+extension_artifacts_write "$cave_state" "$repo" "$FIXTURE_TENANT" tools/cavepony-tool
 cave_record="$(extension_artifacts_file "$cave_state")"
 assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_name' "$cave_record")" "cavepony-tool" \
   "the exact suffixed registry entry wins over the stripped name"
@@ -434,7 +434,7 @@ jq '.artifacts["cavepony-tool"].registry_name = "cavepony" |
     .artifacts["cavepony-tool"].registry_version = "unknown"' \
   "$cave_record" >"$cave_record.tmp"
 mv "$cave_record.tmp" "$cave_record"
-extension_artifacts_write "$cave_state" "$repo" "$name"
+extension_artifacts_write "$cave_state" "$repo" "$FIXTURE_TENANT"
 assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_name' "$cave_record")" "cavepony-tool" \
   "a preserved entry refreshes its stale registry name"
 assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_version' "$cave_record")" "0.4.18" \
@@ -465,7 +465,7 @@ assert_contains "$cave_output" \
 printf '{"version":"0.4.18"}\n' >"$cave_state/tools/cavepony-tool.capabilities.json"
 printf 'ssh component\n' >"$cave_state/tools/ssh-tool.wasm"
 printf '{"version":"0.1.14"}\n' >"$cave_state/tools/ssh-tool.capabilities.json"
-extension_artifacts_write "$cave_state" "$repo" "$name" tools/cavepony-tool tools/ssh-tool
+extension_artifacts_write "$cave_state" "$repo" "$FIXTURE_TENANT" tools/cavepony-tool tools/ssh-tool
 assert_eq "$(jq -r '.artifacts["ssh-tool"].registry_name' "$cave_record")" "ssh" \
   "a bare-name registry entry still resolves after stripping -tool"
 assert_eq "$(jq -r '.artifacts["ssh-tool"].registry_version' "$cave_record")" "0.1.14" \
@@ -497,11 +497,11 @@ _run_tenant_build() { printf 'build %s\n' "$2" >>"$ROOT/refresh.steps"; }
 install_wasm_tenant() {
   [[ "${2:-}" == built ]] || return 1
   printf 'install\n' >>"$ROOT/refresh.steps"
-  # The stubbed installer receives the tenant label `demo`, but the real
-  # atomic writer drops to `sudo -u <name>` under root. Use the fixture
-  # tenant (`nobody` under root, current user otherwise) so the privilege
-  # drop succeeds regardless of the label the refresh verb passed.
-  extension_artifacts_write "$state" "$repo" "$name" tools/shell-tool channels/xmpp
+  # refresh_extensions_tenant has `local name="$1"` which shadows the fixture
+  # `$name`, so the stubbed installer receives `demo` as its argument. The
+  # atomic writer drops to `sudo -u <name>` under root; the fixture tenant is
+  # `nobody` (root) or the current user. Use FIXTURE_TENANT set at the top.
+  extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
 }
 tenant_exists_in_registry() { return 0; }
 sanitize_name() { printf '%s' "$1"; }
