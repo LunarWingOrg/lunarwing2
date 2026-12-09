@@ -79,6 +79,10 @@ patch_weechat_caps() { :; }
 patch_ssh_tool_allowlist() { :; }
 configure_gotify_capabilities() { :; }
 chown() {
+  if [[ "$1" == -hR ]]; then
+    [[ "$2" == -- && "$3" == "$fixture_tenant:$(id -g "$fixture_tenant")" ]] || return 1
+    [[ "${fixture_fail_handoff:-0}" != 1 ]] || return 1
+  fi
   if [[ "$(id -u)" -eq 0 ]]; then
     command chown "$@"
   fi
@@ -170,6 +174,23 @@ check_copied_bytes_are_unverified() {  # <fixture_state> <key>
   [[ "$(jq -r '.release' <<<"$entry")" == "unknown" ]] || return 1
   [[ "$(jq -r '.source_commit' <<<"$entry")" == "unknown" ]] || return 1
 }
+
+# An ownership failure must stop even when the caller checks the status
+# explicitly (which suppresses Bash errexit inside the function).
+if handoff_output="$({
+  fixture_fail_handoff=1
+  PATH="$fixture_path" install_wasm_tenant demo
+} 2>&1)"; then
+  bad "standalone install accepted a failed ownership handoff" "$handoff_output"
+else
+  assert_contains "$handoff_output" "WASM ownership handoff failed" \
+    "standalone install reports a failed ownership handoff"
+fi
+if [[ -e "$record" ]]; then
+  bad "failed ownership handoff published a provenance record" "$record"
+else
+  ok "failed ownership handoff leaves no provenance record"
+fi
 
 # ── Standalone install: cached bytes are copied, never claimed as built ─────
 PATH="$fixture_path" install_wasm_tenant demo

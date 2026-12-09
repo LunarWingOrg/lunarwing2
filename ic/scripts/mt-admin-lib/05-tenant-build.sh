@@ -3139,7 +3139,10 @@ install_wasm_tenant() {
   # The tenant-side artifact record writer requires tenant ownership of the
   # parent and any existing record. Complete the ownership handoff and
   # tenant-specific capability patches before publishing it (WI#1099).
-  chown -R "$name:$name" "$channels_dir" "$tools_dir"
+  local tenant_gid
+  tenant_gid="$(id -g "$name")" || die "cannot resolve primary group for tenant '$name'"
+  chown -hR -- "$name:$tenant_gid" "$channels_dir" "$tools_dir" \
+    || die "WASM ownership handoff failed for tenant '$name'; artifact record was not published"
   # The tenant-UID writer requires both the channel directory and the copied
   # capabilities file to be tenant-owned before it can replace the file.
   # Source caps contain generic 9001/6681 ports, not this tenant's ports.
