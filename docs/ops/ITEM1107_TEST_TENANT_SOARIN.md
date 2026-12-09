@@ -82,11 +82,51 @@ taken from this branch at `c406a4da7`.
 
 ## Build record (build-tenant)
 
-_(to be filled in)_
+```bash
+sudo bash ic/scripts/lunarwing-mt-admin.sh build-tenant soarin --with-wasm
+```
+
+- Daemon release binary built in **7m59s** from the tenant clone at
+  `c406a4da7` (this branch).
+- xmpp-bridge reports `version=2.2.4, commit=c406a4da`.
+- WASM lane: **12 installed, 1 skipped** — channels `multica`, `weechat`,
+  `xmpp` (darkirc correctly skipped: tenant darkirc disabled); tools
+  `cavepony-tool`, `gitlab-tool`, `gotify-tool`, `llm-context-tool`,
+  `multica-bridge-tool`, `ssh-tool`, `vision-analyze-tool`,
+  `voice-transcribe-tool`, `web-search-tool`.
+- WeeChat caps patched to the tenant's ports at install time
+  (`relay=http://127.0.0.1:10035 adapter=http://127.0.0.1:10039`).
+- Installed `weechat` artifact declares **0.2.22** — the current registry pin.
+- `verify-extensions soarin`: **all 12 verified against release 2.2.4** and
+  `state/tools/extension-artifacts.json` records `"rebuilt": true` for every
+  artifact. The v2.2.4.0 F1 regression reported in !3125 (`rebuilt: false`
+  for every artifact) is **fixed** here by `00a5e63f9` (item-1103,
+  "fix installed-artifact build evidence and -tool registry resolution").
+- The unconditional `Reminder: set your LLM provider API key …` (F5 in the
+  !3125 report) is still printed even though the key was supplied at
+  add-tenant.
 
 ## Startup record (start-tenant)
 
-_(to be filled in)_
+`mt-admin status soarin`: `lunarwing-pg-soarin`, `lunarwing-soarin`,
+`xmpp-bridge-soarin`, `lunarwing-weechat-soarin`,
+`lunarwing-weechat-adapter-soarin`, `lunarwing-vision-soarin` and
+`lunarwing-vision-soarin-sup` all **started**; unselected worker units are
+absent; LunarVision healthy on 20035/20036.
+
+Daemon startup, relevant lines:
+
+```
+Loaded WASM channels from directory count=3 channels=["multica","weechat","xmpp"]
+WeeChat Relay channel starting (relay configured: true, ws adapter configured: true, connection mode: auto)
+Connected to WeeChat 4.10.0 (API v0.6.0)
+Found 0 IRC buffers
+WeeChat ingest mode: longpoll (seeded cursor 0)
+```
+
+`multica` fails to start (`required field 'multica_url' is not configured`) —
+expected for an unconfigured channel and consistent with earlier tenant
+reports.
 
 ## WeeChat fixture and message exchange
 
