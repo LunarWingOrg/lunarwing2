@@ -254,6 +254,10 @@ mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 # A truncated/unparseable record yields no rows; without an explicit integrity
 # check the verifier would see checked=0 and report the empty-record success.
 printf '{"version":1,"artifacts":{' >"$record"
+# The installed artifacts are still readable, so the corrupt case must also
+# carry the per-artifact baseline scan a missing record gets.
+jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "corrupt JSON record passed verification" "$corrupt_output"
 else
@@ -261,6 +265,10 @@ else
 fi
 assert_contains "$corrupt_output" "UNVERIFIED: install record at $record is corrupt or unreadable" \
   "corrupt-record diagnostic is explicit"
+assert_contains "$corrupt_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
+  "a corrupt record still reports per-artifact baseline lag"
+jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
+mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
 printf '{"version":1,"artifacts":[]}' >"$record"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then

@@ -309,6 +309,10 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     else error("invalid install record") end
   ' "$record" 2>/dev/null)"; then
     say "UNVERIFIED: install record at $record is corrupt or unreadable"
+    # Nothing in the record can be proven, but the installed artifacts are
+    # still on disk: give them the same capabilities-vs-baseline scan a missing
+    # record gets, so the worse case is not also the less informative one.
+    extension_artifacts_verify_unrecorded "$state_dir" "$repo" || true
     say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite it"
     return 1
   fi
