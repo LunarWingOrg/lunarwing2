@@ -98,6 +98,34 @@ registry_baseline() {  # <repo> <tools|channels> <registry_name>
   jq -r '.version // empty' "$manifest" 2>/dev/null || true
 }
 
+# Compare every installed capabilities version with the registry baseline the
+# checkout ships. Used when there is no provenance record and, after a corrupt
+# one, so the corrupt case still names each lagging artifact instead of only the
+# record. Appends one issue per lagging artifact to the named array, adds the
+# scanned artifact count to the named counter, and returns how many lagged.
+scan_unrecorded_artifacts() {  # <state_dir> <repo> <issues-array-name> <checked-var-name>
+  local state_dir="$1" repo="$2"
+  local -n scan_issues="$3" scan_checked="$4"
+  local kind caps name registry_name installed_version baseline lagging=0
+  for kind in tools channels; do
+    for caps in "$state_dir/$kind"/*.capabilities.json; do
+      [[ -f "$caps" ]] || continue
+      scan_checked=$((scan_checked + 1))
+      name="$(basename -- "$caps" .capabilities.json)"
+      registry_name="$name"
+      [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
+      installed_version="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
+      baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
+      if [[ -n "$installed_version" && -n "$baseline" ]] \
+        && version_is_older "$installed_version" "$baseline"; then
+        scan_issues+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION <tenant>)")
+        lagging=$((lagging + 1))
+      fi
+    done
+  done
+  return "$lagging"
+}
+
 instances='[]'
 issues='[]'
 overall="healthy"
@@ -145,9 +173,13 @@ probe_one() {  # <tenant> <state_dir> <repo>
       if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
       else error("invalid install record") end
     ' "$record" 2>/dev/null)"; then
-      inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
+      inst_issues+=("install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0
+      # The installed artifacts are still readable; scan them exactly as a
+      # missing record is scanned so this case names every baseline lag too.
+      scan_unrecorded_artifacts "$state_dir" "$repo" inst_issues checked
+      lagging=$((lagging + $?))
     fi
     local key file expected_sha expected_release expected_commit
     local expected_registry expected_artifact expected_name expected_kind expected_rebuilt
@@ -227,23 +259,8 @@ probe_one() {  # <tenant> <state_dir> <repo>
     # No record (a pre-WI#1085 install). The capabilities version is still
     # comparable with the registry baseline shipped by the checkout, which
     # catches an artifact stranded across a release that re-pinned it.
-    local kind caps name registry_name installed_version baseline
-    for kind in tools channels; do
-      for caps in "$state_dir/$kind"/*.capabilities.json; do
-        [[ -f "$caps" ]] || continue
-        checked=$((checked + 1))
-        name="$(basename -- "$caps" .capabilities.json)"
-        registry_name="$name"
-        [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
-        installed_version="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
-        baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
-        if [[ -n "$installed_version" && -n "$baseline" ]] \
-          && version_is_older "$installed_version" "$baseline"; then
-          inst_issues+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION <tenant>)")
-          lagging=$((lagging + 1))
-        fi
-      done
-    done
+    scan_unrecorded_artifacts "$state_dir" "$repo" inst_issues checked
+    lagging=$((lagging + $?))
   fi
 
   local status="healthy" inst_exit=0

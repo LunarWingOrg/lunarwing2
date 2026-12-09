@@ -124,12 +124,20 @@ assert_contains "$output" "does not match its install record" "drift names the r
 # ── A corrupt record is degraded, never an empty-install pass ───────────────
 printf '{"version":1,"artifacts":{' >"$state/tools/extension-artifacts.json"
 printf 'shell component\n' >"$state/tools/shell-tool.wasm"
+# The installed artifacts are still readable, so a corrupt record must also
+# carry the per-artifact baseline scan a missing record gets.
+printf '%s\n' '{"version":"2.2.2","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
 output="$(run_check "$state" "$repo")"; rc=$?
 assert_eq "$rc" "1" "a corrupt install record degrades the check"
 assert_eq "$(jq -r '.status' <<<"$output")" "degraded" "corrupt record status is degraded"
 assert_contains "$output" "corrupt or unreadable" "the corrupt-record diagnostic is explicit"
 assert_contains "$output" "refresh-extensions" \
   "the corrupt-record diagnostic carries the actionable command"
+assert_contains "$output" "installed build 2.2.2 lags registry baseline 2.2.4" \
+  "a corrupt record still reports per-artifact baseline lag"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
 
 # A valid but empty artifacts object is a real empty install and stays healthy.
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
