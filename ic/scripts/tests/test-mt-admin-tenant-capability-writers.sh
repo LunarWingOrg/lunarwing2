@@ -117,6 +117,69 @@ if [[ "$EUID" == 0 ]]; then
   [[ "$(jq -r '.config.ws_adapter_url' "$wc_caps")" == http://127.0.0.1:18006 ]]
   install_wasm_tenant "$name"
   [[ "$(jq -r '.config.relay_url' "$wc_caps")" == http://127.0.0.1:18005 ]]
+
+  # WI#1099: every write into a tenant-owned install directory must refuse a
+  # planted symlink rather than following it as root. Run the real installer,
+  # including root's directory preparation and the root-to-nobody file write.
+  set +e
+  install_refusal_is_safe() {  # <symlinked-destination>
+    local wi1099_dest="$1"
+    if ( install_wasm_tenant "$name" ) >"$fixture/install-refusal.log" 2>&1; then
+      echo "FAIL: symlinked WASM destination was accepted: $wi1099_dest" >&2
+      exit 1
+    fi
+    [[ "$(<"$sentinel")" == untouched && -L "$wi1099_dest" ]] || {
+      echo "FAIL: install followed a planted symlink: $wi1099_dest" >&2
+      exit 1
+    }
+  }
+
+  rm -f "$wc_caps"
+  ln -s "$sentinel" "$wc_caps"
+  install_refusal_is_safe "$wc_caps"
+  printf 'PASS: capability-file symlink leaves the outside target unchanged\n'
+  rm -f "$wc_caps"
+  install_wasm_tenant "$name" >/dev/null
+
+  channel_wasm="$fixture/state/channels/weechat.wasm"
+  rm -f "$channel_wasm"
+  ln -s "$sentinel" "$channel_wasm"
+  install_refusal_is_safe "$channel_wasm"
+  printf 'PASS: WASM destination symlink leaves the outside target unchanged\n'
+  rm -f "$channel_wasm"
+  install_wasm_tenant "$name" >/dev/null
+
+  record="$fixture/state/tools/extension-artifacts.json"
+  rm -f "$record"
+  ln -s "$sentinel" "$record"
+  install_wasm_tenant "$name" >/dev/null
+  [[ "$(<"$sentinel")" == untouched && -L "$record" ]] || {
+    echo 'FAIL: the provenance record followed its planted symlink' >&2
+    exit 1
+  }
+  printf 'PASS: provenance-record symlink cannot redirect the record\n'
+
+  # Directory creation must not follow a symlink planted at a top-level
+  # install path into an outside directory either.
+  rm -rf -- "$fixture/state/channels"
+  outside_dir="$fixture/outside-unused-dir"
+  mkdir "$outside_dir"
+  ln -s "$outside_dir" "$fixture/state/channels"
+  test -L "$fixture/state/channels" || { echo 'FAIL: no directory link' >&2; exit 1; }
+  ( install_wasm_tenant "$name" ) >"$fixture/install-refusal.log" 2>&1
+  directory_rc=$?
+  if [[ "$directory_rc" -eq 0 ]]; then
+    cat "$fixture/install-refusal.log" >&2
+    echo 'FAIL: a symlinked WASM install directory was accepted' >&2
+    exit 1
+  fi
+  if [[ ! -L "$fixture/state/channels" ]] || [[ -n "$(find "$outside_dir" -mindepth 1 -print)" ]]; then
+    cat "$fixture/install-refusal.log" >&2
+    echo 'FAIL: the installer wrote through a symlinked install directory' >&2
+    exit 1
+  fi
+  printf 'PASS: a symlinked install directory is refused before root writes\n'
+
   # The rotation/worker tests cover root -> unprivileged tenant. Keep this
   # fixture focused on owner-side secret generation under a real login UID.
   printf 'PASS: fresh root-created WASM caps patched, tenant capability rewrites, symlink rejection, and producer-failure containment\n'
