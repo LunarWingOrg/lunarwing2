@@ -26,8 +26,9 @@ use lunarwing::bridge::ssh::{HostKeyMode, SSHHostConfig, SSHKeyType};
 use lunarwing::bridge::ssh_client::{self, connect_and_verify_host_key_with_policy};
 use lunarwing::bridge::ssh_hostkeys::HostKeyVerifier;
 use lunarwing::bridge::ssh_kex::SshKexPolicy;
-use russh::ChannelMsg;
+use russh::{Channel, ChannelMsg};
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 
 const HYBRID: &str = "mlkem768x25519-sha256";
 const CLASSICAL: &str = "curve25519-sha256";
@@ -432,6 +433,82 @@ async fn session_survives_a_rekey_and_reports_hybrid_each_time() {
         .await;
 }
 
+fn collect_channel_data(messages: impl IntoIterator<Item = ChannelMsg>) -> String {
+    let mut out = String::new();
+    // russh forwards ChannelMsg in wire order and removes the sender after
+    // Close, so wait() then yields None. ExitStatus is not an end-of-data signal.
+    for msg in messages {
+        if let ChannelMsg::Data { data } = msg {
+            out.push_str(&String::from_utf8_lossy(&data));
+        }
+    }
+    out
+}
+
+trait ChannelMessages {
+    async fn wait(&mut self) -> Option<ChannelMsg>;
+}
+
+impl<S> ChannelMessages for Channel<S>
+where
+    S: From<(russh::ChannelId, ChannelMsg)> + Send + Sync + 'static,
+{
+    async fn wait(&mut self) -> Option<ChannelMsg> {
+        Channel::wait(self).await
+    }
+}
+
+impl ChannelMessages for mpsc::Receiver<ChannelMsg> {
+    async fn wait(&mut self) -> Option<ChannelMsg> {
+        self.recv().await
+    }
+}
+
+async fn drain_channel_data(source: &mut impl ChannelMessages) -> String {
+    let mut messages = Vec::new();
+    while let Some(msg) = source.wait().await {
+        let closed = matches!(msg, ChannelMsg::Close);
+        messages.push(msg);
+        if closed {
+            break;
+        }
+    }
+    collect_channel_data(messages)
+}
+
+#[test]
+fn channel_data_after_exit_status_is_not_discarded() {
+    let messages = [
+        ChannelMsg::ExitStatus { exit_status: 0 },
+        ChannelMsg::Data {
+            data: b"2\n".to_vec().into(),
+        },
+        ChannelMsg::Eof,
+        ChannelMsg::Close,
+    ];
+    assert_eq!(collect_channel_data(messages), "2\n");
+}
+
+#[tokio::test]
+async fn live_channel_is_drained_to_definitive_close() {
+    let (sender, mut receiver) = mpsc::channel::<ChannelMsg>(10);
+    let handle = tokio::spawn(async move { drain_channel_data(&mut receiver).await });
+    sender
+        .send(ChannelMsg::ExitStatus { exit_status: 0 })
+        .await
+        .expect("live drain is waiting for messages");
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished());
+    sender
+        .send(ChannelMsg::Data {
+            data: b"2\n".to_vec().into(),
+        })
+        .await
+        .expect("channel remains open after ExitStatus");
+    sender.send(ChannelMsg::Close).await.expect("send Close");
+    assert_eq!(handle.await.expect("live drain joins"), "2\n");
+}
+
 #[tokio::test]
 async fn second_channel_opens_on_the_same_hybrid_session() {
     if !ssh_available() {
@@ -463,14 +540,7 @@ async fn second_channel_opens_on_the_same_hybrid_session() {
             .exec(true, format!("echo {attempt}").as_bytes())
             .await
             .expect("exec");
-        let mut out = String::new();
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.push_str(&String::from_utf8_lossy(&data)),
-                ChannelMsg::ExitStatus { .. } | ChannelMsg::Close => break,
-                _ => {}
-            }
-        }
+        let out = drain_channel_data(&mut channel).await;
         assert!(
             out.ends_with(&format!("{attempt}\n")),
             "channel {attempt}: {out:?}"
