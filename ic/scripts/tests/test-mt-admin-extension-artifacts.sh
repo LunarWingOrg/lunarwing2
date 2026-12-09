@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WI#1085: installed extension artifact provenance, refresh and drift
+# WI#1085/#1099: installed extension artifact provenance, refresh and drift
 # detection. Exercises the mt-admin-lib/18-extension-artifacts.sh helpers on a
 # fixture tenant state, with the `shell` tool as the motivating artifact: a
 # shell component built by the 2.2.2 release (e484a026) inside a checkout that
@@ -8,8 +8,15 @@ set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$(cd "$TEST_DIR/.." && pwd)"
+LIB_DIR="$SCRIPTS_DIR/mt-admin-lib"
+# shellcheck source=../mt-admin-lib/00-common.sh
+source "$LIB_DIR/00-common.sh"
 # shellcheck source=../mt-admin-lib/18-extension-artifacts.sh
-source "$SCRIPTS_DIR/mt-admin-lib/18-extension-artifacts.sh"
+source "$LIB_DIR/18-extension-artifacts.sh"
+
+darkirc_validate_root_owned_directory() { [[ -d "$1" && ! -L "$1" ]]; }
+eval "$(sed -n '/^darkirc_path_components_safe()/,/^}/p' "$LIB_DIR/05-tenant-build.sh")"
+eval "$(sed -n '/^write_tenant_file_atomic()/,/^}/p; /^tenant_jq()/,/^}/p; /^tenant_cat()/,/^}/p; /^tenant_chmod()/,/^}/p' "$LIB_DIR/06-env-generation.sh")"
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-extension-artifacts.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT
@@ -21,10 +28,30 @@ assert_eq() { [[ "$1" == "$2" ]] && ok "$3" || bad "$3" "got '$1', want '$2'"; }
 assert_contains() { [[ "$1" == *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<empty>}"; }
 
 say() { printf '%s\n' "$*"; }
+die() { printf 'die: %s\n' "$*" >&2; exit 1; }
+EXTENSION_ARTIFACTS_TENANT="$(id -un)"
+tenant="$EXTENSION_ARTIFACTS_TENANT"
+if [[ "$EUID" == 0 ]]; then
+  EXTENSION_ARTIFACTS_TENANT=nobody
+  chmod 755 "$ROOT"
+  sudo() {
+    [[ "$1" == -u && "$2" == nobody ]] || return 1
+    shift 2
+    runuser -u nobody -- "$@"
+  }
+  darkirc_validate_root_owned_directory() { return 0; }
+  saved_writer="$(declare -f extension_artifacts_write)"
+  eval "${saved_writer/extension_artifacts_write/real_extension_artifacts_write}"
+  extension_artifacts_write() {
+    chown -hR nobody "$1"
+    real_extension_artifacts_write "$@"
+  }
+fi
 
 state="$ROOT/state"
 repo="$ROOT/ic"
 mkdir -p "$state/tools" "$state/channels" "$repo/registry/tools" "$repo/registry/channels"
+chmod 755 "$state/tools" "$state/channels"
 
 # Tenant checkout at release 2.2.4; the committed release is 2.2.2.
 cat >"$repo/Cargo.toml" <<'TOML'
@@ -88,6 +115,37 @@ assert_eq "$(jq -r '.artifacts["xmpp"].artifact_version' "$record")" "0.1.28" \
 assert_eq "$(cat "$state/tools/unrelated-tenant-config")" "$before_config" \
   "recording does not touch unrelated tenant configuration"
 
+# --- WI#1099: a planted temp-name link cannot redirect the record write ---
+victim="$ROOT/outside-critical.conf"
+printf 'outside must stay unchanged\n' >"$victim"
+victim_sha="$(sha256sum "$victim" | awk '{print $1}')"
+for pid in 1 2 3 4 5 6 7 8; do
+  ln -s "$victim" "$record.tmp.$pid"
+done
+ln -s "$victim" "$record.tmp.$$"
+( extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp ) \
+  && ok "recording succeeds behind planted temp-name links" \
+  || bad "recording was redirected by a planted temp-name link" "write failed"
+assert_eq "$(sha256sum "$victim" | awk '{print $1}')" "$victim_sha" \
+  "a planted <record>.tmp.<pid> link never redirects the record write"
+assert_eq "$(jq -r '.release' "$record")" "2.2.4" \
+  "the record still lands at its real path behind planted links"
+rm -f "$record.tmp."{1..8} "$record.tmp.$$"
+
+record_link_victim="$ROOT/record-link-victim"
+printf 'record destination must stay unchanged\n' >"$record_link_victim"
+mv "$record" "$ROOT/prior-record"
+ln -s "$record_link_victim" "$record"
+if extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp; then
+  bad "recording accepted a symlink at the record destination" "write succeeded"
+else
+  ok "recording refuses a symlink at the record destination"
+fi
+assert_eq "$(cat "$record_link_victim")" "record destination must stay unchanged" \
+  "a symlink at the record destination is never followed"
+rm -f "$record"
+mv "$ROOT/prior-record" "$record"
+
 # --- Repeating the write is safe and keeps the same artifact bytes ---
 shell_sha="$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")"
 extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
@@ -135,6 +193,29 @@ assert_eq "$(jq -r '.release' "$record")" "2.2.4" \
   "refresh records the new release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.4" \
   "refresh records the new artifact provenance"
+
+# --- A final jq failure discards staging and preserves the committed record ---
+prior_record="$(mktemp)"
+cp -- "$record" "$prior_record"
+printf 'control record\n' >"$record"
+staged="$(mktemp -d)"
+(
+  jq() {
+    [[ " $* " == *' installed_at '* ]] || command jq "$@"
+    return 1
+  }
+  TMPDIR="$staged"
+  export TMPDIR
+  if extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp; then
+    exit 1
+  fi
+) && ok "a final producer failure propagates" || bad "a failed producer returned success" "rc=0"
+assert_eq "$(cat "$record")" "control record" "a failed producer cannot replace the prior record"
+assert_eq "$(find "$state/tools" -name '*.tmp.*' -print)" "" \
+  "a failed producer creates no tenant-side temp file"
+assert_eq "$(find "$staged" -mindepth 1 -print)" "" \
+  "a failed producer cleans its root-private staging file"
+mv -- "$prior_record" "$record"
 
 # --- A skipped build must not launder a stale artifact into "current" ---
 # install_wasm_tenant passes the artifacts whose source was not rebuilt; the

@@ -27,13 +27,26 @@ set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$(cd "$TEST_DIR/.." && pwd)"
-# shellcheck source=../mt-admin-lib/05-tenant-build.sh
-source "$SCRIPTS_DIR/mt-admin-lib/05-tenant-build.sh"
-# shellcheck source=../mt-admin-lib/18-extension-artifacts.sh
-source "$SCRIPTS_DIR/mt-admin-lib/18-extension-artifacts.sh"
+LIB_DIR="$SCRIPTS_DIR/mt-admin-lib"
+# shellcheck source=../lunarwing-mt-admin.sh
+source "$SCRIPTS_DIR/lunarwing-mt-admin.sh"
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-install-wasm.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT
+install_tenant="$(id -un)"
+safety_root="$ROOT/safety"
+mkdir -p "$safety_root"
+chmod 755 "$safety_root"
+if [[ "$EUID" == 0 ]]; then
+  install_tenant=nobody
+  chown nobody "$safety_root"
+  sudo() {
+    [[ "$1" == -u && "$2" == nobody ]] || return 1
+    shift 2
+    runuser -u nobody -- "$@"
+  }
+  darkirc_validate_root_owned_directory() { return 0; }
+fi
 fixture_repo="$ROOT/ic"
 fixture_state="$ROOT/fixture_state"
 fixture_home="$ROOT/fixture_home"
@@ -49,7 +62,7 @@ assert_contains() { [[ "$1" == *"$2"* ]] && ok "$3" || bad "$3" "output: ${1:-<e
 # them at run time, so plain functions that read the fixture globals suffice.
 say() { printf '%s\n' "$*"; }
 die() { printf 'die: %s\n' "$*" >&2; exit 1; }
-sanitize_name() { printf '%s' "$1"; }
+sanitize_name() { printf '%s' "$install_tenant"; }
 tenant_exists_in_registry() { return 0; }
 tenant_repo() { printf '%s' "$fixture_repo"; }
 tenant_state_dir() { printf '%s' "$fixture_state"; }
@@ -58,7 +71,6 @@ tenant_darkirc_enabled() { return 1; }
 patch_weechat_caps() { :; }
 patch_ssh_tool_allowlist() { :; }
 configure_gotify_capabilities() { :; }
-chown() { :; }
 
 # ── Fixture tenant checkout ─────────────────────────────────────────────────
 mkdir -p "$fixture_repo/registry/tools" "$fixture_repo/registry/channels" "$fixture_home" \
@@ -282,6 +294,106 @@ elif [[ "$?" -eq 1 ]]; then
   ok "the fixture fails when the standalone path supplies build evidence for cached bytes"
 else
   bad "the managed negative control failed to install" "expected a successful install"
+fi
+
+# ── WI#1099: installs never write through tenant-planted pathnames ─────────
+# The real tenant-side writer and privilege drop are used; safety_root has the
+# shape created by add-tenant rather than a root-owned test bypass.
+fixture_repo="$ROOT/safety-ic"
+fixture_state="$safety_root/state"
+fixture_home="$ROOT/safety-home"
+mkdir -p "$fixture_repo/registry/tools" "$fixture_repo/registry/channels" \
+  "$fixture_repo/channels-src/xmpp/target/wasm32-wasip2/release" \
+  "$fixture_repo/tools-src/shell/target/wasm32-wasip2/release" \
+  "$fixture_home/.cargo/bin"
+printf '[package]\nversion = "2.2.4"\n' >"$fixture_repo/Cargo.toml"
+printf 'safe xmpp\n' >"$fixture_repo/channels-src/xmpp/target/wasm32-wasip2/release/xmpp_channel.wasm"
+printf '{"version":"0.1.28"}\n' >"$fixture_repo/channels-src/xmpp/xmpp.capabilities.json"
+printf 'safe shell\n' >"$fixture_repo/tools-src/shell/target/wasm32-wasip2/release/shell_tool.wasm"
+printf '{"version":"2.2.4"}\n' >"$fixture_repo/tools-src/shell/shell-tool.capabilities.json"
+cat >"$fixture_home/.cargo/bin/wasm-tools" <<'STUB'
+#!/usr/bin/env bash
+printf 'tenant transformer must not execute\n' >>"$TRANSFORMER_MARKER"
+exit 42
+STUB
+chmod +x "$fixture_home/.cargo/bin/wasm-tools"
+TRANSFORMER_MARKER="$ROOT/transformer-called"
+victim="$ROOT/safety-victim"
+printf 'unmodified sentinel\n' >"$victim"
+PATH="$fixture_path" install_wasm_tenant demo >/dev/null
+assert_eq "$(jq -r '.release' "$(extension_artifacts_file "$fixture_state")")" "2.2.4" \
+  "safe installs work through tenant-owned state"
+[[ ! -e "$TRANSFORMER_MARKER" ]] \
+  && ok "install never executes a tenant-owned wasm-tools" \
+  || bad "install executed a tenant-owned transformer" "$TRANSFORMER_MARKER"
+
+declare -A symlink_probes=(
+  [xmpp.wasm]=channels
+  [xmpp.capabilities.json]=channels
+  [shell-tool.wasm]=tools
+  [shell-tool.capabilities.json]=tools
+  [extension-artifacts.json]=tools
+)
+for target in "${!symlink_probes[@]}"; do
+  rm -f "$fixture_state/${symlink_probes[$target]}/$target"
+  ln -s "$victim" "$fixture_state/${symlink_probes[$target]}/$target"
+done
+ln -s "$victim" "$fixture_state/tools/extension-artifacts.json.tmp.$$"
+prior_record="$(extension_artifacts_file "$ROOT/fixture_state")"
+record_sha="$(sha256sum "$prior_record" | awk '{print $1}')"
+if ( set +e; PATH="$fixture_path" install_wasm_tenant demo >/dev/null 2>&1 ); then
+  bad "install accepted tenant-planted destination symlinks" "install returned success"
+else
+  ok "install refuses tenant-planted destination symlinks"
+fi
+assert_eq "$(cat "$victim")" "unmodified sentinel" \
+  "every planted WASM/capability/temp symlink leaves the outside victim unchanged"
+assert_eq "$(sha256sum "$prior_record" | awk '{print $1}')" "$record_sha" \
+  "a refused install does not change a prior record"
+
+missing_dir_root="$safety_root/missing"
+mkdir -p "$missing_dir_root"
+if [[ "$EUID" == 0 ]]; then chown nobody "$missing_dir_root"; fi
+mv "$fixture_state" "$missing_dir_root/state"
+PATH="$fixture_path" install_wasm_tenant demo >/dev/null
+[[ -f "$fixture_state/tools/shell-tool.wasm" ]] \
+  && ok "a missing tenant state directory is created as the tenant" \
+  || bad "tenant state directory creation failed" "$fixture_state"
+mv "$missing_dir_root/state" "$fixture_state"
+
+legacy_root="$safety_root/legacy"
+mkdir -p "$legacy_root"
+cp -a "$fixture_state" "$legacy_root/state"
+legacy_dir="$legacy_root/state/channels"
+if [[ "$EUID" != 0 ]]; then
+  rm -rf "$legacy_dir"
+  ln -s "$safety_root/state/channels" "$legacy_dir"
+else
+  chown root:root "$legacy_dir"
+fi
+if ( set +e
+  fixture_state="$legacy_root/state"
+  PATH="$fixture_path" install_wasm_tenant demo >/dev/null 2>&1
+); then
+  bad "legacy foreign-owned state was mutated through a pathname" "install returned success"
+else
+  ok "legacy foreign-owned state requires operator repair"
+fi
+if [[ "$EUID" == 0 ]]; then
+  assert_eq "$(stat -c %U "$legacy_dir")" "root" \
+    "a refused legacy directory never receives a root ownership handover"
+fi
+
+symlink_root="$safety_root/symlink"
+mkdir -p "$symlink_root"
+ln -s "$ROOT/safety-victim-parent" "$symlink_root/state"
+if ( set +e
+  fixture_state="$symlink_root/state"
+  PATH="$fixture_path" install_wasm_tenant demo >/dev/null 2>&1
+); then
+  bad "install accepted a symlinked state directory" "install returned success"
+else
+  ok "install rejects a symlinked WASM state directory"
 fi
 
 if [[ "$fail" -ne 0 ]]; then
