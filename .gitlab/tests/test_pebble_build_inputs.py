@@ -259,29 +259,19 @@ class TaskShellToolchainPathTests(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, smoke)
 
-    def test_every_pebble_build_runs_the_ssh_image_smoke(self):
+    def test_every_pebble_build_smokes_the_candidate_before_promotion(self):
         build_lib = (ROOT / "ic/scripts/mt-admin-lib/05-tenant-build.sh").read_text(encoding="utf-8")
-        self.assertIn('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$build_tag"', build_lib)
-        self.assertLess(
-            build_lib.index('"$smoke_script" ssh "$build_tag"'),
-            build_lib.index('"$smoke_script" image "$fat_candidate"'),
-        )
+        pebble_build = build_lib.split("build_pebble_worker() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn('output_tag="$(worker_image_ref pebble)"', pebble_build)
+        self.assertIn('build_tag="${output_tag}-candidate-$$"', pebble_build)
+        ssh_probe = pebble_build.index('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$build_tag"')
+        fat_probe = pebble_build.index('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$build_tag"')
+        promote = pebble_build.index('"$CONTAINER_RT" tag "$build_tag" "$output_tag"')
+        self.assertLess(ssh_probe, fat_probe)
+        self.assertLess(fat_probe, promote)
 
-    def test_fat_pebble_builds_run_the_smoke_probe(self):
-        # mt-admin wires the smoke script into WITH_TOOLCHAINS=true builds:
-        # fat builds target a candidate tag, the smoke runs against it with
-        # the build's own container runtime, and the output tag is only
-        # re-tagged after the probe passes (WI#334). WI#527/TD-14: the output
-        # tag honours LUNARWING_WORKER_IMAGE_TAG via worker_image_ref. WI#527
-        # TO-6: the fat staging tag is derived from that output tag, so two
-        # concurrent builds (another tenant's upgrade) cannot share it. WI#539:
-        # the host-executed helper stays in the operator checkout; tenant image
-        # contexts are operator-owned archives of the validated tenant commit.
+    def test_smoke_helper_resolves_from_mt_admin(self):
         build_lib = (ROOT / "ic/scripts/mt-admin-lib/05-tenant-build.sh").read_text(encoding="utf-8")
-        self.assertIn('fat_candidate="${output_tag}-candidate"', build_lib)
-        self.assertIn('CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$fat_candidate"', build_lib)
-        self.assertIn('"$CONTAINER_RT" tag "$fat_candidate" "$output_tag"', build_lib)
-        self.assertIn('output_tag="$(worker_image_ref pebble)"', build_lib)
         # WI#1089: the smoke helper is an operator-side tool, so its default
         # resolves from mt-admin's own location rather than from
         # LUNARWING_ROOT, which callers legitimately point at a tenant source
