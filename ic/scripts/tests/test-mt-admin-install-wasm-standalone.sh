@@ -78,7 +78,11 @@ tenant_darkirc_enabled() { return 1; }
 patch_weechat_caps() { :; }
 patch_ssh_tool_allowlist() { :; }
 configure_gotify_capabilities() { :; }
-chown() { :; }
+chown() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    command chown "$@"
+  fi
+}
 
 # ── Fixture tenant checkout ─────────────────────────────────────────────────
 mkdir -p "$fixture_repo/registry/tools" "$fixture_repo/registry/channels" "$fixture_home" \
@@ -136,6 +140,10 @@ fixture_commit="$(git -C "$fixture_repo" rev-parse HEAD)"
 # files (the real installer's final chown does the same in production).
 if [[ "$(id -un)" == root ]]; then
   chown -R "$fixture_tenant" "$fixture_state"
+  # The standalone installer can inherit a root-owned tools directory from an
+  # older host-side writer. The first install must hand it to the tenant before
+  # the tenant-side artifact-record publication runs.
+  chown root "$fixture_state/tools"
 fi
 
 # A wasm-tools that always fails pins the install to the byte-for-byte copy
@@ -173,6 +181,18 @@ assert_eq "$shell_dest_sha" "$shell_source_sha" \
   "standalone install copies the cached shell source WASM byte for byte"
 assert_eq "$xmpp_dest_sha" "$xmpp_source_sha" \
   "standalone install copies the cached xmpp source WASM byte for byte"
+assert_eq "$(jq -r '.artifacts | type' "$record")" "object" \
+  "first standalone install publishes a valid record after the ownership handoff"
+if [[ "$(id -u)" -eq 0 ]]; then
+  # A prior root-owned record must also become publishable after the same
+  # handoff; a refused first write must not leave this stale record in place.
+  chown root "$record"
+  PATH="$fixture_path" install_wasm_tenant demo
+  assert_eq "$(jq -r '.artifacts | type' "$record")" "object" \
+    "standalone install replaces a root-owned prior record after chown"
+  assert_eq "$(stat -c %U "$record")" "$fixture_tenant" \
+    "the rewritten record is tenant-owned"
+fi
 assert_eq "$(jq -r '.version' "$fixture_state/tools/shell-tool.capabilities.json")" "2.2.4" \
   "the current capabilities sidecar is installed alongside the cached WASM"
 assert_eq "$(sha256sum "$fixture_state/tools/legacy-tool.wasm" | awk '{print $1}')" "$legacy_sha_before" \

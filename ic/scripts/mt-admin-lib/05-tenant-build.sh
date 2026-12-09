@@ -3136,16 +3136,9 @@ install_wasm_tenant() {
     fi
   done
 
-  # WI#1085: record installed-artifact provenance (artifact version, release
-  # and source commit) before the tenant chown, so a later
-  # `verify-extensions` can prove the installed artifact is current even when
-  # the extension source did not change between daemon releases. Only .wasm,
-  # capabilities and this record are rewritten; tenant config is untouched.
-  if ! extension_artifacts_write "$state_dir" "$repo" "$name" \
-    "${built_keys[@]}"; then
-    say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
-  fi
-
+  # The tenant-side artifact record writer requires tenant ownership of the
+  # parent and any existing record. Complete the ownership handoff and
+  # tenant-specific capability patches before publishing it (WI#1099).
   chown -R "$name:$name" "$channels_dir" "$tools_dir"
   # The tenant-UID writer requires both the channel directory and the copied
   # capabilities file to be tenant-owned before it can replace the file.
@@ -3160,6 +3153,15 @@ install_wasm_tenant() {
     if [[ -n "$gotify_url" ]]; then
       configure_gotify_capabilities "$name" "$gotify_url"
     fi
+  fi
+
+  # WI#1085: record installed-artifact provenance (artifact version, release
+  # and source commit) after all files and capabilities have reached their
+  # final tenant-owned state. A later verify can prove the installed artifact
+  # is current even when its source did not change between daemon releases.
+  if ! extension_artifacts_write "$state_dir" "$repo" "$name" \
+    "${built_keys[@]}"; then
+    say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
   fi
 
   say "WASM install for $name: $installed installed, $skipped skipped (not built)"

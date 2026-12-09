@@ -109,7 +109,11 @@ tenant_repo() { printf '%s' "$FIXTURE_REPO"; }
 tenant_state_dir() { printf '%s' "$FIXTURE_STATE"; }
 tenant_home() { printf '%s' "$ROOT/home"; }
 tenant_darkirc_enabled() { return 1; }
-chown() { :; }
+chown() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    command chown "$@"
+  fi
+}
 patch_weechat_caps() { :; }
 patch_ssh_tool_allowlist() { :; }
 configure_gotify_capabilities() { :; }
