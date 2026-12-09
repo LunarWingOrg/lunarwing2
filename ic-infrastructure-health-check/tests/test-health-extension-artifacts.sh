@@ -131,13 +131,75 @@ assert_contains "$output" "corrupt or unreadable" "the corrupt-record diagnostic
 assert_contains "$output" "refresh-extensions" \
   "the corrupt-record diagnostic carries the actionable command"
 
-# A valid but empty artifacts object is a real empty install and stays healthy.
+# A valid but empty artifacts object is not ground truth either: the record is
+# tenant-writable, so with an artifact on disk it must not hide it (WI#1100).
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
   >"$state/tools/extension-artifacts.json"
 output="$(run_check "$state" "$repo")"; rc=$?
-assert_eq "$rc" "0" "a valid empty record is healthy"
+assert_eq "$rc" "1" "an empty record cannot hide an installed artifact"
+assert_contains "$output" "installed artifact has no entry in the install record" \
+  "the omitted artifact is reported"
+
+# An actually empty install (nothing on disk) stays healthy.
+empty_state="$FIXTURE/empty-state"
+mkdir -p "$empty_state/tools" "$empty_state/channels"
+printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
+  >"$empty_state/tools/extension-artifacts.json"
+output="$(run_check "$empty_state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "an empty record with nothing installed is healthy"
 assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
-  "an empty record checked nothing"
+  "an empty install checked nothing"
+
+# ── WI#1100: the record is tenant-writable, not ground truth ────────────────
+# The health tick runs as root over tenant-owned state. A `file` naming a path
+# outside the artifact directory must be reported, never resolved/hashed; an
+# installed artifact the record omits must degrade the component; and a
+# recorded artifact whose capabilities file is gone cannot be healthy.
+write_record 2.2.4 "$commit"
+outside="$FIXTURE/outside/rootonly.wasm"
+mkdir -p "$FIXTURE/outside"
+printf 'outside host file\n' >"$outside"
+outside_sha="$(sha256sum "$outside" | awk '{print $1}')"
+jq --arg sha "$outside_sha" '.artifacts["evil"] = {kind:"tool",
+    file:"../../outside/rootonly.wasm", sha256:$sha, artifact_version:"9.9.9",
+    rebuilt:true}' "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record naming an outside path degrades the check"
+assert_contains "$output" "recorded file '../../outside/rootonly.wasm' is not a bare artifact name" \
+  "the outside path is reported, not resolved"
+assert_absent "$output" "$outside_sha" "root never hashes the outside path"
+
+jq '.artifacts["evil"].file = "/etc/hostname"' \
+  "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record naming an absolute path degrades the check"
+assert_contains "$output" "recorded file '/etc/hostname' is not a bare artifact name" \
+  "the absolute path is reported, not resolved"
+
+# A record entry with no file cannot count as checked.
+jq 'del(.artifacts["evil"]) | .artifacts["shell-tool"].file = ""' \
+  "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record entry naming no artifact file degrades the check"
+assert_contains "$output" "install record entry names no artifact file" \
+  "the fileless entry is reported"
+
+# A caps file deleted without touching the wasm bytes is drift: the runtime
+# loads capability defaults, so the installed artifact cannot be current.
+printf 'shell component\n' >"$state/tools/shell-tool.wasm"
+write_record 2.2.4 "$commit"
+rm -f "$state/tools/shell-tool.capabilities.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a missing capabilities file degrades the check"
+assert_contains "$output" "capabilities file shell-tool.capabilities.json is missing" \
+  "the missing capabilities file is named"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "restoring the capabilities file is healthy again"
 
 # ── No record: capability version vs registry baseline ──────────────────────
 rm -f "$state/tools/extension-artifacts.json"
