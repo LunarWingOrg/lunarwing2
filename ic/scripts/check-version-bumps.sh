@@ -19,13 +19,56 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 2
 fi
 
-repo_file_path() {
-    local file="$1"
-    if [[ -n "$PROJECT_PREFIX" ]]; then
-        printf '%s/%s' "$PROJECT_PREFIX" "$file"
-    else
-        printf '%s' "$file"
-    fi
+# Collapse '.' and '..' components in a repository-relative path.
+normalize_repo_path() {
+    local path="$1" part out=""
+    local IFS=/
+    for part in $path; do
+        case "$part" in
+            ''|.) ;;
+            ..) if [[ "$out" == */* ]]; then out="${out%/*}"; else out=""; fi ;;
+            *) out="${out:+$out/}$part" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Print the target of $2 when it is a symlink (mode 120000) at $1.
+symlink_target_at_ref() {
+    local ref="$1" path="$2" entry mode sha
+    entry=$(git -C "$REPO_ROOT" ls-tree "$ref" -- "$path" 2>/dev/null) || return 1
+    [[ -n "$entry" ]] || return 1
+    read -r mode _type sha _rest <<< "$entry"
+    [[ "$mode" == "120000" ]] || return 1
+    git -C "$REPO_ROOT" cat-file -p "$sha" 2>/dev/null
+}
+
+# Print the repository-relative path that holds the content of
+# project-relative $2 at $1, following symlinked lane entries. Some registry
+# source dirs (channels-src/darkirc, channels-src/weechat, tools-src/gotify)
+# are tracked symlinks into root-level sibling trees, so files beneath them
+# are outside this project's tree; the base-side copy has to be read through
+# the link target instead (WI#1077 AVW-1).
+repo_content_path() {
+    local ref="$1" file="$2"
+    local current="${PROJECT_PREFIX:+${PROJECT_PREFIX}/}" remainder="$file"
+    local component link
+    while [[ -n "$remainder" ]]; do
+        if [[ "$remainder" == */* ]]; then
+            component="${remainder%%/*}"
+            remainder="${remainder#*/}"
+        else
+            component="$remainder"
+            remainder=""
+        fi
+        if link=$(symlink_target_at_ref "$ref" "${current}${component}"); then
+            current=$(normalize_repo_path "${current}${link}")
+        else
+            current="${current}${component}"
+        fi
+        [[ -z "$remainder" ]] || current="${current}/"
+    done
+    printf '%s' "$current"
 }
 
 # --- Determine base branch and changed files ----------------------------------
@@ -82,6 +125,28 @@ else
     CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
 fi
 
+# A lane such as channels-src/darkirc may be a tracked symlink (mode 120000)
+# into a root-level sibling tree. A change inside the target is outside the
+# project prefix, so the scoped diff above cannot see it and those lanes would
+# have no bump gate at all. Mirror each lane target's changes back onto the
+# logical lane path so sections 2 and 3 treat them like any other source dir
+# (WI#1077 AVW-1).
+SYMLINKED_CHANGES=""
+for lane in channels-src/* tools-src/*; do
+    [[ -L "$lane" ]] || continue
+    for ref in "$BASE_REF" HEAD; do
+        target=$(repo_content_path "$ref" "$lane")
+        [[ -n "$target" ]] || continue
+        while IFS= read -r changed; do
+            [[ -n "$changed" ]] || continue
+            SYMLINKED_CHANGES+="${lane}/${changed#"$target"/}"$'\n'
+        done < <(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD" -- "$target")
+    done
+done
+if [[ -n "$SYMLINKED_CHANGES" ]]; then
+    CHANGED_FILES=$(printf '%s\n%s' "$CHANGED_FILES" "$SYMLINKED_CHANGES" | sed '/^$/d' | sort -u)
+fi
+
 # --- Helper functions ---------------------------------------------------------
 
 # Extract the version from a WIT package line like: package lunarwing:agent@1.2.3;
@@ -98,7 +163,7 @@ extract_wit_version() {
 # Extract version from the base branch copy of a file
 extract_wit_version_base() {
     local file="$1"
-    git show "$BASE_REF:$(repo_file_path "$file")" 2>/dev/null \
+    git show "$BASE_REF:$(repo_content_path "$BASE_REF" "$file")" 2>/dev/null \
         | sed -n 's/^[[:space:]]*package[[:space:]]\+[^@]*@\([0-9][0-9.]*[0-9]\)[[:space:]]*;.*/\1/p' \
         | head -n1 || true
 }
@@ -128,7 +193,8 @@ extract_json_version() {
 # Extract JSON "version" from the base branch copy of a file
 extract_json_version_base() {
     local file="$1"
-    git show "$BASE_REF:$(repo_file_path "$file")" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true
+    git show "$BASE_REF:$(repo_content_path "$BASE_REF" "$file")" 2>/dev/null \
+        | jq -r '.version // empty' 2>/dev/null || true
 }
 
 # Extract JSON "wit_version" field using jq (empty when absent).
@@ -208,8 +274,8 @@ capabilities_alignment_only() {
     sidecar="${source_dir}/${capabilities_file}"
     [[ "$directory_changes" == "$sidecar" ]] || return 1
 
-    old_sidecar=$(git show "$BASE_REF:$(repo_file_path "$sidecar")") || return 1
-    old_registry=$(git show "$BASE_REF:$(repo_file_path "$registry_file")") || return 1
+    old_sidecar=$(git show "$BASE_REF:$(repo_content_path "$BASE_REF" "$sidecar")") || return 1
+    old_registry=$(git show "$BASE_REF:$(repo_content_path "$BASE_REF" "$registry_file")") || return 1
     jq -e --argjson old "$old_registry"         '.version == $old.version and .wit_version == $old.wit_version' "$registry_file" >/dev/null || return 1
     jq -e --argjson old "$old_sidecar" --slurpfile pin "$registry_file" '
         .version == $pin[0].version and .wit_version == $pin[0].wit_version
