@@ -476,8 +476,12 @@ realpath() { printf '%s\n' "$EXPECTED_EXE"; }
 
 BRIDGE_RESTARTS="$fixture/bridge-restarts"
 : >"$BRIDGE_RESTARTS"
+# WI#1091: record the order of the recovery restart and the init start so the
+# test can prove the stale child is replaced BEFORE the daemon is started.
+FLOW="$fixture/flow"
+: >"$FLOW"
 _record_bridge_restart() {
-
+  printf 'restart:%s\n' "$1" >>"$FLOW"
   printf '%s\n' "$1" >>"$BRIDGE_RESTARTS"
   if [[ "${RESTART_REPLACES_BRIDGE:-false}" == true ]]; then
     LISTENER_EXE="$EXPECTED_EXE"
@@ -520,8 +524,8 @@ readlink() {
   esac
 }
 sleep() { :; }
-start_tenant_systemd() { :; }
-start_tenant_openrc() { :; }
+start_tenant_systemd() { printf 'start:systemd\n' >>"$FLOW"; }
+start_tenant_openrc() { printf 'start:openrc\n' >>"$FLOW"; }
 ensure_init_system() { :; }
 start_tenant() { _start_tenant_init_services "$1"; }
 
@@ -574,17 +578,20 @@ for INIT_SYSTEM in systemd openrc; do
   # instead of stopping an otherwise healthy tenant.
   : >"$DAEMON_STOPS"
   : >"$BRIDGE_RESTARTS"
+  : >"$FLOW"
   LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
   RESTART_REPLACES_BRIDGE=true
   run_start
   expected_unit=xmpp-bridge-fixture
   [[ "$INIT_SYSTEM" != systemd ]] || expected_unit+=.service
+  expected_flow=$'restart:'"$expected_unit"$'\nstart:'"$INIT_SYSTEM"
   if [[ "$START_RC" -eq 0 && "$(cat "$BRIDGE_RESTARTS")" == "$expected_unit" \
+      && "$(cat "$FLOW")" == "$expected_flow" \
       && "$START_OUTPUT" == *'running a stale executable'* \
       && "$START_OUTPUT" == *'commit=abc12345'* ]]; then
-    pass "$INIT_SYSTEM start replaces a stale bridge after a rebuild and verifies the new build"
+    pass "$INIT_SYSTEM start replaces a stale bridge before the daemon starts and verifies the new build"
   else
-    fail "$INIT_SYSTEM stale-bridge restart (rc=$START_RC, restarts=$(wc -l <"$BRIDGE_RESTARTS")): $START_OUTPUT"
+    fail "$INIT_SYSTEM stale-bridge restart (rc=$START_RC, restarts=$(wc -l <"$BRIDGE_RESTARTS"), flow=$(tr '\n' '|' <"$FLOW")): $START_OUTPUT"
   fi
   if [[ ! -s "$DAEMON_STOPS" ]]; then
     pass "$INIT_SYSTEM converged start leaves the daemon running"
@@ -595,8 +602,10 @@ for INIT_SYSTEM in systemd openrc; do
   : >"$DAEMON_STOPS"
 
   LISTENER_EXE="$EXPECTED_EXE"
+  : >"$FLOW"
   run_start
-  if [[ "$START_RC" -eq 0 && "$START_OUTPUT" == *'version=2.2.3, commit=abc12345'* ]]; then
+  if [[ "$START_RC" -eq 0 && "$(cat "$FLOW")" == "start:$INIT_SYSTEM" \
+      && "$START_OUTPUT" == *'version=2.2.3, commit=abc12345'* ]]; then
     pass "$INIT_SYSTEM start accepts the managed listener with the expected build"
   else
     fail "$INIT_SYSTEM verified start (rc=$START_RC): $START_OUTPUT"
