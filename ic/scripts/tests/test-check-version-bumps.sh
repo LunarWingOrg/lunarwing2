@@ -283,6 +283,68 @@ output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps
 grep -Fq "only the capabilities metadata was aligned to it" <<< "$output"
 grep -Fq "All version checks passed." <<< "$output"
 
+# A lane directory may be a tracked symlink (mode 120000) into a root-level
+# sibling tree; darkirc, weechat and gotify are. A change inside the target is
+# outside the project prefix, so the project-scoped diff cannot see it. It
+# must still be attributed to the lane and demand a registry bump, and the
+# base-side sidecar read must follow the link (WI#1077 AVW-1).
+mkdir -p "$fixture_root/linked-lane/src"
+cat > "$fixture_root/ic/registry/tools/linked-tool.json" <<'JSON'
+{
+  "name": "linked-tool",
+  "version": "2.0.0",
+  "wit_version": "0.4.1",
+  "source": {
+    "dir": "tools-src/linked",
+    "capabilities": "linked-tool.capabilities.json"
+  }
+}
+JSON
+cat > "$fixture_root/linked-lane/linked-tool.capabilities.json" <<'JSON'
+{
+  "name": "linked-tool",
+  "version": "1.9.0",
+  "wit_version": "0.4.1"
+}
+JSON
+printf 'base\n' > "$fixture_root/linked-lane/src/lib.rs"
+ln -s ../../linked-lane "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" add -- ic/registry/tools/linked-tool.json ic/tools-src/linked linked-lane
+git -C "$fixture_root" commit -qm "add a symlinked lane behind its pin"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+
+# Aligning the sidecar through the symlink is metadata-only: the base-side
+# read must follow the link, and no registry bump is demanded.
+sed -i 's/"version": "1.9.0"/"version": "2.0.0"/' \
+    "$fixture_root/linked-lane/linked-tool.capabilities.json"
+git -C "$fixture_root" add -- linked-lane
+git -C "$fixture_root" commit -qm "align the symlinked sidecar to its pin"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "only the capabilities metadata was aligned to it" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+
+# A real source change inside the target must fail without a bump.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+printf 'changed\n' > "$fixture_root/linked-lane/src/lib.rs"
+git -C "$fixture_root" add -- linked-lane
+git -C "$fixture_root" commit -qm "change the symlinked lane without a bump"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a symlinked lane change without a registry bump to fail" >&2
+    exit 1
+fi
+grep -Fq "registry/tools/linked-tool.json version was not bumped" <<< "$output"
+
+# Bumping the pin with the change passes.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "2.0.0"/"version": "2.0.1"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json" \
+    "$fixture_root/linked-lane/linked-tool.capabilities.json"
+git -C "$fixture_root" add -- ic/registry/tools/linked-tool.json linked-lane
+git -C "$fixture_root" commit -qm "bump the symlinked lane pin"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "Registry version: 2.0.0 -> 2.0.1" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+
 # Registry and sidecar agreement cannot authorize an incompatible pin.
 base_sha=$(git -C "$fixture_root" rev-parse HEAD)
 sed -i 's/"wit_version": "0.4.1"/"wit_version": "0.5.0"/' \
