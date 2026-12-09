@@ -3071,7 +3071,11 @@ install_wasm_tenant() {
     fi
     say "  installed channel: $ch_name"
     installed=$((installed + 1))
-    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+    # The directory glob keeps its trailing slash, so "$src_wasm" contains
+    # `//target`; collapse it before matching the registry-derived key.
+    local src_key="${src_wasm#"$repo/"}"
+    src_key="${src_key//\/\//\/}"
+    if [[ -n "${built_outputs[$src_key]:-}" ]]; then
       built_keys+=("channels/$ch_name")
     fi
   done
@@ -3113,7 +3117,9 @@ install_wasm_tenant() {
     fi
     say "  installed tool: $install_name"
     installed=$((installed + 1))
-    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+    local tool_src_key="${src_wasm#"$repo/"}"
+    tool_src_key="${tool_src_key//\/\//\/}"
+    if [[ -n "${built_outputs[$tool_src_key]:-}" ]]; then
       built_keys+=("tools/$install_name")
     fi
   done
