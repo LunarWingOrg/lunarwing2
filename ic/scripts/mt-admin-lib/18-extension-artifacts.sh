@@ -251,18 +251,20 @@ extension_artifact_prior_entry() {  # <record> <key>
 }
 
 # Record installed artifacts. Only kind-qualified keys with a successful build
-# may claim this checkout's release and commit.
+# may claim this checkout's release and commit. Generate the complete record in
+# root-private staging before publishing it through the tenant-side writer.
 extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
-  local state_dir="$1" repo="$2"
+  local name="$EXTENSION_ARTIFACTS_TENANT" state_dir="$1" repo="$2"
   shift 2
-  local release commit installed_at record tmp skipped_count=0
+  [[ -n "$name" ]] || return 1
+  local release commit installed_at record staged skipped_count=0
   release="$(extension_release_version "$repo")"
   commit="$(extension_source_commit "$repo")"
   installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   record="$(extension_artifacts_file "$state_dir")"
-  tmp="${record}.tmp.$$"
+  staged="$(mktemp)" || return 1
 
-  local artifacts='{}' dir file base key entry registry_version measured prior
+  local artifacts='{}' dir file base key entry registry_version measured prior rc=0
   for dir in tools channels; do
     local kind="tool"
     [[ "$dir" == channels ]] && kind="channel"
@@ -293,18 +295,22 @@ extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
           entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
             '. + {registry_name: $name, registry_kind: $kind_dir,
                   rebuilt: false, release: "unknown",
-                  source_commit: "unknown"}' <<<"$measured")" || return 1
+                  source_commit: "unknown"}' <<<"$measured")" || { rc=1; break 2; }
         fi
       else
         entry="$(extension_artifact_entry "$measured" "$registry_name" \
-          "$dir" "$release" "$commit")" || return 1
+          "$dir" "$release" "$commit")" || { rc=1; break 2; }
       fi
       [[ -n "$entry" ]] || continue
       artifacts="$(jq --arg key "$key" --argjson entry "$entry" \
-        '. + {($key): $entry}' <<<"$artifacts")" || return 1
+        '. + {($key): $entry}' <<<"$artifacts")" || { rc=1; break 2; }
     done
   done
 
+  if (( rc != 0 )); then
+    rm -f -- "$staged"
+    return 1
+  fi
   jq -n \
     --argjson schema "$EXTENSION_ARTIFACTS_SCHEMA" \
     --arg release "$release" \
@@ -313,9 +319,13 @@ extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
     --argjson skipped "$skipped_count" \
     --argjson artifacts "$artifacts" \
     '{version: $schema, release: $release, source_commit: $source_commit,
-      installed_at: $installed_at, skipped: $skipped, artifacts: $artifacts}' >"$tmp" \
-    || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$record"
+      installed_at: $installed_at, skipped: $skipped, artifacts: $artifacts}' >"$staged" \
+    || { rm -f -- "$staged"; return 1; }
+  if ! write_tenant_file_atomic "$name" "$record" 644 owned-parent <"$staged"; then
+    rm -f -- "$staged"
+    return 1
+  fi
+  rm -f -- "$staged"
 }
 
 # Verify installed artifacts against their provenance record and the checkout.

@@ -2980,6 +2980,35 @@ tool_binary_name() {
   printf '%s_tool' "$(printf '%s' "$1" | tr '-' '_')"
 }
 
+EXTENSION_ARTIFACTS_TENANT=""
+
+# Transform into root-private staging, then publish as the tenant. A host tool
+# is optional; without it the raw component is installed as before.
+install_wasm_artifact() {  # <tenant> <source> <destination> [wasm-tools]
+  local name="$1" src="$2" dest="$3" wasm_tools="${4:-}"
+  local staged stripped="" rc=0
+  staged="$(mktemp)" || return 1
+  if [[ -n "$wasm_tools" ]]; then
+    "$wasm_tools" component new "$src" -o "$staged" 2>/dev/null \
+      || cp -- "$src" "$staged" || rc=1
+    if (( rc == 0 )); then
+      stripped="$(mktemp)" || rc=1
+      if (( rc == 0 )) && "$wasm_tools" strip "$staged" -o "$stripped" 2>/dev/null; then
+        mv -f -- "$stripped" "$staged" || rc=1
+      fi
+      [[ -z "$stripped" ]] || rm -f -- "$stripped"
+    fi
+  else
+    cp -- "$src" "$staged" || rc=1
+  fi
+  if (( rc == 0 )) \
+    && ! write_tenant_file_atomic "$name" "$dest" 644 owned-parent <"$staged"; then
+    rc=1
+  fi
+  rm -f -- "$staged"
+  return "$rc"
+}
+
 install_wasm_tenant() {
   local name="$1" build_result="${2:-}"
   name="$(sanitize_name "$name")"
@@ -2992,17 +3021,15 @@ install_wasm_tenant() {
   local channels_dir="$state_dir/channels"
   local tools_dir="$state_dir/tools"
 
-  mkdir -p "$channels_dir" "$tools_dir"
+  darkirc_path_components_safe "$state_dir" \
+    || die "unsafe WASM state directory for $name: $state_dir"
+  tenant_mkdir_p "$name" "$channels_dir" && tenant_mkdir_p "$name" "$tools_dir" \
+    || die "could not safely create WASM install directories for $name"
 
-  # Resolve wasm-tools. add-tenant installs it for the *tenant* user under
-  # ~/.cargo/bin; this function runs as root/admin, so prefer the tenant's copy
-  # (otherwise we'd miss it and warn spuriously) before falling back to the
-  # admin PATH. Output is chowned to the tenant at the end either way.
-  local wasm_tools="" tenant_wasm_tools
-  tenant_wasm_tools="$(tenant_home "$name")/.cargo/bin/wasm-tools"
-  if [[ -x "$tenant_wasm_tools" ]]; then
-    wasm_tools="$tenant_wasm_tools"
-  elif command -v wasm-tools >/dev/null 2>&1; then
+  # Only an operator-controlled transformer may run with the installer's
+  # privileges. Raw WASM components are valid when no host transformer exists.
+  local wasm_tools=""
+  if command -v wasm-tools >/dev/null 2>&1; then
     wasm_tools="wasm-tools"
   fi
 
@@ -3058,16 +3085,12 @@ install_wasm_tenant() {
       continue
     fi
 
-    if [[ "$has_wasm_tools" == "true" ]]; then
-      "$wasm_tools" component new "$src_wasm" -o "$dest_wasm" 2>/dev/null \
-        || cp "$src_wasm" "$dest_wasm"
-      "$wasm_tools" strip "$dest_wasm" -o "$dest_wasm" 2>/dev/null || true
-    else
-      cp "$src_wasm" "$dest_wasm"
-    fi
+    install_wasm_artifact "$name" "$src_wasm" "$dest_wasm" "$wasm_tools" \
+      || die "could not safely install WASM channel $ch_name for $name"
 
     if [[ -f "$caps_src" ]]; then
-      cp "$caps_src" "$caps_dest"
+      write_tenant_file_atomic "$name" "$caps_dest" 644 owned-parent <"$caps_src" \
+        || die "could not safely install extension capabilities for $name"
     fi
     say "  installed channel: $ch_name"
     installed=$((installed + 1))
@@ -3096,20 +3119,16 @@ install_wasm_tenant() {
       continue
     fi
 
-    if [[ "$has_wasm_tools" == "true" ]]; then
-      "$wasm_tools" component new "$src_wasm" -o "$dest_wasm" 2>/dev/null \
-        || cp "$src_wasm" "$dest_wasm"
-      "$wasm_tools" strip "$dest_wasm" -o "$dest_wasm" 2>/dev/null || true
-    else
-      cp "$src_wasm" "$dest_wasm"
-    fi
+    install_wasm_artifact "$name" "$src_wasm" "$dest_wasm" "$wasm_tools" \
+      || die "could not safely install WASM tool $install_name for $name"
 
     caps_src="$dir/${install_name}.capabilities.json"
     if [[ ! -f "$caps_src" ]]; then
       caps_src="$dir/${t_name}.capabilities.json"
     fi
     if [[ -f "$caps_src" ]]; then
-      cp "$caps_src" "$caps_dest"
+      write_tenant_file_atomic "$name" "$caps_dest" 644 owned-parent <"$caps_src" \
+        || die "could not safely install extension capabilities for $name"
     fi
     say "  installed tool: $install_name"
     installed=$((installed + 1))
@@ -3118,19 +3137,17 @@ install_wasm_tenant() {
     fi
   done
 
-  # WI#1085: record installed-artifact provenance (artifact version, release
-  # and source commit) before the tenant chown, so a later
-  # `verify-extensions` can prove the installed artifact is current even when
-  # the extension source did not change between daemon releases. Only .wasm,
-  # capabilities and this record are rewritten; tenant config is untouched.
+  # All files are already tenant-owned: publication never reopens their paths
+  # as root. Legacy root-owned files from another installation must be repaired
+  # by an operator before a refresh, not migrated through a mutable pathname.
+  EXTENSION_ARTIFACTS_TENANT="$name"
   if ! extension_artifacts_write "$state_dir" "$repo" \
     "${built_keys[@]}"; then
     say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
   fi
+  EXTENSION_ARTIFACTS_TENANT=""
 
-  chown -R "$name:$name" "$channels_dir" "$tools_dir"
-  # The tenant-UID writer requires both the channel directory and the copied
-  # capabilities file to be tenant-owned before it can replace the file.
+  # Capability rewrites also use the tenant-UID atomic writer.
   # Source caps contain generic 9001/6681 ports, not this tenant's ports.
   patch_weechat_caps "$name"
   patch_ssh_tool_allowlist "$name"
