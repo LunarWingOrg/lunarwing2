@@ -269,7 +269,7 @@ extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...
   # writer, which never lets root open the destination by name.
   staged="$(mktemp)" || return 1
 
-  local artifacts='{}' dir file base key entry registry_version measured prior
+  local artifacts='{}' dir file base key entry registry_version measured prior rc=0
   for dir in tools channels; do
     local kind="tool"
     [[ "$dir" == channels ]] && kind="channel"
@@ -305,23 +305,27 @@ extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...
             --arg version "$registry_version" --arg source "$source" \
             '. + {registry_name: $name, registry_kind: $kind_dir,
                   registry_version: $version, source: $source}' <<<"$prior")" \
-            || return 1
+            || { rc=1; break 2; }
         else
           entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
             '. + {registry_name: $name, registry_kind: $kind_dir,
                   rebuilt: false, release: "unknown",
-                  source_commit: "unknown"}' <<<"$measured")" || return 1
+                  source_commit: "unknown"}' <<<"$measured")" || { rc=1; break 2; }
         fi
       else
         entry="$(extension_artifact_entry "$measured" "$registry_name" \
-          "$dir" "$release" "$commit")" || return 1
+          "$dir" "$release" "$commit")" || { rc=1; break 2; }
       fi
       [[ -n "$entry" ]] || continue
       artifacts="$(jq --arg key "$key" --argjson entry "$entry" \
-        '. + {($key): $entry}' <<<"$artifacts")" || return 1
+        '. + {($key): $entry}' <<<"$artifacts")" || { rc=1; break 2; }
     done
   done
 
+  if (( rc != 0 )); then
+    rm -f -- "$staged"
+    return 1
+  fi
   if ! jq -n \
     --argjson schema "$EXTENSION_ARTIFACTS_SCHEMA" \
     --arg release "$release" \
@@ -337,7 +341,6 @@ extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...
   fi
   # 644 keeps the historical root-umask-022 mode; owned-parent accepts the
   # tenant-owned <state>/tools directory without the private-0700 rule.
-  local rc=0
   write_tenant_file_atomic "$name" "$record" 644 owned-parent <"$staged" || rc=1
   rm -f -- "$staged"
   return "$rc"
