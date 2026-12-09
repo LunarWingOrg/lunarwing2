@@ -138,7 +138,7 @@ for lane in channels-src/* tools-src/*; do
         target=$(repo_content_path "$ref" "$lane")
         [[ -n "$target" ]] || continue
         while IFS= read -r changed; do
-            [[ -n "$changed" ]] || continue
+            [[ "$changed" == "$target/"* ]] || continue
             SYMLINKED_CHANGES+="${lane}/${changed#"$target"/}"$'\n'
         done < <(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD" -- "$target")
     done
