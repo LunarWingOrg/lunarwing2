@@ -283,11 +283,17 @@ assert_eq "$(jq -r '.skipped' "$record")" "0" \
   "a complete managed build records zero skipped artifacts"
 custom_installed="$fixture_state/tools/custom-tool.wasm"
 custom_caps="$fixture_state/tools/custom-tool.capabilities.json"
+custom_source="$fixture_repo/tools-src/custom/target/wasm32-wasip2/release/custom_extension.wasm"
 if [[ ! -f "$custom_installed" ]]; then
   bad "the managed installer copies a registry-declared crate name" \
     "custom-tool.wasm is missing; expected custom_extension.wasm as the source"
 else
   ok "the managed installer copies a registry-declared crate name"
+  if cmp -s "$custom_source" "$custom_installed"; then
+    ok "the managed installer copies the nonstandard crate byte for byte"
+  else
+    bad "the managed installer copies the nonstandard crate byte for byte" "installed bytes differ"
+  fi
   assert_eq "$(artifact_field "$fixture_state" custom-tool rebuilt)" "true" \
     "a nonstandard registry crate name receives build evidence"
   assert_eq "$(artifact_field "$fixture_state" custom-tool release)" "2.2.4" \
@@ -332,22 +338,60 @@ else
   mv "$ROOT/custom-tool.installed.capabilities.json" "$custom_caps"
 fi
 
+# The operator refresh verb reaches this real installer with build evidence;
+# only its toolchain check, tenant build command, and lock are stubbed.
+BUILD_LOCK="$ROOT/refresh.lock"
+BUILD_JOBS=1
+_lw_lock_open_fd() {
+  local lock_fd
+  exec {lock_fd}<>"$ROOT/refresh.lock"
+  eval "$2=$lock_fd"
+}
+ensure_tenant_wasm_toolchain() { return 0; }
+_run_tenant_build() {
+  : >"$custom_source"
+  printf 'shell component\n' >"$fixture_repo/tools-src/shell/target/wasm32-wasip2/release/shell_tool.wasm"
+  printf 'cavepony built component\n' >"$fixture_repo/tools-src/cavepony/target/wasm32-wasip2/release/cavepony_tool.wasm"
+  printf 'xmpp channel component\n' >"$fixture_repo/channels-src/xmpp/target/wasm32-wasip2/release/xmpp_channel.wasm"
+}
+if refresh_output="$(PATH="$fixture_path" refresh_extensions_tenant demo 2>&1)"; then
+  ok "refresh-extensions passes real build evidence through to verification"
+else
+  bad "refresh-extensions failed with build evidence in the real installer" "$refresh_output"
+fi
+assert_eq "$(artifact_field "$fixture_state" custom-tool rebuilt)" "true" \
+  "refresh-extensions records the registry-declared artifact as rebuilt"
+assert_contains "$refresh_output" "OK: custom-tool (1.2.3)" \
+  "refresh-extensions verifies the registry-declared artifact"
+
 # ── Negative control: the fixture rejects build evidence for cached bytes ───
 # Simulate the regression this item exists to catch: the standalone path
 # supplies the checkout's build evidence for bytes it only copied. Exercise
 # the real managed entry point as the negative control, not a fake writer.
 mkdir -p "$ROOT/fixture_state-mutant/tools" "$ROOT/fixture_state-mutant/channels"
+# A regular standalone install still has no evidence when the source artifacts
+# are byte-identical to those used by the managed path above. Use a fresh state
+# so this does not exercise intentional prior-provenance preservation.
+if (
+  fixture_state="$ROOT/fixture_state-mutant"
+  PATH="$fixture_path" install_wasm_tenant demo >/dev/null 2>&1 || exit 2
+  check_copied_bytes_are_unverified "$fixture_state" shell-tool
+); then
+  ok "standalone install-wasm records rebuilt:false without build evidence"
+elif [[ "$?" -eq 1 ]]; then
+  bad "the fixture accepts build evidence for cached standalone bytes" \
+    "$(artifact_json "$ROOT/fixture_state-mutant" shell-tool)"
+else
+  bad "the standalone negative control failed to install" "expected a successful install"
+fi
 if (
   fixture_state="$ROOT/fixture_state-mutant"
   PATH="$fixture_path" install_wasm_tenant demo built >/dev/null 2>&1 || exit 2
-  check_copied_bytes_are_unverified "$fixture_state" shell-tool
+  [[ "$(artifact_field "$fixture_state" custom-tool rebuilt)" == true ]]
 ); then
-  bad "the fixture accepts build evidence for cached standalone bytes" \
-    "$(artifact_json "$ROOT/fixture_state-mutant" shell-tool)"
-elif [[ "$?" -eq 1 ]]; then
-  ok "the fixture fails when the standalone path supplies build evidence for cached bytes"
+  ok "the managed-install control distinguishes explicit build evidence"
 else
-  bad "the managed negative control failed to install" "expected a successful install"
+  bad "the managed-install control failed with explicit build evidence" "expected a rebuilt artifact"
 fi
 
 if [[ "$fail" -ne 0 ]]; then
