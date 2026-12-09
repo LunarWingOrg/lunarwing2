@@ -1,5 +1,5 @@
 {
-    "version": "0.2.21",
+    "version": "0.2.22",
     "wit_version": "0.3.0",
     "type": "channel",
     "name": "weechat",
