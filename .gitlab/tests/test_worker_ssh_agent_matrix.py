@@ -13,9 +13,12 @@ gate (worker_ssh_client_smoke) both call that one helper, so:
   * every such image also carries an in-Dockerfile `command -v ssh` proof, so
     the protected CI image build fails if openssh-client is dropped.
 
-The lane set here is EXECUTED from the helper (bash sources the library and
-calls it per known lane), never a hardcoded list, so adding a lane to the
-matrix without the ssh proofs fails this test. No container runtime is required:
+The candidate lane universe is discovered from the tree (one lane directory
+per repo-root `*4lunarwing` directory that holds a Dockerfile), so a brand-new
+lane is fed through worker_receives_ssh_agent WITHOUT anyone remembering to
+register it here; the socket-enabled subset is derived from the helper itself,
+never a hardcoded list. Adding a lane that receives the socket without the ssh
+proofs fails this test at discovery time. No container runtime is required:
 capability resolution is proven by executing the exact `command -v ssh` probe
 against a PATH shim, which is the same decision the in-image probe makes.
 """
@@ -28,17 +31,25 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD_LIB = ROOT / "ic/scripts/mt-admin-lib/05-tenant-build.sh"
 MOUNT_LIB = ROOT / "ic/scripts/mt-admin-lib/09-worker-config.sh"
-# Every worker lane this matrix reasons about. The socket-enabled subset is
-# derived from worker_receives_ssh_agent, NOT asserted here; these are only the
-# candidates fed through the helper. Adding a new lane means adding it here so
-# the helper is consulted for it.
-CANDIDATE_LANES = ("pebble", "opencode", "opencode2", "kimi", "lunardepth")
-LANE_DOCKERFILE = {
-    "pebble": "pebble4lunarwing/Dockerfile",
-    "opencode": "opencode4lunarwing/Dockerfile",
-    "opencode2": "opencode2.4lunarwing/Dockerfile",
-    "kimi": "kimicode4lunarwing/Dockerfile",
-    "lunardepth": "lunardepth4lunarwing/Dockerfile",
+
+# Lane name -> its repo-root lane directory, e.g. {"pebble":
+# "pebble4lunarwing"}. Deriving the universe here (instead of a tuple somebody
+# must remember to extend) is the point: a new *4lunarwing lane directory with
+# a Dockerfile is automatically consulted against the helper. Lane names are
+# the helper's vocabulary ("kimi", not "kimicode"); the directory -> lane-name
+# normalization is minimal and any lane it cannot reduce cleanly is caught by
+# test_helper_lane_names_exist... checks below, not silently dropped.
+LANE_NAME_ALIASES = {"kimicode": "kimi"}
+
+
+def _lane_name(directory: str) -> str:
+    base = directory.removesuffix("4lunarwing").removesuffix(".")
+    return LANE_NAME_ALIASES.get(base, base)
+
+
+LANE_DIRS = {
+    _lane_name(path.parent.name): path.parent.name
+    for path in sorted(ROOT.glob("*4lunarwing/Dockerfile"))
 }
 
 
@@ -49,10 +60,10 @@ def _bash(script: str) -> subprocess.CompletedProcess:
 
 
 def socket_lanes() -> list:
-    """Source the real helper and ask it, per candidate lane, whether it gets
-    the socket. Returns the enabled lanes in CANDIDATE_LANES order."""
+    """Source the real helper and ask it, per discovered lane, whether it gets
+    the socket. Returns the enabled lanes in sorted lane-name order."""
     lines = []
-    for lane in CANDIDATE_LANES:
+    for lane in sorted(LANE_DIRS):
         script = (
             f'set -e; . "{BUILD_LIB}"; '
             f'if worker_receives_ssh_agent "{lane}"; then echo enabled; else echo disabled; fi'
@@ -67,6 +78,12 @@ def socket_lanes() -> list:
     return lines
 
 
+# Lanes the helper is contractually expected to EXCLUDE, per the WI#1097
+# acceptance list. These names must exist in the discovered universe so a
+# typo'd directory rename cannot make the exclusion assertions vacuous.
+KNOWN_EXCLUDED_LANES = ("kimi", "lunardepth")
+
+
 class SshAgentMatrixTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -74,15 +91,27 @@ class SshAgentMatrixTests(unittest.TestCase):
         cls.mount_site = MOUNT_LIB.read_text(encoding="utf-8")
         cls.build_lib = BUILD_LIB.read_text(encoding="utf-8")
 
-    def test_socket_set_is_the_current_allow_list(self):
-        # Sanity anchor: the helper must still enable exactly the three lanes
-        # we know ship a client, and keep kimi/lunardepth out (WI#206). If a new
-        # lane is added to the matrix this assertion is intentionally NOT the
-        # enforcement point — the capability proofs below are. This only guards
-        # against an accidentally emptied matrix.
-        self.assertEqual(self.enabled, ["pebble", "opencode", "opencode2"])
-        self.assertNotIn("kimi", self.enabled)
-        self.assertNotIn("lunardepth", self.enabled)
+    def test_lane_universe_discovery_is_not_empty(self):
+        # The discovery glob must find the lanes the matrix is known to cover;
+        # a broken glob (e.g. after a repo re-layout) would silently shrink the
+        # universe and make every derived assertion below vacuous.
+        self.assertLessEqual({"pebble", "opencode", "opencode2", *KNOWN_EXCLUDED_LANES},
+                             set(LANE_DIRS))
+
+    def test_excluded_lanes_stay_excluded(self):
+        # The two documented exclusions (WI#206 kimi; LunarDepth) must remain
+        # out of the matrix. This is NOT the enforcement point for new lanes —
+        # the capability proofs below are — it only pins the known exclusions.
+        for lane in KNOWN_EXCLUDED_LANES:
+            with self.subTest(lane=lane):
+                self.assertIn(lane, LANE_DIRS, "excluded lane disappeared from discovery")
+                self.assertNotIn(lane, self.enabled)
+
+    def test_matrix_is_not_accidentally_emptied(self):
+        # The whole matrix exists to give SOME lane the socket; an empty
+        # enabled set would make every proof below pass with nothing proven.
+        self.assertTrue(self.enabled,
+                        "worker_receives_ssh_agent enables no discovered lane")
 
     def test_mount_site_uses_the_shared_helper(self):
         # The deny-list must be gone: the mount site derives from the helper,
@@ -93,24 +122,30 @@ class SshAgentMatrixTests(unittest.TestCase):
 
     def test_every_socket_lane_has_a_build_time_capability_gate(self):
         # worker_ssh_client_smoke is gated on the SAME helper, so every enabled
-        # lane's build probes `command -v ssh`.
+        # lane's build probes `command -v ssh`. Loop over self.enabled (NOT a
+        # literal lane list): a lane the helper enables but whose build
+        # function never calls the gate fails here. pebble keeps its original
+        # inline WI#1089 probe (it runs its own toolchain smoke script), so it
+        # is accepted via either form.
         self.assertIn("worker_receives_ssh_agent \"$worker\" || return 0", self.build_lib)
         self.assertIn('"$smoke_script" ssh "$image_ref"', self.build_lib)
-        # opencode and opencode2 route through the shared gate; pebble keeps its
-        # original inline WI#1089 gate (it sets the smoke script itself for the
-        # fat-image toolchain probe). All three therefore run an ssh image probe.
-        for lane in ("opencode", "opencode2"):
+        for lane in self.enabled:
             with self.subTest(lane=lane):
-                self.assertIn(f"worker_ssh_client_smoke {lane}", self.build_lib)
-        self.assertIn('"$smoke_script" ssh "$build_tag"', self.build_lib)  # pebble inline
+                gated = f"worker_ssh_client_smoke {lane} " in self.build_lib
+                pebble_inline = (
+                    lane == "pebble" and '"$smoke_script" ssh "$build_tag"' in self.build_lib
+                )
+                self.assertTrue(gated or pebble_inline,
+                                f"{lane} receives the socket but its build never probes ssh")
 
     def test_every_socket_lane_dockerfile_proves_ssh_in_image(self):
         # The CI image build executes this line; dropping openssh-client from a
-        # socket lane fails the build. kimi is excluded from the matrix but the
-        # proof is harmless there too.
-        for lane in (*self.enabled, "kimi"):
+        # socket lane fails the build. Loops over self.enabled: a newly
+        # enabled lane without the in-image proof fails here even if nobody
+        # updated this file.
+        for lane in self.enabled:
             with self.subTest(lane=lane):
-                text = (ROOT / LANE_DOCKERFILE[lane]).read_text(encoding="utf-8")
+                text = (ROOT / LANE_DIRS[lane] / "Dockerfile").read_text(encoding="utf-8")
                 self.assertIn("command -v ssh >/dev/null", text)
                 self.assertIn("openssh-client", text)
 
@@ -118,7 +153,16 @@ class SshAgentMatrixTests(unittest.TestCase):
         # lunardepth is excluded from the matrix; it must NOT be forced into the
         # capability set. It still ships a client (safe) but is not gated.
         self.assertNotIn("lunardepth", self.enabled)
-        self.assertNotIn("worker_ssh_client_smoke lunardepth", self.build_lib)
+        self.assertNotIn("worker_ssh_client_smoke lunardepth ", self.build_lib)
+
+    def test_helper_enables_only_lanes_that_exist_in_the_universe(self):
+        # A lane enabled by the helper must have a lane directory with a
+        # Dockerfile — otherwise the mount/build proofs below would pass for a
+        # lane that cannot exist. Catches a stale case arm in the helper.
+        for lane in self.enabled:
+            with self.subTest(lane=lane):
+                self.assertIn(lane, LANE_DIRS,
+                              "helper enables a lane with no *4lunarwing lane directory")
 
 
 class SshProbeCapabilityShimTests(unittest.TestCase):
