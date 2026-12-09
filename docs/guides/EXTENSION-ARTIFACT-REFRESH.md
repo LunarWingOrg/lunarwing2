@@ -111,6 +111,21 @@ sudo ic/scripts/lunarwing-mt-admin.sh verify-extensions <tenant>
 Exit status is zero only when every installed artifact is proven current. One
 line per artifact is printed:
 
+The record is tenant-writable, so verification treats it as a set of claims to
+check, never as ground truth. A recorded `file` must be a bare
+`<name>.wasm`: a value with a path component (`../../id_ed25519`) is reported
+and never resolved, so a root-run verify cannot be pointed at a host path. The
+bytes and the capabilities sidecar are read through a descriptor whose
+resolved target is confirmed to stay inside the tenant's artifact directory, so
+a symlink (or a path swapped between check and read) cannot redirect the read.
+The `tools` and `channels` directories are also enumerated directly: an
+installed artifact the record omits is reported as `UNRECORDED` and degrades
+the check, so a narrowed record cannot hide a guest. A capabilities sidecar is
+required when the checkout's registry manifest names one for that extension
+(or when the record claims a version only the sidecar can corroborate);
+missing, malformed or version-less sidecars are drift rather than a skipped
+comparison.
+
 | Line | Meaning | Action |
 | --- | --- | --- |
 | `OK: <key> (<version>)` | Record, bytes, artifact version, release, commit and registry baseline all agree | none |
@@ -121,7 +136,13 @@ line per artifact is printed:
 | `LAGGING: <key>: artifact built from <commit>; checkout is <commit>` | Artifact predates the current checkout | `refresh-extensions` |
 | `DRIFT: <key>: <file> does not match its install record` | Installed bytes changed after install | `refresh-extensions` |
 | `DRIFT: <key>: capabilities version X != recorded Y` | Capabilities replaced without a reinstall | `refresh-extensions` |
+| `DRIFT: <key>: capabilities file <name> is missing` | The artifact's declared-identity sidecar is gone; the runtime would load capability defaults | `install-wasm` |
+| `DRIFT: <key>: capabilities file <name> is not valid JSON` | The sidecar is unreadable, so nothing it declares can be trusted | `install-wasm` |
+| `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | A version-less sidecar would otherwise skip the staleness comparison | `install-wasm` |
+| `DRIFT: <key>: recorded file '…' is not a bare <name>.wasm artifact` | The record names a path instead of a file in its artifact directory; it is never resolved | `install-wasm` |
+| `DRIFT: <key>: recorded artifact <file> is not a contained regular file inside <dir>` | The named artifact is a symlink or special file escaping the artifact directory; it is never read | `install-wasm` |
 | `DRIFT: <key>: recorded artifact <file> is missing on disk` | Record describes an artifact that is gone | `refresh-extensions` |
+| `UNRECORDED: <name>: installed artifact has no entry in the install record` | An installed `.wasm` the record does not mention; the record cannot narrow the audited set | remove it, or `install-wasm` to record it |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
 | `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {…}}`; nothing in it can be proven | `install-wasm` to rewrite it |
 
@@ -139,10 +160,15 @@ provenance record as healthy (`record: false`) so a pre-WI#1085 install does
 not page forever, but it still degrades when an installed capabilities version
 is older than the checkout's registry baseline — and it keeps that comparison
 when a record *is* present: the record's version field was copied from the same
-capabilities file, so comparing the two would be circular. A **corrupt** record
-(one that does not parse as `{artifacts: {…}}`) degrades instead: nothing in it
-can be proven, so it must not read as an empty install. Every issue string
-carries the `refresh-extensions` command.
+capabilities file, so comparing the two would be circular. It applies the same
+record-as-untrusted rules as `verify-extensions`: a recorded `file` must be a
+bare name, artifact and sidecar reads are bound to a descriptor that resolves
+inside the tenant's artifact directory, a missing or invalid capabilities
+sidecar degrades, and an installed `.wasm` with no record entry is reported as
+unrecorded. A **corrupt** record (one that does not parse as
+`{artifacts: {…}}`) degrades too: nothing in it can be proven, so it must not
+read as an empty install. Every issue string carries the `refresh-extensions`
+command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
 or probe a service unit, so they behave identically on systemd-user and OpenRC
