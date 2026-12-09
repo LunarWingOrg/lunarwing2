@@ -74,7 +74,7 @@ assert_contains "$(cat "$ROOT/git-argv.log")" "safe.directory=$repo" \
 rm -rf "$repo/.git"
 
 # --- A fresh record captures artifact identity, not the daemon version ---
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 record="$(extension_artifacts_file "$state")"
 assert_eq "$(jq -r '.release' "$record")" "2.2.4" "record carries checkout release"
 assert_eq "$(jq -r '.artifacts["shell-tool"].artifact_version' "$record")" "2.2.4" \
@@ -90,7 +90,7 @@ assert_eq "$(cat "$state/tools/unrelated-tenant-config")" "$before_config" \
 
 # --- Repeating the write is safe and keeps the same artifact bytes ---
 shell_sha="$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")"
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 assert_eq "$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")" "$shell_sha" \
   "repeated refresh keeps installed artifact bytes"
 assert_eq "$(jq -r '.artifacts | length' "$record")" "2" \
@@ -118,12 +118,12 @@ else
 fi
 assert_contains "$verify_output" "LAGGING: shell-tool: artifact built by release 2.2.2" \
   "diagnostic names the lagging shell artifact and its build release"
-assert_contains "$verify_output" "install-wasm <tenant>" \
+assert_contains "$verify_output" "refresh-extensions <tenant>" \
   "diagnostic carries the actionable refresh command"
 
 # A refresh (install-wasm copies the unchanged bytes, then records them)
 # clears the lag without discarding tenant configuration.
-extension_artifacts_write "$state" "$repo"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   ok "refresh after a no-source-change release transition verifies"
 else
@@ -136,6 +136,68 @@ assert_eq "$(jq -r '.release' "$record")" "2.2.4" \
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.4" \
   "refresh records the new artifact provenance"
 
+# --- A skipped build must not launder a stale artifact into "current" ---
+# install_wasm_tenant passes the artifacts whose source was not rebuilt; the
+# record must keep their previous provenance instead of re-stamping them with
+# the checkout's release and commit.
+jq '.artifacts["shell-tool"].release = "2.2.2" |
+    .artifacts["shell-tool"].source_commit = "e484a026b51125506aa85770f156debd865b2cdc"' \
+  "$record" >"$record.tmp"
+mv "$record.tmp" "$record"
+extension_artifacts_write "$state" "$repo" channels/xmpp
+assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.2" \
+  "a skipped artifact keeps its recorded build release"
+assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "true" \
+  "a skipped artifact keeps its previous entry verbatim"
+assert_eq "$(jq -r '.artifacts["xmpp"].release' "$record")" "2.2.4" \
+  "an artifact rebuilt in the same install is stamped current"
+assert_eq "$(jq -r '.skipped' "$record")" "1" \
+  "the record counts the artifacts the install skipped"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a stale artifact re-recorded by a skipped install passed verification" "$verify_output"
+else
+  ok "a skipped install cannot re-stamp a stale artifact as current"
+fi
+assert_contains "$verify_output" "LAGGING: shell-tool: artifact built by release 2.2.2" \
+  "the preserved provenance still reports the real build release"
+
+# --- A skipped artifact with no prior entry has no provenance to trust ---
+rm -f "$record"
+extension_artifacts_write "$state" "$repo" channels/xmpp
+assert_eq "$(jq -r '.artifacts["shell-tool"].rebuilt' "$record")" "false" \
+  "an unrecorded skipped artifact is marked as not rebuilt"
+assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "unknown" \
+  "an unrecorded skipped artifact makes no release claim"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "an artifact with no build provenance passed verification" "$verify_output"
+else
+  ok "an artifact with no build provenance is not reported current"
+fi
+assert_contains "$verify_output" "LAGGING: shell-tool: artifact was not rebuilt by the last install" \
+  "unproven-provenance diagnostic is explicit"
+
+# --- A record cannot switch off the installed-version/baseline comparison ---
+# The record's artifact_version is copied from the same caps file, so comparing
+# the two is circular. The installed version must be compared with the
+# registry baseline the checkout actually ships.
+jq '.version = "0.1.0"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
+mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+assert_eq "$(jq -r '.artifacts["xmpp"].artifact_version' "$record")" "0.1.0" \
+  "the record carries the installed build's own version"
+assert_eq "$(jq -r '.artifacts["xmpp"].registry_version' "$record")" "0.1.28" \
+  "the record carries the registry baseline separately"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a record silenced the installed-version/baseline check" "$verify_output"
+else
+  ok "a present record still compares the installed build with the baseline"
+fi
+assert_contains "$verify_output" "LAGGING: xmpp: installed build 0.1.0 lags registry baseline 0.1.28" \
+  "the lag is reported against the registry baseline, not the record"
+jq '.version = "0.1.28"' "$state/channels/xmpp.capabilities.json" >"$ROOT/xmpp-caps.tmp"
+mv "$ROOT/xmpp-caps.tmp" "$state/channels/xmpp.capabilities.json"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+
 # --- A moved registry baseline flags the unchanged installed artifact ---
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
@@ -144,8 +206,8 @@ if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
 else
   ok "an artifact behind the expected extension baseline is detected"
 fi
-assert_contains "$verify_output" "LAGGING: shell-tool: installed against registry baseline 2.2.4; checkout expects 2.2.5" \
-  "baseline diagnostic names the recorded and expected baseline"
+assert_contains "$verify_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
+  "baseline diagnostic compares the installed build with the expected baseline"
 jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
@@ -237,8 +299,9 @@ _lw_lock_open_fd() {  # <path> <fd-var>
 ensure_tenant_wasm_toolchain() { printf 'toolchain\n' >>"$ROOT/refresh.steps"; }
 _run_tenant_build() { printf 'build %s\n' "$2" >>"$ROOT/refresh.steps"; }
 install_wasm_tenant() {
+  [[ "${2:-}" == built ]] || return 1
   printf 'install\n' >>"$ROOT/refresh.steps"
-  extension_artifacts_write "$state" "$repo"
+  extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 }
 tenant_exists_in_registry() { return 0; }
 sanitize_name() { printf '%s' "$1"; }

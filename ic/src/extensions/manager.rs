@@ -2459,6 +2459,7 @@ impl ExtensionManager {
             "registry_version",
             "artifact_version",
             "sha256",
+            "rebuilt",
         ] {
             if let Some(value) = entry.get(field) {
                 provenance.insert(field.to_string(), value.clone());
@@ -11670,7 +11671,8 @@ done
                     "source_commit": "e484a026b51125506aa85770f156debd865b2cdc",
                     "registry_version": "2.2.2",
                     "artifact_version": "2.2.2",
-                    "sha256": "abc"
+                    "sha256": "abc",
+                    "rebuilt": false
                 }
             }
         });
@@ -11689,6 +11691,9 @@ done
             report["provenance"]["source_commit"],
             "e484a026b51125506aa85770f156debd865b2cdc"
         );
+        // `rebuilt` distinguishes a measured build from one the install only
+        // carried over, so the recorded release is not mistaken for proof.
+        assert_eq!(report["provenance"]["rebuilt"], false);
 
         // A missing record is not an error; provenance is simply absent.
         let bare = dir.path().join("other-tool.wasm");

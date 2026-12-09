@@ -1225,7 +1225,7 @@ build_tenant() {
 
         if [[ "$wasm_build_ok" == "true" ]]; then
           say "installing WASM extensions for $name ..."
-          install_wasm_tenant "$name"
+          install_wasm_tenant "$name" built
           _record_build_stage "$name" wasm
         else
           say "WARNING: skipping WASM install for $name; existing installed artifacts were preserved" >&2
@@ -2981,7 +2981,7 @@ tool_binary_name() {
 }
 
 install_wasm_tenant() {
-  local name="$1"
+  local name="$1" build_result="${2:-}"
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
 
@@ -3013,6 +3013,16 @@ install_wasm_tenant() {
   fi
 
   local installed=0 skipped=0
+  local -a built_keys=()
+  local -A built_outputs=()
+  if [[ "$build_result" == built ]]; then
+    local output
+    while IFS= read -r output; do
+      built_outputs["$output"]=1
+    done < <(jq -r 'select(.source.dir and .source.crate_name) |
+      .source.dir + "/target/wasm32-wasip2/release/" + (.source.crate_name | gsub("-"; "_")) + ".wasm"' \
+      "$repo"/registry/{tools,channels}/*.json)
+  fi
 
   say "installing WASM channels to $channels_dir..."
   for dir in "$repo/channels-src"/*/; do
@@ -3061,6 +3071,9 @@ install_wasm_tenant() {
     fi
     say "  installed channel: $ch_name"
     installed=$((installed + 1))
+    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+      built_keys+=("channels/$ch_name")
+    fi
   done
 
   say "installing WASM tools to $tools_dir..."
@@ -3100,6 +3113,9 @@ install_wasm_tenant() {
     fi
     say "  installed tool: $install_name"
     installed=$((installed + 1))
+    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+      built_keys+=("tools/$install_name")
+    fi
   done
 
   # WI#1085: record installed-artifact provenance (artifact version, release
@@ -3107,7 +3123,8 @@ install_wasm_tenant() {
   # `verify-extensions` can prove the installed artifact is current even when
   # the extension source did not change between daemon releases. Only .wasm,
   # capabilities and this record are rewritten; tenant config is untouched.
-  if ! extension_artifacts_write "$state_dir" "$repo"; then
+  if ! extension_artifacts_write "$state_dir" "$repo" \
+    "${built_keys[@]}"; then
     say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
   fi
 

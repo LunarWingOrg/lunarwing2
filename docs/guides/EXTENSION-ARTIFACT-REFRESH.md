@@ -24,11 +24,19 @@ reports 2.2.2: that is a stale artifact, not a second daemon.
 `<state>/tools/extension-artifacts.json`. That record binds every installed
 artifact to:
 
-- the release in the tenant checkout's `ic/Cargo.toml` at install time,
-- the checkout's `git rev-parse HEAD`,
 - the artifact's own package version (capabilities `version`) and the
   registry baseline version shipped with that checkout,
-- the artifact's SHA-256 and size.
+- the artifact's SHA-256 and size,
+- for an artifact the install actually rebuilt: `rebuilt: true` and the release
+  in the tenant checkout's `ic/Cargo.toml` plus the checkout's
+  `git rev-parse HEAD` at install time.
+
+Release and commit are recorded for outputs from a successful managed build.
+Standalone installs preserve prior identity for matching bytes and version.
+An artifact without a matching earlier entry is recorded as `rebuilt: false` with no release/commit
+claim. The record's top-level `skipped` count says how many artifacts this
+install carried over. Run `install-wasm` without a fresh build and a stale
+artifact still reads as stale — it is never re-stamped with the new release.
 
 The record is rewritten on every install, including when the extension source
 has not changed. Only `.wasm` files, capabilities files and this record are
@@ -67,7 +75,8 @@ sudo ic/scripts/lunarwing-mt-admin.sh install-wasm <tenant>
 All of these are safe to repeat. `install-wasm` prints a warning when an
 extension's source artifact was not rebuilt, naming the artifact, its recorded
 release and the refresh command; it no longer leaves the previous install in
-place silently.
+place silently, and it does not re-record that artifact as built by the new
+release.
 
 ### Periodic refresh between daemon releases
 
@@ -106,7 +115,9 @@ line per artifact is printed:
 | --- | --- | --- |
 | `OK: <key> (<version>)` | Record, bytes, artifact version, release, commit and registry baseline all agree | none |
 | `LAGGING: <key>: artifact built by release X; checkout is Y` | Installed by an older daemon release (the no-source-change case) | `refresh-extensions` |
-| `LAGGING: <key>: installed against registry baseline X; checkout expects Y` | Capabilities version is behind the checkout's registry manifest | `refresh-extensions` |
+| `LAGGING: <key>: installed build X lags registry baseline Y` | The artifact's own declared version is behind the checkout's registry manifest — reported whether or not a record exists | `refresh-extensions` |
+| `LAGGING: <key>: artifact was not rebuilt by the last install; its build provenance is unknown` | An install carried the artifact over without rebuilding it and has no earlier entry to prove what built it | `refresh-extensions` |
+| `LAGGING: <key>: installed against registry baseline X; checkout expects Y` | Record baseline no longer matches the checkout (typically an unparseable artifact version) | `refresh-extensions` |
 | `LAGGING: <key>: artifact built from <commit>; checkout is <commit>` | Artifact predates the current checkout | `refresh-extensions` |
 | `DRIFT: <key>: <file> does not match its install record` | Installed bytes changed after install | `refresh-extensions` |
 | `DRIFT: <key>: capabilities version X != recorded Y` | Capabilities replaced without a reinstall | `refresh-extensions` |
@@ -126,10 +137,12 @@ jq '.components[] | select(.component == "extension_artifacts")' \
 The component is read-only and init-agnostic. It reports a tenant with no
 provenance record as healthy (`record: false`) so a pre-WI#1085 install does
 not page forever, but it still degrades when an installed capabilities version
-is older than the checkout's registry baseline. A **corrupt** record (one that
-does not parse as `{artifacts: {…}}`) degrades instead: nothing in it can be
-proven, so it must not read as an empty install. Every issue string carries the
-`refresh-extensions` command.
+is older than the checkout's registry baseline — and it keeps that comparison
+when a record *is* present: the record's version field was copied from the same
+capabilities file, so comparing the two would be circular. A **corrupt** record
+(one that does not parse as `{artifacts: {…}}`) degrades instead: nothing in it
+can be proven, so it must not read as an empty install. Every issue string
+carries the `refresh-extensions` command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
 or probe a service unit, so they behave identically on systemd-user and OpenRC
@@ -145,8 +158,10 @@ artifact; `host` is the daemon build. Do not use an extension version as a
 daemon-version oracle.
 
 `artifact` carries the installed file and size, plus a `provenance` object with
-the recorded `release`, `source_commit`, `registry_version`, `artifact_version`
-and `sha256` when `install-wasm` left a record beside the artifact. That is the
-authoritative answer to "which release built this extension?" — the
-capabilities version alone only says which package version the extension
+the recorded `release`, `source_commit`, `registry_version`, `artifact_version`,
+`rebuilt` and `sha256` when `install-wasm` left a record beside the artifact.
+`rebuilt: false` means the last install carried the artifact over without
+rebuilding it, so its release is not proof that the current checkout produced
+it. That is the authoritative answer to "which release built this extension?" —
+the capabilities version alone only says which package version the extension
 declares.
