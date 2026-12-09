@@ -98,6 +98,25 @@ registry_baseline() {  # <repo> <tools|channels> <registry_name>
   jq -r '.version // empty' "$manifest" 2>/dev/null || true
 }
 
+# Registry name for one installed artifact stem. Tenant tooling installs every
+# tool as `<name>-tool`, but some registry entries are pinned under the
+# suffixed name itself (`cavepony-tool.json`). Try the exact stem first and
+# strip `-tool` only on a miss, mirroring the daemon's
+# `registry_entry_for_installed_stem` (src/extensions/manager.rs) and
+# scripts/mt-admin-lib/18-extension-artifacts.sh (WI#1106).
+registry_name_for_stem() {  # <repo> <tools|channels> <stem>
+  local repo="$1" kind="$2" stem="$3"
+  if [[ -f "$repo/registry/$kind/$stem.json" ]]; then
+    printf '%s' "$stem"
+    return 0
+  fi
+  if [[ "$kind" == tools && "$stem" == *-tool && "$stem" != "-tool" ]]; then
+    printf '%s' "${stem%-tool}"
+    return 0
+  fi
+  printf '%s' "$stem"
+}
+
 instances='[]'
 issues='[]'
 overall="healthy"
@@ -145,6 +164,9 @@ probe_one() {  # <tenant> <state_dir> <repo>
       if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
       else error("invalid install record") end
     ' "$record" 2>/dev/null)"; then
+      # Deliberately no record-independent scan here: that scan opens
+      # tenant-owned capabilities files as root, and WI#1100 owns giving it a
+      # containment boundary before it may run for this case (AWL-1 on !3120).
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0
@@ -152,6 +174,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
     local key file expected_sha expected_release expected_commit
     local expected_registry expected_artifact expected_name expected_kind expected_rebuilt
     local dir installed actual_sha actual_version current_registry
+    local resolve_kind resolve_name
     while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
       expected_registry expected_artifact expected_name expected_kind expected_rebuilt; do
       [[ -n "${file:-}" ]] || continue
@@ -194,6 +217,17 @@ probe_one() {  # <tenant> <state_dir> <repo>
         lagging=$((lagging + 1))
         continue
       fi
+      # WI#1106: the record's registry name can predate the exact-first
+      # resolution (a `cavepony-tool` artifact recorded as `cavepony`), which
+      # makes the baseline lookup empty and disables the lag check. Re-resolve
+      # from the installed file stem and trust the checkout's manifest.
+      resolve_kind="$expected_kind"
+      [[ "$resolve_kind" == channels ]] || resolve_kind=tools
+      resolve_name="$(registry_name_for_stem "$repo" "$resolve_kind" "${file%.wasm}")"
+      if [[ -f "$repo/registry/$resolve_kind/$resolve_name.json" ]]; then
+        expected_name="$resolve_name"
+        expected_kind="$resolve_kind"
+      fi
       if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
         current_registry="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
         # The installed build's own version against the baseline the checkout
@@ -233,8 +267,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
         [[ -f "$caps" ]] || continue
         checked=$((checked + 1))
         name="$(basename -- "$caps" .capabilities.json)"
-        registry_name="$name"
-        [[ "$kind" != tools || "$name" != *-tool ]] || registry_name="${name%-tool}"
+        registry_name="$(registry_name_for_stem "$repo" "$kind" "$name")"
         installed_version="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
         baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
         if [[ -n "$installed_version" && -n "$baseline" ]] \

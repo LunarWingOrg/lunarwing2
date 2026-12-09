@@ -2980,6 +2980,22 @@ tool_binary_name() {
   printf '%s_tool' "$(printf '%s' "$1" | tr '-' '_')"
 }
 
+wasm_registry_crate_name() {  # <repo> <tools-src|channels-src> <source-basename>
+  local repo="$1" source_root="$2" source_basename="$3"
+  local source_dir="$source_root/${source_basename%/}"
+  local registry_crate="" crate_name="" matches=0
+  while IFS= read -r registry_crate; do
+    crate_name="${registry_crate//-/_}"
+    matches=$((matches + 1))
+  done < <(jq -r --arg source_dir "$source_dir" '
+    select(.source.dir == $source_dir
+      and (.source.crate_name | type == "string")
+      and (.source.crate_name | length > 0))
+    | .source.crate_name' "$repo"/registry/"${source_root%-src}"/*.json 2>/dev/null)
+  [[ "$matches" -eq 1 ]] || return 1
+  printf '%s' "$crate_name"
+}
+
 install_wasm_tenant() {
   local name="$1" build_result="${2:-}"
   name="$(sanitize_name "$name")"
@@ -3029,7 +3045,8 @@ install_wasm_tenant() {
     [[ -d "$dir" ]] || continue
     local ch_name crate_name src_wasm dest_wasm caps_src caps_dest
     ch_name="$(basename "$dir")"
-    crate_name="$(channel_crate_name "$ch_name")"
+    crate_name="$(wasm_registry_crate_name "$repo" channels-src "$ch_name" \
+      || channel_crate_name "$ch_name")"
     src_wasm="${dir%/}/target/wasm32-wasip2/release/${crate_name}.wasm"
     dest_wasm="$channels_dir/${ch_name}.wasm"
     caps_src="$dir/${ch_name}.capabilities.json"
@@ -3081,7 +3098,8 @@ install_wasm_tenant() {
     [[ -d "$dir" ]] || continue
     local t_name bin_name install_name src_wasm dest_wasm caps_src caps_dest
     t_name="$(basename "$dir")"
-    bin_name="$(tool_binary_name "$t_name")"
+    bin_name="$(wasm_registry_crate_name "$repo" tools-src "$t_name" \
+      || tool_binary_name "$t_name")"
     install_name="${t_name}-tool"
     src_wasm="${dir%/}/target/wasm32-wasip2/release/${bin_name}.wasm"
     dest_wasm="$tools_dir/${install_name}.wasm"

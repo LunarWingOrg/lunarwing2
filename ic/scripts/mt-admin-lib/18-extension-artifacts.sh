@@ -288,7 +288,17 @@ extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
             .sha256 == $measured.sha256 and .kind == $measured.kind
             and .artifact_version == $measured.artifact_version
           ' <<<"$prior" >/dev/null; then
-          entry="$prior"
+          # Keep the prior build provenance (release, commit, rebuilt) but not
+          # a stale registry identity: a record written before the exact-first
+          # resolution names a `cavepony-tool` artifact `cavepony`, which makes
+          # the baseline lookup unknown and silently disables the lag checks
+          # (WI#1106). The identity above was just re-resolved from the
+          # checkout.
+          entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
+            --arg version "$registry_version" --arg source "$source" \
+            '. + {registry_name: $name, registry_kind: $kind_dir,
+                  registry_version: $version, source: $source}' <<<"$prior")" \
+            || return 1
         else
           entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
             '. + {registry_name: $name, registry_kind: $kind_dir,
@@ -343,6 +353,11 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     else error("invalid install record") end
   ' "$record" 2>/dev/null)"; then
     say "UNVERIFIED: install record at $record is corrupt or unreadable"
+    # Deliberately no record-independent scan here. That scan opens
+    # tenant-owned capabilities files as root, and WI#1100 owns giving it a
+    # containment boundary before it may run for this case (AWL-1 on !3120).
+    # The corrupt case stays fail-closed with an action; when #1100 lands,
+    # enable the scan here and keep the degraded message.
     say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite it"
     return 1
   fi
@@ -385,6 +400,20 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       say "DRIFT: $key: capabilities version $actual_version != recorded $expected_artifact"
       drift=$((drift + 1))
       continue
+    fi
+    # The recorded registry name can be stale: records written before the
+    # exact-first resolution name a `cavepony-tool` artifact `cavepony`, which
+    # makes the baseline lookup unknown and silently disables both baseline
+    # legs (WI#1106). Re-resolve from the installed file stem and trust the
+    # checkout's manifest over the record.
+    local resolve_kind resolve_name
+    resolve_kind="$expected_registry_kind"
+    [[ "$resolve_kind" == channels ]] || resolve_kind=tools
+    resolve_name="$(extension_artifact_registry_name "$repo" "$resolve_kind" \
+      "${file%.wasm}")"
+    if [[ -f "$repo/registry/$resolve_kind/$resolve_name.json" ]]; then
+      expected_registry_name="$resolve_name"
+      expected_registry_kind="$resolve_kind"
     fi
     # The installed artifact's own declared version is compared with the
     # registry baseline shipped by the checkout, record or no record. Comparing
