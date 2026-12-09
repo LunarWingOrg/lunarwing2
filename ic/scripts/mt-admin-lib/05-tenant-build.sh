@@ -3007,6 +3007,26 @@ install_wasm_artifact() {  # <tenant> <source> <destination> [wasm-tools]
   return "$rc"
 }
 
+# First installs contained root-created files. Hand over the directory itself
+# with a no-follow chown before owner-only publishing, never its descendants.
+prepare_wasm_install_dir() {  # <tenant> <directory>
+  local name="$1" dir="$2"
+  tenant_mkdir_p "$name" "$dir" || return 1
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  if [[ "$(stat -c '%u' -- "$dir" 2>/dev/null)" != "$(id -u "$name")" ]]; then
+    chown -h "$name:$(id -gn "$name")" -- "$dir" || return 1
+  fi
+}
+
+# Legacy copies can remain root-owned. Only a root-owned regular file with one
+# link is safe to migrate; root never follows a tenant-planted link here.
+prepare_wasm_install_file() {  # <tenant> <destination>
+  local name="$1" dest="$2"
+  [[ -f "$dest" && ! -L "$dest" ]] || return 0
+  [[ "$(stat -c '%u:%h' -- "$dest" 2>/dev/null)" == 0:1 ]] || return 0
+  chown -h "$name:$(id -gn "$name")" -- "$dest"
+}
+
 install_wasm_tenant() {
   local name="$1" build_result="${2:-}"
   name="$(sanitize_name "$name")"
@@ -3022,8 +3042,9 @@ install_wasm_tenant() {
   # Reject a symlinked directory chain before any root-side ownership change.
   darkirc_path_components_safe "$state_dir" \
     || die "unsafe WASM state directory for $name: $state_dir"
-  tenant_mkdir_p "$name" "$channels_dir" && tenant_mkdir_p "$name" "$tools_dir" \
-    || die "could not safely create WASM install directories for $name"
+  prepare_wasm_install_dir "$name" "$channels_dir" \
+    && prepare_wasm_install_dir "$name" "$tools_dir" \
+    || die "could not safely prepare WASM install directories for $name"
 
   # Resolve wasm-tools. add-tenant installs it for the *tenant* user under
   # ~/.cargo/bin; this function runs as root/admin, so prefer the tenant's copy
@@ -3089,6 +3110,8 @@ install_wasm_tenant() {
       continue
     fi
 
+    prepare_wasm_install_file "$name" "$dest_wasm" && prepare_wasm_install_file "$name" "$caps_dest" \
+      || die "unsafe prior WASM install for $name"
     install_wasm_artifact "$name" "$src_wasm" "$dest_wasm" "$wasm_tools" \
       || die "could not safely install WASM channel $ch_name for $name"
 
@@ -3123,6 +3146,8 @@ install_wasm_tenant() {
       continue
     fi
 
+    prepare_wasm_install_file "$name" "$dest_wasm" && prepare_wasm_install_file "$name" "$caps_dest" \
+      || die "unsafe prior WASM install for $name"
     install_wasm_artifact "$name" "$src_wasm" "$dest_wasm" "$wasm_tools" \
       || die "could not safely install WASM tool $install_name for $name"
 
@@ -3141,12 +3166,15 @@ install_wasm_tenant() {
     fi
   done
 
-  # Complete the legacy root-created-file handover without dereferencing
-  # symlinks. GNU chown -R dereferences the command-line directory itself; -h also
-  # prevents root from following a tenant-planted link to an outside target.
-  # New files from this install are already tenant-owned through the writer.
-  chown -R -h --from=0 "$(id -gn "$name")" "$channels_dir" "$tools_dir" \
-    || die "could not complete tenant ownership of WASM directories for $name"
+  prepare_wasm_install_file "$name" "$(extension_artifacts_file "$state_dir")" \
+    || die "could not prepare the prior extension-artifact record for $name"
+  # Never recursively chown tenant-controlled artifact contents. The bounded
+  # directory/file preparation above refuses symlink destinations instead.
+  local dest_dir
+  for dest_dir in "$channels_dir" "$tools_dir"; do
+    [[ -d "$dest_dir" && ! -L "$dest_dir" ]] \
+      || die "unsafe WASM install directory for $name"
+  done
 
   # WI#1085: record installed-artifact provenance after that handover. Only
   # .wasm, capabilities and this record are replaced; config is untouched.
