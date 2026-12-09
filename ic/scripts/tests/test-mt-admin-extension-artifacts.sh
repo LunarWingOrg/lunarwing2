@@ -280,6 +280,86 @@ assert_contains "$corrupt_output" "OK: the install record lists no artifacts" \
   "empty-record diagnostic says no extensions are installed"
 rm -f "$record"
 
+# --- WI#1106: registry entries pinned under the suffixed tool name ---
+# Tenant tooling installs every tool as `<name>-tool`, but the registry pins
+# some extensions under the suffixed name itself. Resolving the registry name
+# by stripping `-tool` before the lookup makes the baseline unknown and
+# disables the lag check for exactly those extensions.
+cave_state="$ROOT/cave-state"
+mkdir -p "$cave_state/tools"
+cat >"$repo/registry/tools/cavepony-tool.json" <<'JSON'
+{"name":"cavepony-tool","version":"0.4.18"}
+JSON
+cat >"$repo/registry/tools/ssh.json" <<'JSON'
+{"name":"ssh","version":"0.1.14"}
+JSON
+printf 'cavepony component\n' >"$cave_state/tools/cavepony-tool.wasm"
+printf '{"version":"0.4.0"}\n' >"$cave_state/tools/cavepony-tool.capabilities.json"
+extension_artifacts_write "$cave_state" "$repo" tools/cavepony-tool
+cave_record="$(extension_artifacts_file "$cave_state")"
+assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_name' "$cave_record")" "cavepony-tool" \
+  "the exact suffixed registry entry wins over the stripped name"
+assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_version' "$cave_record")" "0.4.18" \
+  "the record carries the suffixed entry's baseline"
+if cave_output="$(extension_artifacts_verify "$cave_state" "$repo" 2>&1)"; then
+  bad "a stale cavepony-tool install passed verification" "$cave_output"
+else
+  ok "a stale cavepony-tool install is reported"
+fi
+assert_contains "$cave_output" \
+  "LAGGING: cavepony-tool: installed build 0.4.0 lags registry baseline 0.4.18" \
+  "the suffixed-name baseline lag is explicit"
+
+# A record written before the exact-first resolution carries the stripped name
+# and an unknown baseline. A standalone install passes no build evidence, so
+# every artifact takes the preserved-prior branch and would keep that name
+# forever unless the identity is refreshed from the current resolution.
+jq '.artifacts["cavepony-tool"].registry_name = "cavepony" |
+    .artifacts["cavepony-tool"].registry_version = "unknown"' \
+  "$cave_record" >"$cave_record.tmp"
+mv "$cave_record.tmp" "$cave_record"
+extension_artifacts_write "$cave_state" "$repo"
+assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_name' "$cave_record")" "cavepony-tool" \
+  "a preserved entry refreshes its stale registry name"
+assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_version' "$cave_record")" "0.4.18" \
+  "a preserved entry refreshes its stale registry baseline"
+if cave_output="$(extension_artifacts_verify "$cave_state" "$repo" 2>&1)"; then
+  bad "a stale cavepony-tool record survived a standalone install" "$cave_output"
+else
+  ok "a refreshed record still reports the lag"
+fi
+
+# Even an untouched legacy record cannot hide the lag: verification resolves
+# the registry name from the installed file stem instead of trusting it.
+jq '.artifacts["cavepony-tool"].registry_name = "cavepony" |
+    .artifacts["cavepony-tool"].registry_version = "unknown"' \
+  "$cave_record" >"$cave_record.tmp"
+mv "$cave_record.tmp" "$cave_record"
+if cave_output="$(extension_artifacts_verify "$cave_state" "$repo" 2>&1)"; then
+  bad "a pre-fix record silenced the cavepony-tool baseline check" "$cave_output"
+else
+  ok "verification re-resolves a stale recorded registry name"
+fi
+assert_contains "$cave_output" \
+  "LAGGING: cavepony-tool: installed build 0.4.0 lags registry baseline 0.4.18" \
+  "the re-resolved baseline still names the suffixed entry"
+
+# NEGATIVE CONTROL: the bare-name registry pin still resolves, and genuinely
+# current artifacts verify clean.
+printf '{"version":"0.4.18"}\n' >"$cave_state/tools/cavepony-tool.capabilities.json"
+printf 'ssh component\n' >"$cave_state/tools/ssh-tool.wasm"
+printf '{"version":"0.1.14"}\n' >"$cave_state/tools/ssh-tool.capabilities.json"
+extension_artifacts_write "$cave_state" "$repo" tools/cavepony-tool tools/ssh-tool
+assert_eq "$(jq -r '.artifacts["ssh-tool"].registry_name' "$cave_record")" "ssh" \
+  "a bare-name registry entry still resolves after stripping -tool"
+assert_eq "$(jq -r '.artifacts["ssh-tool"].registry_version' "$cave_record")" "0.1.14" \
+  "the bare-name baseline is recorded"
+if cave_output="$(extension_artifacts_verify "$cave_state" "$repo" 2>&1)"; then
+  ok "genuinely current suffixed and bare-name artifacts verify clean"
+else
+  bad "current artifacts failed verification" "$cave_output"
+fi
+
 # --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
 # Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
 # that it takes the same host build lock as build-tenant, rebuilds even when no
