@@ -417,6 +417,25 @@ else
 fi
 rm -f "$state/tools/shell-tool.capabilities.json"
 mv "$ROOT/shell-caps.stash" "$state/tools/shell-tool.capabilities.json"
+
+# A pre-record install reads its sidecars through the same containment rule.
+rm -f "$record"
+mv "$state/tools/shell-tool.capabilities.json" "$ROOT/shell-caps.stash"
+ln -s "$outside" "$state/tools/shell-tool.capabilities.json"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a symlinked pre-record capabilities file passed" "$verify_output"
+else
+  ok "a symlinked pre-record capabilities file is drift"
+fi
+assert_contains "$verify_output" "DRIFT: shell-tool: capabilities file shell-tool.capabilities.json is not a contained regular file" \
+  "the pre-record escaping sidecar is rejected"
+if [[ "$verify_output" == *"$outside_sha"* ]]; then
+  bad "root hashed the pre-record sidecar target" "$verify_output"
+else
+  ok "root never hashed the pre-record sidecar target"
+fi
+rm -f "$state/tools/shell-tool.capabilities.json"
+mv "$ROOT/shell-caps.stash" "$state/tools/shell-tool.capabilities.json"
 extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   ok "the restored install verifies before the refresh"

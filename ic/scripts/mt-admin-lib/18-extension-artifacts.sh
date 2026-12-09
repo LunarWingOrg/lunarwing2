@@ -143,13 +143,30 @@ extension_version_is_older() {  # <installed> <baseline>
 # component reports instead of only "no record".
 extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
   local state_dir="$1" repo="$2" lagging=0
-  local kind caps name registry_name installed baseline
+  local kind caps name registry_name installed baseline fd open_rc
   for kind in tools channels; do
     for caps in "$state_dir/$kind"/*.capabilities.json; do
-      [[ -f "$caps" ]] || continue
+      [[ -e "$caps" || -L "$caps" ]] || continue
       name="$(basename -- "$caps" .capabilities.json)"
+      # The sidecars are tenant-owned; read them through a contained
+      # descriptor rather than resolving a path the tenant controls (WI#1100).
+      fd=""
+      if extension_artifact_open_contained "$state_dir" "$kind" "${name}.capabilities.json" fd; then
+        open_rc=0
+      else
+        open_rc=$?
+      fi
+      if [[ "$open_rc" -eq 2 ]]; then
+        say "DRIFT: $name: capabilities file ${name}.capabilities.json is not a contained regular file"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+        lagging=$((lagging + 1))
+        continue
+      elif [[ "$open_rc" -ne 0 ]]; then
+        continue
+      fi
       registry_name="$(extension_artifact_registry_name "$repo" "$kind" "$name")"
-      installed="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
+      installed="$(extension_artifact_version "/proc/self/fd/$fd")"
+      extension_artifact_release_fd "$fd"
       baseline="$(extension_registry_version "$repo" "$kind" "$registry_name")"
       if [[ "$baseline" != "unknown" ]] && extension_version_is_older "$installed" "$baseline"; then
         say "LAGGING: $name: installed build $installed lags registry baseline $baseline"
@@ -472,8 +489,11 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     fi
     accounted_paths["$artifact_dir/$file"]=1
     fd=""
-    extension_artifact_open_contained "$state_dir" "$expected_registry_kind" "$file" fd
-    open_rc=$?
+    if extension_artifact_open_contained "$state_dir" "$expected_registry_kind" "$file" fd; then
+      open_rc=0
+    else
+      open_rc=$?
+    fi
     if [[ "$open_rc" -ne 0 ]]; then
       if [[ "$open_rc" -eq 1 ]]; then
         say "DRIFT: $key: recorded artifact $file is missing from $artifact_dir"
@@ -507,8 +527,11 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     [[ "$expected_artifact" == "unknown" ]] || caps_required=true
     caps_fd=""
     actual_version="unknown"
-    extension_artifact_open_contained "$state_dir" "$expected_registry_kind" "$caps_name" caps_fd
-    open_rc=$?
+    if extension_artifact_open_contained "$state_dir" "$expected_registry_kind" "$caps_name" caps_fd; then
+      open_rc=0
+    else
+      open_rc=$?
+    fi
     if [[ "$open_rc" -eq 0 ]]; then
       if ! jq -e 'type == "object"' "/proc/self/fd/$caps_fd" >/dev/null 2>&1; then
         extension_artifact_release_fd "$caps_fd"
