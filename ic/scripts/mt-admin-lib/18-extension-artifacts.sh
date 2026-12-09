@@ -251,18 +251,25 @@ extension_artifact_prior_entry() {  # <record> <key>
 }
 
 # Record installed artifacts. Only kind-qualified keys with a successful build
-# may claim this checkout's release and commit.
-extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
-  local state_dir="$1" repo="$2"
-  shift 2
-  local release commit installed_at record tmp skipped_count=0
+# may claim this checkout's release and commit. The tenant name is supplied by
+# the callers (every install path has it in scope) so the record is published
+# through the tenant-side atomic writer instead of a root reopen of a
+# predictable temp path inside the tenant-owned directory (WI#1099).
+extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...]
+  local state_dir="$1" repo="$2" name="$3"
+  shift 3
+  [[ -n "$name" ]] || return 1
+  local release commit installed_at record staged skipped_count=0
   release="$(extension_release_version "$repo")"
   commit="$(extension_source_commit "$repo")"
   installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   record="$(extension_artifacts_file "$state_dir")"
-  tmp="${record}.tmp.$$"
+  # The record is complete or nothing: stage in a root-private mktemp (outside
+  # the tenant-writable tree entirely), then publish through the tenant-side
+  # writer, which never lets root open the destination by name.
+  staged="$(mktemp)" || return 1
 
-  local artifacts='{}' dir file base key entry registry_version measured prior
+  local artifacts='{}' dir file base key entry registry_version measured prior rc=0
   for dir in tools channels; do
     local kind="tool"
     [[ "$dir" == channels ]] && kind="channel"
@@ -298,24 +305,28 @@ extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
             --arg version "$registry_version" --arg source "$source" \
             '. + {registry_name: $name, registry_kind: $kind_dir,
                   registry_version: $version, source: $source}' <<<"$prior")" \
-            || return 1
+            || { rc=1; break 2; }
         else
           entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
             '. + {registry_name: $name, registry_kind: $kind_dir,
                   rebuilt: false, release: "unknown",
-                  source_commit: "unknown"}' <<<"$measured")" || return 1
+                  source_commit: "unknown"}' <<<"$measured")" || { rc=1; break 2; }
         fi
       else
         entry="$(extension_artifact_entry "$measured" "$registry_name" \
-          "$dir" "$release" "$commit")" || return 1
+          "$dir" "$release" "$commit")" || { rc=1; break 2; }
       fi
       [[ -n "$entry" ]] || continue
       artifacts="$(jq --arg key "$key" --argjson entry "$entry" \
-        '. + {($key): $entry}' <<<"$artifacts")" || return 1
+        '. + {($key): $entry}' <<<"$artifacts")" || { rc=1; break 2; }
     done
   done
 
-  jq -n \
+  if (( rc != 0 )); then
+    rm -f -- "$staged"
+    return 1
+  fi
+  if ! jq -n \
     --argjson schema "$EXTENSION_ARTIFACTS_SCHEMA" \
     --arg release "$release" \
     --arg source_commit "$commit" \
@@ -323,9 +334,16 @@ extension_artifacts_write() {  # <state_dir> <repo> [built-key ...]
     --argjson skipped "$skipped_count" \
     --argjson artifacts "$artifacts" \
     '{version: $schema, release: $release, source_commit: $source_commit,
-      installed_at: $installed_at, skipped: $skipped, artifacts: $artifacts}' >"$tmp" \
-    || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$record"
+      installed_at: $installed_at, skipped: $skipped, artifacts: $artifacts}' \
+    >"$staged"; then
+    rm -f -- "$staged"
+    return 1
+  fi
+  # 644 keeps the historical root-umask-022 mode; owned-parent accepts the
+  # tenant-owned <state>/tools directory without the private-0700 rule.
+  write_tenant_file_atomic "$name" "$record" 644 owned-parent <"$staged" || rc=1
+  rm -f -- "$staged"
+  return "$rc"
 }
 
 # Verify installed artifacts against their provenance record and the checkout.
