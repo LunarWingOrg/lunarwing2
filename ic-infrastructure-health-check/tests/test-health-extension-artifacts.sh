@@ -178,6 +178,22 @@ assert_eq "$rc" "1" "a record naming an absolute path degrades the check"
 assert_contains "$output" "recorded file '/etc/hostname' is not a bare artifact name" \
   "the absolute path is reported, not resolved"
 
+# A bare basename is not enough either: a symlink planted inside the artifact
+# directory resolves outside it, and root must not hash the target.
+write_record 2.2.4 "$commit"
+ln -sf "$outside" "$state/tools/linked-tool.wasm"
+jq --arg sha "$outside_sha" '.artifacts["linked-tool"] = {kind:"tool",
+    file:"linked-tool.wasm", sha256:$sha, artifact_version:"9.9.9",
+    rebuilt:true}' "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a symlinked artifact that resolves outside is drift"
+assert_contains "$output" "recorded artifact linked-tool.wasm resolves outside" \
+  "the escaping symlink is reported"
+assert_absent "$output" "$outside_sha" \
+  "root never hashes a symlink target outside the artifact directory"
+rm -f "$state/tools/linked-tool.wasm"
+
 # A record entry with no file cannot count as checked.
 jq 'del(.artifacts["evil"]) | .artifacts["shell-tool"].file = ""' \
   "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"

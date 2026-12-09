@@ -364,6 +364,25 @@ else
   ok "a record naming a subdirectory path is drift"
 fi
 
+# A bare basename is not enough either: a symlink planted inside the artifact
+# directory resolves outside it, and root must not hash the target.
+extension_artifacts_write "$state2" "$repo" tools/shell-tool
+ln -sf "$ROOT/outside/rootonly.wasm" "$state2/tools/linked-tool.wasm"
+jq --arg sha "$outside_sha" '.artifacts["linked-tool"] = {kind:"tool",
+    file:"linked-tool.wasm", sha256:$sha, artifact_version:"9.9.9",
+    rebuilt:true}' "$record2" >"$record2.tmp"
+mv "$record2.tmp" "$record2"
+if verify_output="$(extension_artifacts_verify "$state2" "$repo" 2>&1)"; then
+  bad "a symlinked artifact passed verification" "$verify_output"
+else
+  ok "a symlinked artifact that resolves outside its directory is drift"
+fi
+assert_contains "$verify_output" "DRIFT: linked-tool: recorded artifact linked-tool.wasm resolves outside" \
+  "the escaping symlink is reported"
+assert_absent "$verify_output" "$outside_sha" \
+  "root never hashes a symlink target outside the artifact directory"
+rm -f "$state2/tools/linked-tool.wasm"
+
 # A record entry with no file cannot count as checked either.
 extension_artifacts_write "$state2" "$repo" tools/shell-tool
 jq '.artifacts["shell-tool"].file = ""' "$record2" >"$record2.tmp"

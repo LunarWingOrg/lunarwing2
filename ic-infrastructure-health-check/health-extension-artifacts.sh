@@ -98,6 +98,17 @@ artifact_file_is_safe() {  # <file>
   [[ -n "$1" && "$1" != */* && "$1" == *.wasm ]]
 }
 
+# Whether the artifact path resolves (through any symlink the tenant planted in
+# its own state dir) inside the directory it was looked up in. A bare basename
+# alone is not enough: `<state>/tools/x.wasm` can be a symlink to a host file,
+# and root would hash that file for the tenant (WI#1100).
+artifact_path_is_contained() {  # <artifact_dir> <file>
+  local real_dir real_file
+  real_dir="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  real_file="$(realpath -e -- "$1/$2" 2>/dev/null)" || return 1
+  [[ "$real_file" == "$real_dir"/* ]]
+}
+
 checkout_release() {  # <repo>
   sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" 2>/dev/null | head -n1
 }
@@ -194,6 +205,11 @@ probe_one() {  # <tenant> <state_dir> <repo>
       accounted_paths["$installed"]=1
       if [[ ! -f "$installed" ]]; then
         inst_issues+=("$key: recorded artifact $file is missing from $dir (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
+      if ! artifact_path_is_contained "$dir" "$file"; then
+        inst_issues+=("$key: recorded artifact $file resolves outside $dir (action: $ACTION <tenant>)")
         drift=$((drift + 1))
         continue
       fi

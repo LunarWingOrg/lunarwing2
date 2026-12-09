@@ -157,6 +157,17 @@ extension_artifact_file_is_safe() {  # <file>
   [[ -n "$1" && "$1" != */* && "$1" == *.wasm ]]
 }
 
+# Whether the artifact path resolves (through any symlink the tenant planted in
+# its own state dir) inside the directory it was looked up in. A bare basename
+# alone is not enough: `<state>/tools/x.wasm` can be a symlink to a host file,
+# and root would hash that file for the tenant (WI#1100).
+extension_artifact_path_is_contained() {  # <artifact_dir> <file>
+  local real_dir real_file
+  real_dir="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  real_file="$(realpath -e -- "$1/$2" 2>/dev/null)" || return 1
+  [[ "$real_file" == "$real_dir"/* ]]
+}
+
 # Whether the kind-qualified key has a successful build in this install.
 extension_artifact_was_built() {  # <key> <built-key>...
   local key="$1" candidate
@@ -359,6 +370,12 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     accounted_paths["$artifact_dir/$file"]=1
     if [[ ! -f "$artifact_dir/$file" ]]; then
       say "DRIFT: $key: recorded artifact $file is missing from $artifact_dir"
+      drift=$((drift + 1))
+      continue
+    fi
+    if ! extension_artifact_path_is_contained "$artifact_dir" "$file"; then
+      say "DRIFT: $key: recorded artifact $file resolves outside $artifact_dir"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
       drift=$((drift + 1))
       continue
     fi
