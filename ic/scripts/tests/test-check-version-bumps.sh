@@ -231,7 +231,7 @@ if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bu
     echo "expected a WIT bump with stale sidecars to fail" >&2
     exit 1
 fi
-grep -Fq "tools-src/demo/demo-tool.capabilities.json declares WIT '0.3.0' but the host is moving to '0.4.0'" <<< "$output"
+grep -Fq "tools-src/demo/demo-tool.capabilities.json declares WIT '0.3.0' but the host supports '0.4.0'" <<< "$output"
 
 # Rebuilding the guest in the same change makes the bump loadable again.
 base_sha=$(git -C "$fixture_root" rev-parse HEAD)
@@ -282,5 +282,17 @@ git -C "$fixture_root" commit -qm "align sidecar WIT to the registry pin"
 output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
 grep -Fq "only the capabilities metadata was aligned to it" <<< "$output"
 grep -Fq "All version checks passed." <<< "$output"
+
+# Registry and sidecar agreement cannot authorize an incompatible pin.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"wit_version": "0.4.1"/"wit_version": "0.5.0"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "align both declarations to incompatible WIT"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected incompatible agreed WIT to fail with unchanged host" >&2
+    exit 1
+fi
+grep -Fq "declares WIT '0.5.0' but the host supports '0.4.1'" <<< "$output"
 
 echo "check-version-bumps tests passed"
