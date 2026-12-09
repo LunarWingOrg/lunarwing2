@@ -1238,14 +1238,14 @@ verify_tenant_xmpp_bridge() {  # <tenant>; fail if the port is not the new manag
   # are different diagnoses and need different operator responses.
   failure_detail=""
   if [[ -n "$managed_pid" ]] && _exe_is_deleted "$managed_pid"; then
-    failure_detail=" is running a replaced executable; it predates this build (deleted inode); repair: $0 restart-tenant $name"
+    failure_detail="; the bridge is running a replaced executable; it predates this build (deleted inode); repair: $0 restart-tenant $name"
   elif [[ -n "$managed_pid" && -n "$expected_exe" ]] \
       && ! _exe_matches_path "$managed_pid" "$expected_exe"; then
-    failure_detail=" is not running the on-disk executable ${expected_exe}; repair: $0 restart-tenant $name"
+    failure_detail="; the bridge is not running the on-disk executable ${expected_exe}; repair: $0 restart-tenant $name"
   elif [[ -n "$listener_pid" && -n "$managed_pid" && "$listener_pid" != "$managed_pid" ]]; then
-    failure_detail=" is listening under pid ${listener_pid}, not the init-managed pid ${managed_pid}"
+    failure_detail="; the registry port is held by pid ${listener_pid}, not the init-managed pid ${managed_pid}"
   elif [[ -z "$reported" ]]; then
-    failure_detail=" did not answer its authenticated status endpoint (running build identity unavailable)"
+    failure_detail="; the bridge did not answer its authenticated status endpoint (running build identity unavailable)"
   fi
   say "ERROR: xmpp-bridge-${name} failed post-start verification: listener pid=${listener_pids:-unknown} executable=${listener_exes:-unknown}; managed pid=${managed_pid:-unknown} executable=${managed_exe:-unknown}; expected commit=${expected}, reported commit=${reported:-unavailable}${failure_detail}" >&2
   return 1

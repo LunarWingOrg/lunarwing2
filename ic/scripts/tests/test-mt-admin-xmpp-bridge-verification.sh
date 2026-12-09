@@ -543,7 +543,8 @@ for INIT_SYSTEM in systemd openrc; do
   LISTENER_PID=4101 MANAGED_PID=4202 LISTENER_EXE="$EXPECTED_EXE"
   run_start
   if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *"listener pid=4101"* \
-      && "$START_OUTPUT" == *"$OLD_EXE"* && ! -s "$BRIDGE_RESTARTS" ]]; then
+      && "$START_OUTPUT" == *"$OLD_EXE"* && ! -s "$BRIDGE_RESTARTS" \
+      && "$START_OUTPUT" == *'the registry port is held by pid 4101, not the init-managed pid 4202'* ]]; then
     pass "$INIT_SYSTEM start rejects an old deleted bridge holding the port"
   else
     fail "$INIT_SYSTEM stale-listener start (rc=$START_RC): $START_OUTPUT"
@@ -557,7 +558,8 @@ for INIT_SYSTEM in systemd openrc; do
 
   LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
   run_start
-  if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *"$OLD_EXE"* ]]; then
+  if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *"$OLD_EXE"* \
+      && "$START_OUTPUT" == *'; the bridge is running a replaced executable'* ]]; then
     pass "$INIT_SYSTEM start rejects a deleted managed executable"
   else
     fail "$INIT_SYSTEM deleted-exe start (rc=$START_RC): $START_OUTPUT"
