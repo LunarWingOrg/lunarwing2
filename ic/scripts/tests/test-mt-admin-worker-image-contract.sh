@@ -749,6 +749,8 @@ for worker in kimi opencode opencode2 pebble lunardepth; do
   build_tag="lunarwing-worker-${worker}:latest"
   case "$worker" in
     opencode2|lunardepth) build_tag="lunarwing-worker-${worker}:candidate-$$" ;;
+    opencode) build_tag="lunarwing-worker-opencode:latest-ssh-check-$$" ;;
+    pebble) build_tag="lunarwing-worker-pebble:latest-candidate-$$" ;;
   esac
   if build_arg_seen "$build_tag" "$head"; then
     pass "build-${worker}-worker stamps SOURCE_REVISION=HEAD"
