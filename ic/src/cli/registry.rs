@@ -487,6 +487,7 @@ mod tests {
             display_name: "Local Files".to_string(),
             kind: ManifestKind::McpServer,
             version: None,
+            wit_version: None,
             description: "Read files from an approved local directory".to_string(),
             keywords: Vec::new(),
             source: None,

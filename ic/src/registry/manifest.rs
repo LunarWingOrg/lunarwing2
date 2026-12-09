@@ -23,6 +23,15 @@ pub struct ExtensionManifest {
     #[serde(default)]
     pub version: Option<String>,
 
+    /// WIT interface version the extension artifact was built against
+    /// (e.g. `"0.3.0"`). Optional for MCP server manifests and for
+    /// extensions that predate WIT versioning. When present it is the
+    /// release-side half of the WIT contract: the source capabilities
+    /// sidecar must declare the same value, and a host WIT bump must stay
+    /// loadable for it (`scripts/check-version-bumps.sh` enforces both).
+    #[serde(default)]
+    pub wit_version: Option<String>,
+
     /// One-line description.
     pub description: String,
 
@@ -336,6 +345,7 @@ mod tests {
             "display_name": "Gotify",
             "kind": "tool",
             "version": "0.1.0",
+            "wit_version": "0.3.0",
             "description": "Send push notifications via Gotify",
             "keywords": ["messaging"],
             "source": {
@@ -360,6 +370,7 @@ mod tests {
         assert_eq!(manifest.name, "gotify");
         assert_eq!(manifest.kind, ManifestKind::Tool);
         assert_eq!(manifest.version.as_deref(), Some("0.1.0"));
+        assert_eq!(manifest.wit_version.as_deref(), Some("0.3.0"));
         assert!(manifest.tags.contains(&"default".to_string()));
 
         let entry = manifest.to_registry_entry().unwrap();
@@ -386,6 +397,7 @@ mod tests {
         assert_eq!(manifest.kind, ManifestKind::Channel);
         assert!(manifest.auth_summary.is_none());
         assert!(manifest.artifacts.is_empty());
+        assert!(manifest.wit_version.is_none());
 
         let entry = manifest.to_registry_entry().unwrap();
         assert_eq!(entry.kind, ExtensionKind::WasmChannel);

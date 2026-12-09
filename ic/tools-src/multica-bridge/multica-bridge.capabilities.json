@@ -2,7 +2,8 @@
   "name": "multica-bridge",
   "display_name": "Multica/Lunartica Bridge",
   "description": "Bridge between LunarWing and a Multica/Lunartica task management server. Enables LunarWing to act as a Multica daemon runtime — register, claim tasks, report progress, and post comments.",
-  "version": "0.1.17",
+  "version": "0.1.18",
+  "wit_version": "0.3.0",
   "tools": [
     {
       "name": "multica",

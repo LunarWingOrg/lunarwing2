@@ -1225,7 +1225,7 @@ build_tenant() {
 
         if [[ "$wasm_build_ok" == "true" ]]; then
           say "installing WASM extensions for $name ..."
-          install_wasm_tenant "$name"
+          install_wasm_tenant "$name" built
           _record_build_stage "$name" wasm
         else
           say "WARNING: skipping WASM install for $name; existing installed artifacts were preserved" >&2
@@ -2493,6 +2493,42 @@ worker_image_ref() {  # <lane> [tag]
   printf 'lunarwing-worker-%s:%s' "$1" "${2:-$(worker_image_tag)}"
 }
 
+# WI#1097: which lanes receive the forwarded SSH agent socket? This is the
+# SINGLE source of truth for the matrix. The mount site in
+# mt-admin-lib/09-worker-config.sh calls this helper, and the build-time gate
+# worker_ssh_client_smoke runs only for lanes it returns true for. Default is
+# no socket, so an unlisted new lane fails safe rather than inheriting a
+# credential it cannot use. Keep kimi and lunardepth out (WI#206 / LunarDepth).
+worker_receives_ssh_agent() {  # <lane>
+  case "$1" in
+    opencode|opencode2|pebble) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# WI#1097: the one SSH capability gate for every lane that receives the agent
+# socket. Previously the `command -v ssh` probe lived only in build_pebble_worker
+# (WI#1089), so a different lane could mount the socket while shipping no client,
+# and git-over-SSH failed at fork with 'cannot run ssh'. This probes the freshly
+# built image (capability, not a Dockerfile string match); lanes outside the
+# matrix skip it.
+#
+# CONTAINER_RT is set explicitly so the probe hits the same store the build
+# wrote to. LUNARWING_PEBBLE_TOOLCHAIN_SMOKE remains a harness stub hook: the
+# existing hooking convention is a stub executable on disk, not a function, so
+# this runs as an external command. As in the WI#1089 fix, the default resolves
+# from THIS library's location (never the tenant LUNARWING_ROOT).
+worker_ssh_client_smoke() {  # <lane> <image-ref>
+  local worker="$1" image_ref="$2" smoke_lib_dir smoke_script
+  worker_receives_ssh_agent "$worker" || return 0
+  smoke_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  [[ -n "$smoke_lib_dir" ]] || die "$worker worker smoke script could not be located from ${BASH_SOURCE[0]} (WI#1097)"
+  smoke_script="${LUNARWING_PEBBLE_TOOLCHAIN_SMOKE:-$smoke_lib_dir/../../../pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh}"
+  say "smoke-checking task-container ssh client for $worker (WI#1097) ..."
+  CONTAINER_RT="$CONTAINER_RT" "$smoke_script" ssh "$image_ref" \
+    || die "$worker worker ssh smoke check failed (WI#1097: this lane receives SSH_AUTH_SOCK, so its image must ship an ssh client)"
+}
+
 build_pebble_worker() {
   local no_cache="${1:-false}"
   local with_toolchains="${2:-false}"
@@ -2523,15 +2559,9 @@ build_pebble_worker() {
   # failed probe can never replace the previous good image (WI#334).
   # WI#527: the output tag honours LUNARWING_WORKER_IMAGE_TAG (upgrade builds
   # write a candidate tag and promote after every lane succeeded).
-  local output_tag fat_candidate build_tag
+  local output_tag build_tag
   output_tag="$(worker_image_ref pebble)"
-  # run-300 TO-6: the fat staging tag is derived from this build's output tag
-  # (candidate -> wi527-<tenant>-candidate), so two concurrent builds — another
-  # tenant's upgrade or a build-pebble-worker --with-toolchains — can never
-  # retag each other's image between the smoke gate and the final retag.
-  fat_candidate="${output_tag}-candidate"
-  build_tag="$output_tag"
-  [[ "$with_toolchains" == "true" ]] && build_tag="$fat_candidate"
+  build_tag="${output_tag}-candidate-$$"
 
   if [[ "$CONTAINER_RT" == "podman" ]]; then
     # --network=host: podman's default build network
@@ -2575,12 +2605,11 @@ build_pebble_worker() {
     # image (pebble's real /bin/sh -lc spawn mode plus a sanitised shell).
     # The slim image has no toolchains, so the toolchain probe is fat-only.
     say "smoke-checking task-shell toolchain anchors (WI#334) ..."
-    CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$fat_candidate" \
+    CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$build_tag" \
       || die "pebble worker task-shell toolchain smoke check failed (WI#334)"
-    "$CONTAINER_RT" tag "$fat_candidate" "$output_tag" \
-      || die "pebble worker image tag failed"
-    "$CONTAINER_RT" rmi "$fat_candidate" >/dev/null 2>&1 || true
   fi
+  "$CONTAINER_RT" tag "$build_tag" "$output_tag" || die "pebble worker image tag failed"
+  "$CONTAINER_RT" rmi "$build_tag" >/dev/null 2>&1 || true
 
   say "pebble worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
@@ -2612,8 +2641,9 @@ build_opencode_worker() {
   local -a toolchain_args=()
   [[ "$with_toolchains" == "true" ]] && toolchain_args=(--build-arg WITH_TOOLCHAINS=true)
 
-  local output_tag
+  local output_tag candidate_tag
   output_tag="$(worker_image_ref opencode)"
+  candidate_tag="${output_tag}-ssh-check-$$"
 
   if [[ "$CONTAINER_RT" == "podman" ]]; then
     local -a layer_args=()
@@ -2627,13 +2657,16 @@ build_opencode_worker() {
       fi
       layer_args=(--layers=false)
     fi
-    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$output_tag" "$opencode_dir" \
+    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$candidate_tag" "$opencode_dir" \
       || die "opencode worker image build failed"
   else
-    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" -t "$output_tag" "$opencode_dir" \
+    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${revision_args[@]}" -t "$candidate_tag" "$opencode_dir" \
       || die "opencode worker image build failed"
   fi
 
+  worker_ssh_client_smoke opencode "$candidate_tag"
+  "$CONTAINER_RT" tag "$candidate_tag" "$output_tag" || die "opencode worker image tag failed"
+  "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
   say "opencode worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
@@ -2870,6 +2903,7 @@ build_opencode2_worker() {
     "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
     die "out-of-band opencode2 image verification FAILED for $image_id (WI#425)"
   fi
+  worker_ssh_client_smoke opencode2 "$image_id"
   "$CONTAINER_RT" tag "$image_id" "$output_tag" \
     || die "cannot re-tag verified $image_id as $output_tag"
   "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
@@ -2928,6 +2962,7 @@ build_kimi_worker() {
       || die "kimi worker image build failed"
   fi
 
+  worker_ssh_client_smoke kimi "$output_tag"
   say "kimi worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
@@ -2946,7 +2981,7 @@ tool_binary_name() {
 }
 
 install_wasm_tenant() {
-  local name="$1"
+  local name="$1" build_result="${2:-}"
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
 
@@ -2978,6 +3013,16 @@ install_wasm_tenant() {
   fi
 
   local installed=0 skipped=0
+  local -a built_keys=()
+  local -A built_outputs=()
+  if [[ "$build_result" == built ]]; then
+    local output
+    while IFS= read -r output; do
+      built_outputs["$output"]=1
+    done < <(jq -r 'select(.source.dir and .source.crate_name) |
+      .source.dir + "/target/wasm32-wasip2/release/" + (.source.crate_name | gsub("-"; "_")) + ".wasm"' \
+      "$repo"/registry/{tools,channels}/*.json)
+  fi
 
   say "installing WASM channels to $channels_dir..."
   for dir in "$repo/channels-src"/*/; do
@@ -3026,6 +3071,9 @@ install_wasm_tenant() {
     fi
     say "  installed channel: $ch_name"
     installed=$((installed + 1))
+    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+      built_keys+=("channels/$ch_name")
+    fi
   done
 
   say "installing WASM tools to $tools_dir..."
@@ -3065,6 +3113,9 @@ install_wasm_tenant() {
     fi
     say "  installed tool: $install_name"
     installed=$((installed + 1))
+    if [[ -n "${built_outputs[${src_wasm#"$repo/"}]:-}" ]]; then
+      built_keys+=("tools/$install_name")
+    fi
   done
 
   # WI#1085: record installed-artifact provenance (artifact version, release
@@ -3072,7 +3123,8 @@ install_wasm_tenant() {
   # `verify-extensions` can prove the installed artifact is current even when
   # the extension source did not change between daemon releases. Only .wasm,
   # capabilities and this record are rewritten; tenant config is untouched.
-  if ! extension_artifacts_write "$state_dir" "$repo"; then
+  if ! extension_artifacts_write "$state_dir" "$repo" \
+    "${built_keys[@]}"; then
     say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
   fi
 

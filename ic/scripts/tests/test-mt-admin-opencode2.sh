@@ -301,6 +301,13 @@ chmod 755 "$wrapper_file"
 # shellcheck disable=SC2034
 CONTAINER_RT=docker
 ensure_container_runtime() { :; }
+# WI#1097: opencode2 runs the socket-lane ssh capability gate after build;
+# stub it with an executable so the fixture runtime is never exec'd.
+wi1097_ssh_smoke_stub="$fixture/ssh-smoke-stub"
+printf '#!/bin/sh\nexit 0\n' >"$wi1097_ssh_smoke_stub"
+chmod 0755 "$wi1097_ssh_smoke_stub"
+LUNARWING_PEBBLE_TOOLCHAIN_SMOKE="$wi1097_ssh_smoke_stub"
+export LUNARWING_PEBBLE_TOOLCHAIN_SMOKE
 oob_image_root="$fixture/oob-image"
 oob_env_extra=()
 oob_shell_override=''

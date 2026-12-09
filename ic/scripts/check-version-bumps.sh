@@ -131,6 +131,31 @@ extract_json_version_base() {
     git show "$BASE_REF:$(repo_file_path "$file")" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true
 }
 
+# Extract JSON "wit_version" field using jq (empty when absent).
+extract_json_wit_version() {
+    local file="$1"
+    if [[ ! -f "$file" ]]; then
+        echo ""
+        return
+    fi
+    jq -r '.wit_version // empty' "$file" 2>/dev/null || true
+}
+
+# Shipped WIT packages use stable numeric versions. Reject other forms
+# explicitly instead of approximating prerelease or build-metadata ordering.
+wit_version_compatible() {
+    local declared="$1" host="$2" highest
+    local stable='^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
+    [[ -z "$declared" ]] && return 0
+    [[ "$declared" =~ $stable && "$host" =~ $stable ]] || return 1
+    [[ "${declared%%.*}" == "${host%%.*}" ]] || return 1
+    if [[ "$declared" == 0.* && "${declared%.*}" != "${host%.*}" ]]; then
+        return 1
+    fi
+    highest=$(printf '%s\n%s\n' "$declared" "$host" | sort -V | tail -n1)
+    [[ "$highest" == "$host" ]]
+}
+
 find_registry_file() {
     local registry_dir="$1"
     local source_dir="$2"
@@ -169,29 +194,28 @@ version_was_bumped() {
 }
 
 # Return 0 if every changed file under $1/ is a capabilities sidecar whose
-# declared version was raised to the unchanged registry pin. Bringing a sidecar
-# in line with an existing pin is not a new release of that extension, so it
-# must not demand yet another registry bump (WI#1077).
+# declared version and WIT pin were brought in line with the unchanged
+# registry entry. Aligning a sidecar with an existing pin — including adding
+# the `wit_version` an older sidecar omitted — is not a new release of that
+# extension, so it must not demand yet another registry bump (WI#1077).
 capabilities_alignment_only() {
     local source_dir="$1"
     local registry_file="$2"
-    local directory_changes
-    directory_changes=$(printf '%s\n' "$CHANGED_FILES" | grep "^${source_dir}/" || true)
-    [[ -n "$directory_changes" ]] || return 1
-
-    local changed_file
-    while IFS= read -r changed_file; do
-        [[ "$changed_file" == *.capabilities.json ]] || return 1
-    done <<< "$directory_changes"
-
-    local capabilities_file
+    local directory_changes capabilities_file sidecar old_sidecar old_registry
+    directory_changes=$(printf '%s\n' "$CHANGED_FILES" | grep -F "${source_dir}/" || true)
     capabilities_file=$(jq -r '.source.capabilities // empty' "$registry_file")
     [[ -n "$capabilities_file" ]] || return 1
+    sidecar="${source_dir}/${capabilities_file}"
+    [[ "$directory_changes" == "$sidecar" ]] || return 1
 
-    local new_caps old_caps
-    new_caps=$(extract_json_version "${source_dir}/${capabilities_file}")
-    old_caps=$(extract_json_version_base "${source_dir}/${capabilities_file}")
-    [[ "$new_caps" == "$(extract_json_version "$registry_file")" && "$old_caps" != "$new_caps" ]]
+    old_sidecar=$(git show "$BASE_REF:$(repo_file_path "$sidecar")") || return 1
+    old_registry=$(git show "$BASE_REF:$(repo_file_path "$registry_file")") || return 1
+    jq -e --argjson old "$old_registry"         '.version == $old.version and .wit_version == $old.wit_version' "$registry_file" >/dev/null || return 1
+    jq -e --argjson old "$old_sidecar" --slurpfile pin "$registry_file" '
+        .version == $pin[0].version and .wit_version == $pin[0].wit_version
+        and (.version != $old.version or .wit_version != $old.wit_version)
+        and (del(.version, .wit_version) == ($old | del(.version, .wit_version)))
+    ' "$sidecar" >/dev/null
 }
 
 # --- 0. Registry/source build-identity agreement ------------------------------
@@ -204,10 +228,16 @@ capabilities_alignment_only() {
 # warning can never be cleared by reinstalling. Every channel manifest had
 # drifted ahead of its source capabilities while every tool matched (WI#1077),
 # so check the agreement unconditionally rather than only for changed dirs.
+#
+# `wit_version` is the companion pin: it must name the WIT interface the
+# shipped artifact was built against, so the registry cannot claim a contract
+# the sidecar does not declare (and vice versa).
 
 echo ""
 echo "=== Registry/source build-identity agreement ==="
 
+tool_host_wit=$(extract_rust_const "src/tools/wasm/mod.rs" "WIT_TOOL_VERSION")
+channel_host_wit=$(extract_rust_const "src/tools/wasm/mod.rs" "WIT_CHANNEL_VERSION")
 for registry_file in registry/tools/*.json registry/channels/*.json; do
     [[ -f "$registry_file" ]] || continue
 
@@ -227,6 +257,24 @@ for registry_file in registry/tools/*.json registry/channels/*.json; do
     source_version=$(extract_json_version "$capabilities_path")
     if [[ -z "$registry_version" || "$source_version" != "$registry_version" ]]; then
         echo "  ERROR: ${registry_file} pins '${registry_version:-<missing>}' but ${capabilities_path} declares '${source_version:-<missing>}'. Install copies the sidecar verbatim, so a rebuild would still report the old build identity."
+        ERRORS=$((ERRORS + 1))
+    fi
+
+    if ! jq -e '.wit_version == null or (.wit_version | type == "string" and length > 0)' "$registry_file" "$capabilities_path" | awk '$0 != "true" { bad=1 } END { exit (bad || NR != 2) }'; then
+        echo "  ERROR: ${registry_file} and ${capabilities_path} must declare WIT as a non-empty string when present."
+        ERRORS=$((ERRORS + 1))
+        continue
+    fi
+    host_wit="$tool_host_wit"
+    [[ "$registry_file" != registry/channels/* ]] || host_wit="$channel_host_wit"
+    registry_wit=$(extract_json_wit_version "$registry_file")
+    source_wit=$(extract_json_wit_version "$capabilities_path")
+    if [[ "$registry_wit" != "$source_wit" ]]; then
+        echo "  ERROR: ${registry_file} declares WIT '${registry_wit:-<none>}' but ${capabilities_path} declares '${source_wit:-<none>}'. The WIT pin must name the interface the shipped artifact was built against."
+        ERRORS=$((ERRORS + 1))
+    fi
+    if ! wit_version_compatible "$source_wit" "$host_wit"; then
+        echo "  ERROR: ${capabilities_path} declares WIT '${source_wit}' but the host supports '${host_wit}'."
         ERRORS=$((ERRORS + 1))
     fi
 done
@@ -282,6 +330,7 @@ if $WIT_TOOL_CHANGED; then
     elif [[ -n "$NEW_VER" ]]; then
         echo "  OK: WIT_TOOL_VERSION matches wit/tool.wit."
     fi
+
 fi
 
 if $WIT_CHANNEL_CHANGED; then
@@ -307,6 +356,7 @@ if $WIT_CHANNEL_CHANGED; then
     elif [[ -n "$NEW_VER" ]]; then
         echo "  OK: WIT_CHANNEL_VERSION matches wit/channel.wit."
     fi
+
 fi
 
 if $WIT_TOOL_CHANGED || $WIT_CHANNEL_CHANGED; then
@@ -340,7 +390,7 @@ for tool in $TOOL_NAMES; do
     echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
 
     if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
-        echo "  OK: registry pin unchanged; only the capabilities version was aligned to it."
+        echo "  OK: registry pin unchanged; only the capabilities metadata was aligned to it."
         continue
     fi
 
@@ -378,7 +428,7 @@ for channel in $CHANNEL_NAMES; do
     echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
 
     if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
-        echo "  OK: registry pin unchanged; only the capabilities version was aligned to it."
+        echo "  OK: registry pin unchanged; only the capabilities metadata was aligned to it."
         continue
     fi
 

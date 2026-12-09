@@ -245,7 +245,12 @@ clean bill: `StaleBuildReport` carries `compared`, `unverifiable`,
 - An installed extension whose name the bundled registry does not pin is
   counted as absent, not flagged: it may be a custom/local build just as
   easily as an extension removed from this release, and no registry version
-  exists to compare against. It is logged at `debug!` per entry.
+  exists to compare against. It is logged at `info!` per entry.
+- Tools resolve through a `-tool` stem: tenant tooling installs
+  `<name>-tool.wasm`, so the audit tries the exact on-disk stem first (some
+  entries are pinned suffixed, e.g. `cavepony-tool`) and then the bare name
+  with `-tool` stripped. The fallback applies to WASM tools only; channels are
+  looked up by their exact stem.
 - The summary line always states the counts, so "no stale builds" is
   distinguishable from "could not look".
 
@@ -273,6 +278,20 @@ its pin. The channel source versions were aligned to their registry pins
 registry entry unconditionally. Aligning a sidecar to an unchanged pin is
 exempt from the script's "bump the registry version" rule; a real source
 change still requires a bump.
+
+The registry's `wit_version` is the companion half of that pin.
+`ExtensionManifest` models it, the gate asserts it against the source
+capabilities sidecar for every entry (so a release cannot claim a contract
+the sidecar does not declare), and it checks shipped declarations against
+the current host even when the WIT files are unchanged. Shipped declarations
+use stable numeric versions with the same major, the same minor for `0.x`,
+and a version no newer than the host. Without that check a green pipeline could land a `0.x`
+WIT bump and every channel and tool would then fail to start with
+`WitVersionMismatch`, the same silent-inert/loud-brick swap one layer up.
+Adding a missing `wit_version` to an unchanged pin counts as metadata
+alignment, so it does not demand a release bump. Gotify and multica-bridge
+were the last two bundled sidecars that omitted the key; both now declare
+`0.3.0`.
 
 ### Tool-result images (multimodal tool output)
 

@@ -178,6 +178,7 @@ RUN set -eu; \
       openssh-client \
       jq \
       neovim; \
+    command -v ssh >/dev/null; \
     update-ca-certificates; \
     rm -rf /var/lib/apt/lists/* \
       /var/log/apt/* /var/log/dpkg.log* /var/log/alternatives.log* /var/cache/ldconfig/aux-cache

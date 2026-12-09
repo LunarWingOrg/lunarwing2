@@ -3,29 +3,55 @@
 
 LUNARDEPTH_OVERLAY_BASE="${LUNARDEPTH_OVERLAY_BASE:-/var/lib/lunarwing/worker-overlays}"
 
+# The renderer is an operator-side tool: it lives in the operator checkout
+# beside this library file, never in a tenant source root. Resolve it from
+# this file's own location, not from the caller-overridable LUNARWING_ROOT
+# (WI#1095): BASH_SOURCE is derived from the file itself, so the environment
+# cannot redirect it, while harnesses legitimately point LUNARWING_ROOT at a
+# tenant source root that carries no lunardepth4lunarwing/scripts.
 _lunardepth_renderer() {
-  printf '%s' "$LUNARWING_ROOT/lunardepth4lunarwing/scripts/render_overlay.py"
+  local lib_dir
+  lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || return 1
+  [[ -n "$lib_dir" ]] || return 1
+  printf '%s' "$lib_dir/../../../lunardepth4lunarwing/scripts/render_overlay.py"
 }
 
 # Route validation imports the checkout's renderer module. mt-admin is root, so
 # the interpreter runs isolated (-I) with a cleared environment: neither root's
 # environment nor a module beside the working directory can reach it (ZP-6).
+#
+# WI#1095: a missing or unloadable renderer is an operator-side tool failure and
+# is named as such, with its script path. Exit 3 separates "could not load the
+# validator" from a verdict on the route itself, so neither this function nor
+# its callers report an invalid tenant route for a broken checkout.
 _lunardepth_validate_route() {  # <base-url> <model> <allow-insecure: true|false>
-  local python
+  local python renderer rc=0
   python="$(command -v python3)" || die "python3 is required to validate the LunarDepth route"
+  renderer="$(_lunardepth_renderer)" \
+    || die "could not locate the LunarDepth route validator relative to ${BASH_SOURCE[0]}"
+  [[ -f "$renderer" ]] \
+    || die "the LunarDepth route validator is missing: $renderer (operator-side tool; the mt-admin checkout must carry lunardepth4lunarwing/scripts/render_overlay.py)"
   env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
-    "$python" -I - "$(_lunardepth_renderer)" "$1" "$2" "$3" <<'PY'
+    "$python" -I - "$renderer" "$1" "$2" "$3" <<'PY' || rc=$?
 import importlib.util
 import sys
 
 path, base_url, model, allow = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("lunardepth_overlay", path)
 if spec is None or spec.loader is None:
-    raise SystemExit(1)
+    print(f"lunardepth: cannot load the route validator script at {path}", file=sys.stderr)
+    raise SystemExit(3)
 module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+try:
+    spec.loader.exec_module(module)
+except Exception as exc:  # a load-time failure names the script, not the route
+    print(f"lunardepth: cannot load the route validator script at {path}: {exc}", file=sys.stderr)
+    raise SystemExit(3)
 module.validate_route(base_url, model, allow == "true")
 PY
+  (( rc != 3 )) \
+    || die "the LunarDepth route validator could not be loaded from $renderer; this is an operator-side tool failure, not a tenant route"
+  return "$rc"
 }
 
 _lunardepth_route() {

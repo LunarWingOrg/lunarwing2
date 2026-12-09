@@ -7,7 +7,12 @@
 # `shell` artifact built by 2.2.2 inside a 2.2.3+ daemon). This check compares
 # each tenant's installed-artifact provenance record against its checkout
 # (release and source commit), each artifact's bytes (sha256), its capabilities
-# version and the registry baseline shipped by that checkout.
+# version and the registry baseline shipped by that checkout. The capabilities
+# version is compared with the registry baseline even when a record exists: the
+# record's own version field was copied from that same capabilities file at
+# install time, so trusting it instead would make the comparison circular. An
+# artifact recorded as `rebuilt: false` (kept by an install that skipped its
+# build) is reported as unproven rather than current.
 #
 # Read-only and init-agnostic: no service is started, stopped or probed. The
 # remedy is `lunarwing-mt-admin.sh refresh-extensions <tenant>`, which rebuilds
@@ -145,10 +150,10 @@ probe_one() {  # <tenant> <state_dir> <repo>
       artifact_count=0
     fi
     local key file expected_sha expected_release expected_commit
-    local expected_registry expected_artifact expected_name expected_kind
+    local expected_registry expected_artifact expected_name expected_kind expected_rebuilt
     local dir installed actual_sha actual_version current_registry
     while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
-      expected_registry expected_artifact expected_name expected_kind; do
+      expected_registry expected_artifact expected_name expected_kind expected_rebuilt; do
       [[ -n "${file:-}" ]] || continue
       checked=$((checked + 1))
       dir="$state_dir/tools"
@@ -165,8 +170,16 @@ probe_one() {  # <tenant> <state_dir> <repo>
         drift=$((drift + 1))
         continue
       fi
+      if [[ "$expected_rebuilt" == "false" ]]; then
+        # Kept across an install that did not rebuild it: no build provenance
+        # exists to prove it belongs to this checkout.
+        inst_issues+=("$key: artifact was not rebuilt by the last install; its build provenance is unknown (action: $ACTION <tenant>)")
+        lagging=$((lagging + 1))
+        continue
+      fi
       actual_version="$(jq -r '.version // empty' "${installed%.wasm}.capabilities.json" 2>/dev/null || true)"
-      if [[ -n "$actual_version" && "$actual_version" != "$expected_artifact" ]]; then
+      if [[ -n "$actual_version" && "$expected_artifact" != "unknown" \
+        && "$actual_version" != "$expected_artifact" ]]; then
         inst_issues+=("$key: capabilities version $actual_version != recorded $expected_artifact (action: $ACTION <tenant>)")
         drift=$((drift + 1))
         continue
@@ -183,6 +196,15 @@ probe_one() {  # <tenant> <state_dir> <repo>
       fi
       if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
         current_registry="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
+        # The installed build's own version against the baseline the checkout
+        # ships. Comparing it with the record instead is circular: that field
+        # was copied from this same caps file when the record was written.
+        if [[ -n "$actual_version" && -n "$current_registry" ]] \
+          && version_is_older "$actual_version" "$current_registry"; then
+          inst_issues+=("$key: installed build $actual_version lags registry baseline $current_registry (action: $ACTION <tenant>)")
+          lagging=$((lagging + 1))
+          continue
+        fi
         if [[ -n "$current_registry" && "$expected_registry" != "unknown" \
           && "$expected_registry" != "$current_registry" ]]; then
           inst_issues+=("$key: installed against registry baseline $expected_registry; checkout expects $current_registry (action: $ACTION <tenant>)")
@@ -194,7 +216,8 @@ probe_one() {  # <tenant> <state_dir> <repo>
       [.key, (.value.file // ""), (.value.sha256 // ""), (.value.release // "unknown"),
        (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
        (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
-       (.value.registry_kind // "unknown")] | @tsv
+       (.value.registry_kind // "unknown"),
+       (if .value.rebuilt == false then "false" else "true" end)] | @tsv
     ' "$record" 2>/dev/null)
     if ((checked < artifact_count)); then
       inst_issues+=("$tenant: install record lists $artifact_count artifacts but only $checked have a recorded file (action: $ACTION <tenant>)")
