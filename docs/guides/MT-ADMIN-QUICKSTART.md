@@ -216,14 +216,18 @@ inode, not path), and an identity-reporting build must return the expected
 `build_commit` from its authenticated `/v1/status`. A bridge child that
 outlived a rebuild of its own path holds the old, now-deleted inode; `start`
 on an already-running unit is a no-op, so MT admin restarts the bridge unit
-**before** the daemon starts, keeping the daemon off a stale bridge (the WI#970
-replay window). If verification still fails, one more restart is attempted for
-a provably stale managed child; otherwise the daemon is stopped rather than
-left polling an unverified bridge. The error names the defect: a replaced
-executable (repair: `restart-tenant <name>`), a foreign listener holding the
-port, or an unreachable status endpoint. `LUNARWING_MT_XMPP_VERIFY_ATTEMPTS`
-(default 15) and `LUNARWING_MT_XMPP_VERIFY_SLEEP_SECS` (default 1) bound the
-verification window.
+before the daemon starts, keeping the daemon off a stale bridge (the WI#970
+replay window). That pre-start restart is **best-effort**: it fires only when
+the sole listener is provably the init-managed child running a replaced
+inode, and a failed restart is a warning — enforcement stays with the
+post-start verification, which is fail-closed. If verification fails, one
+more restart is attempted for a provably stale managed child; otherwise the
+daemon is stopped rather than left polling an unverified bridge. The error
+names the defect: a replaced executable (repair: `restart-tenant <name>`), a
+foreign listener holding the port, or an unreachable status endpoint.
+`LUNARWING_MT_XMPP_VERIFY_ATTEMPTS` (default 15) and
+`LUNARWING_MT_XMPP_VERIFY_SLEEP_SECS` (default 1) bound the verification
+window.
 
 The exact service graph depends on selected features. Core LunarWing, PostgreSQL, XMPP, optional proxy, WeeChat, adapter, DarkIRC, LunarVision, orchestrator, and workers must not be summarized as a fixed service count.
 
