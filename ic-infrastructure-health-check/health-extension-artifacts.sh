@@ -164,6 +164,9 @@ probe_one() {  # <tenant> <state_dir> <repo>
       if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
       else error("invalid install record") end
     ' "$record" 2>/dev/null)"; then
+      # Deliberately no record-independent scan here: that scan opens
+      # tenant-owned capabilities files as root, and WI#1100 owns giving it a
+      # containment boundary before it may run for this case (AWL-1 on !3120).
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0

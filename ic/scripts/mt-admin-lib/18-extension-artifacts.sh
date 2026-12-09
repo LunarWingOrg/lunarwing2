@@ -353,6 +353,11 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     else error("invalid install record") end
   ' "$record" 2>/dev/null)"; then
     say "UNVERIFIED: install record at $record is corrupt or unreadable"
+    # Deliberately no record-independent scan here. That scan opens
+    # tenant-owned capabilities files as root, and WI#1100 owns giving it a
+    # containment boundary before it may run for this case (AWL-1 on !3120).
+    # The corrupt case stays fail-closed with an action; when #1100 lands,
+    # enable the scan here and keep the degraded message.
     say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite it"
     return 1
   fi
