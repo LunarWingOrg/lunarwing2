@@ -33,12 +33,15 @@ name = "lunarwing"
 version = "2.2.4"
 TOML
 
-# Registry baseline shipped with the checkout.
+# Registry baseline shipped with the checkout. The capabilities declaration is
+# trusted checkout policy: verify requires the sidecar the registry names.
 cat >"$repo/registry/tools/shell.json" <<'JSON'
-{"name":"shell","version":"2.2.4"}
+{"name":"shell","version":"2.2.4",
+ "source":{"dir":"tools-src/shell","capabilities":"shell-tool.capabilities.json"}}
 JSON
 cat >"$repo/registry/channels/xmpp.json" <<'JSON'
-{"name":"xmpp","version":"0.1.28"}
+{"name":"xmpp","version":"0.1.28",
+ "source":{"dir":"channels-src/xmpp","capabilities":"xmpp.capabilities.json"}}
 JSON
 
 # Installed artifacts. The shell artifact is the subject: it ships its own
@@ -269,8 +272,23 @@ else
   ok "a record whose artifacts field is not an object is unverified"
 fi
 
-# An actually empty artifacts object is a real empty install and stays healthy.
+# An empty artifacts object is a real empty install only when nothing is
+# installed. An installed artifact the record omits must be reported, not
+# hidden by the empty record (WI#1100).
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' >"$record"
+if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "an empty record hid installed artifacts" "$corrupt_output"
+else
+  ok "an empty record does not hide an installed artifact"
+fi
+assert_contains "$corrupt_output" "UNRECORDED: shell-tool: installed artifact has no entry" \
+  "the unrecorded tool is named"
+assert_contains "$corrupt_output" "UNRECORDED: xmpp: installed artifact has no entry" \
+  "the unrecorded channel is named"
+
+mkdir -p "$ROOT/stashed"
+mv "$state/tools/shell-tool.wasm" "$state/tools/shell-tool.capabilities.json" "$ROOT/stashed/"
+mv "$state/channels/xmpp.wasm" "$state/channels/xmpp.capabilities.json" "$ROOT/stashed/"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   ok "a valid empty record verifies as no extensions installed"
 else
@@ -278,7 +296,133 @@ else
 fi
 assert_contains "$corrupt_output" "OK: the install record lists no artifacts" \
   "empty-record diagnostic says no extensions are installed"
+mv "$ROOT/stashed/shell-tool.wasm" "$ROOT/stashed/shell-tool.capabilities.json" "$state/tools/"
+mv "$ROOT/stashed/xmpp.wasm" "$ROOT/stashed/xmpp.capabilities.json" "$state/channels/"
 rm -f "$record"
+
+# --- A record cannot point the privileged hash outside the artifact dir ------
+# The record is tenant-writable; a `file` with a path component must be
+# reported as drift, and root must never resolve or hash the named path.
+outside="$ROOT/outside/rootonly"
+mkdir -p "$ROOT/outside"
+printf 'outside secret\n' >"$outside"
+outside_sha="$(extension_artifact_sha256 "$outside")"
+jq -n --arg sha "$outside_sha" '{version:1,release:"2.2.4",artifacts:{
+    "evil":{kind:"tool",file:"../outside/rootonly",sha256:$sha,bytes:15,
+      artifact_version:"9.9.9",registry_version:"9.9.9",source:"tools-src/evil",
+      release:"2.2.4",source_commit:"unknown",registry_name:"shell",
+      registry_kind:"tools",rebuilt:true}}}' >"$record"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a record naming a path outside the artifact dir verified" "$verify_output"
+else
+  ok "a record naming a path outside the artifact dir is drift"
+fi
+assert_contains "$verify_output" "is not a bare <name>.wasm artifact" \
+  "the outside path is rejected before it is resolved"
+assert_contains "$verify_output" "../outside/rootonly" \
+  "the rejected file is named verbatim"
+if [[ "$verify_output" == *"$outside_sha"* || "$verify_output" == *"OK: evil"* ]]; then
+  bad "root hashed the record's outside path" "$verify_output"
+else
+  ok "root never hashed the record's outside path"
+fi
+
+# A symlinked artifact inside the directory is equally rejected: containment is
+# checked on the opened descriptor, not on the pathname a tenant can retarget.
+ln -s "$outside" "$state/tools/evil-link.wasm"
+jq -n --arg sha "$outside_sha" '{version:1,release:"2.2.4",artifacts:{
+    "evil-link":{kind:"tool",file:"evil-link.wasm",sha256:$sha,bytes:15,
+      artifact_version:"9.9.9",registry_version:"9.9.9",source:"tools-src/evil",
+      release:"2.2.4",source_commit:"unknown",registry_name:"shell",
+      registry_kind:"tools",rebuilt:true}}}' >"$record"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a symlinked artifact escaping the state dir verified" "$verify_output"
+else
+  ok "a symlinked artifact escaping the state dir is drift"
+fi
+assert_contains "$verify_output" "is not a contained regular file" \
+  "the symlink is rejected instead of followed"
+if [[ "$verify_output" == *"$outside_sha"* || "$verify_output" == *"OK: evil-link"* ]]; then
+  bad "root hashed the symlink target" "$verify_output"
+else
+  ok "root never hashed the symlink target"
+fi
+rm -f "$state/tools/evil-link.wasm"
+
+# --- An installed artifact the record omits degrades the check ---------------
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+printf 'stray guest\n' >"$state/tools/stray-tool.wasm"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "an unrecorded installed artifact verified" "$verify_output"
+else
+  ok "an unrecorded installed artifact degrades verification"
+fi
+assert_contains "$verify_output" "UNRECORDED: stray-tool: installed artifact has no entry" \
+  "the unrecorded artifact is named"
+rm -f "$state/tools/stray-tool.wasm"
+
+# --- Missing or invalid capabilities cannot pass as current ------------------
+# The sidecar is the artifact's declared identity. Deleting it leaves the
+# runtime on Capabilities::default() and the verifier with nothing to compare
+# against the registry baseline (WI#1100 / AWJ-2).
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+mv "$state/tools/shell-tool.capabilities.json" "$ROOT/shell-caps.stash"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a missing capabilities sidecar verified" "$verify_output"
+else
+  ok "a missing capabilities sidecar is drift"
+fi
+assert_contains "$verify_output" "DRIFT: shell-tool: capabilities file shell-tool.capabilities.json is missing" \
+  "the missing sidecar is named"
+mv "$ROOT/shell-caps.stash" "$state/tools/shell-tool.capabilities.json"
+
+printf '{not json\n' >"$state/tools/shell-tool.capabilities.json"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a malformed capabilities sidecar verified" "$verify_output"
+else
+  ok "a malformed capabilities sidecar is drift"
+fi
+assert_contains "$verify_output" "DRIFT: shell-tool: capabilities file shell-tool.capabilities.json is not valid JSON" \
+  "the malformed sidecar is named"
+
+# A valid sidecar with no declared version cannot dodge the baseline check.
+printf '%s\n' '{"wit_version":"0.3.0"}' >"$state/tools/shell-tool.capabilities.json"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a capabilities file with no version verified" "$verify_output"
+else
+  ok "a capabilities file with no declared version is drift"
+fi
+assert_contains "$verify_output" "DRIFT: shell-tool: capabilities declare no version; cannot compare with registry baseline 2.2.4" \
+  "the stripped version is compared with the registry baseline"
+
+# A capabilities symlink escaping the artifact directory is never read.
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+mv "$state/tools/shell-tool.capabilities.json" "$ROOT/shell-caps.stash"
+ln -s "$outside" "$state/tools/shell-tool.capabilities.json"
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a symlinked capabilities sidecar verified" "$verify_output"
+else
+  ok "a symlinked capabilities sidecar is drift"
+fi
+assert_contains "$verify_output" "capabilities file shell-tool.capabilities.json is not a contained regular file" \
+  "the escaping sidecar is rejected"
+if [[ "$verify_output" == *"$outside_sha"* ]]; then
+  bad "root hashed the capabilities symlink target" "$verify_output"
+else
+  ok "root never hashed the capabilities symlink target"
+fi
+rm -f "$state/tools/shell-tool.capabilities.json"
+mv "$ROOT/shell-caps.stash" "$state/tools/shell-tool.capabilities.json"
+extension_artifacts_write "$state" "$repo" tools/shell-tool channels/xmpp
+if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  ok "the restored install verifies before the refresh"
+else
+  bad "the restored install failed verification" "$verify_output"
+fi
 
 # --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
 # Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
@@ -317,7 +461,6 @@ fi
 steps="$(cat "$ROOT/refresh.steps")"
 assert_contains "$steps" "build" "refresh runs the extension build"
 assert_contains "$steps" "install" "refresh reinstalls the built artifacts"
-assert_contains "$verify_output" "UNVERIFIED" "the earlier record state is unchanged"
 assert_contains "$refresh_output" "OK: shell-tool" "refresh verifies the refreshed artifacts"
 assert_eq "$(jq -r '.release' "$record" 2>/dev/null || echo missing)" "2.2.4" \
   "refresh rewrites the provenance record at the checkout release"
