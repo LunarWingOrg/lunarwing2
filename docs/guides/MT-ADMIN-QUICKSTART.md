@@ -208,6 +208,23 @@ left is polled, and set `0` for one immediate probe.
 A successful result confirms the listener check only. Verify job connectivity
 with a disposable job on the configured lane.
 
+`start-tenant` and `upgrade-tenant` verify the XMPP bridge as the stack comes
+up: the sole listener of the registry `bridge` port must be the init-managed
+child, its executable must be the on-disk build at
+`bridges/xmpp-bridge/target/<profile>/xmpp-bridge` (compared by device and
+inode, not path), and an identity-reporting build must return the expected
+`build_commit` from its authenticated `/v1/status`. A bridge child that
+outlived a rebuild of its own path holds the old, now-deleted inode; `start`
+on an already-running unit is a no-op, so MT admin restarts the bridge unit
+**before** the daemon starts, keeping the daemon off a stale bridge (the WI#970
+replay window). If verification still fails, one more restart is attempted for
+a provably stale managed child; otherwise the daemon is stopped rather than
+left polling an unverified bridge. The error names the defect: a replaced
+executable (repair: `restart-tenant <name>`), a foreign listener holding the
+port, or an unreachable status endpoint. `LUNARWING_MT_XMPP_VERIFY_ATTEMPTS`
+(default 15) and `LUNARWING_MT_XMPP_VERIFY_SLEEP_SECS` (default 1) bound the
+verification window.
+
 The exact service graph depends on selected features. Core LunarWing, PostgreSQL, XMPP, optional proxy, WeeChat, adapter, DarkIRC, LunarVision, orchestrator, and workers must not be summarized as a fixed service count.
 
 On rootless-podman hosts, a tenant can start failing with `cannot re-exec process to join the existing user namespace` (WI#142 — stale userns pairing after tenant churn; see [`../bugs/BUG-workload-scope-podman-userns.md`](../bugs/BUG-workload-scope-podman-userns.md)). Repair through MT admin rather than manual `podman system migrate` as root:
