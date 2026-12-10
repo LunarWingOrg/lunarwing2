@@ -334,8 +334,8 @@ fn probe_ready(bin: &Path, port: u16) -> Result<Probe, String> {
         .map_err(|error| format!("pg_isready from {} is unusable: {error}", bin.display()))?;
     // `pg_isready` reports its verdict on stdout ("... - accepting
     // connections"); stderr stays empty except for usage errors.
-    let detail = String::from_utf8_lossy(&output.stdout).trim();
-    classify_probe(output.status.code(), &detail)
+    let verdict = String::from_utf8_lossy(&output.stdout);
+    classify_probe(output.status.code(), verdict.trim())
         .map_err(|reason| format!("{}: {reason}", bin.join("pg_isready").display()))
 }
 
