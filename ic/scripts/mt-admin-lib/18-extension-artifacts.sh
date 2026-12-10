@@ -646,8 +646,14 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       drift=$((drift + 1))
       continue
     fi
-    if [[ "$actual_version" != "unknown" && "$expected_artifact" != "unknown" \
-      && "$actual_version" != "$expected_artifact" ]]; then
+    if ! extension_version_is_absent "$actual_version" \
+      && ! extension_version_is_absent "$expected_artifact" \
+      && [[ "$actual_version" != "$expected_artifact" ]]; then
+      # A sidecar that declares no version is not compared with the record here:
+      # the no-version guard below names the registry baseline and the
+      # install-wasm remedy, which is what the health component reports for the
+      # same state (WI#1114). A record claiming a version must not turn a
+      # stripped sidecar into a record-mismatch line with an empty version.
       say "DRIFT: $key: capabilities version $actual_version != recorded $expected_artifact"
       drift=$((drift + 1))
       continue
