@@ -171,6 +171,7 @@ own_as_fixture_tenant "$record"
 prior_record="$(mktemp)"
 cp -- "$record" "$prior_record"
 printf 'control record\n' >"$record"
+own_as_fixture_tenant "$record"
 staged_dir="$(mktemp -d)"
 (
   jq() {
@@ -359,6 +360,7 @@ mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 # A truncated/unparseable record yields no rows; without an explicit integrity
 # check the verifier would see checked=0 and report the empty-record success.
 printf '{"version":1,"artifacts":{' >"$record"
+own_as_fixture_tenant "$record"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "corrupt JSON record passed verification" "$corrupt_output"
 else
@@ -368,6 +370,7 @@ assert_contains "$corrupt_output" "UNVERIFIED: install record at $record is corr
   "corrupt-record diagnostic is explicit"
 
 printf '{"version":1,"artifacts":[]}' >"$record"
+own_as_fixture_tenant "$record"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "record with non-object artifacts passed verification" "$corrupt_output"
 else
@@ -383,6 +386,7 @@ fi
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 printf '{"version":1,"artifacts":{' >"$record"
+own_as_fixture_tenant "$record"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "corrupt record behind a lagging baseline passed verification" "$corrupt_output"
 else
@@ -399,6 +403,7 @@ mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 # install: the record is tenant-writable, so a narrowed record must not hide
 # the installed set (WI#1100).
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' >"$record"
+own_as_fixture_tenant "$record"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "an empty record hid installed artifacts" "$corrupt_output"
 else
@@ -440,6 +445,7 @@ jq -n --arg sha "$outside_sha" --arg file "../../outside-rootonly" \
     artifact_version:"unknown",registry_version:"unknown",release:"2.2.4",
     source_commit:"unknown",registry_name:"unknown",registry_kind:"tools",
     rebuilt:true}}}' >"$record"
+own_as_fixture_tenant "$record"
 : >"$ROOT/hashed-paths.log"
 if evil_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "a record naming a path outside the artifact directory verified" "$evil_output"
@@ -461,6 +467,7 @@ for bad_file in "/etc/passwd" "sub/shell-tool.wasm" "..//outside-rootonly"; do
       artifact_version:"unknown",registry_version:"unknown",release:"2.2.4",
       source_commit:"unknown",registry_name:"unknown",registry_kind:"tools",
       rebuilt:true}}}' >"$record"
+  own_as_fixture_tenant "$record"
   if path_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
     bad "a record naming '$bad_file' verified" "$path_output"
   else
@@ -474,6 +481,7 @@ done
 extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
 jq 'del(.artifacts["xmpp"])' "$record" >"$record.tmp"
 mv "$record.tmp" "$record"
+own_as_fixture_tenant "$record"
 if narrow_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "a record narrowed to hide an installed artifact verified" "$narrow_output"
 else
@@ -489,6 +497,7 @@ jq -n '{version:1,release:"2.2.4",artifacts:{"evil\nOK: shell-tool (2.2.4)":
   {kind:"tool",file:"shell-tool.wasm",sha256:"",artifact_version:"unknown",
    registry_version:"unknown",release:"2.2.4",source_commit:"unknown",
    registry_name:"unknown",registry_kind:"tools",rebuilt:true}}}' >"$record"
+own_as_fixture_tenant "$record"
 if forge_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "a record key carrying a newline verified" "$forge_output"
 else
@@ -520,6 +529,7 @@ cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
 # The record cannot waive the sidecar requirement by claiming no version.
 jq '.artifacts["shell-tool"].artifact_version = "unknown"' "$record" >"$record.tmp"
 mv "$record.tmp" "$record"
+own_as_fixture_tenant "$record"
 rm -f "$state/tools/shell-tool.capabilities.json"
 if waive_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "the record waived a required capabilities sidecar" "$waive_output"
