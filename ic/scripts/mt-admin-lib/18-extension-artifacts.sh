@@ -53,6 +53,77 @@
 EXTENSION_ARTIFACTS_RECORD="extension-artifacts.json"
 EXTENSION_ARTIFACTS_SCHEMA=1
 
+# Open one path read-only without ever blocking on a FIFO (WI#1116).
+#
+# `exec {fd}<"$path"` is a blocking open: a FIFO planted at a tenant-writable
+# path parks root on a writer that never comes, and verify-extensions has no
+# timeout anywhere in its path. The previous guard tested `-f` and *then*
+# opened, so a tenant flipping the path between the two steps won the window.
+# Bash has no O_NONBLOCK flag for a redirection, so a tiny helper performs the
+# open itself with O_NONBLOCK|O_NOFOLLOW, fstat()s the descriptor and only
+# reports success for a regular file. The helper then parks with the descriptor
+# held so the caller can re-open it through /proc/<pid>/fd, which is the same
+# object the open returned: a swap after the open cannot redirect the read.
+#
+# Returns 0 and sets <fdvar>; 1 when the path is absent or unopenable; 2 when
+# it is present but is not a regular file (or python3 is unavailable).
+extension_artifact_open_nonblocking() {  # <path> <fdvar>
+  local path="$1" fdvar="$2"
+  local ready_fd="" status="" holder_pid="" holder_fd="" new_fd=""
+  if ! command -v python3 >/dev/null 2>&1; then
+    say "extension artifacts: python3 is required to open $path safely (WI#1116)" >&2
+    return 2
+  fi
+  if ! exec {ready_fd}< <(python3 -I -c '
+import os, stat, sys, time
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+except OSError:
+    sys.stdout.write("fail\n")
+    sys.stdout.flush()
+    sys.exit(0)
+try:
+    mode = os.fstat(fd).st_mode
+except OSError:
+    os.close(fd)
+    sys.stdout.write("fail\n")
+    sys.stdout.flush()
+    sys.exit(0)
+if not stat.S_ISREG(mode):
+    os.close(fd)
+    sys.stdout.write("notreg\n")
+    sys.stdout.flush()
+    sys.exit(0)
+sys.stdout.write("ok %d %d\n" % (os.getpid(), fd))
+sys.stdout.flush()
+time.sleep(30)
+' "$path" </dev/null); then
+    return 1
+  fi
+  # The helper answers before it parks; a bounded read keeps a wedged helper
+  # from becoming the hang this change exists to remove.
+  if ! IFS=' ' read -r -t 5 -u "$ready_fd" status holder_pid holder_fd; then
+    [[ -z "$holder_pid" ]] || kill "$holder_pid" 2>/dev/null || true
+    exec {ready_fd}<&- 2>/dev/null || true
+    return 2
+  fi
+  exec {ready_fd}<&- 2>/dev/null || true
+  case "$status" in
+    ok) ;;
+    notreg) return 2 ;;
+    *)
+      [[ -e "$path" || -L "$path" ]] && return 2
+      return 1
+      ;;
+  esac
+  if ! exec {new_fd}<"/proc/$holder_pid/fd/$holder_fd" 2>/dev/null; then
+    kill "$holder_pid" 2>/dev/null || true
+    return 1
+  fi
+  kill "$holder_pid" 2>/dev/null || true
+  eval "$fdvar=$new_fd"
+}
+
 extension_artifacts_file() {  # <state_dir>
   printf '%s/tools/%s' "$1" "$EXTENSION_ARTIFACTS_RECORD"
 }
@@ -236,17 +307,30 @@ extension_artifact_caps_required() {  # <repo> <kind> <file>
 # unopenable; 2 when present but not a contained regular file (never read).
 extension_artifact_open_contained() {  # <state_dir> <kind> <name> <fdvar>
   local state_dir="$1" kind="$2" name="$3" fdvar="$4"
-  local dir state_canon dir_canon new_fd resolved
+  local dir state_canon dir_canon new_fd resolved open_rc
   dir="$(extension_artifact_dir "$state_dir" "$kind")"
   state_canon="$(realpath -e -- "$state_dir" 2>/dev/null)" || return 2
   dir_canon="$(realpath -e -- "$dir" 2>/dev/null)" || return 1
   [[ "$dir_canon" == "$state_canon/$kind" ]] || return 2
   [[ "$name" != */* ]] || return 2
   [[ -e "$dir/$name" || -L "$dir/$name" ]] || return 1
-  # A FIFO, device or directory is refused before the open so root never
-  # blocks on a tenant-planted pipe; the descriptor is re-validated below.
+  # `-f` is only a cheap pre-filter here: the path is tenant-writable, so the
+  # type it reports is not the type the open would see. The open itself is
+  # non-blocking and re-validates the descriptor (WI#1116); a tenant flipping
+  # the path to a FIFO between this test and the open is refused as drift
+  # instead of parking root on a writer that never comes.
   [[ -f "$dir/$name" ]] || return 2
-  exec {new_fd}<"$dir/$name" 2>/dev/null || return 1
+  new_fd=""
+  open_rc=0
+  extension_artifact_open_nonblocking "$dir/$name" new_fd || open_rc=$?
+  if [[ "$open_rc" -ne 0 ]]; then
+    # The path vanished or was swapped while the open ran: it is present but
+    # not a contained regular file, never "missing" by way of a lost race.
+    if [[ "$open_rc" -eq 1 && ( -e "$dir/$name" || -L "$dir/$name" ) ]]; then
+      return 2
+    fi
+    return "$open_rc"
+  fi
   resolved="$(readlink -- "/proc/self/fd/$new_fd" 2>/dev/null || true)"
   if [[ -z "$resolved" || "$resolved" != "$dir_canon/"* || ! -f "/proc/self/fd/$new_fd" ]]; then
     eval "exec ${new_fd}<&-"
