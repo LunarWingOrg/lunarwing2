@@ -89,6 +89,39 @@ run_refresh() {
       return 0
     }
     _openrc_stop_service_if_installed() { _openrc_service "$1" stop; }
+    tenant_quadlet_dir() { printf "%s/quadlet\n" "$FIXTURE_ROOT"; }
+    # WI#1124: the image the retained volume was created under differs from the
+    # replacement only in the base-* cases, so the guard can see a real swap.
+    _fixture_recorded_image() {
+      case "$FIXTURE_CASE" in
+        base-mismatch|base-mismatch-ack|base-mismatch-other-tenant|base-unknown-current)
+          printf "docker.io/pgvector/pgvector:pg16@sha256:current\n" ;;
+        *) printf "%s\n" "$PG_IMAGE" ;;
+      esac
+    }
+    # Answer for `run --entrypoint /bin/sh <image> -c <os-release read>`.
+    _fixture_base_probe() {
+      local arg image_arg="" base="bookworm"
+      for arg in "$@"; do
+        case "$arg" in *docker.io/*) image_arg="$arg" ;; esac
+      done
+      [[ -n "$image_arg" ]] || return 1
+      if [[ "$image_arg" == *"@sha256:current" ]]; then
+        case "$FIXTURE_CASE" in
+          base-unknown-current) return 1 ;;
+          base-current-trixie) base="trixie" ;;
+          *) base="bookworm" ;;
+        esac
+      else
+        case "$FIXTURE_CASE" in
+          base-mismatch|base-mismatch-ack|base-mismatch-other-tenant) base="trixie" ;;
+          base-unknown-replacement) return 1 ;;
+          base-junk-replacement) printf "Debian GNU/Linux 13 (trixie)\n"; return 0 ;;
+          *) base="bookworm" ;;
+        esac
+      fi
+      printf "%s\n" "$base"
+    }
     _ctr_inspect() {
       local name="$1"; shift
       if [[ "${1:-}" == -f ]]; then
@@ -98,7 +131,7 @@ run_refresh() {
           "{{.State.Running}}")
             [[ -e "$FIXTURE_ROOT/state/running" ]] && printf "true\n" || printf "false\n"
             return 0 ;;
-          "{{.Config.Image}}") printf "%s\n" "$PG_IMAGE"; return 0 ;;
+          "{{.Config.Image}}") _fixture_recorded_image; return 0 ;;
           "{{.Image}}") printf "sha256:image-id\n"; return 0 ;;
           *".Mounts"*)
             if [[ "$FIXTURE_CASE" == wrong-mount ]]; then printf "volume:anonymous-data\n"
@@ -117,6 +150,10 @@ run_refresh() {
           return 1 ;;
         pull) [[ "$FIXTURE_PULL_OK" == true ]] || return 1 ;;
         run)
+          if [[ "$*" == *"--entrypoint /bin/sh"* ]]; then
+            _fixture_base_probe "$@"
+            return $?
+          fi
           case "$FIXTURE_CASE" in
             image-probe-failure) printf "postgres (PostgreSQL) 16.16\n"; return 1 ;;
             image-bad-version) printf "postgres (PostgreSQL) 16rc1\n" ;;
@@ -130,7 +167,10 @@ run_refresh() {
             *) printf "postgres (PostgreSQL) 16.16 (Debian 16.16-1.pgdg12+1)\n" ;;
           esac
           return 0 ;;
-        rm) rm -f "$FIXTURE_ROOT/state/container" "$FIXTURE_ROOT/state/running" ;;
+        rm)
+          rm -f "$FIXTURE_ROOT/state/container" "$FIXTURE_ROOT/state/running"
+          # Marks the post-swap side of the refresh for the collation probe.
+          touch "$FIXTURE_ROOT/state/swapped" ;;
         exec)
           [[ "$FIXTURE_HEALTH_OK" == true ]] || return 1
           if [[ "$*" == *"SELECT extversion"* ]]; then
@@ -156,6 +196,14 @@ run_refresh() {
                 printf "160016\n" ;;
               *) printf "160016\n" ;;
             esac
+          elif [[ "$*" == *"datcollversion"* ]]; then
+            case "$FIXTURE_CASE" in
+              collation-probe-unavailable) return 1 ;;
+              collation-drift)
+                if [[ -e "$FIXTURE_ROOT/state/swapped" ]]; then printf "en_US.utf8|2.41\n"
+                else printf "en_US.utf8|2.36\n"; fi ;;
+              *) printf "en_US.utf8|2.36\n" ;;
+            esac
           elif [[ "$*" == *"SELECT version()"* ]]; then
             printf "PostgreSQL fixture 16.16\n"
           fi
@@ -168,6 +216,8 @@ run_refresh() {
     case "$FIXTURE_CASE" in
       rollback|image-rollback-other-major|gate-rollback-other-major) export LUNARWING_MT_PG_ALLOW_UNPATCHED=alice ;;
       wrong-rollback) export LUNARWING_MT_PG_ALLOW_UNPATCHED=bob ;;
+      base-mismatch-ack) export LUNARWING_MT_PG_ALLOW_BASE_CHANGE=alice ;;
+      base-mismatch-other-tenant) export LUNARWING_MT_PG_ALLOW_BASE_CHANGE=bob ;;
     esac
     case "$FIXTURE_CASE" in
       status|status-root-denied) main pg-image-status alice ;;
@@ -361,6 +411,66 @@ for fault in root-denied status-root-denied missing-arg extra-arg status-missing
   assert_rc "dispatcher refuses $fault" nonzero
   assert_log "$fault never pulls" "pull docker.io/pgvector" absent
 done
+
+# ── WI#1124: Debian base / collation gate ───────────────────────────────────
+run_refresh systemd active true true true base-mismatch
+assert_rc "base mismatch is fatal" nonzero
+assert_output "base mismatch names the guard" "DEBIAN BASE / COLLATION GUARD"
+assert_output "base mismatch names both bases" "'bookworm'"
+assert_output "base mismatch names the replacement base" "'trixie'"
+assert_output "base mismatch names the REINDEX consequence" "REINDEX"
+assert_output "base mismatch explains no downtime" "no service was stopped"
+assert_log "base mismatch refuses before stopping the daemon" "stop lunarwing-alice.service" absent
+assert_log "base mismatch never stops PostgreSQL" "pg-stop" absent
+assert_log "base mismatch never removes the old container" "rm -f lunarwing-pg-alice" absent
+assert_log "base mismatch never rewrites the Quadlet" "render-quadlet" absent
+assert_log "base mismatch never deletes the data volume" "volume rm" absent
+assert_log "base probe runs networkless and read-only" "run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --no-healthcheck --entrypoint /bin/sh" present
+
+run_refresh openrc active true true true base-mismatch
+assert_rc "OpenRC base mismatch is fatal" nonzero
+assert_log "OpenRC base mismatch never stops the daemon" "lunarwing-alice stop" absent
+assert_log "OpenRC base mismatch never stops the database service" "lunarwing-pg-alice stop" absent
+
+run_refresh systemd active true true true base-mismatch-ack
+assert_rc "tenant-scoped base change is explicit" zero
+assert_output "base change acknowledgement warns" "proceeding with the Debian base change"
+assert_output "base change acknowledgement names the bases" "'bookworm' -> 'trixie'"
+assert_log "acknowledged base change completes the swap" "rm -f lunarwing-pg-alice" present
+
+run_refresh systemd active true true true base-mismatch-other-tenant
+assert_rc "another tenant cannot enable the base change" nonzero
+assert_log "another tenant's acknowledgement refuses before stopping the daemon" "stop lunarwing-alice.service" absent
+
+run_refresh systemd active true true true base-unknown-current
+assert_rc "an undeterminable current base is not a refusal" zero
+assert_output "undeterminable base warns" "could not be completed"
+assert_output "undeterminable base still records the comparison" "datadir base=unknown"
+
+run_refresh systemd active true true true base-unknown-replacement
+assert_rc "an undeterminable replacement base is not a refusal" zero
+assert_output "undeterminable replacement base warns" "could not be completed"
+assert_output "undeterminable replacement base is reported" "replacement image base=unknown"
+
+run_refresh systemd active true true true base-junk-replacement
+assert_rc "a non-codename probe payload is not a refusal" zero
+assert_output "a non-codename payload is reported as unknown" "replacement image base=unknown"
+
+run_refresh systemd active true true true collation-drift
+assert_rc "a collation version change does not fail a healthy replacement" zero
+assert_output "collation change is reported" "COLLATION VERSION CHANGE"
+assert_output "collation change names the versions" "'2.36' -> '2.41'"
+assert_output "collation change names the REINDEX consequence" "REINDEX"
+assert_log "collation probe runs before the swap" "datcollversion" present
+
+run_refresh systemd active true true true collation-probe-unavailable
+assert_rc "an unavailable collation probe does not fail a healthy replacement" zero
+assert_output "an unavailable collation probe warns" "collation comparison was skipped"
+assert_log "the collation probe is retried, not abandoned" "datcollversion" present
+
+run_refresh systemd active true true true normal
+assert_output "an unchanged collation version is reported" "collation version unchanged"
+assert_output "an unchanged base comparison is recorded" "datadir base=bookworm"
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'RESULT: %s failure(s)\n' "$failures"
