@@ -111,11 +111,15 @@ What a poll actually costs, per request:
    gate, so a poll is **O(live gates)** sequential `store.load_thread` calls —
    unbounded in the number of pending gates, and not capped by any limiter.
    Authentication-fallback gates skip the load entirely.
-3. Each `load_thread` normally hits `HybridStore`'s in-memory map, because only
-   *terminal* threads are evicted and that eviction runs at engine startup
-   (`cleanup_terminal_state`). A gate whose thread has been evicted falls through
-   to a workspace read and JSON parse. So the cold path is real but occasional,
-   not per-poll.
+3. Each of those `load_thread` calls is answered from `HybridStore`'s in-memory
+   map. The only eviction path (`cleanup_terminal_state`) removes threads in
+   `Done`/`Failed`/`Completed` and runs once at engine startup, and boot
+   re-reads every thread eagerly — while a gate can only be listed while its
+   thread is `Waiting`. So for a gate that survives the filter the load is
+   always a memory hit; the workspace read and JSON parse are reached only by
+   gates that are about to be filtered out anyway. **A poll is cheap in
+   practice — but it is still O(live gates) lock acquisitions and clones, with
+   no ceiling, on a route that is authenticated yet unthrottled.**
 
 Do not "fix" this by pointing the route at `chat_rate_limiter`: that bucket is
 30 requests per 60 s and is shared with `POST /api/chat/send`, so a 1 s poll
