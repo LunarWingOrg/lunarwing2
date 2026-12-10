@@ -27,7 +27,10 @@
 #                                    tenant installed before WI#1085 is not a
 #                                    failure, but an installed capability
 #                                    version older than the checkout baseline
-#                                    still degrades (the pre-record check)
+#                                    still degrades (the pre-record check), and
+#                                    so does an installed artifact whose
+#                                    capabilities sidecar is gone, since nothing
+#                                    would be left to identify it (WI#1117)
 #   - tenant state dir missing    -> healthy, reported as present=false
 #
 # Output: JSON to stdout; exit 0=healthy, 1=degraded, 2=critical.
@@ -460,7 +463,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
     # catches an artifact stranded across a release that re-pinned it. The
     # sidecars are tenant-owned, so they are read through the same contained
     # descriptor rule as a recorded artifact.
-    local kind caps name registry_name installed_version baseline caps_rc
+    local kind caps wasm name registry_name installed_version baseline caps_rc
     for kind in tools channels; do
       for caps in "$state_dir/$kind"/*.capabilities.json; do
         [[ -e "$caps" || -L "$caps" ]] || continue
@@ -482,6 +485,22 @@ probe_one() {  # <tenant> <state_dir> <repo>
           && version_is_older "$installed_version" "$baseline"; then
           inst_issues+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION <tenant>)")
           lagging=$((lagging + 1))
+        fi
+      done
+      # An installed artifact whose sidecar is gone declares no identity, so
+      # nothing above mentions it and the tenant would read healthy with
+      # checked 0. Sweep the installed artifacts and report every one that
+      # cannot be identified (WI#1117). A sidecar that is present but
+      # uncontained was already reported by the loop above.
+      for wasm in "$state_dir/$kind"/*.wasm; do
+        [[ -e "$wasm" || -L "$wasm" ]] || continue
+        name="$(basename -- "$wasm" .wasm)"
+        artifact_caps_version "$state_dir" "$kind" "${name}.capabilities.json" >/dev/null
+        caps_rc=$?
+        if [[ "$caps_rc" -eq 1 ]]; then
+          inst_issues+=("$name: installed artifact has no capabilities sidecar; its build identity cannot be verified (action: $ACTION <tenant>)")
+          checked=$((checked + 1))
+          drift=$((drift + 1))
         fi
       done
     done
