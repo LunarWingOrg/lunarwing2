@@ -220,6 +220,50 @@ issues='[]'
 overall="healthy"
 exit_code=0
 
+# Record-independent baseline scan: compare every installed capabilities
+# version with the registry baseline shipped by the checkout. Used when the
+# record proves nothing (absent or corrupt), so a lagging artifact is still
+# named rather than left behind the record diagnostic. The sidecars are
+# tenant-owned, so each is read through the contained descriptor rule
+# (WI#1100). Appends issues to <issues_var> and leaves its counts in
+# scan_lag / scan_drift / scan_checked for the caller to fold in. Must be
+# called in the current shell (not a subshell) or the appends are lost.
+scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
+  local state_dir="$1" repo="$2" tenant="$3" issues_var="$4"
+  local kind caps name registry_name installed_version baseline caps_rc
+  local -a found=()
+  scan_lag=0 scan_drift=0 scan_checked=0
+  for kind in tools channels; do
+    for caps in "$state_dir/$kind"/*.capabilities.json; do
+      [[ -e "$caps" || -L "$caps" ]] || continue
+      name="$(basename -- "$caps" .capabilities.json)"
+      installed_version="$(artifact_caps_version "$state_dir" "$kind" \
+        "${name}.capabilities.json")"
+      caps_rc=$?
+      if [[ "$caps_rc" -eq 2 ]]; then
+        found+=("$name: capabilities file ${name}.capabilities.json is not a contained JSON object (action: $ACTION $tenant)")
+        scan_drift=$((scan_drift + 1))
+        continue
+      elif [[ "$caps_rc" -ne 0 ]]; then
+        continue
+      fi
+      scan_checked=$((scan_checked + 1))
+      registry_name="$(registry_name_for_stem "$repo" "$kind" "$name")"
+      baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
+      if [[ -n "$installed_version" && -n "$baseline" ]] \
+        && version_is_older "$installed_version" "$baseline"; then
+        found+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION $tenant)")
+        scan_lag=$((scan_lag + 1))
+      fi
+    done
+  done
+  if ((${#found[@]} > 0)); then
+    local -n issues_ref="$issues_var"
+    issues_ref+=("${found[@]}")
+  fi
+  return 0
+}
+
 # Emit the instance, fold its issues into the top level, and raise the overall
 # status when anything is stale.
 emit_instance() {  # <tenant> <status> <exit> <inst-json>
@@ -239,6 +283,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
   local tenant="$1" state_dir="$2" repo="$3"
   local present=true record_present=false
   local checked=0 lagging=0 drift=0
+  local scan_lag=0 scan_drift=0 scan_checked=0
   local -a inst_issues=()
 
   if [[ ! -d "$state_dir" ]]; then
@@ -266,6 +311,15 @@ probe_one() {  # <tenant> <state_dir> <repo>
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0
+      # The record proves nothing here, so still scan the installed set against
+      # the checkout baseline rather than leaving a lagging artifact unnamed
+      # behind the corrupt-record diagnostic. WI#1100 gave this scan its
+      # containment boundary (AWL-1 on !3120); the corrupt record stays the
+      # reported cause and the verdict stays degraded.
+      scan_baseline_lag "$state_dir" "$repo" "$tenant" inst_issues
+      lagging=$((lagging + scan_lag))
+      drift=$((drift + scan_drift))
+      checked=$((checked + scan_checked))
     fi
     local row_key row_file row_sha row_release row_commit row_registry
     local row_artifact row_name row_kind row_rebuilt
@@ -460,31 +514,10 @@ probe_one() {  # <tenant> <state_dir> <repo>
     # catches an artifact stranded across a release that re-pinned it. The
     # sidecars are tenant-owned, so they are read through the same contained
     # descriptor rule as a recorded artifact.
-    local kind caps name registry_name installed_version baseline caps_rc
-    for kind in tools channels; do
-      for caps in "$state_dir/$kind"/*.capabilities.json; do
-        [[ -e "$caps" || -L "$caps" ]] || continue
-        name="$(basename -- "$caps" .capabilities.json)"
-        installed_version="$(artifact_caps_version "$state_dir" "$kind" \
-          "${name}.capabilities.json")"
-        caps_rc=$?
-        if [[ "$caps_rc" -eq 2 ]]; then
-          inst_issues+=("$name: capabilities file ${name}.capabilities.json is not a contained JSON object (action: $ACTION <tenant>)")
-          drift=$((drift + 1))
-          continue
-        elif [[ "$caps_rc" -ne 0 ]]; then
-          continue
-        fi
-        checked=$((checked + 1))
-        registry_name="$(registry_name_for_stem "$repo" "$kind" "$name")"
-        baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
-        if [[ -n "$installed_version" && -n "$baseline" ]] \
-          && version_is_older "$installed_version" "$baseline"; then
-          inst_issues+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION <tenant>)")
-          lagging=$((lagging + 1))
-        fi
-      done
-    done
+    scan_baseline_lag "$state_dir" "$repo" "$tenant" inst_issues
+    lagging=$((lagging + scan_lag))
+    drift=$((drift + scan_drift))
+    checked=$((checked + scan_checked))
   fi
 
   local status="healthy" inst_exit=0
