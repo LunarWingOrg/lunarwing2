@@ -141,9 +141,15 @@ extension_version_is_older() {  # <installed> <baseline>
 # checkout. Prints one LAGGING line per artifact behind the baseline and
 # returns 1 when any lag, so the CLI surfaces the same real drift the health
 # component reports instead of only "no record".
+#
+# The sidecar loop alone cannot see an artifact whose sidecar is gone: the
+# sidecars are tenant-owned, so deleting one makes the artifact contribute
+# nothing at all to this check. The installed `*.wasm` files are therefore
+# swept too, and an artifact with no usable sidecar is reported as
+# unidentifiable rather than silently omitted (WI#1117).
 extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
   local state_dir="$1" repo="$2" lagging=0
-  local kind caps name registry_name installed baseline caps_rc
+  local kind caps wasm name registry_name installed baseline caps_rc
   for kind in tools channels; do
     for caps in "$state_dir/$kind"/*.capabilities.json; do
       [[ -e "$caps" || -L "$caps" ]] || continue
@@ -166,6 +172,22 @@ extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
       if [[ "$baseline" != "unknown" ]] && extension_version_is_older "$installed" "$baseline"; then
         say "LAGGING: $name: installed build $installed lags registry baseline $baseline"
         say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
+        lagging=$((lagging + 1))
+      fi
+    done
+    # An installed artifact whose sidecar is absent or unopenable declares no
+    # identity, so no baseline comparison is possible and nothing above
+    # mentions it. Report it instead of letting it vanish (WI#1117). A sidecar
+    # that is present but uncontained was already reported by the loop above.
+    for wasm in "$state_dir/$kind"/*.wasm; do
+      [[ -e "$wasm" || -L "$wasm" ]] || continue
+      name="$(basename -- "$wasm" .wasm)"
+      installed="$(extension_artifact_caps_version "$state_dir" "$kind" \
+        "${name}.capabilities.json")"
+      caps_rc=$?
+      if [[ "$caps_rc" -eq 1 ]]; then
+        say "UNIDENTIFIED: $name: installed artifact has no capabilities sidecar; its build identity cannot be verified"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
         lagging=$((lagging + 1))
       fi
     done
