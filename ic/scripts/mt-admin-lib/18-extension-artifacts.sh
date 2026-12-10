@@ -203,6 +203,23 @@ extension_artifact_file_is_safe() {  # <file>
   [[ -n "$1" && "$1" != */* && "$1" =~ ^[A-Za-z0-9._-]+\.wasm$ ]]
 }
 
+# Whether a record's `registry_kind` names one of the checkout's two registry
+# directories. The record is tenant-writable and verification runs as root, so a
+# value that is not a real kind must be rejected before it reaches a path: it
+# selects the directory component of every registry lookup below (WI#1115).
+extension_artifact_kind_is_safe() {  # <registry_kind>
+  [[ "$1" == tools || "$1" == channels ]]
+}
+
+# Whether a record's `registry_name` names one manifest inside a registry
+# directory. `extension_artifact_file_is_safe` contains the record's `file`
+# field (WI#1100); this contains its sibling `registry_name`, which reaches
+# root's `jq` as a path component and would otherwise let the tenant point the
+# baseline lookup outside the checkout (WI#1115).
+extension_artifact_registry_name_is_safe() {  # <registry_name>
+  [[ -n "$1" && "$1" != */* && "$1" != *..* && "$1" =~ ^[A-Za-z0-9._+-]+$ ]]
+}
+
 # Capabilities sidecar a checkout's registry manifest declares for one
 # extension. This is trusted checkout policy, unlike the tenant-writable
 # record: when it names a sidecar, verification must require that sidecar
@@ -550,6 +567,15 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     expected_registry_kind="$(extension_artifact_record_field "$row_kind")"
     expected_rebuilt="$(extension_artifact_record_field "$row_rebuilt")"
     checked=$((checked + 1))
+    if ! extension_artifact_kind_is_safe "$expected_registry_kind"; then
+      # The kind selects the artifact directory and the directory component of
+      # every registry lookup below, so a value that is not one of the two real
+      # kinds is reported instead of resolved (WI#1115).
+      say "DRIFT: install record entry key '$(printf '%q' "$key")': recorded registry_kind '$(printf '%q' "$expected_registry_kind")' is not tools or channels"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
     artifact_dir="$(extension_artifact_dir "$state_dir" "$expected_registry_kind")"
     if [[ ! "$key" =~ ^[A-Za-z0-9._+-]+$ ]]; then
       # The key is display text in every row below; a value carrying control
@@ -642,19 +668,34 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       drift=$((drift + 1))
       continue
     fi
-    # The recorded registry name can be stale: records written before the
-    # exact-first resolution name a `cavepony-tool` artifact `cavepony`, which
-    # makes the baseline lookup unknown and silently disables both baseline
-    # legs (WI#1106). Re-resolve from the installed file stem and trust the
-    # checkout's manifest over the record.
+    # The recorded registry identity is never resolved into a path. A tenant
+    # that names `../../../../etc/hostname` would otherwise make root's jq read
+    # a file outside the checkout, and — when that file does not parse as a
+    # manifest — leave the baseline unknown, which silently skips the lag leg
+    # below and reports a stale build OK (WI#1115). A recorded name that is not
+    # a bare registry token is drift.
+    if [[ "$expected_registry_name" != "unknown" ]] \
+      && ! extension_artifact_registry_name_is_safe "$expected_registry_name"; then
+      say "DRIFT: $key: recorded registry_name '$(printf '%q' "$expected_registry_name")' is not a bare registry entry name"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    # The recorded registry name can also be merely stale: records written
+    # before the exact-first resolution name a `cavepony-tool` artifact
+    # `cavepony`, which makes the baseline lookup unknown and disables both
+    # baseline legs (WI#1106). The baseline identity is therefore re-resolved
+    # from the installed file stem against the trusted checkout, and the record
+    # never contributes to it.
     local resolve_kind resolve_name
     resolve_kind="$expected_registry_kind"
     [[ "$resolve_kind" == channels ]] || resolve_kind=tools
     resolve_name="$(extension_artifact_registry_name "$repo" "$resolve_kind" \
       "${file%.wasm}")"
+    expected_registry_kind="$resolve_kind"
+    expected_registry_name="unknown"
     if [[ -f "$repo/registry/$resolve_kind/$resolve_name.json" ]]; then
       expected_registry_name="$resolve_name"
-      expected_registry_kind="$resolve_kind"
     fi
     # The installed artifact's own declared version is compared with the
     # registry baseline shipped by the checkout, record or no record. Comparing
@@ -662,9 +703,17 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     # field was copied from this same caps file at write time, and a record
     # would then suppress the only check that still catches a stale build.
     baseline="unknown"
-    if [[ "$expected_registry_name" != "unknown" && "$expected_registry_kind" != "unknown" ]]; then
+    if [[ "$expected_registry_name" != "unknown" ]]; then
       baseline="$(extension_registry_version "$repo" "$expected_registry_kind" \
         "$expected_registry_name")"
+    else
+      # The lag leg depends on this identity, so an installed artifact the
+      # checkout cannot resolve is not current: reporting it as unresolvable
+      # keeps a stale build from hiding behind a record that names nothing.
+      say "DRIFT: $key: no registry entry under $resolve_kind resolves installed artifact $file; its baseline cannot be compared"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
     fi
     if [[ "$actual_version" == "unknown" ]]; then
       # No declared version while the checkout ships a baseline: the artifact's
@@ -697,8 +746,7 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       drift=$((drift + 1))
       continue
     fi
-    if [[ "$expected_registry" != "unknown" && "$expected_registry_name" != "unknown" \
-      && "$expected_registry_kind" != "unknown" ]]; then
+    if [[ "$expected_registry" != "unknown" ]]; then
       current_registry="$(extension_registry_version "$repo" "$expected_registry_kind" "$expected_registry_name")"
       if [[ "$current_registry" != "unknown" && "$expected_registry" != "$current_registry" ]]; then
         say "LAGGING: $key: installed against registry baseline $expected_registry; checkout expects $current_registry"
