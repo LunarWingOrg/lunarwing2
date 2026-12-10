@@ -110,13 +110,44 @@ Per gate, one key:
 |---|---|
 | label | `tool_name` truncated |
 | image | tool-category icon, plus a colour band by `gate_name` |
-| lamp | amber = waiting, green = approved (transient), red = denied |
+| lamp | amber = waiting, green = approved (transient), red = denied — **driven by `gate_resolved`, never by the POST status** |
 | long-press | `always` (only when `resume_kind.Approval.allow_always`) |
 
 Ordering: gates arrive newest-first from the API. Put the oldest at key 0 —
 an approval backlog should be worked in arrival order, not reverse.
 
 Overflow: 15 keys, typically fewer than 15 gates live. If more, page.
+
+### Driving the lamp
+
+The POST response cannot tell you whether the gate resolved, so the lamp must
+come from the event stream. Subscribe to `GET /api/chat/events` (SSE; a
+`/api/chat/ws` WebSocket carries the same events) and key the lamp off
+`gate_resolved`, which carries `request_id`, `gate_name`, `tool_name`,
+`resolution` and `thread_id`:
+
+| `resolution` | Lamp |
+|---|---|
+| `approved`, `approved_always` | green (transient) |
+| `denied` | red |
+| `expired` | go inert, render "expired" |
+| `thread_terminated`, `cancelled` | go inert, render "gone" |
+
+`gate_required` (Engine V2) / `approval_needed` is the matching "a gate is now
+waiting" signal — render the key amber on those, not on a poll diff.
+
+Two caveats if you correlate by `client_turn_id` rather than `request_id`:
+`gate_resolved` is broadcast with `broadcast_for_user`, so it is **not**
+message-correlated and carries no `message_id` / `client_turn_id` — correlate on
+`request_id`. And do not derive the lamp from `turn_started` / `turn_finished`
+alone: the resumed turn's `client_turn_id` is the one you sent with the
+approval, not the original paused turn's, so a `turn_finished{outcome:"paused"}`
+belonging to the *first* turn can be mistaken for the resumed turn finishing.
+
+Polling `/api/chat/pending-gates` is still the right way to render the key set
+(the SSE stream is best-effort and drops on reconnect), but it is not a
+resolution signal: a gate leaves the list when it resolves *and* when it
+expires, and the poll cannot tell you which.
 
 ### Interaction
 
