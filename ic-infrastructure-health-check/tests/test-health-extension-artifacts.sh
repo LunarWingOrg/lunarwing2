@@ -336,6 +336,104 @@ assert_eq "$rc" "1" "a stale bare-name ssh-tool degrades the health check"
 assert_contains "$output" "ssh-tool: installed build 0.1.13 lags registry baseline 0.1.14" \
   "the health check still resolves the bare-name registry entry"
 
+# ── WI#1115: the record's registry identity is not a path ─────────────────
+# WI#1100 contained the record's `file` field but left its sibling
+# `registry_name` unvalidated, and that field still reached root's jq as the
+# name component of <repo>/registry/<kind>/<name>.json. A traversal name that
+# does not resolve left the baseline empty, which silently skipped the lag leg
+# and reported a stale installed build healthy.
+trav_state="$FIXTURE/traversal-state"
+mkdir -p "$trav_state/tools"
+printf 'stale component\n' >"$trav_state/tools/stale-tool.wasm"
+printf '%s\n' '{"version":"0.1.0","wit_version":"0.3.0"}' \
+  >"$trav_state/tools/stale-tool.capabilities.json"
+printf 'foo component\n' >"$trav_state/tools/foo-tool.wasm"
+printf '%s\n' '{"version":"0.1.0","wit_version":"0.3.0"}' \
+  >"$trav_state/tools/foo-tool.capabilities.json"
+# `stale-tool` resolves to a registry entry (stripped name); `foo-tool` has no
+# manifest under either name, which is the state that let the record's own
+# value survive into the path.
+printf '%s\n' '{"name":"stale","version":"0.1.12"}' >"$repo/registry/tools/stale.json"
+evil_json="$FIXTURE/evil.json"
+printf '%s\n' '{"version":"0.0.1"}' >"$evil_json"
+chmod 600 "$evil_json"
+
+write_trav_record() {  # <stale_name> <foo_name> <foo_kind>
+  jq -n --arg stale_name "$1" --arg foo_name "$2" --arg foo_kind "$3" \
+    '{version:1,release:"2.2.4",source_commit:"unknown",artifacts:{
+      "stale-tool":{kind:"tool",file:"stale-tool.wasm",sha256:"",
+        artifact_version:"0.1.0",registry_version:"unknown",release:"2.2.4",
+        source_commit:"unknown",registry_name:$stale_name,registry_kind:"tools",
+        rebuilt:true},
+      "foo-tool":{kind:"tool",file:"foo-tool.wasm",sha256:"",
+        artifact_version:"0.1.0",registry_version:"unknown",release:"2.2.4",
+        source_commit:"unknown",registry_name:$foo_name,registry_kind:$foo_kind,
+        rebuilt:true}}}' >"$trav_state/tools/extension-artifacts.json"
+}
+
+# Control: the record names the real manifest and the installed build is stale.
+write_trav_record stale foo tools
+jq 'del(.artifacts["foo-tool"])' "$trav_state/tools/extension-artifacts.json" \
+  >"$trav_state/tools/record.tmp"
+mv "$trav_state/tools/record.tmp" "$trav_state/tools/extension-artifacts.json"
+output="$(run_check "$trav_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a stale build behind a correct record degrades"
+assert_contains "$output" "installed build 0.1.0 lags registry baseline 0.1.12" \
+  "the control row still reports the baseline lag"
+
+# A traversal name on an entry whose stem does resolve must not win over the
+# checkout: the re-resolved baseline still catches the stale build.
+write_trav_record "../../../../etc/hostname" foo tools
+output="$(run_check "$trav_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a traversal registry_name cannot silence the lag check"
+assert_contains "$output" "installed build 0.1.0 lags registry baseline 0.1.12" \
+  "the lag check does not depend on the tenant's registry field"
+
+# A traversal name on a stem with no manifest of its own must degrade, not
+# report the tenant healthy with an empty baseline.
+write_trav_record stale "../../../../etc/hostname" tools
+output="$(run_check "$trav_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a traversal registry_name with no manifest degrades"
+assert_eq "$(jq -r '.status' <<<"$output")" "degraded" \
+  "the traversal name is degraded, never healthy"
+assert_contains "$output" "is not a bare registry entry name" \
+  "the traversal registry_name is reported instead of resolved"
+
+# Pointing the name at an out-of-tree JSON root can read must not reach jq.
+write_trav_record stale "../../../evil" tools
+output="$(run_check "$trav_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an out-of-tree registry_name degrades"
+assert_contains "$output" "is not a bare registry entry name" \
+  "an out-of-tree registry_name is reported instead of read"
+assert_absent "$output" "checkout expects 0.0.1" \
+  "the out-of-tree file's version never becomes a baseline"
+
+# A plain name that resolves to nothing is degraded too.
+write_trav_record stale nonexistent tools
+output="$(run_check "$trav_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an unresolvable registry identity degrades"
+assert_contains "$output" \
+  "no registry entry under tools resolves installed artifact foo-tool.wasm" \
+  "the unresolvable identity is named"
+
+# The record's registry_kind reaches the artifact directory and the directory
+# component of the lookup, so anything but the two real kinds is degraded.
+write_trav_record stale foo "../../etc"
+output="$(run_check "$trav_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a registry_kind that is not tools or channels degrades"
+assert_contains "$output" "is not tools or channels" \
+  "the unsafe registry_kind is reported instead of resolved"
+
+# NEGATIVE CONTROL: an unparseable record still fails closed with the corrupt
+# message rather than reading as an empty install.
+printf '{"version":1,"artifacts":{' >"$trav_state/tools/extension-artifacts.json"
+output="$(run_check "$trav_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an unparseable record is still degraded"
+assert_contains "$output" "corrupt or unreadable" \
+  "the corrupt-record diagnostic is unchanged"
+rm -f "$trav_state/tools/extension-artifacts.json" "$evil_json" \
+  "$repo/registry/tools/stale.json"
+
 # ── No state directory is not a failure ─────────────────────────────────────
 output="$(run_check "$FIXTURE/missing-state" "$repo")"; rc=$?
 assert_eq "$rc" "0" "a tenant without a state directory stays healthy"
