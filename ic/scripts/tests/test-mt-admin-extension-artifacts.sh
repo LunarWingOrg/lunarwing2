@@ -376,11 +376,10 @@ fi
 
 # --- A corrupt record stays fail-closed without the privileged scan --------
 # The record-independent baseline scan opens tenant-owned capabilities files as
-# root. WI#1100 owns giving that scan a containment boundary; until it lands,
-# the corrupt case must not reach it (AWL-1 on !3120). Pin the handoff: a
-# lagging artifact behind a corrupt record is named only by the corrupt-record
-# diagnostic. When #1100 lands, flip this to expect the baseline line after
-# enabling the scan for this case.
+# root. WI#1100 gave that scan a containment boundary, but a corrupt record
+# must still be reported as the cause rather than papered over with a
+# record-independent verdict: a lagging artifact behind a corrupt record is
+# named only by the corrupt-record diagnostic.
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 printf '{"version":1,"artifacts":{' >"$record"
@@ -396,15 +395,208 @@ assert_not_contains "$corrupt_output" "LAGGING: shell-tool: installed build 2.2.
 jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
-# An actually empty artifacts object is a real empty install and stays healthy.
+# An empty artifacts object with artifacts still installed is NOT an empty
+# install: the record is tenant-writable, so a narrowed record must not hide
+# the installed set (WI#1100).
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' >"$record"
 if corrupt_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "an empty record hid installed artifacts" "$corrupt_output"
+else
+  ok "an empty record with installed artifacts is not an empty install"
+fi
+assert_contains "$corrupt_output" "UNRECORDED: shell-tool" \
+  "the artifact missing from the record is named"
+assert_contains "$corrupt_output" "UNRECORDED: xmpp" \
+  "the channel missing from the record is named"
+
+# A genuinely empty install (no wasm on disk) still verifies clean.
+empty_state="$ROOT/empty-state"
+mkdir -p "$empty_state/tools" "$empty_state/channels"
+printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
+  >"$empty_state/tools/extension-artifacts.json"
+if corrupt_output="$(extension_artifacts_verify "$empty_state" "$repo" 2>&1)"; then
   ok "a valid empty record verifies as no extensions installed"
 else
   bad "an empty install record failed verification" "$corrupt_output"
 fi
 assert_contains "$corrupt_output" "OK: the install record lists no artifacts" \
   "empty-record diagnostic says no extensions are installed"
+rm -f "$record"
+
+# --- WI#1100: the tenant-writable record is not ground truth ---------------
+# Every leg below re-writes the record by hand, the way a tenant can, and
+# requires the verifier to report it rather than resolve or vouch for it.
+record="$(extension_artifacts_file "$state")"
+
+# A record naming a path outside the artifact directory must never be resolved:
+# root must not stat or hash it, and the real sha of the outside file must
+# never appear in the output.
+outside="$ROOT/outside-rootonly"
+printf 'root-only secret material\n' >"$outside"
+outside_sha="$(sha256sum "$outside" | awk '{print $1}')"
+sha256sum() { printf 'HASHED %s\n' "$*" >>"$ROOT/hashed-paths.log"; command sha256sum "$@"; }
+jq -n --arg sha "$outside_sha" --arg file "../../outside-rootonly" \
+  '{version:1,release:"2.2.4",artifacts:{evil:{kind:"tool",file:$file,sha256:$sha,
+    artifact_version:"unknown",registry_version:"unknown",release:"2.2.4",
+    source_commit:"unknown",registry_name:"unknown",registry_kind:"tools",
+    rebuilt:true}}}' >"$record"
+: >"$ROOT/hashed-paths.log"
+if evil_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a record naming a path outside the artifact directory verified" "$evil_output"
+else
+  ok "a record naming a path outside the artifact directory is drift"
+fi
+assert_contains "$evil_output" "is not a bare <name>.wasm artifact" \
+  "the outside path is reported instead of resolved"
+assert_not_contains "$evil_output" "$outside_sha" \
+  "the outside file is never hashed into the report"
+assert_not_contains "$(cat "$ROOT/hashed-paths.log")" "outside-rootonly" \
+  "root never opens the path the record points at"
+unset -f sha256sum
+
+# An absolute path and a nested path are rejected the same way.
+for bad_file in "/etc/passwd" "sub/shell-tool.wasm" "..//outside-rootonly"; do
+  jq -n --arg file "$bad_file" \
+    '{version:1,release:"2.2.4",artifacts:{evil:{kind:"tool",file:$file,sha256:"",
+      artifact_version:"unknown",registry_version:"unknown",release:"2.2.4",
+      source_commit:"unknown",registry_name:"unknown",registry_kind:"tools",
+      rebuilt:true}}}' >"$record"
+  if path_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+    bad "a record naming '$bad_file' verified" "$path_output"
+  else
+    ok "a record naming '$bad_file' is drift"
+  fi
+  assert_contains "$path_output" "is not a bare <name>.wasm artifact" \
+    "the path-carrying file name is reported, not resolved"
+done
+
+# An installed artifact the record omits degrades the check.
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
+jq 'del(.artifacts["xmpp"])' "$record" >"$record.tmp"
+mv "$record.tmp" "$record"
+if narrow_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a record narrowed to hide an installed artifact verified" "$narrow_output"
+else
+  ok "an installed artifact missing from the record degrades verification"
+fi
+assert_contains "$narrow_output" "UNRECORDED: xmpp" \
+  "the unrecorded artifact is named"
+assert_contains "$narrow_output" "has no entry in the install record" \
+  "the unrecorded-artifact diagnostic is explicit"
+
+# A record entry whose key carries control bytes cannot forge a report line.
+jq -n '{version:1,release:"2.2.4",artifacts:{"evil\nOK: shell-tool (2.2.4)":
+  {kind:"tool",file:"shell-tool.wasm",sha256:"",artifact_version:"unknown",
+   registry_version:"unknown",release:"2.2.4",source_commit:"unknown",
+   registry_name:"unknown",registry_kind:"tools",rebuilt:true}}}' >"$record"
+if forge_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a record key carrying a newline verified" "$forge_output"
+else
+  ok "a record key carrying control bytes is rejected"
+fi
+assert_contains "$forge_output" "is not a plain artifact key" \
+  "the forged key is reported"
+forged_ok="$(grep -c '^OK: shell-tool' <<<"$forge_output" || true)"
+assert_eq "$forged_ok" "0" \
+  "a record key cannot forge a standalone OK line"
+
+# A capabilities sidecar the checkout requires cannot be silently removed.
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
+cat >"$repo/registry/tools/shell.json" <<'JSON'
+{"name":"shell","version":"2.2.4","source":{"capabilities":"shell-tool.capabilities.json"}}
+JSON
+caps_backup="$ROOT/shell-caps.backup"
+cp "$state/tools/shell-tool.capabilities.json" "$caps_backup"
+rm -f "$state/tools/shell-tool.capabilities.json"
+if caps_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a deleted required capabilities sidecar verified" "$caps_output"
+else
+  ok "a deleted capabilities sidecar degrades verification"
+fi
+assert_contains "$caps_output" "DRIFT: shell-tool: capabilities file shell-tool.capabilities.json is missing" \
+  "the missing-sidecar diagnostic names the sidecar"
+cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
+
+# The record cannot waive the sidecar requirement by claiming no version.
+jq '.artifacts["shell-tool"].artifact_version = "unknown"' "$record" >"$record.tmp"
+mv "$record.tmp" "$record"
+rm -f "$state/tools/shell-tool.capabilities.json"
+if waive_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "the record waived a required capabilities sidecar" "$waive_output"
+else
+  ok "the record cannot waive a required capabilities sidecar"
+fi
+assert_contains "$waive_output" "capabilities file shell-tool.capabilities.json is missing" \
+  "the waived sidecar is still reported"
+cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
+
+# A tenant-planted symlink named like a sidecar is never followed by root.
+rm -f "$state/tools/shell-tool.capabilities.json"
+ln -s "$outside" "$state/tools/shell-tool.capabilities.json"
+if link_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a symlinked capabilities sidecar verified" "$link_output"
+else
+  ok "a symlinked capabilities sidecar degrades verification"
+fi
+assert_contains "$link_output" "is not a contained JSON object" \
+  "the symlinked sidecar is reported as uncontained"
+assert_not_contains "$link_output" "$outside_sha" \
+  "the symlink target is never hashed into the report"
+rm -f "$state/tools/shell-tool.capabilities.json"
+cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
+cat >"$repo/registry/tools/shell.json" <<'JSON'
+{"name":"shell","version":"2.2.4"}
+JSON
+
+# A planted FIFO at a recorded artifact name must not block root, and must not
+# be created by the verifier when it is absent.
+fifo_state="$ROOT/fifo-state"
+mkdir -p "$fifo_state/tools"
+mkfifo "$fifo_state/tools/shell-tool.wasm"
+jq -n --arg sha "$(sha256sum "$state/tools/shell-tool.wasm" | awk '{print $1}')" \
+  '{version:1,release:"2.2.4",artifacts:{"shell-tool":{kind:"tool",
+    file:"shell-tool.wasm",sha256:$sha,artifact_version:"unknown",
+    registry_version:"unknown",release:"2.2.4",source_commit:"unknown",
+    registry_name:"unknown",registry_kind:"tools",rebuilt:true}}}' \
+  >"$fifo_state/tools/extension-artifacts.json"
+if fifo_output="$(timeout 20 bash -c '
+  set -uo pipefail
+  say() { printf "%s\n" "$*"; }
+  source "$1/mt-admin-lib/18-extension-artifacts.sh"
+  extension_artifacts_verify "$2" "$3"
+' _ "$SCRIPTS_DIR" "$fifo_state" "$repo" 2>&1)"; then
+  bad "a planted FIFO verified" "$fifo_output"
+else
+  ok "a planted FIFO at a recorded artifact name is drift, not a hang"
+fi
+assert_contains "$fifo_output" "is not a contained regular file" \
+  "the FIFO is reported as not a regular file"
+
+# An absent recorded artifact stays absent: the read-only open must not create
+# the file it was asked to verify.
+absent_state="$ROOT/absent-state"
+mkdir -p "$absent_state/tools"
+jq -n '{version:1,release:"2.2.4",artifacts:{"ghost":{kind:"tool",
+  file:"ghost.wasm",sha256:"",artifact_version:"unknown",
+  registry_version:"unknown",release:"2.2.4",source_commit:"unknown",
+  registry_name:"unknown",registry_kind:"tools",rebuilt:true}}}' \
+  >"$absent_state/tools/extension-artifacts.json"
+absent_output="$(extension_artifacts_verify "$absent_state" "$repo" 2>&1)" || true
+assert_contains "$absent_output" "recorded artifact ghost.wasm is missing from" \
+  "an absent recorded artifact is reported as missing"
+if [[ -e "$absent_state/tools/ghost.wasm" ]]; then
+  bad "verification created the artifact it was asked to verify" "ghost.wasm exists"
+else
+  ok "verification never creates the artifact it was asked to verify"
+fi
+
+# A fresh record over the restored fixture verifies clean again.
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
+if clean_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  ok "the restored fixture verifies clean after the untrusted-record cases"
+else
+  bad "the restored fixture failed verification" "$clean_output"
+fi
 rm -f "$record"
 
 # --- WI#1106: registry entries pinned under the suffixed tool name ---
