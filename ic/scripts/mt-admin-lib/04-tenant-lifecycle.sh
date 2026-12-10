@@ -1281,46 +1281,41 @@ _tenant_xmpp_expected_exe() {  # <tenant>; prints the on-disk bridge executable
   realpath -e -- "$(tenant_repo "$1")/bridges/xmpp-bridge/target/${PROFILE}/xmpp-bridge" 2>/dev/null
 }
 
-# WI#1091: replace a surviving stale bridge child *before* the stack starts, so
-# the daemon never comes up against an executable that predates this build.
-# Returns 0 only when a repair was attempted; the caller must then confirm it.
-_repair_stale_xmpp_bridge_before_start() {  # <tenant>
-  local name="$1" expected_exe
-  expected_exe="$(_tenant_xmpp_expected_exe "$name")" || return 1
+# WI#1091: replace a surviving stale bridge child before the daemon is started,
+# so it never comes up against an executable that predates this build. Returns
+# 0 only when a repair was attempted; the caller must then confirm it.
+_repair_stale_xmpp_bridge() {  # <tenant> <expected_exe> <context>
+  local name="$1" expected_exe="$2" context="$3"
   _tenant_xmpp_bridge_is_stale "$name" "$expected_exe" || return 1
-  say "xmpp-bridge-${name} is running a stale executable; restarting the unit before the stack starts to pick up the new build ..." >&2
+  say "xmpp-bridge-${name} is running a stale executable; restarting the unit ${context} to pick up the new build ..." >&2
   _restart_tenant_xmpp_bridge "$name" \
-    || say "WARNING: could not restart xmpp-bridge-${name} before the stack start" >&2
+    || say "WARNING: could not restart xmpp-bridge-${name} ${context}" >&2
   return 0
 }
 
-# WI#1091: refuse to leave the daemon polling a bridge whose replacement could
-# not be positively confirmed. Returns 1 (and stops the daemon) only when the
-# init-managed bridge child is still measured as stale.
-_require_confirmed_xmpp_bridge_repair() {  # <tenant>
-  local name="$1" expected_exe
-  expected_exe="$(_tenant_xmpp_expected_exe "$name")" || expected_exe=""
-  if [[ -n "$expected_exe" ]] && _tenant_xmpp_bridge_is_stale "$name" "$expected_exe"; then
-    say "ERROR: xmpp-bridge-${name} is still running a stale executable after the repair attempt; refusing to leave the daemon polling it. repair: $0 restart-tenant $name" >&2
-    _stop_tenant_daemon "$name" \
-      && say "stopped lunarwing-${name}: it must not poll an unverified XMPP bridge" >&2 \
-      || say "WARNING: could not stop lunarwing-${name} after an unconfirmed XMPP bridge repair; it may still poll the bridge" >&2
-    return 1
-  fi
-  say "verified xmpp-bridge-${name}: the repair replaced the stale executable" >&2
-  return 0
+# WI#970: the daemon polls whatever holds the bridge port, and a surviving old
+# bridge hands every queued message to it — exactly the replay the incident
+# produced. So an unverified bridge must stop the daemon rather than leave it
+# running (MR !2908 review ARE-3).
+_stop_daemon_on_unverified_bridge() {  # <tenant> <reason>
+  local name="$1" reason="$2"
+  _stop_tenant_daemon "$name" \
+    && say "stopped lunarwing-${name}: it must not poll an unverified XMPP bridge (${reason})" >&2 \
+    || say "WARNING: could not stop lunarwing-${name} after XMPP bridge verification failed (${reason}); it may still poll the bridge" >&2
 }
 
 _start_tenant_init_services() {
   local name="$1" expected_exe repaired=0
   ensure_init_system || return 1
+  expected_exe="$(_tenant_xmpp_expected_exe "$name")" || expected_exe=""
   # WI#1091: a bridge child that survived a rebuild of its own path holds the
   # old inode, and `start` on an already-running unit is a no-op, so an
-  # otherwise successful upgrade could never converge. Repair that here, before
-  # the daemon is started, and refuse to keep the daemon up unless the
-  # replacement is positively confirmed: an unconfirmed repair must not leave a
-  # daemon polling a bridge that may still be the superseded build.
-  if _repair_stale_xmpp_bridge_before_start "$name"; then
+  # otherwise successful upgrade could never converge. Repair that before the
+  # stack starts, and refuse to keep the daemon up unless the replacement is
+  # positively confirmed below: an unconfirmed repair must not leave a daemon
+  # polling a bridge that may still be the superseded build.
+  if [[ -n "$expected_exe" ]] \
+      && _repair_stale_xmpp_bridge "$name" "$expected_exe" "before the stack start"; then
     repaired=1
   fi
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
@@ -1329,35 +1324,30 @@ _start_tenant_init_services() {
     start_tenant_openrc "$name" || return 1
   fi
   if ! verify_tenant_xmpp_bridge "$name"; then
-    expected_exe="$(_tenant_xmpp_expected_exe "$name")" || expected_exe=""
     if [[ "$repaired" -eq 0 && -n "$expected_exe" ]] \
-        && _tenant_xmpp_bridge_is_stale "$name" "$expected_exe"; then
-      # The child went stale while the stack was coming up: repair once more and
-      # re-verify. A genuine hijack is unaffected, because a restart cannot
-      # dislodge a foreign listener.
-      say "xmpp-bridge-${name} went stale while the stack was starting; restarting the unit to pick up the new build ..." >&2
-      _restart_tenant_xmpp_bridge "$name" \
-        || say "WARNING: could not restart xmpp-bridge-${name}" >&2
-      verify_tenant_xmpp_bridge "$name" || return 1
-      _require_confirmed_xmpp_bridge_repair "$name" || return 1
-      return 0
+        && _repair_stale_xmpp_bridge "$name" "$expected_exe" "after the stack start"; then
+      # The child went stale while the stack was coming up. A genuine hijack is
+      # unaffected, because a restart cannot dislodge a foreign listener.
+      repaired=1
+      verify_tenant_xmpp_bridge "$name" \
+        || { _stop_daemon_on_unverified_bridge "$name" "post-repair verification failed"; return 1; }
+    else
+      _stop_daemon_on_unverified_bridge "$name" "post-start verification failed"
+      return 1
     fi
-    # WI#970: the daemon is already polling whatever holds the bridge port. A
-    # surviving old bridge hands every queued message to it, which is exactly
-    # the replay the incident produced, so stop the daemon rather than leave
-    # it running against an unverified bridge (MR !2908 review ARE-3).
-    _stop_tenant_daemon "$name" \
-      && say "stopped lunarwing-${name}: it must not poll an unverified XMPP bridge" >&2 \
-      || say "WARNING: could not stop lunarwing-${name} after XMPP bridge verification failed; it may still poll the bridge" >&2
-    return 1
   fi
   if [[ "$repaired" -eq 1 ]]; then
-    # Enforcement (WI#1091): the pre-start repair is not trusted on the restart's
-    # exit code alone. An upgrade can rebuild the bridge between the repair and
-    # the start above, and a no-op or failed restart leaves the old child in
-    # place. Require positively measured identity for the init-managed bridge
-    # child before the daemon is allowed to keep running.
-    _require_confirmed_xmpp_bridge_repair "$name" || return 1
+    # Enforcement (WI#1091): the repair is not trusted on the restart's exit
+    # code alone. An upgrade can rebuild the bridge between the repair and the
+    # start above, and a no-op or failed restart leaves the old child in place,
+    # so require positively measured device+inode identity for the init-managed
+    # bridge child before the daemon is allowed to keep running.
+    if [[ -n "$expected_exe" ]] && _tenant_xmpp_bridge_is_stale "$name" "$expected_exe"; then
+      say "ERROR: xmpp-bridge-${name} is still running a stale executable after the repair attempt; refusing to leave the daemon polling it. repair: $0 restart-tenant $name" >&2
+      _stop_daemon_on_unverified_bridge "$name" "the bridge repair could not be confirmed"
+      return 1
+    fi
+    say "verified xmpp-bridge-${name}: the repair replaced the stale executable" >&2
   fi
   return 0
 }
