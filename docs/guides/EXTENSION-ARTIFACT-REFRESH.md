@@ -147,8 +147,41 @@ line per artifact is printed:
 | `DRIFT: <key>: <file> does not match its install record` | Installed bytes changed after install | `refresh-extensions` |
 | `DRIFT: <key>: capabilities version X != recorded Y` | Capabilities replaced without a reinstall | `refresh-extensions` |
 | `DRIFT: <key>: recorded artifact <file> is missing on disk` | Record describes an artifact that is gone | `refresh-extensions` |
+| `DRIFT: <key>: recorded file '<file>' is not a bare <name>.wasm artifact` | The record names a path, not an artifact in its own directory; it is reported, never resolved | `install-wasm` to rewrite the record |
+| `DRIFT: <key>: recorded artifact <file> is not a contained regular file inside <dir>` | The named path is a symlink, FIFO or other non-regular object | `install-wasm` |
+| `DRIFT: <key>: capabilities file <file> is missing` | The checkout's registry says this extension ships a sidecar and it is gone | `install-wasm` |
+| `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity | `install-wasm` |
+| `DRIFT: install record entry key '<key>' is not a plain artifact key` | A record key carries bytes that could forge a report line | `install-wasm` to rewrite the record |
+| `UNRECORDED: <name>: installed artifact has no entry in the install record` | A `.wasm` is installed that the record does not mention | Remove it, or `install-wasm` to record it |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
-| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {…}}`; nothing in it can be proven | `install-wasm` to rewrite it |
+| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven | `install-wasm` to rewrite it |
+
+### The record is not ground truth
+
+`<state>/tools/extension-artifacts.json` lives in a tenant-owned directory and
+`install_wasm_tenant` hands it to the tenant, so everything in it is attacker
+-controlled input while verification runs as root. Both `verify-extensions` and
+the health component therefore treat it as a claim to be corroborated:
+
+- A recorded `file` must be a bare `<name>.wasm`. Anything carrying a path
+  component (`../../id_ed25519`, `/etc/passwd`, `sub/name.wasm`) is reported as
+  `DRIFT` and is never stat'd, opened or hashed, so root cannot be pointed at an
+  arbitrary host path.
+- Bytes and capabilities sidecars are read through a descriptor that is
+  validated to resolve inside the artifact directory, and the directory itself
+  must resolve directly under the tenant state directory. A tenant swapping the
+  path after the check cannot redirect the read, a symlink is never followed,
+  and the open is read-only so an absent artifact stays absent.
+- Record rows are carried as base64 fields, one per line, so no byte in a
+  tenant-authored value can forge a column or row boundary; record keys that
+  are not plain tokens are rejected because they are printed in the report.
+- A sidecar is required whenever the **checkout's** registry says the
+  extension ships one. The record cannot waive that requirement, and a deleted
+  sidecar is `DRIFT` rather than a silent fallback to "no version to compare".
+- The artifact directories are enumerated, so a `.wasm` the record omits
+  degrades the check instead of disappearing from it. A record narrowed to
+  `artifacts: {}` is no longer an empty-install pass while artifacts are
+  installed.
 
 The same comparison runs on the health tick as the `extension_artifacts`
 component (`health-extension-artifacts.sh`), so a lagging artifact is surfaced
@@ -165,12 +198,10 @@ not page forever, but it still degrades when an installed capabilities version
 is older than the checkout's registry baseline — and it keeps that comparison
 when a record *is* present: the record's version field was copied from the same
 capabilities file, so comparing the two would be circular. A **corrupt** record
-(one that does not parse as `{artifacts: {…}}`) degrades instead: nothing in it
-can be proven, so it must not read as an empty install. The corrupt case stops
-there by design — it does not fall back to the record-independent baseline
-scan, because that scan opens tenant-owned capabilities files as root and
-stays behind the WI#1100 containment boundary before it may run for this case.
-Every issue string carries the `refresh-extensions` command.
+(one that does not parse as `{artifacts: {<key>: {…}}}`) degrades instead:
+nothing in it can be proven, so it must not read as an empty install, and it
+is reported as the cause rather than papered over with a record-independent
+verdict. Every issue string carries the `refresh-extensions` command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
 or probe a service unit, so they behave identically on systemd-user and OpenRC
