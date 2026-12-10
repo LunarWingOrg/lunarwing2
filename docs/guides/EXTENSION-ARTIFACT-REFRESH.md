@@ -154,7 +154,7 @@ line per artifact is printed:
 | `DRIFT: install record entry key '<key>' is not a plain artifact key` | A record key carries bytes that could forge a report line | `install-wasm` to rewrite the record |
 | `UNRECORDED: <name>: installed artifact has no entry in the install record` | A `.wasm` is installed that the record does not mention | Remove it, or `install-wasm` to record it |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
-| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven | `install-wasm` to rewrite it |
+| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven, so the baseline scan still runs and names any lagging artifact behind it | `install-wasm` to rewrite it |
 
 ### The record is not ground truth
 
@@ -200,8 +200,13 @@ when a record *is* present: the record's version field was copied from the same
 capabilities file, so comparing the two would be circular. A **corrupt** record
 (one that does not parse as `{artifacts: {<key>: {…}}}`) degrades instead:
 nothing in it can be proven, so it must not read as an empty install, and it
-is reported as the cause rather than papered over with a record-independent
-verdict. Every issue string carries the `refresh-extensions` command.
+is reported as the cause. Because the record proves nothing in that case, both
+`verify-extensions` and the health component also run the record-independent
+baseline scan, so an artifact lagging the checkout's registry pin is still
+named rather than hidden behind the corrupt-record diagnostic. That scan reads
+tenant-owned capabilities sidecars as root and therefore only runs behind the
+contained-descriptor boundary described above. Every issue string carries the
+`refresh-extensions` command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
 or probe a service unit, so they behave identically on systemd-user and OpenRC
