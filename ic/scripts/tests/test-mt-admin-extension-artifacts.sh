@@ -602,6 +602,53 @@ fi
 assert_contains "$fifo_output" "is not a contained regular file" \
   "the FIFO is reported as not a regular file"
 
+# WI#1116: the type check and the open are two steps on a tenant-writable path,
+# so a static FIFO is not the defect — the window between them is. A tenant
+# alternating the path between a real file and a FIFO must never park root in
+# the open; the helper is exercised directly (no `-f` pre-filter to win the
+# race for it) under a bounded timeout.
+race_state="$ROOT/race-state"
+mkdir -p "$race_state/tools"
+printf 'shell component\n' >"$race_state/tools/real.wasm"
+mkfifo "$race_state/tools/pipe.wasm"
+flipper() {
+  while :; do
+    ln -sfn real.wasm "$race_state/tools/shell-tool.wasm" 2>/dev/null || true
+    ln -sfn pipe.wasm "$race_state/tools/shell-tool.wasm" 2>/dev/null || true
+  done
+}
+flipper &
+flipper_pid=$!
+race_hangs=0
+race_ok=0
+race_refused=0
+race_other=0
+for _ in $(seq 1 100); do
+  race_out="$(timeout 5 bash -c '
+    set -uo pipefail
+    say() { printf "%s\n" "$*"; }
+    source "$1/mt-admin-lib/18-extension-artifacts.sh"
+    extension_artifact_open_nonblocking "$2"
+    rc=$?
+    printf "rc=%s fd=%s\n" "$rc" "${EXTENSION_ARTIFACT_OPENED_FD:-}"
+  ' _ "$SCRIPTS_DIR" "$race_state/tools/shell-tool.wasm" 2>&1)"
+  case "$?" in
+    124) race_hangs=$((race_hangs + 1)) ;;
+  esac
+  case "$race_out" in
+    *"rc=0"*) race_ok=$((race_ok + 1)) ;;
+    *"rc=2"*) race_refused=$((race_refused + 1)) ;;
+    *) race_other=$((race_other + 1)) ;;
+  esac
+done
+kill "$flipper_pid" 2>/dev/null || true
+wait "$flipper_pid" 2>/dev/null || true
+assert_eq "$race_hangs" "0" "a path flipped to a FIFO never blocks the open"
+# A missing helper (or any other outcome) is not a pass: the pre-fix blocking
+# open and an absent helper both have to fail this check, not slip through it.
+assert_eq "$race_other" "0" \
+  "every flipped open is a regular-file read or a refusal (ok=$race_ok refused=$race_refused)"
+
 # An absent recorded artifact stays absent: the read-only open must not create
 # the file it was asked to verify.
 absent_state="$ROOT/absent-state"
