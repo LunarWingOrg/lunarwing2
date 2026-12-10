@@ -131,13 +131,142 @@ assert_contains "$output" "corrupt or unreadable" "the corrupt-record diagnostic
 assert_contains "$output" "refresh-extensions" \
   "the corrupt-record diagnostic carries the actionable command"
 
-# A valid but empty artifacts object is a real empty install and stays healthy.
+# A valid but empty artifacts object with artifacts still installed is NOT an
+# empty install: the record is tenant-writable, so a narrowed record must not
+# hide the installed set (WI#1100).
 printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
   >"$state/tools/extension-artifacts.json"
 output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an empty record hiding installed artifacts degrades"
+assert_eq "$(jq -r '.status' <<<"$output")" "degraded" \
+  "the narrowed record is degraded"
+assert_contains "$output" "shell-tool: installed artifact has no entry in the install record" \
+  "the artifact missing from the record is named"
+
+# A genuinely empty install (no wasm on disk) stays healthy.
+empty_state="$FIXTURE/empty-state"
+mkdir -p "$empty_state/tools" "$empty_state/channels"
+printf '{"version":1,"release":"2.2.4","artifacts":{}}' \
+  >"$empty_state/tools/extension-artifacts.json"
+output="$(run_check "$empty_state" "$repo")"; rc=$?
 assert_eq "$rc" "0" "a valid empty record is healthy"
 assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
   "an empty record checked nothing"
+
+# ── WI#1100: the tenant-writable record is not ground truth ────────────────
+# A record naming a path outside the artifact directory must never be resolved:
+# root must not stat or hash it, and its real sha must never reach the report.
+outside="$FIXTURE/outside-rootonly"
+printf 'root-only secret material\n' >"$outside"
+outside_sha="$(sha256sum "$outside" | awk '{print $1}')"
+write_record 2.2.4 "$commit"
+jq --arg sha "$outside_sha" --arg commit "$commit" \
+  '.artifacts = {evil: {kind:"tool",file:"../../outside-rootonly",sha256:$sha,
+    artifact_version:"unknown",registry_version:"unknown",release:"2.2.4",
+    source_commit:$commit,registry_name:"unknown",registry_kind:"tools",
+    rebuilt:true}}' \
+  "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record naming a path outside the artifact directory degrades"
+assert_contains "$output" "is not a bare <name>.wasm artifact" \
+  "the outside path is reported instead of resolved"
+assert_absent "$output" "$outside_sha" \
+  "the outside file is never hashed into the report"
+
+# An absolute or nested path is rejected the same way.
+for bad_file in "/etc/passwd" "sub/shell-tool.wasm"; do
+  jq --arg f "$bad_file" --arg commit "$commit" \
+    '.artifacts = {evil: {kind:"tool",file:$f,sha256:"",
+      artifact_version:"unknown",registry_version:"unknown",release:"2.2.4",
+      source_commit:$commit,registry_name:"unknown",registry_kind:"tools",
+      rebuilt:true}}' \
+    "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+  mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+  output="$(run_check "$state" "$repo")"; rc=$?
+  assert_eq "$rc" "1" "a record naming '$bad_file' degrades"
+  assert_contains "$output" "is not a bare <name>.wasm artifact" \
+    "the path-carrying file name is reported, not resolved"
+done
+
+# An installed artifact the record omits degrades the component.
+printf 'xmpp channel\n' >"$state/channels/xmpp.wasm"
+printf '%s\n' '{"version":"0.1.28","wit_version":"0.3.0"}' \
+  >"$state/channels/xmpp.capabilities.json"
+write_record 2.2.4 "$commit"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an installed artifact missing from the record degrades"
+assert_contains "$output" "xmpp: installed artifact has no entry in the install record" \
+  "the unrecorded artifact is named"
+rm -f "$state/channels/xmpp.wasm" "$state/channels/xmpp.capabilities.json"
+
+# A capabilities sidecar the checkout requires cannot be silently removed.
+printf '%s\n' '{"name":"shell","version":"2.2.4","source":{"capabilities":"shell-tool.capabilities.json"}}' \
+  >"$repo/registry/tools/shell.json"
+caps_backup="$FIXTURE/shell-caps.backup"
+cp "$state/tools/shell-tool.capabilities.json" "$caps_backup"
+rm -f "$state/tools/shell-tool.capabilities.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a deleted required capabilities sidecar degrades"
+assert_contains "$output" "capabilities file shell-tool.capabilities.json is missing" \
+  "the missing-sidecar diagnostic names the sidecar"
+
+# The record cannot waive the sidecar requirement by claiming no version.
+write_record 2.2.4 "$commit"
+jq '.artifacts["shell-tool"].artifact_version = "unknown"' \
+  "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "the record cannot waive a required capabilities sidecar"
+assert_contains "$output" "capabilities file shell-tool.capabilities.json is missing" \
+  "the waived sidecar is still reported"
+
+# A tenant-planted symlink named like a sidecar is never followed by root.
+rm -f "$state/tools/shell-tool.capabilities.json"
+ln -s "$outside" "$state/tools/shell-tool.capabilities.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a symlinked capabilities sidecar degrades"
+assert_contains "$output" "is not a contained JSON object" \
+  "the symlinked sidecar is reported as uncontained"
+assert_absent "$output" "$outside_sha" \
+  "the symlink target is never hashed into the report"
+rm -f "$state/tools/shell-tool.capabilities.json"
+cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
+printf '%s\n' '{"name":"shell","version":"2.2.4"}' >"$repo/registry/tools/shell.json"
+
+# A record key carrying control bytes cannot forge a report line.
+write_record 2.2.4 "$commit"
+jq --arg commit "$commit" \
+  '.artifacts = {("evil\nshell-tool: installed build 9.9.9 lags registry baseline 0.0.1"):
+    {kind:"tool",file:"shell-tool.wasm",sha256:"",artifact_version:"unknown",
+     registry_version:"unknown",release:"2.2.4",source_commit:$commit,
+     registry_name:"unknown",registry_kind:"tools",rebuilt:true}}' \
+  "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record key carrying control bytes degrades"
+assert_contains "$output" "is not a plain artifact key" "the forged key is reported"
+assert_eq "$(jq -r '[.issues[] | select(startswith("shell-tool: installed build 9.9.9"))] | length' <<<"$output")" "0" \
+  "a record key cannot forge an issue line"
+
+# An absent recorded artifact stays absent: the read-only open must not create
+# the file it was asked to verify.
+absent_state="$FIXTURE/absent-state"
+mkdir -p "$absent_state/tools"
+printf '{"version":1,"release":"2.2.4","artifacts":{"ghost":{"kind":"tool",
+  "file":"ghost.wasm","sha256":"","artifact_version":"unknown",
+  "registry_version":"unknown","release":"2.2.4","source_commit":"unknown",
+  "registry_name":"unknown","registry_kind":"tools","rebuilt":true}}}' \
+  >"$absent_state/tools/extension-artifacts.json"
+output="$(run_check "$absent_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "an absent recorded artifact degrades"
+assert_contains "$output" "recorded artifact ghost.wasm is missing from" \
+  "an absent recorded artifact is reported as missing"
+if [[ -e "$absent_state/tools/ghost.wasm" ]]; then
+  fail "the probe created the artifact it was asked to verify"
+else
+  pass "the probe never creates the artifact it was asked to verify"
+fi
 
 # ── No record: capability version vs registry baseline ──────────────────────
 rm -f "$state/tools/extension-artifacts.json"
