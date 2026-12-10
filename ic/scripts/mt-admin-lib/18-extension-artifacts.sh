@@ -143,13 +143,25 @@ extension_version_is_older() {  # <installed> <baseline>
 # component reports instead of only "no record".
 extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
   local state_dir="$1" repo="$2" lagging=0
-  local kind caps name registry_name installed baseline
+  local kind caps name registry_name installed baseline caps_rc
   for kind in tools channels; do
     for caps in "$state_dir/$kind"/*.capabilities.json; do
-      [[ -f "$caps" ]] || continue
+      [[ -e "$caps" || -L "$caps" ]] || continue
       name="$(basename -- "$caps" .capabilities.json)"
+      # The sidecars are tenant-owned; read them through a contained
+      # descriptor rather than resolving a path the tenant controls (WI#1100).
+      installed="$(extension_artifact_caps_version "$state_dir" "$kind" \
+        "${name}.capabilities.json")"
+      caps_rc=$?
+      if [[ "$caps_rc" -eq 2 ]]; then
+        say "DRIFT: $name: capabilities file ${name}.capabilities.json is not a contained JSON object"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+        lagging=$((lagging + 1))
+        continue
+      elif [[ "$caps_rc" -ne 0 ]]; then
+        continue
+      fi
       registry_name="$(extension_artifact_registry_name "$repo" "$kind" "$name")"
-      installed="$(jq -r '.version // empty' "$caps" 2>/dev/null || true)"
       baseline="$(extension_registry_version "$repo" "$kind" "$registry_name")"
       if [[ "$baseline" != "unknown" ]] && extension_version_is_older "$installed" "$baseline"; then
         say "LAGGING: $name: installed build $installed lags registry baseline $baseline"
@@ -292,20 +304,22 @@ extension_artifact_was_built() {  # <key> <built-key>...
 }
 
 # Measured identity of one installed artifact: the bytes actually on disk and
-# the version its capabilities file declares. Nothing here comes from the
-# checkout, so the values stay true however the checkout moves. Empty when the
-# artifact file is absent.
-extension_artifact_measure() {  # <kind> <file> <registry_version> <source> <cap_file>
-  local kind="$1" file="$2" registry_version="$3" source="$4" cap_file="$5"
-  [[ -f "$file" ]] || return 0
-  local name sha bytes artifact_version
-  name="$(basename -- "$file")"
-  sha="$(extension_artifact_sha256 "$file")"
-  bytes="$(stat -c '%s' -- "$file" 2>/dev/null || printf '0')"
-  artifact_version="$(extension_artifact_version "$cap_file")"
+# the version its capabilities file declares. `read_path` is the descriptor
+# path of an artifact already checked to resolve inside the artifact directory
+# (the writer never hashes a tenant path directly, WI#1100). Nothing here comes
+# from the checkout, so the values stay true however the checkout moves. Empty
+# when the artifact file is absent.
+extension_artifact_measure() {  # <kind> <read_path> <file> <registry_version> <source> <cap_read_path>
+  local kind="$1" read_path="$2" file="$3" registry_version="$4" source="$5" cap_read_path="$6"
+  [[ -f "$read_path" ]] || return 0
+  local sha bytes artifact_version
+  sha="$(extension_artifact_sha256 "$read_path")"
+  bytes="$(stat -Lc '%s' -- "$read_path" 2>/dev/null || printf '0')"
+  artifact_version="unknown"
+  [[ -z "$cap_read_path" ]] || artifact_version="$(extension_artifact_version "$cap_read_path")"
   jq -n \
     --arg kind "$kind" \
-    --arg file "$name" \
+    --arg file "$file" \
     --arg sha256 "$sha" \
     --argjson bytes "${bytes:-0}" \
     --arg artifact_version "$artifact_version" \
@@ -382,9 +396,33 @@ extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...
       registry_name="$(extension_artifact_registry_name "$repo" "$dir" "$base")"
       source="$(extension_artifact_source "$repo" "$dir" "$registry_name")"
       registry_version="$(extension_registry_version "$repo" "$dir" "$registry_name")"
-      measured="$(extension_artifact_measure "$kind" "$state_dir/$dir/$file" \
-        "$registry_version" "$source" \
-        "$state_dir/$dir/${base}.capabilities.json")"
+      # Measure only through descriptors checked to resolve inside the
+      # artifact directory: a tenant-planted symlink named `<name>.wasm` (or a
+      # sidecar) must not make root hash a path outside the state directory
+      # (WI#1100). A file that is not a contained regular file is left out of
+      # the record, so verify reports it as unrecorded.
+      local artifact_fd="" caps_read="" open_rc=0
+      if extension_artifact_open_contained "$state_dir" "$dir" "$file" artifact_fd; then
+        open_rc=0
+      else
+        open_rc=$?
+      fi
+      if [[ "$open_rc" -ne 0 ]]; then
+        say "WARNING: skipping installed artifact $dir/$file that is not a contained regular file (WI#1100)" >&2
+        continue
+      fi
+      local caps_fd=""
+      if extension_artifact_open_contained "$state_dir" "$dir" "${base}.capabilities.json" caps_fd; then
+        caps_read="/proc/self/fd/$caps_fd"
+      elif [[ "$?" -eq 2 ]]; then
+        extension_artifact_release_fd "$artifact_fd"
+        say "WARNING: skipping installed artifact $dir/$file whose capabilities sidecar is outside the artifact directory (WI#1100)" >&2
+        continue
+      fi
+      measured="$(extension_artifact_measure "$kind" "/proc/self/fd/$artifact_fd" "$file" \
+        "$registry_version" "$source" "$caps_read")"
+      extension_artifact_release_fd "$artifact_fd"
+      extension_artifact_release_fd "$caps_fd"
       [[ -n "$measured" ]] || continue
       if ! extension_artifact_was_built "$dir/$key" "$@"; then
         skipped_count=$((skipped_count + 1))
@@ -401,8 +439,10 @@ extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...
           # checkout.
           entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
             --arg version "$registry_version" --arg source "$source" \
+            --arg file "$file" \
             '. + {registry_name: $name, registry_kind: $kind_dir,
-                  registry_version: $version, source: $source}' <<<"$prior")" \
+                  registry_version: $version, source: $source, file: $file}' \
+            <<<"$prior")" \
             || { rc=1; break 2; }
         else
           entry="$(jq -c --arg name "$registry_name" --arg kind_dir "$dir" \
