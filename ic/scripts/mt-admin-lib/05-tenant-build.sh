@@ -3197,11 +3197,26 @@ install_wasm_all() {
     return 0
   fi
 
+  # WI#1113: install_wasm_tenant dies when it cannot publish the artifact
+  # record, and `die` exits the whole process — a fleet install would abort on
+  # the first such tenant and never reach the rest. Run each tenant in a
+  # subshell so one failure is contained, and report the fleet status instead
+  # of exiting 0 with tenants left uninstalled.
+  local failures=() name
   while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
     say ""
     say "=== Installing WASM for tenant: $name ==="
-    install_wasm_tenant "$name"
+    if ! ( install_wasm_tenant "$name" ); then
+      failures+=("$name")
+    fi
   done <<< "$names"
+
+  if ((${#failures[@]} > 0)); then
+    say "WARNING: WASM install failed for: ${failures[*]}" >&2
+    return 1
+  fi
+  return 0
 }
 
 # Cargo builds can refresh tracked lockfiles in nested standalone crates. Restore

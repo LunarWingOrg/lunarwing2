@@ -2839,6 +2839,12 @@ patch_ssh_tool_allowlist() {
   # (unreadable or corrupt source) must leave the installed caps untouched.
   staged="$(mktemp)" \
     || { say "WARNING: mktemp failed; ssh-tool allowlist left unchanged" >&2; return 0; }
+  # WI#1113: these patchers are also called outside install_wasm_tenant
+  # (configure-ssh, start-tenant), so they carry their own parent-mode
+  # normalization; the commit below otherwise fails with a warning and the
+  # installed caps keep the shipped allowlist.
+  tenant_dir_owned_parent_ok "$name" "${caps_path%/*}" \
+    || { say "WARNING: ${caps_path%/*} is not a tenant-owned, non-group-writable directory; ssh-tool allowlist left unchanged" >&2; return 0; }
   if tenant_jq "$name" --argjson hosts "$hosts_json" \
        '.capabilities.ssh.allowed_hosts = $hosts' "$caps_path" >"$staged" 2>/dev/null \
     && write_tenant_file_atomic "$name" "$caps_path" 600 owned-parent <"$staged"; then
@@ -2884,6 +2890,11 @@ patch_weechat_caps() {
   # (unreadable or corrupt source) must leave the installed caps untouched.
   staged="$(mktemp)" \
     || { say "WARNING: mktemp failed; weechat caps left unchanged" >&2; return 0; }
+  # WI#1113: start-tenant calls this directly, so normalize the parent here
+  # too; otherwise the commit below refuses and the channel keeps the shipped
+  # generic relay_url instead of the tenant's allocated port.
+  tenant_dir_owned_parent_ok "$name" "${caps_path%/*}" \
+    || { say "WARNING: ${caps_path%/*} is not a tenant-owned, non-group-writable directory; weechat caps left unchanged" >&2; return 0; }
   if tenant_jq "$name" --arg relay "$relay_url" --arg adapter "$adapter_url" \
        '.config.relay_url = $relay | .config.ws_adapter_url = $adapter' \
        "$caps_path" >"$staged" 2>/dev/null \
@@ -3561,6 +3572,11 @@ configure_gotify_capabilities() {
 
   host="$(extract_host_from_url "$gotify_url")"
   [[ -n "$host" ]] || return 0
+
+  # WI#1113: normalize the parent first — configure-gotify calls this outside
+  # install_wasm_tenant, and an owned-parent writer refuses a group-writable
+  # parent, which would leave the installed caps on the shipped allowlist.
+  tenant_dir_owned_parent_ok "$name" "$tools_dir" || return 1
 
   # Stage the rewritten JSON first: a jq failure must leave the installed
   # caps untouched instead of publishing a partial stream.
