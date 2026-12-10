@@ -215,21 +215,21 @@ under the user's finger.
 ago. The gate is already filtered out of the lookup, so the handler answers
 `404 No pending approval matches this request_id` — **not** `400`, and with no
 `Expired` marker in the body. `take_verified`'s `Expired` branch is real but
-unreachable from HTTP: it only fires in `resolve_gate`, for a submission that
-was queued while the gate was still live. Treat `404` as "already gone" and
-render the key inert. Do not write `catch 400 -> flash red`: a `400` here is
-never staleness, and the expired press that *would* have flashed red returns
-`404`.
+unreachable from this route: it only fires in `resolve_gate`, for a submission
+that was queued while the gate was still live and expired before the agent loop
+got to it. Treat `404` as "already gone" and render the key inert. Do not write
+`catch 400 -> flash red`: a `400` here is never staleness, and the expired press
+that *would* have flashed red returns `404`.
 
 **Double press.** Two presses, two `202`s. The first press only queues a
 message; the gate stays in the store until the agent loop dequeues it, so the
-second press still finds a live gate and is accepted just as happily. The
-`RequestIdMismatch` — or `Expired`, if the first resolution won and the gate
-aged out meanwhile — surfaces as an `engine_err("stale", …)` turn reply string
-that the HTTP client never sees. So the bridge cannot detect the loser from the
-POST at all. Idempotency has to come from the bridge: mark a key
-"submitted" on `202` and ignore further presses until `gate_resolved` or the
-gate disappearing from `pending-gates` clears it.
+second press still finds a live gate and is accepted just as happily. The loser's
+`take_verified` failure — `RequestIdMismatch` (→ `engine_err("stale", …)`) or
+`Expired` (→ `engine_err("expired", …)`) — is a turn reply produced inside the
+agent loop; the POST response was sent before it and says nothing about it. So
+the bridge cannot detect the loser from the POST at all. Idempotency has to come
+from the bridge: mark a key "submitted" on `202` and ignore further presses
+until `gate_resolved` or the gate disappearing from `pending-gates` clears it.
 
 **Resolution that fails after a `202`.** Because the checks run in the agent
 loop, a queued approval can still be rejected for channel authorization,
