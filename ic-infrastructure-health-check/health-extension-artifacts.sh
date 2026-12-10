@@ -98,6 +98,24 @@ artifact_dir_for() {  # <state_dir> <kind>
   fi
 }
 
+# Whether a record's `registry_kind` names one of the checkout's two registry
+# directories. The record is tenant-writable and this probe runs as root, so a
+# value that is not a real kind must be rejected before it reaches a path: it
+# selects the artifact directory and the directory component of every registry
+# lookup below (WI#1115).
+artifact_kind_is_safe() {  # <registry_kind>
+  [[ "$1" == tools || "$1" == channels ]]
+}
+
+# Whether a record's `registry_name` names one manifest inside a registry
+# directory. `artifact_file_is_safe` contains the record's `file` field
+# (WI#1100); this contains its sibling `registry_name`, which reaches root's jq
+# as a path component and would otherwise let the tenant point the baseline
+# lookup outside the checkout (WI#1115).
+artifact_registry_name_is_safe() {  # <registry_name>
+  [[ -n "$1" && "$1" != */* && "$1" != *..* && "$1" =~ ^[A-Za-z0-9._+-]+$ ]]
+}
+
 # Capabilities sidecar the checkout's registry manifest declares for one
 # extension. Trusted checkout policy, unlike the tenant-writable record.
 registry_capabilities() {  # <repo> <kind> <registry_name>
@@ -128,17 +146,31 @@ artifact_caps_required() {  # <repo> <kind> <file>
 # but not a contained regular file (never read).
 artifact_open_contained() {  # <state_dir> <kind> <name> <fdvar>
   local state_dir="$1" kind="$2" name="$3" fdvar="$4"
-  local dir state_canon dir_canon new_fd resolved
+  local dir state_canon dir_canon new_fd resolved open_rc
   dir="$(artifact_dir_for "$state_dir" "$kind")"
   state_canon="$(realpath -e -- "$state_dir" 2>/dev/null)" || return 2
   dir_canon="$(realpath -e -- "$dir" 2>/dev/null)" || return 1
   [[ "$dir_canon" == "$state_canon/$kind" ]] || return 2
   [[ "$name" != */* ]] || return 2
   [[ -e "$dir/$name" || -L "$dir/$name" ]] || return 1
-  # A FIFO, device or directory is refused before the open so root never blocks
-  # on a tenant-planted pipe; the descriptor is re-validated below.
+  # `-f` is only a cheap pre-filter here: the path is tenant-writable, so the
+  # type it reports is not the type the open would see. The open itself is
+  # non-blocking and re-validates the descriptor (WI#1116); a tenant flipping
+  # the path to a FIFO between this test and the open is refused as drift
+  # instead of parking root on a writer that never comes.
   [[ -f "$dir/$name" ]] || return 2
-  exec {new_fd}<"$dir/$name" 2>/dev/null || return 1
+  new_fd=""
+  open_rc=0
+  artifact_open_nonblocking "$dir/$name" || open_rc=$?
+  new_fd="$ARTIFACT_OPENED_FD"
+  if [[ "$open_rc" -ne 0 ]]; then
+    # The path vanished or was swapped while the open ran: it is present but
+    # not a contained regular file, never "missing" by way of a lost race.
+    if [[ "$open_rc" -eq 1 && ( -e "$dir/$name" || -L "$dir/$name" ) ]]; then
+      return 2
+    fi
+    return "$open_rc"
+  fi
   resolved="$(readlink -- "/proc/self/fd/$new_fd" 2>/dev/null || true)"
   if [[ -z "$resolved" || "$resolved" != "$dir_canon/"* || ! -f "/proc/self/fd/$new_fd" ]]; then
     eval "exec ${new_fd}<&-"
@@ -150,6 +182,84 @@ artifact_open_contained() {  # <state_dir> <kind> <name> <fdvar>
 artifact_release_fd() {  # <fd>
   [[ -n "${1:-}" ]] || return 0
   eval "exec ${1}<&-" 2>/dev/null || true
+}
+
+# Open one path read-only without ever blocking on a FIFO (WI#1116).
+#
+# `exec {fd}<"$path"` is a blocking open: a FIFO planted at a tenant-writable
+# path parks root on a writer that never comes, and this component has no
+# timeout of its own — the orchestrator's outer timeout turns the whole
+# component into `unknown` instead of a degraded-with-a-cause report. The
+# previous guard tested `-f` and *then* opened, so a tenant flipping the path
+# between the two steps won the window. Bash has no O_NONBLOCK flag for a
+# redirection, so a tiny helper performs the open itself with
+# O_NONBLOCK|O_NOFOLLOW, fstat()s the descriptor and only reports success for a
+# regular file. It then parks with the descriptor held so the caller can
+# re-open it through /proc/<pid>/fd, which is the same object the open
+# returned: a swap after the open cannot redirect the read.
+#
+# Returns 0 and sets ARTIFACT_OPENED_FD to the descriptor number; 1 when the
+# path is absent or unopenable; 2 when it is present but is not a regular file
+# (or python3 is unavailable). The descriptor number travels in a fixed global
+# rather than a caller-named variable: an eval into a caller-supplied name
+# silently writes this function's own local when the two names collide, leaving
+# the caller with an empty descriptor.
+artifact_open_nonblocking() {  # <path>
+  local path="$1"
+  local ready_fd="" status="" holder_pid="" holder_fd="" new_fd=""
+  ARTIFACT_OPENED_FD=""
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'extension artifacts: python3 is required to open %s safely (WI#1116)\n' "$path" >&2
+    return 2
+  fi
+  if ! exec {ready_fd}< <(python3 -I -c '
+import os, stat, sys, time
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+except OSError:
+    sys.stdout.write("fail\n")
+    sys.stdout.flush()
+    sys.exit(0)
+try:
+    mode = os.fstat(fd).st_mode
+except OSError:
+    os.close(fd)
+    sys.stdout.write("fail\n")
+    sys.stdout.flush()
+    sys.exit(0)
+if not stat.S_ISREG(mode):
+    os.close(fd)
+    sys.stdout.write("notreg\n")
+    sys.stdout.flush()
+    sys.exit(0)
+sys.stdout.write("ok %d %d\n" % (os.getpid(), fd))
+sys.stdout.flush()
+time.sleep(30)
+' "$path" </dev/null); then
+    return 1
+  fi
+  # The helper answers before it parks; a bounded read keeps a wedged helper
+  # from becoming the hang this change exists to remove.
+  if ! IFS=' ' read -r -t 5 -u "$ready_fd" status holder_pid holder_fd; then
+    [[ -z "$holder_pid" ]] || kill "$holder_pid" 2>/dev/null || true
+    exec {ready_fd}<&- 2>/dev/null || true
+    return 2
+  fi
+  exec {ready_fd}<&- 2>/dev/null || true
+  case "$status" in
+    ok) ;;
+    notreg) return 2 ;;
+    *)
+      [[ -e "$path" || -L "$path" ]] && return 2
+      return 1
+      ;;
+  esac
+  if ! exec {new_fd}<"/proc/$holder_pid/fd/$holder_fd" 2>/dev/null; then
+    kill "$holder_pid" 2>/dev/null || true
+    return 1
+  fi
+  kill "$holder_pid" 2>/dev/null || true
+  ARTIFACT_OPENED_FD="$new_fd"
 }
 
 # Version declared by one artifact's capabilities sidecar, read through a
@@ -220,6 +330,50 @@ issues='[]'
 overall="healthy"
 exit_code=0
 
+# Record-independent baseline scan: compare every installed capabilities
+# version with the registry baseline shipped by the checkout. Used when the
+# record proves nothing (absent or corrupt), so a lagging artifact is still
+# named rather than left behind the record diagnostic. The sidecars are
+# tenant-owned, so each is read through the contained descriptor rule
+# (WI#1100). Appends issues to <issues_var> and leaves its counts in
+# scan_lag / scan_drift / scan_checked for the caller to fold in. Must be
+# called in the current shell (not a subshell) or the appends are lost.
+scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
+  local state_dir="$1" repo="$2" tenant="$3" issues_var="$4"
+  local kind caps name registry_name installed_version baseline caps_rc
+  local -a found=()
+  scan_lag=0 scan_drift=0 scan_checked=0
+  for kind in tools channels; do
+    for caps in "$state_dir/$kind"/*.capabilities.json; do
+      [[ -e "$caps" || -L "$caps" ]] || continue
+      name="$(basename -- "$caps" .capabilities.json)"
+      installed_version="$(artifact_caps_version "$state_dir" "$kind" \
+        "${name}.capabilities.json")"
+      caps_rc=$?
+      if [[ "$caps_rc" -eq 2 ]]; then
+        found+=("$name: capabilities file ${name}.capabilities.json is not a contained JSON object (action: $ACTION $tenant)")
+        scan_drift=$((scan_drift + 1))
+        continue
+      elif [[ "$caps_rc" -ne 0 ]]; then
+        continue
+      fi
+      scan_checked=$((scan_checked + 1))
+      registry_name="$(registry_name_for_stem "$repo" "$kind" "$name")"
+      baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
+      if [[ -n "$installed_version" && -n "$baseline" ]] \
+        && version_is_older "$installed_version" "$baseline"; then
+        found+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION $tenant)")
+        scan_lag=$((scan_lag + 1))
+      fi
+    done
+  done
+  if ((${#found[@]} > 0)); then
+    local -n issues_ref="$issues_var"
+    issues_ref+=("${found[@]}")
+  fi
+  return 0
+}
+
 # Emit the instance, fold its issues into the top level, and raise the overall
 # status when anything is stale.
 emit_instance() {  # <tenant> <status> <exit> <inst-json>
@@ -239,6 +393,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
   local tenant="$1" state_dir="$2" repo="$3"
   local present=true record_present=false
   local checked=0 lagging=0 drift=0
+  local scan_lag=0 scan_drift=0 scan_checked=0
   local -a inst_issues=()
 
   if [[ ! -d "$state_dir" ]]; then
@@ -266,6 +421,15 @@ probe_one() {  # <tenant> <state_dir> <repo>
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0
+      # The record proves nothing here, so still scan the installed set against
+      # the checkout baseline rather than leaving a lagging artifact unnamed
+      # behind the corrupt-record diagnostic. WI#1100 gave this scan its
+      # containment boundary (AWL-1 on !3120); the corrupt record stays the
+      # reported cause and the verdict stays degraded.
+      scan_baseline_lag "$state_dir" "$repo" "$tenant" inst_issues
+      lagging=$((lagging + scan_lag))
+      drift=$((drift + scan_drift))
+      checked=$((checked + scan_checked))
     fi
     local row_key row_file row_sha row_release row_commit row_registry
     local row_artifact row_name row_kind row_rebuilt
@@ -298,6 +462,14 @@ probe_one() {  # <tenant> <state_dir> <repo>
       expected_kind="$(record_field "$row_kind")"
       expected_rebuilt="$(record_field "$row_rebuilt")"
       checked=$((checked + 1))
+      if ! artifact_kind_is_safe "$expected_kind"; then
+        # The kind selects the artifact directory and the directory component
+        # of every registry lookup below, so a value that is not one of the two
+        # real kinds is reported instead of resolved (WI#1115).
+        inst_issues+=("install record entry key '$(printf '%q' "$key")': recorded registry_kind '$(printf '%q' "$expected_kind")' is not tools or channels (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
       artifact_dir="$(artifact_dir_for "$state_dir" "$expected_kind")"
       if [[ ! "$key" =~ ^[A-Za-z0-9._+-]+$ ]]; then
         # The key is display text in every issue below; a value carrying
@@ -385,21 +557,40 @@ probe_one() {  # <tenant> <state_dir> <repo>
         lagging=$((lagging + 1))
         continue
       fi
-      # WI#1106: the record's registry name can predate the exact-first
-      # resolution (a `cavepony-tool` artifact recorded as `cavepony`), which
-      # makes the baseline lookup empty and disables the lag check. Re-resolve
-      # from the installed file stem and trust the checkout's manifest.
+      # The recorded registry identity is never resolved into a path. A tenant
+      # that names `../../../../etc/hostname` would otherwise make root's jq
+      # read a file outside the checkout, and — when that file does not parse
+      # as a manifest — leave the baseline empty, which silently skips the lag
+      # leg below and reports a stale build healthy (WI#1115). A recorded name
+      # that is not a bare registry token is drift, and the baseline comparison
+      # below still runs: it must not depend on the tenant's field.
+      if [[ "$expected_name" != "unknown" ]] \
+        && ! artifact_registry_name_is_safe "$expected_name"; then
+        inst_issues+=("$key: recorded registry_name '$(printf '%q' "$expected_name")' is not a bare registry entry name (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+      fi
+      # WI#1106: the record's registry name can also be merely stale (a
+      # `cavepony-tool` artifact recorded as `cavepony`), which makes the
+      # baseline lookup empty and disables the lag check. The baseline identity
+      # is re-resolved from the installed file stem against the trusted
+      # checkout, and the record never contributes to it.
       resolve_kind="$expected_kind"
       [[ "$resolve_kind" == channels ]] || resolve_kind=tools
       resolve_name="$(registry_name_for_stem "$repo" "$resolve_kind" "${file%.wasm}")"
+      expected_kind="$resolve_kind"
+      expected_name=""
       if [[ -f "$repo/registry/$resolve_kind/$resolve_name.json" ]]; then
         expected_name="$resolve_name"
-        expected_kind="$resolve_kind"
       fi
-      baseline=""
-      if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
-        baseline="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
+      if [[ -z "$expected_name" ]]; then
+        # The lag leg depends on this identity, so an installed artifact the
+        # checkout cannot resolve is not current: reporting it as unresolvable
+        # keeps a stale build from hiding behind a record that names nothing.
+        inst_issues+=("$key: no registry entry under $resolve_kind resolves installed artifact $file; its baseline cannot be compared (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
       fi
+      baseline="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
       if [[ -z "$actual_version" ]]; then
         # No declared version while the checkout ships a baseline: the
         # artifact's identity cannot be compared with anything trusted, so it
@@ -417,7 +608,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
         lagging=$((lagging + 1))
         continue
       fi
-      if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
+      if [[ "$expected_registry" != "unknown" ]]; then
         current_registry="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
         if [[ -n "$current_registry" && "$expected_registry" != "unknown" \
           && "$expected_registry" != "$current_registry" ]]; then
@@ -460,31 +651,10 @@ probe_one() {  # <tenant> <state_dir> <repo>
     # catches an artifact stranded across a release that re-pinned it. The
     # sidecars are tenant-owned, so they are read through the same contained
     # descriptor rule as a recorded artifact.
-    local kind caps name registry_name installed_version baseline caps_rc
-    for kind in tools channels; do
-      for caps in "$state_dir/$kind"/*.capabilities.json; do
-        [[ -e "$caps" || -L "$caps" ]] || continue
-        name="$(basename -- "$caps" .capabilities.json)"
-        installed_version="$(artifact_caps_version "$state_dir" "$kind" \
-          "${name}.capabilities.json")"
-        caps_rc=$?
-        if [[ "$caps_rc" -eq 2 ]]; then
-          inst_issues+=("$name: capabilities file ${name}.capabilities.json is not a contained JSON object (action: $ACTION <tenant>)")
-          drift=$((drift + 1))
-          continue
-        elif [[ "$caps_rc" -ne 0 ]]; then
-          continue
-        fi
-        checked=$((checked + 1))
-        registry_name="$(registry_name_for_stem "$repo" "$kind" "$name")"
-        baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
-        if [[ -n "$installed_version" && -n "$baseline" ]] \
-          && version_is_older "$installed_version" "$baseline"; then
-          inst_issues+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION <tenant>)")
-          lagging=$((lagging + 1))
-        fi
-      done
-    done
+    scan_baseline_lag "$state_dir" "$repo" "$tenant" inst_issues
+    lagging=$((lagging + scan_lag))
+    drift=$((drift + scan_drift))
+    checked=$((checked + scan_checked))
   fi
 
   local status="healthy" inst_exit=0

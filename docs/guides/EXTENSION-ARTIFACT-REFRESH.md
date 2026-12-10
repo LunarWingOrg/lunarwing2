@@ -58,6 +58,22 @@ root-private `mktemp`, then publishes it through the fleet-standard
 symlink at the destination and renames into place. A failed producer leaves the
 committed record untouched and no temp file behind.
 
+Ownership is not the only precondition. `write_tenant_file_atomic`'s
+`owned-parent` policy also refuses a parent directory carrying group or other
+write bits, and mt-admin creates `<state>/tools` and `<state>/channels` with a
+tenant-side `mkdir -p`, so they take the *tenant account's* umask: on a host
+configured with user-private groups (`USERGROUPS_ENAB yes` + `UMASK 002`) they
+land `0775` and every publish into them was refused. The install therefore
+normalizes the mode — `tenant_dir_owned_parent_ok` clears the group/other write
+bits as the tenant, never adds write bits, and refuses a foreign-owned or
+symlinked directory — right after the ownership handoff, and again in
+`patch_weechat_caps`, `patch_ssh_tool_allowlist` and
+`configure_gotify_capabilities`, which also run from `start-tenant`,
+`configure-ssh` and `configure-gotify` (WI#1113). Publishing the record is
+fatal: an install that cannot land it exits non-zero instead of reporting
+success for a state that verifies `UNVERIFIED` on every run. `install-wasm-all`
+contains a per-tenant failure in a subshell and reports the fleet status.
+
 ## Refresh policy between daemon releases
 
 `upgrade-tenant` (and the `upgrade-tenant*.sh` wrappers) already requires a
@@ -152,9 +168,12 @@ line per artifact is printed:
 | `DRIFT: <key>: capabilities file <file> is missing` | The checkout's registry says this extension ships a sidecar and it is gone | `install-wasm` |
 | `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity | `install-wasm` |
 | `DRIFT: install record entry key '<key>' is not a plain artifact key` | A record key carries bytes that could forge a report line | `install-wasm` to rewrite the record |
+| `DRIFT: <key>: recorded registry_name '<name>' is not a bare registry entry name` | The record's registry identity carries a path component; it is reported, never resolved, and the baseline is re-resolved from the installed file stem | `install-wasm` to rewrite the record |
+| `DRIFT: install record entry key '<key>': recorded registry_kind '<kind>' is not tools or channels` | The record's kind does not name one of the checkout's two registry directories | `install-wasm` to rewrite the record |
+| `DRIFT: <key>: no registry entry under <kind> resolves installed artifact <file>; its baseline cannot be compared` | The checkout has no manifest for this installed artifact, so there is no trusted baseline to compare it with | `install-wasm`, then `refresh-extensions` |
 | `UNRECORDED: <name>: installed artifact has no entry in the install record` | A `.wasm` is installed that the record does not mention | Remove it, or `install-wasm` to record it |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
-| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven | `install-wasm` to rewrite it |
+| `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven, so the baseline scan still runs and names any lagging artifact behind it | `install-wasm` to rewrite it |
 
 ### The record is not ground truth
 
@@ -172,6 +191,17 @@ the health component therefore treat it as a claim to be corroborated:
   must resolve directly under the tenant state directory. A tenant swapping the
   path after the check cannot redirect the read, a symlink is never followed,
   and the open is read-only so an absent artifact stays absent.
+- The open itself is non-blocking (WI#1116). The `-f` type test and the open are
+  two steps on a path the tenant owns, so a tenant flipping the path to a FIFO
+  between them used to land root in a blocking open — and nothing in
+  `verify-extensions` has a timeout, so the operator command hung indefinitely
+  and the health tick fell through to the orchestrator's 30s timeout, reporting
+  the whole component `unknown` instead of a degraded-with-a-cause line. The
+  open now runs through a small `O_NONBLOCK|O_NOFOLLOW` helper that `fstat()`s
+  the descriptor and reports only a regular file, so a FIFO that wins the race
+  is `DRIFT` rather than a hang. The helper needs `python3`; without it the
+  artifact is reported as not a contained regular file rather than opened
+  unsafely.
 - Record rows are carried as base64 fields, one per line, so no byte in a
   tenant-authored value can forge a column or row boundary; record keys that
   are not plain tokens are rejected because they are printed in the report.
@@ -182,6 +212,15 @@ the health component therefore treat it as a claim to be corroborated:
   degrades the check instead of disappearing from it. A record narrowed to
   `artifacts: {}` is no longer an empty-install pass while artifacts are
   installed.
+- The record's `registry_name` and `registry_kind` never reach a path. A name
+  that is not a bare registry token (`../../../../etc/hostname`) is `DRIFT` and
+  is never opened, so root cannot be pointed at a JSON file outside
+  `<repo>/registry/<kind>`; a kind that is not `tools` or `channels` is `DRIFT`
+  before it selects the artifact directory or any registry path. The registry
+  baseline is re-resolved from the installed file stem against the trusted
+  checkout (WI#1106), so the lag check does not depend on the tenant's field,
+  and an installed artifact the checkout cannot resolve is `DRIFT` rather than
+  a baseline that reads `unknown` and silently skips the comparison (WI#1115).
 
 The same comparison runs on the health tick as the `extension_artifacts`
 component (`health-extension-artifacts.sh`), so a lagging artifact is surfaced
@@ -200,8 +239,13 @@ when a record *is* present: the record's version field was copied from the same
 capabilities file, so comparing the two would be circular. A **corrupt** record
 (one that does not parse as `{artifacts: {<key>: {…}}}`) degrades instead:
 nothing in it can be proven, so it must not read as an empty install, and it
-is reported as the cause rather than papered over with a record-independent
-verdict. Every issue string carries the `refresh-extensions` command.
+is reported as the cause. Because the record proves nothing in that case, both
+`verify-extensions` and the health component also run the record-independent
+baseline scan, so an artifact lagging the checkout's registry pin is still
+named rather than hidden behind the corrupt-record diagnostic. That scan reads
+tenant-owned capabilities sidecars as root and therefore only runs behind the
+contained-descriptor boundary described above. Every issue string carries the
+`refresh-extensions` command.
 
 `install-wasm`, `verify-extensions` and `refresh-extensions` never start, stop
 or probe a service unit, so they behave identically on systemd-user and OpenRC

@@ -257,6 +257,13 @@ create_tenant_user() {
   # WI#446 (run-166 LF-8): root's chmod followed a tenant-planted symlink at
   # the env dir name — run it as the tenant, the directory's owner.
   sudo -u "$name" chmod 0700 -- "$lw_root/env"
+  # WI#1113: the tenant-side mkdir above took the tenant account's umask, so
+  # on a umask-002 host the artifact directories land 0775 and the
+  # owned-parent writers refuse every publish into them. Normalize them here,
+  # at creation, so the first install cannot degrade to no provenance.
+  tenant_dir_owned_parent_ok "$name" "$lw_root/state/channels" \
+    && tenant_dir_owned_parent_ok "$name" "$lw_root/state/tools" \
+    || die "could not normalize the artifact directory mode for tenant '$name' under $lw_root/state"
   say "created directories under $lw_root"
 
   ensure_tenant_wasm_toolchain "$name" || true
@@ -2499,11 +2506,16 @@ worker_image_ref() {  # <lane> [tag]
 # worker_ssh_client_smoke runs only for lanes it returns true for. Default is
 # no socket, so an unlisted new lane fails safe rather than inheriting a
 # credential it cannot use. Keep kimi and lunardepth out (WI#206 / LunarDepth).
+worker_ssh_agent_lanes() {
+  printf '%s\n' opencode opencode2 pebble
+}
+
 worker_receives_ssh_agent() {  # <lane>
-  case "$1" in
-    opencode|opencode2|pebble) return 0 ;;
-    *) return 1 ;;
-  esac
+  local lane
+  while IFS= read -r lane; do
+    [[ "$1" != "$lane" ]] || return 0
+  done < <(worker_ssh_agent_lanes)
+  return 1
 }
 
 # WI#1097: the one SSH capability gate for every lane that receives the agent
@@ -2943,8 +2955,14 @@ build_kimi_worker() {
 
   local -a version_args=()
   [[ -z "$kimi_code_version" ]] || version_args=(--build-arg KIMI_CODE_VERSION="${kimi_code_version}")
-  local output_tag
+  # WI#1097: build to a candidate tag and promote only after the ssh gate, so a
+  # future "kimi receives the socket" matrix edit probes the fresh image
+  # instead of an $output_tag that already replaced the last-good one. Today
+  # kimi is outside the matrix, so worker_ssh_client_smoke is a no-op and the
+  # promote is a plain retag.
+  local output_tag candidate_tag
   output_tag="$(worker_image_ref kimi)"
+  candidate_tag="${output_tag}-ssh-check-$$"
 
   if [[ "$CONTAINER_RT" == "podman" ]]; then
     local -a layer_args=()
@@ -2955,14 +2973,16 @@ build_kimi_worker() {
       fi
       layer_args=(--layers=false)
     fi
-    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$output_tag" "$kimi_dir" \
+    podman build "${cache_args[@]}" "${layer_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" --network=host --format docker -t "$candidate_tag" "$kimi_dir" \
       || die "kimi worker image build failed"
   else
-    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" -t "$output_tag" "$kimi_dir" \
+    docker build "${cache_args[@]}" "${toolchain_args[@]}" "${version_args[@]}" "${revision_args[@]}" -t "$candidate_tag" "$kimi_dir" \
       || die "kimi worker image build failed"
   fi
 
-  worker_ssh_client_smoke kimi "$output_tag"
+  worker_ssh_client_smoke kimi "$candidate_tag"
+  "$CONTAINER_RT" tag "$candidate_tag" "$output_tag" || die "kimi worker image tag failed"
+  "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
   say "kimi worker image built: $output_tag [$toolchain_desc] (revision $source_revision)"
   _worker_build_context_finish
 }
@@ -3143,6 +3163,14 @@ install_wasm_tenant() {
   tenant_gid="$(id -g "$name")" || die "cannot resolve primary group for tenant '$name'"
   chown -hR -- "$name:$tenant_gid" "$channels_dir" "$tools_dir" \
     || die "WASM ownership handoff failed for tenant '$name'; artifact record was not published"
+  # WI#1113: ownership is not enough. The owned-parent writers also refuse a
+  # parent carrying group/other write bits, and these directories take the
+  # tenant account's umask (0775 on a umask-002 host), so normalize the mode
+  # after every handoff — this is the path that heals a host whose directories
+  # were created before the fix, and the one refresh-extensions re-enters.
+  tenant_dir_owned_parent_ok "$name" "$channels_dir" \
+    && tenant_dir_owned_parent_ok "$name" "$tools_dir" \
+    || die "could not normalize the artifact directory mode for tenant '$name'; artifact record was not published"
   # The tenant-UID writer requires both the channel directory and the copied
   # capabilities file to be tenant-owned before it can replace the file.
   # Source caps contain generic 9001/6681 ports, not this tenant's ports.
@@ -3162,10 +3190,13 @@ install_wasm_tenant() {
   # and source commit) after all files and capabilities have reached their
   # final tenant-owned state. A later verify can prove the installed artifact
   # is current even when its source did not change between daemon releases.
-  if ! extension_artifacts_write "$state_dir" "$repo" "$name" \
-    "${built_keys[@]}"; then
-    say "WARNING: could not write installed-artifact record for $name; run 'lunarwing-mt-admin.sh verify-extensions $name' to see unverified artifacts" >&2
-  fi
+  # WI#1113: a publish that cannot land is fatal — an install that exits 0
+  # with no provenance record reports success for a state that verifies
+  # UNVERIFIED on every run, and refresh-extensions re-enters this same path,
+  # so a warning here can never be acted on.
+  extension_artifacts_write "$state_dir" "$repo" "$name" \
+    "${built_keys[@]}" \
+    || die "could not write the installed-artifact record for tenant '$name'; refusing to report a successful install with no provenance (run 'lunarwing-mt-admin.sh verify-extensions $name' for the artifact detail)"
 
   say "WASM install for $name: $installed installed, $skipped skipped (not built)"
 }
@@ -3179,11 +3210,26 @@ install_wasm_all() {
     return 0
   fi
 
+  # WI#1113: install_wasm_tenant dies when it cannot publish the artifact
+  # record, and `die` exits the whole process — a fleet install would abort on
+  # the first such tenant and never reach the rest. Run each tenant in a
+  # subshell so one failure is contained, and report the fleet status instead
+  # of exiting 0 with tenants left uninstalled.
+  local failures=() name
   while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
     say ""
     say "=== Installing WASM for tenant: $name ==="
-    install_wasm_tenant "$name"
+    if ! ( install_wasm_tenant "$name" ); then
+      failures+=("$name")
+    fi
   done <<< "$names"
+
+  if ((${#failures[@]} > 0)); then
+    say "WARNING: WASM install failed for: ${failures[*]}" >&2
+    return 1
+  fi
+  return 0
 }
 
 # Cargo builds can refresh tracked lockfiles in nested standalone crates. Restore

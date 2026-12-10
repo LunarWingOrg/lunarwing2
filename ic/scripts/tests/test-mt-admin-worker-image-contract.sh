@@ -750,6 +750,7 @@ for worker in kimi opencode opencode2 pebble lunardepth; do
   case "$worker" in
     opencode2|lunardepth) build_tag="lunarwing-worker-${worker}:candidate-$$" ;;
     opencode) build_tag="lunarwing-worker-opencode:latest-ssh-check-$$" ;;
+    kimi) build_tag="lunarwing-worker-kimi:latest-ssh-check-$$" ;;
     pebble) build_tag="lunarwing-worker-pebble:latest-candidate-$$" ;;
   esac
   if build_arg_seen "$build_tag" "$head"; then
@@ -768,7 +769,7 @@ assert_call "podman:tag $expected_image_id lunarwing-worker-lunardepth:latest" \
 printf 'FROM scratch\nLABEL fixture=2\n' >"$repo/kimicode4lunarwing/Dockerfile"
 CALLS=()
 LUNARWING_ROOT="$repo" build_kimi_worker false false "" "$repo"
-if build_arg_seen lunarwing-worker-kimi:latest "${head}-dirty"; then
+if build_arg_seen lunarwing-worker-kimi:latest-ssh-check-$$ "${head}-dirty"; then
   pass 'dirty worker dir stamps SOURCE_REVISION=HEAD-dirty'
 else
   fail 'dirty worker dir stamps SOURCE_REVISION=HEAD-dirty'

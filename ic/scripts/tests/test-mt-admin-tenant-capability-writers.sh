@@ -78,6 +78,32 @@ fi
 [[ "$(sha256sum "$gotify_caps" | cut -d' ' -f1)" == "$gotify_sha" ]] \
   || { echo 'FAIL: gotify caps clobbered by failing jq' >&2; exit 1; }
 
+# WI#1113: a group-writable parent must not silently leave the installed caps
+# on their shipped values. These patchers also run outside install_wasm_tenant
+# (start-tenant, configure-ssh, configure-gotify), so each normalizes its own
+# parent before committing through the owned-parent writer — without it a
+# umask-002 tenant account (0775 state dirs) keeps the generic WeeChat
+# relay_url, the shipped ssh allowlist and the shipped gotify allowlist.
+printf '{"config":{"relay_url":"http://127.0.0.1:9001","ws_adapter_url":"http://127.0.0.1:6681"}}\n' >"$wc_caps"
+printf '{"capabilities":{"ssh":{"allowed_hosts":[]}}}\n' >"$ssh_caps"
+printf '{"capabilities":{"http":{"allowlist":[{"host":"old"}],"credentials":{"gotify":{"host_patterns":[]}}}}}\n' >"$gotify_caps"
+if [[ "$EUID" == 0 ]]; then
+  chown -R nobody "$fixture/state"
+fi
+chmod 775 "$fixture/state/tools" "$fixture/state/channels"
+patch_ssh_tool_allowlist "$name"
+patch_weechat_caps "$name"
+configure_gotify_capabilities "$name" 'https://gotify.example.org'
+[[ "$(jq -r '.config.relay_url' "$wc_caps")" == http://127.0.0.1:18005 ]] \
+  || { echo 'FAIL: weechat caps kept the shipped relay_url on a group-writable parent' >&2; exit 1; }
+[[ "$(jq -r '.capabilities.ssh.allowed_hosts[0]' "$ssh_caps")" == example.org ]] \
+  || { echo 'FAIL: ssh-tool allowlist kept the shipped list on a group-writable parent' >&2; exit 1; }
+[[ "$(jq -r '.capabilities.http.allowlist[0].host' "$gotify_caps")" == gotify.example.org ]] \
+  || { echo 'FAIL: gotify caps kept the shipped allowlist on a group-writable parent' >&2; exit 1; }
+[[ "$(stat -c %a "$fixture/state/tools")" == 755 \
+   && "$(stat -c %a "$fixture/state/channels")" == 755 ]] \
+  || { echo 'FAIL: the patchers did not normalize the parent directory mode' >&2; exit 1; }
+
 env_file="$fixture/env/lunarwing.env"
 if [[ "$EUID" == 0 ]]; then
   # Fresh install-wasm copies the shipped caps as root. The tenant-UID writer

@@ -1,7 +1,14 @@
 # Local development only — do NOT use these credentials in production.
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    # WI#1122: pinned to the reviewed tenant/CI digest (PostgreSQL 16.16,
+    # pgvector 0.8.7, Debian bookworm). The floating `pg16` tag was repointed
+    # on 2026-12-08 to pgvector 1.0.0 on Debian trixie, so a dev database built
+    # from it no longer matches production. Override with
+    # LUNARWING_DEV_PG_IMAGE (e.g. the floating tag) only to reproduce an
+    # issue that needs a different image; see
+    # docs/ops/POSTGRESQL-VERSION-INVENTORY.md.
+    image: ${LUNARWING_DEV_PG_IMAGE:-docker.io/pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f}
     ports:
       - "127.0.0.1:5432:5432"
     environment:

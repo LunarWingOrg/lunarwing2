@@ -30,6 +30,8 @@ REVIEWED_PG_IMAGE = (
     "docker.io/pgvector/pgvector:pg16@sha256:"
     "484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f"
 )
+DEV_COMPOSE = ROOT / "ic" / "docker-compose.yml"
+XMPP_TEST_ENV = ROOT / "ic" / "scripts" / "lunarwing-xmpp-test-env.sh"
 EXTERNAL_WORKER_SOURCE = ROOT / "ic" / "src" / "orchestrator" / "external_worker.rs"
 OPENCODE_DOCKERFILE = ROOT / "opencode4lunarwing" / "Dockerfile"
 OPENCODE2_DOCKERFILE = ROOT / "opencode2.4lunarwing" / "Dockerfile"
@@ -3943,6 +3945,13 @@ def validate_worker_snapshots(variables: dict[str, str], errors: list[str]) -> N
 
 
 def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors: list[str]) -> None:
+    """CI image pins, the reviewed pgvector service, and (WI#1122) the dev pins.
+
+    The dev-surface check lives here so it runs wherever the reviewed pgvector
+    image is already enforced: `main()` and every caller of this function get
+    it, and it reads only the two checked-in dev files, never `merged` or
+    `variables`, so callers that pass an empty config still exercise it.
+    """
     trust_sensitive = (
         "CI_LINT_IMAGE",
         "CI_RUST_IMAGE",
@@ -4155,6 +4164,64 @@ def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors:
             errors.append(
                 f"mt-admin PG_IMAGE {match.group(1)!r} differs from the CI/reviewed "
                 f"pgvector image {REVIEWED_PG_IMAGE!r}"
+            )
+    validate_dev_pg_image_pins(errors)
+
+
+def validate_dev_pg_image_pins(errors: list[str]) -> None:
+    """WI#1122: the dev-only PostgreSQL surfaces must default to the reviewed pin.
+
+    `ic/docker-compose.yml` and the XMPP test env used the floating
+    `pgvector/pgvector:pg16` tag, which was repointed on 2026-12-08 to pgvector
+    1.0.0 on Debian trixie while the tenant/CI digest stayed at 0.8.7 on
+    bookworm. A dev database built from the tag is therefore no longer evidence
+    about production, in either direction, and nothing in-repo recorded it.
+
+    Both surfaces still allow an operator override, so this checks the *default*
+    each one resolves to and rejects a tag-only default outright: a floating tag
+    silently crosses extension majors and Debian releases again.
+    """
+    if not DEV_COMPOSE.is_file():
+        errors.append("ic/docker-compose.yml missing; cannot verify the dev PostgreSQL image")
+    else:
+        match = re.search(
+            r"(?m)^\s*image:\s*(\S+)\s*$",
+            DEV_COMPOSE.read_text(encoding="utf-8"),
+        )
+        if match is None:
+            errors.append("ic/docker-compose.yml has no literal postgres image: line")
+        elif match.group(1) != "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
+            errors.append(
+                f"ic/docker-compose.yml postgres image {match.group(1)!r} does not "
+                f"default to the reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
+            )
+
+    if not XMPP_TEST_ENV.is_file():
+        errors.append(
+            "ic/scripts/lunarwing-xmpp-test-env.sh missing; cannot verify the "
+            "harness PostgreSQL image"
+        )
+    else:
+        text = XMPP_TEST_ENV.read_text(encoding="utf-8")
+        match = re.search(
+            r'(?m)^PG_IMAGE="\$\{LUNARWING_TEST_PG_IMAGE:-([^}]+)\}"$',
+            text,
+        )
+        if match is None:
+            errors.append(
+                "ic/scripts/lunarwing-xmpp-test-env.sh has no PG_IMAGE default "
+                "resolved from LUNARWING_TEST_PG_IMAGE"
+            )
+        elif match.group(1) != REVIEWED_PG_IMAGE:
+            errors.append(
+                f"XMPP test env PG_IMAGE {match.group(1)!r} differs from the "
+                f"CI/reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
+            )
+        elif re.search(r"(?m)^\s+pgvector/pgvector:pg16\s", text):
+            errors.append(
+                "ic/scripts/lunarwing-xmpp-test-env.sh passes a bare "
+                "pgvector/pgvector:pg16 to docker run; use \"$PG_IMAGE\" so the "
+                "harness image stays pinned"
             )
 
 

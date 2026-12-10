@@ -1578,6 +1578,24 @@ fn per_minute((requests, window_secs): (u32, u64)) -> u32 {
     u32::try_from(per_minute).unwrap_or(u32::MAX)
 }
 
+/// `GET /api/chat/pending-gates`: the caller's live engine gates.
+///
+/// Deliberately **not** rate-limited (WI#1119). The handler takes only
+/// `AuthenticatedUser` — no `State` — so no limiter is in scope, the route's
+/// only layer is `auth_middleware`, and the gateway installs no global
+/// `RateLimitLayer`. Do not add `State` + `chat_rate_limiter` here to "match
+/// the siblings": that bucket is 30 requests per 60 s and is shared with
+/// `POST /api/chat/send`, so the 1 s poll this route exists to serve
+/// (60 per 60 s, plus the web UI's own refreshes) would exhaust it within
+/// 30 s and spend the user's message budget. A poll budget belongs in its own
+/// bucket, sized for polling.
+///
+/// The cost that does need bounding is per poll, not per rate:
+/// `list_engine_pending_gates` holds the engine-state read lock while
+/// `filter_live_pending_gates` runs one `store.load_thread` per pending gate,
+/// so a poll is O(live gates) sequential store reads. `HybridStore` answers
+/// those from its in-memory map (only terminal threads are evicted, at engine
+/// startup), so the workspace read is the occasional cold path.
 pub(crate) async fn chat_pending_gates_handler(
     AuthenticatedUser(user): AuthenticatedUser,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {

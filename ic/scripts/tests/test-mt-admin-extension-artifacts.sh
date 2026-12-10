@@ -17,6 +17,8 @@ source "$LIB_DIR/18-extension-artifacts.sh"
 # sourcing whole modules, keeping this harness's helper seams intact).
 eval "$(sed -n '/^write_tenant_file_atomic()/,/^}/p' "$LIB_DIR/06-env-generation.sh")"
 eval "$(sed -n '/^darkirc_path_components_safe()/,/^}/p' "$LIB_DIR/05-tenant-build.sh")"
+# WI#1113: the parent-mode normalizer the installers call before publishing.
+eval "$(sed -n '/^tenant_dir_owned_parent_ok()/,/^}/p' "$LIB_DIR/06-env-generation.sh")"
 die() { printf 'die: %s\n' "$*" >&2; exit 1; }
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-extension-artifacts.XXXXXX")"
@@ -377,12 +379,13 @@ else
   ok "a record whose artifacts field is not an object is unverified"
 fi
 
-# --- A corrupt record stays fail-closed without the privileged scan --------
-# The record-independent baseline scan opens tenant-owned capabilities files as
-# root. WI#1100 gave that scan a containment boundary, but a corrupt record
-# must still be reported as the cause rather than papered over with a
-# record-independent verdict: a lagging artifact behind a corrupt record is
-# named only by the corrupt-record diagnostic.
+# --- A corrupt record still names the lagging artifact behind it ------------
+# The record proves nothing, so the verifier falls back to the record-independent
+# baseline scan rather than leaving a lagging artifact unnamed. WI#1100 gave that
+# scan its containment boundary (tenant-owned capabilities sidecars are read
+# through a descriptor checked to resolve inside the artifact directory), which
+# is what unblocked running it on this path. The corrupt record must still be
+# the reported cause and the verdict must stay fail-closed.
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 printf '{"version":1,"artifacts":{' >"$record"
@@ -394,8 +397,10 @@ else
 fi
 assert_contains "$corrupt_output" "UNVERIFIED: install record at $record is corrupt or unreadable" \
   "the corrupt record is the reported cause"
-assert_not_contains "$corrupt_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
-  "a corrupt record does not run the privileged baseline scan"
+assert_contains "$corrupt_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
+  "a corrupt record still scans the baseline and names the lagging artifact"
+assert_contains "$corrupt_output" "refresh-extensions" \
+  "the lagging artifact behind a corrupt record carries the actionable command"
 jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
@@ -552,6 +557,21 @@ assert_contains "$link_output" "is not a contained JSON object" \
   "the symlinked sidecar is reported as uncontained"
 assert_not_contains "$link_output" "$outside_sha" \
   "the symlink target is never hashed into the report"
+
+# The corrupt-record path now runs that same privileged scan, so its containment
+# boundary must hold there too: a tenant-planted symlink named like a sidecar is
+# refused rather than followed, and the target's bytes never reach the report.
+printf '{"version":1,"artifacts":{' >"$record"
+own_as_fixture_tenant "$record"
+if corrupt_link_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a symlinked sidecar verified behind a corrupt record" "$corrupt_link_output"
+else
+  ok "a symlinked sidecar behind a corrupt record degrades verification"
+fi
+assert_contains "$corrupt_link_output" "is not a contained JSON object" \
+  "the corrupt-record scan reports the symlinked sidecar as uncontained"
+assert_not_contains "$corrupt_link_output" "$outside_sha" \
+  "the corrupt-record scan never hashes the symlink target"
 rm -f "$state/tools/shell-tool.capabilities.json"
 cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
 cat >"$repo/registry/tools/shell.json" <<'JSON'
@@ -581,6 +601,53 @@ else
 fi
 assert_contains "$fifo_output" "is not a contained regular file" \
   "the FIFO is reported as not a regular file"
+
+# WI#1116: the type check and the open are two steps on a tenant-writable path,
+# so a static FIFO is not the defect — the window between them is. A tenant
+# alternating the path between a real file and a FIFO must never park root in
+# the open; the helper is exercised directly (no `-f` pre-filter to win the
+# race for it) under a bounded timeout.
+race_state="$ROOT/race-state"
+mkdir -p "$race_state/tools"
+printf 'shell component\n' >"$race_state/tools/real.wasm"
+mkfifo "$race_state/tools/pipe.wasm"
+flipper() {
+  while :; do
+    ln -sfn real.wasm "$race_state/tools/shell-tool.wasm" 2>/dev/null || true
+    ln -sfn pipe.wasm "$race_state/tools/shell-tool.wasm" 2>/dev/null || true
+  done
+}
+flipper &
+flipper_pid=$!
+race_hangs=0
+race_ok=0
+race_refused=0
+race_other=0
+for _ in $(seq 1 100); do
+  race_out="$(timeout 5 bash -c '
+    set -uo pipefail
+    say() { printf "%s\n" "$*"; }
+    source "$1/mt-admin-lib/18-extension-artifacts.sh"
+    extension_artifact_open_nonblocking "$2"
+    rc=$?
+    printf "rc=%s fd=%s\n" "$rc" "${EXTENSION_ARTIFACT_OPENED_FD:-}"
+  ' _ "$SCRIPTS_DIR" "$race_state/tools/shell-tool.wasm" 2>&1)"
+  case "$?" in
+    124) race_hangs=$((race_hangs + 1)) ;;
+  esac
+  case "$race_out" in
+    *"rc=0"*) race_ok=$((race_ok + 1)) ;;
+    *"rc=2"*) race_refused=$((race_refused + 1)) ;;
+    *) race_other=$((race_other + 1)) ;;
+  esac
+done
+kill "$flipper_pid" 2>/dev/null || true
+wait "$flipper_pid" 2>/dev/null || true
+assert_eq "$race_hangs" "0" "a path flipped to a FIFO never blocks the open"
+# A missing helper (or any other outcome) is not a pass: the pre-fix blocking
+# open and an absent helper both have to fail this check, not slip through it.
+assert_eq "$race_other" "0" \
+  "every flipped open is a regular-file read or a refusal (ok=$race_ok refused=$race_refused)"
 
 # An absent recorded artifact stays absent: the read-only open must not create
 # the file it was asked to verify.
@@ -693,6 +760,134 @@ else
   bad "current artifacts failed verification" "$cave_output"
 fi
 
+# --- WI#1115: the record's registry identity is not a path -----------------
+# WI#1100 contained the record's `file` field but left its sibling
+# `registry_name` unvalidated, and that field still reached root's jq as the
+# name component of <repo>/registry/<kind>/<name>.json. A traversal name that
+# does not resolve left the baseline unknown, which silently skipped the
+# registry-baseline lag leg and reported a stale installed build OK.
+trav_state="$ROOT/traversal-state"
+mkdir -p "$trav_state/tools"
+printf 'stale component\n' >"$trav_state/tools/stale-tool.wasm"
+printf '{"version":"0.1.0"}\n' >"$trav_state/tools/stale-tool.capabilities.json"
+printf 'foo component\n' >"$trav_state/tools/foo-tool.wasm"
+printf '{"version":"0.1.0"}\n' >"$trav_state/tools/foo-tool.capabilities.json"
+# `stale-tool` resolves to a registry entry (stripped name); `foo-tool` has no
+# manifest under either name, which is the state that let the record's own
+# value survive into the path.
+printf '{"name":"stale","version":"0.1.12"}\n' >"$repo/registry/tools/stale.json"
+# An out-of-tree JSON root must never open for a baseline lookup.
+evil_json="$ROOT/evil.json"
+printf '{"version":"0.0.1"}\n' >"$evil_json"
+chmod 600 "$evil_json"
+
+trav_record="$(extension_artifacts_file "$trav_state")"
+write_trav_record() {  # <stale_name> <foo_name> <foo_kind>
+  jq -n --arg stale_name "$1" --arg foo_name "$2" --arg foo_kind "$3" \
+    '{version:1,release:"2.2.4",source_commit:"unknown",artifacts:{
+      "stale-tool":{kind:"tool",file:"stale-tool.wasm",sha256:"",
+        artifact_version:"0.1.0",registry_version:"unknown",release:"2.2.4",
+        source_commit:"unknown",registry_name:$stale_name,registry_kind:"tools",
+        rebuilt:true},
+      "foo-tool":{kind:"tool",file:"foo-tool.wasm",sha256:"",
+        artifact_version:"0.1.0",registry_version:"unknown",release:"2.2.4",
+        source_commit:"unknown",registry_name:$foo_name,registry_kind:$foo_kind,
+        rebuilt:true}}}' >"$trav_record"
+}
+jq() { printf '%s\n' "$*" >>"$ROOT/jq-argv.log"; command jq "$@"; }
+
+# Control: the record names the real manifest and the installed build is stale.
+write_trav_record stale foo tools
+jq 'del(.artifacts["foo-tool"])' "$trav_record" >"$trav_record.tmp"
+mv "$trav_record.tmp" "$trav_record"
+: >"$ROOT/jq-argv.log"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a stale build behind a correct record verified" "$trav_output"
+else
+  ok "a stale build behind a correct record is reported"
+fi
+assert_contains "$trav_output" \
+  "LAGGING: stale-tool: installed build 0.1.0 lags registry baseline 0.1.12" \
+  "the control row still reports the baseline lag"
+
+# A traversal name on an entry whose stem does resolve must not win over the
+# checkout: the re-resolved baseline still catches the stale build.
+write_trav_record "../../../../etc/hostname" foo tools
+: >"$ROOT/jq-argv.log"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a traversal registry_name silenced the lag check" "$trav_output"
+else
+  ok "a traversal registry_name cannot silence the lag check"
+fi
+assert_contains "$trav_output" \
+  "LAGGING: stale-tool: installed build 0.1.0 lags registry baseline 0.1.12" \
+  "the lag check does not depend on the tenant's registry field"
+assert_not_contains "$(cat "$ROOT/jq-argv.log")" "etc/hostname" \
+  "root never opens the path the record's registry_name points at"
+
+# A traversal name on a stem with no manifest of its own: the baseline must not
+# go unknown, and the entry must not be reported OK.
+write_trav_record stale "../../../../etc/hostname" tools
+: >"$ROOT/jq-argv.log"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a traversal registry_name with no manifest verified" "$trav_output"
+else
+  ok "a traversal registry_name with no manifest is drift"
+fi
+assert_contains "$trav_output" "is not a bare registry entry name" \
+  "the traversal registry_name is reported instead of resolved"
+assert_not_contains "$trav_output" "OK: foo-tool" \
+  "the entry is never reported OK behind an unresolvable name"
+assert_not_contains "$(cat "$ROOT/jq-argv.log")" "etc/hostname" \
+  "root never opens a path outside <repo>/registry/<kind>"
+
+# Pointing the name at an out-of-tree JSON root can read must not reach jq.
+write_trav_record stale "../../../evil" tools
+: >"$ROOT/jq-argv.log"
+trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)" || true
+assert_contains "$trav_output" "is not a bare registry entry name" \
+  "an out-of-tree registry_name is reported instead of read"
+assert_not_contains "$trav_output" "checkout expects 0.0.1" \
+  "the out-of-tree file's version never becomes a baseline"
+assert_not_contains "$(cat "$ROOT/jq-argv.log")" "evil" \
+  "root never reads the out-of-tree JSON the record named"
+
+# A plain name that resolves to nothing is drift too: an installed artifact the
+# checkout cannot resolve has no baseline to compare against.
+write_trav_record stale nonexistent tools
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "an unresolvable registry identity verified" "$trav_output"
+else
+  ok "an unresolvable registry identity is drift, not a skipped check"
+fi
+assert_contains "$trav_output" \
+  "no registry entry under tools resolves installed artifact foo-tool.wasm" \
+  "the unresolvable identity is named"
+
+# The record's registry_kind reaches the artifact directory and the directory
+# component of the lookup, so anything but the two real kinds is drift.
+write_trav_record stale foo "../../etc"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a traversal registry_kind verified" "$trav_output"
+else
+  ok "a registry_kind that is not tools or channels is drift"
+fi
+assert_contains "$trav_output" "is not tools or channels" \
+  "the unsafe registry_kind is reported instead of resolved"
+unset -f jq
+
+# NEGATIVE CONTROL: an unparseable record still fails closed with the corrupt
+# message rather than reading as an empty install.
+printf '{"version":1,"artifacts":{' >"$trav_record"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "an unparseable record verified" "$trav_output"
+else
+  ok "an unparseable record is still unverified"
+fi
+assert_contains "$trav_output" "is corrupt or unreadable" \
+  "the corrupt-record diagnostic is unchanged"
+rm -f "$trav_record" "$evil_json" "$repo/registry/tools/stale.json"
+
 # --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
 # Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
 # that it takes the same host build lock as build-tenant, rebuilds even when no
@@ -753,6 +948,85 @@ assert_eq "$(sha256sum "$record" | awk '{print $1}')" "$record_sha_before" \
   "a failed build leaves the provenance record unchanged"
 
 # >>> NO-SOURCE-CHANGE COVERAGE END <<<
+
+# --- WI#1113: a group-writable state dir must not silently drop provenance ----
+# A tenant account on a umask-002 host (user-private groups) creates
+# <state>/tools 0775, and the owned-parent writer refuses a parent carrying
+# group/other write bits — so every record publish returned 73 with nothing
+# written while the install still reported success, and verify reported
+# UNVERIFIED forever. The normalizer the installers call must clear those bits
+# so the same publish lands.
+umask_state="$ROOT/umask-state"
+mkdir -p "$umask_state/tools" "$umask_state/channels"
+chmod 755 "$umask_state"
+chmod 775 "$umask_state/tools" "$umask_state/channels"
+if [[ "$FIXTURE_TENANT" == nobody ]]; then chown -R "$FIXTURE_TENANT" "$umask_state"; fi
+printf 'shell component\n' >"$umask_state/tools/shell-tool.wasm"
+printf '{"version":"2.2.4"}\n' >"$umask_state/tools/shell-tool.capabilities.json"
+umask_record="$(extension_artifacts_file "$umask_state")"
+
+# The bug, pinned at the gate it came from: the raw owned-parent writer
+# refuses a group-writable parent and commits nothing.
+printf 'staged record\n' >"$ROOT/umask-staged"
+if write_tenant_file_atomic "$FIXTURE_TENANT" "$umask_record" 644 owned-parent \
+    <"$ROOT/umask-staged"; then
+  bad "a group-writable parent accepted a record publish" "expected the owned-parent refusal"
+else
+  ok "the owned-parent writer refuses a group-writable parent"
+fi
+if [[ -e "$umask_record" ]]; then
+  bad "a refused publish left a record behind" "$umask_record"
+else
+  ok "a refused publish leaves no provenance record"
+fi
+
+# The writer itself normalizes its parent first, so the same publish lands.
+if extension_artifacts_write "$umask_state" "$repo" "$FIXTURE_TENANT" tools/shell-tool; then
+  ok "the record publishes on a group-writable state dir"
+else
+  bad "the record does not publish on a group-writable state dir" "$umask_state/tools"
+fi
+assert_eq "$(stat -c %a "$umask_state/tools")" "755" \
+  "the publish normalizes the group write bit on the tools directory"
+
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/channels"; then
+  ok "the normalizer accepts a tenant-owned group-writable directory"
+else
+  bad "the normalizer refused a tenant-owned group-writable directory" "$umask_state/channels"
+fi
+assert_eq "$(stat -c %a "$umask_state/channels")" "755" \
+  "the normalizer clears the group write bit on the channel directory too"
+if umask_verify="$(extension_artifacts_verify "$umask_state" "$repo" 2>&1)"; then
+  ok "the normalized state verifies"
+else
+  bad "the normalized state does not verify" "$umask_verify"
+fi
+assert_contains "$umask_verify" "OK: shell-tool" \
+  "verification proves the installed artifact against the record"
+
+# The normalizer may only ever tighten: a directory that already satisfies the
+# policy keeps its mode, and a symlinked or non-directory path is refused
+# rather than chmod'd through.
+chmod 700 "$umask_state/tools"
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/tools"; then
+  ok "the normalizer accepts a directory that already satisfies the policy"
+else
+  bad "the normalizer refused a 0700 tenant-owned directory" "$umask_state/tools"
+fi
+assert_eq "$(stat -c %a "$umask_state/tools")" "700" \
+  "the normalizer never loosens an already-accepted mode"
+ln -s "$umask_state/tools" "$ROOT/umask-state-link"
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$ROOT/umask-state-link"; then
+  bad "the normalizer followed a symlinked directory" "$ROOT/umask-state-link"
+else
+  ok "the normalizer refuses a symlinked directory"
+fi
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/tools/shell-tool.wasm"; then
+  bad "the normalizer accepted a regular file" "$umask_state/tools/shell-tool.wasm"
+else
+  ok "the normalizer refuses a non-directory"
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$fail"
   exit 1
