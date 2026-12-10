@@ -673,13 +673,15 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     # a file outside the checkout, and — when that file does not parse as a
     # manifest — leave the baseline unknown, which silently skips the lag leg
     # below and reports a stale build OK (WI#1115). A recorded name that is not
-    # a bare registry token is drift.
+    # a bare registry token is drift, and the baseline comparison below still
+    # runs: it must not depend on the tenant's field.
+    local resolve_kind resolve_name registry_name_unsafe=0
     if [[ "$expected_registry_name" != "unknown" ]] \
       && ! extension_artifact_registry_name_is_safe "$expected_registry_name"; then
       say "DRIFT: $key: recorded registry_name '$(printf '%q' "$expected_registry_name")' is not a bare registry entry name"
       say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
       drift=$((drift + 1))
-      continue
+      registry_name_unsafe=1
     fi
     # The recorded registry name can also be merely stale: records written
     # before the exact-first resolution name a `cavepony-tool` artifact
@@ -687,7 +689,6 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     # baseline legs (WI#1106). The baseline identity is therefore re-resolved
     # from the installed file stem against the trusted checkout, and the record
     # never contributes to it.
-    local resolve_kind resolve_name
     resolve_kind="$expected_registry_kind"
     [[ "$resolve_kind" == channels ]] || resolve_kind=tools
     resolve_name="$(extension_artifact_registry_name "$repo" "$resolve_kind" \
@@ -703,10 +704,7 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     # field was copied from this same caps file at write time, and a record
     # would then suppress the only check that still catches a stale build.
     baseline="unknown"
-    if [[ "$expected_registry_name" != "unknown" ]]; then
-      baseline="$(extension_registry_version "$repo" "$expected_registry_kind" \
-        "$expected_registry_name")"
-    else
+    if [[ "$expected_registry_name" == "unknown" ]]; then
       # The lag leg depends on this identity, so an installed artifact the
       # checkout cannot resolve is not current: reporting it as unresolvable
       # keeps a stale build from hiding behind a record that names nothing.
@@ -715,6 +713,8 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       drift=$((drift + 1))
       continue
     fi
+    baseline="$(extension_registry_version "$repo" "$expected_registry_kind" \
+      "$expected_registry_name")"
     if [[ "$actual_version" == "unknown" ]]; then
       # No declared version while the checkout ships a baseline: the artifact's
       # identity cannot be compared with anything trusted, so it is not current
@@ -754,6 +754,11 @@ extension_artifacts_verify() {  # <state_dir> <repo>
         drift=$((drift + 1))
         continue
       fi
+    fi
+    if [[ "$registry_name_unsafe" -eq 1 ]]; then
+      # Already reported as drift above; an unsafe recorded registry identity
+      # must never end the row with an OK.
+      continue
     fi
     say "OK: $key ($actual_version)"
   done < <(jq -r '

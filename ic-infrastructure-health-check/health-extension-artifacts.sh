@@ -415,12 +415,13 @@ probe_one() {  # <tenant> <state_dir> <repo>
       # that names `../../../../etc/hostname` would otherwise make root's jq
       # read a file outside the checkout, and — when that file does not parse
       # as a manifest — leave the baseline empty, which silently skips the lag
-      # leg below and reports a stale build healthy (WI#1115).
+      # leg below and reports a stale build healthy (WI#1115). A recorded name
+      # that is not a bare registry token is drift, and the baseline comparison
+      # below still runs: it must not depend on the tenant's field.
       if [[ "$expected_name" != "unknown" ]] \
         && ! artifact_registry_name_is_safe "$expected_name"; then
         inst_issues+=("$key: recorded registry_name '$(printf '%q' "$expected_name")' is not a bare registry entry name (action: $ACTION <tenant>)")
         drift=$((drift + 1))
-        continue
       fi
       # WI#1106: the record's registry name can also be merely stale (a
       # `cavepony-tool` artifact recorded as `cavepony`), which makes the

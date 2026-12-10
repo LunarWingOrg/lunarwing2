@@ -693,6 +693,134 @@ else
   bad "current artifacts failed verification" "$cave_output"
 fi
 
+# --- WI#1115: the record's registry identity is not a path -----------------
+# WI#1100 contained the record's `file` field but left its sibling
+# `registry_name` unvalidated, and that field still reached root's jq as the
+# name component of <repo>/registry/<kind>/<name>.json. A traversal name that
+# does not resolve left the baseline unknown, which silently skipped the
+# registry-baseline lag leg and reported a stale installed build OK.
+trav_state="$ROOT/traversal-state"
+mkdir -p "$trav_state/tools"
+printf 'stale component\n' >"$trav_state/tools/stale-tool.wasm"
+printf '{"version":"0.1.0"}\n' >"$trav_state/tools/stale-tool.capabilities.json"
+printf 'foo component\n' >"$trav_state/tools/foo-tool.wasm"
+printf '{"version":"0.1.0"}\n' >"$trav_state/tools/foo-tool.capabilities.json"
+# `stale-tool` resolves to a registry entry (stripped name); `foo-tool` has no
+# manifest under either name, which is the state that let the record's own
+# value survive into the path.
+printf '{"name":"stale","version":"0.1.12"}\n' >"$repo/registry/tools/stale.json"
+# An out-of-tree JSON root must never open for a baseline lookup.
+evil_json="$ROOT/evil.json"
+printf '{"version":"0.0.1"}\n' >"$evil_json"
+chmod 600 "$evil_json"
+
+trav_record="$(extension_artifacts_file "$trav_state")"
+write_trav_record() {  # <stale_name> <foo_name> <foo_kind>
+  jq -n --arg stale_name "$1" --arg foo_name "$2" --arg foo_kind "$3" \
+    '{version:1,release:"2.2.4",source_commit:"unknown",artifacts:{
+      "stale-tool":{kind:"tool",file:"stale-tool.wasm",sha256:"",
+        artifact_version:"0.1.0",registry_version:"unknown",release:"2.2.4",
+        source_commit:"unknown",registry_name:$stale_name,registry_kind:"tools",
+        rebuilt:true},
+      "foo-tool":{kind:"tool",file:"foo-tool.wasm",sha256:"",
+        artifact_version:"0.1.0",registry_version:"unknown",release:"2.2.4",
+        source_commit:"unknown",registry_name:$foo_name,registry_kind:$foo_kind,
+        rebuilt:true}}}' >"$trav_record"
+}
+jq() { printf '%s\n' "$*" >>"$ROOT/jq-argv.log"; command jq "$@"; }
+
+# Control: the record names the real manifest and the installed build is stale.
+write_trav_record stale foo tools
+jq 'del(.artifacts["foo-tool"])' "$trav_record" >"$trav_record.tmp"
+mv "$trav_record.tmp" "$trav_record"
+: >"$ROOT/jq-argv.log"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a stale build behind a correct record verified" "$trav_output"
+else
+  ok "a stale build behind a correct record is reported"
+fi
+assert_contains "$trav_output" \
+  "LAGGING: stale-tool: installed build 0.1.0 lags registry baseline 0.1.12" \
+  "the control row still reports the baseline lag"
+
+# A traversal name on an entry whose stem does resolve must not win over the
+# checkout: the re-resolved baseline still catches the stale build.
+write_trav_record "../../../../etc/hostname" foo tools
+: >"$ROOT/jq-argv.log"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a traversal registry_name silenced the lag check" "$trav_output"
+else
+  ok "a traversal registry_name cannot silence the lag check"
+fi
+assert_contains "$trav_output" \
+  "LAGGING: stale-tool: installed build 0.1.0 lags registry baseline 0.1.12" \
+  "the lag check does not depend on the tenant's registry field"
+assert_not_contains "$(cat "$ROOT/jq-argv.log")" "etc/hostname" \
+  "root never opens the path the record's registry_name points at"
+
+# A traversal name on a stem with no manifest of its own: the baseline must not
+# go unknown, and the entry must not be reported OK.
+write_trav_record stale "../../../../etc/hostname" tools
+: >"$ROOT/jq-argv.log"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a traversal registry_name with no manifest verified" "$trav_output"
+else
+  ok "a traversal registry_name with no manifest is drift"
+fi
+assert_contains "$trav_output" "is not a bare registry entry name" \
+  "the traversal registry_name is reported instead of resolved"
+assert_not_contains "$trav_output" "OK: foo-tool" \
+  "the entry is never reported OK behind an unresolvable name"
+assert_not_contains "$(cat "$ROOT/jq-argv.log")" "etc/hostname" \
+  "root never opens a path outside <repo>/registry/<kind>"
+
+# Pointing the name at an out-of-tree JSON root can read must not reach jq.
+write_trav_record stale "../../../evil" tools
+: >"$ROOT/jq-argv.log"
+trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)" || true
+assert_contains "$trav_output" "is not a bare registry entry name" \
+  "an out-of-tree registry_name is reported instead of read"
+assert_not_contains "$trav_output" "checkout expects 0.0.1" \
+  "the out-of-tree file's version never becomes a baseline"
+assert_not_contains "$(cat "$ROOT/jq-argv.log")" "evil" \
+  "root never reads the out-of-tree JSON the record named"
+
+# A plain name that resolves to nothing is drift too: an installed artifact the
+# checkout cannot resolve has no baseline to compare against.
+write_trav_record stale nonexistent tools
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "an unresolvable registry identity verified" "$trav_output"
+else
+  ok "an unresolvable registry identity is drift, not a skipped check"
+fi
+assert_contains "$trav_output" \
+  "no registry entry under tools resolves installed artifact foo-tool.wasm" \
+  "the unresolvable identity is named"
+
+# The record's registry_kind reaches the artifact directory and the directory
+# component of the lookup, so anything but the two real kinds is drift.
+write_trav_record stale foo "../../etc"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "a traversal registry_kind verified" "$trav_output"
+else
+  ok "a registry_kind that is not tools or channels is drift"
+fi
+assert_contains "$trav_output" "is not tools or channels" \
+  "the unsafe registry_kind is reported instead of resolved"
+unset -f jq
+
+# NEGATIVE CONTROL: an unparseable record still fails closed with the corrupt
+# message rather than reading as an empty install.
+printf '{"version":1,"artifacts":{' >"$trav_record"
+if trav_output="$(extension_artifacts_verify "$trav_state" "$repo" 2>&1)"; then
+  bad "an unparseable record verified" "$trav_output"
+else
+  ok "an unparseable record is still unverified"
+fi
+assert_contains "$trav_output" "is corrupt or unreadable" \
+  "the corrupt-record diagnostic is unchanged"
+rm -f "$trav_record" "$evil_json" "$repo/registry/tools/stale.json"
+
 # --- The refresh verb rebuilds, reinstalls and records inside the build lock ---
 # Exercise refresh_extensions_tenant with the heavy steps stubbed: the point is
 # that it takes the same host build lock as build-tenant, rebuilds even when no
