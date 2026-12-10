@@ -32,6 +32,20 @@ const TOOL_NAME: &str = "tensorzero_echo";
 const TOOL_CALL_ID: &str = "calltz001";
 const TOOL_RESULT_MARKER: &str = "tensorzero-rust-echo";
 
+/// Bound for a wait that a healthy turn satisfies in well under a second.
+///
+/// Every case here drives a scripted in-process SSE fixture: the stream is
+/// already in memory, so the only variable is how fast the runner's tokio
+/// runtime and the engine's first-turn bootstrap get scheduled. On a loaded
+/// shared runner that startup alone can take many seconds — job 244215
+/// (pipeline 9581, WI#1109) ran this binary in 84.52s and the last case got no
+/// terminal response inside a 15s window, while the same binary finishes in
+/// ~6.5s on an idle machine. The bound matches `EVENT_WAIT_BOUND` in
+/// `engine_v2_channel_delivery.rs`, which documents the same starvation; it
+/// only trips when delivery is genuinely broken, and the CI job timeout stays
+/// the outer guard.
+const RESPONSE_WAIT_BOUND: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 enum SseFrame {
     Data(String),
@@ -340,6 +354,22 @@ fn captured_stream_chunks(rig: &TestRig) -> Vec<String> {
         .collect()
 }
 
+/// Extra assertion context for a turn that produced no terminal response.
+///
+/// WI#1109's red job proved only that nothing arrived inside the window; the
+/// trace carried no clue about *why*. This reports how far the turn actually
+/// got — status events captured, stream chunks delivered, and whether the
+/// fixture was ever called — so a starved runner is distinguishable from a
+/// turn that never reached the provider at all.
+fn no_response_diagnostics(rig: &TestRig, fixture: &TensorZeroFixture) -> String {
+    format!(
+        " (diagnostics: fixture requests={}, stream chunks={}, status events={:?})",
+        fixture.request_count(),
+        captured_stream_chunks(rig).len(),
+        rig.captured_status_events()
+    )
+}
+
 async fn assistant_message_count(rig: &TestRig, thread_id: Uuid) -> usize {
     assistant_messages(rig, thread_id).await.len()
 }
@@ -374,11 +404,12 @@ async fn text_deltas_usage_and_done_cross_the_real_adapter_chain() {
     rig.send_incoming(gateway_message(thread_id, "stream three chunks"))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
     assert_eq!(
         responses.len(),
         1,
-        "one terminal response should be delivered"
+        "one terminal response should be delivered{}",
+        no_response_diagnostics(&rig, &fixture)
     );
     assert_eq!(responses[0].content, "tensorzero-text-ok");
     let chunks = captured_stream_chunks(&rig);
@@ -450,7 +481,7 @@ async fn fragmented_tool_fields_reconstruct_one_action_and_structured_result() {
     rig.send_incoming(gateway_message(thread_id, "run the fragmented echo"))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, "tensorzero-tool-ok");
     assert_eq!(executions.load(Ordering::SeqCst), 1);
@@ -550,7 +581,7 @@ async fn assert_repl_recovery_over_sse(arguments: &str) {
         "run the echo tool, recovering any malformed draft",
     ))
     .await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, "repl-repaired");
     assert_eq!(executions.load(Ordering::SeqCst), 1);
@@ -580,7 +611,7 @@ async fn assert_strict_stream_failure(script: Vec<SseFrame>) {
     rig.send_incoming(gateway_message(thread_id, "fail after one partial chunk"))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
     assert_eq!(
         responses.len(),
         1,
@@ -673,7 +704,7 @@ async fn assert_midstream_recovery(script: Vec<SseFrame>) {
     rig.send_incoming(gateway_message(thread_id, "fail mid-stream then recover"))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, "decode-recovered");
     // Deltas remain provisional live work; recovery does not emit a stream reset.
@@ -741,7 +772,7 @@ async fn aborted_tool_draft_is_not_executed_during_recovery() {
     rig.send_incoming(gateway_message(thread_id, "recover the interrupted echo"))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, "tool-recovered");
     assert_eq!(executions.load(Ordering::SeqCst), 1);
