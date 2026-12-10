@@ -21,6 +21,13 @@ PG_CONTAINER="${LUNARWING_TEST_PG_CONTAINER:-lunarwing-test-postgres}"
 PG_PORT="${LUNARWING_TEST_PG_PORT:-5432}"
 DATABASE_URL="${LUNARWING_TEST_DATABASE_URL:-postgres://lunarwing:lunarwing@127.0.0.1:${PG_PORT}/lunarwing}"
 LIBSQL_PATH="${LUNARWING_TEST_LIBSQL_PATH:-$STATE_DIR/lunarwing.db}"
+# WI#1122: pinned to the reviewed tenant/CI digest (PostgreSQL 16.16, pgvector
+# 0.8.7, Debian bookworm). The floating `pg16` tag was repointed on 2026-12-08
+# to pgvector 1.0.0 on Debian trixie, so a harness database built from it no
+# longer matches what tenants and CI run. Override with LUNARWING_TEST_PG_IMAGE
+# only to reproduce an issue that needs a different image; see
+# docs/ops/POSTGRESQL-VERSION-INVENTORY.md.
+PG_IMAGE="${LUNARWING_TEST_PG_IMAGE:-docker.io/pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f}"
 
 # TensorZero proxy
 PROXY_PORT="${LUNARWING_TEST_PROXY_PORT:-3002}"
@@ -63,7 +70,7 @@ Commands:
   verify                   run health checks against running stack
   gateway-status           call authenticated GET /api/gateway/status
 
-  start-postgres           start PostgreSQL container (pgvector/pg16)
+  start-postgres           start PostgreSQL container (pinned pgvector/pg16)
   stop-postgres            stop PostgreSQL container (preserves data)
   reset-postgres           remove PostgreSQL container entirely
   start-proxy              start TensorZero lunarwing-proxy
@@ -734,14 +741,14 @@ start_postgres() {
       docker start "$PG_CONTAINER" >/dev/null
       ;;
     *)
-      say "creating PostgreSQL container $PG_CONTAINER on port $PG_PORT"
+      say "creating PostgreSQL container $PG_CONTAINER on port $PG_PORT from $PG_IMAGE"
       docker run -d \
         --name "$PG_CONTAINER" \
         -e POSTGRES_DB=lunarwing \
         -e POSTGRES_USER=lunarwing \
         -e POSTGRES_PASSWORD=lunarwing \
         -p "127.0.0.1:${PG_PORT}:5432" \
-        pgvector/pgvector:pg16 >/dev/null
+        "$PG_IMAGE" >/dev/null
       ;;
   esac
 
