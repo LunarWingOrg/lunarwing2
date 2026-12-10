@@ -136,6 +136,16 @@ extension_version_is_older() {  # <installed> <baseline>
   [[ "$(printf '%s\n%s\n' "$installed" "$baseline" | sort -V | head -n 1)" == "$installed" ]]
 }
 
+# Whether a version value names no version at all. `extension_artifact_caps_version`
+# prints the empty string for a sidecar that declares none (`{}`, `{"version":null}`),
+# while the absent/optional-sidecar paths and `extension_registry_version` use the
+# `unknown` sentinel; both mean "no version to compare" and must take the same
+# branch (WI#1114). Keying a guard on the sentinel alone left the empty string
+# reading as a healthy artifact.
+extension_version_is_absent() {  # <version>
+  [[ -z "$1" || "$1" == "unknown" ]]
+}
+
 # For a state dir with no provenance record (a pre-WI#1085 install), compare
 # each installed capabilities version with the registry baseline shipped by the
 # checkout. Prints one LAGGING line per artifact behind the baseline and
@@ -666,17 +676,20 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       baseline="$(extension_registry_version "$repo" "$expected_registry_kind" \
         "$expected_registry_name")"
     fi
-    if [[ "$actual_version" == "unknown" ]]; then
+    if extension_version_is_absent "$actual_version"; then
       # No declared version while the checkout ships a baseline: the artifact's
       # identity cannot be compared with anything trusted, so it is not current
-      # (WI#1100). A stripped capabilities file must not read as healthy.
-      if [[ "$baseline" != "unknown" ]]; then
+      # (WI#1100). A stripped capabilities file must not read as healthy. The
+      # predicate covers both shapes a missing version takes: the empty string
+      # `extension_artifact_caps_version` prints and the `unknown` sentinel
+      # (WI#1114). Keying on the sentinel alone let `{}` verify OK.
+      if ! extension_version_is_absent "$baseline"; then
         say "DRIFT: $key: capabilities declare no version; cannot compare with registry baseline $baseline"
         say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
         drift=$((drift + 1))
         continue
       fi
-    elif [[ "$baseline" != "unknown" ]] \
+    elif ! extension_version_is_absent "$baseline" \
       && extension_version_is_older "$actual_version" "$baseline"; then
       say "LAGGING: $key: installed build $actual_version lags registry baseline $baseline"
       say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
