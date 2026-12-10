@@ -98,7 +98,7 @@ fn missing_requirements() -> Vec<String> {
             return missing;
         }
     };
-    for tool in ["initdb", "postgres", "pg_ctl"] {
+    for tool in ["initdb", "postgres", "pg_ctl", "pg_isready"] {
         let path = bin.join(tool);
         if !path.is_file() {
             missing.push(format!("{} missing", path.display()));
@@ -225,7 +225,7 @@ impl Cluster {
             .stderr(Stdio::null())
             .spawn()
             .expect("postgres spawns");
-        wait_ready(&mut child, port);
+        wait_ready(&mut child, port, &bin);
 
         ChildGuard::adopt(&mut child);
         Self {
@@ -277,19 +277,84 @@ impl ChildGuard {
     fn adopt(_child: &mut Child) {}
 }
 
-fn wait_ready(child: &mut Child, port: u16) {
+/// Outcome of one readiness probe against the throwaway cluster.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    /// The server answered a real startup packet and is accepting connections.
+    Ready,
+    /// Nothing answered the connection attempt yet.
+    NoResponse,
+    /// The server answered but is rejecting connections, e.g. while it is
+    /// still starting up. Carries the probe's own diagnostics.
+    Starting(String),
+}
+
+/// Classify a `pg_isready` exit status.
+///
+/// `pg_isready(1)` documents `0` as "accepting connections", `1` as
+/// "rejecting connections (for example during startup)", `2` as "no response
+/// to the connection attempt", and `3` as "no attempt was made". Anything
+/// else (a signal, say) is not a probe result at all, so it is an error
+/// rather than something to keep waiting on.
+fn classify_probe(code: Option<i32>, detail: &str) -> Result<Probe, String> {
+    match code {
+        Some(0) => Ok(Probe::Ready),
+        Some(1) => Ok(Probe::Starting(detail.to_string())),
+        Some(2) => Ok(Probe::NoResponse),
+        other => Err(format!(
+            "pg_isready made no usable attempt (exit {other:?}): {detail}"
+        )),
+    }
+}
+
+/// One `pg_isready` probe over loopback TCP.
+///
+/// A bare TCP accept is *not* readiness: PostgreSQL binds its listening
+/// socket before it can serve queries and answers `FATAL: the database system
+/// is starting up` in that window, which is exactly the race that made
+/// `classical_server_falls_back_under_hybrid_first` red on pipeline 9581
+/// (WI#1109). The probe therefore asks the server itself, so readiness means
+/// "answered a real startup packet" rather than "accepted a socket".
+///
+/// `pg_isready` needs no authentication: it sends a startup packet and only
+/// checks that the server replies, so the cluster's `-A trust` is irrelevant.
+fn probe_ready(bin: &Path, port: u16) -> Result<Probe, String> {
+    let output = Command::new(bin.join("pg_isready"))
+        .args([
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .output()
+        .map_err(|error| format!("pg_isready from {} is unusable: {error}", bin.display()))?;
+    // `pg_isready` reports its verdict on stdout ("... - accepting
+    // connections"); stderr stays empty except for usage errors.
+    let detail = String::from_utf8_lossy(&output.stdout).trim();
+    classify_probe(output.status.code(), &detail)
+        .map_err(|reason| format!("{}: {reason}", bin.join("pg_isready").display()))
+}
+
+fn wait_ready(child: &mut Child, port: u16, bin: &Path) {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = String::from("no probe completed");
     while Instant::now() < deadline {
-        if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            drop(stream);
-            return;
+        match probe_ready(bin, port) {
+            Ok(Probe::Ready) => return,
+            Ok(Probe::NoResponse) => {}
+            Ok(Probe::Starting(detail)) => last = detail,
+            Err(reason) => panic!("{reason}"),
         }
         if let Ok(Some(status)) = child.try_wait() {
             panic!("postgres exited early: {status}");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("postgres did not listen on 127.0.0.1:{port} within 30s");
+    panic!("postgres did not accept connections on 127.0.0.1:{port} within 30s ({last})");
 }
 
 /// Run one `SELECT 1` over a fresh pool built with `policy` at
@@ -402,7 +467,27 @@ async fn hybrid_required_succeeds_against_hybrid_server() {
 
 #[cfg(test)]
 mod tools {
-    use super::{MIN_OPENSSL, MIN_POSTGRES_MAJOR, version_floor};
+    use super::{MIN_OPENSSL, MIN_POSTGRES_MAJOR, Probe, classify_probe, version_floor};
+
+    #[test]
+    fn probe_classification_follows_the_documented_exit_statuses() {
+        assert_eq!(classify_probe(Some(0), "accepting"), Ok(Probe::Ready));
+        assert_eq!(
+            classify_probe(Some(1), "rejecting"),
+            Ok(Probe::Starting("rejecting".to_string()))
+        );
+        assert_eq!(
+            classify_probe(Some(2), "no response"),
+            Ok(Probe::NoResponse)
+        );
+        // `3` means the probe never tried, and a signal death is not a probe
+        // result: neither may be mistaken for "not ready yet".
+        for unusable in [Some(3), None] {
+            let error = classify_probe(unusable, "bad flag")
+                .expect_err("a probe that made no attempt is an error");
+            assert!(error.contains("no usable attempt"), "{error}");
+        }
+    }
 
     #[test]
     fn version_floor_reads_postgres_and_openssl_banners() {
