@@ -12,21 +12,25 @@ relying on the live rows.
 
 ## Short answer
 
-There is no single version. The surfaces differ, and only one is enforced:
+There is no single version. The surfaces differ. The daemon floor is checked
+by the daemon; the reviewed tenant/CI image pin is enforced by `ci-config`.
 
 | Surface | Reference | Version | Enforced by |
 |---|---|---|---|
-| Daemon / setup prerequisite | any server, plus `vector` available | PostgreSQL **15 or later** | `ic/src/db/mod.rs:252`, `ic/src/setup/wizard.rs:944` |
-| Multi-tenant production default | `docker.io/pgvector/pgvector:pg16@sha256:484e8380…` | **16.16**, pgvector **0.8.7** | `ic/scripts/lunarwing-mt-admin.sh:163-164`; floor gate `ic/scripts/mt-admin-lib/11-postgres.sh:424-437` |
+| Daemon / setup prerequisite | any server, plus `vector` available | PostgreSQL **15 or later** | `ic/src/db/mod.rs:255`, `ic/src/setup/wizard.rs:944` |
+| Multi-tenant production default | `docker.io/pgvector/pgvector:pg16@sha256:484e8380…` | **16.16**, pgvector **0.8.7** | `ic/scripts/lunarwing-mt-admin.sh:179`; floor gate `ic/scripts/mt-admin-lib/11-postgres.sh:430-444` |
 | CI PostgreSQL integration lane | same pinned digest as production | **16.16** | `.gitlab/ci/rust.yml` `rust-test-postgres-integration` service; `.gitlab/scripts/validate_config.py` `REVIEWED_PG_IMAGE` and its service cross-check |
 | CI PostgreSQL TLS KEX proof (`ic/tests/db_tls_kex_policy.rs`) | pgdg `trixie-pgdg` `postgresql-18`, installed per job by `.gitlab/scripts/install-pg-tls-kex-test-server.sh` | **18.x** (job-local, loopback only; not a service) | the same script; the harness fails (not skips) below 18 |
-| Dev compose (`ic/docker-compose.yml:4`) | `pgvector/pgvector:pg16` | floating tag — whatever the registry currently serves | nothing |
-| XMPP test env (`ic/scripts/lunarwing-xmpp-test-env.sh:744`) | `pgvector/pgvector:pg16` | floating tag | nothing |
+| Dev compose (`ic/docker-compose.yml`) | same pinned digest as production, override `LUNARWING_DEV_PG_IMAGE` | **16.16**, pgvector **0.8.7** | `ci-config`: `validate_dev_pg_image_pins` (WI#1122) |
+| XMPP test env (`ic/scripts/lunarwing-xmpp-test-env.sh`) | same pinned digest as production, override `LUNARWING_TEST_PG_IMAGE` | **16.16**, pgvector **0.8.7** | `ci-config`: `validate_dev_pg_image_pins` (WI#1122) |
 | Multica local test server (`ic/scripts/multica-local-test-server.sh:53`) | `pgvector/pgvector:pg17` | 17.x | nothing; separate multica schema, not LunarWing |
 
 So: **the daemon only requires 15**, while the reviewed tenant image is
 **PostgreSQL 16.16 with pgvector 0.8.7**, and the multi-tenant refresh path
 refuses anything that is not major 16 with `server_version_num >= 160016`.
+The two dev surfaces now default to that same reviewed digest — the floating
+`pg16` tag they used crossed to pgvector 1.0.0 on Debian trixie on
+2026-12-08; see [the WI#1122 section](#floating-pg16-tag-move-2026-12-08-wi1122).
 
 ## Why those two floors exist
 
@@ -81,12 +85,20 @@ transition.
    explicit: the quadlet fixture asserts that a legacy floating reference is
    retained, not silently switched to the pin
    (`ic/scripts/tests/test-mt-admin-pg-quadlet-image.sh:44`). A fresh
-   `pgvector/pgvector:pg16` pull *today* may resolve to a patched 16.x, but
-   that is not the reviewed 16.16 digest and must not be treated as patched.
-2. **Dev-only surfaces are unpinned by design.** `ic/docker-compose.yml` and
-   the XMPP test env use the floating `pg16` tag; `hermes` is what that drift
-   looks like after an image is left alone. That is acceptable for throwaway
-   databases, but a dev database is not evidence of the production version.
+   `pgvector/pgvector:pg16` pull *today* does **not** resolve to a patched
+   16.x: the floating tag crossed to pgvector 1.0.0 on Debian trixie on
+   2026-12-08, so it is now ahead of the reviewed digest by an extension
+   major and a Debian release. See
+   [the 2026-12-08 floating-tag move](#floating-pg16-tag-move-2026-12-08-wi1122).
+2. **Dev-only surfaces were unpinned by design, and are now pinned.** At the
+   time of this survey `ic/docker-compose.yml` and the XMPP test env used the
+   floating `pg16` tag, and `hermes` is what that drift looks like after an
+   image is left alone. WI#1122 pinned both to the reviewed digest (with
+   `LUNARWING_DEV_PG_IMAGE` / `LUNARWING_TEST_PG_IMAGE` overrides) and added a
+   `ci-config` cross-check, because the 2026-12-08 tag move showed the
+   "throwaway database" argument does not survive a registry repoint: a dev
+   database built from the tag was no longer evidence about production's
+   extension behaviour in *either* direction.
 3. **The multica test server is not a LunarWing database.** It runs
    `pgvector/pgvector:pg17` for the Lunartica/multica bridge schema; do not
    read that as a LunarWing 17 migration or copy it into tenant setup.
@@ -94,6 +106,71 @@ transition.
    under an older image keeps its extension version (0.8.6 on `hermes`); only
    fresh databases get the image's packaged 0.8.7. `refresh-pg-image`
    deliberately does **not** run `ALTER EXTENSION vector UPDATE`.
+
+## Floating `pg16` tag move, 2026-12-08 (WI#1122)
+
+The floating `pgvector/pgvector:pg16` tag was repointed on **2026-12-08** to a
+new OCI index. This is recorded because it is the first time the floating tag
+moved by an **extension major and a Debian release**, not by a patch, and
+nothing in-repo acknowledged it until this section.
+
+### What the registry serves
+
+Verified read-only against `registry-1.docker.io` on 2026-12-10 (anonymous pull
+token, manifest `Accept` set to the OCI index type). Digests are the
+`Docker-Content-Digest` response header for each tag:
+
+| Tag | Index digest | Resolves to |
+|---|---|---|
+| `pgvector/pgvector:pg16` (floating) | `sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30` | identical to `1.0.0-pg16-trixie` |
+| `pgvector/pgvector:1.0.0-pg16-trixie` | `sha256:e6d8e5e37ceb…` | pgvector **1.0.0**, PostgreSQL 16.16-1.pgdg**13**+1 (Debian trixie) |
+| `pgvector/pgvector:1.0.0-pg16-bookworm` | `sha256:074426f828739ebf16d1f67451d784117337662be1b699f255346cfbfbb7f281` | pgvector **1.0.0**, Debian bookworm |
+| `pgvector/pgvector:0.8.7-pg16-bookworm` | `sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f` | **the reviewed pin** (16.16, 0.8.7, bookworm) |
+
+The floating tag's amd64 config blob (`created` `2026-12-08T10:08:00Z`) sets
+`PG_VERSION=16.16-1.pgdg13+1`, which is the trixie build. The reviewed digest
+is byte-identical to the `0.8.7-pg16-bookworm` tag, so the pin did **not**
+move: every tenant and every CI run stayed on 16.16 / 0.8.7 / bookworm.
+
+### What changed in-repo
+
+`ic/docker-compose.yml` and `ic/scripts/lunarwing-xmpp-test-env.sh` both built
+their throwaway database from the floating tag, so a dev database created
+between 2026-12-08 and this change was pgvector 1.0.0 on Debian 13 while every
+tenant was 0.8.7 on Debian 12. A bug reproduced on compose could therefore fail
+to reproduce on a tenant, and vice versa.
+
+Both surfaces are now pinned to the reviewed digest:
+
+- `ic/docker-compose.yml` — `image:
+  ${LUNARWING_DEV_PG_IMAGE:-docker.io/pgvector/pgvector:pg16@sha256:484e8380…}`
+- `ic/scripts/lunarwing-xmpp-test-env.sh` — `PG_IMAGE="${LUNARWING_TEST_PG_IMAGE:-docker.io/pgvector/pgvector:pg16@sha256:484e8380…}"`,
+  passed to `docker run`.
+
+The overrides exist for a deliberate, temporary reproduction against a
+different image (for example the floating tag, to test pgvector 1.0.0
+behaviour before a tenant bump). An override is **not** a reviewed version:
+reproduce on the pin by default, and record any override in the bug or work
+item that needed it.
+
+`ci-config` now enforces both defaults through `validate_dev_pg_image_pins`
+(`.gitlab/scripts/validate_config.py`, called from
+`validate_ci_tool_image_pins`; tests in
+`.gitlab/tests/test_goal1_ci.py::DevPgImagePinTests`). It rejects a tag-only
+default outright, so the floating tag cannot be reintroduced as a default
+without failing the pipeline.
+
+### If a pgvector 1.0.0 bump is wanted
+
+The reviewed pin is still 0.8.7. Bumping the extension major is a separate
+change that must go through [Bumping the reviewed
+version](#bumping-the-reviewed-version) — the same three references plus a
+per-tenant `refresh-pg-image` — and the base-explicit
+`1.0.0-pg16-bookworm` tag
+(`sha256:074426f828739ebf16d1f67451d784117337662be1b699f255346cfbfbb7f281`)
+is the base-stable candidate if a 1.0.0 bump is taken without also moving
+tenants to trixie. Do not read this section as a decision to bump: none was
+taken.
 
 ## Re-verification 2026-11-19 (WI#777)
 
@@ -240,13 +317,31 @@ sudo grep '^Image=' /home/<tenant>/.config/containers/systemd/lunarwing-pg-<tena
 `pg-image-status` prints `server_version=unavailable` when the container is
 down; that means *uninspected*, not patched.
 
+To re-check what a `pgvector/pgvector` tag resolves to right now, without
+pulling it (the same read-only registry query used for the
+[2026-12-08 section](#floating-pg16-tag-move-2026-12-08-wi1122)):
+
+```bash
+token=$(curl -sS 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:pgvector/pgvector:pull' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+curl -sS -D- -o /dev/null -H "Authorization: Bearer $token" \
+  -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+  https://registry-1.docker.io/v2/pgvector/pgvector/manifests/pg16 | grep -i docker-content-digest
+```
+
 ## Bumping the reviewed version
 
-Keep the three references identical and land them in one change:
+Keep the references identical and land them in one change:
 
-1. `PG_IMAGE` default in `ic/scripts/lunarwing-mt-admin.sh:164`.
+1. `PG_IMAGE` default in `ic/scripts/lunarwing-mt-admin.sh:179`.
 2. The `rust-test-postgres-integration` service in `.gitlab/ci/rust.yml` (the job-local TLS KEX server in the row above is a separate PostgreSQL 18 installation, not this service).
-3. `REVIEWED_PG_IMAGE` in `.gitlab/scripts/validate_config.py:28-31`.
+3. `REVIEWED_PG_IMAGE` in `.gitlab/scripts/validate_config.py:29-32`.
+
+Since WI#1122 the two dev surfaces are part of the same pin: a bump must also
+move `ic/docker-compose.yml` and `PG_IMAGE` in
+`ic/scripts/lunarwing-xmpp-test-env.sh`, or `ci-config` fails on
+`validate_dev_pg_image_pins`. Bump the reviewed digest, not the override
+variables — an override default is not a reviewed version.
 
 Then run `refresh-pg-image <tenant>` per tenant and record the before/after
 `pg-image-status` output as the audit asks. Do not change the 15 floor in
