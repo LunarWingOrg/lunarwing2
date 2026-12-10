@@ -150,8 +150,10 @@ Two caveats if you correlate by `client_turn_id` rather than `request_id`:
 message-correlated and carries no `message_id` / `client_turn_id` — correlate on
 `request_id`. And do not derive the lamp from `turn_started` / `turn_finished`
 alone: the resumed turn's `client_turn_id` is the one you sent with the
-approval, not the original paused turn's, so a `turn_finished{outcome:"paused"}`
-belonging to the *first* turn can be mistaken for the resumed turn finishing.
+approval, so if you reuse the original message's id there (the gateway's own
+correlation fixture does), the first turn's `turn_finished{outcome:"paused"}`
+and the resumed turn's completion carry the same id. `outcome` and
+`request_id` distinguish them; the id alone does not.
 
 Polling `/api/chat/pending-gates` is still the right way to render the key set
 (the SSE stream is best-effort and drops on reconnect), but it is not a
