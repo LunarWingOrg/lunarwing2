@@ -81,12 +81,20 @@ transition.
    explicit: the quadlet fixture asserts that a legacy floating reference is
    retained, not silently switched to the pin
    (`ic/scripts/tests/test-mt-admin-pg-quadlet-image.sh:44`). A fresh
-   `pgvector/pgvector:pg16` pull *today* may resolve to a patched 16.x, but
-   that is not the reviewed 16.16 digest and must not be treated as patched.
-2. **Dev-only surfaces are unpinned by design.** `ic/docker-compose.yml` and
-   the XMPP test env use the floating `pg16` tag; `hermes` is what that drift
-   looks like after an image is left alone. That is acceptable for throwaway
-   databases, but a dev database is not evidence of the production version.
+   `pgvector/pgvector:pg16` pull *today* does **not** resolve to a patched
+   16.x: the floating tag crossed to pgvector 1.0.0 on Debian trixie on
+   2026-12-08, so it is now ahead of the reviewed digest by an extension
+   major and a Debian release. See
+   [the 2026-12-08 floating-tag move](#floating-pg16-tag-move-2026-12-08-wi1122).
+2. **Dev-only surfaces were unpinned by design, and are now pinned.** At the
+   time of this survey `ic/docker-compose.yml` and the XMPP test env used the
+   floating `pg16` tag, and `hermes` is what that drift looks like after an
+   image is left alone. WI#1122 pinned both to the reviewed digest (with
+   `LUNARWING_DEV_PG_IMAGE` / `LUNARWING_TEST_PG_IMAGE` overrides) and added a
+   `ci-config` cross-check, because the 2026-12-08 tag move showed the
+   "throwaway database" argument does not survive a registry repoint: a dev
+   database built from the tag was no longer evidence about production's
+   extension behaviour in *either* direction.
 3. **The multica test server is not a LunarWing database.** It runs
    `pgvector/pgvector:pg17` for the Lunartica/multica bridge schema; do not
    read that as a LunarWing 17 migration or copy it into tenant setup.
