@@ -46,6 +46,15 @@ assert_not_contains() { [[ "$1" != *"$2"* ]] && ok "$3" || bad "$3" "output: ${1
 
 say() { printf '%s\n' "$*"; }
 
+# The record publish drops to the fixture tenant, which refuses a destination
+# the tenant does not own (WI#1099). Every fixture rewrite of the record below
+# therefore restores tenant ownership the way install_wasm_tenant's handoff
+# does; without it the next publish fails closed under root.
+own_as_fixture_tenant() {  # <path>
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  chown "$FIXTURE_TENANT" "$1"
+}
+
 state="$ROOT/state"
 repo="$ROOT/ic"
 mkdir -p "$state/tools" "$state/channels" "$repo/registry/tools" "$repo/registry/channels"
@@ -153,6 +162,7 @@ assert_eq "$(cat "$record_link_victim")" "record destination must stay unchanged
   "a symlink at the record destination is never followed"
 rm -f "$record"
 mv "$ROOT/prior-record" "$record"
+own_as_fixture_tenant "$record"
 
 # --- Negative control: a final producer failure leaves no temp behind ---
 # Stage the record in a root-private mktemp and publish through the atomic
@@ -179,6 +189,7 @@ assert_eq "$(find "$state/tools" -name '*.tmp.*' -print)" "" \
 assert_eq "$(find "$staged_dir" -mindepth 1 -print)" "" \
   "a failed producer cleans its root-private staging file"
 mv -- "$prior_record" "$record"
+own_as_fixture_tenant "$record"
 
 # --- Repeating the write is safe and keeps the same artifact bytes ---
 shell_sha="$(extension_artifact_sha256 "$state/tools/shell-tool.wasm")"
@@ -203,6 +214,7 @@ jq '.release = "2.2.2" | .artifacts["shell-tool"].release = "2.2.2" |
     .artifacts["shell-tool"].source_commit = "e484a026b51125506aa85770f156debd865b2cdc"' \
   "$record" >"$record.tmp"
 mv "$record.tmp" "$record"
+own_as_fixture_tenant "$record"
 if verify_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
   bad "stale shell artifact passed verification" "$verify_output"
 else
@@ -236,6 +248,7 @@ jq '.artifacts["shell-tool"].release = "2.2.2" |
     .artifacts["shell-tool"].source_commit = "e484a026b51125506aa85770f156debd865b2cdc"' \
   "$record" >"$record.tmp"
 mv "$record.tmp" "$record"
+own_as_fixture_tenant "$record"
 extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" channels/xmpp
 assert_eq "$(jq -r '.artifacts["shell-tool"].release' "$record")" "2.2.2" \
   "a skipped artifact keeps its recorded build release"
@@ -434,6 +447,7 @@ jq '.artifacts["cavepony-tool"].registry_name = "cavepony" |
     .artifacts["cavepony-tool"].registry_version = "unknown"' \
   "$cave_record" >"$cave_record.tmp"
 mv "$cave_record.tmp" "$cave_record"
+own_as_fixture_tenant "$cave_record"
 extension_artifacts_write "$cave_state" "$repo" "$FIXTURE_TENANT"
 assert_eq "$(jq -r '.artifacts["cavepony-tool"].registry_name' "$cave_record")" "cavepony-tool" \
   "a preserved entry refreshes its stale registry name"
@@ -451,6 +465,7 @@ jq '.artifacts["cavepony-tool"].registry_name = "cavepony" |
     .artifacts["cavepony-tool"].registry_version = "unknown"' \
   "$cave_record" >"$cave_record.tmp"
 mv "$cave_record.tmp" "$cave_record"
+own_as_fixture_tenant "$cave_record"
 if cave_output="$(extension_artifacts_verify "$cave_state" "$repo" 2>&1)"; then
   bad "a pre-fix record silenced the cavepony-tool baseline check" "$cave_output"
 else
