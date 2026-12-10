@@ -1513,6 +1513,111 @@ class BunImageTieTests(unittest.TestCase):
         self.assertIn("differs from the CI/reviewed pgvector image", errors[0])
 
 
+class DevPgImagePinTests(unittest.TestCase):
+    """WI#1122: the dev-only PostgreSQL surfaces must default to the reviewed pin.
+
+    `ic/docker-compose.yml` and the XMPP test env used the floating
+    `pgvector/pgvector:pg16` tag, which was repointed on 2026-12-08 to pgvector
+    1.0.0 on Debian trixie while the tenant/CI digest stayed at 0.8.7 on
+    bookworm. Nothing in-repo recorded the move, and nothing would have caught a
+    reintroduction, so `validate_dev_pg_image_pins` now rejects any default that
+    is not the reviewed digest — including a tag-only default, which is the
+    drift that happened.
+    """
+
+    OTHER_DIGEST = "0" * 64
+    HARNESS_PIN = 'PG_IMAGE="${LUNARWING_TEST_PG_IMAGE:-' + config.REVIEWED_PG_IMAGE + '}"\n'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        self.compose = self.root / "docker-compose.yml"
+        self.harness = self.root / "lunarwing-xmpp-test-env.sh"
+
+    def write_compose(self, image_line: str) -> None:
+        self.compose.write_text(f"services:\n  postgres:\n{image_line}\n", encoding="utf-8")
+
+    def write_harness(self, text: str) -> None:
+        self.harness.write_text(text, encoding="utf-8")
+
+    def errors(self):
+        errors = []
+        with mock.patch.multiple(
+            config, DEV_COMPOSE=self.compose, XMPP_TEST_ENV=self.harness
+        ):
+            config.validate_dev_pg_image_pins(errors)
+        return errors
+
+    def test_checked_in_surfaces_are_pinned(self):
+        # The real tree must satisfy the gate; a green suite on drifted files
+        # would mean the validator is not reading them.
+        errors = []
+        config.validate_dev_pg_image_pins(errors)
+        self.assertEqual(errors, [])
+
+    def test_compose_pinned_default_passes(self):
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_floating_tag_is_rejected(self):
+        self.write_compose("    image: pgvector/pgvector:pg16")
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("ic/docker-compose.yml postgres image", errors[0])
+        self.assertIn("does not default to the reviewed pgvector image", errors[0])
+
+    def test_compose_other_digest_is_rejected(self):
+        self.write_compose(
+            "    image: ${LUNARWING_DEV_PG_IMAGE:-docker.io/pgvector/pgvector:pg16@sha256:"
+            + self.OTHER_DIGEST
+            + "}"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("does not default to the reviewed pgvector image", errors[0])
+
+    def test_compose_without_a_literal_image_line_is_rejected(self):
+        self.write_compose("    ports: []")
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("no literal postgres image: line", errors[0])
+
+    def test_harness_floating_default_is_rejected(self):
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness('PG_IMAGE="${LUNARWING_TEST_PG_IMAGE:-pgvector/pgvector:pg16}"\n')
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("XMPP test env PG_IMAGE", errors[0])
+        self.assertIn("differs from the CI/reviewed pgvector image", errors[0])
+
+    def test_harness_without_a_pg_image_default_is_rejected(self):
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness("start_postgres() { docker run -d pgvector/pgvector:pg16; }\n")
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("no PG_IMAGE default", errors[0])
+
+    def test_harness_bare_tag_on_docker_run_is_rejected(self):
+        # A pinned PG_IMAGE default is not enough if docker run still names the
+        # floating tag directly; that is the pre-WI#1122 shape.
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(
+            self.HARNESS_PIN
+            + "start_postgres() {\n"
+            + "      docker run -d \\\n"
+            + "        pgvector/pgvector:pg16 >/dev/null\n"
+            + "}\n"
+        )
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("passes a bare pgvector/pgvector:pg16 to docker run", errors[0])
+
+
 class TrustSensitiveImagePinTests(unittest.TestCase):
     """WI#1083: every trust-sensitive image pin must stay a pin.
 
