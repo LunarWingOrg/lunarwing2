@@ -97,8 +97,30 @@ needs the deliberate gesture.
 1 s is fine. The store is in-memory behind a mutex; `list_for_user` is cheap.
 No websocket needed, and polling degrades gracefully when the gateway restarts.
 
-**Do not poll `/api/chat/pending-gates` faster than 1 s.** It is on the same
-rate-limited path as everything else on the web gateway.
+**Do not poll `/api/chat/pending-gates` faster than 1 s.** That floor is a
+client-side courtesy, not a server-enforced limit: the route carries **no rate
+limiter** today. It sits on the auth-only `protected` router, its handler takes
+only `AuthenticatedUser` (no `State`), and the gateway has no global
+`RateLimitLayer` — so an unthrottled client can drive it at any rate (WI#1119).
+
+What a poll actually costs, per request:
+
+1. `list_engine_pending_gates` takes the engine-state read lock and clones every
+   non-expired gate for the user out of the store mutex (`list_for_user`).
+2. `filter_live_pending_gates` then runs one `gate_thread_is_live` check per
+   gate, so a poll is **O(live gates)** sequential `store.load_thread` calls —
+   unbounded in the number of pending gates, and not capped by any limiter.
+   Authentication-fallback gates skip the load entirely.
+3. Each `load_thread` normally hits `HybridStore`'s in-memory map, because only
+   *terminal* threads are evicted and that eviction runs at engine startup
+   (`cleanup_terminal_state`). A gate whose thread has been evicted falls through
+   to a workspace read and JSON parse. So the cold path is real but occasional,
+   not per-poll.
+
+Do not "fix" this by pointing the route at `chat_rate_limiter`: that bucket is
+30 requests per 60 s and is shared with `POST /api/chat/send`, so a 1 s poll
+(60 per 60 s) would start failing after 30 s and would spend the user's own
+message budget. A poll budget for this route has to be its own bucket.
 
 ## Where it does *not* fit the keypad model
 
