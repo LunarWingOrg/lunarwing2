@@ -153,6 +153,7 @@ line per artifact is printed:
 | `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity | `install-wasm` |
 | `DRIFT: install record entry key '<key>' is not a plain artifact key` | A record key carries bytes that could forge a report line | `install-wasm` to rewrite the record |
 | `UNRECORDED: <name>: installed artifact has no entry in the install record` | A `.wasm` is installed that the record does not mention | Remove it, or `install-wasm` to record it |
+| `UNIDENTIFIED: <name>: installed artifact has no capabilities sidecar` | No record exists and the installed `.wasm` has no sidecar, so nothing declares its build identity | `install-wasm` |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
 | `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven | `install-wasm` to rewrite it |
 
@@ -182,6 +183,11 @@ the health component therefore treat it as a claim to be corroborated:
   degrades the check instead of disappearing from it. A record narrowed to
   `artifacts: {}` is no longer an empty-install pass while artifacts are
   installed.
+- The same enumeration runs when **no** record exists. The sidecars are
+  tenant-owned, so deleting one used to make the artifact contribute nothing to
+  the check at all and a pre-WI#1085 tenant read `healthy, checked 0` while an
+  installed artifact had no verifiable identity. An installed `.wasm` with no
+  sidecar is now reported as `UNIDENTIFIED` (CLI) / drift (health).
 
 The same comparison runs on the health tick as the `extension_artifacts`
 component (`health-extension-artifacts.sh`), so a lagging artifact is surfaced
@@ -195,9 +201,11 @@ jq '.components[] | select(.component == "extension_artifacts")' \
 The component is read-only and init-agnostic. It reports a tenant with no
 provenance record as healthy (`record: false`) so a pre-WI#1085 install does
 not page forever, but it still degrades when an installed capabilities version
-is older than the checkout's registry baseline — and it keeps that comparison
-when a record *is* present: the record's version field was copied from the same
-capabilities file, so comparing the two would be circular. A **corrupt** record
+is older than the checkout's registry baseline, or when an installed artifact
+has no capabilities sidecar at all and therefore no identity to compare — and it
+keeps the version comparison when a record *is* present: the record's version
+field was copied from the same capabilities file, so comparing the two would be
+circular. A **corrupt** record
 (one that does not parse as `{artifacts: {<key>: {…}}}`) degrades instead:
 nothing in it can be proven, so it must not read as an empty install, and it
 is reported as the cause rather than papered over with a record-independent
