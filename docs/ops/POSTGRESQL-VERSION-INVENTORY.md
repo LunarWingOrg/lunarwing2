@@ -17,11 +17,11 @@ There is no single version. The surfaces differ, and only one is enforced:
 | Surface | Reference | Version | Enforced by |
 |---|---|---|---|
 | Daemon / setup prerequisite | any server, plus `vector` available | PostgreSQL **15 or later** | `ic/src/db/mod.rs:252`, `ic/src/setup/wizard.rs:944` |
-| Multi-tenant production default | `docker.io/pgvector/pgvector:pg16@sha256:484e8380…` | **16.16**, pgvector **0.8.7** | `ic/scripts/lunarwing-mt-admin.sh:163-164`; floor gate `ic/scripts/mt-admin-lib/11-postgres.sh:424-437` |
+| Multi-tenant production default | `docker.io/pgvector/pgvector:pg16@sha256:484e8380…` | **16.16**, pgvector **0.8.7** | `ic/scripts/lunarwing-mt-admin.sh:179`; floor gate `ic/scripts/mt-admin-lib/11-postgres.sh:430-444` |
 | CI PostgreSQL integration lane | same pinned digest as production | **16.16** | `.gitlab/ci/rust.yml` `rust-test-postgres-integration` service; `.gitlab/scripts/validate_config.py` `REVIEWED_PG_IMAGE` and its service cross-check |
 | CI PostgreSQL TLS KEX proof (`ic/tests/db_tls_kex_policy.rs`) | pgdg `trixie-pgdg` `postgresql-18`, installed per job by `.gitlab/scripts/install-pg-tls-kex-test-server.sh` | **18.x** (job-local, loopback only; not a service) | the same script; the harness fails (not skips) below 18 |
-| Dev compose (`ic/docker-compose.yml:4`) | `pgvector/pgvector:pg16` | floating tag — whatever the registry currently serves | nothing |
-| XMPP test env (`ic/scripts/lunarwing-xmpp-test-env.sh:744`) | `pgvector/pgvector:pg16` | floating tag | nothing |
+| Dev compose (`ic/docker-compose.yml`) | same pinned digest as production, override `LUNARWING_DEV_PG_IMAGE` | **16.16**, pgvector **0.8.7** | `ci-config`: `validate_dev_pg_image_pins` (WI#1122) |
+| XMPP test env (`ic/scripts/lunarwing-xmpp-test-env.sh`) | same pinned digest as production, override `LUNARWING_TEST_PG_IMAGE` | **16.16**, pgvector **0.8.7** | `ci-config`: `validate_dev_pg_image_pins` (WI#1122) |
 | Multica local test server (`ic/scripts/multica-local-test-server.sh:53`) | `pgvector/pgvector:pg17` | 17.x | nothing; separate multica schema, not LunarWing |
 
 So: **the daemon only requires 15**, while the reviewed tenant image is
