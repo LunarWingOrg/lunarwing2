@@ -58,6 +58,10 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   version each surface uses, the 15 daemon floor versus the 16.16 tenant
   security floor, and the per-host check commands. Security background:
   [2026-11-12 CVE audit](POSTGRESQL-2026-11-12-CVE-AUDIT.md).
+- [pgvector 1.0 assessment](PGVECTOR-1.0-ASSESSMENT.md) — what the 1.0.0
+  extension release changes, why LunarWing does not need to adopt it now,
+  and the bookworm-versus-trixie image caveat for a future reviewed digest
+  (WI#1121).
 - [Nanocode removal and migration](NANOCODE-REMOVAL.md)
 - [Predelegated subtree cgroups](PREDELEGATED_SUBTREE_CGROUPS.md)
 
