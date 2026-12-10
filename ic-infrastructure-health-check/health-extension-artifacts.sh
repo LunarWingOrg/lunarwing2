@@ -98,6 +98,24 @@ artifact_dir_for() {  # <state_dir> <kind>
   fi
 }
 
+# Whether a record's `registry_kind` names one of the checkout's two registry
+# directories. The record is tenant-writable and this probe runs as root, so a
+# value that is not a real kind must be rejected before it reaches a path: it
+# selects the artifact directory and the directory component of every registry
+# lookup below (WI#1115).
+artifact_kind_is_safe() {  # <registry_kind>
+  [[ "$1" == tools || "$1" == channels ]]
+}
+
+# Whether a record's `registry_name` names one manifest inside a registry
+# directory. `artifact_file_is_safe` contains the record's `file` field
+# (WI#1100); this contains its sibling `registry_name`, which reaches root's jq
+# as a path component and would otherwise let the tenant point the baseline
+# lookup outside the checkout (WI#1115).
+artifact_registry_name_is_safe() {  # <registry_name>
+  [[ -n "$1" && "$1" != */* && "$1" != *..* && "$1" =~ ^[A-Za-z0-9._+-]+$ ]]
+}
+
 # Capabilities sidecar the checkout's registry manifest declares for one
 # extension. Trusted checkout policy, unlike the tenant-writable record.
 registry_capabilities() {  # <repo> <kind> <registry_name>
@@ -298,6 +316,14 @@ probe_one() {  # <tenant> <state_dir> <repo>
       expected_kind="$(record_field "$row_kind")"
       expected_rebuilt="$(record_field "$row_rebuilt")"
       checked=$((checked + 1))
+      if ! artifact_kind_is_safe "$expected_kind"; then
+        # The kind selects the artifact directory and the directory component
+        # of every registry lookup below, so a value that is not one of the two
+        # real kinds is reported instead of resolved (WI#1115).
+        inst_issues+=("install record entry key '$(printf '%q' "$key")': recorded registry_kind '$(printf '%q' "$expected_kind")' is not tools or channels (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
+      fi
       artifact_dir="$(artifact_dir_for "$state_dir" "$expected_kind")"
       if [[ ! "$key" =~ ^[A-Za-z0-9._+-]+$ ]]; then
         # The key is display text in every issue below; a value carrying
@@ -385,21 +411,40 @@ probe_one() {  # <tenant> <state_dir> <repo>
         lagging=$((lagging + 1))
         continue
       fi
-      # WI#1106: the record's registry name can predate the exact-first
-      # resolution (a `cavepony-tool` artifact recorded as `cavepony`), which
-      # makes the baseline lookup empty and disables the lag check. Re-resolve
-      # from the installed file stem and trust the checkout's manifest.
+      # The recorded registry identity is never resolved into a path. A tenant
+      # that names `../../../../etc/hostname` would otherwise make root's jq
+      # read a file outside the checkout, and — when that file does not parse
+      # as a manifest — leave the baseline empty, which silently skips the lag
+      # leg below and reports a stale build healthy (WI#1115). A recorded name
+      # that is not a bare registry token is drift, and the baseline comparison
+      # below still runs: it must not depend on the tenant's field.
+      if [[ "$expected_name" != "unknown" ]] \
+        && ! artifact_registry_name_is_safe "$expected_name"; then
+        inst_issues+=("$key: recorded registry_name '$(printf '%q' "$expected_name")' is not a bare registry entry name (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+      fi
+      # WI#1106: the record's registry name can also be merely stale (a
+      # `cavepony-tool` artifact recorded as `cavepony`), which makes the
+      # baseline lookup empty and disables the lag check. The baseline identity
+      # is re-resolved from the installed file stem against the trusted
+      # checkout, and the record never contributes to it.
       resolve_kind="$expected_kind"
       [[ "$resolve_kind" == channels ]] || resolve_kind=tools
       resolve_name="$(registry_name_for_stem "$repo" "$resolve_kind" "${file%.wasm}")"
+      expected_kind="$resolve_kind"
+      expected_name=""
       if [[ -f "$repo/registry/$resolve_kind/$resolve_name.json" ]]; then
         expected_name="$resolve_name"
-        expected_kind="$resolve_kind"
       fi
-      baseline=""
-      if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
-        baseline="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
+      if [[ -z "$expected_name" ]]; then
+        # The lag leg depends on this identity, so an installed artifact the
+        # checkout cannot resolve is not current: reporting it as unresolvable
+        # keeps a stale build from hiding behind a record that names nothing.
+        inst_issues+=("$key: no registry entry under $resolve_kind resolves installed artifact $file; its baseline cannot be compared (action: $ACTION <tenant>)")
+        drift=$((drift + 1))
+        continue
       fi
+      baseline="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
       if [[ -z "$actual_version" ]]; then
         # No declared version while the checkout ships a baseline: the
         # artifact's identity cannot be compared with anything trusted, so it
@@ -417,7 +462,7 @@ probe_one() {  # <tenant> <state_dir> <repo>
         lagging=$((lagging + 1))
         continue
       fi
-      if [[ -n "$expected_name" && "$expected_name" != "unknown" && "$expected_kind" != "unknown" ]]; then
+      if [[ "$expected_registry" != "unknown" ]]; then
         current_registry="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
         if [[ -n "$current_registry" && "$expected_registry" != "unknown" \
           && "$expected_registry" != "$current_registry" ]]; then

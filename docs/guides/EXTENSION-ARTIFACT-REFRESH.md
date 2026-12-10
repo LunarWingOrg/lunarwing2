@@ -152,6 +152,9 @@ line per artifact is printed:
 | `DRIFT: <key>: capabilities file <file> is missing` | The checkout's registry says this extension ships a sidecar and it is gone | `install-wasm` |
 | `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity | `install-wasm` |
 | `DRIFT: install record entry key '<key>' is not a plain artifact key` | A record key carries bytes that could forge a report line | `install-wasm` to rewrite the record |
+| `DRIFT: <key>: recorded registry_name '<name>' is not a bare registry entry name` | The record's registry identity carries a path component; it is reported, never resolved, and the baseline is re-resolved from the installed file stem | `install-wasm` to rewrite the record |
+| `DRIFT: install record entry key '<key>': recorded registry_kind '<kind>' is not tools or channels` | The record's kind does not name one of the checkout's two registry directories | `install-wasm` to rewrite the record |
+| `DRIFT: <key>: no registry entry under <kind> resolves installed artifact <file>; its baseline cannot be compared` | The checkout has no manifest for this installed artifact, so there is no trusted baseline to compare it with | `install-wasm`, then `refresh-extensions` |
 | `UNRECORDED: <name>: installed artifact has no entry in the install record` | A `.wasm` is installed that the record does not mention | Remove it, or `install-wasm` to record it |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
 | `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven | `install-wasm` to rewrite it |
@@ -182,6 +185,15 @@ the health component therefore treat it as a claim to be corroborated:
   degrades the check instead of disappearing from it. A record narrowed to
   `artifacts: {}` is no longer an empty-install pass while artifacts are
   installed.
+- The record's `registry_name` and `registry_kind` never reach a path. A name
+  that is not a bare registry token (`../../../../etc/hostname`) is `DRIFT` and
+  is never opened, so root cannot be pointed at a JSON file outside
+  `<repo>/registry/<kind>`; a kind that is not `tools` or `channels` is `DRIFT`
+  before it selects the artifact directory or any registry path. The registry
+  baseline is re-resolved from the installed file stem against the trusted
+  checkout (WI#1106), so the lag check does not depend on the tenant's field,
+  and an installed artifact the checkout cannot resolve is `DRIFT` rather than
+  a baseline that reads `unknown` and silently skips the comparison (WI#1115).
 
 The same comparison runs on the health tick as the `extension_artifacts`
 component (`health-extension-artifacts.sh`), so a lagging artifact is surfaced
