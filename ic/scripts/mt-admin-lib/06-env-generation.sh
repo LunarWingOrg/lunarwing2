@@ -2784,6 +2784,38 @@ tenant_chmod() {  # <tenant> <mode> <file>
   fi
 }
 
+# WI#1113: make one tenant-owned directory satisfy write_tenant_file_atomic's
+# owned-parent policy — owner-uid match and no group/other write bits — so a
+# publish into it cannot be refused for a reason the directory's mode alone
+# explains. mt-admin creates these directories with a tenant-side `mkdir -p`,
+# which takes the *tenant account's* umask: on a host configured with
+# user-private groups (USERGROUPS_ENAB yes + UMASK 002) they land 0775 and
+# every owned-parent publish into them returns 73 with nothing written — the
+# artifact record, the WeeChat caps and the ssh-tool allowlist all silently
+# degrade to "no provenance" / shipped defaults while the install still exits 0.
+#
+# The owner check stays a precondition and the write bits are cleared
+# *symmetrically* (never added), as the tenant that owns the directory:
+# a foreign-owned or symlinked path is refused outright rather than tightened
+# by root, and a mode the policy already accepts is left untouched. Idempotent.
+tenant_dir_owned_parent_ok() {  # <tenant> <dir>
+  local name="$1" dir="$2"
+  local -a drop=(sudo -u "$name")
+  [[ "$(id -un)" != "$name" ]] || drop=()
+  [[ "$dir" == /* ]] || return 1
+  darkirc_path_components_safe "$dir" || return 1
+  "${drop[@]}" env -i PATH="/usr/bin:/bin" TARGET_DIR="$dir" bash -c '
+    set -euo pipefail
+    dir="$TARGET_DIR"
+    [[ -d "$dir" && ! -L "$dir" ]] || exit 73
+    [[ "$(stat -c %u "$dir" 2>/dev/null || printf -- -1)" == "$(id -u)" ]] || exit 73
+    mode="$(stat -c %a "$dir" 2>/dev/null || true)"
+    [[ "$mode" =~ ^[0-7]+$ ]] || exit 73
+    (( (8#$mode & 022) == 0 )) && exit 0
+    chmod "g-w,o-w" -- "$dir"
+  '
+}
+
 patch_ssh_tool_allowlist() {
   local name="$1" caps_path hosts_json
   caps_path="$(tenant_state_dir "$name")/tools/ssh-tool.capabilities.json"
