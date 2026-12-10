@@ -167,6 +167,13 @@ No websocket needed, and polling degrades gracefully when the gateway restarts.
 **Do not poll `/api/chat/pending-gates` faster than 1 s.** It is on the same
 rate-limited path as everything else on the web gateway.
 
+The poll is the source of truth for *which keys exist*; the SSE stream
+(`/api/chat/events`) is the source of truth for *what happened to them*. Keep
+both: SSE alone drops on reconnect and leaves stale keys lit, and polling alone
+cannot distinguish "resolved" from "expired" — a gate leaves the list either
+way, and an expired gate does not even emit `gate_resolved` until the expiry
+sweep notices it.
+
 ## Where it does *not* fit the keypad model
 
 **Authentication gates.** `ResumeKind::Authentication` wants a *credential*,
