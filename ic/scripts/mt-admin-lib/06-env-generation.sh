@@ -3537,6 +3537,10 @@ write_tenant_gotify_config() {
   config_path="$config_dir/gotify.json"
 
   sudo -u "$name" mkdir -p "$config_dir"
+  # WI#1113: that tenant-side mkdir takes the tenant account's umask, and the
+  # owned-parent writer below refuses a group/other-writable parent — so on a
+  # umask-002 host configure-gotify could not write its config at all.
+  tenant_dir_owned_parent_ok "$name" "$config_dir" || return 1
   gotify_url="$(printf '%s' "$gotify_url" | sed 's|/$||')"
   # Build the object with jq (WI#831 AJB-4): a title or URL containing `"`
   # or `\` used to break the hand-printed JSON, and the tool then fell back
