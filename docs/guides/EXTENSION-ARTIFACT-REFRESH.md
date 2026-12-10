@@ -49,11 +49,14 @@ elsewhere and are never touched by a refresh.
 
 The artifact record is published only after the installer hands the artifact
 directories and any existing record to the tenant (WI#1099). This also handles
-legacy installs whose directory or record is still root-owned. The writer
-stages the complete record in a root-private `mktemp`, then publishes it through
-the fleet-standard `write_tenant_file_atomic` tenant-side writer, which refuses
-a pre-planted symlink at the destination and renames into place. A failed
-producer leaves the committed record untouched and no temp file behind.
+legacy installs whose directory or record is still root-owned. The handoff is
+`chown -hR -- "<tenant>:$(id -g <tenant>)"` — numeric gid, no group named after
+the user required, and a failed handoff stops the install instead of silently
+degrading to "no provenance record". The writer stages the complete record in a
+root-private `mktemp`, then publishes it through the fleet-standard
+`write_tenant_file_atomic` tenant-side writer, which refuses a pre-planted
+symlink at the destination and renames into place. A failed producer leaves the
+committed record untouched and no temp file behind.
 
 ## Refresh policy between daemon releases
 
