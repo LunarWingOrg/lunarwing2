@@ -17,6 +17,8 @@ source "$LIB_DIR/18-extension-artifacts.sh"
 # sourcing whole modules, keeping this harness's helper seams intact).
 eval "$(sed -n '/^write_tenant_file_atomic()/,/^}/p' "$LIB_DIR/06-env-generation.sh")"
 eval "$(sed -n '/^darkirc_path_components_safe()/,/^}/p' "$LIB_DIR/05-tenant-build.sh")"
+# WI#1113: the parent-mode normalizer the installers call before publishing.
+eval "$(sed -n '/^tenant_dir_owned_parent_ok()/,/^}/p' "$LIB_DIR/06-env-generation.sh")"
 die() { printf 'die: %s\n' "$*" >&2; exit 1; }
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-extension-artifacts.XXXXXX")"
@@ -753,6 +755,82 @@ assert_eq "$(sha256sum "$record" | awk '{print $1}')" "$record_sha_before" \
   "a failed build leaves the provenance record unchanged"
 
 # >>> NO-SOURCE-CHANGE COVERAGE END <<<
+
+# --- WI#1113: a group-writable state dir must not silently drop provenance ----
+# A tenant account on a umask-002 host (user-private groups) creates
+# <state>/tools 0775, and the owned-parent writer refuses a parent carrying
+# group/other write bits — so every record publish returned 73 with nothing
+# written while the install still reported success, and verify reported
+# UNVERIFIED forever. The normalizer the installers call must clear those bits
+# so the same publish lands.
+umask_state="$ROOT/umask-state"
+mkdir -p "$umask_state/tools" "$umask_state/channels"
+chmod 755 "$umask_state"
+chmod 775 "$umask_state/tools" "$umask_state/channels"
+if [[ "$FIXTURE_TENANT" == nobody ]]; then chown -R "$FIXTURE_TENANT" "$umask_state"; fi
+printf 'shell component\n' >"$umask_state/tools/shell-tool.wasm"
+printf '{"version":"2.2.4"}\n' >"$umask_state/tools/shell-tool.capabilities.json"
+umask_record="$(extension_artifacts_file "$umask_state")"
+
+# The bug, pinned: without normalization the publish cannot land at all.
+if extension_artifacts_write "$umask_state" "$repo" "$FIXTURE_TENANT" tools/shell-tool; then
+  bad "a group-writable parent published a record" "expected the owned-parent refusal"
+else
+  ok "the owned-parent writer refuses a group-writable parent"
+fi
+if [[ -e "$umask_record" ]]; then
+  bad "a refused publish left a record behind" "$umask_record"
+else
+  ok "a refused publish leaves no provenance record"
+fi
+
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/tools" \
+  && tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/channels"; then
+  ok "the normalizer accepts a tenant-owned group-writable directory"
+else
+  bad "the normalizer refused a tenant-owned group-writable directory" "$umask_state/tools"
+fi
+assert_eq "$(stat -c %a "$umask_state/tools")" "755" \
+  "the normalizer clears the group write bit"
+assert_eq "$(stat -c %a "$umask_state/channels")" "755" \
+  "the normalizer clears the group write bit on the channel directory too"
+
+if extension_artifacts_write "$umask_state" "$repo" "$FIXTURE_TENANT" tools/shell-tool; then
+  ok "the record publishes once the parent mode is normalized"
+else
+  bad "the record still does not publish after normalization" "$umask_state/tools"
+fi
+if umask_verify="$(extension_artifacts_verify "$umask_state" "$repo" 2>&1)"; then
+  ok "the normalized state verifies"
+else
+  bad "the normalized state does not verify" "$umask_verify"
+fi
+assert_contains "$umask_verify" "OK: shell-tool" \
+  "verification proves the installed artifact against the record"
+
+# The normalizer may only ever tighten: a directory that already satisfies the
+# policy keeps its mode, and a symlinked or non-directory path is refused
+# rather than chmod'd through.
+chmod 700 "$umask_state/tools"
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/tools"; then
+  ok "the normalizer accepts a directory that already satisfies the policy"
+else
+  bad "the normalizer refused a 0700 tenant-owned directory" "$umask_state/tools"
+fi
+assert_eq "$(stat -c %a "$umask_state/tools")" "700" \
+  "the normalizer never loosens an already-accepted mode"
+ln -s "$umask_state/tools" "$ROOT/umask-state-link"
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$ROOT/umask-state-link"; then
+  bad "the normalizer followed a symlinked directory" "$ROOT/umask-state-link"
+else
+  ok "the normalizer refuses a symlinked directory"
+fi
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/tools/shell-tool.wasm"; then
+  bad "the normalizer accepted a regular file" "$umask_state/tools/shell-tool.wasm"
+else
+  ok "the normalizer refuses a non-directory"
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$fail"
   exit 1
