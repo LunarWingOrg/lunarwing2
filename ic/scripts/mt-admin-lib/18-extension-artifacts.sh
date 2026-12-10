@@ -485,8 +485,14 @@ extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...
 }
 
 # Verify installed artifacts against their provenance record and the checkout.
-# Prints one line per artifact (OK / LAGGING / DRIFT / UNVERIFIED) plus a
+# Prints one line per artifact (OK / LAGGING / DRIFT / UNRECORDED) plus a
 # summary, and returns 1 when any artifact cannot be proven current.
+#
+# The record is tenant-writable, so nothing in it is ground truth. Every
+# recorded `file` must be a bare `<name>.wasm`; bytes and capabilities are read
+# through descriptors checked to resolve inside the tenant's artifact directory
+# (WI#1100); the directories are enumerated so an installed artifact the record
+# omits degrades the check instead of disappearing from it.
 extension_artifacts_verify() {  # <state_dir> <repo>
   local state_dir="$1" repo="$2"
   local record release commit drift=0 checked=0 artifact_count
@@ -501,45 +507,125 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     return 1
   fi
 
-  # A record that does not parse as {.artifacts: object} is corrupt, not an
-  # empty install: the loop below would otherwise see no rows and report the
+  # A record that does not parse as {.artifacts: {<key>: {…}}} is corrupt, not
+  # an empty install: the loop below would otherwise see no rows and report the
   # empty-record success, hiding every artifact that cannot be verified.
   if ! artifact_count="$(jq -er '
-    if type == "object" and (.artifacts | type) == "object" then (.artifacts | length)
+    if type == "object" and (.artifacts | type) == "object"
+       and ([.artifacts[] | type] | all(. == "object")) then (.artifacts | length)
     else error("invalid install record") end
   ' "$record" 2>/dev/null)"; then
     say "UNVERIFIED: install record at $record is corrupt or unreadable"
-    # Deliberately no record-independent scan here. That scan opens
-    # tenant-owned capabilities files as root, and WI#1100 owns giving it a
-    # containment boundary before it may run for this case (AWL-1 on !3120).
-    # The corrupt case stays fail-closed with an action; when #1100 lands,
-    # enable the scan here and keep the degraded message.
     say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite it"
     return 1
   fi
 
+  local row_key row_file row_sha row_release row_commit row_registry
+  local row_artifact row_name row_kind row_rebuilt
   local key file expected_sha expected_release expected_commit
   local expected_registry expected_artifact expected_registry_name expected_registry_kind
   local expected_rebuilt actual_sha actual_version current_registry baseline
-  while IFS=$'\t' read -r key file expected_sha expected_release expected_commit \
-    expected_registry expected_artifact expected_registry_name expected_registry_kind \
-    expected_rebuilt; do
-    [[ -n "$file" ]] || continue
+  local artifact_dir caps_name caps_required fd open_rc
+  local -A accounted_paths=()
+  # Rows are base64 fields, one per line: the record is tenant-writable and no
+  # field byte may forge a column or a row boundary.
+  while IFS= read -r row_key \
+    && IFS= read -r row_file \
+    && IFS= read -r row_sha \
+    && IFS= read -r row_release \
+    && IFS= read -r row_commit \
+    && IFS= read -r row_registry \
+    && IFS= read -r row_artifact \
+    && IFS= read -r row_name \
+    && IFS= read -r row_kind \
+    && IFS= read -r row_rebuilt; do
+    key="$(extension_artifact_record_field "$row_key")"
+    file="$(extension_artifact_record_field "$row_file")"
+    expected_sha="$(extension_artifact_record_field "$row_sha")"
+    expected_release="$(extension_artifact_record_field "$row_release")"
+    expected_commit="$(extension_artifact_record_field "$row_commit")"
+    expected_registry="$(extension_artifact_record_field "$row_registry")"
+    expected_artifact="$(extension_artifact_record_field "$row_artifact")"
+    expected_registry_name="$(extension_artifact_record_field "$row_name")"
+    expected_registry_kind="$(extension_artifact_record_field "$row_kind")"
+    expected_rebuilt="$(extension_artifact_record_field "$row_rebuilt")"
     checked=$((checked + 1))
-    local artifact_dir
     artifact_dir="$(extension_artifact_dir "$state_dir" "$expected_registry_kind")"
-    if [[ ! -f "$artifact_dir/$file" ]]; then
-      say "DRIFT: $key: recorded artifact $file is missing from $artifact_dir"
+    if [[ ! "$key" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+      # The key is display text in every row below; a value carrying control
+      # bytes could forge log lines. Installed artifact names are plain tokens.
+      say "DRIFT: install record entry key '$(printf '%q' "$key")' is not a plain artifact key"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
       drift=$((drift + 1))
       continue
     fi
-    local installed="$artifact_dir/$file"
-    actual_sha="$(extension_artifact_sha256 "$installed")"
+    if [[ -z "$file" ]]; then
+      say "DRIFT: ${key:-<empty key>}: install record entry names no artifact file"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    if ! extension_artifact_file_is_safe "$file"; then
+      # Report instead of resolving: root must never stat or hash a path the
+      # tenant-authored record points at outside the artifact directory.
+      say "DRIFT: ${key:-<empty key>}: recorded file '$(printf '%q' "$file")' is not a bare <name>.wasm artifact"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    accounted_paths["$artifact_dir/$file"]=1
+    fd=""
+    if extension_artifact_open_contained "$state_dir" "$expected_registry_kind" "$file" fd; then
+      open_rc=0
+    else
+      open_rc=$?
+    fi
+    if [[ "$open_rc" -ne 0 ]]; then
+      if [[ "$open_rc" -eq 1 ]]; then
+        say "DRIFT: $key: recorded artifact $file is missing from $artifact_dir"
+      else
+        say "DRIFT: $key: recorded artifact $file is not a contained regular file inside $artifact_dir"
+      fi
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    fi
+    actual_sha="$(extension_artifact_sha256 "/proc/self/fd/$fd")"
+    extension_artifact_release_fd "$fd"
     if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
       say "DRIFT: $key: $file does not match its install record (sha256 $actual_sha != $expected_sha)"
       say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
       drift=$((drift + 1))
       continue
+    fi
+    # The capabilities sidecar is where the artifact declares its identity.
+    # Require it whenever the checkout's registry says this extension ships
+    # one; the tenant-writable record cannot waive that (WI#1100). It is read
+    # through the same contained-descriptor rule as the WASM so a symlinked
+    # sidecar never becomes a privileged read.
+    caps_name="${file%.wasm}.capabilities.json"
+    caps_required=false
+    if extension_artifact_caps_required "$repo" "$expected_registry_kind" "$file"; then
+      caps_required=true
+    elif [[ "$expected_artifact" != "unknown" ]]; then
+      caps_required=true
+    fi
+    actual_version="$(extension_artifact_caps_version "$state_dir" \
+      "$expected_registry_kind" "$caps_name")"
+    open_rc=$?
+    if [[ "$open_rc" -eq 2 ]]; then
+      say "DRIFT: $key: capabilities file $caps_name is not a contained JSON object inside $artifact_dir"
+      say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+      drift=$((drift + 1))
+      continue
+    elif [[ "$open_rc" -ne 0 ]]; then
+      if [[ "$caps_required" == "true" ]]; then
+        say "DRIFT: $key: capabilities file $caps_name is missing"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+        drift=$((drift + 1))
+        continue
+      fi
+      actual_version="unknown"
     fi
     if [[ "$expected_rebuilt" == "false" ]]; then
       # Kept across an install that did not rebuild it: there is no build
@@ -550,7 +636,6 @@ extension_artifacts_verify() {  # <state_dir> <repo>
       drift=$((drift + 1))
       continue
     fi
-    actual_version="$(extension_artifact_version "${installed%.wasm}.capabilities.json")"
     if [[ "$actual_version" != "unknown" && "$expected_artifact" != "unknown" \
       && "$actual_version" != "$expected_artifact" ]]; then
       say "DRIFT: $key: capabilities version $actual_version != recorded $expected_artifact"
@@ -576,17 +661,27 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     # it with the record's artifact_version instead would be circular: that
     # field was copied from this same caps file at write time, and a record
     # would then suppress the only check that still catches a stale build.
-    if [[ "$actual_version" != "unknown" && "$expected_registry_name" != "unknown" \
-      && "$expected_registry_kind" != "unknown" ]]; then
+    baseline="unknown"
+    if [[ "$expected_registry_name" != "unknown" && "$expected_registry_kind" != "unknown" ]]; then
       baseline="$(extension_registry_version "$repo" "$expected_registry_kind" \
         "$expected_registry_name")"
-      if [[ "$baseline" != "unknown" ]] \
-        && extension_version_is_older "$actual_version" "$baseline"; then
-        say "LAGGING: $key: installed build $actual_version lags registry baseline $baseline"
-        say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
+    fi
+    if [[ "$actual_version" == "unknown" ]]; then
+      # No declared version while the checkout ships a baseline: the artifact's
+      # identity cannot be compared with anything trusted, so it is not current
+      # (WI#1100). A stripped capabilities file must not read as healthy.
+      if [[ "$baseline" != "unknown" ]]; then
+        say "DRIFT: $key: capabilities declare no version; cannot compare with registry baseline $baseline"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
         drift=$((drift + 1))
         continue
       fi
+    elif [[ "$baseline" != "unknown" ]] \
+      && extension_version_is_older "$actual_version" "$baseline"; then
+      say "LAGGING: $key: installed build $actual_version lags registry baseline $baseline"
+      say "  action: re-run 'lunarwing-mt-admin.sh refresh-extensions <tenant>'"
+      drift=$((drift + 1))
+      continue
     fi
     if [[ "$expected_release" != "unknown" && "$release" != "unknown" \
       && "$expected_release" != "$release" ]]; then
@@ -619,10 +714,29 @@ extension_artifacts_verify() {  # <state_dir> <repo>
      (.value.source_commit // "unknown"), (.value.registry_version // "unknown"),
      (.value.artifact_version // "unknown"), (.value.registry_name // "unknown"),
      (.value.registry_kind // "unknown"),
-     (if .value.rebuilt == false then "false" else "true" end)] | @tsv
+     (if .value.rebuilt == false then "false" else "true" end)] |
+    .[] | @base64
   ' "$record")
 
-  if [[ "$artifact_count" -eq 0 ]]; then
+  # An installed artifact the record does not mention must not become
+  # invisible: the record is tenant-writable, and this check exists to prove
+  # the installed set is current, not to vouch for the record with itself
+  # (WI#1100). Enumerate the directories and report every unrecorded artifact.
+  local dir wasm wasm_name
+  for dir in tools channels; do
+    artifact_dir="$(extension_artifact_dir "$state_dir" "$dir")"
+    for wasm in "$artifact_dir"/*.wasm; do
+      [[ -e "$wasm" || -L "$wasm" ]] || continue
+      wasm_name="$(basename -- "$wasm")"
+      [[ -z "${accounted_paths["$artifact_dir/$wasm_name"]+set}" ]] || continue
+      say "UNRECORDED: ${wasm_name%.wasm}: installed artifact has no entry in the install record"
+      say "  action: remove it if it is no longer built, or re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to record it"
+      checked=$((checked + 1))
+      drift=$((drift + 1))
+    done
+  done
+
+  if [[ "$artifact_count" -eq 0 && "$drift" -eq 0 ]]; then
     # A valid record with an empty artifacts object means no extensions were
     # installed, not a stale artifact set. A corrupt record was rejected above.
     say "OK: the install record lists no artifacts (no extensions installed)"
