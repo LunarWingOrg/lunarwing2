@@ -1580,12 +1580,111 @@ class DevPgImagePinTests(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("does not default to the reviewed pgvector image", errors[0])
 
+    # ── WI#1126: the compose half must read the `postgres` SERVICE ──────────
+    # The previous single `re.search` over the whole file captured the FIRST
+    # `image:` line in document order, so a service listed above `postgres`
+    # satisfied the gate while `postgres` itself floated, and a duplicate
+    # `postgres:` key hid its last-wins override.
+
+    def write_compose_raw(self, body: str) -> None:
+        self.compose.write_text(body, encoding="utf-8")
+
+    def test_compose_service_above_postgres_cannot_satisfy_the_pin(self):
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  pgadmin:\n    image: {pin}\n"
+            "  postgres:\n    image: pgvector/pgvector:pg16\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("ic/docker-compose.yml postgres image", errors[0])
+
+    def test_compose_duplicate_postgres_key_is_rejected(self):
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            "  postgres:\n    image: pgvector/pgvector:pg16\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("declares the postgres service more than once", errors[0])
+
+    def test_compose_second_floating_pgvector_service_is_rejected(self):
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            "  postgres-replica:\n    image: pgvector/pgvector:pg16\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("postgres-replica", errors[0])
+        self.assertIn("every pgvector service in this file", errors[0])
+
+    def test_compose_non_pgvector_sibling_is_not_this_gates_business(self):
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            "  pgadmin:\n    image: dpage/pgadmin4:latest\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_pinned_pgvector_sibling_passes(self):
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            f"  postgres-replica:\n    image: {pin}\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_unparseable_yaml_is_rejected(self):
+        self.write_compose_raw("services:\n  postgres:\n   - image: [unclosed\n")
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("not parseable YAML", errors[0])
+
+    # ── WI#1126: the harness bare-tag check must match the tag as a token ───
+    # The previous `^\s+` form required leading whitespace, so a column-0
+    # occurrence or one after another word passed.
+
+    def test_harness_bare_tag_at_column_zero_is_rejected(self):
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(self.HARNESS_PIN + "pgvector/pgvector:pg16\n")
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("passes a bare pgvector/pgvector:pg16", errors[0])
+
+    def test_harness_bare_tag_after_a_word_is_rejected(self):
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(self.HARNESS_PIN + "echo pgvector/pgvector:pg16\n")
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("passes a bare pgvector/pgvector:pg16", errors[0])
+
+    def test_harness_pinned_digest_reference_is_not_a_bare_tag(self):
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(
+            self.HARNESS_PIN
+            + "      docker.io/pgvector/pgvector:pg16@sha256:" + self.OTHER_DIGEST + "\n"
+        )
+        self.assertEqual(self.errors(), [])
+
     def test_compose_without_a_literal_image_line_is_rejected(self):
         self.write_compose("    ports: []")
         self.write_harness(self.HARNESS_PIN)
         errors = self.errors()
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("no literal postgres image: line", errors[0])
+        self.assertIn("postgres service has no literal image: line", errors[0])
 
     def test_harness_floating_default_is_rejected(self):
         self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")

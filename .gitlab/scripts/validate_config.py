@@ -4168,6 +4168,74 @@ def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors:
     validate_dev_pg_image_pins(errors)
 
 
+def _compose_service_image(compose_text: str, service: str, errors: list[str]) -> str | None:
+    """The literal `image:` value of one compose service, or None when unusable.
+
+    WI#1126: the previous single `re.search` over the whole file captured the
+    FIRST `image:` line in document order, so a service listed above `postgres`
+    satisfied the gate while `postgres` itself floated, and a duplicate
+    `postgres:` key (last-wins at compose parse time) hid its overriding value.
+    Parse the document instead, and reject a duplicate service key outright:
+    PyYAML silently keeps the last one, which is exactly the shape that fails
+    open.
+    """
+    try:
+        document = yaml.safe_load(compose_text)
+    except yaml.YAMLError as error:
+        errors.append(f"ic/docker-compose.yml is not parseable YAML: {error}")
+        return None
+    if not isinstance(document, dict):
+        errors.append("ic/docker-compose.yml has no top-level mapping")
+        return None
+    services = document.get("services")
+    if not isinstance(services, dict):
+        errors.append("ic/docker-compose.yml declares no services mapping")
+        return None
+    # A duplicate `postgres:` key is invisible after parsing, so detect it on
+    # the raw text: compose keeps the last occurrence, so the first one must not
+    # be allowed to satisfy the pin.
+    if len(re.findall(r"(?m)^\s{2}postgres:\s*$", compose_text)) > 1:
+        errors.append(
+            "ic/docker-compose.yml declares the postgres service more than once; "
+            "a duplicate key is last-wins at compose parse time and would hide "
+            "the overriding image from this gate"
+        )
+        return None
+    # WI#1126 acceptance 2: a second, floating postgres-family service. This
+    # widens the gate beyond the `postgres` service itself, so it is scoped to
+    # services whose image is a pgvector image: a `postgres-replica` or
+    # `postgres-exporter` pulling a *different* image (pgadmin, a plain
+    # postgres:16 for a sidecar) is not this gate's business, but any service
+    # pulling the pgvector repository is a dev database that can drift the same
+    # way. The name prefix alone is deliberately not enough.
+    for other_name, other in services.items():
+        if other_name == service or not isinstance(other, dict):
+            continue
+        other_image = other.get("image")
+        if not isinstance(other_image, str):
+            continue
+        if "pgvector/pgvector" not in other_image:
+            continue
+        if other_image.strip() != "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
+            errors.append(
+                f"ic/docker-compose.yml service {other_name!r} uses pgvector image "
+                f"{other_image.strip()!r}, which does not default to the reviewed "
+                f"pgvector image {REVIEWED_PG_IMAGE!r}; every pgvector service in "
+                f"this file is a dev database that can drift from tenants and CI"
+            )
+    entry = services.get(service)
+    if not isinstance(entry, dict):
+        errors.append(f"ic/docker-compose.yml declares no {service} service")
+        return None
+    image = entry.get("image")
+    if not isinstance(image, str) or not image.strip():
+        errors.append(
+            f"ic/docker-compose.yml {service} service has no literal image: line"
+        )
+        return None
+    return image.strip()
+
+
 def validate_dev_pg_image_pins(errors: list[str]) -> None:
     """WI#1122: the dev-only PostgreSQL surfaces must default to the reviewed pin.
 
@@ -4180,19 +4248,19 @@ def validate_dev_pg_image_pins(errors: list[str]) -> None:
     Both surfaces still allow an operator override, so this checks the *default*
     each one resolves to and rejects a tag-only default outright: a floating tag
     silently crosses extension majors and Debian releases again.
+
+    WI#1126: the compose half reads the `postgres` service specifically (see
+    `_compose_service_image`), not the first `image:` line in the file.
     """
     if not DEV_COMPOSE.is_file():
         errors.append("ic/docker-compose.yml missing; cannot verify the dev PostgreSQL image")
     else:
-        match = re.search(
-            r"(?m)^\s*image:\s*(\S+)\s*$",
-            DEV_COMPOSE.read_text(encoding="utf-8"),
+        image = _compose_service_image(
+            DEV_COMPOSE.read_text(encoding="utf-8"), "postgres", errors
         )
-        if match is None:
-            errors.append("ic/docker-compose.yml has no literal postgres image: line")
-        elif match.group(1) != "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
+        if image is not None and image != "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
             errors.append(
-                f"ic/docker-compose.yml postgres image {match.group(1)!r} does not "
+                f"ic/docker-compose.yml postgres image {image!r} does not "
                 f"default to the reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
             )
 
@@ -4217,7 +4285,10 @@ def validate_dev_pg_image_pins(errors: list[str]) -> None:
                 f"XMPP test env PG_IMAGE {match.group(1)!r} differs from the "
                 f"CI/reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
             )
-        elif re.search(r"(?m)^\s+pgvector/pgvector:pg16\s", text):
+        # WI#1126: match the bare tag as a token anywhere, not only after
+        # leading whitespace — a column-0 occurrence or one after another word
+        # passed the previous `^\s+` form and defeated the check.
+        elif re.search(r"(?<![\w./:@-])pgvector/pgvector:pg16(?![\w.-])", text):
             errors.append(
                 "ic/scripts/lunarwing-xmpp-test-env.sh passes a bare "
                 "pgvector/pgvector:pg16 to docker run; use \"$PG_IMAGE\" so the "
