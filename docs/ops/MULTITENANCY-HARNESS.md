@@ -91,11 +91,13 @@ export PATH="$HOME/.rustup/toolchains/stable-$(rustc -vV | awk '/host/{print $2}
 which rustc   # must show ~/.rustup/toolchains/...
 ```
 
-Docker Desktop must be running (for PostgreSQL containers). If `docker pull` fails on first run, pull the image manually:
+Docker Desktop must be running (for PostgreSQL containers). If `docker pull` fails on first run, pull the image manually — the harness pins the reviewed tenant/CI digest (WI#1122), not the floating tag, so pull that reference:
 
 ```bash
-docker pull pgvector/pgvector:pg16
+docker pull docker.io/pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
 ```
+
+`LUNARWING_TEST_PG_IMAGE` overrides it for a deliberate reproduction against a different image; see [the PostgreSQL version inventory](POSTGRESQL-VERSION-INVENTORY.md#floating-pg16-tag-move-2026-12-08-wi1122).
 
 ### macOS Quick Start
 
