@@ -2784,6 +2784,38 @@ tenant_chmod() {  # <tenant> <mode> <file>
   fi
 }
 
+# WI#1113: make one tenant-owned directory satisfy write_tenant_file_atomic's
+# owned-parent policy — owner-uid match and no group/other write bits — so a
+# publish into it cannot be refused for a reason the directory's mode alone
+# explains. mt-admin creates these directories with a tenant-side `mkdir -p`,
+# which takes the *tenant account's* umask: on a host configured with
+# user-private groups (USERGROUPS_ENAB yes + UMASK 002) they land 0775 and
+# every owned-parent publish into them returns 73 with nothing written — the
+# artifact record, the WeeChat caps and the ssh-tool allowlist all silently
+# degrade to "no provenance" / shipped defaults while the install still exits 0.
+#
+# The owner check stays a precondition and the write bits are cleared
+# *symmetrically* (never added), as the tenant that owns the directory:
+# a foreign-owned or symlinked path is refused outright rather than tightened
+# by root, and a mode the policy already accepts is left untouched. Idempotent.
+tenant_dir_owned_parent_ok() {  # <tenant> <dir>
+  local name="$1" dir="$2"
+  local -a drop=(sudo -u "$name")
+  [[ "$(id -un)" != "$name" ]] || drop=()
+  [[ "$dir" == /* ]] || return 1
+  darkirc_path_components_safe "$dir" || return 1
+  "${drop[@]}" env -i PATH="/usr/bin:/bin" TARGET_DIR="$dir" bash -c '
+    set -euo pipefail
+    dir="$TARGET_DIR"
+    [[ -d "$dir" && ! -L "$dir" ]] || exit 73
+    [[ "$(stat -c %u "$dir" 2>/dev/null || printf -- -1)" == "$(id -u)" ]] || exit 73
+    mode="$(stat -c %a "$dir" 2>/dev/null || true)"
+    [[ "$mode" =~ ^[0-7]+$ ]] || exit 73
+    (( (8#$mode & 022) == 0 )) && exit 0
+    chmod "g-w,o-w" -- "$dir"
+  '
+}
+
 patch_ssh_tool_allowlist() {
   local name="$1" caps_path hosts_json
   caps_path="$(tenant_state_dir "$name")/tools/ssh-tool.capabilities.json"
@@ -2807,6 +2839,12 @@ patch_ssh_tool_allowlist() {
   # (unreadable or corrupt source) must leave the installed caps untouched.
   staged="$(mktemp)" \
     || { say "WARNING: mktemp failed; ssh-tool allowlist left unchanged" >&2; return 0; }
+  # WI#1113: these patchers are also called outside install_wasm_tenant
+  # (configure-ssh, start-tenant), so they carry their own parent-mode
+  # normalization; the commit below otherwise fails with a warning and the
+  # installed caps keep the shipped allowlist.
+  tenant_dir_owned_parent_ok "$name" "${caps_path%/*}" \
+    || { say "WARNING: ${caps_path%/*} is not a tenant-owned, non-group-writable directory; ssh-tool allowlist left unchanged" >&2; return 0; }
   if tenant_jq "$name" --argjson hosts "$hosts_json" \
        '.capabilities.ssh.allowed_hosts = $hosts' "$caps_path" >"$staged" 2>/dev/null \
     && write_tenant_file_atomic "$name" "$caps_path" 600 owned-parent <"$staged"; then
@@ -2852,6 +2890,11 @@ patch_weechat_caps() {
   # (unreadable or corrupt source) must leave the installed caps untouched.
   staged="$(mktemp)" \
     || { say "WARNING: mktemp failed; weechat caps left unchanged" >&2; return 0; }
+  # WI#1113: start-tenant calls this directly, so normalize the parent here
+  # too; otherwise the commit below refuses and the channel keeps the shipped
+  # generic relay_url instead of the tenant's allocated port.
+  tenant_dir_owned_parent_ok "$name" "${caps_path%/*}" \
+    || { say "WARNING: ${caps_path%/*} is not a tenant-owned, non-group-writable directory; weechat caps left unchanged" >&2; return 0; }
   if tenant_jq "$name" --arg relay "$relay_url" --arg adapter "$adapter_url" \
        '.config.relay_url = $relay | .config.ws_adapter_url = $adapter' \
        "$caps_path" >"$staged" 2>/dev/null \
@@ -3494,6 +3537,10 @@ write_tenant_gotify_config() {
   config_path="$config_dir/gotify.json"
 
   sudo -u "$name" mkdir -p "$config_dir"
+  # WI#1113: that tenant-side mkdir takes the tenant account's umask, and the
+  # owned-parent writer below refuses a group/other-writable parent — so on a
+  # umask-002 host configure-gotify could not write its config at all.
+  tenant_dir_owned_parent_ok "$name" "$config_dir" || return 1
   gotify_url="$(printf '%s' "$gotify_url" | sed 's|/$||')"
   # Build the object with jq (WI#831 AJB-4): a title or URL containing `"`
   # or `\` used to break the hand-printed JSON, and the tool then fell back
@@ -3529,6 +3576,11 @@ configure_gotify_capabilities() {
 
   host="$(extract_host_from_url "$gotify_url")"
   [[ -n "$host" ]] || return 0
+
+  # WI#1113: normalize the parent first — configure-gotify calls this outside
+  # install_wasm_tenant, and an owned-parent writer refuses a group-writable
+  # parent, which would leave the installed caps on the shipped allowlist.
+  tenant_dir_owned_parent_ok "$name" "$tools_dir" || return 1
 
   # Stage the rewritten JSON first: a jq failure must leave the installed
   # caps untouched instead of publishing a partial stream.

@@ -495,7 +495,14 @@ extension_artifacts_write() {  # <state_dir> <repo> <tenant_name> [built-key ...
     return 1
   fi
   # 644 keeps the historical root-umask-022 mode; owned-parent accepts the
-  # tenant-owned <state>/tools directory without the private-0700 rule.
+  # tenant-owned <state>/tools directory without the private-0700 rule — but
+  # only once that directory carries no group/other write bits. It takes the
+  # tenant account's umask at creation, so a umask-002 host leaves it 0775 and
+  # the publish is refused with nothing written. Normalize it here too: this
+  # writer is the one that must never fail for a reason the parent mode alone
+  # explains, and its callers (the installers) already normalize before
+  # calling, so this is a no-op there (WI#1113).
+  tenant_dir_owned_parent_ok "$name" "${record%/*}" || rc=1
   write_tenant_file_atomic "$name" "$record" 644 owned-parent <"$staged" || rc=1
   rm -f -- "$staged"
   return "$rc"

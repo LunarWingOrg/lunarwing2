@@ -29,6 +29,12 @@ source "$SCRIPTS_DIR/mt-admin-lib/05-tenant-build.sh"
 # WI#1099: the record now publishes through the tenant-side atomic writer;
 # extract it from 06-env-generation.sh without sourcing the whole module.
 eval "$(sed -n '/^write_tenant_file_atomic()/,/^}/p' "$SCRIPTS_DIR/mt-admin-lib/06-env-generation.sh")"
+# WI#1113: the installer normalizes the artifact directory mode before
+# publishing (an owned-parent writer refuses a group/other-writable parent,
+# which a umask-002 tenant account produces). Extract the normalizer and the
+# ancestor walk it shares with the writer.
+eval "$(sed -n '/^tenant_dir_owned_parent_ok()/,/^}/p' "$SCRIPTS_DIR/mt-admin-lib/06-env-generation.sh")"
+eval "$(sed -n '/^darkirc_path_components_safe()/,/^}/p' "$SCRIPTS_DIR/mt-admin-lib/05-tenant-build.sh")"
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mt-admin-refresh-preserves.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT

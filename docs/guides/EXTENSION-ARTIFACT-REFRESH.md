@@ -58,6 +58,22 @@ root-private `mktemp`, then publishes it through the fleet-standard
 symlink at the destination and renames into place. A failed producer leaves the
 committed record untouched and no temp file behind.
 
+Ownership is not the only precondition. `write_tenant_file_atomic`'s
+`owned-parent` policy also refuses a parent directory carrying group or other
+write bits, and mt-admin creates `<state>/tools` and `<state>/channels` with a
+tenant-side `mkdir -p`, so they take the *tenant account's* umask: on a host
+configured with user-private groups (`USERGROUPS_ENAB yes` + `UMASK 002`) they
+land `0775` and every publish into them was refused. The install therefore
+normalizes the mode — `tenant_dir_owned_parent_ok` clears the group/other write
+bits as the tenant, never adds write bits, and refuses a foreign-owned or
+symlinked directory — right after the ownership handoff, and again in
+`patch_weechat_caps`, `patch_ssh_tool_allowlist` and
+`configure_gotify_capabilities`, which also run from `start-tenant`,
+`configure-ssh` and `configure-gotify` (WI#1113). Publishing the record is
+fatal: an install that cannot land it exits non-zero instead of reporting
+success for a state that verifies `UNVERIFIED` on every run. `install-wasm-all`
+contains a per-tenant failure in a subshell and reports the fleet status.
+
 ## Refresh policy between daemon releases
 
 `upgrade-tenant` (and the `upgrade-tenant*.sh` wrappers) already requires a
