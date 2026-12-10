@@ -82,6 +82,104 @@ version_is_older() {  # <installed> <baseline>
 
 artifact_sha256() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
 
+# Whether a record's `file` field names one artifact inside its own artifact
+# directory. The record is tenant-writable and this probe runs as root, so a
+# value carrying a path component must be rejected before anything resolves it
+# (WI#1100).
+artifact_file_is_safe() {  # <file>
+  [[ -n "$1" && "$1" != */* && "$1" =~ ^[A-Za-z0-9._-]+\.wasm$ ]]
+}
+
+artifact_dir_for() {  # <state_dir> <kind>
+  if [[ "$2" == channels ]]; then
+    printf '%s/channels' "$1"
+  else
+    printf '%s/tools' "$1"
+  fi
+}
+
+# Capabilities sidecar the checkout's registry manifest declares for one
+# extension. Trusted checkout policy, unlike the tenant-writable record.
+registry_capabilities() {  # <repo> <kind> <registry_name>
+  local manifest="$1/registry/$2/$3.json"
+  [[ -f "$manifest" ]] || return 0
+  jq -r '.source.capabilities // empty' "$manifest" 2>/dev/null || true
+}
+
+# Whether the checkout's registry says this installed artifact ships a
+# capabilities sidecar. Resolved from the artifact actually on disk and the
+# trusted checkout, never from the record's own registry identity, which the
+# tenant can set to "unknown" to waive the requirement (WI#1100).
+artifact_caps_required() {  # <repo> <kind> <file>
+  local repo="$1" kind="$2" file="$3"
+  [[ "$kind" == channels ]] || kind=tools
+  local registry_name
+  registry_name="$(registry_name_for_stem "$repo" "$kind" "${file%.wasm}")"
+  [[ -f "$repo/registry/$kind/$registry_name.json" ]] || return 1
+  [[ -n "$(registry_capabilities "$repo" "$kind" "$registry_name")" ]]
+}
+
+# Open one tenant-owned file and bind the containment check and the read to the
+# same object (WI#1100): the directory must resolve directly under the tenant
+# state directory and the descriptor must resolve inside it. Callers read
+# through /proc/self/fd/<fd>, so a swap after the check cannot redirect the
+# read. The open is read-only and never creates a file, so absence stays
+# absence. Returns 0 and sets <fdvar>; 1 when absent/unopenable; 2 when present
+# but not a contained regular file (never read).
+artifact_open_contained() {  # <state_dir> <kind> <name> <fdvar>
+  local state_dir="$1" kind="$2" name="$3" fdvar="$4"
+  local dir state_canon dir_canon new_fd resolved
+  dir="$(artifact_dir_for "$state_dir" "$kind")"
+  state_canon="$(realpath -e -- "$state_dir" 2>/dev/null)" || return 2
+  dir_canon="$(realpath -e -- "$dir" 2>/dev/null)" || return 1
+  [[ "$dir_canon" == "$state_canon/$kind" ]] || return 2
+  [[ "$name" != */* ]] || return 2
+  [[ -e "$dir/$name" || -L "$dir/$name" ]] || return 1
+  # A FIFO, device or directory is refused before the open so root never blocks
+  # on a tenant-planted pipe; the descriptor is re-validated below.
+  [[ -f "$dir/$name" ]] || return 2
+  exec {new_fd}<"$dir/$name" 2>/dev/null || return 1
+  resolved="$(readlink -- "/proc/self/fd/$new_fd" 2>/dev/null || true)"
+  if [[ -z "$resolved" || "$resolved" != "$dir_canon/"* || ! -f "/proc/self/fd/$new_fd" ]]; then
+    eval "exec ${new_fd}<&-"
+    return 2
+  fi
+  eval "$fdvar=$new_fd"
+}
+
+artifact_release_fd() {  # <fd>
+  [[ -n "${1:-}" ]] || return 0
+  eval "exec ${1}<&-" 2>/dev/null || true
+}
+
+# Version declared by one artifact's capabilities sidecar, read through a
+# contained descriptor. Prints the version (empty when the sidecar declares
+# none); returns 0 when read, 1 when the sidecar is absent, 2 when it is
+# present but unusable (outside the artifact directory, or not a JSON object).
+artifact_caps_version() {  # <state_dir> <kind> <caps_name>
+  local state_dir="$1" kind="$2" caps_name="$3"
+  local caps_fd="" open_rc=0 version=""
+  artifact_open_contained "$state_dir" "$kind" "$caps_name" caps_fd
+  open_rc=$?
+  if [[ "$open_rc" -ne 0 ]]; then
+    return "$open_rc"
+  fi
+  if ! jq -e 'type == "object"' "/proc/self/fd/$caps_fd" >/dev/null 2>&1; then
+    artifact_release_fd "$caps_fd"
+    return 2
+  fi
+  version="$(jq -r '.version // empty' "/proc/self/fd/$caps_fd" 2>/dev/null || true)"
+  artifact_release_fd "$caps_fd"
+  printf '%s' "$version"
+}
+
+# Decode one base64 field from the record query: fields are carried one per
+# line so no tenant-controlled byte can forge a column or row boundary.
+record_field() {  # <base64>
+  [[ -n "${1:-}" ]] || return 0
+  printf '%s' "$1" | base64 -d 2>/dev/null || true
+}
+
 checkout_release() {  # <repo>
   sed -n 's/^version = "\(.*\)"$/\1/p' "$1/Cargo.toml" 2>/dev/null | head -n1
 }
