@@ -475,14 +475,21 @@ realpath() { printf '%s\n' "$EXPECTED_EXE"; }
 # false the stale child survives (a foreign/failed restart) and must still fail.
 
 BRIDGE_RESTARTS="$fixture/bridge-restarts"
+STACK_STARTS="$fixture/stack-starts"
 : >"$BRIDGE_RESTARTS"
+: >"$STACK_STARTS"
+# WI#1091: a repair the restart did not actually perform must stay detectable.
+# The restart exit code is deliberately not trusted by the production code, so
+# the fixture records the unit, may fail, and may leave the stale child behind.
 _record_bridge_restart() {
 
   printf '%s\n' "$1" >>"$BRIDGE_RESTARTS"
   if [[ "${RESTART_REPLACES_BRIDGE:-false}" == true ]]; then
     LISTENER_EXE="$EXPECTED_EXE"
   fi
+  [[ "${RESTART_RC:-0}" -eq 0 ]]
 }
+_record_stack_start() { printf '%s\n' "$1" >>"$STACK_STARTS"; }
 _systemctl_user() {
   case "${2:-}" in
     restart) _record_bridge_restart "$3" ;;
@@ -520,8 +527,8 @@ readlink() {
   esac
 }
 sleep() { :; }
-start_tenant_systemd() { :; }
-start_tenant_openrc() { :; }
+start_tenant_systemd() { _record_stack_start systemd; }
+start_tenant_openrc() { _record_stack_start openrc; }
 ensure_init_system() { :; }
 start_tenant() { _start_tenant_init_services "$1"; }
 
@@ -551,9 +558,14 @@ for INIT_SYSTEM in systemd openrc; do
   fi
   : >"$DAEMON_STOPS"
 
+  # The managed child is the sole listener and holds a deleted executable, so
+  # the repair runs; with RESTART_REPLACES_BRIDGE=false it cannot replace the
+  # child, and the start must be refused before the stack comes up.
+  : >"$STACK_STARTS"
   LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
   run_start
-  if [[ "$START_RC" -ne 0 && "$START_OUTPUT" == *"$OLD_EXE"* ]]; then
+  if [[ "$START_RC" -ne 0 && ! -s "$STACK_STARTS" \
+      && "$START_OUTPUT" == *'still running a stale executable'* ]]; then
     pass "$INIT_SYSTEM start rejects a deleted managed executable"
   else
     fail "$INIT_SYSTEM deleted-exe start (rc=$START_RC): $START_OUTPUT"
@@ -570,12 +582,13 @@ for INIT_SYSTEM in systemd openrc; do
   FAIL_PROC_STAT=false
 
   # WI#1091: the exact upgrade failure. The managed child outlived a rebuild,
-  # so its inode is stale; one restart must replace it so start converges
-  # instead of stopping an otherwise healthy tenant.
+  # so its inode is stale; the repair must replace it before the daemon is
+  # started, and start must converge instead of stopping a healthy tenant.
   : >"$DAEMON_STOPS"
   : >"$BRIDGE_RESTARTS"
+  : >"$STACK_STARTS"
   LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
-  RESTART_REPLACES_BRIDGE=true
+  RESTART_REPLACES_BRIDGE=true RESTART_RC=0
   run_start
   expected_unit=xmpp-bridge-fixture
   [[ "$INIT_SYSTEM" != systemd ]] || expected_unit+=.service
@@ -591,7 +604,57 @@ for INIT_SYSTEM in systemd openrc; do
   else
     fail "$INIT_SYSTEM converged start still stopped the daemon: $(cat "$DAEMON_STOPS")"
   fi
+  # The repair must land before the daemon starts, or the daemon polls the
+  # superseded build for the whole start window. Compare mtimes with real stat:
+  # the fixture's own stat stub answers the identity probes.
+  restart_mtime="$(command stat -c %Y -- "$BRIDGE_RESTARTS" 2>/dev/null || echo 0)"
+  start_mtime="$(command stat -c %Y -- "$STACK_STARTS" 2>/dev/null || echo 0)"
+  if [[ -s "$BRIDGE_RESTARTS" && -s "$STACK_STARTS" && "$restart_mtime" -le "$start_mtime" \
+      && "$(cat "$BRIDGE_RESTARTS")" == "$expected_unit" ]]; then
+    pass "$INIT_SYSTEM repairs the stale bridge before the stack starts"
+  else
+    fail "$INIT_SYSTEM repair ordering: restarts=$(cat "$BRIDGE_RESTARTS" 2>/dev/null) starts=$(cat "$STACK_STARTS" 2>/dev/null)"
+  fi
   RESTART_REPLACES_BRIDGE=false
+  : >"$DAEMON_STOPS"
+
+  # WI#1091: the enforcement case. A restart that reports success but leaves the
+  # stale child in place must not be trusted, and the stack must not be started
+  # against it: verification can still pass on the old build (one without
+  # identity fields, or one whose reported commit matches), so only measured
+  # identity may authorize the start.
+  : >"$BRIDGE_RESTARTS"
+  : >"$STACK_STARTS"
+  LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$OLD_EXE"
+  RESTART_REPLACES_BRIDGE=false RESTART_RC=0
+  IDENTITY_SUPPORT=no STATUS_FIELDS=no
+  run_start
+  if [[ "$START_RC" -ne 0 && -s "$DAEMON_STOPS" && ! -s "$STACK_STARTS" \
+      && "$START_OUTPUT" == *'still running a stale executable'* ]]; then
+    pass "$INIT_SYSTEM refuses to start the stack when the repair did not replace the bridge"
+  else
+    fail "$INIT_SYSTEM unconfirmed repair (rc=$START_RC, stops=$(cat "$DAEMON_STOPS")): $START_OUTPUT"
+  fi
+  # The refused start must not claim the repair succeeded.
+  if [[ "$START_OUTPUT" != *'the repair replaced the stale executable'* ]]; then
+    pass "$INIT_SYSTEM an unconfirmed repair does not report a replaced bridge"
+  else
+    fail "$INIT_SYSTEM unconfirmed repair reported success: $START_OUTPUT"
+  fi
+  # Same shape with a restart that fails outright: the warning path must still
+  # end in a refused start rather than a running daemon.
+  : >"$BRIDGE_RESTARTS"
+  : >"$STACK_STARTS"
+  : >"$DAEMON_STOPS"
+  RESTART_REPLACES_BRIDGE=false RESTART_RC=1
+  run_start
+  if [[ "$START_RC" -ne 0 && -s "$DAEMON_STOPS" && ! -s "$STACK_STARTS" \
+      && "$START_OUTPUT" == *'could not restart xmpp-bridge-fixture'* ]]; then
+    pass "$INIT_SYSTEM a failed restart still refuses to start the stack"
+  else
+    fail "$INIT_SYSTEM failed restart (rc=$START_RC, stops=$(cat "$DAEMON_STOPS")): $START_OUTPUT"
+  fi
+  IDENTITY_SUPPORT=yes STATUS_FIELDS=yes RESTART_RC=0
   : >"$DAEMON_STOPS"
 
   LISTENER_EXE="$EXPECTED_EXE"
@@ -612,6 +675,20 @@ for INIT_SYSTEM in systemd openrc; do
     fail "$INIT_SYSTEM pre-WI#970 build start (rc=$START_RC): $START_OUTPUT"
   fi
   IDENTITY_SUPPORT=yes STATUS_FIELDS=yes
+
+  # A same-inode, different-path bridge must be ACCEPTED: the inode proves it
+  # is the file now on disk, while a path-string comparison would reject it
+  # (the shape a hardlink or bind-mount presents). A path-only fix therefore
+  # cannot pass this case.
+  STATUS_COMMIT=abc12345
+  LISTENER_PID=4202 MANAGED_PID=4202 LISTENER_EXE="$fixture/hardlinked-xmpp-bridge"
+  run_start
+  if [[ "$START_RC" -eq 0 ]]; then
+    pass "$INIT_SYSTEM accepts a same-inode bridge reached through another path"
+  else
+    fail "$INIT_SYSTEM same-inode/different-path (rc=$START_RC): $START_OUTPUT"
+  fi
+  LISTENER_EXE="$EXPECTED_EXE"
 
   STATUS_COMMIT=old00000
   run_start
@@ -645,9 +722,11 @@ if [[ -x "$live_binary" ]]; then
   cp "$live_binary" "$fixture/live-bridge"
   "$fixture/live-bridge" 30 &
   live_pid=$!
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  # Do not race the child's exec: /proc/<pid>/exe still names the parent shell
+  # until the binary is actually executed (MR !3109 review AWE-3).
+  for _ in $(seq 1 100); do
     [[ "$(command readlink -- "/proc/$live_pid/exe" 2>/dev/null)" == "$fixture/live-bridge" ]] && break
-    command sleep 0.05
+    command sleep 0.01
   done
   if _exe_matches_path "$live_pid" "$fixture/live-bridge"; then
     pass 'inode identity holds for the binary actually running'

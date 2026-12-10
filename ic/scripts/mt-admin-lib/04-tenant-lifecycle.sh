@@ -1310,13 +1310,19 @@ _start_tenant_init_services() {
   expected_exe="$(_tenant_xmpp_expected_exe "$name")" || expected_exe=""
   # WI#1091: a bridge child that survived a rebuild of its own path holds the
   # old inode, and `start` on an already-running unit is a no-op, so an
-  # otherwise successful upgrade could never converge. Repair that before the
-  # stack starts, and refuse to keep the daemon up unless the replacement is
-  # positively confirmed below: an unconfirmed repair must not leave a daemon
-  # polling a bridge that may still be the superseded build.
+  # otherwise successful upgrade could never converge. Repair that here, before
+  # the daemon is started, and confirm the replacement actually happened: a
+  # no-op or failed restart leaves the old child in place, and starting the
+  # stack anyway would let the daemon poll the superseded build.
   if [[ -n "$expected_exe" ]] \
       && _repair_stale_xmpp_bridge "$name" "$expected_exe" "before the stack start"; then
     repaired=1
+    if _tenant_xmpp_bridge_is_stale "$name" "$expected_exe"; then
+      say "ERROR: xmpp-bridge-${name} is still running a stale executable after the repair attempt; refusing to start the stack against it. repair: $0 restart-tenant $name" >&2
+      _stop_daemon_on_unverified_bridge "$name" "the bridge repair could not be confirmed"
+      return 1
+    fi
+    say "verified xmpp-bridge-${name}: the repair replaced the stale executable" >&2
   fi
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
     start_tenant_systemd "$name" || return 1
@@ -1328,26 +1334,12 @@ _start_tenant_init_services() {
         && _repair_stale_xmpp_bridge "$name" "$expected_exe" "after the stack start"; then
       # The child went stale while the stack was coming up. A genuine hijack is
       # unaffected, because a restart cannot dislodge a foreign listener.
-      repaired=1
       verify_tenant_xmpp_bridge "$name" \
         || { _stop_daemon_on_unverified_bridge "$name" "post-repair verification failed"; return 1; }
-    else
-      _stop_daemon_on_unverified_bridge "$name" "post-start verification failed"
-      return 1
+      return 0
     fi
-  fi
-  if [[ "$repaired" -eq 1 ]]; then
-    # Enforcement (WI#1091): the repair is not trusted on the restart's exit
-    # code alone. An upgrade can rebuild the bridge between the repair and the
-    # start above, and a no-op or failed restart leaves the old child in place,
-    # so require positively measured device+inode identity for the init-managed
-    # bridge child before the daemon is allowed to keep running.
-    if [[ -n "$expected_exe" ]] && _tenant_xmpp_bridge_is_stale "$name" "$expected_exe"; then
-      say "ERROR: xmpp-bridge-${name} is still running a stale executable after the repair attempt; refusing to leave the daemon polling it. repair: $0 restart-tenant $name" >&2
-      _stop_daemon_on_unverified_bridge "$name" "the bridge repair could not be confirmed"
-      return 1
-    fi
-    say "verified xmpp-bridge-${name}: the repair replaced the stale executable" >&2
+    _stop_daemon_on_unverified_bridge "$name" "post-start verification failed"
+    return 1
   fi
   return 0
 }
