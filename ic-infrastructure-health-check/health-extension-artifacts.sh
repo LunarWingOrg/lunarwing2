@@ -80,6 +80,16 @@ version_is_older() {  # <installed> <baseline>
   [[ "$(printf '%s\n%s\n' "$installed" "$baseline" | sort -V | head -n1)" == "$installed" ]]
 }
 
+# Whether a version value names no version at all: the empty string
+# `artifact_caps_version` prints for a sidecar that declares none (`{}`,
+# `{"version":null}`) or the `unknown` sentinel the record fields carry. This is
+# the same predicate as `extension_version_is_absent` in
+# scripts/mt-admin-lib/18-extension-artifacts.sh: `verify-extensions` and this
+# component must agree on identical on-disk state (WI#1114).
+version_is_absent() {  # <version>
+  [[ -z "$1" || "$1" == "unknown" ]]
+}
+
 artifact_sha256() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
 
 # Whether a record's `file` field names one artifact inside its own artifact
@@ -591,16 +601,17 @@ probe_one() {  # <tenant> <state_dir> <repo>
         continue
       fi
       baseline="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
-      if [[ -z "$actual_version" ]]; then
+      if version_is_absent "$actual_version"; then
         # No declared version while the checkout ships a baseline: the
         # artifact's identity cannot be compared with anything trusted, so it
-        # is not current (WI#1100).
-        if [[ -n "$baseline" ]]; then
+        # is not current (WI#1100). The predicate covers both shapes a missing
+        # version takes, so the CLI and this component cannot disagree (WI#1114).
+        if ! version_is_absent "$baseline"; then
           inst_issues+=("$key: capabilities declare no version; cannot compare with registry baseline $baseline (action: $ACTION <tenant>)")
           drift=$((drift + 1))
           continue
         fi
-      elif [[ -n "$baseline" ]] && version_is_older "$actual_version" "$baseline"; then
+      elif ! version_is_absent "$baseline" && version_is_older "$actual_version" "$baseline"; then
         # The installed build's own version against the baseline the checkout
         # ships. Comparing it with the record instead is circular: that field
         # was copied from this same caps file when the record was written.
