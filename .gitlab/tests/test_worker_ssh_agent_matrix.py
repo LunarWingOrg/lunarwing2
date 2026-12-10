@@ -18,9 +18,16 @@ Dockerfile discovery. An enabled lane must match a repo-root `*4lunarwing`
 Dockerfile and provide the SSH capability proofs. No container runtime is required:
 capability resolution is proven by executing the exact `command -v ssh` probe
 against a PATH shim, which is the same decision the in-image probe makes.
+
+The mount site is additionally pinned by COUNT, not by a symbol grep: the
+socket env var may appear exactly once across the whole mt-admin library, and
+that one site must be guarded by worker_receives_ssh_agent. A symbol grep
+alone would still pass if a second per-lane mount list were reintroduced
+beside the helper.
 """
 
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -28,6 +35,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD_LIB = ROOT / "ic/scripts/mt-admin-lib/05-tenant-build.sh"
 MOUNT_LIB = ROOT / "ic/scripts/mt-admin-lib/09-worker-config.sh"
+LIB_DIR = ROOT / "ic/scripts/mt-admin-lib"
+SOCKET_ENV = "SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock"
 
 # Lane name -> its repo-root lane directory, e.g. {"pebble":
 # "pebble4lunarwing"}. Deriving the universe here (instead of a tuple somebody
@@ -62,6 +71,29 @@ def require_socket_lane_dockerfiles(enabled: list[str]) -> None:
     missing = sorted(set(enabled) - LANE_DIRS.keys())
     if missing:
         raise AssertionError(f"SSH agent lanes without a discovered Dockerfile: {', '.join(missing)}")
+
+
+def socket_mount_sites(lib_dir: pathlib.Path = LIB_DIR) -> dict[str, str]:
+    """Every mt-admin library line that hands a worker the agent socket.
+
+    Keyed by file name so the caller can assert BOTH that the sole site is
+    09-worker-config.sh and that it is the helper-guarded one. Comment lines
+    are excluded: only real code may mount the socket.
+    """
+    sites: dict[str, str] = {}
+    for path in sorted(lib_dir.glob("*.sh")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if SOCKET_ENV in line and not line.lstrip().startswith("#"):
+                sites.setdefault(path.name, line.strip())
+    return sites
+
+
+def mount_site_is_helper_guarded(source: str) -> bool:
+    """True when the socket mount sits inside an `if worker_receives_ssh_agent`
+    block rather than behind a per-lane list of its own."""
+    guard = re.search(r"if\s+worker_receives_ssh_agent\s+\"\$worker\";\s*then", source)
+    mount = source.find(SOCKET_ENV)
+    return guard is not None and mount > guard.end()
 
 
 # Lanes the helper is contractually expected to EXCLUDE, per the WI#1097
@@ -104,8 +136,33 @@ class SshAgentMatrixTests(unittest.TestCase):
         # The deny-list must be gone: the mount site derives from the helper,
         # not from its own lane list.
         self.assertIn("worker_receives_ssh_agent", self.mount_site)
-        self.assertIn('SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock', self.mount_site)
+        self.assertIn(SOCKET_ENV, self.mount_site)
         self.assertNotIn('"$worker" != "kimi" && "$worker" != "lunardepth"', self.mount_site)
+
+    def test_socket_mount_exists_once_and_only_behind_the_helper(self):
+        # A symbol grep over the library cannot see a SECOND per-lane mount
+        # list reintroduced beside the helper (study-lane review finding 1).
+        # Count real (non-comment) socket mounts across every mt-admin module:
+        # exactly one, in 09-worker-config.sh, guarded by the shared helper.
+        sites = socket_mount_sites()
+        self.assertEqual(sorted(sites), ["09-worker-config.sh"],
+                         f"expected exactly one socket mount site, found {sorted(sites)}")
+        self.assertTrue(mount_site_is_helper_guarded(self.mount_site),
+                        "the socket mount is not inside an "
+                        "`if worker_receives_ssh_agent \"$worker\"` block")
+
+    def test_mount_site_guard_is_rejected_when_the_helper_is_bypassed(self):
+        # Negative leg: a mount that precedes the helper guard (or sits outside
+        # one) must not pass mount_site_is_helper_guarded, so the assertion
+        # above actually discriminates.
+        bypassed = (
+            'TASK_MOUNTS+=(-e "SSH_AUTH_SOCK=/tmp/ssh-agent/ssh-agent.sock")\n'
+            'if worker_receives_ssh_agent "$worker"; then\n'
+            "  :\nfi\n"
+        )
+        self.assertFalse(mount_site_is_helper_guarded(bypassed))
+        ungated = f'TASK_MOUNTS+=(-e "{SOCKET_ENV}")\n'
+        self.assertFalse(mount_site_is_helper_guarded(ungated))
 
     def test_every_socket_lane_has_a_build_time_capability_gate(self):
         # worker_ssh_client_smoke is gated on the SAME helper, so every enabled
