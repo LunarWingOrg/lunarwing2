@@ -465,6 +465,57 @@ else
   bad "the managed-install control failed with explicit build evidence" "expected a rebuilt artifact"
 fi
 
+# ── WI#1113: a group-writable state dir (umask-002 tenant account) ──────────
+# mt-admin creates <state>/tools with a tenant-side mkdir, so the directory
+# takes the *tenant account's* umask: 0775 on a host with user-private groups.
+# The owned-parent writer refuses a parent carrying group/other write bits, so
+# every record publish returned 73 with nothing written while the install still
+# printed success and exited 0 — and verify reported UNVERIFIED forever, with
+# refresh-extensions re-entering the same path. The installer must normalize
+# the mode and must not report success when the record cannot be published.
+umask_state="$ROOT/fixture_state-umask"
+mkdir -p "$umask_state/tools" "$umask_state/channels"
+if [[ "$(id -un)" == root ]]; then
+  chown -R "$fixture_tenant" "$umask_state"
+fi
+chmod 775 "$umask_state/tools" "$umask_state/channels"
+if (
+  fixture_state="$umask_state"
+  PATH="$fixture_path" install_wasm_tenant demo >/dev/null 2>&1 || exit 2
+); then
+  ok "an install into a group-writable state dir succeeds"
+else
+  bad "the install into a group-writable state dir failed" "$umask_state"
+fi
+assert_eq "$(stat -c %a "$umask_state/tools")" "755" \
+  "the installer clears the group write bit on the tools directory"
+assert_eq "$(stat -c %a "$umask_state/channels")" "755" \
+  "the installer clears the group write bit on the channels directory"
+assert_eq "$(jq -r '.artifacts | type' "$(extension_artifacts_file "$umask_state")" 2>/dev/null || echo missing)" \
+  "object" "the install publishes provenance on a group-writable state dir"
+assert_eq "$(artifact_field "$umask_state" shell-tool rebuilt)" "false" \
+  "the published record carries the standalone install's real provenance"
+# A standalone install records copied bytes as unverified, so verification
+# still exits nonzero — what must not happen is the record-independent
+# baseline scan, which is what a missing record degrades to.
+umask_verify_output="$(extension_artifacts_verify "$umask_state" "$fixture_repo" 2>&1)" || true
+if [[ "$umask_verify_output" == *"no installed-artifact record"* ]]; then
+  bad "verification reads the published record instead of falling back to the baseline scan" \
+    "$umask_verify_output"
+else
+  ok "verification reads the published record instead of falling back to the baseline scan"
+fi
+assert_contains "$umask_verify_output" "shell-tool" \
+  "verification reports the installed artifact from the record"
+
+# An install that cannot publish its record must not report success.
+(
+  fixture_state="$umask_state"
+  extension_artifacts_write() { return 1; }
+  PATH="$fixture_path" install_wasm_tenant demo >/dev/null 2>&1
+) && bad "an install with an unpublishable record reported success" \
+  || ok "an install with an unpublishable record fails instead of exiting 0"
+
 if [[ "$fail" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$fail"
   exit 1
