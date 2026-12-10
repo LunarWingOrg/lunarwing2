@@ -578,6 +578,70 @@ cat >"$repo/registry/tools/shell.json" <<'JSON'
 {"name":"shell","version":"2.2.4"}
 JSON
 
+# --- WI#1114: a sidecar that declares no version must not verify ---
+# `extension_artifact_caps_version` prints the empty string for a sidecar with
+# no `version` (or `version: null`), so a guard keyed on the `unknown` sentinel
+# never fired and the stripped sidecar verified OK with exit 0. The sidecars are
+# tenant-owned, so a tenant can strip one and keep a green verify, which also
+# keeps it out of the refresh loop (refresh only runs for a failing verify).
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
+for versionless_caps in '{}' '{"version":null}'; do
+  printf '%s\n' "$versionless_caps" >"$state/tools/shell-tool.capabilities.json"
+  if versionless_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+    bad "a sidecar declaring no version verified ($versionless_caps)" "$versionless_output"
+  else
+    ok "a sidecar declaring no version degrades verification ($versionless_caps)"
+  fi
+  assert_contains "$versionless_output" \
+    "DRIFT: shell-tool: capabilities declare no version; cannot compare with registry baseline 2.2.4" \
+    "the versionless-sidecar diagnostic names the registry baseline ($versionless_caps)"
+  assert_contains "$versionless_output" \
+    "action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'" \
+    "the versionless-sidecar diagnostic carries the actionable command ($versionless_caps)"
+  assert_not_contains "$versionless_output" "OK: shell-tool" \
+    "a versionless sidecar is never reported OK ($versionless_caps)"
+
+  # The exact shape the dead guard missed: a record rewritten *from* the
+  # stripped sidecar carries `artifact_version: unknown`, so no leg compared
+  # anything and verification exited 0 with `OK: shell-tool ()`. This is the
+  # state `refresh-extension-artifacts.sh` never refreshes (WI#1114).
+  extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
+  if rewritten_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+    bad "a record rewritten from the stripped sidecar verified ($versionless_caps)" "$rewritten_output"
+  else
+    ok "a record rewritten from the stripped sidecar degrades verification ($versionless_caps)"
+  fi
+  assert_contains "$rewritten_output" \
+    "DRIFT: shell-tool: capabilities declare no version; cannot compare with registry baseline 2.2.4" \
+    "the rewritten-record diagnostic names the registry baseline ($versionless_caps)"
+done
+
+# A tenant that strips the sidecar and forges a version into the record must get
+# the same baseline-named drift, not a record-mismatch line with an empty
+# version: `verify-extensions` and the health component report one state.
+jq '.artifacts["shell-tool"].artifact_version = "2.2.4"' "$record" >"$record.tmp"
+mv "$record.tmp" "$record"
+own_as_fixture_tenant "$record"
+if forged_versionless="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a forged record version rescued a versionless sidecar" "$forged_versionless"
+else
+  ok "a forged record version cannot rescue a versionless sidecar"
+fi
+assert_contains "$forged_versionless" \
+  "DRIFT: shell-tool: capabilities declare no version; cannot compare with registry baseline 2.2.4" \
+  "the forged-record case reports the same baseline-named drift"
+
+# NEGATIVE CONTROL: a populated version equal to the baseline still verifies OK.
+cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
+extension_artifacts_write "$state" "$repo" "$FIXTURE_TENANT" tools/shell-tool channels/xmpp
+if control_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  ok "a populated version equal to the baseline still verifies"
+else
+  bad "the no-version guard flagged a healthy artifact" "$control_output"
+fi
+assert_contains "$control_output" "OK: shell-tool (2.2.4)" \
+  "the healthy artifact is still reported OK with its version"
+
 # A planted FIFO at a recorded artifact name must not block root, and must not
 # be created by the verifier when it is absent.
 fifo_state="$ROOT/fifo-state"
