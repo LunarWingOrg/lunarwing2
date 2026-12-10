@@ -172,6 +172,17 @@ the health component therefore treat it as a claim to be corroborated:
   must resolve directly under the tenant state directory. A tenant swapping the
   path after the check cannot redirect the read, a symlink is never followed,
   and the open is read-only so an absent artifact stays absent.
+- The open itself is non-blocking (WI#1116). The `-f` type test and the open are
+  two steps on a path the tenant owns, so a tenant flipping the path to a FIFO
+  between them used to land root in a blocking open — and nothing in
+  `verify-extensions` has a timeout, so the operator command hung indefinitely
+  and the health tick fell through to the orchestrator's 30s timeout, reporting
+  the whole component `unknown` instead of a degraded-with-a-cause line. The
+  open now runs through a small `O_NONBLOCK|O_NOFOLLOW` helper that `fstat()`s
+  the descriptor and reports only a regular file, so a FIFO that wins the race
+  is `DRIFT` rather than a hang. The helper needs `python3`; without it the
+  artifact is reported as not a contained regular file rather than opened
+  unsafely.
 - Record rows are carried as base64 fields, one per line, so no byte in a
   tenant-authored value can forge a column or row boundary; record keys that
   are not plain tokens are rejected because they are printed in the report.
