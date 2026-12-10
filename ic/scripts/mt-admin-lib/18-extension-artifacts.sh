@@ -212,6 +212,16 @@ extension_version_is_older() {  # <installed> <baseline>
   [[ "$(printf '%s\n%s\n' "$installed" "$baseline" | sort -V | head -n 1)" == "$installed" ]]
 }
 
+# Whether a version value names no version at all. `extension_artifact_caps_version`
+# prints the empty string for a sidecar that declares none (`{}`, `{"version":null}`),
+# while the absent/optional-sidecar paths and `extension_registry_version` use the
+# `unknown` sentinel; both mean "no version to compare" and must take the same
+# branch (WI#1114). Keying a guard on the sentinel alone left the empty string
+# reading as a healthy artifact.
+extension_version_is_absent() {  # <version>
+  [[ -z "$1" || "$1" == "unknown" ]]
+}
+
 # For a state dir with no provenance record (a pre-WI#1085 install), compare
 # each installed capabilities version with the registry baseline shipped by the
 # checkout. Prints one LAGGING line per artifact behind the baseline and
