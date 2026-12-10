@@ -183,6 +183,12 @@ and treating `parameters` as optional detail.
 
 ## Failure modes worth designing for
 
+> **The one rule.** `POST /api/chat/approval` returns `202` for everything the
+> agent loop will look at, and `404` for everything it will not. `202` is
+> *accepted, not resolved*; `404` is the only stale signal on the wire; `400`
+> is always a bug in the caller. Never drive the lamp from the status code —
+> drive it from `gate_resolved`.
+
 **Gateway restart mid-approval.** Gates may be persisted (`GatePersistence`) or
 in-memory. On restart, re-poll; the `request_id` is stable so a pending key
 re-renders with the same identity. A key whose gate vanished should render
@@ -190,11 +196,31 @@ re-renders with the same identity. A key whose gate vanished should render
 under the user's finger.
 
 **Stale press.** The user presses approve on a gate that expired two seconds
-ago. `take_verified` returns `Expired`, the handler 400s. The bridge should
-catch that and flash red rather than surface a stack trace.
+ago. The gate is already filtered out of the lookup, so the handler answers
+`404 No pending approval matches this request_id` — **not** `400`, and with no
+`Expired` marker in the body. `take_verified`'s `Expired` branch is real but
+unreachable from HTTP: it only fires in `resolve_gate`, for a submission that
+was queued while the gate was still live. Treat `404` as "already gone" and
+render the key inert. Do not write `catch 400 -> flash red`: a `400` here is
+never staleness, and the expired press that *would* have flashed red returns
+`404`.
 
-**Double press.** `take_verified` is atomic — the second press gets
-`RequestIdMismatch`. Also benign. Treat both errors as "already gone."
+**Double press.** Two presses, two `202`s. The first press only queues a
+message; the gate stays in the store until the agent loop dequeues it, so the
+second press still finds a live gate and is accepted just as happily. The
+`RequestIdMismatch` — or `Expired`, if the first resolution won and the gate
+aged out meanwhile — surfaces as an `engine_err("stale", …)` turn reply string
+that the HTTP client never sees. So the bridge cannot detect the loser from the
+POST at all. Idempotency has to come from the bridge: mark a key
+"submitted" on `202` and ignore further presses until `gate_resolved` or the
+gate disappearing from `pending-gates` clears it.
+
+**Resolution that fails after a `202`.** Because the checks run in the agent
+loop, a queued approval can still be rejected for channel authorization,
+expiry, or a thread that terminated in between. The POST already returned
+`202`; the only feedback is the `gate_resolved` event (`expired`,
+`thread_terminated`) or an `error` event. A bridge that treats `202` as
+"approved" will show green for an approval that never executed.
 
 **Wrong user.** If the keypad runs as a shared device but the token belongs to
 one user, only that user's gates appear. That's correct behaviour, worth stating.
