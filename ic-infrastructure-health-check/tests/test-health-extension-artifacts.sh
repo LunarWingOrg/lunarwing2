@@ -310,6 +310,47 @@ assert_eq "$rc" "1" "a pre-record install older than the baseline is detected"
 assert_contains "$output" "installed build 2.2.2 lags registry baseline 2.2.4" \
   "the pre-record diagnostic names both versions"
 
+# ── WI#1117: a deleted sidecar must not read as "healthy, checked 0" ────────
+# The no-record branch is driven by the sidecars, so an installed artifact
+# whose tenant-owned sidecar is gone contributes nothing at all: the tenant
+# reports an empty, successful check while an artifact has no verifiable
+# identity. The installed `*.wasm` files must be swept too.
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+sidecar_backup="$FIXTURE/no-record-caps.backup"
+cp "$state/tools/shell-tool.capabilities.json" "$sidecar_backup"
+rm -f "$state/tools/shell-tool.capabilities.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a pre-record artifact with a deleted sidecar degrades"
+assert_eq "$(jq -r '.status' <<<"$output")" "degraded" \
+  "the deleted-sidecar tenant is degraded, not healthy"
+assert_eq "$(jq -r '.metrics.instances[0].drift' <<<"$output")" "1" \
+  "the unidentifiable artifact counts as drift"
+assert_contains "$output" \
+  "shell-tool: installed artifact has no capabilities sidecar" \
+  "the unidentifiable artifact is named"
+assert_contains "$output" "refresh-extensions" \
+  "the deleted-sidecar diagnostic carries the actionable command"
+cp "$sidecar_backup" "$state/tools/shell-tool.capabilities.json"
+
+# NEGATIVE CONTROL: a no-record tenant whose artifacts all carry sidecars at
+# the baseline stays healthy, exit 0.
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a no-record tenant with matching sidecars stays healthy"
+assert_eq "$(jq -r '.status' <<<"$output")" "healthy" \
+  "the no-record negative control is healthy"
+assert_eq "$(jq -r '.metrics.instances[0].drift' <<<"$output")" "0" \
+  "the no-record negative control reports no drift"
+
+# A no-record tenant with no installed artifacts at all still checks nothing
+# and stays healthy.
+bare_state="$FIXTURE/bare-state"
+mkdir -p "$bare_state/tools" "$bare_state/channels"
+output="$(run_check "$bare_state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a no-record tenant with no artifacts is healthy"
+assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
+  "a no-record tenant with no artifacts checked nothing"
+
 # ── WI#1106: a registry entry pinned under the suffixed tool name ──────────
 # The same asymmetry the daemon resolves exactly-first: tenant tooling installs
 # cavepony-tool.wasm while the registry pins it as cavepony-tool.json, so
