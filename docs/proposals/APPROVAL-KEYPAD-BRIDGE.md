@@ -238,6 +238,18 @@ expiry, or a thread that terminated in between. The POST already returned
 `thread_terminated`) or an `error` event. A bridge that treats `202` as
 "approved" will show green for an approval that never executed.
 
+The narrowest version of this: the gate was live when `resolve_approval_thread`
+looked (so no `404`), then the expiry sweep took it before the agent loop
+dequeued the submission. `handle_exec_approval` then finds no matching gate and
+returns `"No matching pending approval found."` as a *turn reply* — no
+`gate_resolved`, no `error` event, and the keypad's key would stay lit forever
+if it only ever listens for those two. If `has_matching_engine_approval` is
+false at submission-parse time, the approval does not even reach the bridge: it
+falls through to the legacy v1 path with a `warn` log. In both cases the poll
+is what saves you — the gate is gone from `pending-gates`, so treat "key
+disappeared from a poll" as the backstop that clears a key no event ever
+cleared.
+
 **Wrong user.** If the keypad runs as a shared device but the token belongs to
 one user, only that user's gates appear. That's correct behaviour, worth stating.
 
