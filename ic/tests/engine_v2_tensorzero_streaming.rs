@@ -482,7 +482,12 @@ async fn fragmented_tool_fields_reconstruct_one_action_and_structured_result() {
         .await;
 
     let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
-    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses.len(),
+        1,
+        "one terminal response should be delivered{}",
+        no_response_diagnostics(&rig, &fixture)
+    );
     assert_eq!(responses[0].content, "tensorzero-tool-ok");
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -582,7 +587,12 @@ async fn assert_repl_recovery_over_sse(arguments: &str) {
     ))
     .await;
     let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
-    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses.len(),
+        1,
+        "one terminal response should be delivered{}",
+        no_response_diagnostics(&rig, &fixture)
+    );
     assert_eq!(responses[0].content, "repl-repaired");
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.request_count(), 3);
@@ -615,7 +625,8 @@ async fn assert_strict_stream_failure(script: Vec<SseFrame>) {
     assert_eq!(
         responses.len(),
         1,
-        "at most one error response should be delivered"
+        "at most one error response should be delivered{}",
+        no_response_diagnostics(&rig, &fixture)
     );
     assert!(responses[0].content.starts_with("Error:"));
     assert!(
@@ -705,7 +716,12 @@ async fn assert_midstream_recovery(script: Vec<SseFrame>) {
         .await;
 
     let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
-    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses.len(),
+        1,
+        "one terminal response should be delivered{}",
+        no_response_diagnostics(&rig, &fixture)
+    );
     assert_eq!(responses[0].content, "decode-recovered");
     // Deltas remain provisional live work; recovery does not emit a stream reset.
     assert_eq!(
@@ -773,7 +789,12 @@ async fn aborted_tool_draft_is_not_executed_during_recovery() {
         .await;
 
     let responses = rig.wait_for_responses(1, RESPONSE_WAIT_BOUND).await;
-    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses.len(),
+        1,
+        "one terminal response should be delivered{}",
+        no_response_diagnostics(&rig, &fixture)
+    );
     assert_eq!(responses[0].content, "tool-recovered");
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.request_count(), 3);
