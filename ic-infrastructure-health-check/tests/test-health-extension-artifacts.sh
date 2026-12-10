@@ -234,6 +234,37 @@ rm -f "$state/tools/shell-tool.capabilities.json"
 cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
 printf '%s\n' '{"name":"shell","version":"2.2.4"}' >"$repo/registry/tools/shell.json"
 
+# ── WI#1114: a sidecar that declares no version ─────────────────────────────
+# `artifact_caps_version` prints the empty string for `{}` / `{"version":null}`,
+# so this component tests the empty string while mt-admin's `verify-extensions`
+# keyed its guard on the `unknown` sentinel: the two halves of the same control
+# disagreed on identical on-disk state (mt-admin said OK, this said DRIFT).
+# Both now share one predicate; the health half is pinned here so the agreement
+# cannot regress, and the record is rewritten to carry `artifact_version:
+# unknown` so nothing but the sidecar's own absence of a version is in play.
+for versionless_caps in '{}' '{"version":null}'; do
+  write_record 2.2.4 "$commit"
+  jq '.artifacts["shell-tool"].artifact_version = "unknown"' \
+    "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+  mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+  printf '%s\n' "$versionless_caps" >"$state/tools/shell-tool.capabilities.json"
+  output="$(run_check "$state" "$repo")"; rc=$?
+  assert_eq "$rc" "1" "a sidecar declaring no version degrades ($versionless_caps)"
+  assert_eq "$(jq -r '.status' <<<"$output")" "degraded" \
+    "status is degraded for a versionless sidecar ($versionless_caps)"
+  assert_contains "$output" \
+    "shell-tool: capabilities declare no version; cannot compare with registry baseline 2.2.4" \
+    "the versionless-sidecar diagnostic names the registry baseline ($versionless_caps)"
+done
+
+# NEGATIVE CONTROL: a populated version equal to the baseline stays healthy.
+cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
+write_record 2.2.4 "$commit"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a populated version equal to the baseline stays healthy"
+assert_eq "$(jq -r '.status' <<<"$output")" "healthy" \
+  "status is healthy for a versioned sidecar"
+
 # A record key carrying control bytes cannot forge a report line.
 write_record 2.2.4 "$commit"
 jq --arg commit "$commit" \
