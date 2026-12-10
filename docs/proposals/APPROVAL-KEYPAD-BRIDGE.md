@@ -36,6 +36,34 @@ Returns `202 Accepted`; the resumed turn's events carry `client_turn_id`.
 `thread_id` may be omitted — `resolve_approval_thread` finds the owning thread
 server-side (WI#472). Send it when you have it.
 
+### What `POST /api/chat/approval` actually returns
+
+`202` means **queued, not resolved.** The handler parses the body, resolves the
+owning thread, pushes an `ExecApproval` submission onto the channel and returns.
+It never calls `take_verified` — that happens later, in the agent loop, after
+the submission is dequeued (`resolve_gate`, `ic/src/bridge/router.rs`). The HTTP
+response therefore says nothing about whether the gate was still live, and a
+`202` is *not* evidence that the approval took effect.
+
+The complete status set on this route:
+
+| Status | Meaning | Bridge should |
+|---|---|---|
+| `202` | Queued for the agent loop. Not resolved. | Hold the lamp amber; wait for `gate_resolved`. |
+| `404` | `No pending approval matches this request_id` — no **live** gate owns it. This is the *only* stale signal on the wire. | Treat as "already gone": go inert, clear the key. |
+| `400` | Malformed UUID, unknown `action`, blank `thread_id`, invalid `client_turn_id`, or `thread_id does not own this approval request`. All are caller bugs, never staleness. | Log and re-render from a fresh poll. |
+| `503` | `Failed to inspect pending approvals`, or the channel has not started. | Retry on the next poll tick. |
+| `500` | `Channel closed`, or the approval failed to serialize. | Retry on the next poll tick. |
+
+An expired gate never reaches the handler as a `400`. Expired gates are filtered
+out before the lookup — `list_for_user` drops `is_expired()` entries
+(`ic/src/gate/store.rs`) and `find_engine_approval_gate_for_request` runs
+`filter_live_pending_gates` (`ic/src/bridge/router.rs`) — so the handler sees no
+match and answers `404`. Likewise a double press produces two `202`s: the first
+press only queues a message and the gate stays in the store, so the second press
+still finds it. The loser's `RequestIdMismatch` surfaces as a turn reply string
+inside the agent loop and never reaches the HTTP client.
+
 ## How the gate resolves internally
 
 `resolve_gate()` takes `take_verified(key, request_id, responding_channel)`,
@@ -56,6 +84,14 @@ channel check passes on the trusted-channel rule, not on origin match.
 A keypad driving that HTTP API inherits the same property. It cannot resolve
 another *user's* gate (keyed by `user_id` + `thread_id`), and it cannot resolve
 a stale one.
+
+**None of those three checks run on the HTTP request.** `take_verified` has a
+single production call site — `resolve_gate`, reached from the agent loop after
+the queued submission is dequeued. The web handler only guarantees that a gate
+was *live at queue time* (the `404` above) and that the caller named the right
+thread. The atomic request-id / channel / expiry checks land later, off the
+request path, and their outcome is reported as a turn reply rather than an HTTP
+status.
 
 ## The bridge
 
