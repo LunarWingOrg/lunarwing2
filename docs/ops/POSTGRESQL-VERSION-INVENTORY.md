@@ -12,11 +12,12 @@ relying on the live rows.
 
 ## Short answer
 
-There is no single version. The surfaces differ, and only one is enforced:
+There is no single version. The surfaces differ. The daemon floor is checked
+by the daemon; the reviewed tenant/CI image pin is enforced by `ci-config`.
 
 | Surface | Reference | Version | Enforced by |
 |---|---|---|---|
-| Daemon / setup prerequisite | any server, plus `vector` available | PostgreSQL **15 or later** | `ic/src/db/mod.rs:252`, `ic/src/setup/wizard.rs:944` |
+| Daemon / setup prerequisite | any server, plus `vector` available | PostgreSQL **15 or later** | `ic/src/db/mod.rs:255`, `ic/src/setup/wizard.rs:944` |
 | Multi-tenant production default | `docker.io/pgvector/pgvector:pg16@sha256:484e8380…` | **16.16**, pgvector **0.8.7** | `ic/scripts/lunarwing-mt-admin.sh:179`; floor gate `ic/scripts/mt-admin-lib/11-postgres.sh:430-444` |
 | CI PostgreSQL integration lane | same pinned digest as production | **16.16** | `.gitlab/ci/rust.yml` `rust-test-postgres-integration` service; `.gitlab/scripts/validate_config.py` `REVIEWED_PG_IMAGE` and its service cross-check |
 | CI PostgreSQL TLS KEX proof (`ic/tests/db_tls_kex_policy.rs`) | pgdg `trixie-pgdg` `postgresql-18`, installed per job by `.gitlab/scripts/install-pg-tls-kex-test-server.sh` | **18.x** (job-local, loopback only; not a service) | the same script; the harness fails (not skips) below 18 |
@@ -27,6 +28,9 @@ There is no single version. The surfaces differ, and only one is enforced:
 So: **the daemon only requires 15**, while the reviewed tenant image is
 **PostgreSQL 16.16 with pgvector 0.8.7**, and the multi-tenant refresh path
 refuses anything that is not major 16 with `server_version_num >= 160016`.
+The two dev surfaces now default to that same reviewed digest — the floating
+`pg16` tag they used crossed to pgvector 1.0.0 on Debian trixie on
+2026-12-08; see [the WI#1122 section](#floating-pg16-tag-move-2026-12-08-wi1122).
 
 ## Why those two floors exist
 
