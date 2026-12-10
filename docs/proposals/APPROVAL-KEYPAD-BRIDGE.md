@@ -40,10 +40,11 @@ server-side (WI#472). Send it when you have it.
 
 `202` means **queued, not resolved.** The handler parses the body, resolves the
 owning thread, pushes an `ExecApproval` submission onto the channel and returns.
-It never calls `take_verified` — that happens later, in the agent loop, after
-the submission is dequeued (`resolve_gate`, `ic/src/bridge/router.rs`). The HTTP
-response therefore says nothing about whether the gate was still live, and a
-`202` is *not* evidence that the approval took effect.
+It never calls `take_verified` — on the approval path that happens later, in the
+agent loop, after the submission is dequeued (`resolve_gate`,
+`ic/src/bridge/router.rs`). The HTTP response therefore says nothing about
+whether the gate was still live, and a `202` is *not* evidence that the approval
+took effect.
 
 The complete status set on this route:
 
@@ -85,13 +86,21 @@ A keypad driving that HTTP API inherits the same property. It cannot resolve
 another *user's* gate (keyed by `user_id` + `thread_id`), and it cannot resolve
 a stale one.
 
-**None of those three checks run on the HTTP request.** `take_verified` has a
-single production call site — `resolve_gate`, reached from the agent loop after
+**None of those three checks run on the HTTP request.** `chat_approval_handler`
+never calls `take_verified`; on the approval path its only production call site
+is `resolve_gate` (`ic/src/bridge/router.rs`), reached from the agent loop after
 the queued submission is dequeued. The web handler only guarantees that a gate
 was *live at queue time* (the `404` above) and that the caller named the right
 thread. The atomic request-id / channel / expiry checks land later, off the
 request path, and their outcome is reported as a turn reply rather than an HTTP
 status.
+
+(The auth-cancel route is the one place a web handler *does* resolve inline:
+`POST /api/chat/auth-cancel` calls `take_verified` through
+`crate::bridge::router::auth::cancel` and surfaces its failures as
+`409 Conflict`. That is an authentication gate, not an approval — the keypad
+does not drive it — but it is the contrast that shows the approval route's
+`202` is a choice, not a limitation of the gate store.)
 
 ## The bridge
 
