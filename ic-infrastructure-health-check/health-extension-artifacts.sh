@@ -143,7 +143,8 @@ artifact_open_contained() {  # <state_dir> <kind> <name> <fdvar>
   [[ -f "$dir/$name" ]] || return 2
   new_fd=""
   open_rc=0
-  artifact_open_nonblocking "$dir/$name" new_fd || open_rc=$?
+  artifact_open_nonblocking "$dir/$name" || open_rc=$?
+  new_fd="$ARTIFACT_OPENED_FD"
   if [[ "$open_rc" -ne 0 ]]; then
     # The path vanished or was swapped while the open ran: it is present but
     # not a contained regular file, never "missing" by way of a lost race.
@@ -179,11 +180,16 @@ artifact_release_fd() {  # <fd>
 # re-open it through /proc/<pid>/fd, which is the same object the open
 # returned: a swap after the open cannot redirect the read.
 #
-# Returns 0 and sets <fdvar>; 1 when the path is absent or unopenable; 2 when
-# it is present but is not a regular file (or python3 is unavailable).
-artifact_open_nonblocking() {  # <path> <fdvar>
-  local path="$1" fdvar="$2"
+# Returns 0 and sets ARTIFACT_OPENED_FD to the descriptor number; 1 when the
+# path is absent or unopenable; 2 when it is present but is not a regular file
+# (or python3 is unavailable). The descriptor number travels in a fixed global
+# rather than a caller-named variable: an eval into a caller-supplied name
+# silently writes this function's own local when the two names collide, leaving
+# the caller with an empty descriptor.
+artifact_open_nonblocking() {  # <path>
+  local path="$1"
   local ready_fd="" status="" holder_pid="" holder_fd="" new_fd=""
+  ARTIFACT_OPENED_FD=""
   if ! command -v python3 >/dev/null 2>&1; then
     printf 'extension artifacts: python3 is required to open %s safely (WI#1116)\n' "$path" >&2
     return 2
@@ -235,7 +241,7 @@ time.sleep(30)
     return 1
   fi
   kill "$holder_pid" 2>/dev/null || true
-  eval "$fdvar=$new_fd"
+  ARTIFACT_OPENED_FD="$new_fd"
 }
 
 # Version declared by one artifact's capabilities sidecar, read through a
