@@ -772,9 +772,12 @@ printf 'shell component\n' >"$umask_state/tools/shell-tool.wasm"
 printf '{"version":"2.2.4"}\n' >"$umask_state/tools/shell-tool.capabilities.json"
 umask_record="$(extension_artifacts_file "$umask_state")"
 
-# The bug, pinned: without normalization the publish cannot land at all.
-if extension_artifacts_write "$umask_state" "$repo" "$FIXTURE_TENANT" tools/shell-tool; then
-  bad "a group-writable parent published a record" "expected the owned-parent refusal"
+# The bug, pinned at the gate it came from: the raw owned-parent writer
+# refuses a group-writable parent and commits nothing.
+printf 'staged record\n' >"$ROOT/umask-staged"
+if write_tenant_file_atomic "$FIXTURE_TENANT" "$umask_record" 644 owned-parent \
+    <"$ROOT/umask-staged"; then
+  bad "a group-writable parent accepted a record publish" "expected the owned-parent refusal"
 else
   ok "the owned-parent writer refuses a group-writable parent"
 fi
@@ -784,22 +787,22 @@ else
   ok "a refused publish leaves no provenance record"
 fi
 
-if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/tools" \
-  && tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/channels"; then
-  ok "the normalizer accepts a tenant-owned group-writable directory"
+# The writer itself normalizes its parent first, so the same publish lands.
+if extension_artifacts_write "$umask_state" "$repo" "$FIXTURE_TENANT" tools/shell-tool; then
+  ok "the record publishes on a group-writable state dir"
 else
-  bad "the normalizer refused a tenant-owned group-writable directory" "$umask_state/tools"
+  bad "the record does not publish on a group-writable state dir" "$umask_state/tools"
 fi
 assert_eq "$(stat -c %a "$umask_state/tools")" "755" \
-  "the normalizer clears the group write bit"
+  "the publish normalizes the group write bit on the tools directory"
+
+if tenant_dir_owned_parent_ok "$FIXTURE_TENANT" "$umask_state/channels"; then
+  ok "the normalizer accepts a tenant-owned group-writable directory"
+else
+  bad "the normalizer refused a tenant-owned group-writable directory" "$umask_state/channels"
+fi
 assert_eq "$(stat -c %a "$umask_state/channels")" "755" \
   "the normalizer clears the group write bit on the channel directory too"
-
-if extension_artifacts_write "$umask_state" "$repo" "$FIXTURE_TENANT" tools/shell-tool; then
-  ok "the record publishes once the parent mode is normalized"
-else
-  bad "the record still does not publish after normalization" "$umask_state/tools"
-fi
 if umask_verify="$(extension_artifacts_verify "$umask_state" "$repo" 2>&1)"; then
   ok "the normalized state verifies"
 else
