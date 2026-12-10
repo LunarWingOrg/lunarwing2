@@ -3945,6 +3945,13 @@ def validate_worker_snapshots(variables: dict[str, str], errors: list[str]) -> N
 
 
 def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors: list[str]) -> None:
+    """CI image pins, the reviewed pgvector service, and (WI#1122) the dev pins.
+
+    The dev-surface check lives here so it runs wherever the reviewed pgvector
+    image is already enforced: `main()` and every caller of this function get
+    it, and it reads only the two checked-in dev files, never `merged` or
+    `variables`, so callers that pass an empty config still exercise it.
+    """
     trust_sensitive = (
         "CI_LINT_IMAGE",
         "CI_RUST_IMAGE",
