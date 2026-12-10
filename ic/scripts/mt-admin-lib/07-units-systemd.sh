@@ -523,8 +523,6 @@ render_worker_quadlet() {
   # bridge quadlet body only; do not reintroduce per-lane mount logic here.
 
   # WI#424 control 1: the container joins the tenant's egress network, and the
-
-  # WI#424 control 1: the container joins the tenant's egress network, and the
   # tenant's rootless netns gets the allowlist loaded before the container
   # starts at every boot (the netns is recreated when no container pins it, so
   # a build-once rule set would be gone after a reboot). ExecStartPre failure
