@@ -379,12 +379,13 @@ else
   ok "a record whose artifacts field is not an object is unverified"
 fi
 
-# --- A corrupt record stays fail-closed without the privileged scan --------
-# The record-independent baseline scan opens tenant-owned capabilities files as
-# root. WI#1100 gave that scan a containment boundary, but a corrupt record
-# must still be reported as the cause rather than papered over with a
-# record-independent verdict: a lagging artifact behind a corrupt record is
-# named only by the corrupt-record diagnostic.
+# --- A corrupt record still names the lagging artifact behind it ------------
+# The record proves nothing, so the verifier falls back to the record-independent
+# baseline scan rather than leaving a lagging artifact unnamed. WI#1100 gave that
+# scan its containment boundary (tenant-owned capabilities sidecars are read
+# through a descriptor checked to resolve inside the artifact directory), which
+# is what unblocked running it on this path. The corrupt record must still be
+# the reported cause and the verdict must stay fail-closed.
 jq '.version = "2.2.5"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 printf '{"version":1,"artifacts":{' >"$record"
@@ -396,8 +397,10 @@ else
 fi
 assert_contains "$corrupt_output" "UNVERIFIED: install record at $record is corrupt or unreadable" \
   "the corrupt record is the reported cause"
-assert_not_contains "$corrupt_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
-  "a corrupt record does not run the privileged baseline scan"
+assert_contains "$corrupt_output" "LAGGING: shell-tool: installed build 2.2.4 lags registry baseline 2.2.5" \
+  "a corrupt record still scans the baseline and names the lagging artifact"
+assert_contains "$corrupt_output" "refresh-extensions" \
+  "the lagging artifact behind a corrupt record carries the actionable command"
 jq '.version = "2.2.4"' "$repo/registry/tools/shell.json" >"$repo/registry/tools/shell.json.tmp"
 mv "$repo/registry/tools/shell.json.tmp" "$repo/registry/tools/shell.json"
 
@@ -554,6 +557,21 @@ assert_contains "$link_output" "is not a contained JSON object" \
   "the symlinked sidecar is reported as uncontained"
 assert_not_contains "$link_output" "$outside_sha" \
   "the symlink target is never hashed into the report"
+
+# The corrupt-record path now runs that same privileged scan, so its containment
+# boundary must hold there too: a tenant-planted symlink named like a sidecar is
+# refused rather than followed, and the target's bytes never reach the report.
+printf '{"version":1,"artifacts":{' >"$record"
+own_as_fixture_tenant "$record"
+if corrupt_link_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a symlinked sidecar verified behind a corrupt record" "$corrupt_link_output"
+else
+  ok "a symlinked sidecar behind a corrupt record degrades verification"
+fi
+assert_contains "$corrupt_link_output" "is not a contained JSON object" \
+  "the corrupt-record scan reports the symlinked sidecar as uncontained"
+assert_not_contains "$corrupt_link_output" "$outside_sha" \
+  "the corrupt-record scan never hashes the symlink target"
 rm -f "$state/tools/shell-tool.capabilities.json"
 cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
 cat >"$repo/registry/tools/shell.json" <<'JSON'

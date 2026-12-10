@@ -131,6 +131,34 @@ assert_contains "$output" "corrupt or unreadable" "the corrupt-record diagnostic
 assert_contains "$output" "refresh-extensions" \
   "the corrupt-record diagnostic carries the actionable command"
 
+# The record proves nothing, so a lagging artifact behind a corrupt record must
+# still be named rather than left behind the corrupt-record diagnostic. WI#1100
+# gave that baseline scan its containment boundary, which is what unblocked
+# running it on this path (AWL-1 on !3120). The corrupt record stays the
+# reported cause and the verdict stays degraded.
+printf '%s\n' '{"version":"2.2.2","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+printf '{"version":1,"artifacts":{' >"$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a corrupt record behind a lagging baseline degrades the check"
+assert_contains "$output" "corrupt or unreadable" \
+  "the corrupt record is still the reported cause"
+assert_contains "$output" "installed build 2.2.2 lags registry baseline 2.2.4" \
+  "the lagging artifact behind a corrupt record is named"
+assert_contains "$output" "refresh-extensions" \
+  "the lagging artifact behind a corrupt record carries the actionable command"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+
+# A corrupt record must not turn a current install into a false lag either: the
+# scan runs, finds nothing older than the baseline, and only the corrupt-record
+# diagnostic remains.
+printf '{"version":1,"artifacts":{' >"$state/tools/extension-artifacts.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a corrupt record over a current install still degrades"
+assert_absent "$output" "lags registry baseline" \
+  "a current artifact behind a corrupt record is not reported as lagging"
+
 # A valid but empty artifacts object with artifacts still installed is NOT an
 # empty install: the record is tenant-writable, so a narrowed record must not
 # hide the installed set (WI#1100).

@@ -540,6 +540,14 @@ extension_artifacts_verify() {  # <state_dir> <repo>
     else error("invalid install record") end
   ' "$record" 2>/dev/null)"; then
     say "UNVERIFIED: install record at $record is corrupt or unreadable"
+    # The record proves nothing here, so fall back to the record-independent
+    # baseline scan instead of leaving a lagging artifact unnamed behind the
+    # corrupt-record diagnostic. WI#1100 gave that scan its containment
+    # boundary — the tenant-owned capabilities sidecars are read through a
+    # descriptor checked to resolve inside the artifact directory — which is
+    # what unblocked running it on this path (AWL-1 on !3120). The corrupt
+    # record stays the reported cause and the verdict stays fail-closed.
+    extension_artifacts_verify_unrecorded "$state_dir" "$repo" || true
     say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>' to rewrite it"
     return 1
   fi
