@@ -1602,6 +1602,8 @@ class DevPgImagePinTests(unittest.TestCase):
         self.assertIn("ic/docker-compose.yml postgres image", errors[0])
 
     def test_compose_duplicate_postgres_key_is_rejected(self):
+        # PyYAML is last-wins, so the effective value is the SECOND entry and the
+        # image comparison catches it — no separate duplicate-key regex needed.
         pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
         self.write_compose_raw(
             "services:\n"
@@ -1611,7 +1613,82 @@ class DevPgImagePinTests(unittest.TestCase):
         self.write_harness(self.HARNESS_PIN)
         errors = self.errors()
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("declares the postgres service more than once", errors[0])
+        self.assertIn("ic/docker-compose.yml postgres image", errors[0])
+
+    def test_compose_duplicate_key_under_another_top_level_key_is_not_a_duplicate(self):
+        # A two-space `postgres:` under `volumes:` is not a duplicate service; the
+        # removed text-shaped regex false-positived on exactly this shape.
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            "volumes:\n  postgres:\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_sibling_pinned_by_literal_digest_passes(self):
+        # A sibling pinning the reviewed digest literally is pinned; requiring the
+        # one variable name rejected a correct pin.
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        # The literal pin is the reviewed image itself; `split(":")[-1]` would drop
+        # the `sha256:` prefix and build a malformed reference.
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            f"  replica:\n    image: {config.REVIEWED_PG_IMAGE}\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_sibling_pinned_by_its_own_knob_passes(self):
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            f"  replica:\n    image: ${{LUNARWING_REPLICA_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_sibling_floating_through_a_mirror_is_rejected(self):
+        # The substring test only caught the literal `pgvector/pgvector` spelling.
+        pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"
+        self.write_compose_raw(
+            "services:\n"
+            f"  postgres:\n    image: {pin}\n"
+            "  replica:\n    image: mirror.local/pgvector:pg16\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("replica", errors[0])
+
+    def test_harness_floating_tag_with_registry_prefix_is_rejected(self):
+        # The lookbehind saw `/` before `pgvector` and let the exact pre-WI#1122
+        # revert through when written with the registry prefix the repo uses.
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(self.HARNESS_PIN + "docker run -d docker.io/pgvector/pgvector:pg16\n")
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("passes a bare pgvector/pgvector:pg16", errors[0])
+
+    def test_harness_floating_tag_in_a_default_expansion_is_rejected(self):
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(self.HARNESS_PIN + 'docker run -d "${X:-pgvector/pgvector:pg16}"\n')
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("passes a bare pgvector/pgvector:pg16", errors[0])
+
+    def test_harness_pinned_digest_without_registry_prefix_passes(self):
+        # The old lookahead rejected a valid pinned reference (the `@` was not in
+        # the excluded set) — a false positive on a correct pin.
+        self.write_compose(f"    image: ${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}")
+        self.write_harness(
+            self.HARNESS_PIN
+            + "docker run -d pgvector/pgvector:pg16@sha256:" + self.OTHER_DIGEST + "\n"
+        )
+        self.assertEqual(self.errors(), [])
 
     def test_compose_second_floating_pgvector_service_is_rejected(self):
         pin = f"${{LUNARWING_DEV_PG_IMAGE:-{config.REVIEWED_PG_IMAGE}}}"

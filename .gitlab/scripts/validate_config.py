@@ -4191,16 +4191,11 @@ def _compose_service_image(compose_text: str, service: str, errors: list[str]) -
     if not isinstance(services, dict):
         errors.append("ic/docker-compose.yml declares no services mapping")
         return None
-    # A duplicate `postgres:` key is invisible after parsing, so detect it on
-    # the raw text: compose keeps the last occurrence, so the first one must not
-    # be allowed to satisfy the pin.
-    if len(re.findall(r"(?m)^\s{2}postgres:\s*$", compose_text)) > 1:
-        errors.append(
-            "ic/docker-compose.yml declares the postgres service more than once; "
-            "a duplicate key is last-wins at compose parse time and would hide "
-            "the overriding image from this gate"
-        )
-        return None
+    # A duplicate `postgres:` key needs no separate check: PyYAML is last-wins,
+    # so `services[service]` below IS the value compose would use, and the
+    # caller's comparison catches a floating last entry. A text-shaped
+    # duplicate regex was tried and removed — it false-positived on any
+    # two-space `postgres:` under another top-level key (`volumes:`, `networks:`).
     # WI#1126 acceptance 2: a second, floating postgres-family service. This
     # widens the gate beyond the `postgres` service itself, so it is scoped to
     # services whose image is a pgvector image: a `postgres-replica` or
@@ -4214,9 +4209,17 @@ def _compose_service_image(compose_text: str, service: str, errors: list[str]) -
         other_image = other.get("image")
         if not isinstance(other_image, str):
             continue
-        if "pgvector/pgvector" not in other_image:
+        if not re.search(r"(?i)(?:^|/)pgvector(?:/|:)", other_image):
             continue
-        if other_image.strip() != "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
+        sibling = other_image.strip()
+        if sibling == "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
+            continue
+        if REVIEWED_PG_IMAGE in sibling:
+            # Pinned to the reviewed digest by a literal reference or its own
+            # knob, e.g. `${LUNARWING_REPLICA_PG_IMAGE:-<reviewed>}`. Requiring
+            # the one variable name would reject a correct pin.
+            continue
+        if True:
             errors.append(
                 f"ic/docker-compose.yml service {other_name!r} uses pgvector image "
                 f"{other_image.strip()!r}, which does not default to the reviewed "
@@ -4288,7 +4291,7 @@ def validate_dev_pg_image_pins(errors: list[str]) -> None:
         # WI#1126: match the bare tag as a token anywhere, not only after
         # leading whitespace — a column-0 occurrence or one after another word
         # passed the previous `^\s+` form and defeated the check.
-        elif re.search(r"(?<![\w./:@-])pgvector/pgvector:pg16(?![\w.-])", text):
+        elif re.search(r"pgvector/pgvector:pg16(?!@sha)", text):
             errors.append(
                 "ic/scripts/lunarwing-xmpp-test-env.sh passes a bare "
                 "pgvector/pgvector:pg16 to docker run; use \"$PG_IMAGE\" so the "
