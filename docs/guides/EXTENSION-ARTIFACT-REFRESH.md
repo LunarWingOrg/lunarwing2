@@ -110,14 +110,27 @@ place silently, and it does not re-record that artifact as built by the new
 release. Refresh safety is regression-covered over the real
 `refresh-extensions` → `install-wasm` chain
 (`ic/scripts/tests/test-mt-admin-extension-refresh-preserves-state.sh`), which
-asserts that a refresh and a repeated refresh leave an unrelated tool config,
-an ssh credential file, workspace config and an uninstalled channel's
-capabilities file byte-identical. That fixture installs a shell tool only and
-stubs the channel patchers: it proves the install does not replace files it
-does not install over, not a patcher round-trip for a rebuilt credential-bearing
-lane. For a rebuilt extension the capabilities file is replaced by the source
-copy and then re-patched with tenant ports (WeeChat, the ssh allowlist, gotify);
-manual edits inside that one file are not preserved by a refresh.
+runs the real `patch_weechat_caps`, `patch_ssh_tool_allowlist` and
+`configure_gotify_capabilities` and makes two separate claims, both after a
+refresh and after a repeated refresh:
+
+- **Files the install does not write over stay byte-identical** — an unrelated
+  tool config, a credential file in the tools directory, the workspace gotify
+  config, the tenant `config.toml`, and the capabilities file of a channel with
+  no rebuilt source.
+- **A rebuilt credential-bearing lane keeps its tenant-derived sidecar state** —
+  the install replaces the capabilities file with the source copy and the real
+  patcher then re-applies the tenant's WeeChat relay and adapter ports, the
+  `[[ssh.hosts]]` allowlist and the gotify host from `workspace/config/gotify.json`.
+  The fixture's shipped sidecars carry the placeholders a real install has to
+  overwrite (generic `9001`/`6681` ports, the ssh `myhost` allowlist, the
+  shipped gotify host), so a patcher that did not run would leave them behind.
+
+What is *not* preserved: manual edits inside a rebuilt extension's own
+capabilities file. That file is replaced by the source copy and re-patched from
+the port registry, `config.toml` and the gotify config on every install, so a
+hand-edit there is overwritten — put the value in the source sidecar or in the
+tenant config it is derived from.
 
 ### Periodic refresh between daemon releases
 
