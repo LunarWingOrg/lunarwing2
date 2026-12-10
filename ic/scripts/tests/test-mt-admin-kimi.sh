@@ -972,14 +972,20 @@ mkdir -p "$fixture/target/kimicode4lunarwing"
 # shellcheck disable=SC2034
 CONTAINER_RT=docker
 ensure_container_runtime() { :; }
-docker() { BUILD_CALL="$*"; }
+# Accumulate every runtime call: the builder now builds to a candidate tag and
+# promotes with a trailing tag/rmi pair, so the last call alone would hide the
+# build invocation the assertions below check.
+docker() { BUILD_CALL+="
+$*"; }
 BUILD_CALL=''
 # Function comes from sourced mt-admin later in ShellCheck's composed parse.
 # shellcheck disable=SC2218
 LUNARWING_ROOT="$fixture/target" build_kimi_worker false true 9.9.9 "$fixture/target" >/dev/null
-if [[ "$BUILD_CALL" == *'--build-arg WITH_TOOLCHAINS=true'* \
-  && "$BUILD_CALL" == *'--build-arg KIMI_CODE_VERSION=9.9.9'* \
-  && "$BUILD_CALL" == *"$fixture/target/kimicode4lunarwing" ]]; then
+if [[ "$BUILD_CALL" == *'
+build '* || "$BUILD_CALL" == 'build'* ]] \
+  && [[ "$BUILD_CALL" == *'--build-arg WITH_TOOLCHAINS=true'* ]] \
+  && [[ "$BUILD_CALL" == *'--build-arg KIMI_CODE_VERSION=9.9.9'* ]] \
+  && [[ "$BUILD_CALL" == *"$fixture/target/kimicode4lunarwing"* ]]; then
   pass 'Kimi builder forwards profile/version against requested source root'
 else
   fail "Kimi builder contract wrong: $BUILD_CALL"
