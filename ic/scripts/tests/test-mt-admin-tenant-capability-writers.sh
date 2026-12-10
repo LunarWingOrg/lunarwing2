@@ -98,17 +98,13 @@ if [[ "$EUID" == 0 ]]; then
   [[ "$(stat -c %U "$wc_caps")" == root ]]
   patch_weechat_caps "$name" >/dev/null 2>&1
   [[ "$(jq -r '.config.relay_url' "$wc_caps")" == http://127.0.0.1:9001 ]]
-  # Real tenants have a matching group, but some CI images provide nobody
-  # only with a different primary group (e.g. nogroup). Translate just the
-  # install fixture's tenant:tenant chown; still perform a real chown so the
-  # tenant-UID writer and ownership assertions exercise the actual boundary.
-  if ! getent group "$name" >/dev/null; then
-    chown() {
-      [[ "$1" == -R && "$2" == "$name:$name" ]] || return 1
-      shift 2
-      command chown -R "$name:$(id -g "$name")" "$@"
-    }
-  fi
+  # The installer hands the install directories to the tenant with
+  # `chown -hR -- "$name:$(id -g "$name")"` (WI#1099). It passes a numeric gid,
+  # so a real chown works even where the image has no group named after the
+  # user (some CI images ship nobody with only `nogroup`). The group-name
+  # translation stub this fixture used to define for the old `$name:$name`
+  # handoff is gone: it only rejected the new `-hR --` call form, which made
+  # the installer die on the ownership handoff in exactly those images.
   install_wasm_tenant "$name"
   [[ "$(stat -c %U "$fixture/state/channels")" == "$name" ]]
   [[ "$(stat -c %U "$wc_caps")" == "$name" ]]

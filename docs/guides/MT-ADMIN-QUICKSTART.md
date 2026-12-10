@@ -210,6 +210,37 @@ with a disposable job on the configured lane.
 
 The exact service graph depends on selected features. Core LunarWing, PostgreSQL, XMPP, optional proxy, WeeChat, adapter, DarkIRC, LunarVision, orchestrator, and workers must not be summarized as a fixed service count.
 
+### XMPP bridge identity after a rebuild (WI#1091)
+
+A bridge process that outlives a rebuild of its own path keeps the old inode,
+so `/proc/<pid>/exe` renders the path with a ` (deleted)` suffix while
+`realpath -e` on the same path resolves the new file. `start-tenant` and
+`upgrade-tenant` therefore compare the running executable with the file on disk
+by device and inode, never by path string: stripping the suffix would bless a
+superseded binary, and a path comparison can never hold in exactly the window
+this check exists to police.
+
+When the init-managed bridge child is the sole listener on the bridge port and
+its executable is measured as stale, `start-tenant` restarts the bridge unit
+**before** the stack is started — `start` on an already-running unit is a
+no-op, so only a restart replaces the stale child — and then re-measures it.
+That repair is enforced, not best-effort: if the replacement cannot be
+positively confirmed (a no-op or failed restart, or a rebuild that landed in
+between), the start is refused with
+`is still running a stale executable after the repair attempt` and the daemon
+is stopped, rather than leaving it polling a bridge that may still be the
+superseded build. Recover with `restart-tenant <name>`.
+
+A foreign process holding the port is a different diagnosis and is never
+repaired by restarting the unit, because a restart cannot dislodge it. The
+post-start check still fails such a start and stops the daemon; its failure
+line names which case applied (`is running a replaced executable`,
+`is not running the on-disk executable`, `is listening under pid …, not the
+init-managed pid`, or `did not answer its authenticated status endpoint`).
+Identity that cannot be read at all is reported as unavailable and fails
+closed; it is never treated as proof of staleness and never authorizes a
+restart.
+
 On rootless-podman hosts, a tenant can start failing with `cannot re-exec process to join the existing user namespace` (WI#142 — stale userns pairing after tenant churn; see [`../bugs/BUG-workload-scope-podman-userns.md`](../bugs/BUG-workload-scope-podman-userns.md)). Repair through MT admin rather than manual `podman system migrate` as root:
 
 ```bash
