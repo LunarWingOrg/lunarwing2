@@ -647,17 +647,14 @@ print_reproducibility_diagnosis() {
 # WI#425: export the opencode2 candidate's final filesystem as tar, preserving
 # the uid/gid/mode headers that BuildKit's local directory exporter rewrites.
 # The verify job checks those headers and the checkout-owned bytes out of band.
-case "$1" in
-    opencode2)
-        export_file="$CI_PROJECT_DIR/opencode2-rootfs.tar"
-        ;;
-    lunardepth)
-        export_file="$CI_PROJECT_DIR/lunardepth-rootfs.tar"
-        ;;
-    *)
-        export_file=""
-        ;;
-esac
+#
+# WI#1128: every candidate exports the same way, because the candidate jobs have
+# only BuildKit — no podman or docker — so the built-image capability probe
+# (probe-worker-image-ssh.sh) cannot run the image and must inspect its exported
+# filesystem instead. The tar is the only per-lane image content CI holds, and a
+# client installed in a stage the runtime image never copies is simply absent
+# from it: the discarded-stage hole #1097 acceptance item 2 leaves open.
+export_file="$CI_PROJECT_DIR/$1-rootfs.tar"
 if [ -n "$export_file" ]; then
     rm -f "$export_file"
     build_image_extra_output="type=tar,dest=$export_file"
