@@ -229,6 +229,15 @@
 # file: a lane that does not receive SSH_AUTH_SOCK is not required to ship a
 # client, and .gitlab/scripts/validate_config.py refuses a lane set here that
 # drifts from that helper.
+#
+# WI#1097: presence is not usability — acceptance item 1 asks for a USABLE
+# client. A binary that is present, mode-0755 and on PATH still fails at fork
+# when its ELF interpreter or any DT_NEEDED library is missing from the runtime
+# export, and the kernel names the binary in that error, so the operator reads
+# `cannot run ssh: No such file or directory` — the #1089 symptom — on a lane
+# every presence gate passed. The probe resolves those dependencies through the
+# same exported filesystem, reading the image's own /etc/ld.so.conf.d for the
+# loader search path rather than assuming a layout.
 .worker-ssh-probe:
   image:
     name: "docker.io/library/python:3.12-slim-bookworm@sha256:d50fb7611f86d04a3b0471b46d7557818d88983fc3136726336b2a4c657aa30b"
