@@ -86,7 +86,20 @@ impl WorkerState {
 /// — which is what the image `HEALTHCHECK` and every in-image consumer
 /// already use.
 pub fn bind_addr(health_port: u16) -> SocketAddr {
-    bind_addr_for(std::env::var("HEALTH_BIND_HOST").ok().as_deref(), health_port)
+    let raw = std::env::var("HEALTH_BIND_HOST").ok();
+    // An unusable value falls back to loopback, which is the safe direction but
+    // must not be silent: an operator who sets a hostname expects it to take
+    // effect and would otherwise get a loopback listener with no diagnostic.
+    if let Some(value) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if value.parse::<std::net::IpAddr>().is_err() {
+            eprintln!("[health] ignoring unusable HEALTH_BIND_HOST={value:?}; binding loopback");
+        }
+    }
+    let addr = bind_addr_for(raw.as_deref(), health_port);
+    if !addr.ip().is_loopback() {
+        eprintln!("[health] HEALTH_BIND_HOST publishes the unauthenticated listener on {addr}");
+    }
+    addr
 }
 
 fn bind_addr_for(host: Option<&str>, health_port: u16) -> SocketAddr {
