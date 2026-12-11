@@ -1056,6 +1056,22 @@ tenant_vision_external() {
   [[ "$(tenant_vision_mode "$1")" == "external" ]]
 }
 
+# True when the tenant has explicitly declared that it runs NO LunarVision
+# sidecar (WI#1136). An absent vision stanza still means "local", so this is
+# never inferred — only an explicit `vision.mode == "disabled"` counts.
+tenant_vision_disabled() {
+  [[ "$(tenant_vision_mode "$1")" == "disabled" ]]
+}
+
+# True when the tenant wants a managed sidecar or an operator-run external
+# instance. The single predicate every local-sidecar consumer should branch on
+# so "disabled" can never be mistaken for "local" (WI#1136).
+tenant_vision_enabled() {
+  local mode
+  mode="$(tenant_vision_mode "$1")"
+  [[ "$mode" == "local" || "$mode" == "external" ]]
+}
+
 tenant_vision_external_url() {
   jq -r --arg name "$1" '.tenants[$name].vision.external_url // empty' \
     "$PORTS_REGISTRY" 2>/dev/null
@@ -1065,13 +1081,19 @@ tenant_vision_external_url() {
 # metadata, not a credential; health tooling reads it from the registry while
 # the bearer token remains only in the tenant's mode-0600 environment files.
 # An absent vision object means local, preserving older registries.
+#
+# `disabled` (WI#1136) expresses "this tenant has no vision service at all".
+# Tenants provisioned before the sidecar became standard carry reserved
+# vision_service/vision_health ports that nothing ever listens on; without this
+# mode the health pipeline probed those dead ports forever and pinned the
+# lunarvision component critical on every host with a pre-vision tenant.
 ports_set_vision_mode() {
   local name="$1" mode="$2" external_url="${3:-}" tmp
   require_cmd jq
   case "$mode" in
-    local) external_url="" ;;
+    local|disabled) external_url="" ;;
     external) [[ -n "$external_url" ]] || die "external LunarVision URL is required" ;;
-    *) die "ports_set_vision_mode: mode must be local or external" ;;
+    *) die "ports_set_vision_mode: mode must be local, external, or disabled" ;;
   esac
   acquire_ports_lock
   if ! jq -e --arg name "$name" '.tenants[$name]' "$PORTS_REGISTRY" >/dev/null 2>&1; then
@@ -1083,7 +1105,7 @@ ports_set_vision_mode() {
       .tenants[$name].vision = if $mode == "external" then
         {mode: "external", external_url: $url}
       else
-        {mode: "local"}
+        {mode: $mode}
       end
     ' "$PORTS_REGISTRY" >"$tmp"; then
     rm -f "$tmp"
