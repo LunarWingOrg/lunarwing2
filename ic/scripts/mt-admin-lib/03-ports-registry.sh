@@ -38,7 +38,7 @@ ports_registry_init() {
   else
     ports_migrate_registry_preexisted=0
   fi
-  if [[ ! -f "$PORTS_REGISTRY" || "$registry_version" != "18" || "$registry_needs_repair" == "true" ]]; then
+  if [[ ! -f "$PORTS_REGISTRY" || "$registry_version" != "19" || "$registry_needs_repair" == "true" ]]; then
     acquire_ports_lock
   fi
 
@@ -319,6 +319,7 @@ ports_migrate() {
   if [[ "$current_version" -lt 16 ]]; then ports_migrate_v16; fi
   if [[ "$current_version" -lt 17 ]]; then ports_migrate_v17; fi
   if [[ "$current_version" -lt 18 ]]; then ports_migrate_v18; fi
+  if [[ "$current_version" -lt 19 ]]; then ports_migrate_v19; fi
 }
 
 # v15 -> v16: allocate a host-global `health_metrics` slot for the optional
@@ -439,6 +440,91 @@ ports_migrate_v18() {
   chmod 0644 "$tmp"
   mv "$tmp" "$PORTS_REGISTRY"
   say "port registry migrated to v18 (lunardepth_wss + lunardepth_health dedicated in range 52000-52999)"
+}
+
+# True only when the tenant provably has NO managed LunarVision sidecar: no
+# OpenRC init script, no systemd user Quadlet or fallback unit, and no container.
+#
+# This is the ONE place that consults the filesystem to decide a vision mode,
+# and only during the one-shot v19 migration. The health pipeline never calls
+# it — it reads the declared registry mode, so a sidecar that is installed but
+# stopped still probes (and still reports critical) as it should (WI#1136).
+# Anything that cannot be positively ruled out counts as "has a sidecar", so an
+# unreadable path or an unavailable container runtime leaves the tenant on its
+# current default (`local`) rather than silently silencing a real service.
+_tenant_has_vision_sidecar() {  # <tenant>
+  local name="$1" container="lunarwing-vision-${1}" home path
+  home="$(tenant_home "$name")"
+  for path in \
+    "$OPENRC_INITD_DIR/$container" \
+    "$OPENRC_INITD_DIR/${container}-sup" \
+    "$home/.config/containers/systemd/${container}.container" \
+    "$home/.config/systemd/user/${container}.service"; do
+    [[ -e "$path" || -L "$path" ]] && return 0
+  done
+  # A container with no surviving unit is not something mt-admin produces, but
+  # check the store when a runtime answers; an uninspectable store is treated
+  # as "present" (return 0) so the migration stays conservative.
+  local rt
+  rt="$(detect_container_runtime 2>/dev/null || true)"
+  if [[ -n "$rt" ]]; then
+    CONTAINER_RT="$rt"
+    _ctr_inspect "$name" "$container" &>/dev/null && return 0
+    # Distinguish "absent" from "could not ask": only a clean inspect of an
+    # existing store that lacks the container proves absence.
+    _ctr "$name" ps -a --format '{{.Names}}' >/dev/null 2>&1 || return 0
+  else
+    return 0
+  fi
+  return 1
+}
+
+# v18 -> v19: record "this tenant runs no LunarVision sidecar" as an explicit
+# `vision.mode = "disabled"` (WI#1136).
+#
+# Tenants provisioned before the sidecar became standard still carry the
+# vision_service / vision_health ports that migrate-ports-v10 reserved for them,
+# and nothing has ever listened there. With no vision stanza at all, the health
+# pipeline defaulted them to `local` and probed those dead ports forever,
+# pinning the lunarvision component critical on every host holding such a
+# tenant.
+#
+# Only tenants with NO vision stanza are candidates — an explicit local,
+# external, or disabled mode is operator-declared and is never rewritten. A
+# tenant that still has any trace of a sidecar keeps the `local` default, so a
+# genuinely broken sidecar is still probed and still reports critical.
+ports_migrate_v19() {
+  local tmp next name
+  require_cmd jq
+  tmp="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
+  cp "$PORTS_REGISTRY" "$tmp" || { rm -f -- "$tmp"; die "failed to stage port registry for v19 migration"; }
+
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    # jq's `//` treats null as empty too; an explicit mode always wins.
+    [[ -z "$(jq -r --arg name "$name" '.tenants[$name].vision.mode // empty' "$tmp")" ]] || continue
+    if _tenant_has_vision_sidecar "$name"; then
+      say "v19: tenant '$name' has a LunarVision sidecar; leaving vision mode unset (local)"
+      continue
+    fi
+    next="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
+    if ! jq --arg name "$name" '.tenants[$name].vision = {mode: "disabled"}' "$tmp" >"$next"; then
+      rm -f -- "$tmp" "$next"
+      die "failed to mark LunarVision disabled for tenant '$name'; registry unchanged"
+    fi
+    mv "$next" "$tmp"
+    say "v19: tenant '$name' has no LunarVision sidecar; recorded vision.mode=disabled"
+  done < <(jq -r '.tenants // {} | keys[]' "$tmp")
+
+  next="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
+  if ! jq '.version = 19' "$tmp" >"$next"; then
+    rm -f -- "$tmp" "$next"
+    die "failed to migrate port registry to v19; registry unchanged"
+  fi
+  rm -f -- "$tmp"
+  chmod 0644 "$next"
+  mv "$next" "$PORTS_REGISTRY"
+  say "port registry migrated to v19 (vision.mode=disabled recorded for tenants with no sidecar)"
 }
 
 # v8 -> v9: rename extended_ports.reserved_5 -> vision_service.
