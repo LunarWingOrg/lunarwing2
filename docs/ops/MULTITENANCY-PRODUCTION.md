@@ -1278,6 +1278,17 @@ must not force any single-node target. Without registry targets the dedicated
 single-node operational listener is `127.0.0.1:8089`; `8088` is the API listener.
 `SERVICES="svc1 svc2"` remains an intentional OpenRC override.
 
+A tenant with `vision.mode = "disabled"` (WI#1136) declares that it runs **no**
+vision service, and is left out of the LunarVision target list entirely rather
+than probed or reported healthy. This is required because `vision_service` /
+`vision_health` are reserved for every tenant, including pre-vision tenants that
+never had a sidecar — port presence does not imply service presence. An **absent**
+`vision` stanza still means `local`, so a genuinely broken sidecar is still
+probed and still critical. The v19 registry migration
+(`ic/scripts/migrate-ports-v19.sh`) records `disabled` for tenants with no stanza
+and no trace of a sidecar; see
+[TENANT-CONFIGURATION.md](TENANT-CONFIGURATION.md#tenants-with-no-lunarvision-sidecar-wi1136).
+
 `upgrade-tenant` refreshes the host-global health/self-heal scripts from the
 current mt-admin tree when the managed health launcher is installed. A removed
 pipeline leaves its old script copy on disk; that copy alone does not cause an

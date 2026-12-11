@@ -519,6 +519,128 @@ fi
   && pass "failed external transition restores local token" || fail "failed external token rollback"
 RELOAD_OK=true
 
+# ── WI#1136: disabled mode ───────────────────────────────────────────────────
+# A tenant with no LunarVision sidecar must be able to say so. Before this,
+# `local|external` were the only modes, so a pre-vision tenant defaulted to
+# local and the health pipeline probed its reserved-but-dead port forever.
+
+ports_set_vision_mode alpha disabled
+[[ "$(tenant_vision_mode alpha)" == disabled ]] \
+  && pass "disabled mode persists in registry" || fail "disabled mode registry persistence"
+[[ -z "$(tenant_vision_external_url alpha)" ]] \
+  && pass "disabled mode stores no external URL" || fail "disabled mode external URL"
+tenant_vision_disabled alpha && pass "tenant_vision_disabled is true for disabled" \
+  || fail "tenant_vision_disabled for disabled"
+tenant_vision_local alpha && fail "tenant_vision_local is true for disabled" \
+  || pass "tenant_vision_local is false for disabled"
+tenant_vision_external alpha && fail "tenant_vision_external is true for disabled" \
+  || pass "tenant_vision_external is false for disabled"
+
+# An invalid mode is still rejected.
+if (ports_set_vision_mode alpha bogus) >/dev/null 2>&1; then
+  fail "ports_set_vision_mode accepted an unknown mode"
+else
+  pass "ports_set_vision_mode rejects an unknown mode"
+fi
+[[ "$(tenant_vision_mode alpha)" == disabled ]] \
+  && pass "rejected mode left the registry untouched" || fail "rejected mode mutated the registry"
+
+# Disabled must not start a sidecar, and must not appear in writer sets.
+# Capture the REAL start_tenant_vision before the CALLS recorder above shadows
+# it: the disabled guard must return before ensure_container_runtime, so no
+# container runtime is needed for this to pass.
+eval "$(declare -f start_tenant_vision | sed '1s/^start_tenant_vision/_real_start_tenant_vision/')"
+CALLS=()
+ensure_container_runtime() { CALLS+=("ensure-runtime"); }
+if _real_start_tenant_vision alpha >/dev/null 2>&1; then
+  pass "start_tenant_vision is a no-op for a disabled tenant"
+else
+  fail "start_tenant_vision failed for a disabled tenant"
+fi
+assert_no_call_prefix 'ensure-runtime'
+
+mapfile -t disabled_writer_services < <(tenant_writer_services alpha)
+if printf '%s\n' "${disabled_writer_services[@]}" | grep -q 'lunarwing-vision-alpha'; then
+  fail "disabled LunarVision appears in writer service set"
+else
+  pass "disabled LunarVision is absent from writer service set"
+fi
+mapfile -t disabled_writer_containers < <(tenant_writer_containers alpha)
+if printf '%s\n' "${disabled_writer_containers[@]}" | grep -q 'lunarwing-vision-alpha'; then
+  fail "disabled LunarVision appears in writer container set"
+else
+  pass "disabled LunarVision is absent from writer container set"
+fi
+
+# Unit rendering must drop assets for a disabled tenant, exactly as it does for
+# external — otherwise a re-provision re-registers a service nobody runs.
+remove_vision_systemd_assets() { CALLS+=("remove-systemd:$1"); }
+remove_vision_openrc_assets() { CALLS+=("remove-openrc:$1"); }
+CALLS=()
+render_vision_systemd_assets alpha
+assert_call 'remove-systemd:alpha'
+assert_no_call_prefix 'render-quadlet:'
+CALLS=()
+render_vision_openrc_assets alpha
+assert_call 'remove-openrc:alpha'
+assert_no_call_prefix 'render-openrc:'
+
+# A tenant with no vision stanza at all still defaults to local — absence is
+# never inferred, so an unconfigured tenant with a dead port is still probed.
+ports_set_vision_mode alpha local
+jq 'del(.tenants.alpha.vision)' "$PORTS_REGISTRY" >"$PORTS_REGISTRY.tmp"
+mv "$PORTS_REGISTRY.tmp" "$PORTS_REGISTRY"
+[[ "$(tenant_vision_mode alpha)" == local ]] \
+  && pass "absent vision stanza defaults to local" || fail "absent stanza default"
+tenant_vision_disabled alpha && fail "absent stanza reads as disabled" \
+  || pass "absent stanza is not disabled"
+
+# ── WI#1136: the v19 migration ───────────────────────────────────────────────
+# Only tenants with NO stanza AND no trace of a sidecar are marked disabled.
+
+MIGRATE_REGISTRY="$ROOT/ports-v19.json"
+cat >"$MIGRATE_REGISTRY" <<'JSON'
+{
+  "version": 18,
+  "tenants": {
+    "nosidecar": {"extended_ports": {"vision_health": 20006}},
+    "withsidecar": {"extended_ports": {"vision_health": 21006}},
+    "external": {"vision": {"mode": "external", "external_url": "https://v.example.test"}, "extended_ports": {"vision_health": 22006}},
+    "explicitlocal": {"vision": {"mode": "local"}, "extended_ports": {"vision_health": 23006}}
+  }
+}
+JSON
+
+# Stub the sidecar probe so the test never touches a live host's units/stores.
+_tenant_has_vision_sidecar() { [[ "$1" == withsidecar ]]; }
+
+PORTS_REGISTRY_SAVED="$PORTS_REGISTRY"
+PORTS_REGISTRY="$MIGRATE_REGISTRY"
+ports_migrate_v19 >/dev/null 2>&1
+PORTS_REGISTRY="$PORTS_REGISTRY_SAVED"
+
+[[ "$(jq -r '.version' "$MIGRATE_REGISTRY")" == 19 ]] \
+  && pass "v19 migration bumps the registry version" || fail "v19 version bump"
+[[ "$(jq -r '.tenants.nosidecar.vision.mode' "$MIGRATE_REGISTRY")" == disabled ]] \
+  && pass "v19 marks a sidecar-less tenant disabled" || fail "v19 sidecar-less tenant"
+[[ "$(jq -r '.tenants.withsidecar.vision.mode // "ABSENT"' "$MIGRATE_REGISTRY")" == ABSENT ]] \
+  && pass "v19 leaves a tenant with a sidecar untouched" || fail "v19 sidecar tenant"
+[[ "$(jq -r '.tenants.external.vision.mode' "$MIGRATE_REGISTRY")" == external ]] \
+  && pass "v19 never rewrites an explicit external mode" || fail "v19 external mode"
+[[ "$(jq -r '.tenants.external.vision.external_url' "$MIGRATE_REGISTRY")" == https://v.example.test ]] \
+  && pass "v19 preserves the external URL" || fail "v19 external URL"
+[[ "$(jq -r '.tenants.explicitlocal.vision.mode' "$MIGRATE_REGISTRY")" == local ]] \
+  && pass "v19 never rewrites an explicit local mode" || fail "v19 explicit local mode"
+[[ "$(jq -r '.tenants.nosidecar.extended_ports.vision_health' "$MIGRATE_REGISTRY")" == 20006 ]] \
+  && pass "v19 moves no ports" || fail "v19 port stability"
+
+# The migration must be safe to re-run.
+PORTS_REGISTRY="$MIGRATE_REGISTRY"
+ports_migrate_v19 >/dev/null 2>&1
+PORTS_REGISTRY="$PORTS_REGISTRY_SAVED"
+[[ "$(jq -r '.tenants.withsidecar.vision.mode // "ABSENT"' "$MIGRATE_REGISTRY")" == ABSENT ]] \
+  && pass "v19 re-run does not flip a tenant that gained a sidecar" || fail "v19 idempotence"
+
 if [[ "$failures" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$failures"
   exit 1

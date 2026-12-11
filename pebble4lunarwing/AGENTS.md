@@ -7,6 +7,7 @@ Persistent container worker for upstream Pebble (nanogpt-community/pebble). The 
 ## Key Files
 
 - `src/bridge.rs` — WebSocket bridge and hub protocol routing. Changes here affect protocol behavior.
+- `src/health.rs` — `/health` and `/ready` listener. `bind_addr` resolves the bind through `HEALTH_BIND_HOST`, defaulting to container loopback (WI#1131): the listener is unauthenticated, and every peer on the tenant's worker egress network is L2-switched straight to it, bypassing the per-tenant forward chain. Do not reintroduce a routable bind literal — `scripts/exposure_policy_assert.py` pins this and runs in the `worker-exposure-policy-guard` job.
 - `src/executor.rs` — Task execution: spawns the `pebble` process with the WI#324 proxy env (`LUNARWING_TASK_ID` / `LUNARWING_TOOL_PROXY_SOCKET` injected after task-supplied env) and the reserved keys stripped from inherited and task-supplied env.
 - `src/tool_proxy.rs` — WI#324 worker-side relay: per-task unix socket that turns the in-task shim's requests into `tool_call`/`tool_list` hub frames and routes replies back by call id.
 - `src/mcp_shim.rs` — WI#324 thin stdio MCP server exposed as `pebble4lunarwing mcp-shim`. Pebble spawns it from `$PEBBLE_CONFIG_HOME/settings.json`; advertises zero tools without the proxy env, and the hub stays deny-by-default without a `tool_allowlist` grant.

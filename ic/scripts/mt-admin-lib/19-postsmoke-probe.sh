@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # state defaults here are consumed by sibling libraries/root
+# shellcheck disable=SC2154  # constants and helpers are defined by the composition root
+# shellcheck disable=SC2317  # functions here are only reached via the dispatcher in the composition root
+#
+# 19-postsmoke-probe.sh — part of the lunarwing-mt-admin library.
+#
+# WI#1134: the post-smoke health probe contract.
+#
+# The integration-test harness used to probe a tenant's agent gateway once,
+# BEFORE the browser smoke and the external-worker smoke, and then reported
+# `agent liveness: ALIVE` from that stale pre-smoke result. A tenant that came
+# up healthy and was wedged BY the smoke traffic still produced a SUCCESS run.
+# This module is the shippable in-repo half of the fix: a read-only command the
+# harness (or an operator) runs AFTER the smokes, whose verdict distinguishes
+# "passed readiness then degraded" from a clean pass.
+#
+# Read-only by construction: nothing here starts, stops, restarts or rewrites a
+# container, unit, registry entry or file. Every observation is bounded.
+#
+# Two probe directions, deliberately:
+#
+#   1. Gateway — host side, `curl http://127.0.0.1:<gateway>/api/health`. The
+#      gateway is a host process listening on the tenant's registry `gateway`
+#      port, so the host-side direction is the real one. `/api/health` is a
+#      PUBLIC route (ic/src/channels/web/server.rs), so no bearer token is read,
+#      held or logged. The body must be JSON whose `.status` is `healthy`.
+#
+#   2. Worker lanes — INSIDE the container, `exec <container> curl -sf
+#      http://127.0.0.1:8443/health`. This is the trap WI#1120 exposed: after
+#      opencode/opencode2/kimicode pinned their health servers to 127.0.0.1
+#      inside the container, three host-side signals disagree —
+#        - host `curl http://127.0.0.1:<published-port>/health` accepts and
+#          returns an EMPTY response (`http_code=000`);
+#        - `podman inspect .State.Health.Status` still says `healthy`, because
+#          the image HEALTHCHECK runs in the container netns;
+#        - `ss -ltn` still shows the host port LISTENING.
+#      So "the port is listening" and "podman says healthy" are both
+#      insufficient evidence that the endpoint answers from the host. The
+#      in-container probe is also exactly what the image HEALTHCHECK and the
+#      Quadlet HealthCmd do, so it matches production instead of inventing a
+#      new path — and it is bind-agnostic, so it survives any future loopback
+#      tightening (see #1131 for the residual 0.0.0.0 binds on pebble and
+#      lunardepth; that item is about the bind, this one about probe direction).
+#
+# Task containers are NOT probed: the bridge container is the lane's health
+# surface (`curl :8443/health`); the task container's contract is a runner
+# socket healthcheck, not an HTTP endpoint.
+#
+# Exit codes (the harness gates on these):
+#   0  every probed surface healthy
+#   1  at least one surface degraded/unreachable (post-smoke regression)
+#   2  the probe could not run (bad usage, unknown tenant, no runtime, no jq)
+
+POSTSMOKE_LANES=(pebble opencode opencode2 kimi lunardepth)
+POSTSMOKE_WORKER_HEALTH_PORT="${LUNARWING_MT_POSTSMOKE_WORKER_HEALTH_PORT:-8443}"
+POSTSMOKE_GATEWAY_TIMEOUT="${LUNARWING_MT_POSTSMOKE_GATEWAY_TIMEOUT:-5}"
+POSTSMOKE_WORKER_TIMEOUT="${LUNARWING_MT_POSTSMOKE_WORKER_TIMEOUT:-5}"
+
+# Does a tenant gateway answer `/api/health` with a healthy JSON body?
+# Prints `HEALTHY:<body>` or `UNHEALTHY:<reason>`; never touches a token.
+postsmoke_probe_gateway() {  # <port>
+  local port="${1:-}" body code
+  if [[ ! "$port" =~ ^[0-9]+$ ]]; then
+    printf 'UNHEALTHY:no gateway port allocated\n'
+    return 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    printf 'UNHEALTHY:curl is unavailable on the host\n'
+    return 1
+  fi
+  # One request, status code and body kept apart. `--max-time` bounds both the
+  # connect and the transfer, so a wedged gateway cannot hang the harness.
+  body="$(curl -s --connect-timeout "$POSTSMOKE_GATEWAY_TIMEOUT" \
+    --max-time "$POSTSMOKE_GATEWAY_TIMEOUT" \
+    -o /dev/stdout -w '\n%{http_code}' \
+    "http://127.0.0.1:${port}/api/health" 2>/dev/null)" || true
+  code="${body##*$'\n'}"
+  body="${body%$'\n'*}"
+  if [[ "$code" != "200" ]]; then
+    printf 'UNHEALTHY:gateway /api/health returned http_code=%s\n' "${code:-000}"
+    return 1
+  fi
+  if [[ -z "$body" ]]; then
+    printf 'UNHEALTHY:gateway /api/health returned an empty body\n'
+    return 1
+  fi
+  if ! jq -e . >/dev/null 2>&1 <<<"$body"; then
+    printf 'UNHEALTHY:gateway /api/health body is not JSON\n'
+    return 1
+  fi
+  if [[ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" != "healthy" ]]; then
+    printf 'UNHEALTHY:gateway /api/health reported status=%s\n' \
+      "$(jq -r '.status // "absent"' <<<"$body" 2>/dev/null || echo absent)"
+    return 1
+  fi
+  printf 'HEALTHY:%s\n' "$(tr -d '\n' <<<"$body")"
+  return 0
+}
+
+# Probe one worker container's health endpoint from INSIDE it.
+# Prints `HEALTHY:<container>` or `UNHEALTHY:<container>:<reason>`.
+postsmoke_probe_worker_container() {  # <tenant> <lane> <container>
+  local name="$1" lane="$2" container="$3" out rc=0
+  # Same path the image HEALTHCHECK and the Quadlet HealthCmd take.
+  out="$(_ctr "$name" exec "$container" curl -sf \
+    --max-time "$POSTSMOKE_WORKER_TIMEOUT" \
+    "http://127.0.0.1:${POSTSMOKE_WORKER_HEALTH_PORT}/health" 2>&1)" || rc=$?
+  if ((rc == 0)); then
+    printf 'HEALTHY:%s\n' "$container"
+    return 0
+  fi
+  # `curl -sf` prints nothing on a failed transfer, so the exit code is the
+  # signal; keep the first line of whatever the runtime said for the operator.
+  out="$(head -n 1 <<<"$out" | tr -d '\r')"
+  printf 'UNHEALTHY:%s:lane %s health endpoint did not answer inside the container (curl exit %d)%s\n' \
+    "$container" "$lane" "$rc" "${out:+ — $out}"
+  return 1
+}
+
+# Probe every running worker lane of a tenant from inside its container.
+# Prints one line per lane; returns non-zero if any lane is degraded.
+postsmoke_probe_workers() {  # <tenant>
+  local name="$1" lane container state rc=0 degraded=0 inspected
+  for lane in "${POSTSMOKE_LANES[@]}"; do
+    # Only lanes the tenant actually selected: an unselected lane has no
+    # container and must not read as a failure.
+    tenant_worker_enabled "$name" "$lane" || continue
+    container="lunarwing-${lane}-${name}"
+    inspected=0
+    state="$(_ctr_inspect "$name" -f '{{.State.Running}}' "$container" 2>&1)" || inspected=$?
+    if ((inspected != 0)); then
+      # An absent container is a lane that is not running, not a degraded one;
+      # anything else (inspect failure, missing account) is reported, never
+      # silently skipped — the same rule worker_listeners follows.
+      if _worker_inspect_absent "$container" "$state"; then
+        printf 'SKIPPED:%s:lane %s container is not present\n' "$container" "$lane"
+        continue
+      fi
+      printf 'UNHEALTHY:%s:lane %s container inspect failed: %s\n' \
+        "$container" "$lane" "$(head -n 1 <<<"$state" | tr -d '\r')"
+      degraded=$((degraded + 1))
+      continue
+    fi
+    if [[ "$(tr -d '[:space:]' <<<"$state")" != "true" ]]; then
+      printf 'SKIPPED:%s:lane %s container is not running\n' "$container" "$lane"
+      continue
+    fi
+    if ! postsmoke_probe_worker_container "$name" "$lane" "$container"; then
+      degraded=$((degraded + 1))
+    fi
+  done
+  return "$((degraded > 0 ? 1 : 0))"
+}
+
+# `postsmoke-probe <name>` — the harness-facing post-smoke gate.
+#
+# Setup failures (unknown tenant, no container runtime, no jq) return 2, the
+# documented "probe could not run" code, so a harness can tell an inconclusive
+# run from a real post-smoke regression. `die` is deliberately NOT used here:
+# it exits 1, which would read as a regression.
+postsmoke_probe() {  # <tenant>
+  local name="$1" gateway_port verdict failures=0
+  name="$(sanitize_name "$name")"
+  if ! tenant_exists_in_registry "$name"; then
+    say "post-smoke probe could not run: tenant '$name' not found in registry" >&2
+    return 2
+  fi
+  if ! ensure_container_runtime; then
+    say "post-smoke probe could not run: no container runtime available" >&2
+    return 2
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    say "post-smoke probe could not run: jq is unavailable" >&2
+    return 2
+  fi
+
+  gateway_port="$(ports_get "$name" gateway 2>/dev/null || true)"
+  say "post-smoke health probe for tenant $name"
+  say "--- agent gateway (host side, /api/health) ---"
+  verdict="$(postsmoke_probe_gateway "$gateway_port")" || failures=$((failures + 1))
+  say "  ${verdict}"
+
+  say "--- worker lanes (in-container, 127.0.0.1:${POSTSMOKE_WORKER_HEALTH_PORT}/health) ---"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    say "  $line"
+    [[ "$line" == UNHEALTHY:* ]] && failures=$((failures + 1))
+  done < <(postsmoke_probe_workers "$name" && true)
+
+  if ((failures > 0)); then
+    say "post-smoke verdict: REGRESSED ($failures surface(s) degraded)"
+    return 1
+  fi
+  say "post-smoke verdict: HEALTHY"
+  return 0
+}

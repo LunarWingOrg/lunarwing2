@@ -46,6 +46,14 @@ fi
 # Explicit HEALTH_LUNARVISION_URL always wins (operator override).
 # Otherwise discover each tenant's configured target: an external HTTPS origin,
 # or its local vision_health port. If no target exists, fall back to 8089.
+#
+# WI#1136: a tenant with `vision.mode == "disabled"` has NO vision service. Its
+# reserved vision_service/vision_health ports are registry reservations only and
+# nothing ever listens on them, so probing them pinned this component critical
+# forever on any host holding a pre-vision tenant. Such tenants are left out of
+# TARGETS entirely (not reported healthy) so target_count reflects reality.
+# Only an explicit `disabled` is skipped — an absent stanza still means "local",
+# so a tenant whose sidecar genuinely died is still probed and still critical.
 
 _resolve_tenants_file() {
     if [ -n "${SELF_HEAL_TENANTS_FILE:-}" ] && [ -f "${SELF_HEAL_TENANTS_FILE}" ]; then
@@ -70,6 +78,7 @@ _resolve_tenants_file() {
 
 # Populate TARGETS as lines: "tenant_or_host|base_url".
 TARGETS=()
+skipped_disabled=0
 if [ -n "${HEALTH_LUNARVISION_URL:-}" ]; then
     TARGETS+=("override|${HEALTH_LUNARVISION_URL%/}")
 else
@@ -78,12 +87,18 @@ else
         if command -v jq >/dev/null 2>&1; then
             while IFS=$'\t' read -r tname base_url; do
                 [ -n "$tname" ] && [ -n "$base_url" ] && [ "$base_url" != "null" ] || continue
+                if [ "$base_url" = "disabled" ]; then
+                    skipped_disabled=$((skipped_disabled + 1))
+                    continue
+                fi
                 TARGETS+=("${tname}|${base_url%/}")
             done < <(jq -r '
                 .tenants // {}
                 | to_entries[]
                 | . as $e
-                | if (($e.value.vision.mode // "local") == "external") then
+                | if (($e.value.vision.mode // "local") == "disabled") then
+                    "\($e.key)\tdisabled"
+                  elif (($e.value.vision.mode // "local") == "external") then
                     ($e.value.vision.external_url // "invalid://missing-external-url") as $url
                     | "\($e.key)\t\($url)"
                   else
@@ -100,7 +115,14 @@ else
         fi
     fi
     if [ "${#TARGETS[@]}" -eq 0 ]; then
-        TARGETS+=("default|${DEFAULT_SINGLE_NODE_URL}")
+        if [ "$skipped_disabled" -gt 0 ]; then
+            # Every tenant on this host declared vision disabled: there is
+            # nothing to probe, and the single-node default would invent a
+            # target that no tenant owns. Report the absence instead.
+            TARGETS+=("none|no-vision-service")
+        else
+            TARGETS+=("default|${DEFAULT_SINGLE_NODE_URL}")
+        fi
     fi
 fi
 
@@ -334,6 +356,24 @@ sweep_incomplete=false
 unprobed_count=0
 
 for entry in "${TARGETS[@]}"; do
+    if [ "$entry" = "none|no-vision-service" ]; then
+        # WI#1136: every tenant on this host declared vision disabled. Nothing to
+        # probe and nothing to be wrong about — report healthy, not a synthetic
+        # single-node target nobody owns.
+        inst=$(jq -n '{
+            tenant: "none",
+            url: null,
+            status: "disabled",
+            latency_ms: 0,
+            service_status: null,
+            tesseract_version: null,
+            uptime_secs: 0,
+            vl_available: "unknown",
+            issues: ["no tenant on this host runs a LunarVision service"]
+        }')
+        instances_json=$(jq -c --argjson i "$inst" '. + [$i]' <<<"$instances_json")
+        continue
+    fi
     if [ "$SWEEP_DEADLINE_SECS" != "0" ] && [ "$SECONDS" -ge "$SWEEP_DEADLINE_SECS" ]; then
         sweep_incomplete=true
         unprobed_count=$((unprobed_count + 1))
@@ -410,7 +450,12 @@ for entry in "${TARGETS[@]}"; do
     instances_json=$(jq -c --argjson i "$inst" '. + [$i]' <<<"$instances_json")
 done
 
-[ -z "$primary_url" ] && primary_url="$DEFAULT_SINGLE_NODE_URL"
+# Only fall back to the single-node default when something was actually probed.
+# On an all-disabled host (WI#1136) there is no service to point at, and naming
+# 8089 would advertise a target no tenant owns.
+if [ -z "$primary_url" ] && [ "${TARGETS[0]}" != "none|no-vision-service" ]; then
+    primary_url="$DEFAULT_SINGLE_NODE_URL"
+fi
 
 # Incomplete coverage is a monitoring failure: degrade at worst, never mask a
 # worse instance verdict (WI#180 F4).
@@ -449,6 +494,7 @@ if [ -n "${HEALTH_LUNARVISION_URL:-}" ]; then
 else
     case "${TARGETS[0]%%|*}" in
         default) discovery="single" ;;
+        none) discovery="none" ;;
         *) discovery="ports-registry" ;;
     esac
     [ "${#TARGETS[@]}" -gt 1 ] && discovery="ports-registry"
@@ -475,6 +521,7 @@ jq -n \
     --arg avg_latency_ms "$avg_latency_ms" \
     --arg discovery "$discovery" \
     --arg target_count "${#TARGETS[@]}" \
+    --arg skipped_disabled "$skipped_disabled" \
     --argjson instances "$instances_json" \
     --argjson issues "$issues_json" \
     '{
@@ -486,6 +533,7 @@ jq -n \
             url: $url,
             discovery: $discovery,
             target_count: ($target_count | tonumber),
+            skipped_disabled: ($skipped_disabled | tonumber),
             instances: $instances,
             latency_ms: ($latency | tonumber),
             service_status: $svc_status,

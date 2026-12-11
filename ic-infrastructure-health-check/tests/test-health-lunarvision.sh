@@ -481,6 +481,109 @@ for unsafe_url in \
 done
 
 # ═════════════════════════════════════════════════════════════════════════════
+# TEST S: vision.mode=disabled tenants are never probed (WI#1136)
+# ═════════════════════════════════════════════════════════════════════════════
+# A pre-vision tenant still has vision_service/vision_health ports reserved by
+# migrate-ports-v10, but nothing ever listens there. Before this fix the check
+# only understood local|external, defaulted such a tenant to local, and probed
+# the dead port forever — pinning the component critical on every sweep.
+
+PORTS_S="$ROOT/ports-disabled.json"
+cat > "$PORTS_S" <<'JSON'
+{
+  "tenants": {
+    "dash": {
+      "vision": {"mode": "disabled"},
+      "extended_ports": {"vision_health": 25006, "vision_service": 25005}
+    },
+    "antelope": {
+      "extended_ports": {"vision_health": 25016}
+    }
+  }
+}
+JSON
+unset HEALTH_LUNARVISION_URL || true
+
+# The negative test is the real one: the disabled tenant must not appear in the
+# target list at all, and must not produce a critical even though 25006 is dead.
+out_S=$(MOCK_HEALTH_BODY="$HEALTH_OK" MOCK_HEALTH_CODE=200 \
+    MOCK_CURL_FAIL_URL_SUBSTR="25006" \
+    SELF_HEAL_TENANTS_FILE="$PORTS_S" \
+    HEALTH_LUNARVISION_FETCH_METRICS=false \
+    run_check)
+ec_S=$?
+assert_eq "$ec_S" "0" "S1: disabled tenant is not probed → exit 0"
+assert_eq "$(jq -r '.status' <<<"$out_S")" "healthy" "S2: disabled tenant does not drag status to critical"
+assert_eq "$(jq -r '.metrics.target_count' <<<"$out_S")" "1" "S3: target_count reflects reality (disabled tenant excluded)"
+assert_eq "$(jq -r '.metrics.skipped_disabled' <<<"$out_S")" "1" "S4: skipped_disabled counts the disabled tenant"
+assert_absent "$(jq -r '.metrics.instances[].tenant' <<<"$out_S")" "dash" "S5: disabled tenant absent from instances"
+assert_absent "$(jq -r '.issues[]' <<<"$out_S")" "25006" "S6: no issue references the dead reserved port"
+assert_eq "$(jq -r '.issues' <<<"$out_S")" "[]" "S7: no issues at all"
+
+# A genuinely broken sidecar must STILL be critical — the fix must not silence
+# real outages. Only an explicit `disabled` is skipped.
+PORTS_S2="$ROOT/ports-broken.json"
+cat > "$PORTS_S2" <<'JSON'
+{
+  "tenants": {
+    "dash": {
+      "vision": {"mode": "disabled"},
+      "extended_ports": {"vision_health": 25006}
+    },
+    "broken": {
+      "vision": {"mode": "local"},
+      "extended_ports": {"vision_health": 25026}
+    }
+  }
+}
+JSON
+out_S2=$(MOCK_HEALTH_BODY="$HEALTH_OK" MOCK_HEALTH_CODE=200 \
+    MOCK_CURL_FAIL_URL_SUBSTR="25026" \
+    SELF_HEAL_TENANTS_FILE="$PORTS_S2" \
+    HEALTH_LUNARVISION_FETCH_METRICS=false \
+    run_check)
+ec_S2=$?
+assert_eq "$ec_S2" "2" "S8: real outage still exits critical"
+assert_eq "$(jq -r '.status' <<<"$out_S2")" "critical" "S9: real outage still reports critical"
+assert_contains "$(jq -r '.issues[]' <<<"$out_S2")" "25026" "S10: real outage names the broken tenant's port"
+assert_absent "$(jq -r '.issues[]' <<<"$out_S2")" "25006" "S11: disabled tenant contributes no issue"
+
+# A tenant with NO vision stanza at all is still local by default, so an
+# unconfigured tenant with a dead port is not silently skipped.
+PORTS_S3="$ROOT/ports-nostanza.json"
+echo '{"tenants":{"prevision":{"extended_ports":{"vision_health":25036}}}}' > "$PORTS_S3"
+out_S3=$(MOCK_HEALTH_BODY="$HEALTH_OK" MOCK_HEALTH_CODE=200 \
+    MOCK_CURL_FAIL_URL_SUBSTR="25036" \
+    SELF_HEAL_TENANTS_FILE="$PORTS_S3" \
+    HEALTH_LUNARVISION_FETCH_METRICS=false \
+    run_check)
+ec_S3=$?
+assert_eq "$ec_S3" "2" "S12: absent stanza still defaults to local and is probed"
+assert_eq "$(jq -r '.metrics.skipped_disabled' <<<"$out_S3")" "0" "S13: absent stanza is not counted as disabled"
+
+# Every tenant disabled: nothing to probe, and no synthetic single-node target.
+PORTS_S4="$ROOT/ports-alldisabled.json"
+echo '{"tenants":{"dash":{"vision":{"mode":"disabled"},"extended_ports":{"vision_health":25006}}}}' > "$PORTS_S4"
+out_S4=$(MOCK_CURL_FAIL=true \
+    SELF_HEAL_TENANTS_FILE="$PORTS_S4" \
+    HEALTH_LUNARVISION_FETCH_METRICS=false \
+    run_check)
+ec_S4=$?
+assert_eq "$ec_S4" "0" "S14: all-disabled host → exit 0"
+assert_eq "$(jq -r '.status' <<<"$out_S4")" "healthy" "S15: all-disabled host → healthy"
+assert_eq "$(jq -r '.metrics.discovery' <<<"$out_S4")" "none" "S16: all-disabled host → discovery=none"
+assert_absent "$(jq -r '.metrics.url' <<<"$out_S4")" "8089" "S17: no invented single-node target"
+assert_absent "$(jq -r '.metrics.url' <<<"$out_S4")" "25006" "S18: dead reserved port never appears as a target"
+
+# An explicit operator override still wins over a disabled registry.
+out_S5=$(MOCK_HEALTH_BODY="$HEALTH_OK" MOCK_HEALTH_CODE=200 \
+    HEALTH_LUNARVISION_URL="http://127.0.0.1:8089" \
+    SELF_HEAL_TENANTS_FILE="$PORTS_S4" \
+    HEALTH_LUNARVISION_FETCH_METRICS=false \
+    run_check)
+assert_eq "$(jq -r '.metrics.discovery' <<<"$out_S5")" "override" "S19: explicit URL still overrides a disabled registry"
+
+# ═════════════════════════════════════════════════════════════════════════════
 # Summary
 # ═════════════════════════════════════════════════════════════════════════════
 

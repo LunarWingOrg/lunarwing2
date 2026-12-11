@@ -641,6 +641,18 @@ WORKER_SSH_PROBE_GUARD_TOKENS = (
     "exit 1",
 )
 
+# WI#1097 acceptance item 3: the deliberate negative control. The probe above
+# has only ever gone green on a real image because every socket-enabled lane
+# ships a client, so the control job exists to observe the gate failing. It is
+# pinned the same way the probe is: a control that silently stopped running, or
+# that was made optional, would restore exactly the "gate nobody has seen fail"
+# state this item closes.
+WORKER_SSH_CONTROL_TEMPLATE = ".worker-ssh-negative-control"
+WORKER_SSH_CONTROL_SCRIPT = (
+    "python3 .gitlab/scripts/negative-control-worker-ssh-client.py "
+    '--lane "${WORKER_LANE}" --archive "./${WORKER_LANE}-rootfs.tar"'
+)
+
 
 def worker_ssh_probe_script_errors(label: str, script: object) -> list[str]:
     """The probe's script must refuse a missing export and run the verifier."""
@@ -784,6 +796,126 @@ def validate_worker_ssh_probe(merged: dict, errors: list[str]) -> None:
             )
 
 
+def validate_worker_ssh_negative_control(merged: dict, errors: list[str]) -> None:
+    """WI#1097 acceptance item 3: pin the gate's negative control.
+
+    The probe gate (validate_worker_ssh_probe) has only ever gone green, because
+    every socket-enabled lane ships a client today — a gate no pipeline has
+    observed to fail is the same as one that cannot fail, which is the hole this
+    item exists to close. This validator keeps the control that derives a
+    clientless export and demands a refusal wired, non-optional and hard-needed
+    by promotion, for exactly the lanes the production allowlist enables. Excluded
+    lanes are deliberately NOT required: a control on them would exercise the
+    probe's skip path rather than its refusal path.
+    """
+    template = merged.get(WORKER_SSH_CONTROL_TEMPLATE)
+    if not isinstance(template, dict):
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} template missing")
+        return
+    if template.get("image", {}).get("name") != merged.get(
+        ".worker-ssh-probe", {}
+    ).get("image", {}).get("name"):
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must use the same image as the probe")
+    if template.get("tags") != [WORKER_SSH_PROBE_RUNNER]:
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must use the container-build runner")
+    if template.get("stage") != WORKER_SSH_PROBE_STAGE:
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must run in the containers stage")
+    if template.get("interruptible") is not False or template.get("retry") != 0:
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must be non-interruptible with retry: 0")
+    if "allow_failure" in template and template["allow_failure"] is not False:
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must never be optional")
+    own = sorted(set(template) - WORKER_SSH_PROBE_EFFECTIVE_KEYS)
+    if own:
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must not set {own}")
+    rules = template.get("rules")
+    if not isinstance(rules, list) or len(rules) != 3 or rules[-1] != {"when": "never"}:
+        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} needs two protected rules and a final never")
+    else:
+        for rule, marker in zip(rules[:2], ("CI_COMMIT_TAG", "CI_COMMIT_BRANCH"), strict=True):
+            condition = str(rule.get("if", ""))
+            if (
+                rule.get("when") != "on_success"
+                or rule.get("allow_failure") is not False
+                or marker not in condition
+                or 'CI_COMMIT_REF_PROTECTED == "true"' not in condition
+                or 'CI_PIPELINE_SOURCE == "push"' not in condition
+            ):
+                errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} has an unsafe {marker} rule")
+    script = template.get("script")
+    if not isinstance(script, list) or len(script) < 3:
+        errors.append(
+            f"{WORKER_SSH_CONTROL_TEMPLATE} script must carry the guard, the env "
+            "load and the control"
+        )
+    else:
+        tokens = WORKER_SSH_PROBE_GUARD_TOKENS
+        if any(token not in script[0] for token in tokens):
+            errors.append(
+                f"{WORKER_SSH_CONTROL_TEMPLATE} script guard drifted from its pinned checks"
+            )
+        if script[1] != "set -a; . ./worker-image.env; set +a":
+            errors.append(
+                f"{WORKER_SSH_CONTROL_TEMPLATE} must source worker-image.env like the probe"
+            )
+        if script[2:] != [WORKER_SSH_CONTROL_SCRIPT]:
+            errors.append(
+                f"{WORKER_SSH_CONTROL_TEMPLATE} must run {WORKER_SSH_CONTROL_SCRIPT}"
+            )
+
+    enabled = worker_ssh_agent_lanes()
+    if not enabled:
+        errors.append(
+            f"worker_ssh_agent_lanes could not be read; the {WORKER_SSH_CONTROL_TEMPLATE} "
+            "lane set is unverifiable"
+        )
+    controlled = {
+        name[len("worker-"):-len("-ssh-negative-control")]
+        for name, job in merged.items()
+        if isinstance(job, dict)
+        and extends_template(job, WORKER_SSH_CONTROL_TEMPLATE)
+        and name.startswith("worker-")
+        and name.endswith("-ssh-negative-control")
+    }
+    for lane in enabled:
+        if lane not in controlled:
+            errors.append(
+                f"lane {lane} receives SSH_AUTH_SOCK but has no "
+                f"worker-{lane}-ssh-negative-control job; the gate has never been "
+                "observed to fail (WI#1097 acceptance item 3)"
+            )
+    # A control job that survives with the wrong lane or the wrong artifacts
+    # would probe an image the lane does not ship, so each job is pinned to its
+    # own lane and its own candidate exactly as the probe jobs are.
+    for lane in enabled:
+        name = f"worker-{lane}-ssh-negative-control"
+        job = merged.get(name)
+        if not isinstance(job, dict):
+            continue
+        own = sorted(set(job) - WORKER_SSH_PROBE_JOB_KEYS)
+        if own:
+            errors.append(
+                f"{name} must not set job keys {own}; only extends, needs and "
+                "variables may differ from the template"
+            )
+        if job.get("extends") not in (WORKER_SSH_CONTROL_TEMPLATE, [WORKER_SSH_CONTROL_TEMPLATE]):
+            errors.append(f"{name} must extend exactly {WORKER_SSH_CONTROL_TEMPLATE}")
+        if job.get("variables") != {"WORKER_LANE": lane}:
+            errors.append(f"{name} must set exactly WORKER_LANE={lane}")
+        if job.get("needs") != [{"job": f"worker-{lane}-candidate", "artifacts": True}]:
+            errors.append(f"{name} must download its exact candidate artifacts")
+    control_script = ROOT / ".gitlab/scripts/negative-control-worker-ssh-client.py"
+    if not control_script.is_file():
+        errors.append(".gitlab/scripts/negative-control-worker-ssh-client.py is missing")
+    else:
+        source = control_script.read_text(encoding="utf-8")
+        for fragment in ("worker_ssh_agent_lanes", "check_archive"):
+            if fragment not in source:
+                errors.append(
+                    f"negative-control-worker-ssh-client.py must read its lane set from "
+                    f"{fragment} and run the probe's own check_archive"
+                )
+
+
 def validate_worker_publication(merged: dict, errors: list[str]) -> None:
     candidate = merged.get(".worker-candidate", {})
     promotion = merged.get(".worker-promotion", {})
@@ -874,6 +1006,17 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
         # capability check having run against the image that ships.
         probe_name = f"worker-{worker}-ssh-probe"
         expected_needs = {candidate_name, scan_name, probe_name}
+        # WI#1097 acceptance item 3: a socket lane's promotion must also
+        # hard-need the negative control, so no image is published while the
+        # gate has never been observed to fail. Excluded lanes have no control
+        # job and must not be asked for one.
+        if worker in worker_ssh_agent_lanes():
+            control_name = f"worker-{worker}-ssh-negative-control"
+            expected_needs.add(control_name)
+            if {"job": control_name, "artifacts": False} not in needs:
+                errors.append(
+                    f"{promotion_name} must hard-need the non-optional {control_name}"
+                )
         if worker == "opencode2":
             expected_needs.add("worker-opencode2-exposure-verify")
             expected_needs.add("worker-buildkit-parser-policy-guard")
@@ -903,6 +1046,7 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
     validate_opencode2_exposure_verify(merged, errors)
     validate_lunardepth_exposure_verify(merged, errors)
     validate_worker_ssh_probe(merged, errors)
+    validate_worker_ssh_negative_control(merged, errors)
 
 
 def validate_buildkit_parser_go_version(job: dict, errors: list[str]) -> None:

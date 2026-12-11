@@ -264,6 +264,43 @@
       allow_failure: false
     - when: never
 
+# WI#1097 acceptance item 3: the deliberate negative control. Every socket-enabled
+# lane ships an ssh client today, so .worker-ssh-probe above has only ever gone
+# green on a real image — and a gate never observed to fail is not yet a gate.
+# This job takes the candidate's own exported rootfs, derives a clientless export
+# from it, and requires the SAME probe to refuse that export for the right
+# reason. The lane set is read from worker_ssh_agent_lanes inside the control
+# script, never from this file: a lane added to the allowlist gains this control
+# without a CI edit, and validate_config.py refuses a socket lane that has no
+# such job. It runs only for lanes that actually receive SSH_AUTH_SOCK, because
+# a control on an excluded lane would exercise the probe's skip path instead of
+# its refusal path.
+.worker-ssh-negative-control:
+  image:
+    name: "docker.io/library/python:3.12-slim-bookworm@sha256:d50fb7611f86d04a3b0471b46d7557818d88983fc3136726336b2a4c657aa30b"
+  tags:
+    - container-build
+  stage: containers
+  interruptible: false
+  retry: 0
+  timeout: 30m
+  script:
+    - |
+      if [ ! -f ./worker-image.env ] || [ ! -s "./${WORKER_LANE}-rootfs.tar" ]; then
+        echo "ERROR: the ${WORKER_LANE} candidate did not publish its image metadata and tar export." >&2
+        exit 1
+      fi
+    - set -a; . ./worker-image.env; set +a
+    - python3 .gitlab/scripts/negative-control-worker-ssh-client.py --lane "${WORKER_LANE}" --archive "./${WORKER_LANE}-rootfs.tar"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+\.\d+(-rc[1-9]\d*)?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: on_success
+      allow_failure: false
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: on_success
+      allow_failure: false
+    - when: never
+
 worker-pebble-candidate:
   extends: .worker-candidate
   script:
@@ -271,6 +308,14 @@ worker-pebble-candidate:
 
 worker-pebble-ssh-probe:
   extends: .worker-ssh-probe
+  variables:
+    WORKER_LANE: pebble
+  needs:
+    - job: worker-pebble-candidate
+      artifacts: true
+
+worker-pebble-ssh-negative-control:
+  extends: .worker-ssh-negative-control
   variables:
     WORKER_LANE: pebble
   needs:
@@ -295,6 +340,8 @@ worker-pebble-promote:
       artifacts: true
     - job: worker-pebble-ssh-probe
       artifacts: false
+    - job: worker-pebble-ssh-negative-control
+      artifacts: false
 
 worker-opencode-candidate:
   extends: .worker-candidate
@@ -303,6 +350,14 @@ worker-opencode-candidate:
 
 worker-opencode-ssh-probe:
   extends: .worker-ssh-probe
+  variables:
+    WORKER_LANE: opencode
+  needs:
+    - job: worker-opencode-candidate
+      artifacts: true
+
+worker-opencode-ssh-negative-control:
+  extends: .worker-ssh-negative-control
   variables:
     WORKER_LANE: opencode
   needs:
@@ -326,6 +381,8 @@ worker-opencode-promote:
     - job: worker-opencode-scan
       artifacts: true
     - job: worker-opencode-ssh-probe
+      artifacts: false
+    - job: worker-opencode-ssh-negative-control
       artifacts: false
 
 worker-opencode2-candidate:
@@ -356,6 +413,14 @@ worker-opencode2-ssh-probe:
     - job: worker-opencode2-candidate
       artifacts: true
 
+worker-opencode2-ssh-negative-control:
+  extends: .worker-ssh-negative-control
+  variables:
+    WORKER_LANE: opencode2
+  needs:
+    - job: worker-opencode2-candidate
+      artifacts: true
+
 worker-opencode2-scan:
   extends: .worker-scan
   needs:
@@ -375,6 +440,8 @@ worker-opencode2-promote:
     - job: worker-opencode2-exposure-verify
       artifacts: false
     - job: worker-opencode2-ssh-probe
+      artifacts: false
+    - job: worker-opencode2-ssh-negative-control
       artifacts: false
     - job: worker-buildkit-parser-policy-guard
       artifacts: false

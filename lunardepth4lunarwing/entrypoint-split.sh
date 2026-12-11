@@ -134,7 +134,7 @@ run_bridge() {
     [[ "$attempt" -lt 90 ]] || die "task runner did not create its socket"
     sleep 1
   done
-  /usr/bin/python3 "$APP_DIR/health_server.py" --port "${HEALTH_PORT:-8443}" &
+  /usr/bin/python3 "$APP_DIR/health_server.py" --host 127.0.0.1 --port "${HEALTH_PORT:-8443}" &
   HEALTH_PID=$!
   /usr/local/bin/node "$APP_DIR/scripts/lunarwing_bridge.js" &
   BRIDGE_PID=$!

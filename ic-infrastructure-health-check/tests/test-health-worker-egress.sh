@@ -346,6 +346,11 @@ chmod 0600 "$FIXTURE/pm1.env"
     "$SCRIPT_DIR/../../ic/scripts/mt-admin-lib/12-health-pipeline.sh"
   awk '/^health_env_reconcile_line\(\) \{/,/^\}/' \
     "$SCRIPT_DIR/../../ic/scripts/mt-admin-lib/12-health-pipeline.sh"
+  # WI#1133: ensure_health_pipeline now converges the escalation config too, so
+  # the fixture must carry the blank-fill helper as well or it dies with
+  # "command not found". This is the shipped function, not a copy.
+  awk '/^health_env_fill_blank_line\(\) \{/,/^\}/' \
+    "$SCRIPT_DIR/../../ic/scripts/mt-admin-lib/12-health-pipeline.sh"
   # The launcher step embeds the library checks with `declare -f`.
   awk '/^health_lib_refusal_text\(\) \{/,/^\}/' \
     "$SCRIPT_DIR/../../ic/scripts/mt-admin-lib/00-common.sh"

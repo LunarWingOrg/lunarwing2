@@ -270,6 +270,17 @@ single-node fallback is `http://127.0.0.1:8089`; port `8088` is the API listener
 and retains `/health` only as a pre-v10 compatibility alias. Only set
 `HEALTH_LUNARVISION_URL` when you intentionally force one override.
 
+Tenants with `vision.mode = "disabled"` (WI#1136) run no vision service and are
+excluded from the target list entirely — not probed, and not reported as a fake
+healthy instance — so `metrics.target_count` reflects reality and
+`metrics.skipped_disabled` records how many were skipped. This is necessary
+because `vision_service` / `vision_health` are reserved for every tenant,
+including pre-vision tenants that never had a sidecar: **port presence does not
+imply service presence.** An *absent* `vision` stanza still means `local`, so a
+tenant whose sidecar genuinely died is still probed and still critical. When
+*every* tenant is disabled, the check reports `healthy` with
+`discovery: "none"` rather than inventing the single-node `8089` target.
+
 Put these in a shared env file (e.g. `/etc/lunarwing/health.env`) loaded by the
 timer/cron unit so every run picks them up.
 
