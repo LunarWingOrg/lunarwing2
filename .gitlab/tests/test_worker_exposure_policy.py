@@ -10,6 +10,7 @@ Dockerfile wiring. These tests run the real script against the real tree
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -137,6 +138,18 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             ROOT / "kimicode4lunarwing",
             self.root / "kimicode4lunarwing",
             ignore=shutil.ignore_patterns("node_modules", "__pycache__", "*.pyc"),
+        )
+        # WI#1131: the guard now drives the pebble lane's own assert, so the
+        # lane must travel with the fixture for the same reason as kimi above.
+        # target/ is a build tree and upstream/ a vendored checkout, so both are
+        # left behind; the assert only reads src/, scripts/, the Dockerfile and
+        # the entrypoints.
+        shutil.copytree(
+            ROOT / "pebble4lunarwing",
+            self.root / "pebble4lunarwing",
+            ignore=shutil.ignore_patterns(
+                "target", "upstream", "node_modules", "__pycache__", "*.pyc"
+            ),
         )
         (self.root / "opencode2.4lunarwing" / "Dockerfile").write_text(
             "".join(DOCKERFILE_LINES), encoding="utf-8"
@@ -969,6 +982,62 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         result = self.run_guard(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("ordering regressed", result.stderr)
+
+
+class GuardFixtureCoverageTests(unittest.TestCase):
+    """WI#1131: the guard and its fixture list lanes independently.
+
+    Registering a lane in ``check-worker-exposure-policy.sh`` without adding
+    the matching ``shutil.copytree`` to the fixture below makes the guard run
+    against a root with no such lane, and the WI#738 nested-guard path turns
+    one missing file into a red ``ci-config``. That defect shipped twice:
+    !3189 (kimi, AYG-1) and !3198 (pebble, AYO-1). Both were found by
+    reproducing the fixture, not by any gate. These checks are that gate, and
+    they need no fixture tree, so they run in the author's own unittest pass.
+    """
+
+    @staticmethod
+    def declared_lanes(guard_text: str) -> set[str]:
+        # The lanes the guard can reach are its `$repo_root/<lane>` variable
+        # assignments, not the free-text run_nested labels (opencode4 is driven
+        # through the opencode2 assert with `--profile opencode-v1`).
+        body = "\n".join(
+            line for line in guard_text.splitlines() if not line.lstrip().startswith("#")
+        )
+        return set(re.findall(r'(?m)^\w*lane="\$repo_root/([\w.]+)"$', body))
+
+    @staticmethod
+    def copied_lanes(fixture_text: str) -> set[str]:
+        body = "\n".join(
+            line for line in fixture_text.splitlines() if not line.lstrip().startswith("#")
+        )
+        return set(re.findall(r'ROOT / "([\w.]+)"', body))
+
+    def test_every_lane_the_guard_drives_travels_with_the_fixture(self):
+        missing = sorted(
+            self.declared_lanes(SCRIPT.read_text(encoding="utf-8"))
+            - self.copied_lanes(pathlib.Path(__file__).read_text(encoding="utf-8"))
+        )
+        self.assertEqual(
+            missing,
+            [],
+            "check-worker-exposure-policy.sh drives lanes the fixture never "
+            "copies; add a shutil.copytree for each (WI#1131): " + ", ".join(missing),
+        )
+
+    def test_a_registered_but_uncopied_lane_is_caught(self):
+        # Negative control: the gate must go red on the AYG-1/AYO-1 shape, not
+        # only stay green on the current tree.
+        guard = SCRIPT.read_text(encoding="utf-8").replace(
+            'kimi_lane="$repo_root/kimicode4lunarwing"',
+            'kimi_lane="$repo_root/kimicode4lunarwing"\n'
+            'ghost_lane="$repo_root/ghost4lunarwing"',
+        )
+        fixture = pathlib.Path(__file__).read_text(encoding="utf-8")
+        self.assertEqual(
+            sorted(self.declared_lanes(guard) - self.copied_lanes(fixture)),
+            ["ghost4lunarwing"],
+        )
 
 
 if __name__ == "__main__":
