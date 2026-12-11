@@ -178,8 +178,11 @@ registry baseline both still agree.
 
 ### Periodic refresh between daemon releases
 
-A refresh runs at every daemon release transition, because the upgrade
-wrappers require a fresh WASM build. For the time between releases the host
+A refresh runs at every completed daemon release transition, because the
+forward upgrade path requires a fresh WASM build. The one exception is an
+upgrade that rolled back: its restore path keeps the previous artifacts, so
+that tenant is *not* refreshed to the new release — verify it, and refresh it
+by hand once the toolchain is repaired. For the time between releases the host
 maintenance tick (the same timer/cron entry that runs the infrastructure
 health check) carries an **opt-in** refresh step:
 
