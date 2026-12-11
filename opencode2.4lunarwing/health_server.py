@@ -117,7 +117,12 @@ class HealthHandler(BaseHTTPRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description="OpenCode 2 worker health server")
     parser.add_argument("--port", type=int, default=8443, help="Listen port (default 8443)")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
+    # WI#1120: loopback by default. Every consumer of this server probes it
+    # over container loopback (image HEALTHCHECK, Quadlet HealthCmd, OpenRC
+    # `curl 127.0.0.1:$HEALTH_PORT`), and /config discloses the tenant's LLM
+    # endpoint topology with no authentication, so a 0.0.0.0 default put that
+    # answer on every peer of the tenant's worker egress network.
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     args = parser.parse_args()
 
     # WI#1047: HTTPServer is single-threaded, so one /config request stuck on

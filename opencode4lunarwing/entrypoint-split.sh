@@ -40,7 +40,7 @@ start_health() {
   export WS_STATE_FILE="${WS_STATE_FILE:-/tmp/lunarwing_ws_state.json}"
   export CODEX_MODE=websocket
   export CODEX_VERSION="opencode-worker-1.0.0"
-  /usr/bin/python3 "$APP_DIR/health_server.py" --port "$health_port" &
+  /usr/bin/python3 "$APP_DIR/health_server.py" --host 127.0.0.1 --port "$health_port" &
   HEALTH_PID=$!
 }
 

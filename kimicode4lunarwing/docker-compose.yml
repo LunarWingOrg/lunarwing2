@@ -101,12 +101,17 @@ services:
     depends_on:
       lunarwing-worker:
         condition: service_healthy
+    # WI#1120: the health server binds container loopback, so this probe
+    # shares the worker's network namespace and reaches both listeners over
+    # 127.0.0.1. The base anchor carries no ports or healthcheck of its own,
+    # so nothing conflicts with network_mode.
+    network_mode: "service:lunarwing-worker"
     entrypoint: ["node", "/app/scripts/smoke_test.js"]
     command: []
     environment:
       <<: *worker-env
       AGENT_AUTH_TOKEN: ${AGENT_AUTH_TOKEN:?AGENT_AUTH_TOKEN is required}
-      SMOKE_WS_HOST: lunarwing-worker
+      SMOKE_WS_HOST: 127.0.0.1
       SMOKE_WS_PORT: ${WS_PORT:-9090}
       SMOKE_HEALTH_PORT: ${HEALTH_PORT:-8443}
     restart: "no"

@@ -165,7 +165,7 @@ export KIMI_MODE="$MODE"
 export KIMI_VERSION="kimi-worker-1.0.0"
 # NL-1 class: an absolute interpreter, never a TASK_PATH lookup (the
 # task-owned ~/.cargo/bin comes first there).
-as_task /usr/bin/python3 /app/health_server.py --port "$HEALTH_PORT" &
+as_task /usr/bin/python3 /app/health_server.py --host 127.0.0.1 --port "$HEALTH_PORT" &
 HEALTH_PID=$!
 
 sleep 1

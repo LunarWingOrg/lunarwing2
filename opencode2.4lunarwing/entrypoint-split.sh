@@ -70,7 +70,7 @@ fi
 export WS_STATE_FILE="${WS_STATE_FILE:-/tmp/lunarwing_ws_state.json}"
 export CODEX_MODE=websocket
 export CODEX_VERSION="opencode2-worker-1.0.0"
-/usr/bin/python3 "$APP_DIR/health_server.py" --port "${HEALTH_PORT:-8443}" &
+/usr/bin/python3 "$APP_DIR/health_server.py" --host 127.0.0.1 --port "${HEALTH_PORT:-8443}" &
 HEALTH_PID=$!
 cleanup() {
   [ -z "${BRIDGE_PID:-}" ] || kill "$BRIDGE_PID" 2>/dev/null || true

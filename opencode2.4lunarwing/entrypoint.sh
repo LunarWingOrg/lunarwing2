@@ -281,7 +281,7 @@ log "Starting health server on port $HEALTH_PORT"
 export WS_STATE_FILE
 export CODEX_MODE="$MODE"
 export CODEX_VERSION="opencode2-worker-1.0.0"
-python3 /app/health_server.py --port "$HEALTH_PORT" &
+python3 /app/health_server.py --host 127.0.0.1 --port "$HEALTH_PORT" &
 HEALTH_PID=$!
 
 sleep 1

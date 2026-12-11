@@ -62,9 +62,15 @@ Assertions (opencode2 lane):
      checkout's copy; and it is the only entry of /etc/opencode (upstream also
      loads a sibling `opencode.jsonc` from the managed directory, above
      `opencode.json`).
+  9. WI#1120: health_server.py defaults --host to container loopback and every
+     launcher that starts it passes --host 127.0.0.1 explicitly. The health
+     listener is unauthenticated and, on the v2 lane, serves /config — the
+     tenant's resolved provider baseURL set plus the expected endpoint — so a
+     routable bind answers every peer on the tenant's worker egress network.
+     The serve-bind checks above never covered this listener.
 
-v1 lane (--lane opencode4lunarwing): only the share-disabled and
-entrypoint-loopback checks apply (v1 has no service mode or
+v1 lane (--lane opencode4lunarwing): only the share-disabled,
+entrypoint-loopback and health-bind checks apply (v1 has no service mode or
 tunnel; pairing is a v2 surface).
 """
 
@@ -589,6 +595,65 @@ def check_entrypoint(lane: pathlib.Path, is_v2: bool) -> None:
         else:
             fail(f"{entrypoint} must refuse an unacknowledged OPENCODE_API_KEY "
                  "before role dispatch (WI#665)")
+
+
+def check_health_bind(lane: pathlib.Path) -> None:
+    """WI#1120: the health listener must stay on container loopback.
+
+    The serve-bind checks in :func:`check_entrypoint` cover the opencode
+    server only. ``health_server.py`` is a second, unauthenticated listener in
+    the same image — and on the v2 lane it serves ``/config``, which answers
+    with the tenant's resolved provider ``baseURL`` set plus the expected
+    endpoint. A routable bind there answers every peer on the tenant's worker
+    egress network, so both the parser default and every launch site are
+    pinned here: an explicit ``--host`` wins over the default, so either one
+    alone would be enough and neither one is trusted alone.
+    """
+    server = lane / "health_server.py"
+    try:
+        server_text = server.read_text(encoding="utf-8")
+    except OSError as error:
+        fail(f"{server} unreadable: {error}")
+        return
+    default = re.search(
+        r'add_argument\(\s*"--host"\s*,\s*default="([^"]*)"', server_text
+    )
+    if default is None:
+        fail(f"{server} must keep its explicit --host default (WI#1120)")
+    elif default.group(1) != "127.0.0.1":
+        fail(f"{server} defaults --host to {default.group(1)!r}; the health "
+             "listener is unauthenticated and must default to loopback (WI#1120)")
+    else:
+        check("health_server.py defaults its bind to loopback")
+
+    launchers = [lane / "entrypoint.sh", lane / "entrypoint-split.sh"]
+    missing = []
+    for launcher in launchers:
+        try:
+            text = launcher.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        code = "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("#")
+        )
+        launches = [
+            line for line in code.splitlines()
+            if "health_server.py" in line
+            and not line.lstrip().startswith(("log ", "echo ", "printf "))
+        ]
+        if not launches:
+            # A commented-out launch satisfies neither half of the pin, and the
+            # health server is what the orchestration probes depend on.
+            missing.append(f"{launcher.name}: starts no health_server.py at all")
+            continue
+        for line in launches:
+            if not re.search(r"--host[= ]+127\.0\.0\.1\b", line):
+                missing.append(f"{launcher.name}: {line.strip()}")
+    if missing:
+        fail("every health_server.py launch must pass --host 127.0.0.1 (WI#1120): "
+             + "; ".join(missing))
+    else:
+        check("every health_server.py launcher passes --host 127.0.0.1")
 
 
 def check_split_launcher(lane: pathlib.Path) -> None:
@@ -1119,6 +1184,8 @@ def main() -> int:
         check_flag_registry()
     check_config(lane, config_name, is_v2)
     check_entrypoint(lane, is_v2)
+    # WI#1120: both profiles ship the unauthenticated health listener.
+    check_health_bind(lane)
     if is_v2:
         check_split_launcher(lane)
         check_wrapper(lane)
