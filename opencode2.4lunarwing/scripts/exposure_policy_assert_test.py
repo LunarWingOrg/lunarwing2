@@ -104,6 +104,7 @@ def write_lane(root: pathlib.Path, *, name: str = "opencode2.4lunarwing") -> pat
         'rm -rf -- "$expected_base_url_file"\n'
         "printf '%s\\n' \"$OPENCODE2_BASE_URL\" > \"$expected_base_url_file\"\n"
         'export OPENCODE_PASSWORD="${OPENCODE_PASSWORD:-x}"\n'
+        'python3 /app/health_server.py --host 127.0.0.1 --port "$HEALTH_PORT" &\n'
         '"$OPENCODE_BIN" serve --port "$OPENCODE_SERVE_PORT" \\\n'
         '  --hostname "$OPENCODE_SERVE_HOST"\n',
         encoding="utf-8",
@@ -116,7 +117,15 @@ def write_lane(root: pathlib.Path, *, name: str = "opencode2.4lunarwing") -> pat
         '    rm -rf -- "$expected_base_url_file" 2>/dev/null || true\n'
         "    printf '%s\\n' \"$OPENCODE2_BASE_URL\" >\"$expected_base_url_file\" 2>/dev/null || true\n"
         "  fi\n"
-        "fi\n",
+        "fi\n"
+        '/usr/bin/python3 "$APP_DIR/health_server.py" --host 127.0.0.1 --port "${HEALTH_PORT:-8443}" &\n',
+        encoding="utf-8",
+    )
+    # WI#1120: the checker reads the health listener's own --host default, so
+    # a fixture lane must carry one.
+    (lane / "health_server.py").write_text(
+        'parser.add_argument("--port", type=int, default=8443)\n'
+        'parser.add_argument("--host", default="127.0.0.1")\n',
         encoding="utf-8",
     )
     managed = lane / "config" / "managed"
@@ -648,6 +657,54 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         result = run_assert("--lane", str(self.lane))
         self.assertEqual(result.returncode, 1)
         self.assertIn("loopback OPENCODE_SERVE_HOST", result.stderr)
+
+    def test_non_loopback_health_default_fails(self) -> None:
+        # WI#1120: the health listener's own --host default is the first half
+        # of the pin; an explicit --host at a launch site would outrank it.
+        server = self.lane / "health_server.py"
+        server.write_text(
+            server.read_text(encoding="utf-8").replace(
+                '"--host", default="127.0.0.1"', '"--host", default="0.0.0.0"'
+            ),
+            encoding="utf-8",
+        )
+        result = run_assert("--lane", str(self.lane))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("health listener is unauthenticated", result.stderr)
+
+    def test_health_launch_without_host_fails(self) -> None:
+        # WI#1120: the second half — a launcher that drops --host leaves only
+        # the parser default between the listener and the worker network.
+        for name in ("entrypoint.sh", "entrypoint-split.sh"):
+            launcher = self.lane / name
+            launcher.write_text(
+                launcher.read_text(encoding="utf-8").replace("--host 127.0.0.1 ", ""),
+                encoding="utf-8",
+            )
+        result = run_assert("--lane", str(self.lane))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("every health_server.py launch must pass --host 127.0.0.1", result.stderr)
+
+    def test_health_host_on_a_comment_line_does_not_satisfy_the_pin(self) -> None:
+        # A comment naming the flag is prose, not an invocation — the same
+        # rule the service-mode checks apply (run-79 EI-8). The commented line
+        # replaces the launch in both launchers, so nothing starts the server.
+        for name in ("entrypoint.sh", "entrypoint-split.sh"):
+            launcher = self.lane / name
+            launcher.write_text(
+                launcher.read_text(encoding="utf-8").replace(
+                    "--host 127.0.0.1 ", "--host 0.0.0.0 "
+                ).replace(
+                    'python3 /app/health_server.py', '# python3 /app/health_server.py'
+                ).replace(
+                    '/usr/bin/python3 "$APP_DIR/health_server.py"',
+                    '# /usr/bin/python3 "$APP_DIR/health_server.py"',
+                ),
+                encoding="utf-8",
+            )
+        result = run_assert("--lane", str(self.lane))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("every health_server.py launch must pass --host 127.0.0.1", result.stderr)
 
     def test_missing_wrapper_fails(self) -> None:
         (self.lane / "scripts" / WRAPPER.name).unlink()
