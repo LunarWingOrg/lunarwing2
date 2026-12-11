@@ -25,6 +25,7 @@ The daemon dispatches `create_job(mode: "lunardepth")` to a non-root bridge. The
 - The launch cwd is the root-owned empty `/run/lunardepth-launch`. `HOME` is regenerated, `WS_NO_BUFFER_UTIL=1` and `WS_NO_UTF_8_VALIDATE=1` are mandatory, and `PATH` contains only absolute root-owned directories.
 - `LUNARDEPTH_API_KEY` is task-visible, including to the model. Issue a separately revocable key per tenant, limited to that tenant's inference. It must never reach the bridge, overlay, argv, logs, examples, or health output.
 - The worker never opens a tunnel, relay, pairing link, public share, non-loopback harness listener, telemetry exporter, DeepSeek account route, public fetch/search path, or self-update path. Only the bridge publishes WS `9090` and health `8443`, and only onto host loopback through mt-admin.
+- `health_server.py` defaults `--host` to `127.0.0.1` and `entrypoint-split.sh` passes `--host 127.0.0.1` explicitly (WI#1131). The listener is unauthenticated and discloses mode, version, worker id, and `source_revision`, and every peer on the tenant's worker egress network is L2-switched straight to it, bypassing the per-tenant forward chain. `scripts/exposure_policy_assert.py` pins both halves and runs in the `worker-exposure-policy-guard` job — a launcher that drops the flag or a default flipped back to `0.0.0.0` fails CI.
 
 ## Build Notes
 
