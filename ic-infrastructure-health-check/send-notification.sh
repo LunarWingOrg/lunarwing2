@@ -6,15 +6,33 @@ set -euo pipefail
 # Configuration
 GOTIFY_URL="${GOTIFY_URL:-http://localhost:3000}"
 GOTIFY_TOKEN="${GOTIFY_TOKEN:-}"
+# WI#1133: the explicit opt-out sentinel written by mt-admin. Unset counts as
+# "not opted out", so a pre-sentinel health.env with a blank token is reported
+# as the provisioning defect it is rather than as a preference.
+GOTIFY_ENABLED="${GOTIFY_ENABLED:-true}"
 
 # Arguments
 status="${1:-unknown}"
 report_file="${2:-}"
 
-# Exit if no Gotify token configured
+# A blank token means one of three things, and they must not look alike:
+#   - GOTIFY_ENABLED=false  -> the operator deliberately wants no paging
+#   - token blank otherwise -> provisioning defect (never exported, or an
+#                              export that failed to interpolate)
+# The second case used to exit 0, so every caller recorded an undelivered page
+# as a delivery (the metrics exporter even armed its dedup cooldown).
 if [ -z "$GOTIFY_TOKEN" ]; then
-    echo "GOTIFY_TOKEN not set, skipping notification"
-    exit 0
+    case "$GOTIFY_ENABLED" in
+        false|no|off|0)
+            echo "GOTIFY_ENABLED=false; notifications are disabled by configuration" >&2
+            exit 0
+            ;;
+        *)
+            echo "ERROR: GOTIFY_TOKEN is blank and notifications are not disabled; this page was NOT delivered." >&2
+            echo "       Set GOTIFY_TOKEN in /etc/lunarwing/health.env, or set GOTIFY_ENABLED=false if no paging is wanted." >&2
+            exit 1
+            ;;
+    esac
 fi
 
 # Determine priority based on status
