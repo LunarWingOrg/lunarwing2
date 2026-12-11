@@ -812,7 +812,9 @@ def validate_worker_ssh_negative_control(merged: dict, errors: list[str]) -> Non
     if not isinstance(template, dict):
         errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} template missing")
         return
-    if template.get("image", {}).get("name") != merged.get(".worker-ssh-probe", {}).get("image", {}).get("name"):
+    if template.get("image", {}).get("name") != merged.get(
+        ".worker-ssh-probe", {}
+    ).get("image", {}).get("name"):
         errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must use the same image as the probe")
     if template.get("tags") != [WORKER_SSH_PROBE_RUNNER]:
         errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must use the container-build runner")
@@ -841,13 +843,20 @@ def validate_worker_ssh_negative_control(merged: dict, errors: list[str]) -> Non
                 errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} has an unsafe {marker} rule")
     script = template.get("script")
     if not isinstance(script, list) or len(script) < 3:
-        errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} script must carry the guard, the env load and the control")
+        errors.append(
+            f"{WORKER_SSH_CONTROL_TEMPLATE} script must carry the guard, the env "
+            "load and the control"
+        )
     else:
         tokens = WORKER_SSH_PROBE_GUARD_TOKENS
         if any(token not in script[0] for token in tokens):
-            errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} script guard drifted from its pinned checks")
+            errors.append(
+                f"{WORKER_SSH_CONTROL_TEMPLATE} script guard drifted from its pinned checks"
+            )
         if script[1] != "set -a; . ./worker-image.env; set +a":
-            errors.append(f"{WORKER_SSH_CONTROL_TEMPLATE} must source worker-image.env like the probe")
+            errors.append(
+                f"{WORKER_SSH_CONTROL_TEMPLATE} must source worker-image.env like the probe"
+            )
         if script[2:] != [WORKER_SSH_CONTROL_SCRIPT]:
             errors.append(
                 f"{WORKER_SSH_CONTROL_TEMPLATE} must run {WORKER_SSH_CONTROL_SCRIPT}"
