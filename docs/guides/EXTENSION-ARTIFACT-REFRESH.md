@@ -166,7 +166,7 @@ line per artifact is printed:
 | `DRIFT: <key>: recorded file '<file>' is not a bare <name>.wasm artifact` | The record names a path, not an artifact in its own directory; it is reported, never resolved | `install-wasm` to rewrite the record |
 | `DRIFT: <key>: recorded artifact <file> is not a contained regular file inside <dir>` | The named path is a symlink, FIFO or other non-regular object | `install-wasm` |
 | `DRIFT: <key>: capabilities file <file> is missing` | The checkout's registry says this extension ships a sidecar and it is gone | `install-wasm` |
-| `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity | `install-wasm` |
+| `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity: it is absent, or a JSON object with no `version` (`{}`, `{"version":null}`) | `install-wasm` |
 | `DRIFT: install record entry key '<key>' is not a plain artifact key` | A record key carries bytes that could forge a report line | `install-wasm` to rewrite the record |
 | `DRIFT: <key>: recorded registry_name '<name>' is not a bare registry entry name` | The record's registry identity carries a path component; it is reported, never resolved, and the baseline is re-resolved from the installed file stem | `install-wasm` to rewrite the record |
 | `DRIFT: install record entry key '<key>': recorded registry_kind '<kind>' is not tools or channels` | The record's kind does not name one of the checkout's two registry directories | `install-wasm` to rewrite the record |
@@ -208,6 +208,17 @@ the health component therefore treat it as a claim to be corroborated:
 - A sidecar is required whenever the **checkout's** registry says the
   extension ships one. The record cannot waive that requirement, and a deleted
   sidecar is `DRIFT` rather than a silent fallback to "no version to compare".
+- A sidecar that is a valid JSON object declaring **no** version (`{}`,
+  `{"version":null}`) is `DRIFT` whenever the checkout ships a registry
+  baseline: the artifact's identity cannot be compared with anything trusted,
+  so it is not current. The sidecar reader prints the empty string for that
+  shape while the record fields use the `unknown` sentinel, so both
+  implementations test "no version" through one predicate
+  (`extension_version_is_absent` / `version_is_absent`) — `verify-extensions`
+  and the health component cannot disagree on the same on-disk state (WI#1114).
+  Because `refresh-extension-artifacts.sh` only refreshes a tenant whose
+  `verify-extensions` fails, a versionless sidecar that verified OK also kept
+  a stale `.wasm` out of the refresh loop.
 - The artifact directories are enumerated, so a `.wasm` the record omits
   degrades the check instead of disappearing from it. A record narrowed to
   `artifacts: {}` is no longer an empty-install pass while artifacts are
