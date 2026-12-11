@@ -217,7 +217,7 @@ impl Cluster {
         );
         std::fs::write(data_dir.join("postgresql.auto.conf"), conf).expect("auto.conf");
 
-        let mut child = Command::new(bin.join("postgres"))
+        let child = Command::new(bin.join("postgres"))
             .args(["-D"])
             .arg(&data_dir)
             .args(["-k", &dir.path().to_string_lossy()])
@@ -225,14 +225,17 @@ impl Cluster {
             .stderr(Stdio::null())
             .spawn()
             .expect("postgres spawns");
-        wait_ready(&mut child, port, &bin);
+        // The guard owns the postmaster across `wait_ready`, which panics on
+        // a missed deadline; it is declared after `dir` so the reaper runs
+        // before the temp data directory is removed.
+        let mut guard = ChildGuard::adopt(child, &bin, &data_dir);
+        wait_ready(guard.child_mut(), port, &bin);
 
-        ChildGuard::adopt(&mut child);
         Self {
             data_dir: dir,
             bin,
             port,
-            child: Some(child),
+            child: Some(guard.release()),
             cert,
         }
     }
@@ -258,23 +261,66 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = Command::new(self.bin.join("pg_ctl"))
-                .args(["-D"])
-                .arg(self.data_dir.path().join("data"))
-                .args(["-m", "immediate", "stop"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            stop_cluster(&self.bin, &self.data_dir.path().join("data"));
             let _ = child.wait();
         }
     }
 }
 
-/// Keep a trailing reaper alive if a test panics mid-run.
-struct ChildGuard;
+/// Owns a spawned postmaster until the caller releases it.
+///
+/// `wait_ready` panics when the cluster misses its deadline, and a panic
+/// unwinds past a plain `Child` without reaping it: the postmaster survives,
+/// keeps the port, and outlives the temp data directory it was given. The
+/// guard stops the server on drop, so an aborted startup leaves nothing
+/// behind for the next test to collide with.
+struct ChildGuard {
+    child: Option<Child>,
+    bin: PathBuf,
+    data_dir: PathBuf,
+}
 
 impl ChildGuard {
-    fn adopt(_child: &mut Child) {}
+    fn adopt(child: Child, bin: &Path, data_dir: &Path) -> Self {
+        Self {
+            child: Some(child),
+            bin: bin.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("the guard holds the postmaster until it is released")
+    }
+
+    /// Hand the postmaster to `Cluster`, whose `Drop` stops it.
+    fn release(mut self) -> Child {
+        self.child
+            .take()
+            .expect("the guard holds the postmaster until it is released")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            stop_cluster(&self.bin, &self.data_dir);
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Stop a cluster immediately, ignoring an already-dead server.
+fn stop_cluster(bin: &Path, data_dir: &Path) {
+    let _ = Command::new(bin.join("pg_ctl"))
+        .args(["-D"])
+        .arg(data_dir)
+        .args(["-m", "immediate", "stop"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Outcome of one readiness probe against the throwaway cluster.

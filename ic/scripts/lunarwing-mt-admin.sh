@@ -563,7 +563,10 @@ Commands:
   start-pg <name>                 Start only the tenant's PostgreSQL (daemon stays down)
   stop-pg <name>                  Stop only the tenant's PostgreSQL
   refresh-pg-image <name>         Pull the configured image, recreate PostgreSQL on its
-                                  existing named volume, health-gate, and restore daemon state
+                                  existing named volume, health-gate, and restore daemon state.
+                                  Refuses a Debian base change under the datadir (collation
+                                  provider moves; REINDEX needed) unless
+                                  LUNARWING_MT_PG_ALLOW_BASE_CHANGE=<name>
   pg-image-status <name>          Print container image reference/ID and SELECT version()
   start-worker <name> <worker>    Start one enabled external worker
                                    3: image unavailable/incompatible or task Quadlet setup failed

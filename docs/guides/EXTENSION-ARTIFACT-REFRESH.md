@@ -110,14 +110,27 @@ place silently, and it does not re-record that artifact as built by the new
 release. Refresh safety is regression-covered over the real
 `refresh-extensions` → `install-wasm` chain
 (`ic/scripts/tests/test-mt-admin-extension-refresh-preserves-state.sh`), which
-asserts that a refresh and a repeated refresh leave an unrelated tool config,
-an ssh credential file, workspace config and an uninstalled channel's
-capabilities file byte-identical. That fixture installs a shell tool only and
-stubs the channel patchers: it proves the install does not replace files it
-does not install over, not a patcher round-trip for a rebuilt credential-bearing
-lane. For a rebuilt extension the capabilities file is replaced by the source
-copy and then re-patched with tenant ports (WeeChat, the ssh allowlist, gotify);
-manual edits inside that one file are not preserved by a refresh.
+runs the real `patch_weechat_caps`, `patch_ssh_tool_allowlist` and
+`configure_gotify_capabilities` and makes two separate claims, both after a
+refresh and after a repeated refresh:
+
+- **Files the install does not write over stay byte-identical** — an unrelated
+  tool config, a credential file in the tools directory, the workspace gotify
+  config, the tenant `config.toml`, and the capabilities file of a channel with
+  no rebuilt source.
+- **A rebuilt credential-bearing lane keeps its tenant-derived sidecar state** —
+  the install replaces the capabilities file with the source copy and the real
+  patcher then re-applies the tenant's WeeChat relay and adapter ports, the
+  `[[ssh.hosts]]` allowlist and the gotify host from `workspace/config/gotify.json`.
+  The fixture's shipped sidecars carry the placeholders a real install has to
+  overwrite (generic `9001`/`6681` ports, the ssh `myhost` allowlist, the
+  shipped gotify host), so a patcher that did not run would leave them behind.
+
+What is *not* preserved: manual edits inside a rebuilt extension's own
+capabilities file. That file is replaced by the source copy and re-patched from
+the port registry, `config.toml` and the gotify config on every install, so a
+hand-edit there is overwritten — put the value in the source sidecar or in the
+tenant config it is derived from.
 
 ### Periodic refresh between daemon releases
 
@@ -166,12 +179,13 @@ line per artifact is printed:
 | `DRIFT: <key>: recorded file '<file>' is not a bare <name>.wasm artifact` | The record names a path, not an artifact in its own directory; it is reported, never resolved | `install-wasm` to rewrite the record |
 | `DRIFT: <key>: recorded artifact <file> is not a contained regular file inside <dir>` | The named path is a symlink, FIFO or other non-regular object | `install-wasm` |
 | `DRIFT: <key>: capabilities file <file> is missing` | The checkout's registry says this extension ships a sidecar and it is gone | `install-wasm` |
-| `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity | `install-wasm` |
+| `DRIFT: <key>: capabilities declare no version; cannot compare with registry baseline X` | The sidecar no longer declares the artifact's identity: it is absent, or a JSON object with no `version` (`{}`, `{"version":null}`) | `install-wasm` |
 | `DRIFT: install record entry key '<key>' is not a plain artifact key` | A record key carries bytes that could forge a report line | `install-wasm` to rewrite the record |
 | `DRIFT: <key>: recorded registry_name '<name>' is not a bare registry entry name` | The record's registry identity carries a path component; it is reported, never resolved, and the baseline is re-resolved from the installed file stem | `install-wasm` to rewrite the record |
 | `DRIFT: install record entry key '<key>': recorded registry_kind '<kind>' is not tools or channels` | The record's kind does not name one of the checkout's two registry directories | `install-wasm` to rewrite the record |
 | `DRIFT: <key>: no registry entry under <kind> resolves installed artifact <file>; its baseline cannot be compared` | The checkout has no manifest for this installed artifact, so there is no trusted baseline to compare it with | `install-wasm`, then `refresh-extensions` |
 | `UNRECORDED: <name>: installed artifact has no entry in the install record` | A `.wasm` is installed that the record does not mention | Remove it, or `install-wasm` to record it |
+| `UNIDENTIFIED: <name>: installed artifact has no capabilities sidecar` | No record exists and the installed `.wasm` has no sidecar, so nothing declares its build identity | `install-wasm` |
 | `UNVERIFIED: no installed-artifact record` | Install predates provenance (or the record was removed) | `install-wasm`, then re-verify |
 | `UNVERIFIED: install record at … is corrupt or unreadable` | The record does not parse as `{artifacts: {<key>: {…}}}`; nothing in it can be proven, so the baseline scan still runs and names any lagging artifact behind it | `install-wasm` to rewrite it |
 
@@ -208,10 +222,26 @@ the health component therefore treat it as a claim to be corroborated:
 - A sidecar is required whenever the **checkout's** registry says the
   extension ships one. The record cannot waive that requirement, and a deleted
   sidecar is `DRIFT` rather than a silent fallback to "no version to compare".
+- A sidecar that is a valid JSON object declaring **no** version (`{}`,
+  `{"version":null}`) is `DRIFT` whenever the checkout ships a registry
+  baseline: the artifact's identity cannot be compared with anything trusted,
+  so it is not current. The sidecar reader prints the empty string for that
+  shape while the record fields use the `unknown` sentinel, so both
+  implementations test "no version" through one predicate
+  (`extension_version_is_absent` / `version_is_absent`) — `verify-extensions`
+  and the health component cannot disagree on the same on-disk state (WI#1114).
+  Because `refresh-extension-artifacts.sh` only refreshes a tenant whose
+  `verify-extensions` fails, a versionless sidecar that verified OK also kept
+  a stale `.wasm` out of the refresh loop.
 - The artifact directories are enumerated, so a `.wasm` the record omits
   degrades the check instead of disappearing from it. A record narrowed to
   `artifacts: {}` is no longer an empty-install pass while artifacts are
   installed.
+- The same enumeration runs when **no** record exists. The sidecars are
+  tenant-owned, so deleting one used to make the artifact contribute nothing to
+  the check at all and a pre-WI#1085 tenant read `healthy, checked 0` while an
+  installed artifact had no verifiable identity. An installed `.wasm` with no
+  sidecar is now reported as `UNIDENTIFIED` (CLI) / drift (health).
 - The record's `registry_name` and `registry_kind` never reach a path. A name
   that is not a bare registry token (`../../../../etc/hostname`) is `DRIFT` and
   is never opened, so root cannot be pointed at a JSON file outside
@@ -234,9 +264,11 @@ jq '.components[] | select(.component == "extension_artifacts")' \
 The component is read-only and init-agnostic. It reports a tenant with no
 provenance record as healthy (`record: false`) so a pre-WI#1085 install does
 not page forever, but it still degrades when an installed capabilities version
-is older than the checkout's registry baseline — and it keeps that comparison
-when a record *is* present: the record's version field was copied from the same
-capabilities file, so comparing the two would be circular. A **corrupt** record
+is older than the checkout's registry baseline, or when an installed artifact
+has no capabilities sidecar at all and therefore no identity to compare — and it
+keeps the version comparison when a record *is* present: the record's version
+field was copied from the same capabilities file, so comparing the two would be
+circular. A **corrupt** record
 (one that does not parse as `{artifacts: {<key>: {…}}}`) degrades instead:
 nothing in it can be proven, so it must not read as an empty install, and it
 is reported as the cause. Because the record proves nothing in that case, both

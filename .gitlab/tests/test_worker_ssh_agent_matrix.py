@@ -73,6 +73,20 @@ def require_socket_lane_dockerfiles(enabled: list[str]) -> None:
         raise AssertionError(f"SSH agent lanes without a discovered Dockerfile: {', '.join(missing)}")
 
 
+def runtime_stage(text: str) -> str:
+    """The last `FROM` stage of a Dockerfile: the one the image is built FROM.
+
+    Everything before it is builder scaffolding that never ships, so a proof
+    or a package that lives only there proves nothing about the running task
+    container. Splitting on the final `FROM` is what makes the capability
+    assertion below about the shipped filesystem rather than about the build.
+    """
+    starts = [match.start() for match in re.finditer(r"(?im)^[ \t]*FROM[ \t]+", text)]
+    if not starts:
+        raise AssertionError("Dockerfile has no FROM stage to scope to")
+    return text[starts[-1]:]
+
+
 def socket_mount_sites(lib_dir: pathlib.Path = LIB_DIR) -> dict[str, str]:
     """Every mt-admin library line that hands a worker the agent socket.
 
@@ -186,12 +200,30 @@ class SshAgentMatrixTests(unittest.TestCase):
         # The CI image build executes this line; dropping openssh-client from a
         # socket lane fails the build. Loops over self.enabled: a newly
         # enabled lane without the in-image proof fails here even if nobody
-        # updated this file.
+        # updated this file. The proof is read from the FINAL stage only: a
+        # client installed in a builder stage is not in the image the task
+        # container runs, so a whole-file match would accept an image that
+        # cannot use the socket it is handed.
         for lane in self.enabled:
             with self.subTest(lane=lane):
-                text = (ROOT / LANE_DIRS[lane] / "Dockerfile").read_text(encoding="utf-8")
-                self.assertIn("command -v ssh >/dev/null", text)
-                self.assertIn("openssh-client", text)
+                shipped = runtime_stage((ROOT / LANE_DIRS[lane] / "Dockerfile").read_text(encoding="utf-8"))
+                self.assertIn("command -v ssh >/dev/null", shipped)
+                self.assertIn("openssh-client", shipped)
+
+    def test_builder_only_ssh_client_is_not_accepted(self):
+        # Negative leg for the stage scoping above: an image whose builder
+        # stage installs and probes ssh while the shipped runtime stage ships
+        # neither must not pass. This is the exact shape a careless
+        # "we already install it upstream" refactor produces, and it is the
+        # failure the whole-file string match used to accept.
+        shipped = runtime_stage(
+            "FROM debian:bookworm-slim AS builder\n"
+            "RUN apt-get install -y openssh-client && command -v ssh >/dev/null\n"
+            "FROM debian:bookworm-slim\n"
+            "RUN apt-get install -y ca-certificates git\n"
+        )
+        self.assertNotIn("command -v ssh >/dev/null", shipped)
+        self.assertNotIn("openssh-client", shipped)
 
     def test_excluded_lanes_are_not_required_to_prove_ssh(self):
         # lunardepth is excluded from the matrix; it must NOT be forced into the

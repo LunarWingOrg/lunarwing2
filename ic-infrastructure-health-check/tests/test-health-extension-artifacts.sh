@@ -262,6 +262,37 @@ rm -f "$state/tools/shell-tool.capabilities.json"
 cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
 printf '%s\n' '{"name":"shell","version":"2.2.4"}' >"$repo/registry/tools/shell.json"
 
+# ── WI#1114: a sidecar that declares no version ─────────────────────────────
+# `artifact_caps_version` prints the empty string for `{}` / `{"version":null}`,
+# so this component tests the empty string while mt-admin's `verify-extensions`
+# keyed its guard on the `unknown` sentinel: the two halves of the same control
+# disagreed on identical on-disk state (mt-admin said OK, this said DRIFT).
+# Both now share one predicate; the health half is pinned here so the agreement
+# cannot regress, and the record is rewritten to carry `artifact_version:
+# unknown` so nothing but the sidecar's own absence of a version is in play.
+for versionless_caps in '{}' '{"version":null}'; do
+  write_record 2.2.4 "$commit"
+  jq '.artifacts["shell-tool"].artifact_version = "unknown"' \
+    "$state/tools/extension-artifacts.json" >"$state/tools/record.tmp"
+  mv "$state/tools/record.tmp" "$state/tools/extension-artifacts.json"
+  printf '%s\n' "$versionless_caps" >"$state/tools/shell-tool.capabilities.json"
+  output="$(run_check "$state" "$repo")"; rc=$?
+  assert_eq "$rc" "1" "a sidecar declaring no version degrades ($versionless_caps)"
+  assert_eq "$(jq -r '.status' <<<"$output")" "degraded" \
+    "status is degraded for a versionless sidecar ($versionless_caps)"
+  assert_contains "$output" \
+    "shell-tool: capabilities declare no version; cannot compare with registry baseline 2.2.4" \
+    "the versionless-sidecar diagnostic names the registry baseline ($versionless_caps)"
+done
+
+# NEGATIVE CONTROL: a populated version equal to the baseline stays healthy.
+cp "$caps_backup" "$state/tools/shell-tool.capabilities.json"
+write_record 2.2.4 "$commit"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a populated version equal to the baseline stays healthy"
+assert_eq "$(jq -r '.status' <<<"$output")" "healthy" \
+  "status is healthy for a versioned sidecar"
+
 # A record key carrying control bytes cannot forge a report line.
 write_record 2.2.4 "$commit"
 jq --arg commit "$commit" \
@@ -309,6 +340,47 @@ output="$(run_check "$state" "$repo")"; rc=$?
 assert_eq "$rc" "1" "a pre-record install older than the baseline is detected"
 assert_contains "$output" "installed build 2.2.2 lags registry baseline 2.2.4" \
   "the pre-record diagnostic names both versions"
+
+# ── WI#1117: a deleted sidecar must not read as "healthy, checked 0" ────────
+# The no-record branch is driven by the sidecars, so an installed artifact
+# whose tenant-owned sidecar is gone contributes nothing at all: the tenant
+# reports an empty, successful check while an artifact has no verifiable
+# identity. The installed `*.wasm` files must be swept too.
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$state/tools/shell-tool.capabilities.json"
+sidecar_backup="$FIXTURE/no-record-caps.backup"
+cp "$state/tools/shell-tool.capabilities.json" "$sidecar_backup"
+rm -f "$state/tools/shell-tool.capabilities.json"
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a pre-record artifact with a deleted sidecar degrades"
+assert_eq "$(jq -r '.status' <<<"$output")" "degraded" \
+  "the deleted-sidecar tenant is degraded, not healthy"
+assert_eq "$(jq -r '.metrics.instances[0].drift' <<<"$output")" "1" \
+  "the unidentifiable artifact counts as drift"
+assert_contains "$output" \
+  "shell-tool: installed artifact has no capabilities sidecar" \
+  "the unidentifiable artifact is named"
+assert_contains "$output" "refresh-extensions" \
+  "the deleted-sidecar diagnostic carries the actionable command"
+cp "$sidecar_backup" "$state/tools/shell-tool.capabilities.json"
+
+# NEGATIVE CONTROL: a no-record tenant whose artifacts all carry sidecars at
+# the baseline stays healthy, exit 0.
+output="$(run_check "$state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a no-record tenant with matching sidecars stays healthy"
+assert_eq "$(jq -r '.status' <<<"$output")" "healthy" \
+  "the no-record negative control is healthy"
+assert_eq "$(jq -r '.metrics.instances[0].drift' <<<"$output")" "0" \
+  "the no-record negative control reports no drift"
+
+# A no-record tenant with no installed artifacts at all still checks nothing
+# and stays healthy.
+bare_state="$FIXTURE/bare-state"
+mkdir -p "$bare_state/tools" "$bare_state/channels"
+output="$(run_check "$bare_state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a no-record tenant with no artifacts is healthy"
+assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
+  "a no-record tenant with no artifacts checked nothing"
 
 # ── WI#1106: a registry entry pinned under the suffixed tool name ──────────
 # The same asymmetry the daemon resolves exactly-first: tenant tooling installs
@@ -461,6 +533,75 @@ assert_contains "$output" "corrupt or unreadable" \
   "the corrupt-record diagnostic is unchanged"
 rm -f "$trav_state/tools/extension-artifacts.json" "$evil_json" \
   "$repo/registry/tools/stale.json"
+
+# ── WI#1125: the record path itself must go through the contained open ─────
+# WI#1116 closed the .wasm/sidecar open; the record file was still opened by
+# bare path behind a `-f` gate, so a tenant flipping the record regular<->FIFO
+# parked root here with no timeout of its own (the orchestrator's outer timeout
+# turned the whole component into `unknown` with no cause), and `-f` followed
+# symlinks, so a record the tenant pointed out of tree was accepted.
+record_race_state="$FIXTURE/record-race-state"
+mkdir -p "$record_race_state/tools"
+printf 'shell component\n' >"$record_race_state/tools/shell-tool.wasm"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$record_race_state/tools/shell-tool.capabilities.json"
+printf '%s\n' '{"version":1,"release":"2.2.4","artifacts":{}}' \
+  >"$record_race_state/tools/real-record"
+mkfifo "$record_race_state/tools/pipe-record"
+record_flipper() {
+  while :; do
+    ln -sfn real-record "$record_race_state/tools/extension-artifacts.json" 2>/dev/null || true
+    ln -sfn pipe-record "$record_race_state/tools/extension-artifacts.json" 2>/dev/null || true
+  done
+}
+record_flipper &
+record_flipper_pid=$!
+record_hangs=0
+for _ in $(seq 1 12); do
+  timeout 20 bash -c '
+    SELF_HEAL_TENANTS_FILE="$1" \
+    HEALTH_EXTENSION_ARTIFACTS_STATE_ROOT="$2" \
+    HEALTH_EXTENSION_ARTIFACTS_REPO_ROOT="$3" \
+    HEALTH_EXTENSION_ARTIFACTS_TENANTS_FILE="$1" \
+      bash "$4" >/dev/null
+  ' _ "$registry" "$record_race_state" "$repo" "$CHECK"
+  [[ "$?" -eq 124 ]] && record_hangs=$((record_hangs + 1))
+done
+kill "$record_flipper_pid" 2>/dev/null || true
+wait "$record_flipper_pid" 2>/dev/null || true
+assert_eq "$record_hangs" "0" \
+  "a record path flipped to a FIFO never blocks the health tick"
+
+# A record symlinked out of tree is refused, never read as provenance.
+link_record_state="$FIXTURE/link-record-state"
+mkdir -p "$link_record_state/tools"
+printf 'shell component\n' >"$link_record_state/tools/shell-tool.wasm"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$link_record_state/tools/shell-tool.capabilities.json"
+outside_record="$FIXTURE/outside-record.json"
+printf '%s\n' '{"version":1,"release":"2.2.4","artifacts":{}}' >"$outside_record"
+ln -s "$outside_record" "$link_record_state/tools/extension-artifacts.json"
+output="$(run_check "$link_record_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record symlinked out of tree degrades the check"
+assert_contains "$output" "is not a contained regular file inside" \
+  "the symlinked record is reported instead of read"
+assert_eq "$(jq -r '.metrics.instances[0].record' <<<"$output")" "false" \
+  "an out-of-tree symlinked record is never reported as a present record"
+
+# A real record at the same path still verifies through the contained open.
+rm -f "$link_record_state/tools/extension-artifacts.json"
+link_sha="$(sha256sum "$link_record_state/tools/shell-tool.wasm" | awk '{print $1}')"
+jq -n --arg release "2.2.4" --arg commit "$commit" --arg sha "$link_sha" \
+  '{version:1,release:$release,source_commit:$commit,artifacts:{
+      "shell-tool":{kind:"tool",file:"shell-tool.wasm",sha256:$sha,bytes:16,
+        artifact_version:"2.2.4",registry_version:"2.2.4",source:"tools-src/shell",
+        release:$release,source_commit:$commit,registry_name:"shell",
+        registry_kind:"tools",rebuilt:true}}}' \
+  >"$link_record_state/tools/extension-artifacts.json"
+output="$(run_check "$link_record_state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a contained record still verifies"
+assert_eq "$(jq -r '.metrics.instances[0].record' <<<"$output")" "true" \
+  "a contained record is reported present"
 
 # ── No state directory is not a failure ─────────────────────────────────────
 output="$(run_check "$FIXTURE/missing-state" "$repo")"; rc=$?

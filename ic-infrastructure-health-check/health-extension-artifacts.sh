@@ -27,7 +27,10 @@
 #                                    tenant installed before WI#1085 is not a
 #                                    failure, but an installed capability
 #                                    version older than the checkout baseline
-#                                    still degrades (the pre-record check)
+#                                    still degrades (the pre-record check), and
+#                                    so does an installed artifact whose
+#                                    capabilities sidecar is gone, since nothing
+#                                    would be left to identify it (WI#1117)
 #   - tenant state dir missing    -> healthy, reported as present=false
 #
 # Output: JSON to stdout; exit 0=healthy, 1=degraded, 2=critical.
@@ -78,6 +81,16 @@ version_is_older() {  # <installed> <baseline>
   [[ -n "$installed" && -n "$baseline" && "$installed" != "$baseline" ]] || return 1
   [[ "$installed" =~ ^[0-9]+(\.[0-9]+)*$ && "$baseline" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
   [[ "$(printf '%s\n%s\n' "$installed" "$baseline" | sort -V | head -n1)" == "$installed" ]]
+}
+
+# Whether a version value names no version at all: the empty string
+# `artifact_caps_version` prints for a sidecar that declares none (`{}`,
+# `{"version":null}`) or the `unknown` sentinel the record fields carry. This is
+# the same predicate as `extension_version_is_absent` in
+# scripts/mt-admin-lib/18-extension-artifacts.sh: `verify-extensions` and this
+# component must agree on identical on-disk state (WI#1114).
+version_is_absent() {  # <version>
+  [[ -z "$1" || "$1" == "unknown" ]]
 }
 
 artifact_sha256() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
@@ -262,6 +275,37 @@ time.sleep(30)
   ARTIFACT_OPENED_FD="$new_fd"
 }
 
+# Open the install record itself for a privileged read (WI#1125).
+#
+# The record path is tenant-writable, so the type `-f` reports is not the type
+# the open sees — the same window WI#1116 closed for the `.wasm` and sidecar
+# paths, which the record never went through. A tenant flipping the record
+# regular<->FIFO parked root here, and this component has no timeout of its own:
+# the orchestrator's outer timeout turned the whole component into `unknown`
+# with no cause. `-f` also followed symlinks, so a record symlinked out of tree
+# was accepted as provenance.
+#
+# Returns 0 and sets RECORD_OPENED_FD; 1 when the record is absent or
+# unopenable; 2 when it is present but not a contained regular file. Callers
+# read through /proc/self/fd/<fd>, so a swap after the open cannot redirect the
+# read.
+record_open() {  # <state_dir>
+  # The caller's descriptor variable must not be named `new_fd`:
+  # artifact_open_contained declares that name itself, so an eval into it would
+  # silently write that function's own local and leave this one empty.
+  local state_dir="$1" opened_fd="" open_rc=0
+  RECORD_OPENED_FD=""
+  artifact_open_contained "$state_dir" tools "extension-artifacts.json" opened_fd \
+    || open_rc=$?
+  [[ "$open_rc" -eq 0 ]] || return "$open_rc"
+  RECORD_OPENED_FD="$opened_fd"
+}
+
+record_close() {  # [fd]
+  artifact_release_fd "${1:-$RECORD_OPENED_FD}"
+  RECORD_OPENED_FD=""
+}
+
 # Version declared by one artifact's capabilities sidecar, read through a
 # contained descriptor. Prints the version (empty when the sidecar declares
 # none); returns 0 when read, 1 when the sidecar is absent, 2 when it is
@@ -338,9 +382,17 @@ exit_code=0
 # (WI#1100). Appends issues to <issues_var> and leaves its counts in
 # scan_lag / scan_drift / scan_checked for the caller to fold in. Must be
 # called in the current shell (not a subshell) or the appends are lost.
+#
+# The sidecar loop alone cannot see an artifact whose sidecar is gone: the
+# sidecars are tenant-owned, so deleting one makes the artifact contribute
+# nothing at all to this scan, and a tenant with no record then reads healthy
+# with checked 0 while an installed artifact has no verifiable identity. The
+# installed `*.wasm` files are therefore swept too, and an artifact with no
+# sidecar is reported as unidentifiable rather than silently omitted
+# (WI#1117).
 scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
   local state_dir="$1" repo="$2" tenant="$3" issues_var="$4"
-  local kind caps name registry_name installed_version baseline caps_rc
+  local kind caps wasm name registry_name installed_version baseline caps_rc
   local -a found=()
   scan_lag=0 scan_drift=0 scan_checked=0
   for kind in tools channels; do
@@ -364,6 +416,23 @@ scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
         && version_is_older "$installed_version" "$baseline"; then
         found+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION $tenant)")
         scan_lag=$((scan_lag + 1))
+      fi
+    done
+    # An installed artifact whose sidecar is gone declares no identity, so
+    # nothing above mentions it and the tenant would read healthy with
+    # checked 0. Sweep the installed artifacts and report every one that
+    # cannot be identified (WI#1117). A sidecar that is present but
+    # uncontained was already reported by the loop above.
+    for wasm in "$state_dir/$kind"/*.wasm; do
+      [[ -e "$wasm" || -L "$wasm" ]] || continue
+      name="$(basename -- "$wasm" .wasm)"
+      artifact_caps_version "$state_dir" "$kind" \
+        "${name}.capabilities.json" >/dev/null
+      caps_rc=$?
+      if [[ "$caps_rc" -eq 1 ]]; then
+        found+=("$name: installed artifact has no capabilities sidecar; its build identity cannot be verified (action: $ACTION $tenant)")
+        scan_checked=$((scan_checked + 1))
+        scan_drift=$((scan_drift + 1))
       fi
     done
   done
@@ -407,7 +476,33 @@ probe_one() {  # <tenant> <state_dir> <repo>
   fi
 
   local record="$state_dir/tools/extension-artifacts.json"
+  local record_fd="" record_rc=0
+  # `-f` is only a cheap pre-filter: the record path is tenant-writable, so the
+  # type it reports is not the type the open sees (WI#1125). The record itself
+  # is opened through the same contained-descriptor rule the artifacts use, and
+  # every read below goes through that one descriptor — a tenant flipping the
+  # path regular<->FIFO cannot park root here, and a record symlinked out of
+  # tree is refused instead of read as provenance.
   if [[ "$present" == true && -f "$record" ]]; then
+    record_open "$state_dir" || record_rc=$?
+  fi
+  if [[ "$present" == true && "$record_rc" -ne 0 ]]; then
+    # The record proves nothing here, so still scan the installed set against
+    # the checkout baseline rather than leaving a lagging artifact unnamed
+    # behind the record diagnostic. The unopenable record stays the reported
+    # cause and the verdict stays degraded.
+    if [[ "$record_rc" -eq 1 ]]; then
+      inst_issues+=("$tenant: install record $record vanished or could not be opened (action: $ACTION <tenant>)")
+    else
+      inst_issues+=("$tenant: install record $record is not a contained regular file inside $state_dir/tools (action: $ACTION <tenant>)")
+    fi
+    drift=$((drift + 1))
+    scan_baseline_lag "$state_dir" "$repo" "$tenant" inst_issues
+    lagging=$((lagging + scan_lag))
+    drift=$((drift + scan_drift))
+    checked=$((checked + scan_checked))
+  elif [[ "$present" == true && -f "$record" ]]; then
+    record_fd="$RECORD_OPENED_FD"
     record_present=true
     # A record that does not parse as {.artifacts: object} is corrupt, not an
     # empty install. Without this check the row loop below sees nothing and the
@@ -417,7 +512,8 @@ probe_one() {  # <tenant> <state_dir> <repo>
       if type == "object" and (.artifacts | type) == "object"
          and ([.artifacts[] | type] | all(. == "object")) then (.artifacts | length)
       else error("invalid install record") end
-    ' "$record" 2>/dev/null)"; then
+    ' "/proc/self/fd/$record_fd" 2>/dev/null)"; then
+      record_close "$record_fd"
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0
@@ -591,16 +687,17 @@ probe_one() {  # <tenant> <state_dir> <repo>
         continue
       fi
       baseline="$(registry_baseline "$repo" "$expected_kind" "$expected_name")"
-      if [[ -z "$actual_version" ]]; then
+      if version_is_absent "$actual_version"; then
         # No declared version while the checkout ships a baseline: the
         # artifact's identity cannot be compared with anything trusted, so it
-        # is not current (WI#1100).
-        if [[ -n "$baseline" ]]; then
+        # is not current (WI#1100). The predicate covers both shapes a missing
+        # version takes, so the CLI and this component cannot disagree (WI#1114).
+        if ! version_is_absent "$baseline"; then
           inst_issues+=("$key: capabilities declare no version; cannot compare with registry baseline $baseline (action: $ACTION <tenant>)")
           drift=$((drift + 1))
           continue
         fi
-      elif [[ -n "$baseline" ]] && version_is_older "$actual_version" "$baseline"; then
+      elif ! version_is_absent "$baseline" && version_is_older "$actual_version" "$baseline"; then
         # The installed build's own version against the baseline the checkout
         # ships. Comparing it with the record instead is circular: that field
         # was copied from this same caps file when the record was written.
@@ -624,7 +721,8 @@ probe_one() {  # <tenant> <state_dir> <repo>
        (.value.registry_kind // "unknown"),
        (if .value.rebuilt == false then "false" else "true" end)] |
       .[] | @base64
-    ' "$record" 2>/dev/null)
+    ' "/proc/self/fd/$record_fd" 2>/dev/null)
+    record_close "$record_fd"
     # An installed artifact the record omits must not become invisible: the
     # record is tenant-writable, and this component exists to prove the
     # installed set is current, not to vouch for the record with itself
