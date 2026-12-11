@@ -450,7 +450,12 @@ for entry in "${TARGETS[@]}"; do
     instances_json=$(jq -c --argjson i "$inst" '. + [$i]' <<<"$instances_json")
 done
 
-[ -z "$primary_url" ] && primary_url="$DEFAULT_SINGLE_NODE_URL"
+# Only fall back to the single-node default when something was actually probed.
+# On an all-disabled host (WI#1136) there is no service to point at, and naming
+# 8089 would advertise a target no tenant owns.
+if [ -z "$primary_url" ] && [ "${TARGETS[0]}" != "none|no-vision-service" ]; then
+    primary_url="$DEFAULT_SINGLE_NODE_URL"
+fi
 
 # Incomplete coverage is a monitoring failure: degrade at worst, never mask a
 # worse instance verdict (WI#180 F4).
