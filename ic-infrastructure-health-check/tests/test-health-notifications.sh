@@ -183,18 +183,37 @@ if [[ -r "$MT_ADMIN_LIB" ]]; then
     assert_absent "$oD3" "tok" "D3: the fill helper never prints the value"
     assert_contains "$(cat "$envf")" 'NEWKEY=tok\with-backslash' "D3: a backslash in the token survives awk"
 
-    # D4 — the sentinel converges on the preserve path.
-    HEALTH_ENV_FILE="$envf" bash -c 'source "$1"; health_env_reconcile_line GOTIFY_ENABLED true' _ "$d1/helpers.sh" >/dev/null 2>&1
-    assert_contains "$(cat "$envf")" "GOTIFY_ENABLED=true" "D4: the sentinel is reconciled to true when a token exists"
-    HEALTH_ENV_FILE="$envf" bash -c 'source "$1"; health_env_reconcile_line GOTIFY_ENABLED false' _ "$d1/helpers.sh" >/dev/null 2>&1
-    assert_contains "$(cat "$envf")" "GOTIFY_ENABLED=false" "D4: the sentinel is reconciled to false when no token exists"
+    # D4 — the sentinel follows the FILE, and mt-admin never manufactures an
+    # opt-out. A blank token with nothing to fill it must stay enabled=true so
+    # the readers keep reporting the defect; writing false here would record a
+    # preference nobody expressed and re-mask the dead escalation tier.
+    printf 'GOTIFY_TOKEN=\n' > "$envf"; chmod 600 "$envf"
+    HEALTH_ENV_FILE="$envf" bash -c 'source "$1"; health_env_fill_blank_line GOTIFY_TOKEN ""; health_env_reconcile_line GOTIFY_ENABLED true' _ "$d1/helpers.sh" >/dev/null 2>&1
+    assert_contains "$(cat "$envf")" "GOTIFY_ENABLED=true" \
+        "D4: a blank token with nothing to fill leaves the defect visible (enabled=true)"
+    assert_absent "$(cat "$envf")" "GOTIFY_ENABLED=false" \
+        "D4: mt-admin never writes an opt-out on the operator's behalf"
 
-    # D5 — the writer documents the sentinel so an operator editing the file by
+    # D5 — a token that arrives later turns the sentinel true.
+    printf 'GOTIFY_TOKEN=\nGOTIFY_ENABLED=false\n' > "$envf"; chmod 600 "$envf"
+    HEALTH_ENV_FILE="$envf" bash -c 'source "$1"; health_env_fill_blank_line GOTIFY_TOKEN "arrived-token"; health_env_reconcile_line GOTIFY_ENABLED true' _ "$d1/helpers.sh" >/dev/null 2>&1
+    assert_contains "$(cat "$envf")" "GOTIFY_TOKEN=arrived-token" "D5: a late token fills the blank"
+    assert_contains "$(cat "$envf")" "GOTIFY_ENABLED=true" "D5: a late token re-enables the sentinel"
+
+    # D6 — an operator-declared opt-out with no token to supply is left alone.
+    printf 'GOTIFY_TOKEN=\nGOTIFY_ENABLED=false\n' > "$envf"; chmod 600 "$envf"
+    HEALTH_ENV_FILE="$envf" bash -c 'source "$1"; health_env_fill_blank_line GOTIFY_TOKEN ""' _ "$d1/helpers.sh" >/dev/null 2>&1
+    assert_contains "$(cat "$envf")" "GOTIFY_ENABLED=false" \
+        "D6: an operator-declared opt-out survives a run that supplies no token"
+
+    # D7 — the writer documents the sentinel so an operator editing the file by
     # hand knows what the blank means.
     assert_contains "$(cat "$MT_ADMIN_LIB")" "GOTIFY_ENABLED=" \
-        "D5: the writer records an explicit GOTIFY_ENABLED sentinel"
+        "D7: the writer records an explicit GOTIFY_ENABLED sentinel"
     assert_contains "$(cat "$MT_ADMIN_LIB")" "self-heal escalations will not be delivered" \
-        "D5: the writer warns about the consequence of a blank token"
+        "D7: the writer warns about the consequence of a blank token"
+    assert_absent "$(cat "$MT_ADMIN_LIB")" "health_gotify_enabled=false" \
+        "D7: the writer never derives the sentinel from an absent token"
 else
     ok "D: skipped (mt-admin health module not found at $MT_ADMIN_LIB)"
 fi

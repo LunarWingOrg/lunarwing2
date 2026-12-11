@@ -542,12 +542,14 @@ ensure_health_pipeline() {
   service_manager="$(health_service_manager_of_record)"
   # WI#1133: a blank token used to be written silently, so "the operator does
   # not want paging", "the operator forgot to export it" and "the export failed
-  # to interpolate" all produced the same ambiguous `GOTIFY_TOKEN=` line. Record
-  # the intent explicitly and say what the blank token costs.
+  # to interpolate" all produced the same ambiguous `GOTIFY_TOKEN=` line. Say
+  # what the blank token costs. The file records GOTIFY_ENABLED=true: a blank
+  # token is a defect until the operator says otherwise, so the readers treat
+  # it as one. Recording false here would manufacture an opt-out nobody
+  # expressed and re-mask the dead escalation tier.
   local health_gotify_enabled=true
   if [[ -z "$HEALTH_GOTIFY_TOKEN" ]]; then
-    health_gotify_enabled=false
-    say "WARNING: no Gotify token for the health pipeline: self-heal escalations will not be delivered; export LUNARWING_MT_GOTIFY_TOKEN and re-run add-tenant/upgrade-tenant (or set GOTIFY_ENABLED=true with a token in $HEALTH_ENV_FILE) to enable paging"
+    say "WARNING: no Gotify token for the health pipeline: self-heal escalations will not be delivered; export LUNARWING_MT_GOTIFY_TOKEN and re-run add-tenant/upgrade-tenant to enable paging, or set GOTIFY_ENABLED=false in $HEALTH_ENV_FILE if you really want none"
   fi
   if [[ ! -f "$HEALTH_ENV_FILE" ]]; then
     ( umask 077
@@ -628,6 +630,9 @@ SELF_HEAL_MAX_REPORT_AGE=$(( HEALTH_INTERVAL_MIN * 60 * 4 ))
 # WI#1133: GOTIFY_ENABLED is the explicit "operator opted out" sentinel. A
 # blank token WITHOUT this sentinel is a provisioning defect, not a preference,
 # so the readers can tell "no paging wanted" from "paging is silently dead".
+# A blank token below leaves this true on purpose: it is a provisioning defect
+# until you say otherwise. Set it to false ONLY to declare that you want no
+# paging at all; the health report then stops reporting the gap.
 GOTIFY_ENABLED=$health_gotify_enabled
 GOTIFY_URL=$HEALTH_GOTIFY_URL
 GOTIFY_TOKEN=$HEALTH_GOTIFY_TOKEN
@@ -696,14 +701,19 @@ ENVEOF
   # token is never touched, and the value is never printed.
   health_env_fill_blank_line GOTIFY_TOKEN "$HEALTH_GOTIFY_TOKEN"
   health_env_fill_blank_line GOTIFY_URL "$HEALTH_GOTIFY_URL"
-  # The sentinel only ever follows the token, never leads it: when a token
-  # arrives the sentinel becomes true; a blank token leaves the file declaring
-  # the intent explicitly instead of looking provisioned.
-  if [[ -n "$HEALTH_GOTIFY_TOKEN" ]]; then
+  # The sentinel describes the file, never mt-admin's own environment: a blank
+  # token with no token to supply stays enabled=true, which is what makes the
+  # readers treat it as a provisioning defect. Writing false here would record
+  # a preference nobody expressed and re-mask the dead escalation tier — the
+  # exact failure this work item is about.
+  if grep -q '^GOTIFY_TOKEN=.' "$HEALTH_ENV_FILE" 2>/dev/null; then
     health_env_reconcile_line GOTIFY_ENABLED true
-  else
-    health_env_reconcile_line GOTIFY_ENABLED false
+  elif [[ -z "$HEALTH_GOTIFY_TOKEN" ]]; then
+    # No token anywhere and nothing to fill it with: keep the defect visible.
+    health_env_reconcile_line GOTIFY_ENABLED true
   fi
+  # Otherwise an operator-declared GOTIFY_ENABLED=false is left exactly as
+  # written; mt-admin never invents an opt-out on the operator's behalf.
   if [[ "$INIT_SYSTEM" == "openrc" ]]; then
     health_metrics_confd_reconcile
   fi
