@@ -462,8 +462,152 @@ _pg_check_refresh_image_version() {
   fi
 }
 
+# ── Debian base / collation guard (WI#1124) ─────────────────────────────────
+#
+# pgvector publishes the Debian base as part of the release (v0.8.7 pins
+# ARG DEBIAN_CODENAME=bookworm, v1.0.0 defaults to trixie), so a reviewed-digest
+# refresh that picks the default index instead of the base-explicit variant
+# moves the base silently. Starting a bookworm-created datadir on a trixie image
+# changes the glibc collation provider, which is what makes PostgreSQL record a
+# new datcollversion and warn that collation-dependent indexes need REINDEX.
+# The version gates only see major 16 / server_version_num, so a base swap used
+# to pass every gate and reach the operator as a server-log warning.
+#
+# Every probe below reads image metadata in a disposable, networkless,
+# read-only container: no tenant data mounted, no secrets injected, no image
+# entrypoint, and no pull (the image must already be in the tenant's store).
+
+# VERSION_CODENAME of an image in the tenant's store, on stdout. A non-zero
+# return means "could not be determined" (probe failed, image absent, or not
+# Debian-derived); callers must treat that as unknown, never as a match.
+_pg_image_debian_codename() {  # <tenant> <image>
+  local name="$1" image="$2" output
+  output="$(_ctr "$name" run --rm --pull=never --network none --read-only \
+    --cap-drop ALL --security-opt no-new-privileges --no-healthcheck \
+    --entrypoint /bin/sh "$image" -c \
+    'if [ -r /etc/os-release ]; then . /etc/os-release; printf "%s\n" "${VERSION_CODENAME:-}"; fi')" || return 1
+  # Only a single lowercase token is a usable codename; anything else (multi-line
+  # output, an unexpected probe payload) is treated as undetermined.
+  [[ "$output" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || return 1
+  printf '%s\n' "$output"
+}
+
+# The image reference the retained data volume was created under, delivered
+# through a nameref — never a command substitution, because
+# _snapshot_tenant_env dies on an unreadable path and that must stay fatal.
+# Container first; the Quadlet is the record on systemd, where a --rm unit stop
+# leaves the named volume behind and removes the container.
+_pg_recorded_image_ref() {  # <tenant> <out_var>
+  local name="$1" container_name="lunarwing-pg-$1" ref="" snapshot="" quadlet
+  local -n _pg_recorded_out="$2"
+  if _ctr_inspect "$name" "$container_name" &>/dev/null; then
+    ref="$(_ctr_inspect "$name" -f '{{.Config.Image}}' "$container_name" 2>/dev/null || true)"
+  fi
+  quadlet="$(tenant_quadlet_dir "$name")/lunarwing-pg-${name}.container"
+  if [[ -z "$ref" && ( -e "$quadlet" || -L "$quadlet" ) ]]; then
+    _snapshot_tenant_env "$name" "$quadlet" snapshot
+    ref="$(sed -n 's/^Image=//p' "$snapshot" 2>/dev/null || true)"
+    rm -f -- "$snapshot"
+  fi
+  _pg_recorded_out="$ref"
+}
+
+# Debian base the retained data volume was created on (empty output = unknown).
+_pg_datadir_base_codename() {  # <tenant>
+  local name="$1" recorded_ref="" codename=""
+  _pg_recorded_image_ref "$name" recorded_ref
+  [[ -n "$recorded_ref" && "$recorded_ref" != *[$'\r\n\t ']* ]] || return 0
+  codename="$(_pg_image_debian_codename "$name" "$recorded_ref" || true)"
+  printf '%s\n' "$codename"
+}
+
+# Refuse a refresh that would move an existing datadir onto a different Debian
+# base. Runs after the pull and before anything stops, so a refusal costs no
+# downtime. The acknowledgement is a tenant NAME, not a global boolean, so a
+# stray `export …=1` cannot silently authorize the swap for other tenants.
+_pg_refresh_base_guard() {  # <tenant>
+  local name="$1" current="" replacement=""
+  replacement="$(_pg_image_debian_codename "$name" "$PG_IMAGE" || true)"
+  current="$(_pg_datadir_base_codename "$name")"
+  if [[ -z "$current" || -z "$replacement" || "$current" == "$replacement" ]]; then
+    say "PostgreSQL Debian base check: datadir base=${current:-unknown}, replacement image base=${replacement:-unknown}"
+    if [[ -z "$current" || -z "$replacement" ]]; then
+      say "WARNING: the Debian base comparison could not be completed for '$name' (a base swap would not be detected by this preflight)." >&2
+    fi
+    return 0
+  fi
+  {
+    say "############################################################"
+    say "# DEBIAN BASE / COLLATION GUARD — tenant '$name'"
+    say "# The retained data volume was created on a Debian '$current' image,"
+    say "# but the replacement image is Debian '$replacement'."
+    say "# A base change moves the glibc collation provider under the existing"
+    say "# datadir: PostgreSQL records a new datcollversion and every"
+    say "# collation-dependent index needs REINDEX — users.email,"
+    say "# user_identities (provider, provider_user_id), idx_user_identities_email,"
+    say "# reflex_patterns (user_id, normalized_pattern), and the V1 text-path"
+    say "# indexes such as idx_conversations_channel."
+    say "#"
+    say "# Choose one:"
+    say "#   keep the base:  set LUNARWING_MT_PG_IMAGE to a '$current' variant"
+    say "#   intended swap:  LUNARWING_MT_PG_ALLOW_BASE_CHANGE=$name <re-run>"
+    say "#                   then REINDEX the collation-dependent indexes"
+    say "############################################################"
+  } >&2
+  if [[ "${LUNARWING_MT_PG_ALLOW_BASE_CHANGE:-}" != "$name" ]]; then
+    return 1
+  fi
+  say "LUNARWING_MT_PG_ALLOW_BASE_CHANGE lists '$name' — proceeding with the Debian base change '$current' -> '$replacement'; REINDEX the collation-dependent indexes after the refresh." >&2
+  return 0
+}
+
+# "<datcollate>|<datcollversion>" for the tenant database, via a nameref so the
+# caller keeps the value across the swap. A non-zero return is a failed probe
+# (container not running, transient psql error) and is retried by the caller.
+_pg_collation_version_probe() {  # <tenant> <container> <out_var>
+  local name="$1" container_name="$2" row
+  local -n _pg_collation_out="$3"
+  row="$(_ctr "$name" exec "$container_name" \
+    psql -v ON_ERROR_STOP=1 -U lunarwing -d lunarwing -Atc \
+    "SELECT coalesce(datcollate, '') || '|' || coalesce(datcollversion, '') FROM pg_database WHERE datname = current_database()")" \
+    || return 1
+  _pg_collation_out="$row"
+}
+
+# Compare the datcollversion recorded before the swap against the one the
+# replacement cluster reports. An unversioned or unreadable collation on either
+# side cannot be compared and never refuses; a change warns loudly with the
+# REINDEX consequence (the hard refusal is the base preflight above).
+_pg_collation_drift_report() {  # <tenant> <before_row> <after_row>
+  local name="$1" before="$2" after="$3" before_version after_version
+  if [[ "$before" != *"|"* || "$after" != *"|"* ]]; then
+    say "PostgreSQL collation version could not be compared for '$name' (a before/after probe was unavailable)." >&2
+    return 0
+  fi
+  before_version="${before#*|}"
+  after_version="${after#*|}"
+  if [[ -z "$before_version" || -z "$after_version" || "$before_version" == "$after_version" ]]; then
+    say "PostgreSQL collation version unchanged for '$name' (datcollversion=${after_version:-unversioned})."
+    return 0
+  fi
+  {
+    say "############################################################"
+    say "# COLLATION VERSION CHANGE — tenant '$name'"
+    say "# datcollversion moved '${before_version}' -> '${after_version}'."
+    say "# The collation provider under the existing datadir changed, so"
+    say "# collation-dependent indexes must be REINDEXed: users.email,"
+    say "# user_identities (provider, provider_user_id), idx_user_identities_email,"
+    say "# reflex_patterns (user_id, normalized_pattern), and the V1 text-path"
+    say "# indexes such as idx_conversations_channel."
+    say "############################################################"
+  } >&2
+  return 0
+}
+
 _pg_wait_for_refresh_health() {
-  local name="$1" container_name="lunarwing-pg-$1" attempts=0 vector_version server_version
+  local name="$1" before_collation="${2:-}"
+  local container_name="lunarwing-pg-$1" attempts=0 collation_attempts=0
+  local vector_version server_version after_collation
   while (( attempts < 120 )); do
     if _ctr "$name" exec "$container_name" pg_isready -U lunarwing -q 2>/dev/null; then
       vector_version="$(_ctr "$name" exec "$container_name" \
@@ -475,8 +619,18 @@ _pg_wait_for_refresh_health() {
         if server_version="$(_ctr "$name" exec "$container_name" \
             psql -v ON_ERROR_STOP=1 -U lunarwing -d lunarwing -Atc \
             'SHOW server_version_num' 2>/dev/null)"; then
-          _pg_refresh_version_allowed "$name" "$server_version"
-          return $?
+          _pg_refresh_version_allowed "$name" "$server_version" || return 1
+          # The collation comparison is advisory: a transient or unsupported
+          # probe must never turn a healthy replacement into a failed gate.
+          if _pg_collation_version_probe "$name" "$container_name" after_collation; then
+            _pg_collation_drift_report "$name" "$before_collation" "$after_collation"
+            return 0
+          fi
+          collation_attempts=$((collation_attempts + 1))
+          if (( collation_attempts >= 3 )); then
+            say "WARNING: could not read the collation version from the replacement PostgreSQL for '$name' after ${collation_attempts} attempts; the collation comparison was skipped." >&2
+            return 0
+          fi
         fi
       fi
     fi
@@ -521,6 +675,15 @@ refresh_tenant_postgres_image() {
   fi
   _pg_check_refresh_image_version "$name" \
     || die "PostgreSQL image version preflight failed for '$name'; no service was stopped"
+  # WI#1124: a Debian base change under an existing datadir passes every version
+  # gate, so refuse it here — after the pull, before anything stops.
+  _pg_refresh_base_guard "$name" \
+    || die "PostgreSQL image Debian base differs from the datadir base for '$name' (see guard above); no service was stopped"
+  # Recorded while the pre-swap cluster is still up; an empty value means the
+  # post-swap comparison will report that it could not be made.
+  local before_collation=""
+  _pg_collation_version_probe "$name" "lunarwing-pg-$name" before_collation \
+    || say "WARNING: could not record the pre-refresh collation version for '$name'; the post-refresh collation comparison will be skipped." >&2
   activity="$(_pg_daemon_activity "$name")"
   [[ "$activity" != unknown ]] \
     || die "cannot determine whether the '$name' daemon is running; refresh refused before stop"
@@ -529,7 +692,7 @@ refresh_tenant_postgres_image() {
   if ! _pg_replace_container_for_refresh "$name"; then
     die "PostgreSQL container replacement failed for '$name'; data volume retained and daemon left stopped"
   fi
-  if ! _pg_wait_for_refresh_health "$name"; then
+  if ! _pg_wait_for_refresh_health "$name" "$before_collation"; then
     die "replacement PostgreSQL for '$name' failed readiness/pgvector checks; data volume retained and daemon left stopped"
   fi
   _pg_start_daemon_after_refresh "$name" "$activity" \
