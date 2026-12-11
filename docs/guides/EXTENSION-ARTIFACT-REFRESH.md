@@ -76,11 +76,23 @@ contains a per-tenant failure in a subshell and reports the fleet status.
 
 ## Refresh policy between daemon releases
 
-`upgrade-tenant` (and the `upgrade-tenant*.sh` wrappers) already requires a
-fresh WASM build (`build-tenant <tenant> --with-wasm --require-wasm`) before
-the installed artifacts are replaced. That build recompiles every registered
-extension even when its source is unchanged, so a daemon release transition
-refreshes the installed shell tool and its provenance record.
+The **forward** `upgrade-tenant` path (and the `upgrade-tenant*.sh` wrappers)
+requires a fresh WASM build (`build-tenant <tenant> --with-wasm --require-wasm`)
+before the installed artifacts are replaced. That build recompiles every
+registered extension even when its source is unchanged, so a daemon release
+transition refreshes the installed shell tool and its provenance record.
+
+One path in an upgrade is deliberately **not** strict: when the target build
+fails, `upgrade_converge_after_failure` restores the tenant by rebuilding the
+*previous* commit with `require_wasm=false`. If the target build failed
+*because* the WASM toolchain is broken, a strict restore would fail the same
+way and leave the tenant stopped even though the previous binary and its
+installed artifacts are intact. The restore therefore rebuilds the previous
+commit's extensions best-effort and keeps the previously installed artifacts;
+it is a rollback, not a release transition, so it does not advance artifact
+provenance to the new release. A tenant left there is detectable afterwards
+with `verify-extensions`, and `refresh-extensions <tenant>` refreshes it once
+the toolchain is repaired.
 
 For a tenant that was not upgraded through the wrappers:
 
