@@ -1047,6 +1047,41 @@ the helper enables with no probe job, pins the probe template the way the other
 worker gates are pinned, and requires every `worker-<lane>-promote` to
 hard-need its probe. The PATH-shim test stays as the cheap early gate.
 
+### Built-image ssh negative control (WI#1097 acceptance item 3)
+
+A gate nobody has watched fail is not yet a gate. Every socket-enabled lane ships
+an ssh client, so `worker-<lane>-ssh-probe` has only ever gone green on a real
+image — and acceptance item 3 ("adding a worker to the socket matrix without an
+ssh client fails CI") was the one box no pipeline could demonstrate, because no
+such lane exists.
+
+`worker-<lane>-ssh-negative-control` is the deliberate negative control. It takes
+the candidate's **own** exported rootfs — the same tar the probe job reads — and
+derives two clientless exports from it, then requires the **production probe's**
+own `check_archive` to refuse each one:
+
+1. **no client at all** — nothing on the image's PATH resolves to an executable
+   `ssh`. This is the #1089 shape, and the probe must refuse it for absence.
+2. **a client that cannot start** — `ssh` is still present, mode-0755 and on PATH,
+   but its ELF interpreter and every `DT_NEEDED` library are gone. The kernel names
+   the *binary* when that fails at fork, so an operator reads
+   `cannot run ssh: No such file or directory` on a lane every presence gate
+   passed. Only the usability half of the probe catches this, so this shape is
+   what proves that half is wired into the gate.
+
+The refusal must also name the reason its shape was built for; a control that
+passed on the wrong refusal would claim to prove the usability half while only
+exercising the presence half. A probe that accepted a clientless export fails the
+job loudly rather than certifying the hole it exists to close.
+
+The lane set comes from `worker_ssh_agent_lanes` inside the control script, so a
+lane added to the allowlist gains the control without a CI edit. Only
+socket-enabled lanes carry one: a control on kimi or lunardepth would exercise
+the probe's skip path instead of its refusal path, so `validate_config.py`
+requires a control job and a promotion hard-need for exactly the enabled lanes
+and none for the excluded ones. The control runs at `allow_failure: false` on both
+protected rules, alongside the probe.
+
 ## Observational jobs
 
 This runs with `allow_failure: true`:
