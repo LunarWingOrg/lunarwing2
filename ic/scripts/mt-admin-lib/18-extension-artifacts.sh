@@ -158,9 +158,8 @@ extension_artifact_record_open() {  # <state_dir>
   # extension_artifact_open_contained declares that name itself, so an eval
   # into it would silently write that function's own local and leave this one
   # empty.
-  local state_dir="$1" record opened_fd="" open_rc=0
+  local state_dir="$1" opened_fd="" open_rc=0
   EXTENSION_ARTIFACT_RECORD_FD=""
-  record="$(extension_artifacts_file "$state_dir")"
   extension_artifact_open_contained "$state_dir" tools \
     "$EXTENSION_ARTIFACTS_RECORD" opened_fd || open_rc=$?
   if [[ "$open_rc" -ne 0 ]]; then
