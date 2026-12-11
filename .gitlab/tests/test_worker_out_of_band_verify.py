@@ -647,7 +647,10 @@ class BuildScriptWiringTests(unittest.TestCase):
 
     def test_candidate_exports_tar_output(self):
         self.assertIn('build_image_extra_output="type=tar,dest=$export_file"', self.build_script)
-        self.assertIn('export_file="$CI_PROJECT_DIR/opencode2-rootfs.tar"', self.build_script)
+        # WI#1128: every lane exports now, so the opencode2 tar name is derived
+        # from the lane argument rather than spelled out; the export job still
+        # reads opencode2-rootfs.tar, which "$1-rootfs.tar" resolves to.
+        self.assertIn('export_file="$CI_PROJECT_DIR/$1-rootfs.tar"', self.build_script)
         self.assertIn("[ ! -s \"$export_file\" ]", self.build_script)
 
     def test_rebuild_does_not_re_export(self):

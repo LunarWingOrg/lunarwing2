@@ -25,11 +25,16 @@ WORKSPACE_MANIFEST = ROOT / "ic" / "Cargo.toml"
 CARGO_CONFIG = ROOT / ".cargo" / "config.toml"
 DEFAULTS = ROOT / ".gitlab" / "ci" / "defaults.yml"
 MT_ADMIN_WORKER_CONFIG = ROOT / "ic" / "scripts" / "mt-admin-lib" / "09-worker-config.sh"
+MT_ADMIN_TENANT_BUILD = ROOT / "ic" / "scripts" / "mt-admin-lib" / "05-tenant-build.sh"
 MT_ADMIN_SCRIPT = ROOT / "ic" / "scripts" / "lunarwing-mt-admin.sh"
 REVIEWED_PG_IMAGE = (
     "docker.io/pgvector/pgvector:pg16@sha256:"
     "484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f"
 )
+# WI#1126: the digest alone identifies the reviewed build, so a pin is accepted
+# under any registry prefix and with or without a tag in front of it.
+REVIEWED_PG_DIGEST = REVIEWED_PG_IMAGE.partition("@")[2].partition(":")[2]
+DEV_PG_IMAGE_DEFAULT = "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}"
 DEV_COMPOSE = ROOT / "ic" / "docker-compose.yml"
 XMPP_TEST_ENV = ROOT / "ic" / "scripts" / "lunarwing-xmpp-test-env.sh"
 EXTERNAL_WORKER_SOURCE = ROOT / "ic" / "src" / "orchestrator" / "external_worker.rs"
@@ -614,6 +619,171 @@ def validate_lunardepth_exposure_verify(merged: dict, errors: list[str]) -> None
         errors.append("worker-lunardepth-promote must hard-need the non-optional verify job")
 
 
+WORKER_SSH_PROBE_EFFECTIVE_KEYS = frozenset({
+    "image", "interruptible", "needs", "retry", "rules", "script", "stage",
+    "tags", "timeout", "variables",
+})
+WORKER_SSH_PROBE_JOB_KEYS = frozenset({"extends", "needs", "variables"})
+WORKER_SSH_PROBE_RUNNER = "container-build"
+WORKER_SSH_PROBE_STAGE = "containers"
+WORKER_SSH_PROBE_PATH_TOKEN = "${WORKER_LANE}-rootfs.tar"
+# YAML block scalars strip their common indentation, so the guard is pinned by
+# containment the way validate_lunardepth_exposure_verify pins its first step;
+# the two commands after it are pinned exactly.
+WORKER_SSH_PROBE_SCRIPT_TAIL = [
+    "set -a; . ./worker-image.env; set +a",
+    'python3 .gitlab/scripts/verify-worker-ssh-client.py --lane "${WORKER_LANE}" '
+    '--archive "./${WORKER_LANE}-rootfs.tar"',
+]
+WORKER_SSH_PROBE_GUARD_TOKENS = (
+    "./worker-image.env",
+    WORKER_SSH_PROBE_PATH_TOKEN,
+    "exit 1",
+)
+
+
+def worker_ssh_probe_script_errors(label: str, script: object) -> list[str]:
+    """The probe's script must refuse a missing export and run the verifier."""
+    if (
+        not isinstance(script, list)
+        or len(script) != 3
+        or not isinstance(script[0], str)
+        or any(token not in script[0] for token in WORKER_SSH_PROBE_GUARD_TOKENS)
+        or script[1:] != WORKER_SSH_PROBE_SCRIPT_TAIL
+    ):
+        return [f"{label} script drifted from its pinned checks"]
+    return []
+
+
+def candidate_uploads_lane_tar(merged: dict, worker: str) -> bool:
+    """True when the lane's candidate publishes the tar the probe reads.
+
+    Candidates either name their tar literally (opencode2, lunardepth) or
+    declare the shared glob; both must resolve to this lane's archive or the
+    probe would find nothing and fail for the wrong reason.
+    """
+    candidate = resolve_extends(merged.get(f"worker-{worker}-candidate"), merged)
+    paths = candidate.get("artifacts", {}).get("paths", [])
+    if not isinstance(paths, list):
+        return False
+    return any(fnmatch.fnmatch(f"{worker}-rootfs.tar", str(path)) for path in paths)
+
+
+def worker_ssh_agent_lanes() -> list[str]:
+    """Lanes the production allowlist hands SSH_AUTH_SOCK to (WI#1128).
+
+    Read from the mt-admin helper itself rather than restated here: a lane
+    list copied into the validator is the drift this gate exists to catch.
+    Fails closed to an empty list, which makes every lane look excluded and
+    then trips the `enabled` guard in validate_worker_ssh_probe.
+    """
+    try:
+        result = subprocess.run(
+            ["bash", "-ec", '. "$1"; worker_ssh_agent_lanes', "bash", str(MT_ADMIN_TENANT_BUILD)],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    return [lane for lane in result.stdout.splitlines() if lane.strip()]
+
+
+def validate_worker_ssh_probe(merged: dict, errors: list[str]) -> None:
+    """WI#1128: pin the built-image ssh probe the way the other gates are pinned.
+
+    The gate exists because every earlier ssh assertion proved capability
+    against a PATH shim or Dockerfile text, so a lane installing
+    openssh-client in a discarded stage shipped no client. What makes it a gate
+    is that the lane set follows the production allowlist: a hardcoded list
+    would go green the moment the helper gained a lane.
+    """
+    template = merged.get(".worker-ssh-probe")
+    if not isinstance(template, dict):
+        errors.append(".worker-ssh-probe template missing")
+        return
+    if extends_template(merged.get(".worker-promotion"), ".worker-candidate"):
+        errors.append(".worker-ssh-probe template must not reuse the candidate template")
+    expected_image = image_name(merged.get(".worker-promotion", {}).get("image"))
+    if not expected_image or image_name(template.get("image")) != expected_image:
+        errors.append(".worker-ssh-probe must use the promotion's pinned image")
+    if template.get("tags") != [WORKER_SSH_PROBE_RUNNER]:
+        errors.append(".worker-ssh-probe must use the container-build runner")
+    if template.get("stage") != WORKER_SSH_PROBE_STAGE:
+        errors.append(".worker-ssh-probe must run in the containers stage")
+    if template.get("interruptible") is not False or template.get("retry") != 0:
+        errors.append(".worker-ssh-probe must be non-interruptible with retry: 0")
+    if "allow_failure" in template and template["allow_failure"] is not False:
+        errors.append(".worker-ssh-probe must never be optional")
+    errors.extend(worker_ssh_probe_script_errors(".worker-ssh-probe", template.get("script")))
+    own = sorted(set(template) - WORKER_SSH_PROBE_EFFECTIVE_KEYS)
+    if own:
+        errors.append(f".worker-ssh-probe must not set {own}")
+    rules = template.get("rules")
+    if not isinstance(rules, list) or len(rules) != 3 or rules[-1] != {"when": "never"}:
+        errors.append(".worker-ssh-probe needs two protected rules and a final never")
+    else:
+        for rule, marker in zip(rules[:2], ("CI_COMMIT_TAG", "CI_COMMIT_BRANCH"), strict=True):
+            condition = str(rule.get("if", ""))
+            if (
+                rule.get("when") != "on_success"
+                or rule.get("allow_failure") is not False
+                or marker not in condition
+                or 'CI_COMMIT_REF_PROTECTED == "true"' not in condition
+                or 'CI_PIPELINE_SOURCE == "push"' not in condition
+            ):
+                errors.append(f".worker-ssh-probe has an unsafe {marker} rule")
+
+    enabled = worker_ssh_agent_lanes()
+    if not enabled:
+        errors.append(
+            "worker_ssh_agent_lanes could not be read from "
+            f"{MT_ADMIN_TENANT_BUILD.relative_to(ROOT)}; the ssh probe lane set is unverifiable"
+        )
+    # The helper names lanes, not candidate jobs: a lane the allowlist enables
+    # must resolve to a probe job, or the requirement silently disappears.
+    probed = {
+        name[len("worker-"):-len("-ssh-probe")]
+        for name, job in merged.items()
+        if isinstance(job, dict)
+        and extends_template(job, ".worker-ssh-probe")
+        and name.startswith("worker-")
+        and name.endswith("-ssh-probe")
+    }
+    for lane in enabled:
+        if lane not in probed:
+            errors.append(
+                f"lane {lane} receives SSH_AUTH_SOCK but has no worker-{lane}-ssh-probe job"
+            )
+    for worker in WORKER_NAMES:
+        name = f"worker-{worker}-ssh-probe"
+        job = merged.get(name)
+        if not isinstance(job, dict):
+            errors.append(f"{name} is missing")
+            continue
+        own = sorted(set(job) - WORKER_SSH_PROBE_JOB_KEYS)
+        if own:
+            errors.append(
+                f"{name} must not set job keys {own}; only extends, needs and "
+                "variables may differ from .worker-ssh-probe"
+            )
+        if job.get("extends") not in (".worker-ssh-probe", [".worker-ssh-probe"]):
+            errors.append(f"{name} must extend exactly .worker-ssh-probe and nothing else")
+        if job.get("variables") != {"WORKER_LANE": worker}:
+            errors.append(f"{name} must set exactly WORKER_LANE={worker}")
+        if job.get("needs") != [{"job": f"worker-{worker}-candidate", "artifacts": True}]:
+            errors.append(f"{name} must download its exact candidate artifacts")
+        promotion_needs = merged.get(f"worker-{worker}-promote", {}).get("needs", [])
+        if {"job": name, "artifacts": False} not in promotion_needs:
+            errors.append(f"worker-{worker}-promote must hard-need the non-optional {name}")
+        errors.extend(worker_ssh_probe_script_errors(name, resolve_extends(job, merged).get("script")))
+        if not candidate_uploads_lane_tar(merged, worker):
+            errors.append(
+                f"worker-{worker}-candidate must publish {worker}-rootfs.tar; "
+                f"{name} has nothing to probe"
+            )
+
+
 def validate_worker_publication(merged: dict, errors: list[str]) -> None:
     candidate = merged.get(".worker-candidate", {})
     promotion = merged.get(".worker-promotion", {})
@@ -699,7 +869,11 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
         needed_jobs = {need.get("job") for need in needs if isinstance(need, dict)}
         # WI#425: the opencode2 promotion additionally requires the durable
         # out-of-band exposure-policy verification job.
-        expected_needs = {candidate_name, scan_name}
+        # WI#1128: every promotion additionally hard-needs its lane's
+        # built-image ssh probe, so no lane can be published without the
+        # capability check having run against the image that ships.
+        probe_name = f"worker-{worker}-ssh-probe"
+        expected_needs = {candidate_name, scan_name, probe_name}
         if worker == "opencode2":
             expected_needs.add("worker-opencode2-exposure-verify")
             expected_needs.add("worker-buildkit-parser-policy-guard")
@@ -714,6 +888,8 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
             for required in ("worker-exposure-policy-guard", "worker-buildkit-parser-policy-guard"):
                 if {"job": required, "artifacts": False} not in needs:
                     errors.append(f"worker-lunardepth-promote must hard-need {required}")
+        if {"job": probe_name, "artifacts": False} not in needs:
+            errors.append(f"{promotion_name} must hard-need the non-optional {probe_name}")
         if needed_jobs != expected_needs:
             errors.append(f"{promotion_name} must need its exact candidate and scan")
         if not extends_template(merged.get(candidate_name), ".worker-candidate"):
@@ -726,6 +902,7 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
             errors.append(f"{scan_name} must download artifacts from its exact candidate")
     validate_opencode2_exposure_verify(merged, errors)
     validate_lunardepth_exposure_verify(merged, errors)
+    validate_worker_ssh_probe(merged, errors)
 
 
 def validate_buildkit_parser_go_version(job: dict, errors: list[str]) -> None:
@@ -2631,7 +2808,7 @@ def validate_lunardepth_versions(errors: list[str]) -> None:
         relative = path.relative_to(ROOT).as_posix()
         if relative not in listed:
             errors.append(f"LunarDepth TypeScript input {relative} is not in the build inventory")
-    if "lunardepth-rootfs.tar" not in build_script:
+    if "export_file=" not in build_script:
         errors.append("LunarDepth candidate must export its rootfs")
 
 
@@ -4168,6 +4345,186 @@ def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors:
     validate_dev_pg_image_pins(errors)
 
 
+# WI#1126: the dev pgvector gate has to read the effective configuration, not
+# the first text match. YAML anchors and `<<:` merge keys resolve to the image
+# `docker compose up` would actually pull, and a shell harness has no such
+# resolution at all — a value assigned inside a function body overrides the
+# top-level default once that function runs, so every assignment is read.
+DEV_PG_ASSIGNMENT_PATTERN = re.compile(
+    r'(?m)^[ \t]*PG_IMAGE=(?P<value>"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\s#;]+)'
+)
+DEV_PG_IMAGE_TOKEN_PATTERN = re.compile(r"(?i)pgvector(?:[/:@]|$)")
+# `docker run -d pgvector/pgvector:pg16` is the revert this gate exists to
+# catch, in any spelling: bare, registry-prefixed, or a `${VAR:-...}` default
+# expansion. The boundaries keep it to that token — it is not matched inside a
+# longer name, and a digest pin (`...:pg16@sha256:...`) is not matched at all.
+DEV_PG_BARE_TAG_PATTERN = re.compile(
+    r"(?i)(?<![\w./])(?:[\w.-]+(?:[.:][\w.-]+)*/)?pgvector/pgvector:pg16(?![\w.:@/-])"
+)
+# Shell comments are blanked before the token scan so that a comment naming the
+# tag does not fail CI. Quote tracking is out of scope: a `#` inside a quoted
+# string blanks the rest of that line, which can hide a tag after it.
+DEV_PG_COMMENT_PATTERN = re.compile(r"(?m)(?:^|\s)#.*$")
+DEV_PG_OVERRIDE_DEFAULT_PATTERN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-(?P<default>.*)\}$", re.S)
+DEV_PG_HARNESS_OVERRIDE = "LUNARWING_TEST_PG_IMAGE"
+
+
+def dev_pg_image_uses_reviewed_digest(image: str) -> bool:
+    """Whether an image reference pins the reviewed build by digest.
+
+    The digest alone identifies the reviewed build, so any registry prefix and
+    any tag (or none) in front of it is accepted; a tag-only reference is not.
+    The comparison is case-insensitive because a digest is a content address —
+    no spelling of it can resolve to a floating tag.
+    """
+    digest = image.partition("@")[2].partition(":")[2]
+    return digest.lower() == REVIEWED_PG_DIGEST
+
+
+def load_dev_compose_services(path: pathlib.Path) -> dict:
+    """Parse a compose file into its `services` mapping, or raise ValueError.
+
+    Duplicate keys resolve the way PyYAML resolves them — last one wins — which
+    is also what compose itself does, so the returned mapping *is* the effective
+    configuration.
+    """
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        detail = getattr(error, "problem", None) or str(error).splitlines()[0]
+        raise ValueError(f"cannot parse YAML: {detail}") from None
+    if not isinstance(document, dict):
+        raise ValueError("must contain a YAML mapping")
+    services = document.get("services")
+    if not isinstance(services, dict):
+        raise ValueError("has no `services` mapping")
+    return services
+
+
+def dev_pg_default_image(image: str) -> str:
+    """The image a compose or harness value resolves to with no operator override.
+
+    `${VAR:-default}` resolves to `default` when the variable is unset, which is
+    the default this gate exists to pin; a plain reference resolves to itself.
+    """
+    match = DEV_PG_OVERRIDE_DEFAULT_PATTERN.match(image)
+    return match.group("default") if match else image
+
+
+def collect_dev_pg_assignments(text: str) -> list[str]:
+    """Every `PG_IMAGE=` value in a shell harness, in file order."""
+    values = []
+    for match in DEV_PG_ASSIGNMENT_PATTERN.finditer(text):
+        value = match.group("value")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values.append(value)
+    return values
+
+
+def dev_pg_harness_bare_tags(text: str) -> list[str]:
+    """Floating pgvector tags used outside a `PG_IMAGE` assignment.
+
+    Each `PG_IMAGE=` value is masked out of the code it is checked as, so the
+    pinned default is never scanned, and comments are blanked so that prose
+    naming the tag does not fail CI.
+    """
+    spans = [match.span("value") for match in DEV_PG_ASSIGNMENT_PATTERN.finditer(text)]
+    code = []
+    position = 0
+    for start, end in spans:
+        code.append(text[position:start])
+        position = end
+    code.append(text[position:])
+    scanned = DEV_PG_COMMENT_PATTERN.sub(
+        lambda match: " " * len(match.group(0)), "".join(code)
+    )
+    return sorted({match.group(0) for match in DEV_PG_BARE_TAG_PATTERN.finditer(scanned)})
+
+
+def check_dev_compose_pg_image(errors: list[str]) -> None:
+    """WI#1122/WI#1126: every pgvector image in the dev compose must be pinned.
+
+    The `postgres` service must exist, must default to the reviewed digest and
+    must keep the operator override, and so must every other service pulling a
+    pgvector image — a floating sibling is the same drift.
+    """
+    if not DEV_COMPOSE.is_file():
+        errors.append("ic/docker-compose.yml missing; cannot verify the dev PostgreSQL image")
+        return
+    try:
+        services = load_dev_compose_services(DEV_COMPOSE)
+    except ValueError as error:
+        errors.append(f"ic/docker-compose.yml {error}; cannot verify the dev PostgreSQL image")
+        return
+    if "postgres" not in services:
+        errors.append(
+            "ic/docker-compose.yml has no `postgres` service; cannot verify the "
+            "dev PostgreSQL image"
+        )
+        return
+    for name, service in services.items():
+        image = image_name(service.get("image")) if isinstance(service, dict) else None
+        if image is None:
+            if name == "postgres":
+                errors.append("ic/docker-compose.yml has no literal postgres image: line")
+            continue
+        is_postgres = name == "postgres"
+        default = dev_pg_default_image(image)
+        if not is_postgres and not DEV_PG_IMAGE_TOKEN_PATTERN.search(default):
+            continue
+        if not dev_pg_image_uses_reviewed_digest(default):
+            subject = "postgres image" if is_postgres else f"service {name!r} image"
+            errors.append(
+                f"ic/docker-compose.yml {subject} {image!r} does not "
+                f"default to the reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
+            )
+        elif is_postgres and image != DEV_PG_IMAGE_DEFAULT:
+            errors.append(
+                f"ic/docker-compose.yml postgres image {image!r} must keep the "
+                f"LUNARWING_DEV_PG_IMAGE override, defaulting to {REVIEWED_PG_IMAGE!r}"
+            )
+
+
+def check_dev_pg_harness(errors: list[str]) -> None:
+    """WI#1122/WI#1126: every PostgreSQL image the XMPP harness can use is pinned.
+
+    The script has no YAML-style resolution: an assignment inside a function body
+    wins over the top-level default once that function runs, so every assignment
+    is checked, not only the first one.
+    """
+    if not XMPP_TEST_ENV.is_file():
+        errors.append(
+            "ic/scripts/lunarwing-xmpp-test-env.sh missing; cannot verify the "
+            "harness PostgreSQL image"
+        )
+        return
+    text = XMPP_TEST_ENV.read_text(encoding="utf-8")
+    assignments = collect_dev_pg_assignments(text)
+    if not assignments:
+        errors.append(
+            "ic/scripts/lunarwing-xmpp-test-env.sh has no PG_IMAGE default "
+            "resolved from LUNARWING_TEST_PG_IMAGE"
+        )
+        return
+    for image in assignments:
+        if not dev_pg_image_uses_reviewed_digest(dev_pg_default_image(image)):
+            errors.append(
+                f"XMPP test env PG_IMAGE {image!r} differs from the "
+                f"CI/reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
+            )
+    if not any(image.startswith("${" + DEV_PG_HARNESS_OVERRIDE + ":-") for image in assignments):
+        errors.append(
+            "ic/scripts/lunarwing-xmpp-test-env.sh has no PG_IMAGE default "
+            "resolved from LUNARWING_TEST_PG_IMAGE"
+        )
+    for tag in dev_pg_harness_bare_tags(text):
+        errors.append(
+            f"ic/scripts/lunarwing-xmpp-test-env.sh passes a bare {tag} to docker "
+            'run; use "$PG_IMAGE" so the harness image stays pinned'
+        )
+
+
 def validate_dev_pg_image_pins(errors: list[str]) -> None:
     """WI#1122: the dev-only PostgreSQL surfaces must default to the reviewed pin.
 
@@ -4180,49 +4537,13 @@ def validate_dev_pg_image_pins(errors: list[str]) -> None:
     Both surfaces still allow an operator override, so this checks the *default*
     each one resolves to and rejects a tag-only default outright: a floating tag
     silently crosses extension majors and Debian releases again.
-    """
-    if not DEV_COMPOSE.is_file():
-        errors.append("ic/docker-compose.yml missing; cannot verify the dev PostgreSQL image")
-    else:
-        match = re.search(
-            r"(?m)^\s*image:\s*(\S+)\s*$",
-            DEV_COMPOSE.read_text(encoding="utf-8"),
-        )
-        if match is None:
-            errors.append("ic/docker-compose.yml has no literal postgres image: line")
-        elif match.group(1) != "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
-            errors.append(
-                f"ic/docker-compose.yml postgres image {match.group(1)!r} does not "
-                f"default to the reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
-            )
 
-    if not XMPP_TEST_ENV.is_file():
-        errors.append(
-            "ic/scripts/lunarwing-xmpp-test-env.sh missing; cannot verify the "
-            "harness PostgreSQL image"
-        )
-    else:
-        text = XMPP_TEST_ENV.read_text(encoding="utf-8")
-        match = re.search(
-            r'(?m)^PG_IMAGE="\$\{LUNARWING_TEST_PG_IMAGE:-([^}]+)\}"$',
-            text,
-        )
-        if match is None:
-            errors.append(
-                "ic/scripts/lunarwing-xmpp-test-env.sh has no PG_IMAGE default "
-                "resolved from LUNARWING_TEST_PG_IMAGE"
-            )
-        elif match.group(1) != REVIEWED_PG_IMAGE:
-            errors.append(
-                f"XMPP test env PG_IMAGE {match.group(1)!r} differs from the "
-                f"CI/reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
-            )
-        elif re.search(r"(?m)^\s+pgvector/pgvector:pg16\s", text):
-            errors.append(
-                "ic/scripts/lunarwing-xmpp-test-env.sh passes a bare "
-                "pgvector/pgvector:pg16 to docker run; use \"$PG_IMAGE\" so the "
-                "harness image stays pinned"
-            )
+    WI#1126: the check reads the effective configuration — the parsed `postgres`
+    service and every pgvector sibling, every `PG_IMAGE` assignment — instead of
+    the first `image:` line and the first `PG_IMAGE=` line in the file.
+    """
+    check_dev_compose_pg_image(errors)
+    check_dev_pg_harness(errors)
 
 
 def validate_stage_consistency(root: dict, errors: list[str]) -> None:

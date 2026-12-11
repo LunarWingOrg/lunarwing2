@@ -1006,6 +1006,34 @@ shape and any expiry more than six months out.
 `skip-version-check` is inert unless a maintainer also supplies
 `ALLOW_VERSION_CHECK_SKIP=1`; commit messages cannot bypass version policy.
 
+### Built-image ssh capability probe (WI#1128)
+
+`#1097` acceptance item 2 asks for a capability check against the **built
+image**. Before this gate the only ssh assertions were a `command -v ssh` run
+on the CI runner's own shell against a PATH shim
+(`.gitlab/tests/test_worker_ssh_agent_matrix.py`) and a Dockerfile string
+match, so a lane whose Dockerfile installed `openssh-client` in a stage the
+runtime image never copied passed every gate while shipping no client.
+
+`worker-<lane>-ssh-probe` closes that. The candidate jobs have BuildKit only —
+no podman, no docker — so the probe cannot run the image the way mt-admin's
+`worker_ssh_client_smoke` does at tenant build time. It reads the candidate's
+exported rootfs tar (the same export `worker-opencode2-exposure-verify`
+consumes), resolves the image's own `PATH` from its published config, and
+requires an executable `ssh` to be reachable through it. A client installed in
+a discarded stage is absent from the export, which is exactly the hole.
+
+The lane set is **not** hardcoded: `.gitlab/scripts/verify-worker-ssh-client.py`
+shells out to `worker_ssh_agent_lanes` in
+`ic/scripts/mt-admin-lib/05-tenant-build.sh` — the same helper the socket
+mount site and the tenant-build smoke gate call — and skips a lane that does
+not receive `SSH_AUTH_SOCK`, so kimi and lunardepth are not required to ship a
+client. Every candidate carries a probe job anyway, so adding a lane to the
+allowlist is enforced without a CI edit. `validate_config.py` refuses a lane
+the helper enables with no probe job, pins the probe template the way the other
+worker gates are pinned, and requires every `worker-<lane>-promote` to
+hard-need its probe. The PATH-shim test stays as the cheap early gate.
+
 ## Observational jobs
 
 This runs with `allow_failure: true`:

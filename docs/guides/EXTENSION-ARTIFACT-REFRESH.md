@@ -132,6 +132,38 @@ the port registry, `config.toml` and the gotify config on every install, so a
 hand-edit there is overwritten — put the value in the source sidecar or in the
 tenant config it is derived from.
 
+### The no-source-change release transition
+
+The case this item exists for is a daemon release that moves while the
+extension source does not. It is regression-covered over the real
+`install_wasm_tenant`, record writer, verifier, `refresh_extensions_tenant`
+and build lock by
+`ic/scripts/tests/test-mt-admin-extension-release-transition.sh`, which drives
+a tenant checkout from release 2.2.2 to 2.2.4 with the tool and channel source
+trees byte-identical (measured by digest, not asserted) and proves, in order:
+
+- the installed set verifies at the release that built it;
+- the transition alone strands it — `verify-extensions` names the old release,
+  the release the checkout moved to, and `refresh-extensions <tenant>`;
+- a standalone `install-wasm` (no build evidence) **cannot** launder the
+  stranded artifact into "current": the recorded release and commit survive
+  and the artifact stays `LAGGING`. This is the leg that fails if a future
+  change lets a copy-only install claim the checkout's build provenance;
+- `refresh-extensions` rebuilds the unchanged source, reinstalls and rewrites
+  provenance, and the refreshed state verifies.
+
+Because unchanged sources rebuild to the same bytes, the installed `.wasm` is
+byte-identical after the refresh: what the refresh moved is the artifact's
+*proven* build identity, which is exactly what a stranded artifact lacks. The
+artifact's own capabilities `version` is deliberately not the daemon release
+and does not move with it — the fixture pins that too, so a future change
+cannot quietly turn the extension version into a daemon-version oracle.
+
+The same fixture covers the commit-only half of the policy: a checkout that
+moves with no release change and no extension source change is still stranded,
+and the commit leg is the only leg that can see it, because the release and the
+registry baseline both still agree.
+
 ### Periodic refresh between daemon releases
 
 A refresh runs at every daemon release transition, because the upgrade

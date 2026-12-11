@@ -24,11 +24,12 @@
   artifacts:
     when: always
     # WI#791: short by design. These files are inputs to the scan, the
-    # out-of-band exposure verification, and promotion in this same pipeline;
-    # nothing outside the pipeline reads them. The big opencode2 rootfs export
-    # lives here too. Provenance is re-uploaded by the scan (SBOM) and promotion
-    # (evidence) jobs, and is kept 30 days at most: the project deletes
-    # pipelines after 30 days and everything they hold goes with them.
+    # out-of-band exposure verification, the WI#1128 built-image ssh probe, and
+    # promotion in this same pipeline; nothing outside the pipeline reads them.
+    # The big rootfs exports live here too. Provenance is re-uploaded by the
+    # scan (SBOM) and promotion (evidence) jobs, and is kept 30 days at most:
+    # the project deletes pipelines after 30 days and everything they hold goes
+    # with them.
     expire_in: 2 days
     reports:
       dotenv: worker-image.env
@@ -37,11 +38,11 @@
       - worker-image-metadata.json
       - worker-image-rebuild-metadata.json
       - worker-inputs.sha256
-      # WI#425: opencode2 candidate exports its final filesystem for the
-      # out-of-band exposure-policy verification job. Only opencode2 writes
-      # it; the other workers' candidate jobs log a harmless "no matching
-      # files" and continue.
-      - opencode2-rootfs-export
+      # WI#425 / WI#1128: every candidate exports its final filesystem for the
+      # out-of-band verification jobs and the built-image ssh probe. A lane's
+      # candidate that does not declare its own tar path uploads nothing and
+      # its probe job refuses to run rather than passing vacuously.
+      - "*rootfs.tar"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+\.\d+(-rc[1-9]\d*)?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
       when: manual
@@ -216,10 +217,56 @@
       allow_failure: false
     - when: never
 
+# WI#1128: the built-image ssh capability probe. #1097 acceptance item 2 asks
+# for a capability check against the image that SHIPS; every earlier gate proved
+# capability against a PATH shim on the build host or against Dockerfile text,
+# so a lane installing openssh-client in a stage the runtime image never copies
+# passed them all while shipping no client. The candidate jobs have BuildKit
+# only — no podman, no docker — so this probe reads the candidate's exported
+# rootfs, the same tar the WI#425 out-of-band verification consumes, and
+# requires an executable `ssh` reachable on the image's own PATH. The lane set
+# comes from worker_ssh_agent_lanes inside the probe script, never from this
+# file: a lane that does not receive SSH_AUTH_SOCK is not required to ship a
+# client, and .gitlab/scripts/validate_config.py refuses a lane set here that
+# drifts from that helper.
+.worker-ssh-probe:
+  image:
+    name: "docker.io/library/python:3.12-slim-bookworm@sha256:d50fb7611f86d04a3b0471b46d7557818d88983fc3136726336b2a4c657aa30b"
+  tags:
+    - container-build
+  stage: containers
+  interruptible: false
+  retry: 0
+  timeout: 30m
+  script:
+    - |
+      if [ ! -f ./worker-image.env ] || [ ! -s "./${WORKER_LANE}-rootfs.tar" ]; then
+        echo "ERROR: the ${WORKER_LANE} candidate did not publish its image metadata and tar export." >&2
+        exit 1
+      fi
+    - set -a; . ./worker-image.env; set +a
+    - python3 .gitlab/scripts/verify-worker-ssh-client.py --lane "${WORKER_LANE}" --archive "./${WORKER_LANE}-rootfs.tar"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+\.\d+(-rc[1-9]\d*)?$/ && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: on_success
+      allow_failure: false
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: on_success
+      allow_failure: false
+    - when: never
+
 worker-pebble-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh pebble
+
+worker-pebble-ssh-probe:
+  extends: .worker-ssh-probe
+  variables:
+    WORKER_LANE: pebble
+  needs:
+    - job: worker-pebble-candidate
+      artifacts: true
 
 worker-pebble-scan:
   extends: .worker-scan
@@ -237,11 +284,21 @@ worker-pebble-promote:
       artifacts: true
     - job: worker-pebble-scan
       artifacts: true
+    - job: worker-pebble-ssh-probe
+      artifacts: false
 
 worker-opencode-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh opencode
+
+worker-opencode-ssh-probe:
+  extends: .worker-ssh-probe
+  variables:
+    WORKER_LANE: opencode
+  needs:
+    - job: worker-opencode-candidate
+      artifacts: true
 
 worker-opencode-scan:
   extends: .worker-scan
@@ -259,6 +316,8 @@ worker-opencode-promote:
       artifacts: true
     - job: worker-opencode-scan
       artifacts: true
+    - job: worker-opencode-ssh-probe
+      artifacts: false
 
 worker-opencode2-candidate:
   extends: .worker-candidate
@@ -280,6 +339,14 @@ worker-opencode2-candidate:
       # provenance kept long-term is the scan SBOM and promotion evidence.
       - opencode2-rootfs.tar
 
+worker-opencode2-ssh-probe:
+  extends: .worker-ssh-probe
+  variables:
+    WORKER_LANE: opencode2
+  needs:
+    - job: worker-opencode2-candidate
+      artifacts: true
+
 worker-opencode2-scan:
   extends: .worker-scan
   needs:
@@ -297,6 +364,8 @@ worker-opencode2-promote:
     - job: worker-opencode2-scan
       artifacts: true
     - job: worker-opencode2-exposure-verify
+      artifacts: false
+    - job: worker-opencode2-ssh-probe
       artifacts: false
     - job: worker-buildkit-parser-policy-guard
       artifacts: false
@@ -350,6 +419,18 @@ worker-lunardepth-candidate:
       - worker-inputs.sha256
       # WI#791: pipeline-scoped build output, two days (see .worker-candidate).
       - lunardepth-rootfs.tar
+
+# WI#1128: every candidate carries a probe job, including the lanes the
+# allowlist excludes today, so the requirement follows worker_ssh_agent_lanes
+# rather than the job inventory. If kimi or lunardepth is ever added to the
+# allowlist, this job starts enforcing a client without any CI edit.
+worker-lunardepth-ssh-probe:
+  extends: .worker-ssh-probe
+  variables:
+    WORKER_LANE: lunardepth
+  needs:
+    - job: worker-lunardepth-candidate
+      artifacts: true
 
 worker-lunardepth-exposure-verify:
   image:
@@ -410,6 +491,8 @@ worker-lunardepth-promote:
       artifacts: false
     - job: worker-lunardepth-scan
       artifacts: true
+    - job: worker-lunardepth-ssh-probe
+      artifacts: false
     - job: worker-exposure-policy-guard
       artifacts: false
     - job: worker-buildkit-parser-policy-guard
@@ -419,6 +502,17 @@ worker-kimi-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh kimi
+
+# WI#1128: kimi is excluded from the socket today, so this probe passes without
+# requiring a client; it exists so an allowlist change is enforced by CI rather
+# than by whoever remembers to add a job.
+worker-kimi-ssh-probe:
+  extends: .worker-ssh-probe
+  variables:
+    WORKER_LANE: kimi
+  needs:
+    - job: worker-kimi-candidate
+      artifacts: true
 
 worker-kimi-scan:
   extends: .worker-scan
@@ -436,3 +530,5 @@ worker-kimi-promote:
       artifacts: true
     - job: worker-kimi-scan
       artifacts: true
+    - job: worker-kimi-ssh-probe
+      artifacts: false
