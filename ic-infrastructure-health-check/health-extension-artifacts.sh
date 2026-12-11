@@ -390,6 +390,10 @@ exit_code=0
 # installed `*.wasm` files are therefore swept too, and an artifact with no
 # sidecar is reported as unidentifiable rather than silently omitted
 # (WI#1117).
+#
+# A sidecar that resolves no registry manifest is the same shape one branch
+# over: there is no baseline to compare with, so the artifact is reported as
+# drift rather than counted as checked (WI#1130).
 scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
   local state_dir="$1" repo="$2" tenant="$3" issues_var="$4"
   local kind caps wasm name registry_name installed_version baseline caps_rc
@@ -409,8 +413,18 @@ scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
       elif [[ "$caps_rc" -ne 0 ]]; then
         continue
       fi
-      scan_checked=$((scan_checked + 1))
       registry_name="$(registry_name_for_stem "$repo" "$kind" "$name")"
+      # An installed artifact the checkout cannot resolve has no baseline to
+      # compare against, so the lag leg cannot run and the artifact must not
+      # read as current: the record branch already treats this identical state
+      # as drift, and the two must not disagree (WI#1130). Nothing is compared
+      # here, so this artifact is not counted as checked either.
+      if [[ ! -f "$repo/registry/$kind/$registry_name.json" ]]; then
+        found+=("$name: no registry entry under $kind resolves installed artifact ${name}.wasm; its baseline cannot be compared (action: $ACTION $tenant)")
+        scan_drift=$((scan_drift + 1))
+        continue
+      fi
+      scan_checked=$((scan_checked + 1))
       baseline="$(registry_baseline "$repo" "$kind" "$registry_name")"
       if [[ -n "$installed_version" && -n "$baseline" ]] \
         && version_is_older "$installed_version" "$baseline"; then
