@@ -75,6 +75,42 @@ impl WorkerState {
     }
 }
 
+/// Resolve the health listener's address (WI#1131).
+///
+/// `/health` and `/ready` are unauthenticated and disclose the worker
+/// version, worker id, and task-runner readiness decomposition, so the
+/// listener must never default to a routable bind: every peer on the
+/// tenant's worker egress network is L2-switched to it and the per-tenant
+/// forward chain never sees that traffic. `HEALTH_BIND_HOST` exists so an
+/// operator can opt in deliberately, and its default is container loopback
+/// — which is what the image `HEALTHCHECK` and every in-image consumer
+/// already use.
+pub fn bind_addr(health_port: u16) -> SocketAddr {
+    let raw = std::env::var("HEALTH_BIND_HOST").ok();
+    // An unusable value falls back to loopback, which is the safe direction but
+    // must not be silent: an operator who sets a hostname expects it to take
+    // effect and would otherwise get a loopback listener with no diagnostic.
+    if let Some(value) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if value.parse::<std::net::IpAddr>().is_err() {
+            eprintln!("[health] ignoring unusable HEALTH_BIND_HOST={value:?}; binding loopback");
+        }
+    }
+    let addr = bind_addr_for(raw.as_deref(), health_port);
+    if !addr.ip().is_loopback() {
+        eprintln!("[health] HEALTH_BIND_HOST publishes the unauthenticated listener on {addr}");
+    }
+    addr
+}
+
+fn bind_addr_for(host: Option<&str>, health_port: u16) -> SocketAddr {
+    let ip = host
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<std::net::IpAddr>().ok())
+        .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
+    SocketAddr::new(ip, health_port)
+}
+
 pub async fn serve(
     addr: SocketAddr,
     state: Arc<WorkerState>,
@@ -179,6 +215,30 @@ fn json_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_bind_defaults_to_loopback() {
+        // WI#1131: the unauthenticated listener must not reach the tenant's
+        // worker egress network unless an operator opts in.
+        let addr = bind_addr_for(None, 8443);
+        assert!(addr.ip().is_loopback(), "{addr}");
+        assert_eq!(addr.port(), 8443);
+    }
+
+    #[test]
+    fn health_bind_honours_an_explicit_loopback_host() {
+        let addr = bind_addr_for(Some("127.0.0.2"), 9443);
+        assert!(addr.ip().is_loopback(), "{addr}");
+        assert_eq!(addr.port(), 9443);
+    }
+
+    #[test]
+    fn health_bind_falls_back_to_loopback_on_an_unusable_host() {
+        for host in ["", "   ", "not-an-ip", "0.0.0.0.example"] {
+            let addr = bind_addr_for(Some(host), 8443);
+            assert!(addr.ip().is_loopback(), "{host}: {addr}");
+        }
+    }
 
     #[tokio::test]
     async fn http_health_refuses_a_missing_runner_heartbeat() {

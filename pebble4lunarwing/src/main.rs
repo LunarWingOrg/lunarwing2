@@ -7,7 +7,6 @@ mod task_runner;
 mod tool_proxy;
 mod workspace_path;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[tokio::main]
@@ -87,7 +86,7 @@ async fn main() {
 
     let state = Arc::new(health::WorkerState::new(&config.worker_id));
 
-    let health_addr: SocketAddr = ([0, 0, 0, 0], config.health_port).into();
+    let health_addr = health::bind_addr(config.health_port);
     let health_state = Arc::clone(&state);
     tokio::spawn(async move {
         if let Err(e) = health::serve(health_addr, health_state).await {
