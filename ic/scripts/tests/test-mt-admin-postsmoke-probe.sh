@@ -267,5 +267,20 @@ else
   fail "gate returns 1 when a worker lane alone degrades after the smokes (rc=$rc, out: $out)"
 fi
 
+# ── 10. An inconclusive probe is exit 2, never a clean pass and never a
+#        regression: the harness must be able to tell "could not run" apart
+#        from "degraded under smoke traffic".
+reset_fixtures
+GATEWAY_MODE=healthy
+tenant_exists_in_registry() { return 1; }
+rc=0
+out="$(postsmoke_probe acorn 2>&1)" || rc=$?
+if ((rc == 2)) && [[ "$out" == *"could not run"* ]]; then
+  pass "an unknown tenant returns exit 2 (inconclusive), not 0 or 1"
+else
+  fail "an unknown tenant returns exit 2 (inconclusive), not 0 or 1 (rc=$rc, out: $out)"
+fi
+tenant_exists_in_registry() { return 0; }
+
 (( failures == 0 )) || exit 1
 printf 'ALL TESTS PASSED\n'

@@ -155,12 +155,26 @@ postsmoke_probe_workers() {  # <tenant>
 }
 
 # `postsmoke-probe <name>` — the harness-facing post-smoke gate.
+#
+# Setup failures (unknown tenant, no container runtime, no jq) return 2, the
+# documented "probe could not run" code, so a harness can tell an inconclusive
+# run from a real post-smoke regression. `die` is deliberately NOT used here:
+# it exits 1, which would read as a regression.
 postsmoke_probe() {  # <tenant>
   local name="$1" gateway_port verdict failures=0
   name="$(sanitize_name "$name")"
-  tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
-  ensure_container_runtime
-  require_cmd jq
+  if ! tenant_exists_in_registry "$name"; then
+    say "post-smoke probe could not run: tenant '$name' not found in registry" >&2
+    return 2
+  fi
+  if ! ensure_container_runtime; then
+    say "post-smoke probe could not run: no container runtime available" >&2
+    return 2
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    say "post-smoke probe could not run: jq is unavailable" >&2
+    return 2
+  fi
 
   gateway_port="$(ports_get "$name" gateway 2>/dev/null || true)"
   say "post-smoke health probe for tenant $name"
