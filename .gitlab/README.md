@@ -1023,6 +1023,19 @@ consumes), resolves the image's own `PATH` from its published config, and
 requires an executable `ssh` to be reachable through it. A client installed in
 a discarded stage is absent from the export, which is exactly the hole.
 
+Presence is not usability, though, and WI#1097 acceptance item 1 asks for a
+**usable** client. A binary that is present, mode-0755 and on `PATH` still
+fails at fork when its ELF interpreter or any `DT_NEEDED` shared library is
+missing from the runtime export — and the kernel names the *binary* in that
+error, so the operator reads `cannot run ssh: No such file or directory`, the
+#1089 symptom, on a lane every presence gate passed. The probe therefore also
+parses the client's ELF headers and resolves its interpreter and every needed
+library through the same exported filesystem, following symlinks and hard links
+the way the loader does. The search path is read from the image's own
+`/etc/ld.so.conf.d` rather than assumed: the socket lanes are Debian bookworm,
+whose multiarch directories glibc's compiled-in defaults do not name, so a
+fixed list would refuse every real lane.
+
 The lane set is **not** hardcoded: `.gitlab/scripts/verify-worker-ssh-client.py`
 shells out to `worker_ssh_agent_lanes` in
 `ic/scripts/mt-admin-lib/05-tenant-build.sh` — the same helper the socket

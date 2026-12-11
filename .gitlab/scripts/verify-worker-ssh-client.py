@@ -16,6 +16,15 @@ PATH from its published config, and requires an executable `ssh` to be
 reachable through that PATH. A client installed in a discarded stage is simply
 absent from the exported filesystem, which is exactly the hole being closed.
 
+WI#1097: presence is not usability. Acceptance item 1 asks for a *usable* ssh
+client, and a binary that is present, mode-0755 and on PATH still fails at fork
+when its ELF interpreter or any DT_NEEDED shared library is missing from the
+runtime export — and the kernel names the *binary* in that error, so the
+operator sees `cannot run ssh: No such file or directory`, the #1089 symptom,
+on a lane every presence gate passed. The probe therefore also resolves the
+client's interpreter and every needed library through the same exported
+filesystem, and refuses a client that could not be started.
+
 The lane set is NOT hardcoded: the lane under test is checked against
 worker_ssh_agent_lanes in ic/scripts/mt-admin-lib/05-tenant-build.sh, the same
 helper the socket mount site and the tenant-build smoke gate call. A lane that
@@ -28,6 +37,7 @@ import argparse
 import os
 import pathlib
 import posixpath
+import struct
 import subprocess
 import sys
 import tarfile
@@ -40,6 +50,31 @@ PROBE = "ssh"
 # `--path` in tests, never a silent substitute for a failed config fetch.
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 MAX_SYMLINK_HOPS = 40
+# Where the dynamic loader searches for the shared libraries an executable
+# names as DT_NEEDED, beyond the directories baked into its DT_RUNPATH. These
+# are glibc's compiled-in trusted directories; the per-image configuration in
+# /etc/ld.so.conf.d (Debian multiarch) is added on top of them below.
+LOADER_SEARCH_PATH = ("/lib", "/usr/lib", "/lib64", "/usr/lib64",
+                      "/usr/local/lib", "/usr/local/lib64")
+LD_SO_CONF = "etc/ld.so.conf"
+LD_SO_CONF_DIR = "etc/ld.so.conf.d"
+# glibc's default configuration always ships; a multiarch image adds its
+# triplet directories through /etc/ld.so.conf.d/*.conf. Anything else is an
+# image-specific directory the loader would consult, so the probe reads it
+# rather than assuming a layout.
+MAX_LD_SO_CONF_BYTES = 64 * 1024
+ELF_MAGIC = b"\x7fELF"
+PT_INTERP = 3
+PT_DYNAMIC = 2
+DT_NEEDED = 1
+DT_RUNPATH = 29
+DT_RPATH = 15
+SHT_DYNAMIC = 6
+SHT_STRTAB = 3
+# A client whose export is not an ELF executable at all (a wrapper script, or a
+# stub the image drops in) is outside what this probe can judge by parsing; the
+# images this gate covers ship the distro's dynamically linked openssh-client.
+MAX_ELF_HEADER = 64
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(REPO_ROOT / ".gitlab/scripts"))
@@ -129,6 +164,202 @@ def is_executable(member: tarfile.TarInfo | None) -> bool:
     return member.isreg() or member.islnk()
 
 
+def read_member_bytes(members: dict[str, tarfile.TarInfo], archive: pathlib.Path, name: str) -> bytes:
+    """The raw bytes of one exported file, or empty when it cannot be read.
+
+    A hard link carries no data of its own in the tar; the linked-to entry is
+    what the image actually executes, so follow the link to its target and read
+    that. Symlinks were already resolved by resolve_path, so only LNKTYPE
+    entries need following here.
+    """
+    member = members.get(name)
+    hops = 0
+    while member is not None and member.islnk() and hops < MAX_SYMLINK_HOPS:
+        member = members.get(normalize(member.linkname))
+        hops += 1
+    if member is None or not member.isreg():
+        return b""
+    try:
+        with tarfile.open(archive, "r:*") as tar:
+            extracted = tar.extractfile(member)
+            return extracted.read() if extracted is not None else b""
+    except (tarfile.TarError, OSError, KeyError):
+        return b""
+
+
+def parse_elf(data: bytes) -> dict | None:
+    """The load-time facts this probe needs, or None when data is not ELF.
+
+    Reads only what decides whether the kernel and loader can start the
+    program: the PT_INTERP interpreter path, the DT_NEEDED library names, and
+    the DT_RPATH/DT_RUNPATH search directories. Anything unparseable returns
+    None and is treated by the caller as "not a dynamically linked client this
+    probe can vouch for" rather than as a pass.
+    """
+    if len(data) < MAX_ELF_HEADER or data[:4] != ELF_MAGIC:
+        return None
+    try:
+        is_64 = data[4] == 2
+        little = data[5] == 1
+        order = "<" if little else ">"
+        if is_64:
+            e_phoff, = struct.unpack_from(order + "Q", data, 0x20)
+            e_phentsize, e_phnum = struct.unpack_from(order + "HH", data, 0x36)
+            e_shoff, = struct.unpack_from(order + "Q", data, 0x28)
+            e_shentsize, e_shnum = struct.unpack_from(order + "HH", data, 0x3A)
+        else:
+            e_phoff, = struct.unpack_from(order + "I", data, 0x1C)
+            e_phentsize, e_phnum = struct.unpack_from(order + "HH", data, 0x2A)
+            e_shoff, = struct.unpack_from(order + "I", data, 0x20)
+            e_shentsize, e_shnum = struct.unpack_from(order + "HH", data, 0x2E)
+    except struct.error:
+        return None
+
+    interp = ""
+    dynamic = b""
+    for index in range(e_phnum):
+        base = e_phoff + index * e_phentsize
+        try:
+            p_type, = struct.unpack_from(order + "I", data, base)
+            if is_64:
+                p_offset, p_filesz = struct.unpack_from(order + "QQ", data, base + 0x08)
+            else:
+                p_offset, p_filesz = struct.unpack_from(order + "II", data, base + 0x04)
+        except struct.error:
+            return None
+        if p_type == PT_INTERP:
+            raw = data[p_offset:p_offset + p_filesz]
+            interp = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+        elif p_type == PT_DYNAMIC:
+            dynamic = data[p_offset:p_offset + p_filesz]
+
+    strings = _elf_string_table(data, order, is_64, e_shoff, e_shentsize, e_shnum)
+    needed: list[str] = []
+    runpaths: list[str] = []
+    entry_size = 16 if is_64 else 8
+    for offset in range(0, len(dynamic) - entry_size + 1, entry_size):
+        try:
+            tag, value = struct.unpack_from(order + ("QQ" if is_64 else "II"), dynamic, offset)
+        except struct.error:
+            return None
+        if tag == 0:
+            break
+        if tag == DT_NEEDED:
+            needed.append(_elf_string(strings, value))
+        elif tag in (DT_RPATH, DT_RUNPATH):
+            runpaths.extend(part for part in _elf_string(strings, value).split(":") if part)
+    return {"interp": interp, "needed": needed, "runpaths": runpaths}
+
+
+def _elf_string(table: bytes, offset: int) -> str:
+    if offset < 0 or offset >= len(table):
+        return ""
+    return table[offset:].split(b"\x00", 1)[0].decode("utf-8", "replace")
+
+
+def _elf_string_table(data: bytes, order: str, is_64: bool,
+                      e_shoff: int, e_shentsize: int, e_shnum: int) -> bytes:
+    """The .dynstr contents, located through the section headers.
+
+    DT_NEEDED and DT_RUNPATH hold offsets into .dynstr, so the probe needs the
+    section table to turn those offsets back into names. A stripped export that
+    carries no section headers yields an empty table, which makes every lookup
+    empty — the caller then has no library names to satisfy and refuses.
+    """
+    if e_shoff == 0 or e_shnum == 0:
+        return b""
+    dynamic_index = -1
+    for index in range(e_shnum):
+        base = e_shoff + index * e_shentsize
+        try:
+            sh_type, = struct.unpack_from(order + "I", data, base + 0x04)
+        except struct.error:
+            return b""
+        if sh_type == SHT_DYNAMIC:
+            dynamic_index = index
+    if dynamic_index < 0:
+        return b""
+    base = e_shoff + dynamic_index * e_shentsize
+    try:
+        link, = struct.unpack_from(order + "I", data, base + 0x28 if is_64 else base + 0x18)
+        str_base = e_shoff + link * e_shentsize
+        offset, size = struct.unpack_from(order + ("QQ" if is_64 else "II"),
+                                          data, str_base + (0x18 if is_64 else 0x10))
+    except struct.error:
+        return b""
+    if link >= e_shnum or size == 0:
+        return b""
+    return data[offset:offset + size]
+
+
+def loader_config_dirs(members: dict[str, tarfile.TarInfo], archive: pathlib.Path) -> tuple[str, ...]:
+    """Directories the image's own loader configuration adds to the search path.
+
+    Debian and its derivatives place shared libraries in multiarch directories
+    (`/usr/lib/x86_64-linux-gnu`) that glibc's compiled-in defaults do not
+    name; the image declares them in /etc/ld.so.conf.d/*.conf. Assuming a
+    fixed layout would refuse every real worker image, so the probe reads the
+    export's own configuration instead of guessing.
+    """
+    directories: list[str] = []
+    for name in _ld_so_conf_members(members):
+        for line in _read_export_text(members, archive, name).splitlines():
+            entry = line.split("#", 1)[0].strip()
+            if not entry or not entry.startswith("/"):
+                continue
+            if entry not in directories:
+                directories.append(entry)
+    return tuple(directories)
+
+
+def _ld_so_conf_members(members: dict[str, tarfile.TarInfo]) -> list[str]:
+    names = [LD_SO_CONF] if LD_SO_CONF in members else []
+    prefix = f"{LD_SO_CONF_DIR}/"
+    names.extend(sorted(name for name in members if name.startswith(prefix) and name.endswith(".conf")))
+    return names
+
+
+def _read_export_text(members: dict[str, tarfile.TarInfo], archive: pathlib.Path, name: str) -> str:
+    data = read_member_bytes(members, archive, name)[:MAX_LD_SO_CONF_BYTES]
+    return data.decode("utf-8", "replace")
+
+
+def library_search_dirs(runpaths: list[str], configured: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Directories the loader will search, in the order it consults them."""
+    return tuple(runpaths) + tuple(configured) + LOADER_SEARCH_PATH
+
+
+def missing_load_dependencies(elf: dict, members: dict[str, tarfile.TarInfo],
+                              archive: pathlib.Path | None = None) -> list[str]:
+    """Names of the interpreter and shared libraries the export cannot satisfy.
+
+    An executable that is present, mode-0755 and on PATH still fails at fork
+    with `No such file or directory` when its ELF interpreter is absent or any
+    DT_NEEDED library cannot be found — the kernel reports the *binary's* path
+    in that error, so the operator sees a missing ssh rather than a missing
+    library. That is the usability half of the #1097 acceptance wording, and it
+    is invisible to a presence check.
+    """
+    missing: list[str] = []
+    interp = elf.get("interp") or ""
+    if interp and not _resolves_in_export(interp, members):
+        missing.append(f"ELF interpreter {interp}")
+    configured = loader_config_dirs(members, archive) if archive is not None else ()
+    directories = library_search_dirs(elf.get("runpaths") or [], configured)
+    for library in elf.get("needed") or []:
+        if not library:
+            continue
+        if not any(_resolves_in_export(f"{directory.rstrip('/')}/{library}", members)
+                   for directory in directories):
+            missing.append(f"shared library {library}")
+    return missing
+
+
+def _resolves_in_export(path: str, members: dict[str, tarfile.TarInfo]) -> bool:
+    resolved = resolve_path(path, members)
+    return resolved is not None and members.get(resolved) is not None
+
+
 def find_probe(members: dict[str, tarfile.TarInfo], path_value: str) -> str | None:
     """The `command -v ssh` decision, taken against the exported filesystem."""
     if not path_value:
@@ -160,7 +391,39 @@ def check_archive(archive: pathlib.Path, path_value: str) -> str:
             f"({path_value}); this lane receives SSH_AUTH_SOCK, so its image "
             "must ship an ssh client (WI#1128)"
         )
+    require_runnable_client(archive, members, found)
     return found
+
+
+def require_runnable_client(archive: pathlib.Path,
+                            members: dict[str, tarfile.TarInfo], found: str) -> None:
+    """Refuse a client that is present and on PATH but cannot be started.
+
+    #1097 acceptance item 1 asks for a *usable* ssh client, and the presence
+    check above proves only that the path resolves to an executable file. A
+    binary whose ELF interpreter or DT_NEEDED libraries are absent from the
+    runtime export fails at fork exactly as a missing binary does, and the
+    kernel names the binary in that error — so the operator sees `cannot run
+    ssh: No such file or directory`, the #1089 symptom, on a lane every
+    presence gate passed.
+    """
+    data = read_member_bytes(members, archive, found.lstrip("/"))
+    elf = parse_elf(data)
+    if elf is None:
+        die(
+            f"built image {archive} ships {found} on PATH, but it is not a "
+            f"dynamically linked ELF executable this probe can vouch for; a "
+            "lane receiving SSH_AUTH_SOCK must ship a runnable ssh client "
+            "(WI#1097)"
+        )
+    missing = missing_load_dependencies(elf, members, archive)
+    if missing:
+        die(
+            f"built image {archive} ships {found} on PATH, but it cannot run: "
+            f"{', '.join(missing)} absent from the runtime export; this lane "
+            "receives SSH_AUTH_SOCK, so its ssh client must be usable, not "
+            "merely present (WI#1097)"
+        )
 
 
 def _argument_parser() -> argparse.ArgumentParser:
