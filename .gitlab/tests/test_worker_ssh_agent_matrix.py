@@ -19,6 +19,14 @@ Dockerfile and provide the SSH capability proofs. No container runtime is requir
 capability resolution is proven by executing the exact `command -v ssh` probe
 against a PATH shim, which is the same decision the in-image probe makes.
 
+WI#1128: that shim test stays as the cheap early gate it is, but it no longer
+stands in for the built image. The shipped-image probe lives in
+.gitlab/scripts/verify-worker-ssh-client.py, which resolves `ssh` through the
+image's own PATH inside the candidate's exported rootfs, so a client installed
+in a stage the runtime image never copies no longer satisfies the assertion.
+The wiring tests below only pin that the probe is in the pipeline and that its
+lane set follows the helper; the probe's own discrimination is tested there.
+
 The mount site is additionally pinned by COUNT, not by a symbol grep: the
 socket env var may appear exactly once across the whole mt-admin library, and
 that one site must be guarded by worker_receives_ssh_agent. A symbol grep
@@ -246,7 +254,11 @@ class SshAgentMatrixTests(unittest.TestCase):
 class SshProbeCapabilityShimTests(unittest.TestCase):
     """Run the EXACT probe used by the in-image gate (`command -v ssh`) against
     a controlled PATH shim, proving the assertion is a real capability check
-    that responds to presence/absence of the binary — not a string match."""
+    that responds to presence/absence of the binary — not a string match.
+
+    Cheap early gate only: it proves the decision, not the image. WI#1128 moved
+    the image assertion into the candidate pipeline (BuiltImageProbeWiringTests).
+    """
 
     def test_probe_fails_without_ssh_and_passes_with_it(self):
         # The probe is the exact `command -v ssh` used by the in-image gate. Use
@@ -274,6 +286,56 @@ class SshProbeCapabilityShimTests(unittest.TestCase):
             )
             self.assertEqual(positive.returncode, 0, positive.stderr)
             self.assertEqual(positive.stdout.strip(), str(ssh))
+
+
+class BuiltImageProbeWiringTests(unittest.TestCase):
+    """WI#1128: the PATH shim above proves the decision, not the image. These
+    pin that the built-image probe is actually in the protected pipeline and
+    that its lane set follows the production allowlist rather than a list
+    somebody has to remember to extend."""
+
+    CONTAINERS = (ROOT / ".gitlab/ci/containers.yml").read_text(encoding="utf-8")
+    BUILD_SCRIPT = (ROOT / ".gitlab/scripts/build-worker-image.sh").read_text(encoding="utf-8")
+    PROBE = ROOT / ".gitlab/scripts/verify-worker-ssh-client.py"
+
+    def test_probe_runs_in_the_candidate_pipeline_for_every_enabled_lane(self):
+        # Every lane the helper enables must have a probe job; the probe script
+        # itself decides whether the lane needs a client, so a lane that does
+        # not receive the socket still gets a job and simply passes.
+        for lane in socket_lanes():
+            with self.subTest(lane=lane):
+                self.assertIn(f"worker-{lane}-ssh-probe:", self.CONTAINERS)
+                self.assertIn(
+                    f"    - job: worker-{lane}-ssh-probe\n      artifacts: false\n",
+                    self.CONTAINERS,
+                )
+
+    def test_probe_is_not_optional(self):
+        # An optional probe is not a gate. Both protected rules must run it
+        # automatically and refuse failure.
+        self.assertIn(".worker-ssh-probe:", self.CONTAINERS)
+        self.assertIn("      allow_failure: false\n", self.CONTAINERS)
+
+    def test_probe_inspects_the_built_image_export(self):
+        # The probe must read the candidate's exported filesystem: the
+        # candidate jobs have BuildKit only, so there is no image to run.
+        self.assertIn("verify-worker-ssh-client.py", self.CONTAINERS)
+        self.assertIn("--archive", self.CONTAINERS)
+        self.assertIn('export_file="$CI_PROJECT_DIR/$1-rootfs.tar"', self.BUILD_SCRIPT)
+
+    def test_probe_derives_its_lane_set_from_the_helper(self):
+        # Acceptance item 2: the lane set comes from the production helper. The
+        # script must shell out to worker_ssh_agent_lanes, never carry a list.
+        source = self.PROBE.read_text(encoding="utf-8")
+        self.assertIn("worker_ssh_agent_lanes", source)
+        self.assertIn("BUILD_LIB", source)
+        for lane in ("opencode", "opencode2", "pebble", "kimi", "lunardepth"):
+            with self.subTest(lane=lane):
+                self.assertNotIn(f'"{lane}"', source.replace("opencode2-rootfs", ""))
+
+    def test_probe_script_exists_and_refuses_a_missing_export(self):
+        self.assertTrue(self.PROBE.is_file())
+        self.assertIn('die(f"rootfs export {archive} is missing or empty")', self.PROBE.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

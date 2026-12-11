@@ -25,6 +25,7 @@ WORKSPACE_MANIFEST = ROOT / "ic" / "Cargo.toml"
 CARGO_CONFIG = ROOT / ".cargo" / "config.toml"
 DEFAULTS = ROOT / ".gitlab" / "ci" / "defaults.yml"
 MT_ADMIN_WORKER_CONFIG = ROOT / "ic" / "scripts" / "mt-admin-lib" / "09-worker-config.sh"
+MT_ADMIN_TENANT_BUILD = ROOT / "ic" / "scripts" / "mt-admin-lib" / "05-tenant-build.sh"
 MT_ADMIN_SCRIPT = ROOT / "ic" / "scripts" / "lunarwing-mt-admin.sh"
 REVIEWED_PG_IMAGE = (
     "docker.io/pgvector/pgvector:pg16@sha256:"
@@ -618,6 +619,171 @@ def validate_lunardepth_exposure_verify(merged: dict, errors: list[str]) -> None
         errors.append("worker-lunardepth-promote must hard-need the non-optional verify job")
 
 
+WORKER_SSH_PROBE_EFFECTIVE_KEYS = frozenset({
+    "image", "interruptible", "needs", "retry", "rules", "script", "stage",
+    "tags", "timeout", "variables",
+})
+WORKER_SSH_PROBE_JOB_KEYS = frozenset({"extends", "needs", "variables"})
+WORKER_SSH_PROBE_RUNNER = "container-build"
+WORKER_SSH_PROBE_STAGE = "containers"
+WORKER_SSH_PROBE_PATH_TOKEN = "${WORKER_LANE}-rootfs.tar"
+# YAML block scalars strip their common indentation, so the guard is pinned by
+# containment the way validate_lunardepth_exposure_verify pins its first step;
+# the two commands after it are pinned exactly.
+WORKER_SSH_PROBE_SCRIPT_TAIL = [
+    "set -a; . ./worker-image.env; set +a",
+    'python3 .gitlab/scripts/verify-worker-ssh-client.py --lane "${WORKER_LANE}" '
+    '--archive "./${WORKER_LANE}-rootfs.tar"',
+]
+WORKER_SSH_PROBE_GUARD_TOKENS = (
+    "./worker-image.env",
+    WORKER_SSH_PROBE_PATH_TOKEN,
+    "exit 1",
+)
+
+
+def worker_ssh_probe_script_errors(label: str, script: object) -> list[str]:
+    """The probe's script must refuse a missing export and run the verifier."""
+    if (
+        not isinstance(script, list)
+        or len(script) != 3
+        or not isinstance(script[0], str)
+        or any(token not in script[0] for token in WORKER_SSH_PROBE_GUARD_TOKENS)
+        or script[1:] != WORKER_SSH_PROBE_SCRIPT_TAIL
+    ):
+        return [f"{label} script drifted from its pinned checks"]
+    return []
+
+
+def candidate_uploads_lane_tar(merged: dict, worker: str) -> bool:
+    """True when the lane's candidate publishes the tar the probe reads.
+
+    Candidates either name their tar literally (opencode2, lunardepth) or
+    declare the shared glob; both must resolve to this lane's archive or the
+    probe would find nothing and fail for the wrong reason.
+    """
+    candidate = resolve_extends(merged.get(f"worker-{worker}-candidate"), merged)
+    paths = candidate.get("artifacts", {}).get("paths", [])
+    if not isinstance(paths, list):
+        return False
+    return any(fnmatch.fnmatch(f"{worker}-rootfs.tar", str(path)) for path in paths)
+
+
+def worker_ssh_agent_lanes() -> list[str]:
+    """Lanes the production allowlist hands SSH_AUTH_SOCK to (WI#1128).
+
+    Read from the mt-admin helper itself rather than restated here: a lane
+    list copied into the validator is the drift this gate exists to catch.
+    Fails closed to an empty list, which makes every lane look excluded and
+    then trips the `enabled` guard in validate_worker_ssh_probe.
+    """
+    try:
+        result = subprocess.run(
+            ["bash", "-ec", '. "$1"; worker_ssh_agent_lanes', "bash", str(MT_ADMIN_TENANT_BUILD)],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    return [lane for lane in result.stdout.splitlines() if lane.strip()]
+
+
+def validate_worker_ssh_probe(merged: dict, errors: list[str]) -> None:
+    """WI#1128: pin the built-image ssh probe the way the other gates are pinned.
+
+    The gate exists because every earlier ssh assertion proved capability
+    against a PATH shim or Dockerfile text, so a lane installing
+    openssh-client in a discarded stage shipped no client. What makes it a gate
+    is that the lane set follows the production allowlist: a hardcoded list
+    would go green the moment the helper gained a lane.
+    """
+    template = merged.get(".worker-ssh-probe")
+    if not isinstance(template, dict):
+        errors.append(".worker-ssh-probe template missing")
+        return
+    if extends_template(merged.get(".worker-promotion"), ".worker-candidate"):
+        errors.append(".worker-ssh-probe template must not reuse the candidate template")
+    expected_image = image_name(merged.get(".worker-promotion", {}).get("image"))
+    if not expected_image or image_name(template.get("image")) != expected_image:
+        errors.append(".worker-ssh-probe must use the promotion's pinned image")
+    if template.get("tags") != [WORKER_SSH_PROBE_RUNNER]:
+        errors.append(".worker-ssh-probe must use the container-build runner")
+    if template.get("stage") != WORKER_SSH_PROBE_STAGE:
+        errors.append(".worker-ssh-probe must run in the containers stage")
+    if template.get("interruptible") is not False or template.get("retry") != 0:
+        errors.append(".worker-ssh-probe must be non-interruptible with retry: 0")
+    if "allow_failure" in template and template["allow_failure"] is not False:
+        errors.append(".worker-ssh-probe must never be optional")
+    errors.extend(worker_ssh_probe_script_errors(".worker-ssh-probe", template.get("script")))
+    own = sorted(set(template) - WORKER_SSH_PROBE_EFFECTIVE_KEYS)
+    if own:
+        errors.append(f".worker-ssh-probe must not set {own}")
+    rules = template.get("rules")
+    if not isinstance(rules, list) or len(rules) != 3 or rules[-1] != {"when": "never"}:
+        errors.append(".worker-ssh-probe needs two protected rules and a final never")
+    else:
+        for rule, marker in zip(rules[:2], ("CI_COMMIT_TAG", "CI_COMMIT_BRANCH"), strict=True):
+            condition = str(rule.get("if", ""))
+            if (
+                rule.get("when") != "on_success"
+                or rule.get("allow_failure") is not False
+                or marker not in condition
+                or 'CI_COMMIT_REF_PROTECTED == "true"' not in condition
+                or 'CI_PIPELINE_SOURCE == "push"' not in condition
+            ):
+                errors.append(f".worker-ssh-probe has an unsafe {marker} rule")
+
+    enabled = worker_ssh_agent_lanes()
+    if not enabled:
+        errors.append(
+            "worker_ssh_agent_lanes could not be read from "
+            f"{MT_ADMIN_TENANT_BUILD.relative_to(ROOT)}; the ssh probe lane set is unverifiable"
+        )
+    # The helper names lanes, not candidate jobs: a lane the allowlist enables
+    # must resolve to a probe job, or the requirement silently disappears.
+    probed = {
+        name[len("worker-"):-len("-ssh-probe")]
+        for name, job in merged.items()
+        if isinstance(job, dict)
+        and extends_template(job, ".worker-ssh-probe")
+        and name.startswith("worker-")
+        and name.endswith("-ssh-probe")
+    }
+    for lane in enabled:
+        if lane not in probed:
+            errors.append(
+                f"lane {lane} receives SSH_AUTH_SOCK but has no worker-{lane}-ssh-probe job"
+            )
+    for worker in WORKER_NAMES:
+        name = f"worker-{worker}-ssh-probe"
+        job = merged.get(name)
+        if not isinstance(job, dict):
+            errors.append(f"{name} is missing")
+            continue
+        own = sorted(set(job) - WORKER_SSH_PROBE_JOB_KEYS)
+        if own:
+            errors.append(
+                f"{name} must not set job keys {own}; only extends, needs and "
+                "variables may differ from .worker-ssh-probe"
+            )
+        if job.get("extends") not in (".worker-ssh-probe", [".worker-ssh-probe"]):
+            errors.append(f"{name} must extend exactly .worker-ssh-probe and nothing else")
+        if job.get("variables") != {"WORKER_LANE": worker}:
+            errors.append(f"{name} must set exactly WORKER_LANE={worker}")
+        if job.get("needs") != [{"job": f"worker-{worker}-candidate", "artifacts": True}]:
+            errors.append(f"{name} must download its exact candidate artifacts")
+        promotion_needs = merged.get(f"worker-{worker}-promote", {}).get("needs", [])
+        if {"job": name, "artifacts": False} not in promotion_needs:
+            errors.append(f"worker-{worker}-promote must hard-need the non-optional {name}")
+        errors.extend(worker_ssh_probe_script_errors(name, resolve_extends(job, merged).get("script")))
+        if not candidate_uploads_lane_tar(merged, worker):
+            errors.append(
+                f"worker-{worker}-candidate must publish {worker}-rootfs.tar; "
+                f"{name} has nothing to probe"
+            )
+
+
 def validate_worker_publication(merged: dict, errors: list[str]) -> None:
     candidate = merged.get(".worker-candidate", {})
     promotion = merged.get(".worker-promotion", {})
@@ -703,7 +869,11 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
         needed_jobs = {need.get("job") for need in needs if isinstance(need, dict)}
         # WI#425: the opencode2 promotion additionally requires the durable
         # out-of-band exposure-policy verification job.
-        expected_needs = {candidate_name, scan_name}
+        # WI#1128: every promotion additionally hard-needs its lane's
+        # built-image ssh probe, so no lane can be published without the
+        # capability check having run against the image that ships.
+        probe_name = f"worker-{worker}-ssh-probe"
+        expected_needs = {candidate_name, scan_name, probe_name}
         if worker == "opencode2":
             expected_needs.add("worker-opencode2-exposure-verify")
             expected_needs.add("worker-buildkit-parser-policy-guard")
@@ -718,6 +888,8 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
             for required in ("worker-exposure-policy-guard", "worker-buildkit-parser-policy-guard"):
                 if {"job": required, "artifacts": False} not in needs:
                     errors.append(f"worker-lunardepth-promote must hard-need {required}")
+        if {"job": probe_name, "artifacts": False} not in needs:
+            errors.append(f"{promotion_name} must hard-need the non-optional {probe_name}")
         if needed_jobs != expected_needs:
             errors.append(f"{promotion_name} must need its exact candidate and scan")
         if not extends_template(merged.get(candidate_name), ".worker-candidate"):
@@ -730,6 +902,7 @@ def validate_worker_publication(merged: dict, errors: list[str]) -> None:
             errors.append(f"{scan_name} must download artifacts from its exact candidate")
     validate_opencode2_exposure_verify(merged, errors)
     validate_lunardepth_exposure_verify(merged, errors)
+    validate_worker_ssh_probe(merged, errors)
 
 
 def validate_buildkit_parser_go_version(job: dict, errors: list[str]) -> None:
@@ -2635,7 +2808,7 @@ def validate_lunardepth_versions(errors: list[str]) -> None:
         relative = path.relative_to(ROOT).as_posix()
         if relative not in listed:
             errors.append(f"LunarDepth TypeScript input {relative} is not in the build inventory")
-    if "lunardepth-rootfs.tar" not in build_script:
+    if "export_file=" not in build_script:
         errors.append("LunarDepth candidate must export its rootfs")
 
 
