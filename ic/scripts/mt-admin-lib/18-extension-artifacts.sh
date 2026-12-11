@@ -527,7 +527,7 @@ extension_artifact_entry() {  # <measure-json> <registry_name> <registry_kind> <
 # other tenant's build on a blocking open.
 extension_artifact_prior_entry() {  # <state_dir> <key>
   extension_artifact_record_query "$1" \
-    '(.artifacts // {})[$key] // empty' --arg key "$2" 2>/dev/null \
+    '(.artifacts // {})[$key] // empty' -c --arg key "$2" 2>/dev/null \
     || true
 }
 
