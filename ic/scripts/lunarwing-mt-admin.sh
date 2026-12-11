@@ -302,6 +302,8 @@ source "$MT_ADMIN_LIB_DIR/17-lunardepth.sh"
 source "$MT_ADMIN_LIB_DIR/16-tui-access.sh"
 # shellcheck source=mt-admin-lib/18-extension-artifacts.sh
 source "$MT_ADMIN_LIB_DIR/18-extension-artifacts.sh"
+# shellcheck source=mt-admin-lib/19-postsmoke-probe.sh
+source "$MT_ADMIN_LIB_DIR/19-postsmoke-probe.sh"
 
 usage() {
   cat <<'EOF'
@@ -758,6 +760,14 @@ Commands:
                                    registry port missing from the published
                                    mappings, or on a selected lane with no
                                    running bridge to confirm its bind (WI#994)
+  postsmoke-probe <name>           WI#1134 post-smoke gate: re-probe the agent
+                                   gateway (/api/health, host side) and every
+                                   running worker lane's health endpoint FROM
+                                   INSIDE its container after the smokes, so a
+                                   tenant that passed readiness and degraded
+                                   under smoke traffic is not reported as a
+                                   clean pass. Read-only. Exit 0 healthy,
+                                   1 regression, 2 probe could not run
   worker-egress <name>             WI#424 control 1: report the worker egress
                                    allowlist read host-side (network, container
                                    attachment, live nftables chain); exit 1
@@ -1844,6 +1854,11 @@ main() {
       ensure_container_runtime
       ensure_init_system
       check_tenant_worker_readiness "$ready_name"
+      ;;
+
+    postsmoke-probe)
+      [[ -n "${1:-}" ]] || die "usage: postsmoke-probe <name>"
+      postsmoke_probe "$1"
       ;;
 
     worker-egress)
