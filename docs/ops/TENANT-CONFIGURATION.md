@@ -199,6 +199,51 @@ and init supervision, and reloads the daemon. Do not hand-edit only one of the
 environment files or the registry; use these commands so mode, credentials,
 health discovery, and units change transactionally.
 
+### Tenants with no LunarVision sidecar (WI#1136)
+
+`vision.mode` accepts a third value, `disabled`, for tenants that run **no**
+vision service at all. It is the explicit, registry-declared way to say "there
+is no sidecar here":
+
+- The health pipeline leaves such a tenant out of its target list entirely, so
+  it cannot produce a critical (and is not reported as a fake healthy instance).
+  `metrics.skipped_disabled` counts how many tenants were skipped.
+- No `VISION_SERVICE_URL` / `VISION_AUTH_TOKEN` keys are rendered into
+  `env/lunarwing.env`, no sidecar container is started, and no vision units or
+  boot entries are registered.
+- `configure-vision-local` and `configure-vision-external` remain the supported
+  way to bring a tenant back.
+
+This matters because `migrate-ports-v10` reserved `vision_service` and
+`vision_health` ports for **every** tenant, including tenants created before the
+sidecar became standard. Those ports are reservations only — nothing ever
+listens on them. Before `disabled` existed, such a tenant had no `vision` stanza
+at all, defaulted to `local`, and was probed forever against a port that would
+never answer, pinning the `lunarvision` health component critical on every
+15-minute sweep. Port presence has never implied service presence.
+
+An **absent** `vision` stanza still means `local`, deliberately: absence is
+never inferred from the filesystem, so a tenant whose sidecar genuinely died is
+still probed and still reports critical.
+
+The v19 registry migration records `vision.mode=disabled` for tenants that have
+no vision stanza and no trace of a sidecar (no OpenRC init script or supervisor,
+no systemd Quadlet or fallback unit, no container). It never rewrites an
+explicit `local` or `external` mode, moves no ports, and is safe to re-run:
+
+```bash
+sudo ic/scripts/migrate-ports-v19.sh
+```
+
+Detection fails conservative — an unreadable path, a missing tenant uid, or a
+container store that cannot be queried counts as "has a sidecar", so the
+migration can never silence a real service. To mark a tenant by hand:
+
+```bash
+sudo jq '.tenants["<tenant>"].vision = {"mode": "disabled"}' \
+  /etc/lunarwing/ports.json > /tmp/p.json && sudo mv /tmp/p.json /etc/lunarwing/ports.json
+```
+
 The external endpoint/token are deployment-specific and are deliberately not
 carried by `export-tenant.sh`. After importing a tenant on another host, run
 `configure-vision-external` again if that host should use the remote instance.
