@@ -30,7 +30,8 @@ def load_probe():
 
 
 def write_tar(path: pathlib.Path, entries: dict[str, tuple]) -> None:
-    """entries: name -> ("file", mode) | ("dir", mode) | ("link", target)."""
+    """entries: name -> ("file", mode) | ("dir", mode) | ("link", target)
+    | ("hardlink", target)."""
     with tarfile.open(path, "w") as tar:
         for name, (kind, value) in entries.items():
             member = tarfile.TarInfo(name)
@@ -44,6 +45,11 @@ def write_tar(path: pathlib.Path, entries: dict[str, tuple]) -> None:
                 member.mode = value
                 member.size = 4
                 tar.addfile(member, io.BytesIO(b"x" * 4))
+            elif kind == "hardlink":
+                member.type = tarfile.LNKTYPE
+                member.linkname = value
+                member.mode = 0o755
+                tar.addfile(member)
             else:
                 member.type = tarfile.SYMTYPE
                 member.linkname = value
@@ -131,6 +137,19 @@ class BuiltImageSshProbeTests(unittest.TestCase):
         }
         archive = self.archive(entries)
         self.assertEqual(self.module.check_archive(archive, "/usr/bin"), "/usr/lib/ssh")
+
+    def test_hardlinked_client_counts_as_a_client(self):
+        # A package that hardlinks its client into /usr/bin ships a usable
+        # binary; refusing it would fail a lane that is in fact fine.
+        entries = {
+            "usr": ("dir", 0o755),
+            "usr/bin": ("dir", 0o755),
+            "usr/lib": ("dir", 0o755),
+            "usr/lib/ssh": ("file", 0o755),
+            "usr/bin/ssh": ("hardlink", "usr/lib/ssh"),
+        }
+        archive = self.archive(entries)
+        self.assertEqual(self.module.check_archive(archive, "/usr/bin"), "/usr/bin/ssh")
 
     def test_first_path_directory_wins(self):
         entries = {

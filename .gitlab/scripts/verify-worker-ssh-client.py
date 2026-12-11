@@ -117,7 +117,16 @@ def resolve_path(path: str, members: dict[str, tarfile.TarInfo]) -> str | None:
 
 
 def is_executable(member: tarfile.TarInfo | None) -> bool:
-    return member is not None and member.isreg() and member.mode & 0o111 != 0
+    """`command -v ssh` resolves to a runnable file.
+
+    Hard links count: a package that hardlinks its client into /usr/bin ships a
+    perfectly usable binary, and BuildKit's tar exporter emits the later name
+    as a LNKTYPE entry with its own mode bits. Symlinks were already resolved
+    by resolve_path; only the final entry's kind and mode matter here.
+    """
+    if member is None or member.mode & 0o111 == 0:
+        return False
+    return member.isreg() or member.islnk()
 
 
 def find_probe(members: dict[str, tarfile.TarInfo], path_value: str) -> str | None:
