@@ -209,7 +209,12 @@ def expect_refusal(probe, archive: pathlib.Path, path_value: str, lane: str,
                 f"{reason.strip()!r}. A control that passes on the wrong refusal "
                 "proves nothing (WI#1097)"
             )
+        # Echo the probe's own words: a passing control must leave the refusal it
+        # observed in the job trace, so the evidence is readable without rerunning
+        # anything.
         print(f"negative control [{shape}] PASSED: the probe refused the derived export")
+        for line in reason.strip().splitlines():
+            print(f"  probe: {line}")
         return
     die(
         f"NEGATIVE CONTROL FAILED [{shape}]: the built-image ssh probe accepted "
