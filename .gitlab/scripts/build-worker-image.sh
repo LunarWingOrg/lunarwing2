@@ -178,6 +178,8 @@ kimicode4lunarwing/scripts/disable_kimi_feedback.ts
 kimicode4lunarwing/scripts/entrypoint_split_test.ts
 kimicode4lunarwing/scripts/entrypoint_config_test.ts
 kimicode4lunarwing/scripts/entrypoint_supervisor_test.ts
+kimicode4lunarwing/scripts/exposure_policy_assert.py
+kimicode4lunarwing/scripts/exposure_policy_assert_test.py
 kimicode4lunarwing/scripts/guard_config.ts
 kimicode4lunarwing/scripts/guard_config_test.ts
 kimicode4lunarwing/scripts/headless_command_guard_deletion_test.ts
