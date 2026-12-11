@@ -128,6 +128,16 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             self.root / "lunardepth4lunarwing",
             ignore=shutil.ignore_patterns("node_modules", "__pycache__", "*.pyc", "*.js"),
         )
+        # WI#1127: the guard now drives the kimi lane's own assert. The lane
+        # must travel with the fixture, or the guard runs against a root with
+        # no kimi lane and the nested-guard path turns one missing file into a
+        # red ci-config. kimi-cli/ is only a package.json and a lockfile, so it
+        # travels too.
+        shutil.copytree(
+            ROOT / "kimicode4lunarwing",
+            self.root / "kimicode4lunarwing",
+            ignore=shutil.ignore_patterns("node_modules", "__pycache__", "*.pyc"),
+        )
         (self.root / "opencode2.4lunarwing" / "Dockerfile").write_text(
             "".join(DOCKERFILE_LINES), encoding="utf-8"
         )
