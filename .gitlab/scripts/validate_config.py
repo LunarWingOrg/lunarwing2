@@ -4185,8 +4185,12 @@ DEV_PG_IMAGE_TOKEN_PATTERN = re.compile(r"(?i)pgvector(?:[/:@]|$)")
 # reverts this gate exists to catch, and both are token shapes: the tag never
 # carries a `$`, a quote or a space, and anything that does is prose.
 DEV_PG_BARE_TAG_PATTERN = re.compile(
-    r"(?i)(?<![\w./-])[\w.-]+(?:[.:][\w.-]+)*/pgvector/pgvector:pg16(?![\w.:@/-])"
+    r"(?i)(?<![\w./-])(?:[\w.-]+(?:[.:][\w.-]+)*/)?pgvector/pgvector:pg16(?![\w.:@/-])"
 )
+# A `$` immediately before the token is a `${VAR:-pgvector/pgvector:pg16}`
+# default expansion, which is a pinned-by-construction default rather than a
+# bare tag; the harness half already checks those through the assignment scan.
+DEV_PG_COMMENT_PATTERN = re.compile(r"(?m)(?:^|\s)#.*$")
 DEV_PG_VARIABLE_PATTERN = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
 DEV_PG_OVERRIDE_DEFAULT_PATTERN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-(?P<default>.*)\}$", re.S)
 DEV_PG_HARNESS_OVERRIDE = "LUNARWING_TEST_PG_IMAGE"
@@ -4247,8 +4251,8 @@ def dev_pg_harness_bare_tags(text: str) -> list[str]:
     """Floating pgvector tags used outside a `PG_IMAGE` assignment.
 
     Each `PG_IMAGE=` value is masked out of the code it is checked as, so the
-    pinned default is never scanned and a comment mentioning the tag is not
-    treated as code.
+    pinned default is never scanned, and comments are blanked so that prose
+    naming the tag does not fail CI.
     """
     spans = [match.span("value") for match in DEV_PG_ASSIGNMENT_PATTERN.finditer(text)]
     code = []
@@ -4257,7 +4261,10 @@ def dev_pg_harness_bare_tags(text: str) -> list[str]:
         code.append(text[position:start])
         position = end
     code.append(text[position:])
-    return sorted({match.group(0) for chunk in code for match in DEV_PG_BARE_TAG_PATTERN.finditer(chunk)})
+    scanned = DEV_PG_COMMENT_PATTERN.sub(
+        lambda match: " " * len(match.group(0)), "".join(code)
+    )
+    return sorted({match.group(0) for match in DEV_PG_BARE_TAG_PATTERN.finditer(scanned)})
 
 
 def check_dev_compose_pg_image(errors: list[str]) -> None:
@@ -4292,8 +4299,9 @@ def check_dev_compose_pg_image(errors: list[str]) -> None:
         if not is_postgres and not DEV_PG_IMAGE_TOKEN_PATTERN.search(default):
             continue
         if not dev_pg_image_uses_reviewed_digest(default):
+            subject = "postgres image" if is_postgres else f"service {name!r} image"
             errors.append(
-                f"ic/docker-compose.yml service {name!r} image {image!r} does not "
+                f"ic/docker-compose.yml {subject} {image!r} does not "
                 f"default to the reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
             )
         elif is_postgres and image != DEV_PG_IMAGE_DEFAULT:
