@@ -3,9 +3,20 @@
 
 import argparse
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
+
+# WI#1131: the health listener is unauthenticated and serves /health (mode,
+# version, worker_id, source_revision) plus /ready (per-component readiness).
+# Every peer on the tenant's worker egress network is L2-switched straight to
+# it — same-bridge traffic never enters the per-tenant forward chain — so the
+# bind must stay on container loopback.
+HEALTH_HOST_DEFAULT = re.compile(r'add_argument\(\s*["\']--host["\']\s*,\s*default=["\']([^"\']*)["\']')
+HEALTH_LAUNCH_FLAG = re.compile(r"--host[= ]+127\.0\.0\.1\b")
+HEALTH_LAUNCHER_GLOB = "entrypoint*.sh"
+NON_LAUNCH_PREFIXES = ("log ", "echo ", "printf ", "#")
 
 REQUIRED_FILES = {
     "AGENTS.md", "README.md", "Dockerfile", "docker-compose.yml", ".env.example", "agent_comm_protocol.json",
@@ -24,10 +35,77 @@ def require(text: str, needles: list[str], label: str) -> None:
             raise ValueError(f"{label}: missing {needle}")
 
 
+def health_launch_lines(text: str) -> list[str]:
+    """Return the uncommented lines that actually start health_server.py."""
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if "health_server.py" in line
+        and not line.lstrip().startswith(NON_LAUNCH_PREFIXES)
+    ]
+
+
+def check_health_bind(root: Path) -> None:
+    """WI#1131: pin both halves of the health listener's bind.
+
+    The parser default alone is not enough and the launch sites alone are not
+    enough: an explicit ``--host`` wins over the default, so either half can
+    silently restore a routable listener. Pin both, on every launcher the lane
+    actually ships (discovered by glob, so a newly added ``entrypoint-*.sh``
+    cannot slip in unpinned), and treat a missing expected launcher as a
+    failure rather than skipping it.
+    """
+    server = root / "health_server.py"
+    try:
+        server_text = server.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError(f"health_server.py unreadable: {error}") from error
+    default = HEALTH_HOST_DEFAULT.search(server_text)
+    if default is None:
+        raise ValueError("health_server.py must keep its explicit --host default (WI#1131)")
+    if default.group(1) != "127.0.0.1":
+        raise ValueError(
+            f"health_server.py defaults --host to {default.group(1)!r}; the health "
+            "listener is unauthenticated and must default to loopback (WI#1131)"
+        )
+
+    launchers = sorted(root.glob(HEALTH_LAUNCHER_GLOB))
+    if not launchers:
+        raise ValueError(f"no {HEALTH_LAUNCHER_GLOB} launcher found in the lane (WI#1131)")
+    failures: list[str] = []
+    launched = False
+    for launcher in launchers:
+        try:
+            text = launcher.read_text(encoding="utf-8")
+        except OSError as error:
+            raise ValueError(f"{launcher.name} unreadable: {error}") from error
+        launches = health_launch_lines(text)
+        launched = launched or bool(launches)
+        for line in launches:
+            if not HEALTH_LAUNCH_FLAG.search(line):
+                failures.append(f"{launcher.name}: {line}")
+    if failures:
+        raise ValueError(
+            "every health_server.py launch must pass --host 127.0.0.1 (WI#1131): "
+            + "; ".join(failures)
+        )
+    if not launched:
+        # A dispatcher (entrypoint.sh execs entrypoint-split.sh) and a sourced
+        # library (entrypoint-task-setup.sh) legitimately carry no launch line
+        # of their own, so a launcher without one is not itself a finding — but
+        # a lane where nothing starts the health server is, and a commented-out
+        # launch satisfies neither half of the pin.
+        raise ValueError(
+            "no launcher in the lane starts health_server.py; the orchestration "
+            "probes depend on it (WI#1131)"
+        )
+
+
 def source_policy(root: Path) -> None:
     missing = sorted(path for path in REQUIRED_FILES if not (root / path).is_file())
     if missing:
         raise ValueError(f"missing lane files: {', '.join(missing)}")
+    check_health_bind(root)
     overlay = (root / "config/lunarwing-lane.patch.yml").read_text()
     require(overlay, [
         "host: 127.0.0.1", "port: 19091", "authToken: !!js process.env.LUNARDEPTH_LOCAL_AUTH_TOKEN",
