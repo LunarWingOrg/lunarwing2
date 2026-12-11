@@ -516,6 +516,12 @@ MONITOR_ONLY[runtime]=1
 MONITOR_ONLY[knowledge]=1
 MONITOR_ONLY[worker_egress]=1
 MONITOR_ONLY[disk]=1
+# WI#1133: the notification path itself must never be a remediation target. It
+# owns no service, and its whole failure mode is "the page cannot be sent", so
+# escalating it would page through the very channel it reports as broken. The
+# component exists to make the gap visible in the health report; self-heal must
+# not loop on it.
+MONITOR_ONLY[notifications]=1
 if [[ "$NETBIRD_REMEDIATE" != true ]]; then
     MONITOR_ONLY[netbird]=1
 fi
@@ -544,6 +550,7 @@ declare -A DIAGNOSTIC_COMPONENTS=(
     [disk]=1
     [systemd]=1
     [openrc]=1
+    [notifications]=1
 )
 
 # WI#766: a monitor-only identity can carry the command an operator needs to
@@ -1207,9 +1214,14 @@ main() {
     # when MT logical remediation is disabled. Healthy instances clear state
     # through report-as-truth; unprobed/unknown instances are left to the
     # component-level verdict (coverage notes must not page per instance).
+    # WI#1133: `notifications` is reported here but never added as a target. It
+    # owns no service and its failure means the page cannot be delivered, so
+    # escalating it would page through the very channel that is broken. The
+    # daily ERROR from _warn_unconfigured_notifications is the operator signal;
+    # the component's job is to make the gap visible in the health report.
     local diag_comp inst_name inst_status diag_id diag_cstatus diag_recovery
     local -a diag_bad=()
-    for diag_comp in runtime knowledge worker_egress disk systemd openrc; do
+    for diag_comp in runtime knowledge worker_egress disk systemd openrc notifications; do
         diag_bad=()
         while IFS=$'\t' read -r inst_name inst_status diag_recovery; do
             [[ -n "$inst_name" ]] || continue
@@ -1293,6 +1305,17 @@ main() {
                     | select((.status // "unknown") != "healthy" and (.status // "unknown") != "skipped")]
                     | length' "$report" 2>/dev/null || echo 0)"
                 [[ "$diag_failing_svc_count" == "0" ]] || diag_cstatus=""
+                ;;
+            notifications)
+                # WI#1133: a degraded notifications component is a configuration
+                # defect, not something to escalate: its own escalation would be
+                # undeliverable. Log it here so the reason a `degraded` host
+                # cannot page is in the self-heal journal too, then suppress the
+                # bare fallback target.
+                if [[ "$diag_cstatus" == degraded || "$diag_cstatus" == critical ]]; then
+                    log "NOTICE: escalation notifications are unconfigured; pages from this host cannot be delivered (see the notifications component in $report)"
+                fi
+                diag_cstatus=""
                 ;;
         esac
         if [[ ${#diag_bad[@]} -eq 0 ]] && [[ "$diag_cstatus" == degraded || "$diag_cstatus" == critical || "$diag_cstatus" == unknown ]]; then
