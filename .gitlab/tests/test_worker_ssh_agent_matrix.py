@@ -26,6 +26,7 @@ alone would still pass if a second per-lane mount list were reintroduced
 beside the helper.
 """
 
+import os
 import pathlib
 import re
 import subprocess
@@ -274,6 +275,192 @@ class SshProbeCapabilityShimTests(unittest.TestCase):
             )
             self.assertEqual(positive.returncode, 0, positive.stderr)
             self.assertEqual(positive.stdout.strip(), str(ssh))
+
+
+PROBE_SCRIPT = ROOT / ".gitlab/scripts/probe-worker-ssh-client.sh"
+# A builder stub that records its argv and fails or succeeds on demand. The
+# probe's only output is its exit status, so this is the whole contract.
+BUILDER_STUB = """#!/bin/sh
+printf '%s\\n' "$*" >>'{log}'
+if [ -n "${{PROBE_STUB_FAIL:-}}" ]; then
+  echo 'ERROR: process "/bin/sh -c set -eu; command -v ssh" did not complete successfully: exit code: 127' >&2
+  exit 1
+fi
+exit 0
+"""
+
+
+class BuiltImageSshProbeTests(unittest.TestCase):
+    """WI#1097 acceptance item 2 / #1128: the gate that probes the BUILT image.
+
+    The PATH shim above proves the `command -v ssh` decision responds to a
+    binary's presence; it says nothing about the image that ships. This class
+    drives the real probe script against a builder stub, so the gate's lane
+    derivation, its generated probe stage, and its failure behaviour are all
+    exercised without a container runtime.
+    """
+
+    def run_probe(self, lane, *, enabled_lanes=None, builder_fails=False):
+        """Run the probe with an isolated builder stub and allow-list.
+
+        `enabled_lanes` overrides the production helper so the derivation is
+        observed against a controlled matrix rather than today's three lanes.
+        Returns (completed process, recorded builder argv or None).
+        """
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log = root / "builder-argv.txt"
+            builder = bin_dir / "buildctl-daemonless.sh"
+            builder.write_text(BUILDER_STUB.format(log=log), encoding="utf-8")
+            builder.chmod(0o755)
+
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "WORKER_SSH_PROBE_BUILDER": str(builder),
+            }
+            if builder_fails:
+                env["PROBE_STUB_FAIL"] = "1"
+            if enabled_lanes is not None:
+                library = root / "05-tenant-build.sh"
+                lanes = " ".join(enabled_lanes)
+                library.write_text(
+                    "worker_ssh_agent_lanes() {\n"
+                    f"  printf '%s\\n' {lanes}\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                env["WORKER_SSH_PROBE_MT_ADMIN_LIB"] = str(library)
+
+            result = subprocess.run(
+                ["sh", str(PROBE_SCRIPT), lane, "registry.invalid/worker-x:tag"],
+                capture_output=True, text=True, check=False, env=env, timeout=60,
+            )
+            argv = log.read_text(encoding="utf-8").strip() if log.exists() else None
+            return result, argv
+
+    def test_enabled_lane_probes_the_built_image(self):
+        # The gate must actually build a probe stage for a lane that receives
+        # the socket, and must pass when the image ships a client.
+        result, argv = self.run_probe("pebble", enabled_lanes=["pebble"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(argv, "no probe build ran for an enabled lane")
+        self.assertIn("--frontend dockerfile.v0", argv)
+        self.assertIn("--no-cache", argv)
+        self.assertIn("image-resolve-mode=prefer-local", argv)
+
+    def test_probe_stage_runs_networkless_inside_the_candidate_image(self):
+        # The generated probe Dockerfile is the capability claim: FROM the
+        # candidate image itself, offline, resolving a binary already present.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            captured = root / "probe-dockerfile"
+            builder = bin_dir / "buildctl-daemonless.sh"
+            builder.write_text(
+                "#!/bin/sh\n"
+                "# Capture the probe Dockerfile the gate generated. The probe\n"
+                "# passes it by basename via --opt filename=, next to the\n"
+                "# --local dockerfile= directory.\n"
+                "dir=\n"
+                "name=\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    --local) case \"$2\" in dockerfile=*) dir=\"${2#dockerfile=}\" ;; esac; shift ;;\n"
+                "    --opt) case \"$2\" in filename=*) name=\"${2#filename=}\" ;; esac; shift ;;\n"
+                "  esac\n"
+                "  shift\n"
+                "done\n"
+                "cat \"$dir/$name\" > \"$PROBE_CAPTURE\"\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            builder.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "WORKER_SSH_PROBE_BUILDER": str(builder),
+                "PROBE_CAPTURE": str(captured),
+            }
+            result = subprocess.run(
+                ["sh", str(PROBE_SCRIPT), "pebble", "registry.invalid/worker-pebble:t"],
+                capture_output=True, text=True, check=False, env=env, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stage = captured.read_text(encoding="utf-8")
+            self.assertIn("FROM registry.invalid/worker-pebble:t AS lunarwing-ssh-probe", stage)
+            self.assertIn("RUN --network=none", stage)
+            self.assertIn("command -v ssh", stage)
+            # A probe that installed anything could pass without proving the
+            # image ships a client, which is the whole failure this gate exists
+            # to catch.
+            self.assertNotIn("apt-get", stage)
+            self.assertNotIn("apk ", stage)
+
+    def test_missing_ssh_client_fails_the_gate(self):
+        # Negative control (#1128 acceptance): a socket-enabled lane whose
+        # built image has no ssh binary must fail the job, not warn.
+        result, argv = self.run_probe(
+            "opencode", enabled_lanes=["opencode"], builder_fails=True,
+        )
+        self.assertNotEqual(result.returncode, 0, "the gate passed with no ssh client")
+        self.assertIn("ships no usable ssh client", result.stderr)
+        self.assertIsNotNone(argv, "the probe must have attempted a build")
+
+    def test_excluded_lane_is_never_probed(self):
+        # A lane outside the matrix must not be probed and must not be
+        # required to ship a client (kimi / lunardepth exclusions preserved).
+        for lane in ("kimi", "lunardepth"):
+            with self.subTest(lane=lane):
+                result, argv = self.run_probe(lane, enabled_lanes=["pebble"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNone(argv, f"{lane} was probed despite being outside the matrix")
+                self.assertIn("does not receive SSH_AUTH_SOCK", result.stdout)
+
+    def test_lane_set_is_derived_not_hardcoded(self):
+        # A lane added to the production allow-list is probed without any edit
+        # to this gate: the derivation is the point of WI#1097.
+        result, argv = self.run_probe("brandnewlane", enabled_lanes=["brandnewlane"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(argv, "a newly allow-listed lane was not probed")
+
+        # ...and a lane removed from the allow-list stops being probed.
+        result, argv = self.run_probe("pebble", enabled_lanes=["opencode"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(argv, "a lane outside the allow-list was still probed")
+
+    def test_missing_allowlist_helper_fails_closed(self):
+        # An unreadable library must fail the job. A probe that silently
+        # skipped every lane would be always-green, which is the defect class
+        # this whole gate exists to close.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            env = {
+                **os.environ,
+                "WORKER_SSH_PROBE_MT_ADMIN_LIB": str(pathlib.Path(tmp) / "absent.sh"),
+            }
+            result = subprocess.run(
+                ["sh", str(PROBE_SCRIPT), "pebble", "registry.invalid/worker-pebble:t"],
+                capture_output=True, text=True, check=False, env=env, timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unreadable", result.stderr)
+
+    def test_library_without_the_helper_fails_closed(self):
+        # A library that parses but no longer defines worker_ssh_agent_lanes
+        # would make the extraction a no-op and every lane would skip.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            library = pathlib.Path(tmp) / "05-tenant-build.sh"
+            library.write_text("# no allow-list helper here\n", encoding="utf-8")
+            env = {**os.environ, "WORKER_SSH_PROBE_MT_ADMIN_LIB": str(library)}
+            result = subprocess.run(
+                ["sh", str(PROBE_SCRIPT), "pebble", "registry.invalid/worker-pebble:t"],
+                capture_output=True, text=True, check=False, env=env, timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("worker_ssh_agent_lanes was not found", result.stderr)
 
 
 if __name__ == "__main__":
