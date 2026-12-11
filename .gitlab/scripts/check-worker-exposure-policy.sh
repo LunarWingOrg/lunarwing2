@@ -9,6 +9,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 lane="$repo_root/opencode2.4lunarwing"
 v1_lane="$repo_root/opencode4lunarwing"
 lunardepth_lane="$repo_root/lunardepth4lunarwing"
+pebble_lane="$repo_root/pebble4lunarwing"
 
 failed=0
 fail() { echo "ERROR: $*" >&2; failed=1; }
@@ -56,6 +57,12 @@ run_nested lunardepth4lunarwing/scripts/runtime_smoke_test.py \
     python3 -u "$lunardepth_lane/scripts/runtime_smoke_test.py" -v
 run_nested lunardepth4lunarwing/scripts/verify_exposure_out_of_band_test.py \
     python3 -u "$lunardepth_lane/scripts/verify_exposure_out_of_band_test.py" -v
+# WI#1131: the pebble lane shipped no exposure assert at all, so its health
+# bind was ungated. Both the assert and its own negative controls run here.
+run_nested pebble4lunarwing/scripts/exposure_policy_assert.py \
+    python3 "$pebble_lane/scripts/exposure_policy_assert.py" --source "$pebble_lane"
+run_nested pebble4lunarwing/scripts/exposure_policy_assert_test.py \
+    python3 -u "$pebble_lane/scripts/exposure_policy_assert_test.py" -v
 
 # The bridge session ruleset must deny the self-exposure subcommands; the
 # denies must come after the allow-all shell rule to win under findLast.
