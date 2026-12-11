@@ -774,6 +774,51 @@ bare_output="$(extension_artifacts_verify_unrecorded "$bare_state" "$repo" 2>&1)
 assert_not_contains "$bare_output" "UNIDENTIFIED" \
   "a no-record tenant with no artifacts names nothing"
 
+# --- WI#1130: an unresolvable registry stem must not read as checked/healthy ---
+# The manifest-absent sibling of the sidecar-absent case above. A sidecar that
+# is present and readable but whose stem resolves no manifest under
+# registry/<kind>/ has no baseline to compare with, so the old `baseline !=
+# "unknown"` guard skipped the comparison entirely and the sweep returned 0.
+# The record branch already reports this state as drift; the two must agree.
+ghost_state="$ROOT/ghost-state"
+mkdir -p "$ghost_state/tools" "$ghost_state/channels"
+chmod 755 "$ghost_state" "$ghost_state/tools" "$ghost_state/channels"
+if [[ "$FIXTURE_TENANT" == nobody ]]; then chown -R "$FIXTURE_TENANT" "$ghost_state"; fi
+printf 'ghost component\n' >"$ghost_state/tools/ghost-tool.wasm"
+printf '%s\n' '{"version":"2.2.0"}' \
+  >"$ghost_state/tools/ghost-tool.capabilities.json"
+
+assert_eq "$(extension_artifact_registry_name "$repo" tools ghost-tool)" "ghost" \
+  "an unresolvable stem keeps the stripped registry name"
+assert_eq "$(extension_registry_version "$repo" tools ghost)" "unknown" \
+  "a stem with no manifest has no registry baseline"
+
+if ghost_output="$(extension_artifacts_verify_unrecorded "$ghost_state" "$repo" 2>&1)"; then
+  bad "a no-record artifact with no registry manifest verified" "$ghost_output"
+else
+  ok "a no-record artifact with no registry manifest is unverified"
+fi
+assert_contains "$ghost_output" \
+  "DRIFT: ghost-tool: no registry entry under tools resolves installed artifact ghost-tool.wasm" \
+  "the unresolvable artifact is named, not counted as checked"
+assert_contains "$ghost_output" "install-wasm" \
+  "the unresolvable-stem diagnostic carries the actionable command"
+
+# NEGATIVE CONTROL: the same sweep still reports the ordinary lag, so the new
+# leg did not displace the existing comparison.
+lag_state="$ROOT/ghost-lag-state"
+mkdir -p "$lag_state/tools" "$lag_state/channels"
+chmod 755 "$lag_state" "$lag_state/tools" "$lag_state/channels"
+if [[ "$FIXTURE_TENANT" == nobody ]]; then chown -R "$FIXTURE_TENANT" "$lag_state"; fi
+printf 'shell component\n' >"$lag_state/tools/shell-tool.wasm"
+printf '%s\n' '{"version":"2.2.2"}' \
+  >"$lag_state/tools/shell-tool.capabilities.json"
+lag_output="$(extension_artifacts_verify_unrecorded "$lag_state" "$repo" 2>&1)" || true
+assert_contains "$lag_output" "LAGGING: shell-tool: installed build 2.2.2" \
+  "a resolvable lagging artifact still reports its baseline lag"
+assert_not_contains "$lag_output" "no registry entry under" \
+  "a resolvable artifact is not reported as unresolvable"
+
 # --- WI#1106: registry entries pinned under the suffixed tool name ---
 # Tenant tooling installs every tool as `<name>-tool`, but the registry pins
 # some extensions under the suffixed name itself. Resolving the registry name
