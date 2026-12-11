@@ -1527,6 +1527,15 @@ class DevPgImagePinTests(unittest.TestCase):
 
     OTHER_DIGEST = "0" * 64
     HARNESS_PIN = 'PG_IMAGE="${LUNARWING_TEST_PG_IMAGE:-' + config.REVIEWED_PG_IMAGE + '}"\n'
+    PINNED_COMPOSE_IMAGE = "    image: ${LUNARWING_DEV_PG_IMAGE:-" + config.REVIEWED_PG_IMAGE + "}"
+
+    def compose_with(self, body: str) -> None:
+        """WI#1126: a compose file whose service order and key set are explicit.
+
+        The pre-WI#1126 fixture always emitted one service named `postgres`, so
+        no test ever exercised the shapes that made the gate fail open.
+        """
+        self.compose.write_text("services:\n" + body, encoding="utf-8")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1616,6 +1625,223 @@ class DevPgImagePinTests(unittest.TestCase):
         errors = self.errors()
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("passes a bare pgvector/pgvector:pg16 to docker run", errors[0])
+
+    # --- WI#1126: the gate must read the effective configuration ------------
+
+    def assert_rejected(self, fragment: str, **files) -> None:
+        """Negative control: the pinned fixture passes, the crafted one does not."""
+        self.write_compose(self.PINNED_COMPOSE_IMAGE)
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [], "the pinned control must stay green")
+        if "compose" in files:
+            self.compose.write_text("services:\n" + files["compose"], encoding="utf-8")
+        if "harness" in files:
+            self.write_harness(files["harness"])
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(fragment, errors[0])
+
+    def test_compose_service_before_postgres_cannot_carry_the_pin(self):
+        self.assert_rejected(
+            "ic/docker-compose.yml postgres image",
+            compose=(
+                "  pgadmin:\n    image: ${LUNARWING_DEV_PG_IMAGE:-"
+                + config.REVIEWED_PG_IMAGE
+                + "}\n  postgres:\n    image: pgvector/pgvector:pg16\n"
+            ),
+        )
+
+    def test_compose_second_pgvector_service_floating_is_rejected(self):
+        self.assert_rejected(
+            "service 'postgres-replica' image",
+            compose=(
+                "  postgres:\n"
+                + self.PINNED_COMPOSE_IMAGE
+                + "\n  postgres-replica:\n    image: pgvector/pgvector:pg16\n"
+            ),
+        )
+
+    def test_compose_duplicate_postgres_key_floating_is_rejected(self):
+        self.assert_rejected(
+            "ic/docker-compose.yml postgres image",
+            compose=(
+                "  postgres:\n"
+                + self.PINNED_COMPOSE_IMAGE
+                + "\n  postgres:\n    image: pgvector/pgvector:pg16\n"
+            ),
+        )
+
+    def test_compose_without_a_postgres_service_is_rejected(self):
+        self.assert_rejected(
+            "has no `postgres` service",
+            compose="  pgadmin:\n    image: ${LUNARWING_DEV_PG_IMAGE:-"
+            + config.REVIEWED_PG_IMAGE
+            + "}\n",
+        )
+
+    def test_compose_non_pgvector_sibling_is_not_a_pgvector_gate(self):
+        self.compose_with(
+            "  postgres:\n"
+            + self.PINNED_COMPOSE_IMAGE
+            + "\n  redis:\n    image: docker.io/library/redis:7\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_sibling_pinned_by_digest_without_a_tag_passes(self):
+        self.compose_with(
+            "  postgres:\n"
+            + self.PINNED_COMPOSE_IMAGE
+            + "\n  pgmirror:\n    image: mirror.local/pgvector@sha256:"
+            + config.REVIEWED_PG_DIGEST
+            + "\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_sibling_pinned_by_tag_and_digest_passes(self):
+        self.compose_with(
+            "  postgres:\n"
+            + self.PINNED_COMPOSE_IMAGE
+            + "\n  pgmirror:\n    image: ghcr.io/pgvector/pgvector:pg16@sha256:"
+            + config.REVIEWED_PG_DIGEST
+            + "\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_compose_sibling_mirror_floating_is_rejected(self):
+        self.assert_rejected(
+            "service 'pgmirror' image",
+            compose=(
+                "  postgres:\n"
+                + self.PINNED_COMPOSE_IMAGE
+                + "\n  pgmirror:\n    image: mirror.local/pgvector\n"
+            ),
+        )
+
+    def test_compose_sibling_other_digest_is_rejected(self):
+        self.assert_rejected(
+            "service 'pgmirror' image",
+            compose=(
+                "  postgres:\n"
+                + self.PINNED_COMPOSE_IMAGE
+                + "\n  pgmirror:\n    image: mirror.local/pgvector@sha256:"
+                + self.OTHER_DIGEST
+                + "\n"
+            ),
+        )
+
+    def test_compose_unparseable_yaml_fails_closed(self):
+        self.write_compose(self.PINNED_COMPOSE_IMAGE)
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+        self.compose.write_text("services: [unclosed\n", encoding="utf-8")
+        errors = self.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("cannot verify the dev PostgreSQL image", errors[0])
+
+    def test_compose_postgres_without_the_override_is_rejected(self):
+        self.assert_rejected(
+            "must keep the LUNARWING_DEV_PG_IMAGE override",
+            compose="  postgres:\n    image: " + config.REVIEWED_PG_IMAGE + "\n",
+        )
+
+    def test_compose_merge_key_resolves_to_the_pinned_image(self):
+        self.compose_with(
+            "  x-pg: &pg\n"
+            + self.PINNED_COMPOSE_IMAGE
+            + "\n  postgres:\n    <<: *pg\n"
+        )
+        self.write_harness(self.HARNESS_PIN)
+        self.assertEqual(self.errors(), [])
+
+    def test_harness_bare_tag_at_column_zero_is_rejected(self):
+        self.assert_rejected(
+            "passes a bare pgvector/pgvector:pg16 to docker run",
+            harness=self.HARNESS_PIN + "pgvector/pgvector:pg16\n",
+        )
+
+    def test_harness_bare_tag_after_a_word_is_rejected(self):
+        self.assert_rejected(
+            "passes a bare pgvector/pgvector:pg16 to docker run",
+            harness=self.HARNESS_PIN + "echo pgvector/pgvector:pg16\n",
+        )
+
+    def test_harness_bare_tag_with_a_registry_prefix_is_rejected(self):
+        self.assert_rejected(
+            "passes a bare docker.io/pgvector/pgvector:pg16 to docker run",
+            harness=self.HARNESS_PIN + "docker run -d docker.io/pgvector/pgvector:pg16\n",
+        )
+
+    def test_harness_default_expansion_of_the_tag_is_rejected(self):
+        # `${X:-pgvector/pgvector:pg16}` is a floating tag by another name: it
+        # is not a PG_IMAGE assignment, so only the token scan can see it.
+        self.assert_rejected(
+            "passes a bare pgvector/pgvector:pg16 to docker run",
+            harness=self.HARNESS_PIN + 'docker run -d "${X:-pgvector/pgvector:pg16}"\n',
+        )
+
+    def test_harness_pinned_tag_and_digest_on_docker_run_passes(self):
+        self.write_compose(self.PINNED_COMPOSE_IMAGE)
+        self.write_harness(
+            self.HARNESS_PIN
+            + "docker run -d pgvector/pgvector:pg16@sha256:"
+            + config.REVIEWED_PG_DIGEST
+            + "\n"
+        )
+        self.assertEqual(self.errors(), [])
+
+    def test_harness_comment_naming_the_tag_passes(self):
+        self.write_compose(self.PINNED_COMPOSE_IMAGE)
+        self.write_harness(
+            self.HARNESS_PIN
+            + "# WI#1122: the floating pgvector/pgvector:pg16 tag was repointed\n"
+            + "start_postgres() { docker run -d \"$PG_IMAGE\" >/dev/null; }\n"
+        )
+        self.assertEqual(self.errors(), [])
+
+    def test_harness_second_assignment_floating_is_rejected(self):
+        self.assert_rejected(
+            "XMPP test env PG_IMAGE",
+            harness=(
+                self.HARNESS_PIN
+                + "start_postgres() {\n"
+                + '  PG_IMAGE="pgvector/pgvector:pg16"\n'
+                + '  docker run -d "$PG_IMAGE" >/dev/null\n'
+                + "}\n"
+            ),
+        )
+
+    def test_harness_second_assignment_pinned_passes(self):
+        self.write_compose(self.PINNED_COMPOSE_IMAGE)
+        self.write_harness(
+            self.HARNESS_PIN
+            + "start_postgres() {\n"
+            + '  PG_IMAGE="docker.io/pgvector/pgvector:pg16@sha256:'
+            + config.REVIEWED_PG_DIGEST
+            + '"\n'
+            + '  docker run -d "$PG_IMAGE" >/dev/null\n'
+            + "}\n"
+        )
+        self.assertEqual(self.errors(), [])
+
+    def test_harness_uppercase_sha_pin_passes(self):
+        # A digest is a content address: no spelling of it resolves to a
+        # floating tag, so the comparison must not be case-sensitive.
+        self.write_compose(self.PINNED_COMPOSE_IMAGE)
+        self.write_harness(
+            'PG_IMAGE="${LUNARWING_TEST_PG_IMAGE:-docker.io/pgvector/pgvector:pg16@SHA256:'
+            + config.REVIEWED_PG_DIGEST.upper()
+            + '}"\n'
+        )
+        self.assertEqual(self.errors(), [])
+
+    def test_harness_indented_bare_tag_still_rejected(self):
+        self.assert_rejected(
+            "passes a bare pgvector/pgvector:pg16 to docker run",
+            harness=self.HARNESS_PIN + "      pgvector/pgvector:pg16 >/dev/null\n",
+        )
 
 
 class TrustSensitiveImagePinTests(unittest.TestCase):

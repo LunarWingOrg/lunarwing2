@@ -4181,17 +4181,17 @@ DEV_PG_ASSIGNMENT_PATTERN = re.compile(
     r'(?m)^[ \t]*PG_IMAGE=(?P<value>"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\s#;]+)'
 )
 DEV_PG_IMAGE_TOKEN_PATTERN = re.compile(r"(?i)pgvector(?:[/:@]|$)")
-# `image: pgvector/pgvector:pg16` and `PG_IMAGE=pgvector/pgvector:pg16` are the
-# reverts this gate exists to catch, and both are token shapes: the tag never
-# carries a `$`, a quote or a space, and anything that does is prose.
+# `docker run -d pgvector/pgvector:pg16` is the revert this gate exists to
+# catch, in any spelling: bare, registry-prefixed, or a `${VAR:-...}` default
+# expansion. The boundaries keep it to that token — it is not matched inside a
+# longer name, and a digest pin (`...:pg16@sha256:...`) is not matched at all.
 DEV_PG_BARE_TAG_PATTERN = re.compile(
-    r"(?i)(?<![\w./-])(?:[\w.-]+(?:[.:][\w.-]+)*/)?pgvector/pgvector:pg16(?![\w.:@/-])"
+    r"(?i)(?<![\w./])(?:[\w.-]+(?:[.:][\w.-]+)*/)?pgvector/pgvector:pg16(?![\w.:@/-])"
 )
-# A `$` immediately before the token is a `${VAR:-pgvector/pgvector:pg16}`
-# default expansion, which is a pinned-by-construction default rather than a
-# bare tag; the harness half already checks those through the assignment scan.
+# Shell comments are blanked before the token scan so that a comment naming the
+# tag does not fail CI. Quote tracking is out of scope: a `#` inside a quoted
+# string blanks the rest of that line, which can hide a tag after it.
 DEV_PG_COMMENT_PATTERN = re.compile(r"(?m)(?:^|\s)#.*$")
-DEV_PG_VARIABLE_PATTERN = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
 DEV_PG_OVERRIDE_DEFAULT_PATTERN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-(?P<default>.*)\}$", re.S)
 DEV_PG_HARNESS_OVERRIDE = "LUNARWING_TEST_PG_IMAGE"
 
@@ -4201,9 +4201,11 @@ def dev_pg_image_uses_reviewed_digest(image: str) -> bool:
 
     The digest alone identifies the reviewed build, so any registry prefix and
     any tag (or none) in front of it is accepted; a tag-only reference is not.
+    The comparison is case-insensitive because a digest is a content address —
+    no spelling of it can resolve to a floating tag.
     """
     digest = image.partition("@")[2].partition(":")[2]
-    return digest == REVIEWED_PG_DIGEST
+    return digest.lower() == REVIEWED_PG_DIGEST
 
 
 def load_dev_compose_services(path: pathlib.Path) -> dict:
