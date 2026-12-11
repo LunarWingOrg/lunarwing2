@@ -20,7 +20,7 @@ Audit of every `artifacts:` block before this change, and the value it has now
 
 | Declaration | Jobs covered | Artifacts | Before | Now | Why |
 | --- | --- | --- | --- | --- | --- |
-| `.worker-candidate` | pebble, opencode, kimi candidates | dotenv, image metadata, inputs hash, `opencode2-rootfs-export` | 30 days | **2 days** | Read only by the scan, the out-of-band exposure verification, and promotion in the same pipeline. opencode2 and lunardepth declare their own blocks. |
+| `.worker-candidate` | pebble, opencode, kimi candidates | dotenv, image metadata, inputs hash, `*rootfs.tar` | 30 days | **2 days** | Read only by the scan, the out-of-band exposure verification, the WI#1128 built-image ssh probe, and promotion in the same pipeline. opencode2 and lunardepth declare their own blocks. |
 | `worker-opencode2-candidate` | opencode2 candidate | metadata plus `opencode2-rootfs.tar` | 30 days | **2 days** | Rootfs tar, ~250-280 MiB; pipeline-scoped. |
 | `worker-lunardepth-candidate` | lunardepth candidate | metadata plus `lunardepth-rootfs.tar` | 30 days | **2 days** | Rootfs tar; pipeline-scoped. |
 | `.worker-scan` | all five `worker-*-scan` jobs (pebble, opencode, opencode2, lunardepth, kimi) | `worker-sbom.cdx.json`, `worker-vulnerabilities.json`, container-scanning report | 30 days | **30 days** | Audit evidence for an image a tenant may still be running. 30 days is the platform ceiling, not a shortening: see below. |
