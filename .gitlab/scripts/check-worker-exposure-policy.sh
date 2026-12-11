@@ -9,6 +9,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 lane="$repo_root/opencode2.4lunarwing"
 v1_lane="$repo_root/opencode4lunarwing"
 lunardepth_lane="$repo_root/lunardepth4lunarwing"
+kimi_lane="$repo_root/kimicode4lunarwing"
 
 failed=0
 fail() { echo "ERROR: $*" >&2; failed=1; }
@@ -56,6 +57,16 @@ run_nested lunardepth4lunarwing/scripts/runtime_smoke_test.py \
     python3 -u "$lunardepth_lane/scripts/runtime_smoke_test.py" -v
 run_nested lunardepth4lunarwing/scripts/verify_exposure_out_of_band_test.py \
     python3 -u "$lunardepth_lane/scripts/verify_exposure_out_of_band_test.py" -v
+
+# WI#1127: the kimi lane had no exposure-policy assert at all, so the !3182
+# loopback bind of its unauthenticated health listener was fixed but unpinned
+# and a regression to 0.0.0.0 would have merged silently. Scoped to the health
+# listener only; the opencode2 tunnel/share/wrapper checks describe a different
+# lane architecture.
+run_nested kimicode4lunarwing/scripts/exposure_policy_assert.py \
+    python3 "$kimi_lane/scripts/exposure_policy_assert.py" --lane "$kimi_lane"
+run_nested kimicode4lunarwing/scripts/exposure_policy_assert_test.py \
+    python3 -u "$kimi_lane/scripts/exposure_policy_assert_test.py" -v
 
 # The bridge session ruleset must deny the self-exposure subcommands; the
 # denies must come after the allow-all shell rule to win under findLast.
