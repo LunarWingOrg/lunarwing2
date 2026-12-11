@@ -382,6 +382,45 @@ assert_eq "$rc" "0" "a no-record tenant with no artifacts is healthy"
 assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
   "a no-record tenant with no artifacts checked nothing"
 
+# ── WI#1130: an unresolvable registry stem must not read as checked/healthy ──
+# The manifest-absent sibling of the deleted-sidecar case above. A readable
+# sidecar whose stem resolves no manifest under registry/<kind>/ has no
+# baseline to compare with, so the old `-n "$baseline"` guard skipped the
+# comparison, incremented scan_checked and left drift at 0. The record branch
+# already reports this state as drift; the two must agree.
+ghost_state="$FIXTURE/ghost-state"
+mkdir -p "$ghost_state/tools" "$ghost_state/channels"
+printf 'ghost component\n' >"$ghost_state/tools/ghost-tool.wasm"
+printf '%s\n' '{"version":"2.2.0"}' \
+  >"$ghost_state/tools/ghost-tool.capabilities.json"
+output="$(run_check "$ghost_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a pre-record artifact with no registry manifest degrades"
+assert_eq "$(jq -r '.status' <<<"$output")" "degraded" \
+  "the unresolvable-stem tenant is degraded, not healthy"
+assert_eq "$(jq -r '.metrics.instances[0].drift' <<<"$output")" "1" \
+  "the unresolvable artifact counts as drift"
+assert_eq "$(jq -r '.metrics.instances[0].checked' <<<"$output")" "0" \
+  "the unresolvable artifact is not counted as checked"
+assert_contains "$output" \
+  "ghost-tool: no registry entry under tools resolves installed artifact ghost-tool.wasm" \
+  "the unresolvable artifact is named"
+assert_contains "$output" "refresh-extensions" \
+  "the unresolvable-stem diagnostic carries the actionable command"
+
+# NEGATIVE CONTROL: a resolvable lagging artifact still reports its baseline
+# lag, so the new leg did not displace the existing comparison.
+lag_state="$FIXTURE/lag-state"
+mkdir -p "$lag_state/tools" "$lag_state/channels"
+printf 'shell component\n' >"$lag_state/tools/shell-tool.wasm"
+printf '%s\n' '{"version":"2.2.2"}' \
+  >"$lag_state/tools/shell-tool.capabilities.json"
+output="$(run_check "$lag_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a resolvable lagging artifact still degrades"
+assert_contains "$output" "installed build 2.2.2 lags registry baseline 2.2.4" \
+  "a resolvable lagging artifact still reports its baseline lag"
+assert_absent "$output" "no registry entry under" \
+  "a resolvable artifact is not reported as unresolvable"
+
 # ── WI#1106: a registry entry pinned under the suffixed tool name ──────────
 # The same asymmetry the daemon resolves exactly-first: tenant tooling installs
 # cavepony-tool.wasm while the registry pins it as cavepony-tool.json, so
