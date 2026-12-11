@@ -291,6 +291,10 @@ extension_version_is_absent() {  # <version>
 # nothing at all to this check. The installed `*.wasm` files are therefore
 # swept too, and an artifact with no usable sidecar is reported as
 # unidentifiable rather than silently omitted (WI#1117).
+#
+# A sidecar that resolves no registry manifest is the same shape one branch
+# over: there is no baseline to compare with, so the artifact is reported as
+# drift rather than counted as checked (WI#1130).
 extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
   local state_dir="$1" repo="$2" lagging=0
   local kind caps wasm name registry_name installed baseline caps_rc
@@ -312,6 +316,17 @@ extension_artifacts_verify_unrecorded() {  # <state_dir> <repo>
         continue
       fi
       registry_name="$(extension_artifact_registry_name "$repo" "$kind" "$name")"
+      # An installed artifact the checkout cannot resolve has no baseline to
+      # compare against, so the lag leg cannot run and the artifact must not
+      # read as current: the record branch already treats this identical state
+      # as drift, and the two must not disagree (WI#1130). The sweep is not a
+      # comparison, so nothing below counts this artifact as checked.
+      if [[ ! -f "$repo/registry/$kind/$registry_name.json" ]]; then
+        say "DRIFT: $name: no registry entry under $kind resolves installed artifact ${name}.wasm; its baseline cannot be compared"
+        say "  action: re-run 'lunarwing-mt-admin.sh install-wasm <tenant>'"
+        lagging=$((lagging + 1))
+        continue
+      fi
       baseline="$(extension_registry_version "$repo" "$kind" "$registry_name")"
       if [[ "$baseline" != "unknown" ]] && extension_version_is_older "$installed" "$baseline"; then
         say "LAGGING: $name: installed build $installed lags registry baseline $baseline"
