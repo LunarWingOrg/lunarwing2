@@ -220,6 +220,11 @@ worker-pebble-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh pebble
+    # WI#1097 acceptance item 2 / #1128: prove the BUILT image ships an ssh
+    # client. The lane set comes from the production allow-list helper, so a
+    # lane that does not receive SSH_AUTH_SOCK skips this and is never
+    # required to ship a client.
+    - sh .gitlab/scripts/probe-worker-ssh-client.sh pebble "$CI_REGISTRY_IMAGE/worker-pebble:$CI_COMMIT_SHA-$CI_PIPELINE_ID-$CI_JOB_ID"
 
 worker-pebble-scan:
   extends: .worker-scan
@@ -242,6 +247,7 @@ worker-opencode-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh opencode
+    - sh .gitlab/scripts/probe-worker-ssh-client.sh opencode "$CI_REGISTRY_IMAGE/worker-opencode:$CI_COMMIT_SHA-$CI_PIPELINE_ID-$CI_JOB_ID"
 
 worker-opencode-scan:
   extends: .worker-scan
@@ -264,6 +270,7 @@ worker-opencode2-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh opencode2
+    - sh .gitlab/scripts/probe-worker-ssh-client.sh opencode2 "$CI_REGISTRY_IMAGE/worker-opencode2:$CI_COMMIT_SHA-$CI_PIPELINE_ID-$CI_JOB_ID"
   artifacts:
     when: always
     # WI#791: pipeline-scoped tar, two days (see .worker-candidate).
@@ -337,6 +344,10 @@ worker-lunardepth-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh lunardepth
+    # lunardepth is outside the SSH agent matrix, so the probe skips it; the
+    # step stays so the gate's lane set remains derived from the helper rather
+    # than from which jobs somebody remembered to wire.
+    - sh .gitlab/scripts/probe-worker-ssh-client.sh lunardepth "$CI_REGISTRY_IMAGE/worker-lunardepth:$CI_COMMIT_SHA-$CI_PIPELINE_ID-$CI_JOB_ID"
   artifacts:
     when: always
     # WI#791: pipeline-scoped tar, two days (see .worker-candidate).
@@ -419,6 +430,9 @@ worker-kimi-candidate:
   extends: .worker-candidate
   script:
     - sh .gitlab/scripts/build-worker-image.sh kimi
+    # kimi is excluded from the SSH agent matrix (WI#206), so the probe skips
+    # it and kimi is never required to ship a client.
+    - sh .gitlab/scripts/probe-worker-ssh-client.sh kimi "$CI_REGISTRY_IMAGE/worker-kimi:$CI_COMMIT_SHA-$CI_PIPELINE_ID-$CI_JOB_ID"
 
 worker-kimi-scan:
   extends: .worker-scan
