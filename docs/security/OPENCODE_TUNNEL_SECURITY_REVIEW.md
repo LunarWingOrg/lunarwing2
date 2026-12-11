@@ -111,7 +111,33 @@ Before the worker lane crosses `2.0.26`:
 
 ## 6. Open questions for Kageho
 
-- [ ] Is there anything in our *current* `2.0.18` worker image that already listens beyond loopback (mDNS, `0.0.0.0`)? Worth a quick audit now, not just at bump time.
+- [x] Is there anything in our *current* `2.0.18` worker image that already listens beyond loopback (mDNS, `0.0.0.0`)? Worth a quick audit now, not just at bump time.
+  **Answered by WI#1120 — yes, and it is now fixed.** `health_server.py`
+  defaulted `--host` to `0.0.0.0` in all three worker lanes (opencode2,
+  opencode v1, kimi), and every launch site passed only `--port`. The
+  listener is unauthenticated, and on the opencode2 lane it serves
+  `/config`, which answers with the tenant's resolved provider `baseURL`
+  set plus the expected endpoint — the LLM endpoint topology. Inside the
+  container network `0.0.0.0` means any peer on the tenant's worker egress
+  network could read it; on the host it was contained, because mt-admin
+  publishes the port as `-p 127.0.0.1:<host>:8443`.
+
+  This also corrects §2.1: the "`--hostname` → `127.0.0.1` loopback" row is
+  true of the **serve process only**, not of the image's actual bound-listener
+  set. The health server was a second listener the §2.1 table did not cover.
+
+  **Fix:** the `--host` default is loopback and all six launch sites pass
+  `--host 127.0.0.1` explicitly. This is safe because every consumer of the
+  health server probes it over container loopback — the image `HEALTHCHECK`,
+  the Quadlet `HealthCmd`, and the OpenRC unit's `curl 127.0.0.1:$HEALTH_PORT`
+  inside the container. The host-published `<lane>_health` forward (which
+  dials the container address, not its loopback) now carries nothing; nothing
+  in this repo probes it, and the host self-heal pipeline reads container
+  health rather than that port. `check_health_bind` in
+  `opencode2.4lunarwing/scripts/exposure_policy_assert.py` pins both halves
+  for both opencode profiles, so a future flip back to a routable default
+  fails the repo CI guard (the WI#357 asserts previously checked the serve
+  bind only).
 - [ ] Should we treat OpenCode's tunnel feature the same as the `PyO3` situation — i.e., a `deny.toml`-style *policy* that any external worker must be tunnel-disabled + authenticated, enforced in CI?
 - [ ] Do we want to pin the worker at a version that *precedes* the tunnel feature for longer than Rarity's normal cadence, as a deliberate security hold?
 
