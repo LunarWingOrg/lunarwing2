@@ -165,7 +165,9 @@ EOF
 
 render_vision_systemd_assets() {
   local name="$1" container qfile fallback has_quadlet=false has_fallback=false
-  if tenant_vision_external "$name"; then
+  # WI#1136: external and disabled both mean "no managed sidecar here", so both
+  # drop any units a previous local configuration left behind.
+  if ! tenant_vision_local "$name"; then
     remove_vision_systemd_assets "$name"
     return
   fi

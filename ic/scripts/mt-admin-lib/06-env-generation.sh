@@ -1880,9 +1880,14 @@ ENVEOF
 
   # LunarVision: preserve an operator-selected external HTTPS instance across
   # re-renders; older tenants without mode metadata continue using local ports.
+  # WI#1136: `disabled` means this tenant runs no vision service at all, so no
+  # VISION_* keys are rendered. Emitting a loopback URL for a reserved port that
+  # nothing listens on would leave the daemon advertising a dead endpoint.
   local vision_port vision_token vision_service_url
   vision_port="$(ports_get "$name" vision_service)" || true
-  if [[ "$vision_mode" == external ]]; then
+  if [[ "$vision_mode" == disabled ]]; then
+    vision_port=""
+  elif [[ "$vision_mode" == external ]]; then
     vision_service_url="$vision_external_url"
     vision_token="$vision_token_existing"
   else

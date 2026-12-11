@@ -1063,13 +1063,12 @@ tenant_vision_disabled() {
   [[ "$(tenant_vision_mode "$1")" == "disabled" ]]
 }
 
-# True when the tenant wants a managed sidecar or an operator-run external
-# instance. The single predicate every local-sidecar consumer should branch on
-# so "disabled" can never be mistaken for "local" (WI#1136).
-tenant_vision_enabled() {
-  local mode
-  mode="$(tenant_vision_mode "$1")"
-  [[ "$mode" == "local" || "$mode" == "external" ]]
+# True when the tenant runs a managed LOCAL sidecar — the single predicate
+# every managed-sidecar consumer (unit rendering, writer container sets, status
+# service lists, image builds) must branch on, so neither `external` nor
+# `disabled` can be mistaken for `local` (WI#1136).
+tenant_vision_local() {
+  [[ "$(tenant_vision_mode "$1")" == "local" ]]
 }
 
 tenant_vision_external_url() {
