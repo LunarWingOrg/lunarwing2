@@ -154,17 +154,19 @@ extension_artifacts_file() {  # <state_dir>
 # or unopenable; 2 when it is present but not a contained regular file (never
 # read). `-f` stays only as a cheap pre-filter.
 extension_artifact_record_open() {  # <state_dir>
-  local state_dir="$1" record new_fd open_rc
+  # The caller's descriptor variable must not be named `new_fd`:
+  # extension_artifact_open_contained declares that name itself, so an eval
+  # into it would silently write that function's own local and leave this one
+  # empty.
+  local state_dir="$1" record opened_fd="" open_rc=0
   EXTENSION_ARTIFACT_RECORD_FD=""
   record="$(extension_artifacts_file "$state_dir")"
-  new_fd=""
-  open_rc=0
   extension_artifact_open_contained "$state_dir" tools \
-    "$EXTENSION_ARTIFACTS_RECORD" new_fd || open_rc=$?
+    "$EXTENSION_ARTIFACTS_RECORD" opened_fd || open_rc=$?
   if [[ "$open_rc" -ne 0 ]]; then
     return "$open_rc"
   fi
-  EXTENSION_ARTIFACT_RECORD_FD="$new_fd"
+  EXTENSION_ARTIFACT_RECORD_FD="$opened_fd"
 }
 
 # Close a descriptor opened by `extension_artifact_record_open`.

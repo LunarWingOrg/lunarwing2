@@ -262,6 +262,37 @@ time.sleep(30)
   ARTIFACT_OPENED_FD="$new_fd"
 }
 
+# Open the install record itself for a privileged read (WI#1125).
+#
+# The record path is tenant-writable, so the type `-f` reports is not the type
+# the open sees — the same window WI#1116 closed for the `.wasm` and sidecar
+# paths, which the record never went through. A tenant flipping the record
+# regular<->FIFO parked root here, and this component has no timeout of its own:
+# the orchestrator's outer timeout turned the whole component into `unknown`
+# with no cause. `-f` also followed symlinks, so a record symlinked out of tree
+# was accepted as provenance.
+#
+# Returns 0 and sets RECORD_OPENED_FD; 1 when the record is absent or
+# unopenable; 2 when it is present but not a contained regular file. Callers
+# read through /proc/self/fd/<fd>, so a swap after the open cannot redirect the
+# read.
+record_open() {  # <state_dir>
+  # The caller's descriptor variable must not be named `new_fd`:
+  # artifact_open_contained declares that name itself, so an eval into it would
+  # silently write that function's own local and leave this one empty.
+  local state_dir="$1" opened_fd="" open_rc=0
+  RECORD_OPENED_FD=""
+  artifact_open_contained "$state_dir" tools "extension-artifacts.json" opened_fd \
+    || open_rc=$?
+  [[ "$open_rc" -eq 0 ]] || return "$open_rc"
+  RECORD_OPENED_FD="$opened_fd"
+}
+
+record_close() {  # [fd]
+  artifact_release_fd "${1:-$RECORD_OPENED_FD}"
+  RECORD_OPENED_FD=""
+}
+
 # Version declared by one artifact's capabilities sidecar, read through a
 # contained descriptor. Prints the version (empty when the sidecar declares
 # none); returns 0 when read, 1 when the sidecar is absent, 2 when it is
@@ -407,7 +438,33 @@ probe_one() {  # <tenant> <state_dir> <repo>
   fi
 
   local record="$state_dir/tools/extension-artifacts.json"
+  local record_fd="" record_rc=0
+  # `-f` is only a cheap pre-filter: the record path is tenant-writable, so the
+  # type it reports is not the type the open sees (WI#1125). The record itself
+  # is opened through the same contained-descriptor rule the artifacts use, and
+  # every read below goes through that one descriptor — a tenant flipping the
+  # path regular<->FIFO cannot park root here, and a record symlinked out of
+  # tree is refused instead of read as provenance.
   if [[ "$present" == true && -f "$record" ]]; then
+    record_open "$state_dir" || record_rc=$?
+  fi
+  if [[ "$present" == true && "$record_rc" -ne 0 ]]; then
+    # The record proves nothing here, so still scan the installed set against
+    # the checkout baseline rather than leaving a lagging artifact unnamed
+    # behind the record diagnostic. The unopenable record stays the reported
+    # cause and the verdict stays degraded.
+    if [[ "$record_rc" -eq 1 ]]; then
+      inst_issues+=("$tenant: install record $record vanished or could not be opened (action: $ACTION <tenant>)")
+    else
+      inst_issues+=("$tenant: install record $record is not a contained regular file inside $state_dir/tools (action: $ACTION <tenant>)")
+    fi
+    drift=$((drift + 1))
+    scan_baseline_lag "$state_dir" "$repo" "$tenant" inst_issues
+    lagging=$((lagging + scan_lag))
+    drift=$((drift + scan_drift))
+    checked=$((checked + scan_checked))
+  elif [[ "$present" == true && -f "$record" ]]; then
+    record_fd="$RECORD_OPENED_FD"
     record_present=true
     # A record that does not parse as {.artifacts: object} is corrupt, not an
     # empty install. Without this check the row loop below sees nothing and the
@@ -417,7 +474,8 @@ probe_one() {  # <tenant> <state_dir> <repo>
       if type == "object" and (.artifacts | type) == "object"
          and ([.artifacts[] | type] | all(. == "object")) then (.artifacts | length)
       else error("invalid install record") end
-    ' "$record" 2>/dev/null)"; then
+    ' "/proc/self/fd/$record_fd" 2>/dev/null)"; then
+      record_close "$record_fd"
       inst_issues+=("$tenant: install record $record is corrupt or unreadable (action: $ACTION <tenant>)")
       drift=$((drift + 1))
       artifact_count=0
@@ -624,7 +682,8 @@ probe_one() {  # <tenant> <state_dir> <repo>
        (.value.registry_kind // "unknown"),
        (if .value.rebuilt == false then "false" else "true" end)] |
       .[] | @base64
-    ' "$record" 2>/dev/null)
+    ' "/proc/self/fd/$record_fd" 2>/dev/null)
+    record_close "$record_fd"
     # An installed artifact the record omits must not become invisible: the
     # record is tenant-writable, and this component exists to prove the
     # installed set is current, not to vouch for the record with itself
