@@ -87,12 +87,14 @@ fails, `upgrade_converge_after_failure` restores the tenant by rebuilding the
 *previous* commit with `require_wasm=false`. If the target build failed
 *because* the WASM toolchain is broken, a strict restore would fail the same
 way and leave the tenant stopped even though the previous binary and its
-installed artifacts are intact. The restore therefore rebuilds the previous
-commit's extensions best-effort and keeps the previously installed artifacts;
-it is a rollback, not a release transition, so it does not advance artifact
-provenance to the new release. A tenant left there is detectable afterwards
-with `verify-extensions`, and `refresh-extensions <tenant>` refreshes it once
-the toolchain is repaired.
+installed artifacts are intact. So on that path a WASM build that reports
+errors only warns, and the install is then skipped with the existing installed
+artifacts preserved; an incomplete toolchain skips the build entirely. A
+restore that *does* build cleanly still installs. Either way it is a rollback
+to the previous commit, not a release transition, so it never advances
+artifact provenance to the new release. A tenant left there is detectable
+afterwards with `verify-extensions`, and `refresh-extensions <tenant>`
+refreshes it once the toolchain is repaired.
 
 For a tenant that was not upgraded through the wrappers:
 
