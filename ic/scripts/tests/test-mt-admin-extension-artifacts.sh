@@ -740,6 +740,40 @@ else
 fi
 rm -f "$record"
 
+# --- WI#1117: the no-record branch must sweep the installed artifacts too ---
+# The no-record branch is driven entirely by the sidecars, so an installed
+# artifact whose tenant-owned sidecar is gone contributes nothing at all to the
+# check. The CLI is safe only by accident here (it never returns 0 without a
+# record); the unidentifiable artifact must be named, not just the missing
+# record.
+sidecar_backup="$ROOT/no-record-caps.backup"
+cp "$state/tools/shell-tool.capabilities.json" "$sidecar_backup"
+rm -f "$state/tools/shell-tool.capabilities.json"
+if unidentified_output="$(extension_artifacts_verify "$state" "$repo" 2>&1)"; then
+  bad "a no-record artifact with a deleted sidecar verified" "$unidentified_output"
+else
+  ok "a no-record artifact with a deleted sidecar is unverified"
+fi
+assert_contains "$unidentified_output" \
+  "UNIDENTIFIED: shell-tool: installed artifact has no capabilities sidecar" \
+  "the unidentifiable artifact is named, not just the missing record"
+assert_contains "$unidentified_output" "install-wasm" \
+  "the deleted-sidecar diagnostic carries the actionable command"
+cp "$sidecar_backup" "$state/tools/shell-tool.capabilities.json"
+
+# NEGATIVE CONTROL: a no-record tenant whose artifacts all carry sidecars at
+# the baseline reports no drift from the sweep.
+unrecorded_output="$(extension_artifacts_verify_unrecorded "$state" "$repo" 2>&1)" || true
+assert_not_contains "$unrecorded_output" "UNIDENTIFIED" \
+  "a no-record tenant with matching sidecars names no unidentifiable artifact"
+
+# A no-record tenant with no installed artifacts at all sweeps nothing.
+bare_state="$ROOT/bare-state"
+mkdir -p "$bare_state/tools" "$bare_state/channels"
+bare_output="$(extension_artifacts_verify_unrecorded "$bare_state" "$repo" 2>&1)" || true
+assert_not_contains "$bare_output" "UNIDENTIFIED" \
+  "a no-record tenant with no artifacts names nothing"
+
 # --- WI#1106: registry entries pinned under the suffixed tool name ---
 # Tenant tooling installs every tool as `<name>-tool`, but the registry pins
 # some extensions under the suffixed name itself. Resolving the registry name

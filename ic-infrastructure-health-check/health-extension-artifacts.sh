@@ -27,7 +27,10 @@
 #                                    tenant installed before WI#1085 is not a
 #                                    failure, but an installed capability
 #                                    version older than the checkout baseline
-#                                    still degrades (the pre-record check)
+#                                    still degrades (the pre-record check), and
+#                                    so does an installed artifact whose
+#                                    capabilities sidecar is gone, since nothing
+#                                    would be left to identify it (WI#1117)
 #   - tenant state dir missing    -> healthy, reported as present=false
 #
 # Output: JSON to stdout; exit 0=healthy, 1=degraded, 2=critical.
@@ -348,9 +351,17 @@ exit_code=0
 # (WI#1100). Appends issues to <issues_var> and leaves its counts in
 # scan_lag / scan_drift / scan_checked for the caller to fold in. Must be
 # called in the current shell (not a subshell) or the appends are lost.
+#
+# The sidecar loop alone cannot see an artifact whose sidecar is gone: the
+# sidecars are tenant-owned, so deleting one makes the artifact contribute
+# nothing at all to this scan, and a tenant with no record then reads healthy
+# with checked 0 while an installed artifact has no verifiable identity. The
+# installed `*.wasm` files are therefore swept too, and an artifact with no
+# sidecar is reported as unidentifiable rather than silently omitted
+# (WI#1117).
 scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
   local state_dir="$1" repo="$2" tenant="$3" issues_var="$4"
-  local kind caps name registry_name installed_version baseline caps_rc
+  local kind caps wasm name registry_name installed_version baseline caps_rc
   local -a found=()
   scan_lag=0 scan_drift=0 scan_checked=0
   for kind in tools channels; do
@@ -374,6 +385,23 @@ scan_baseline_lag() {  # <state_dir> <repo> <tenant> <issues_var>
         && version_is_older "$installed_version" "$baseline"; then
         found+=("$name: installed build $installed_version lags registry baseline $baseline (action: $ACTION $tenant)")
         scan_lag=$((scan_lag + 1))
+      fi
+    done
+    # An installed artifact whose sidecar is gone declares no identity, so
+    # nothing above mentions it and the tenant would read healthy with
+    # checked 0. Sweep the installed artifacts and report every one that
+    # cannot be identified (WI#1117). A sidecar that is present but
+    # uncontained was already reported by the loop above.
+    for wasm in "$state_dir/$kind"/*.wasm; do
+      [[ -e "$wasm" || -L "$wasm" ]] || continue
+      name="$(basename -- "$wasm" .wasm)"
+      artifact_caps_version "$state_dir" "$kind" \
+        "${name}.capabilities.json" >/dev/null
+      caps_rc=$?
+      if [[ "$caps_rc" -eq 1 ]]; then
+        found+=("$name: installed artifact has no capabilities sidecar; its build identity cannot be verified (action: $ACTION $tenant)")
+        scan_checked=$((scan_checked + 1))
+        scan_drift=$((scan_drift + 1))
       fi
     done
   done
