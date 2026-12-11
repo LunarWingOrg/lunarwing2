@@ -30,6 +30,10 @@ REVIEWED_PG_IMAGE = (
     "docker.io/pgvector/pgvector:pg16@sha256:"
     "484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f"
 )
+# WI#1126: the digest alone identifies the reviewed build, so a pin is accepted
+# under any registry prefix and with or without a tag in front of it.
+REVIEWED_PG_DIGEST = REVIEWED_PG_IMAGE.partition("@")[2].partition(":")[2]
+DEV_PG_IMAGE_DEFAULT = "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}"
 DEV_COMPOSE = ROOT / "ic" / "docker-compose.yml"
 XMPP_TEST_ENV = ROOT / "ic" / "scripts" / "lunarwing-xmpp-test-env.sh"
 EXTERNAL_WORKER_SOURCE = ROOT / "ic" / "src" / "orchestrator" / "external_worker.rs"
@@ -4168,6 +4172,176 @@ def validate_ci_tool_image_pins(merged: dict, variables: dict[str, str], errors:
     validate_dev_pg_image_pins(errors)
 
 
+# WI#1126: the dev pgvector gate has to read the effective configuration, not
+# the first text match. YAML anchors and `<<:` merge keys resolve to the image
+# `docker compose up` would actually pull, and a shell harness has no such
+# resolution at all — a value assigned inside a function body overrides the
+# top-level default once that function runs, so every assignment is read.
+DEV_PG_ASSIGNMENT_PATTERN = re.compile(
+    r'(?m)^[ \t]*PG_IMAGE=(?P<value>"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\s#;]+)'
+)
+DEV_PG_IMAGE_TOKEN_PATTERN = re.compile(r"(?i)pgvector(?:[/:@]|$)")
+# `image: pgvector/pgvector:pg16` and `PG_IMAGE=pgvector/pgvector:pg16` are the
+# reverts this gate exists to catch, and both are token shapes: the tag never
+# carries a `$`, a quote or a space, and anything that does is prose.
+DEV_PG_BARE_TAG_PATTERN = re.compile(
+    r"(?i)(?<![\w./-])[\w.-]+(?:[.:][\w.-]+)*/pgvector/pgvector:pg16(?![\w.:@/-])"
+)
+DEV_PG_VARIABLE_PATTERN = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
+DEV_PG_OVERRIDE_DEFAULT_PATTERN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-(?P<default>.*)\}$", re.S)
+DEV_PG_HARNESS_OVERRIDE = "LUNARWING_TEST_PG_IMAGE"
+
+
+def dev_pg_image_uses_reviewed_digest(image: str) -> bool:
+    """Whether an image reference pins the reviewed build by digest.
+
+    The digest alone identifies the reviewed build, so any registry prefix and
+    any tag (or none) in front of it is accepted; a tag-only reference is not.
+    """
+    digest = image.partition("@")[2].partition(":")[2]
+    return digest == REVIEWED_PG_DIGEST
+
+
+def load_dev_compose_services(path: pathlib.Path) -> dict:
+    """Parse a compose file into its `services` mapping, or raise ValueError.
+
+    Duplicate keys resolve the way PyYAML resolves them — last one wins — which
+    is also what compose itself does, so the returned mapping *is* the effective
+    configuration.
+    """
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        detail = getattr(error, "problem", None) or str(error).splitlines()[0]
+        raise ValueError(f"cannot parse YAML: {detail}") from None
+    if not isinstance(document, dict):
+        raise ValueError("must contain a YAML mapping")
+    services = document.get("services")
+    if not isinstance(services, dict):
+        raise ValueError("has no `services` mapping")
+    return services
+
+
+def dev_pg_default_image(image: str) -> str:
+    """The image a compose or harness value resolves to with no operator override.
+
+    `${VAR:-default}` resolves to `default` when the variable is unset, which is
+    the default this gate exists to pin; a plain reference resolves to itself.
+    """
+    match = DEV_PG_OVERRIDE_DEFAULT_PATTERN.match(image)
+    return match.group("default") if match else image
+
+
+def collect_dev_pg_assignments(text: str) -> list[str]:
+    """Every `PG_IMAGE=` value in a shell harness, in file order."""
+    values = []
+    for match in DEV_PG_ASSIGNMENT_PATTERN.finditer(text):
+        value = match.group("value")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values.append(value)
+    return values
+
+
+def dev_pg_harness_bare_tags(text: str) -> list[str]:
+    """Floating pgvector tags used outside a `PG_IMAGE` assignment.
+
+    Each `PG_IMAGE=` value is masked out of the code it is checked as, so the
+    pinned default is never scanned and a comment mentioning the tag is not
+    treated as code.
+    """
+    spans = [match.span("value") for match in DEV_PG_ASSIGNMENT_PATTERN.finditer(text)]
+    code = []
+    position = 0
+    for start, end in spans:
+        code.append(text[position:start])
+        position = end
+    code.append(text[position:])
+    return sorted({match.group(0) for chunk in code for match in DEV_PG_BARE_TAG_PATTERN.finditer(chunk)})
+
+
+def check_dev_compose_pg_image(errors: list[str]) -> None:
+    """WI#1122/WI#1126: every pgvector image in the dev compose must be pinned.
+
+    The `postgres` service must exist, must default to the reviewed digest and
+    must keep the operator override, and so must every other service pulling a
+    pgvector image — a floating sibling is the same drift.
+    """
+    if not DEV_COMPOSE.is_file():
+        errors.append("ic/docker-compose.yml missing; cannot verify the dev PostgreSQL image")
+        return
+    try:
+        services = load_dev_compose_services(DEV_COMPOSE)
+    except ValueError as error:
+        errors.append(f"ic/docker-compose.yml {error}; cannot verify the dev PostgreSQL image")
+        return
+    if "postgres" not in services:
+        errors.append(
+            "ic/docker-compose.yml has no `postgres` service; cannot verify the "
+            "dev PostgreSQL image"
+        )
+        return
+    for name, service in services.items():
+        image = image_name(service.get("image")) if isinstance(service, dict) else None
+        if image is None:
+            if name == "postgres":
+                errors.append("ic/docker-compose.yml has no literal postgres image: line")
+            continue
+        is_postgres = name == "postgres"
+        default = dev_pg_default_image(image)
+        if not is_postgres and not DEV_PG_IMAGE_TOKEN_PATTERN.search(default):
+            continue
+        if not dev_pg_image_uses_reviewed_digest(default):
+            errors.append(
+                f"ic/docker-compose.yml service {name!r} image {image!r} does not "
+                f"default to the reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
+            )
+        elif is_postgres and image != DEV_PG_IMAGE_DEFAULT:
+            errors.append(
+                f"ic/docker-compose.yml postgres image {image!r} must keep the "
+                f"LUNARWING_DEV_PG_IMAGE override, defaulting to {REVIEWED_PG_IMAGE!r}"
+            )
+
+
+def check_dev_pg_harness(errors: list[str]) -> None:
+    """WI#1122/WI#1126: every PostgreSQL image the XMPP harness can use is pinned.
+
+    The script has no YAML-style resolution: an assignment inside a function body
+    wins over the top-level default once that function runs, so every assignment
+    is checked, not only the first one.
+    """
+    if not XMPP_TEST_ENV.is_file():
+        errors.append(
+            "ic/scripts/lunarwing-xmpp-test-env.sh missing; cannot verify the "
+            "harness PostgreSQL image"
+        )
+        return
+    text = XMPP_TEST_ENV.read_text(encoding="utf-8")
+    assignments = collect_dev_pg_assignments(text)
+    if not assignments:
+        errors.append(
+            "ic/scripts/lunarwing-xmpp-test-env.sh has no PG_IMAGE default "
+            "resolved from LUNARWING_TEST_PG_IMAGE"
+        )
+        return
+    for image in assignments:
+        if not dev_pg_image_uses_reviewed_digest(dev_pg_default_image(image)):
+            errors.append(
+                f"XMPP test env PG_IMAGE {image!r} differs from the "
+                f"CI/reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
+            )
+    if not any(image.startswith("${" + DEV_PG_HARNESS_OVERRIDE + ":-") for image in assignments):
+        errors.append(
+            "ic/scripts/lunarwing-xmpp-test-env.sh has no PG_IMAGE default "
+            "resolved from LUNARWING_TEST_PG_IMAGE"
+        )
+    for tag in dev_pg_harness_bare_tags(text):
+        errors.append(
+            f"ic/scripts/lunarwing-xmpp-test-env.sh passes a bare {tag} to docker "
+            'run; use "$PG_IMAGE" so the harness image stays pinned'
+        )
+
+
 def validate_dev_pg_image_pins(errors: list[str]) -> None:
     """WI#1122: the dev-only PostgreSQL surfaces must default to the reviewed pin.
 
@@ -4180,49 +4354,13 @@ def validate_dev_pg_image_pins(errors: list[str]) -> None:
     Both surfaces still allow an operator override, so this checks the *default*
     each one resolves to and rejects a tag-only default outright: a floating tag
     silently crosses extension majors and Debian releases again.
-    """
-    if not DEV_COMPOSE.is_file():
-        errors.append("ic/docker-compose.yml missing; cannot verify the dev PostgreSQL image")
-    else:
-        match = re.search(
-            r"(?m)^\s*image:\s*(\S+)\s*$",
-            DEV_COMPOSE.read_text(encoding="utf-8"),
-        )
-        if match is None:
-            errors.append("ic/docker-compose.yml has no literal postgres image: line")
-        elif match.group(1) != "${LUNARWING_DEV_PG_IMAGE:-" + REVIEWED_PG_IMAGE + "}":
-            errors.append(
-                f"ic/docker-compose.yml postgres image {match.group(1)!r} does not "
-                f"default to the reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
-            )
 
-    if not XMPP_TEST_ENV.is_file():
-        errors.append(
-            "ic/scripts/lunarwing-xmpp-test-env.sh missing; cannot verify the "
-            "harness PostgreSQL image"
-        )
-    else:
-        text = XMPP_TEST_ENV.read_text(encoding="utf-8")
-        match = re.search(
-            r'(?m)^PG_IMAGE="\$\{LUNARWING_TEST_PG_IMAGE:-([^}]+)\}"$',
-            text,
-        )
-        if match is None:
-            errors.append(
-                "ic/scripts/lunarwing-xmpp-test-env.sh has no PG_IMAGE default "
-                "resolved from LUNARWING_TEST_PG_IMAGE"
-            )
-        elif match.group(1) != REVIEWED_PG_IMAGE:
-            errors.append(
-                f"XMPP test env PG_IMAGE {match.group(1)!r} differs from the "
-                f"CI/reviewed pgvector image {REVIEWED_PG_IMAGE!r}"
-            )
-        elif re.search(r"(?m)^\s+pgvector/pgvector:pg16\s", text):
-            errors.append(
-                "ic/scripts/lunarwing-xmpp-test-env.sh passes a bare "
-                "pgvector/pgvector:pg16 to docker run; use \"$PG_IMAGE\" so the "
-                "harness image stays pinned"
-            )
+    WI#1126: the check reads the effective configuration — the parsed `postgres`
+    service and every pgvector sibling, every `PG_IMAGE` assignment — instead of
+    the first `image:` line and the first `PG_IMAGE=` line in the file.
+    """
+    check_dev_compose_pg_image(errors)
+    check_dev_pg_harness(errors)
 
 
 def validate_stage_consistency(root: dict, errors: list[str]) -> None:
