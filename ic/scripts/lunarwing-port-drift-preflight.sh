@@ -216,6 +216,13 @@ tenant_vision_external() { # <tenant>
       '.tenants[$name].vision.mode // "local"' "$PORTS_REGISTRY" 2>/dev/null || true)" == "external" ]]
 }
 
+# WI#1136: an explicit `disabled` mode means the tenant runs no vision service,
+# so there is no quadlet to drift and no VISION_SERVICE_URL to check.
+tenant_vision_disabled() { # <tenant>
+  [[ "$(jq -r --arg name "$1" \
+      '.tenants[$name].vision.mode // "local"' "$PORTS_REGISTRY" 2>/dev/null || true)" == "disabled" ]]
+}
+
 # ── Check helpers ─────────────────────────────────────────────────────────────
 
 # Bare numeric env key vs a registry slot. Wrong value → FAIL (patch-env
@@ -508,7 +515,8 @@ check_quadlets() { # <tenant>
     check_quadlet_ports "$qdir/lunarwing-voice-${name}.container" "voice quadlet" \
       "$(registry_port voice_service)" "$(registry_port voice_health)"
   fi
-  if ! tenant_vision_external "$name" && [[ -n "$(registry_port vision_service)" ]]; then
+  if ! tenant_vision_external "$name" && ! tenant_vision_disabled "$name" \
+      && [[ -n "$(registry_port vision_service)" ]]; then
     check_quadlet_ports "$qdir/lunarwing-vision-${name}.container" "vision quadlet" \
       "$(registry_port vision_service)" "$(registry_port vision_health)"
   fi
@@ -541,18 +549,26 @@ check_tenant() {
   fi
 
   local env_dir darkirc_on=false proxy_on=false voice_on=false vision_external=false
+  local vision_off=false
   env_dir="$(tenant_lw_root "$name")/env"
   tenant_flag "$name" enable_darkirc && darkirc_on=true
   tenant_flag "$name" enable_proxy && proxy_on=true
   tenant_flag "$name" enable_voice && voice_on=true
   tenant_vision_external "$name" && vision_external=true
+  tenant_vision_disabled "$name" && vision_off=true
 
   if ! require_file "$env_dir/lunarwing.env" "env file"; then
     say ""
     return 0
   fi
 
-  check_main_env "$env_dir/lunarwing.env" "$darkirc_on" "$vision_external" "$voice_on"
+  # WI#1136: a disabled tenant renders no VISION_* keys, so there is no
+  # registry port to compare them against.
+  if [[ "$vision_off" == true ]]; then
+    check_main_env "$env_dir/lunarwing.env" "$darkirc_on" "true" "$voice_on"
+  else
+    check_main_env "$env_dir/lunarwing.env" "$darkirc_on" "$vision_external" "$voice_on"
+  fi
 
   if require_file "$env_dir/xmpp-bridge.env" "xmpp-bridge.env"; then
     check_bind_port "$env_dir/xmpp-bridge.env" XMPP_BRIDGE_BIND bridge

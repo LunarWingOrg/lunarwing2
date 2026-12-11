@@ -236,7 +236,7 @@ tenant_writer_services() {
   if tenant_darkirc_enabled "$name"; then
     printf '%s\n' "lunarwing-darkirc-adapter-${name}" "lunarwing-darkirc-${name}"
   fi
-  if ! tenant_vision_external "$name"; then
+  if tenant_vision_local "$name"; then
     [[ "$INIT_SYSTEM" != openrc ]] || printf '%s\n' "lunarwing-vision-${name}-sup"
     printf '%s\n' "lunarwing-vision-${name}"
   fi
@@ -265,7 +265,7 @@ tenant_writer_containers() {
     printf 'lunarwing-%s-%s\n' "$worker" "$name"
     worker_task_container_name "$worker" "$name"
   done
-  tenant_vision_external "$name" || printf 'lunarwing-vision-%s\n' "$name"
+  tenant_vision_local "$name" && printf 'lunarwing-vision-%s\n' "$name"
 }
 
 container_name_list_has() {
@@ -711,7 +711,7 @@ add_tenant() {
     say ""
   fi
 
-  if ! tenant_vision_external "$name" \
+  if tenant_vision_local "$name" \
       && ! "$CONTAINER_RT" image inspect "$VISION_SIDECAR_IMAGE" &>/dev/null; then
     build_vision_sidecar_image || true
   fi
@@ -2666,7 +2666,9 @@ status_tenant() {
   worker_config_consistency "$name" || true
 
   local vision_container="lunarwing-vision-$name"
-  if tenant_vision_external "$name"; then
+  if tenant_vision_disabled "$name"; then
+    say "LunarVision: disabled for this tenant (no sidecar, no external instance)"
+  elif tenant_vision_external "$name"; then
     local external_vision_url
     external_vision_url="$(tenant_vision_external_url "$name")"
     if _external_vision_endpoint_healthy "$external_vision_url"; then
@@ -2712,7 +2714,7 @@ status_tenant() {
     # Sidecars are supervised for every rootless Podman systemd deployment:
     # Quadlet where supported, otherwise a managed podman-wait fallback unit.
     if [[ "$MT_ROOTLESS" == "true" && "$CONTAINER_RT" == "podman" ]]; then
-      tenant_vision_external "$name" || svcs+=("lunarwing-vision-${name}")
+      tenant_vision_local "$name" && svcs+=("lunarwing-vision-${name}")
       tenant_voice_enabled "$name" && svcs+=("lunarwing-voice-${name}")
     fi
     # PostgreSQL and workers use Quadlet only when the Podman version supports it.
@@ -2727,7 +2729,7 @@ status_tenant() {
   else
     local rc_svcs=("lunarwing-pg-${name}" "lunarwing-pg-${name}-sup" "lunarwing-${name}" "xmpp-bridge-${name}" "lunarwing-proxy-${name}" \
                    "lunarwing-weechat-${name}" "lunarwing-weechat-adapter-${name}")
-    if ! tenant_vision_external "$name"; then
+    if tenant_vision_local "$name"; then
       rc_svcs+=("lunarwing-vision-${name}" "lunarwing-vision-${name}-sup")
     fi
     if tenant_darkirc_enabled "$name"; then

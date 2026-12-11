@@ -921,6 +921,14 @@ _reconcile_vision_container() {
 
 start_tenant_vision() {
   local name="$1" vision_port health_port env_path container contract quadlet_file external_url
+  # WI#1136: a disabled tenant has no sidecar and no external instance. Starting
+  # one is not "harmless" — it would create a container and units for a service
+  # the operator declared absent, and re-provision would then flip the health
+  # check back to probing a port nobody wanted.
+  if tenant_vision_disabled "$name"; then
+    say "LunarVision disabled for $name; no sidecar started"
+    return 0
+  fi
   if tenant_vision_external "$name"; then
     external_url="$(tenant_vision_external_url "$name")"
     external_url="$(_normalize_external_vision_url "$external_url")" || {
@@ -989,6 +997,13 @@ start_tenant_vision() {
 
 stop_tenant_vision() {
   local name="$1" container="lunarwing-vision-${1}" running
+  # WI#1136: still stop/remove any leftover runtime — a tenant flipped to
+  # disabled after a sidecar existed must not keep it running. Only skip when
+  # there is nothing to tear down.
+  if tenant_vision_disabled "$name" && ! _ctr_inspect "$name" "$container" &>/dev/null; then
+    say "LunarVision disabled for $name; nothing to stop"
+    return 0
+  fi
   if tenant_vision_external "$name"; then
     say "external LunarVision remains operator-managed for $name"
     return 0
