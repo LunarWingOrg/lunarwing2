@@ -75,6 +75,14 @@ esac
 # requires GOTIFY_TOKEN to be non-empty before delivery is attempted.
 NOTIFY_SCRIPT="${SELF_HEAL_NOTIFY_SCRIPT:-$SCRIPT_DIR/send-notification.sh}"
 
+# WI#1133: how often the "escalation tier is dead" ERROR repeats while the token
+# stays blank. Daily keeps it out of every tick's noise while still landing in
+# any journal an operator reads; invalid values fall back to the default.
+UNCONFIGURED_WARN_INTERVAL="${SELF_HEAL_UNCONFIGURED_WARN_INTERVAL:-86400}"
+case "$UNCONFIGURED_WARN_INTERVAL" in
+    *[!0-9]*|'') UNCONFIGURED_WARN_INTERVAL=86400 ;;
+esac
+
 # Post-restart verification: re-run the component's health-*.sh and parse
 # .status (deeper than is-active). Set false to use is-active only.
 VERIFY_HEALTH="${SELF_HEAL_VERIFY_HEALTH:-true}"
@@ -818,6 +826,43 @@ _cooldown_file() {
     printf '%s/.last_escalation_page.%s' "$SELF_HEAL_STATE_DIR" "$key"
 }
 
+# WI#1133: is paging switched off on purpose? Mirrors send-notification.sh, which
+# owns the same decision; anything else (including unset) is NOT an opt-out, so
+# a pre-sentinel health.env with a blank token still reads as a defect.
+_notify_opted_out() {
+    case "${GOTIFY_ENABLED:-true}" in
+        false|no|off|0) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# WI#1133: say loudly, at most once a day, that the escalation tier is dead.
+# Every tick used to log the same one-line WARNING, which is invisible during a
+# green period — the exact window in which this must be noticed. The stamp
+# lives beside the cooldown sidecars; a stamp we cannot write degrades to
+# logging every tick, which is still better than silence.
+_warn_unconfigured_notifications() {
+    local svc="${1:-}" stamp now last age
+    stamp="$SELF_HEAL_STATE_DIR/.unconfigured_notifications.warned"
+    now="$(date +%s)"
+    if mkdir -p "$SELF_HEAL_STATE_DIR" 2>/dev/null && [[ -f "$stamp" ]]; then
+        last="$(cat "$stamp" 2>/dev/null || printf '0')"
+        [[ "$last" =~ ^[0-9]+$ ]] || last=0
+        age=$((now - last))
+        if [[ "$last" -gt 0 && "$age" -ge 0 && "$age" -lt "$UNCONFIGURED_WARN_INTERVAL" ]]; then
+            log "WARNING: escalation page for ${svc:-this service} not delivered (GOTIFY_TOKEN blank; already warned ${age}s ago)"
+            return 0
+        fi
+    fi
+    log "ERROR: the self-heal escalation tier is DEAD: GOTIFY_TOKEN is blank in the health pipeline config, so NO page is ever delivered."
+    log "ERROR: monitor_only components (runtime, knowledge, disk, worker_egress) can only escalate — their failures are currently invisible to you."
+    log "ERROR: fix: set GOTIFY_TOKEN in /etc/lunarwing/health.env (or re-run add-tenant/upgrade-tenant with LUNARWING_MT_GOTIFY_TOKEN exported); set GOTIFY_ENABLED=false only if you really want no paging."
+    log_action "ESCALATE_PAGE_UNDELIVERABLE reason=gotify_token_blank target=${svc:-unknown}"
+    if mkdir -p "$SELF_HEAL_STATE_DIR" 2>/dev/null; then
+        printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
+    fi
+}
+
 _send_notification() {
     local status="$1" report_path="$2" svc="${3:-}"
     local notify_script="$NOTIFY_SCRIPT" cooldown_file="" now last age
@@ -850,7 +895,17 @@ _send_notification() {
         #
         # Guard with timeout so a hung Gotify endpoint can't stall the self-heal tick.
         if [[ "$notify_script" == "$SCRIPT_DIR/send-notification.sh" && -z "${GOTIFY_TOKEN:-}" ]]; then
-            log "WARNING: GOTIFY_TOKEN is not set; escalation page was not delivered"
+            # WI#1133: a blank token with no GOTIFY_ENABLED=false opt-out is a
+            # provisioning defect, and the escalation tier is the last line of
+            # defense for monitor_only components (runtime, knowledge, disk...),
+            # whose ONLY action is to page. The old one-line WARNING repeated on
+            # every tick in a journal nobody reads during a green period, so
+            # raise it once per day to ERROR with the consequence and the fix.
+            if _notify_opted_out; then
+                log "NOTICE: GOTIFY_ENABLED=false; escalation page for ${svc:-this service} suppressed by configuration"
+            else
+                _warn_unconfigured_notifications "$svc"
+            fi
         elif command -v timeout >/dev/null 2>&1; then
             if timeout "${ESCALATE_TIMEOUT}" "$notify_script" "$status" "$report_path" >&2; then
                 delivered=true
