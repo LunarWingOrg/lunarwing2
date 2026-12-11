@@ -534,6 +534,75 @@ assert_contains "$output" "corrupt or unreadable" \
 rm -f "$trav_state/tools/extension-artifacts.json" "$evil_json" \
   "$repo/registry/tools/stale.json"
 
+# ── WI#1125: the record path itself must go through the contained open ─────
+# WI#1116 closed the .wasm/sidecar open; the record file was still opened by
+# bare path behind a `-f` gate, so a tenant flipping the record regular<->FIFO
+# parked root here with no timeout of its own (the orchestrator's outer timeout
+# turned the whole component into `unknown` with no cause), and `-f` followed
+# symlinks, so a record the tenant pointed out of tree was accepted.
+record_race_state="$FIXTURE/record-race-state"
+mkdir -p "$record_race_state/tools"
+printf 'shell component\n' >"$record_race_state/tools/shell-tool.wasm"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$record_race_state/tools/shell-tool.capabilities.json"
+printf '%s\n' '{"version":1,"release":"2.2.4","artifacts":{}}' \
+  >"$record_race_state/tools/real-record"
+mkfifo "$record_race_state/tools/pipe-record"
+record_flipper() {
+  while :; do
+    ln -sfn real-record "$record_race_state/tools/extension-artifacts.json" 2>/dev/null || true
+    ln -sfn pipe-record "$record_race_state/tools/extension-artifacts.json" 2>/dev/null || true
+  done
+}
+record_flipper &
+record_flipper_pid=$!
+record_hangs=0
+for _ in $(seq 1 12); do
+  timeout 20 bash -c '
+    SELF_HEAL_TENANTS_FILE="$1" \
+    HEALTH_EXTENSION_ARTIFACTS_STATE_ROOT="$2" \
+    HEALTH_EXTENSION_ARTIFACTS_REPO_ROOT="$3" \
+    HEALTH_EXTENSION_ARTIFACTS_TENANTS_FILE="$1" \
+      bash "$4" >/dev/null
+  ' _ "$registry" "$record_race_state" "$repo" "$CHECK"
+  [[ "$?" -eq 124 ]] && record_hangs=$((record_hangs + 1))
+done
+kill "$record_flipper_pid" 2>/dev/null || true
+wait "$record_flipper_pid" 2>/dev/null || true
+assert_eq "$record_hangs" "0" \
+  "a record path flipped to a FIFO never blocks the health tick"
+
+# A record symlinked out of tree is refused, never read as provenance.
+link_record_state="$FIXTURE/link-record-state"
+mkdir -p "$link_record_state/tools"
+printf 'shell component\n' >"$link_record_state/tools/shell-tool.wasm"
+printf '%s\n' '{"version":"2.2.4","wit_version":"0.3.0"}' \
+  >"$link_record_state/tools/shell-tool.capabilities.json"
+outside_record="$FIXTURE/outside-record.json"
+printf '%s\n' '{"version":1,"release":"2.2.4","artifacts":{}}' >"$outside_record"
+ln -s "$outside_record" "$link_record_state/tools/extension-artifacts.json"
+output="$(run_check "$link_record_state" "$repo")"; rc=$?
+assert_eq "$rc" "1" "a record symlinked out of tree degrades the check"
+assert_contains "$output" "is not a contained regular file inside" \
+  "the symlinked record is reported instead of read"
+assert_eq "$(jq -r '.metrics.instances[0].record' <<<"$output")" "false" \
+  "an out-of-tree symlinked record is never reported as a present record"
+
+# A real record at the same path still verifies through the contained open.
+rm -f "$link_record_state/tools/extension-artifacts.json"
+link_sha="$(sha256sum "$link_record_state/tools/shell-tool.wasm" | awk '{print $1}')"
+jq -n --arg release "2.2.4" --arg commit "$commit" --arg sha "$link_sha" \
+  '{version:1,release:$release,source_commit:$commit,artifacts:{
+      "shell-tool":{kind:"tool",file:"shell-tool.wasm",sha256:$sha,bytes:16,
+        artifact_version:"2.2.4",registry_version:"2.2.4",source:"tools-src/shell",
+        release:$release,source_commit:$commit,registry_name:"shell",
+        registry_kind:"tools",rebuilt:true}}}' \
+  >"$link_record_state/tools/extension-artifacts.json"
+output="$(run_check "$link_record_state" "$repo")"; rc=$?
+assert_eq "$rc" "0" "a contained record still verifies"
+assert_eq "$(jq -r '.metrics.instances[0].record' <<<"$output")" "true" \
+  "a contained record is reported present"
+
 # ── No state directory is not a failure ─────────────────────────────────────
 output="$(run_check "$FIXTURE/missing-state" "$repo")"; rc=$?
 assert_eq "$rc" "0" "a tenant without a state directory stays healthy"

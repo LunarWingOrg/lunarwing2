@@ -1125,6 +1125,125 @@ else
   ok "the normalizer refuses a non-directory"
 fi
 
+# --- WI#1125: the record path itself must go through the contained open ---
+# WI#1116 closed the .wasm/sidecar open; the record file was still opened by
+# bare path behind a `-f` gate. A tenant flipping the record regular<->FIFO
+# must never park root, and a record symlinked out of tree must never be read
+# as provenance.
+record_race_state="$ROOT/record-race-state"
+mkdir -p "$record_race_state/tools"
+printf '{"version":1,"artifacts":{}}\n' >"$record_race_state/tools/real-record"
+mkfifo "$record_race_state/tools/pipe-record"
+record_flipper() {
+  while :; do
+    ln -sfn real-record "$record_race_state/tools/extension-artifacts.json" 2>/dev/null || true
+    ln -sfn pipe-record "$record_race_state/tools/extension-artifacts.json" 2>/dev/null || true
+  done
+}
+record_flipper &
+record_flipper_pid=$!
+record_race_hangs=0
+record_race_other=0
+for _ in $(seq 1 40); do
+  record_race_out="$(timeout 5 bash -c '
+    set -uo pipefail
+    say() { printf "%s\n" "$*"; }
+    source "$1/mt-admin-lib/18-extension-artifacts.sh"
+    extension_artifact_record_open "$2"
+    rc=$?
+    extension_artifact_record_close "${EXTENSION_ARTIFACT_RECORD_FD:-}"
+    printf "rc=%s\n" "$rc"
+  ' _ "$SCRIPTS_DIR" "$record_race_state" 2>&1)"
+  [[ "$?" -eq 124 ]] && record_race_hangs=$((record_race_hangs + 1))
+  case "$record_race_out" in
+    *"rc=0"* | *"rc=2"*) ;;
+    *) record_race_other=$((record_race_other + 1)) ;;
+  esac
+done
+kill "$record_flipper_pid" 2>/dev/null || true
+wait "$record_flipper_pid" 2>/dev/null || true
+assert_eq "$record_race_hangs" "0" \
+  "a record path flipped to a FIFO never blocks the record open"
+assert_eq "$record_race_other" "0" \
+  "every flipped record open is a contained read or a refusal"
+
+# The same flip must not wedge the readers that reach the record by name.
+record_read_hangs=0
+record_read_other=0
+record_flipper &
+record_flipper_pid=$!
+for _ in $(seq 1 20); do
+  record_read_out="$(timeout 5 bash -c '
+    set -uo pipefail
+    say() { printf "%s\n" "$*"; }
+    source "$1/mt-admin-lib/18-extension-artifacts.sh"
+    printf "rel=%s\n" "$(extension_artifact_recorded_release "$2" shell-tool)"
+    printf "prior=%s\n" "$(extension_artifact_prior_entry "$2" shell-tool)"
+  ' _ "$SCRIPTS_DIR" "$record_race_state" 2>&1)"
+  [[ "$?" -eq 124 ]] && record_read_hangs=$((record_read_hangs + 1))
+  case "$record_read_out" in
+    *"rel="* | *"prior="*) ;;
+    *) record_read_other=$((record_read_other + 1)) ;;
+  esac
+done
+kill "$record_flipper_pid" 2>/dev/null || true
+wait "$record_flipper_pid" 2>/dev/null || true
+assert_eq "$record_read_hangs" "0" \
+  "recorded_release and prior_entry never block on a flipping record"
+assert_eq "$record_read_other" "0" \
+  "recorded_release and prior_entry always answer a flipping record"
+
+# A static FIFO at the record path is refused by the contained open. It is
+# reached by the pre-open `-f` gate first (rc 1, the same "no record" the old
+# gate reported), so verify reports the record as absent and runs the
+# record-independent scan instead of parking root on a writer that never comes.
+fifo_record_state="$ROOT/fifo-record-state"
+mkdir -p "$fifo_record_state/tools"
+mkfifo "$fifo_record_state/tools/extension-artifacts.json"
+fifo_record_out="$(timeout 10 bash -c '
+  set -uo pipefail
+  say() { printf "%s\n" "$*"; }
+  source "$1/mt-admin-lib/18-extension-artifacts.sh"
+  extension_artifact_record_open "$2"
+  printf "rc=%s\n" "$?"
+  extension_artifacts_verify "$2" "$3"
+' _ "$SCRIPTS_DIR" "$fifo_record_state" "$repo" 2>&1 || true)"
+assert_contains "$fifo_record_out" "rc=2" "a FIFO at the record path is refused"
+assert_contains "$fifo_record_out" "no installed-artifact record at" \
+  "verify reports the unopenable record as absent, never as a hang"
+assert_contains "$fifo_record_out" "UNVERIFIED" \
+  "a flipping-free FIFO record still fails verification closed"
+
+# A record symlinked out of tree is never accepted as provenance: `-f`
+# follows symlinks, so the tenant could otherwise point root at a JSON it
+# chose.
+link_record_state="$ROOT/link-record-state"
+mkdir -p "$link_record_state/tools"
+outside_record="$ROOT/outside-record.json"
+printf '{"version":1,"artifacts":{}}\n' >"$outside_record"
+ln -s "$outside_record" "$link_record_state/tools/extension-artifacts.json"
+link_record_out="$(timeout 10 bash -c '
+  set -uo pipefail
+  say() { printf "%s\n" "$*"; }
+  source "$1/mt-admin-lib/18-extension-artifacts.sh"
+  extension_artifact_record_open "$2"
+  printf "rc=%s\n" "$?"
+  extension_artifacts_verify "$2" "$3"
+' _ "$SCRIPTS_DIR" "$link_record_state" "$repo" 2>&1 || true)"
+assert_contains "$link_record_out" "rc=2" \
+  "a record symlinked out of tree is refused, not followed"
+assert_contains "$link_record_out" "is not a contained regular file" \
+  "verify reports the symlinked record instead of reading it"
+
+# A real record still reads through the contained descriptor.
+rm -f "$link_record_state/tools/extension-artifacts.json"
+printf '{"version":1,"release":"2.2.4","artifacts":{"shell-tool":{"release":"2.2.2"}}}\n' \
+  >"$link_record_state/tools/extension-artifacts.json"
+assert_eq "$(extension_artifact_recorded_release "$link_record_state" shell-tool)" "2.2.2" \
+  "a contained record still reports its recorded release"
+assert_eq "$(extension_artifact_prior_entry "$link_record_state" shell-tool)" \
+  '{"release":"2.2.2"}' "a contained record still yields its prior entry"
+
 if [[ "$fail" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$fail"
   exit 1
