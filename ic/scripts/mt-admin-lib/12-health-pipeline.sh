@@ -188,6 +188,39 @@ health_env_reconcile_line() {  # <KEY> <VALUE>
   say "reconciled ${key}=${value} in $HEALTH_ENV_FILE"
 }
 
+# WI#1133: fill a key that is DECLARED BUT BLANK and never touch one an
+# operator filled in. health_env_reconcile_line overwrites unconditionally and
+# prints its value, which is right for booleans and wrong for a credential:
+# an operator-supplied GOTIFY_TOKEN must survive every upgrade, and the token
+# itself must never reach the log. The value travels through ENVIRON (not
+# `awk -v`) so a token containing a backslash is not rewritten by awk's escape
+# processing. An absent key is appended; an already-filled key is left alone.
+health_env_fill_blank_line() {  # <KEY> <VALUE>
+  local key="$1" value="$2" current _tmp
+  [[ -n "$value" ]] || return 0
+  if grep -q "^${key}=" "$HEALTH_ENV_FILE"; then
+    current="$(sed -n "s/^${key}=//p" "$HEALTH_ENV_FILE" | head -n1)"
+    [[ -z "$current" ]] || return 0
+  fi
+  _tmp="$(mktemp "$(dirname "$HEALTH_ENV_FILE")/.health-env.XXXXXX")" || return 1
+  if ! HEALTH_ENV_FILL_KEY="$key" HEALTH_ENV_FILL_VALUE="$value" awk '
+      index($0, ENVIRON["HEALTH_ENV_FILL_KEY"] "=") == 1 && !done {
+        print ENVIRON["HEALTH_ENV_FILL_KEY"] "=" ENVIRON["HEALTH_ENV_FILL_VALUE"]
+        done = 1
+        next
+      }
+      { print }
+      END { if (!done) print ENVIRON["HEALTH_ENV_FILL_KEY"] "=" ENVIRON["HEALTH_ENV_FILL_VALUE"] }
+    ' "$HEALTH_ENV_FILE" >"$_tmp"; then
+    rm -f "$_tmp"
+    return 1
+  fi
+  chmod --reference="$HEALTH_ENV_FILE" "$_tmp" || { rm -f "$_tmp"; return 1; }
+  chown --reference="$HEALTH_ENV_FILE" "$_tmp" 2>/dev/null || true
+  mv -f "$_tmp" "$HEALTH_ENV_FILE" || { rm -f "$_tmp"; return 1; }
+  say "filled a previously blank ${key} in $HEALTH_ENV_FILE"
+}
+
 # Keep the optional OpenRC listener on the same report directory as the
 # exporter. The listener is installed separately, so an absent confd is not an
 # error and must not cause us to install one implicitly.
@@ -507,6 +540,17 @@ ensure_health_pipeline() {
   # that silently drops every existing tenant's unit checks.
   local service_manager
   service_manager="$(health_service_manager_of_record)"
+  # WI#1133: a blank token used to be written silently, so "the operator does
+  # not want paging", "the operator forgot to export it" and "the export failed
+  # to interpolate" all produced the same ambiguous `GOTIFY_TOKEN=` line. Say
+  # what the blank token costs. The file records GOTIFY_ENABLED=true: a blank
+  # token is a defect until the operator says otherwise, so the readers treat
+  # it as one. Recording false here would manufacture an opt-out nobody
+  # expressed and re-mask the dead escalation tier.
+  local health_gotify_enabled=true
+  if [[ -z "$HEALTH_GOTIFY_TOKEN" ]]; then
+    say "WARNING: no Gotify token for the health pipeline: self-heal escalations will not be delivered; export LUNARWING_MT_GOTIFY_TOKEN and re-run add-tenant/upgrade-tenant to enable paging, or set GOTIFY_ENABLED=false in $HEALTH_ENV_FILE if you really want none"
+  fi
   if [[ ! -f "$HEALTH_ENV_FILE" ]]; then
     ( umask 077
       cat >"$HEALTH_ENV_FILE" <<ENVEOF
@@ -583,6 +627,13 @@ SELF_HEAL_MAX_REPORT_AGE=$(( HEALTH_INTERVAL_MIN * 60 * 4 ))
 # SELF_HEAL_NETBIRD_REMEDIATE=false
 
 # Escalation notifications (fill in to enable Gotify pushes).
+# WI#1133: GOTIFY_ENABLED is the explicit "operator opted out" sentinel. A
+# blank token WITHOUT this sentinel is a provisioning defect, not a preference,
+# so the readers can tell "no paging wanted" from "paging is silently dead".
+# A blank token below leaves this true on purpose: it is a provisioning defect
+# until you say otherwise. Set it to false ONLY to declare that you want no
+# paging at all; the health report then stops reporting the gap.
+GOTIFY_ENABLED=$health_gotify_enabled
 GOTIFY_URL=$HEALTH_GOTIFY_URL
 GOTIFY_TOKEN=$HEALTH_GOTIFY_TOKEN
 ENVEOF
@@ -643,6 +694,26 @@ ENVEOF
   # block because a fresh install already wrote the values above.
   health_env_reconcile_line HEALTH_WORKER_EGRESS_RUNTIME "$egress_runtime"
   health_env_reconcile_line HEALTH_WORKER_EGRESS_ROOTLESS "$egress_rootless"
+  # WI#1133: the escalation config must converge on both paths. A host
+  # provisioned before the token was exported kept its blank `GOTIFY_TOKEN=`
+  # forever because the preserve branch reconciled nothing else; fill a blank
+  # in place so no operator has to delete the file by hand. An operator-filled
+  # token is never touched, and the value is never printed.
+  health_env_fill_blank_line GOTIFY_TOKEN "$HEALTH_GOTIFY_TOKEN"
+  health_env_fill_blank_line GOTIFY_URL "$HEALTH_GOTIFY_URL"
+  # The sentinel describes the file, never mt-admin's own environment: a blank
+  # token with no token to supply stays enabled=true, which is what makes the
+  # readers treat it as a provisioning defect. Writing false here would record
+  # a preference nobody expressed and re-mask the dead escalation tier — the
+  # exact failure this work item is about.
+  if grep -q '^GOTIFY_TOKEN=.' "$HEALTH_ENV_FILE" 2>/dev/null; then
+    health_env_reconcile_line GOTIFY_ENABLED true
+  elif [[ -z "$HEALTH_GOTIFY_TOKEN" ]]; then
+    # No token anywhere and nothing to fill it with: keep the defect visible.
+    health_env_reconcile_line GOTIFY_ENABLED true
+  fi
+  # Otherwise an operator-declared GOTIFY_ENABLED=false is left exactly as
+  # written; mt-admin never invents an opt-out on the operator's behalf.
   if [[ "$INIT_SYSTEM" == "openrc" ]]; then
     health_metrics_confd_reconcile
   fi
