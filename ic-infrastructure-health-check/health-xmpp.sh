@@ -154,10 +154,10 @@ count_sessions() {
 # are captured here in the parent shell so the reason survives into `issues`
 # (appending to `issues` inside the command substitution would discard it).
 connect_out="$(check_connection 2>&1)"
-connected="$(printf '%s\n' "$connect_out" | head -n 1)"
+connected="${connect_out%%$'\n'*}"
 if [ "$connected" != "true" ]; then
-    connect_reason="$(printf '%s\n' "$connect_out" | tail -n +2 \
-        | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    connect_reason="$(printf '%s' "${connect_out#*$'\n'}" \
+        | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')" || connect_reason=""
     issues+=("XMPP server $XMPP_SERVER:$XMPP_PORT unreachable: ${connect_reason:-no response}")
 fi
 latency_ms=$(measure_latency)
