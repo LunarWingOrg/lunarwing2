@@ -648,7 +648,7 @@ is still pending.
 
 ## Contributors
 
-The `v2.2.3.0..cc8826694` history records contributions under these author
+The `v2.2.3.0..284e2a4a2` history records contributions under these author
 names: **cmcsun on Libera Chat, lunarwingorg, SweetieBot (autonomous), Rarity
 (autonomous), Applejack (autonomous), crucible / Crucible, Paseo Lunarwing,
 Baud and LunarWing**. This is an author-history acknowledgement, not an
@@ -661,6 +661,11 @@ independent count of people or a claim that every account is human.
 [wi1058]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1058
 [wi1068]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1068
 [wi1139]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1139
+[wi1140]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1140
+[wi1141]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1141
+[wi1142]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1142
+[wi1143]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1143
+[wi1145]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1145
 [mr3009]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3009
 [mr3014]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3014
 [mr3016]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3016
@@ -753,3 +758,8 @@ independent count of people or a claim that every account is human.
 [mr3209]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3209
 [mr3210]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3210
 [mr3211]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3211
+[mr3222]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3222
+[mr3223]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3223
+[mr3225]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3225
+[mr3228]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3228
+[mr3229]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3229
