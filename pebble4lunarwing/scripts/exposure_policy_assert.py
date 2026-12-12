@@ -27,14 +27,20 @@ LOOPBACK_FALLBACK = re.compile(r"IpAddr::from\(\s*\[\s*127\s*,\s*0\s*,\s*0\s*,\s
 # point of the variable. So any surface that can deliver it into the image
 # republishes the unauthenticated listener while the gate stays green. Every
 # such surface in the lane is scanned and must carry a loopback value.
-BIND_HOST_ENV = re.compile(r"HEALTH_BIND_HOST\s*[=:]\s*[\"']?([^\"'\s\\]+)")
-ENV_SURFACES = (
-    "Dockerfile",
-    "docker-compose.yml",
-    ".env.example",
-    "entrypoint.sh",
-    "entrypoint-split.sh",
+#
+# WI#1145: the scan must not be limited to the `NAME=value` / `NAME: value`
+# spellings, nor to a hardcoded launcher list. `ENV HEALTH_BIND_HOST 0.0.0.0`
+# (the Dockerfile legacy space form) carries no `=` or `:` and slipped through
+# entirely, and a launcher added under a new name was invisible because
+# ENV_SURFACES was a fixed tuple. Both were measured green at master.
+BIND_HOST_ENV = re.compile(
+    r"HEALTH_BIND_HOST(?:\s*[=:]\s*|\s+)[\"']?([^\"'\s\\]+)"
 )
+ENV_SURFACES = ("Dockerfile", "docker-compose.yml", ".env.example")
+# WI#1145: launchers are discovered, not listed — a new `entrypoint-*.sh` is a
+# one-line delivery surface, and the sibling lanes (lunardepth, opencode2)
+# already glob this for the same reason (pass-479/481).
+LAUNCHER_GLOB = "entrypoint*.sh"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "localhost4", "localhost6", "::1"})
 
 # WI#1143 leg N: the bypass does not even need the variable. A default
@@ -43,9 +49,47 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "localhost4", "localhost6"
 # consulted) and ROUTABLE_BIND (no array literal) all satisfied, so the env
 # pin alone cannot see it. `bind_addr` must read the environment and nothing
 # else, and no routable host may be spelled as a string in the bind path.
+#
+# WI#1145: that leg only looked at a 600-char window *before* `bind_addr_for`
+# and only at three `.or_else`/`.unwrap_or` spellings, so a default built as a
+# *constructor* (`Ipv4Addr::UNSPECIFIED`, `Ipv6Addr::UNSPECIFIED`,
+# `[0; 4].into()`, `IpAddr::from([0, 0, 0, 0])`) after the call, or an early
+# `return` ahead of the opt-in check, passed. The whole body from the env read
+# to the end of the resolver is now in scope.
 ENV_READ = re.compile(r"std::env::var\(\s*\"HEALTH_BIND_HOST\"\s*\)")
 DEFAULT_SYNTHESIS = (".or_else(", ".unwrap_or(", ".unwrap_or_default(")
+# Constructor forms of an unspecified/routable host. A string literal is
+# caught by ROUTABLE_HOST below; these are the shapes that carry no literal.
+ROUTABLE_CONSTRUCTOR = re.compile(
+    r"(?:Ipv4Addr::UNSPECIFIED"
+    r"|Ipv6Addr::UNSPECIFIED"
+    r"|\[\s*0\s*;\s*4\s*\]"
+    r"|\[\s*0\s*;\s*16\s*\]"
+    r"|\[\s*0u8\s*;\s*(?:4|16)\s*\]"
+    r"|\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)"
+    r"|to_socket_addrs"
+    r"|SocketAddr::new\([^)]*(?:UNSPECIFIED|0\s*,\s*0\s*,\s*0\s*,\s*0))"
+)
 ROUTABLE_HOST = re.compile(r"\"\s*(?:0\.0\.0\.0|::|0:0:0:0:0:0:0:0)\s*\"")
+# WI#1145: the refusal is the only backstop for the tenant-writable pebble.env,
+# so nothing in the resolver may return ahead of it.
+EARLY_RETURN = re.compile(r"\breturn\b")
+
+# Comment stripping for the env scan: the gate must not forbid *documenting*
+# the variable it deliberately allows. `# HEALTH_BIND_HOST=0.0.0.0` in
+# .env.example is a comment, not a delivery surface (WI#1145 minor).
+COMMENT_LINE = re.compile(r"^\s*#")
+INLINE_COMMENT = re.compile(r"\s#.*$")
+
+
+def strip_comments(text: str) -> str:
+    """Drop whole-line and trailing comments so documentation is not a surface."""
+    lines = []
+    for line in text.splitlines():
+        if COMMENT_LINE.match(line):
+            continue
+        lines.append(INLINE_COMMENT.sub("", line))
+    return "\n".join(lines)
 
 
 def require(text: str, needles: list[str], label: str) -> None:
@@ -98,6 +142,17 @@ def check_health_bind(root: Path) -> None:
         )
 
 
+def env_surfaces(root: Path) -> list[Path]:
+    """Every lane surface that can deliver HEALTH_BIND_HOST into the image.
+
+    WI#1145: the fixed launcher names are replaced by a glob so a launcher
+    added later is scanned without also having to be added here.
+    """
+    surfaces = [root / name for name in ENV_SURFACES]
+    surfaces.extend(sorted(root.glob(LAUNCHER_GLOB)))
+    return [path for path in surfaces if path.is_file()]
+
+
 def check_health_bind_env(root: Path) -> None:
     """WI#1143: no lane surface may deliver a routable HEALTH_BIND_HOST.
 
@@ -105,15 +160,45 @@ def check_health_bind_env(root: Path) -> None:
     environment, and ``bind_addr`` prefers the variable over the fallback, so
     an ``ENV``/``environment:``/``export`` carrying ``0.0.0.0`` republishes the
     unauthenticated listener with the gate green.
+
+    WI#1145 widened this to the Dockerfile legacy space form
+    (``ENV HEALTH_BIND_HOST 0.0.0.0``) and to every ``entrypoint*.sh`` the lane
+    ships, and stopped counting commented lines as deliveries.
     """
-    for name in ENV_SURFACES:
-        for value in BIND_HOST_ENV.findall(read(root / name)):
+    for path in env_surfaces(root):
+        for value in BIND_HOST_ENV.findall(strip_comments(read(path))):
             if value not in LOOPBACK_HOSTS:
                 raise ValueError(
-                    f"{name}: HEALTH_BIND_HOST={value!r} republishes the "
+                    f"{path.name}: HEALTH_BIND_HOST={value!r} republishes the "
                     "unauthenticated listener; the health listener is "
                     "unauthenticated and must default to loopback (WI#1131)"
                 )
+
+
+def enclosing_fn_body(text: str, index: int) -> str:
+    """Brace-matched body of the function that contains ``index``.
+
+    The resolver pins must be scoped to ``bind_addr`` itself: scanning to end
+    of file would pick up ``return Ok(..)`` in the request handler and the
+    test module, which are not part of the bind path.
+    """
+    start = text.rfind("fn ", 0, index)
+    if start == -1:
+        raise ValueError("src/health.rs: HEALTH_BIND_HOST read is not inside a function")
+    try:
+        open_brace = text.index("{", start)
+    except ValueError as error:
+        raise ValueError("src/health.rs: unparseable resolver signature") from error
+    depth = 0
+    for position in range(open_brace, len(text)):
+        char = text[position]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1:position]
+    raise ValueError("src/health.rs: unterminated resolver body")
 
 
 def check_health_bind_default(root: Path) -> None:
@@ -124,6 +209,11 @@ def check_health_bind_default(root: Path) -> None:
     and pass it straight through: a default synthesized between the read and
     the call publishes a routable listener with no variable set anywhere, and
     every source regex still matches.
+
+    WI#1145: the scope is the whole ``bind_addr`` body from the env read
+    onward — not a 600-char window *before* ``bind_addr_for`` — and it covers
+    the constructor spellings of an unspecified host, which carry no string
+    literal for ROUTABLE_HOST to see.
     """
     health_rs = read(root / "src/health.rs")
     match = ENV_READ.search(health_rs)
@@ -133,21 +223,38 @@ def check_health_bind_default(root: Path) -> None:
             "std::env::var(\"HEALTH_BIND_HOST\"); the health listener is "
             "unauthenticated and must default to loopback (WI#1131)"
         )
-    window = health_rs[match.end():match.end() + 600]
-    if "bind_addr_for" not in window:
+    body = enclosing_fn_body(health_rs, match.start())[match.end() - match.start():]
+    if "bind_addr_for" not in body:
         raise ValueError(
             "src/health.rs must pass the HEALTH_BIND_HOST read straight into "
             "bind_addr_for; an unbounded resolver is how a routable default "
             "reappears (WI#1143)"
         )
-    between = window[:window.index("bind_addr_for")]
+    before_call = body[:body.index("bind_addr_for")]
     for construct in DEFAULT_SYNTHESIS:
-        if construct in between:
+        if construct in before_call:
             raise ValueError(
                 f"src/health.rs synthesizes a default for HEALTH_BIND_HOST "
                 f"({construct}); the unauthenticated listener must resolve to "
                 "loopback when the variable is absent (WI#1143)"
             )
+    # WI#1145: a routable address may be built anywhere in the resolver, not
+    # only as a string before the call.
+    constructor = ROUTABLE_CONSTRUCTOR.search(body)
+    if constructor:
+        raise ValueError(
+            f"src/health.rs builds a routable health bind ({constructor.group(0)}); "
+            "the health listener is unauthenticated and must resolve to loopback "
+            "when the variable is absent (WI#1145)"
+        )
+    # WI#1145: the startup refusal is the only backstop for the tenant-writable
+    # pebble.env, so it must not sit behind an early return.
+    if EARLY_RETURN.search(body):
+        raise ValueError(
+            "src/health.rs returns before the routable-bind refusal can run; the "
+            "startup refusal is the only backstop for the tenant-owned pebble.env "
+            "and must be reached on every path (WI#1145)"
+        )
     for name, text in (("src/main.rs", read(root / "src/main.rs")), ("src/health.rs", health_rs)):
         routable = ROUTABLE_HOST.search(text)
         if routable:

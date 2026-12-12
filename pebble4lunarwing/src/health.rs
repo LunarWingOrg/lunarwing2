@@ -85,6 +85,13 @@ impl WorkerState {
 /// operator can opt in deliberately, and its default is container loopback
 /// — which is what the image `HEALTHCHECK` and every in-image consumer
 /// already use.
+///
+/// WI#1145: the refusal is the *only* backstop for the tenant-writable
+/// `pebble.env`, so it is applied through one funnel: every path out of this
+/// function returns the result of [`checked_bind_addr`], which re-validates
+/// the resolved address. An early `return` added above it therefore cannot
+/// publish a routable listener — the address is checked on the way out, not
+/// at one point in the middle.
 pub fn bind_addr(health_port: u16) -> SocketAddr {
     let raw = std::env::var("HEALTH_BIND_HOST").ok();
     // An unusable value falls back to loopback, which is the safe direction but
@@ -95,29 +102,37 @@ pub fn bind_addr(health_port: u16) -> SocketAddr {
             eprintln!("[health] ignoring unusable HEALTH_BIND_HOST={value:?}; binding loopback");
         }
     }
-    let addr = bind_addr_for(raw.as_deref(), health_port);
-    if !addr.ip().is_loopback() {
-        // WI#1143: no static check can close this. The source pin reads
-        // source, the env pin reads the image, and the production value
-        // arrives in a tenant-writable pebble.env outside the lane entirely —
-        // so a routable bind is refused at startup unless the operator opts
-        // in explicitly, in the same file that carries the variable.
-        let opt_in = routable_publish_opted_in(
-            std::env::var("HEALTH_BIND_HOST_ALLOW_ROUTABLE").ok().as_deref(),
-        );
-        if !opt_in {
-            eprintln!(
-                "[health] refusing to publish the unauthenticated listener on {addr}: \
-                 every peer on the tenant's worker egress network is L2-switched \
-                 straight to it and the per-tenant forward chain never sees that \
-                 traffic (WI#1131). Unset HEALTH_BIND_HOST to bind container \
-                 loopback, or set HEALTH_BIND_HOST_ALLOW_ROUTABLE=1 to opt in."
-            );
-            std::process::exit(1);
-        }
-        eprintln!("[health] HEALTH_BIND_HOST publishes the unauthenticated listener on {addr}");
+    checked_bind_addr(bind_addr_for(raw.as_deref(), health_port))
+}
+
+/// Enforce the routable-bind refusal on a resolved address (WI#1143, WI#1145).
+///
+/// No static check can close this: the source pin reads source, the env pin
+/// reads the image, and the production value arrives in a tenant-writable
+/// `pebble.env` outside the lane entirely. Refusing here — on the resolved
+/// address rather than at one statement in the caller — means the refusal
+/// covers "the resolver's default became routable" as well as "the operator
+/// set a routable variable", and no early return can bypass it.
+fn checked_bind_addr(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_loopback() {
+        return addr;
     }
-    addr
+    if routable_publish_opted_in(
+        std::env::var("HEALTH_BIND_HOST_ALLOW_ROUTABLE")
+            .ok()
+            .as_deref(),
+    ) {
+        eprintln!("[health] HEALTH_BIND_HOST publishes the unauthenticated listener on {addr}");
+        return addr;
+    }
+    eprintln!(
+        "[health] refusing to publish the unauthenticated listener on {addr}: \
+         every peer on the tenant's worker egress network is L2-switched \
+         straight to it and the per-tenant forward chain never sees that \
+         traffic (WI#1131). Unset HEALTH_BIND_HOST to bind container \
+         loopback, or set HEALTH_BIND_HOST_ALLOW_ROUTABLE=1 to opt in."
+    );
+    std::process::exit(1);
 }
 
 fn routable_publish_opted_in(raw: Option<&str>) -> bool {
@@ -267,8 +282,29 @@ mod tests {
         // WI#1143: the startup refusal must not be defeated by a stray value;
         // only the exact opt-in token opens it.
         assert!(routable_publish_opted_in(Some("1")));
-        for value in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some(" 1")] {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("yes"),
+            Some(" 1"),
+        ] {
             assert!(!routable_publish_opted_in(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn checked_bind_addr_passes_loopback_through_unchanged() {
+        // WI#1145: the refusal funnels every resolved address, so the
+        // loopback case must stay a pass-through — that is the shape the
+        // image HEALTHCHECK and every in-image consumer rely on.
+        for addr in [
+            SocketAddr::new(std::net::IpAddr::from([127, 0, 0, 1]), 8443),
+            SocketAddr::new(std::net::IpAddr::from([127, 0, 0, 2]), 9443),
+            SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 8443),
+        ] {
+            assert_eq!(checked_bind_addr(addr), addr);
         }
     }
 
