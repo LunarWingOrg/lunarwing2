@@ -31,12 +31,15 @@ failure are given negative controls that prove they can refuse one.
 
 **Draft status — 2026-12-12.** This is a first draft, not a release or a
 declaration that protected release gates passed. Claims and pins below are
-checked against development head `6681e82739b4d4f459d1b3766816cc235aebf279`,
+checked against development head `cc88266942801bb114e5bb471ed809d8c89f7dd9`,
 covering changes reachable since `v2.2.3.0`, including the `v2.2.3.1` patch.
 **Release date: not yet set.** Recheck the final tree, worker publication
-evidence, advisory state and pre-tag secret-history baseline before tagging.
+evidence and advisory state before tagging; the pre-tag secret-history
+baseline has since been re-refreshed and measured clean, so what remains is
+the tag pipeline's own `secret-history` job rather than an unpinned baseline.
 The codename and artistic starting point come from the maintainer's decision
-and the later block on [WI #1056][wi1056]; [WI #1029][wi1029] tracks this draft.
+and the later block on [WI #1056][wi1056]; [WI #1029][wi1029] tracked the
+first draft, and [WI #1139][wi1139] tracks this update.
 
 ## Highlights
 
