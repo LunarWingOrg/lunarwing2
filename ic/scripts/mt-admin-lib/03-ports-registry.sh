@@ -481,7 +481,14 @@ _tenant_has_vision_sidecar() {  # <tenant>
   # That proof is WI#688's `tenant_rootless_account_gone` — absent from the
   # local files database AND not found by the full lookup — so an account that
   # merely cannot be resolved (NSS down) still counts as present below.
-  tenant_rootless_account_gone "$name" && return 1
+  #
+  # The proof runs in a subshell for the same reason the probes do: it calls
+  # `ensure_container_runtime`, which `die`s when the host has no runtime at
+  # all, and a predicate must not be able to end the process. A false result
+  # means "not provably gone", so the container leg below still decides.
+  if ( tenant_rootless_account_gone "$name" ); then
+    return 1
+  fi
   local rt
   rt="$(detect_container_runtime 2>/dev/null || true)"
   if [[ -n "$rt" ]]; then

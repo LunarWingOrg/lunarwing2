@@ -160,6 +160,23 @@ LIVEACCT_RESOLVES=true
 GETENT_RC=2
 command sed -i '/^liveacct:/d' "$TENANT_PASSWD_FILE"
 
+# A host with no container runtime at all must not abort either: the
+# account-gone proof resolves the runtime, and that resolution `die`s. The
+# predicate answers "present" (the conservative default) instead of ending the
+# process, so the migration still completes and never dies here.
+PROBE_RT=""
+detect_container_runtime() { return 1; }
+ensure_container_runtime() { die "neither docker nor podman found; install one or set LUNARWING_CONTAINER_RUNTIME"; }
+if _tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1; then
+  pass "a host with no container runtime answers present instead of aborting"
+else
+  fail "a host with no container runtime did not return to its caller"
+fi
+detect_container_runtime() { printf 'podman'; }
+# shellcheck disable=SC2034  # Read by the sourced `_ctr` under test.
+ensure_container_runtime() { CONTAINER_RT="$PROBE_RT"; MT_ROOTLESS="$PROBE_ROOTLESS"; }
+PROBE_RT=podman
+
 # A tenant whose sidecar unit survives keeps the same answer without ever
 # reaching the container leg.
 printf '#!/sbin/openrc-run\n' >"$OPENRC_INITD_DIR/lunarwing-vision-unitter"
