@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static Pebble exposure policy checks (WI#357, WI#1131)."""
+"""Static Pebble exposure policy checks (WI#357, WI#1131, WI#1143)."""
 
 import argparse
 import re
@@ -21,6 +21,31 @@ REQUIRED_FILES = {
 BIND_CALL = re.compile(r"health::bind_addr\(\s*config\.health_port\s*\)")
 ROUTABLE_BIND = re.compile(r"\[\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\]")
 LOOPBACK_FALLBACK = re.compile(r"IpAddr::from\(\s*\[\s*127\s*,\s*0\s*,\s*0\s*,\s*1\s*\]\s*\)")
+
+# WI#1143: the three regexes above read source only, but `bind_addr` gives
+# HEALTH_BIND_HOST precedence over the loopback fallback — that is the whole
+# point of the variable. So any surface that can deliver it into the image
+# republishes the unauthenticated listener while the gate stays green. Every
+# such surface in the lane is scanned and must carry a loopback value.
+BIND_HOST_ENV = re.compile(r"HEALTH_BIND_HOST\s*[=:]\s*[\"']?([^\"'\s\\]+)")
+ENV_SURFACES = (
+    "Dockerfile",
+    "docker-compose.yml",
+    ".env.example",
+    "entrypoint.sh",
+    "entrypoint-split.sh",
+)
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "localhost4", "localhost6", "::1"})
+
+# WI#1143 leg N: the bypass does not even need the variable. A default
+# synthesized one layer above `bind_addr_for` leaves BIND_CALL (main.rs
+# untouched), LOOPBACK_FALLBACK (the helper's literal is simply never
+# consulted) and ROUTABLE_BIND (no array literal) all satisfied, so the env
+# pin alone cannot see it. `bind_addr` must read the environment and nothing
+# else, and no routable host may be spelled as a string in the bind path.
+ENV_READ = re.compile(r"std::env::var\(\s*\"HEALTH_BIND_HOST\"\s*\)")
+DEFAULT_SYNTHESIS = (".or_else(", ".unwrap_or(", ".unwrap_or_default(")
+ROUTABLE_HOST = re.compile(r"\"\s*(?:0\.0\.0\.0|::|0:0:0:0:0:0:0:0)\s*\"")
 
 
 def require(text: str, needles: list[str], label: str) -> None:
@@ -73,11 +98,72 @@ def check_health_bind(root: Path) -> None:
         )
 
 
+def check_health_bind_env(root: Path) -> None:
+    """WI#1143: no lane surface may deliver a routable HEALTH_BIND_HOST.
+
+    The source pin in :func:`check_health_bind` cannot see the image's
+    environment, and ``bind_addr`` prefers the variable over the fallback, so
+    an ``ENV``/``environment:``/``export`` carrying ``0.0.0.0`` republishes the
+    unauthenticated listener with the gate green.
+    """
+    for name in ENV_SURFACES:
+        for value in BIND_HOST_ENV.findall(read(root / name)):
+            if value not in LOOPBACK_HOSTS:
+                raise ValueError(
+                    f"{name}: HEALTH_BIND_HOST={value!r} republishes the "
+                    "unauthenticated listener; the health listener is "
+                    "unauthenticated and must default to loopback (WI#1131)"
+                )
+
+
+def check_health_bind_default(root: Path) -> None:
+    """WI#1143 leg N: the pin belongs on the resolver's default.
+
+    ``bind_addr_for``'s loopback fallback is only reached when the variable is
+    absent, so it is not the default. ``bind_addr`` must read the environment
+    and pass it straight through: a default synthesized between the read and
+    the call publishes a routable listener with no variable set anywhere, and
+    every source regex still matches.
+    """
+    health_rs = read(root / "src/health.rs")
+    match = ENV_READ.search(health_rs)
+    if match is None:
+        raise ValueError(
+            "src/health.rs must resolve HEALTH_BIND_HOST through "
+            "std::env::var(\"HEALTH_BIND_HOST\"); the health listener is "
+            "unauthenticated and must default to loopback (WI#1131)"
+        )
+    window = health_rs[match.end():match.end() + 600]
+    if "bind_addr_for" not in window:
+        raise ValueError(
+            "src/health.rs must pass the HEALTH_BIND_HOST read straight into "
+            "bind_addr_for; an unbounded resolver is how a routable default "
+            "reappears (WI#1143)"
+        )
+    between = window[:window.index("bind_addr_for")]
+    for construct in DEFAULT_SYNTHESIS:
+        if construct in between:
+            raise ValueError(
+                f"src/health.rs synthesizes a default for HEALTH_BIND_HOST "
+                f"({construct}); the unauthenticated listener must resolve to "
+                "loopback when the variable is absent (WI#1143)"
+            )
+    for name, text in (("src/main.rs", read(root / "src/main.rs")), ("src/health.rs", health_rs)):
+        routable = ROUTABLE_HOST.search(text)
+        if routable:
+            raise ValueError(
+                f"{name}: routable health bind host {routable.group(0)}; the health "
+                "listener is unauthenticated and must default to loopback (WI#1131)"
+            )
+
+
 def source_policy(root: Path) -> None:
     missing = sorted(path for path in REQUIRED_FILES if not (root / path).is_file())
     if missing:
         raise ValueError(f"missing lane files: {', '.join(missing)}")
     check_health_bind(root)
+    check_health_bind_env(root)
+    check_health_bind_default(root)
 
     bridge = read(root / "src/bridge.rs")
     require(bridge, ["lunarwing-agent-v1", "AGENT_AUTH_TOKEN_FILE"], "bridge")
