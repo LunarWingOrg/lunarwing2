@@ -59,6 +59,32 @@ _ctr_inspect() {
   _ctr "$name" container inspect "$@"
 }
 
+# WI#1142: ask a tenant's container store from a READ-ONLY predicate without
+# letting the answer end the process.
+#
+# `_ctr` dies when a rootless tenant has no account (`id -u` fails), and `die`
+# is a bare `exit 1`: it terminates the caller instead of returning to it. That
+# is right for a mutating lane, whose caller wants an abort, and wrong for a
+# predicate that only wants an answer — `_tenant_has_vision_sidecar` documents
+# "anything I cannot rule out counts as present", and every mt-admin subcommand
+# runs that predicate through `ports_registry_init`. One registry tenant with no
+# OS account made every command exit 1 and pinned the registry at v18.
+#
+# A command substitution already contains the exit; this covers the direct
+# call. The subshell's non-zero status is the caller's "could not ask", and the
+# diagnostic is dropped so a predicate stays silent. Use it from every
+# read-only `_ctr`/`_ctr_inspect` call site that must not abort the process.
+_ctr_probe() {  # <tenant> <runtime args...>
+  local name="$1"; shift
+  ( _ctr "$name" "$@" ) >/dev/null 2>&1
+}
+
+# Same containment for the typed inspect `_ctr_inspect` wraps.
+_ctr_inspect_probe() {  # <tenant> <inspect args...>
+  local name="$1"; shift
+  ( _ctr_inspect "$name" "$@" ) >/dev/null 2>&1
+}
+
 # WI#688: without its account a rootless tenant's store is unreachable (`_ctr`
 # dies on `id -u`). Never report that store stopped until the former identity
 # is proven idle; otherwise a standalone stop-pg/stop-worker can hide a live
