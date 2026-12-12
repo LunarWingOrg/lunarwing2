@@ -545,10 +545,22 @@ manifests, including the documented patch-ahead exception for multica.
    tier differs from a blank Gotify token. A tenant without a managed vision
    sidecar needs the disabled vision mode, not an unreachable default probe.
    Do not interpret a pre-smoke probe as post-workload health evidence.
+7. **Do not publish a Pebble health listener without the explicit opt-in.**
+   `bind_addr` exits 1 on a non-loopback address unless
+   `HEALTH_BIND_HOST_ALLOW_ROUTABLE=1`; the refusal now applies to the
+   resolved address, so a routable default cannot return past it. The lane
+   asserts are source- and lane-scoped checks: a tenant's own `pebble.env` is
+   outside every assert, which is why the runtime refusal is the layer that
+   matters.
+8. **Check the tenant revision before an opencode2 worker build.** A tenant in
+   `v2.1.2.0`–`v2.1.6.0` has the lane directory but no out-of-band verifier, so
+   its build skips that check and prints a WARNING that an unverified image is
+   being promoted. Upgrade the tenant to `v2.1.7.0` or newer and rebuild to
+   restore the check.
 
 ## Known Limitations
 
-This draft carries **14** limitations. It updates, rather than silently
+This draft carries **15** limitations. It updates, rather than silently
 repeats, the previous release's list.
 
 1. **NetBird custom DNS remains unsupported.** The NetBird sandbox provider
@@ -603,6 +615,13 @@ repeats, the previous release's list.
     publication, affected-tenant upgrade proof and the `secret-history` job on
     the tag pipeline must be checked at the release head, not inferred from
     this draft.
+15. **Worker exposure asserts are lane-scoped and do not bound a compromised
+    agent.** The Pebble gate reads the lane's own sources and environment
+    surfaces; the production bind value arrives in a tenant-writable
+    `pebble.env` that no assert can read, so the startup refusal is the layer
+    that covers it. An opencode2 tenant in `v2.1.2.0`–`v2.1.6.0` is promoted
+    without the out-of-band verifier and is warned, not blocked. The egress
+    allowlist remains the only boundary.
 
 ### Carried-forward cuts and deferred work
 
