@@ -10,14 +10,20 @@ source "$SCRIPT_DIR/../lunarwing-mt-admin.sh"
 
 fixture="$(mktemp -d)"
 trap 'command rm -rf "$fixture"' EXIT
-mkdir -p "$fixture/source/opencode2.4lunarwing/scripts"
+mkdir -p "$fixture/source/opencode2.4lunarwing/scripts" "$fixture/source/.gitlab/scripts"
 printf 'fixture wrapper\n' >"$fixture/source/opencode2.4lunarwing/scripts/opencode-exposure-guard.sh"
+# WI#1140: build_opencode2_worker now runs the out-of-band check only when the
+# archived source has the verifier, so the supported-runtime cases need one.
+verifier="$fixture/source/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py"
+printf '# fixture verifier\n' >"$verifier"
 export LUNARWING_ROOT="$fixture/source"
 calls="$fixture/calls"
 failures=0
 pass() { printf 'PASS: %s\n' "$1"; }
 fail() { printf 'FAIL: %s\n' "$1"; failures=$((failures + 1)); }
-say() { :; }
+# WI#1140: the verifier-missing branch warns through `say ... >&2`, so the stub
+# records into the case output instead of discarding it.
+say() { printf 'say: %s\n' "$*" >>"$fixture/output"; }
 ensure_container_runtime() { :; }
 _worker_source_revision() { printf 'fixture-revision\n'; }
 _verify_opencode2_image_out_of_band() { printf 'verify:%s\n' "$1" >>"$calls"; }
@@ -125,7 +131,34 @@ run_build_case() {  # <description> <expected status> [required diagnostic]
   fi
 }
 
+# WI#1140: a tenant revision in v2.1.2.0-v2.1.6.0 archives no verifier, so the
+# build must still promote — loudly — without ever calling the verifier.
+run_skip_case() {  # <description>
+  local description="$1" rc
+  : >"$calls"
+  set +e
+  (set -e; build_opencode2_worker true false "$fixture/source") >"$fixture/output" 2>&1
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    fail "$description returned $rc instead of promoting"
+  elif grep -Fq -- 'verify:' "$calls"; then
+    fail "$description ran the verifier without one in the archived source"
+  elif ! grep -Fq -- 'no out-of-band exposure verifier' "$fixture/output"; then
+    fail "$description promoted without warning that the image is unverified"
+  elif ! grep -Fq -- ":tag $built_image_id lunarwing-worker-opencode2:latest" "$calls"; then
+    fail "$description did not promote the immutable image ID"
+  else
+    pass "$description skips verification with a warning and promotes"
+  fi
+}
+
 CONTAINER_RT=podman
+formatted_version=4.5.0
+mv "$verifier" "$fixture/verifier.parked"
+run_skip_case 'a revision without the out-of-band verifier'
+mv "$fixture/verifier.parked" "$verifier"
+
 for formatted_version in 4.4.4 unknown; do
   run_build_case "unsupported Podman $formatted_version" 1 'Podman >= 4.5 (Buildah >= 1.30)'
 done

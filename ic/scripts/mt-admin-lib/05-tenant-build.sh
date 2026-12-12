@@ -2399,17 +2399,21 @@ _worker_source_provenance() {  # <tenant source root> <lane> [release ref] [sele
 
 _archive_worker_source() {  # <tenant source root> <lane> [Dockerfile name]
   local source_root="$1" lane="$2" dockerfile_name="${3:-Dockerfile}"
-  local tmp_parent tmp archive links
+  local tmp_parent tmp archive links optional_path
   local -a paths=("$lane")
   if [[ "$lane" == opencode2.4lunarwing ]]; then
-    paths+=(.gitlab/scripts/verify-opencode2-exposure-out-of-band.py)
-    # The verifier's shared module only exists from the revision that split it
-    # out. A tenant at an older revision has a self-contained verifier, and
-    # naming a path that revision lacks makes git archive fail (ZP-4).
-    local optional_path=.gitlab/scripts/worker_candidate_config.py
-    if git -C "$LUNARWING_ROOT" cat-file -e "$WORKER_BUILD_SOURCE_REVISION:$optional_path" 2>/dev/null; then
-      paths+=("$optional_path")
-    fi
+    # WI#1140 (ZP-4): the out-of-band verifier first exists at v2.1.7.0 while
+    # the lane directory exists from v2.1.2.0, so naming it unconditionally
+    # made git archive die for every tenant revision in v2.1.2.0-v2.1.6.0. Every
+    # path below the lane is therefore probed at the tenant revision and only
+    # named when that revision has it; an absent one is skipped, never fatal.
+    for optional_path in \
+        .gitlab/scripts/verify-opencode2-exposure-out-of-band.py \
+        .gitlab/scripts/worker_candidate_config.py; do
+      if git -C "$LUNARWING_ROOT" cat-file -e "$WORKER_BUILD_SOURCE_REVISION:$optional_path" 2>/dev/null; then
+        paths+=("$optional_path")
+      fi
+    done
   fi
   require_cmd tar
   tmp_parent="${LUNARWING_WORKER_BUILD_TMPDIR:-/var/tmp}"
@@ -2423,7 +2427,11 @@ _archive_worker_source() {  # <tenant source root> <lane> [Dockerfile name]
       "$WORKER_BUILD_SOURCE_REVISION" -- "${paths[@]}" \
     || ! tar -x -f "$archive" -C "$tmp"; then
     rm -rf -- "$tmp"
-    die "cannot archive tenant revision $WORKER_BUILD_SOURCE_REVISION from operator checkout"
+    # WI#1140: this used to name only the operator checkout, which sent triage
+    # after the wrong cause. Every path here is probed at the tenant revision,
+    # so what remains is the lane directory itself or a revision the operator
+    # checkout cannot read — say both.
+    die "cannot archive tenant revision $WORKER_BUILD_SOURCE_REVISION from operator checkout $LUNARWING_ROOT: the revision may lack $lane, or the operator checkout may not contain it (run 'git -C $LUNARWING_ROOT fetch' and retry)"
   fi
   rm -f -- "$archive" || { rm -rf -- "$tmp"; die "cannot remove worker source archive stream"; }
   links="$(find "$tmp" ! -type f ! -type d -print -quit)" \
@@ -3020,9 +3028,19 @@ build_opencode2_worker() {
   [[ "$image_id" =~ ^(sha256:)?[0-9a-f]{64}$ ]] \
     || die "opencode2 build did not produce a valid immutable image ID"
 
-  if ! _verify_opencode2_image_out_of_band "$image_id" "$source_root" "$wrapper_anchor"; then
-    "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
-    die "out-of-band opencode2 image verification FAILED for $image_id (WI#425)"
+  # WI#1140: the out-of-band verifier only exists from v2.1.7.0, so a tenant
+  # revision in v2.1.2.0-v2.1.6.0 archives no verifier and has nothing to run
+  # here. Without this gate the snapshot copy below would fail and the build
+  # would die claiming the image failed verification, misattributing a missing
+  # script to the image it never got to check.
+  if [[ -f "$source_root/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py" \
+      && ! -L "$source_root/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py" ]]; then
+    if ! _verify_opencode2_image_out_of_band "$image_id" "$source_root" "$wrapper_anchor"; then
+      "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
+      die "out-of-band opencode2 image verification FAILED for $image_id (WI#425)"
+    fi
+  else
+    say "WARNING: revision $source_revision has no out-of-band exposure verifier; skipping the WI#425 check and promoting an unverified image. Upgrade the tenant to v2.1.7.0 or newer, then rebuild." >&2
   fi
   worker_ssh_client_smoke opencode2 "$image_id"
   "$CONTAINER_RT" tag "$image_id" "$output_tag" \

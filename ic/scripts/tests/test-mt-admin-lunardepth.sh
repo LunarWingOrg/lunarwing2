@@ -515,8 +515,10 @@ env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -I \
 )
 
 # ── ZP-4: an opencode2 build for a tenant at an older revision still archives ──
-# worker_candidate_config.py exists only from the revision that split it out of
-# the opencode2 verifier. Naming it for an older revision made git archive fail.
+# The out-of-band verifier first exists at v2.1.7.0 while the lane directory
+# exists from v2.1.2.0, and worker_candidate_config.py exists only from the
+# revision that split it out of the verifier. Naming either for a revision that
+# lacks it made git archive fail (WI#1140).
 (
   repo="$TMP/archive-repo"
   mkdir -p "$repo/opencode2.4lunarwing" "$repo/.gitlab/scripts"
@@ -524,6 +526,9 @@ env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -I \
   git -C "$repo" config user.name harness
   git -C "$repo" config user.email harness@example.invalid
   printf 'FROM scratch\n' >"$repo/opencode2.4lunarwing/Dockerfile"
+  git -C "$repo" add -A
+  git -C "$repo" commit -q -m 'lane without the verifier'
+  pre_verifier_revision="$(git -C "$repo" rev-parse HEAD)"
   printf '# verifier\n' >"$repo/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py"
   git -C "$repo" add -A
   git -C "$repo" commit -q -m 'before the shared module'
@@ -534,6 +539,13 @@ env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -I \
   new_revision="$(git -C "$repo" rev-parse HEAD)"
   LUNARWING_ROOT="$repo"
   LUNARWING_WORKER_BUILD_TMPDIR="$TMP"
+  # v2.1.2.0-v2.1.6.0 shape: the lane exists and neither script does. This is
+  # the case that died with rc=128 and blamed the operator checkout.
+  WORKER_BUILD_SOURCE_REVISION="$pre_verifier_revision"
+  _archive_worker_source "$repo" opencode2.4lunarwing
+  [[ -f "$WORKER_BUILD_ARCHIVE_ROOT/opencode2.4lunarwing/Dockerfile" ]]
+  [[ ! -e "$WORKER_BUILD_ARCHIVE_ROOT/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py" ]]
+  [[ ! -e "$WORKER_BUILD_ARCHIVE_ROOT/.gitlab/scripts/worker_candidate_config.py" ]]
   WORKER_BUILD_SOURCE_REVISION="$old_revision"
   _archive_worker_source "$repo" opencode2.4lunarwing
   [[ -f "$WORKER_BUILD_ARCHIVE_ROOT/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py" ]]
