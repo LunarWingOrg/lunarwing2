@@ -1464,14 +1464,8 @@ build_candidate_workers() {
   local name="$1" with_opencode="$2" with_kimi="$3" with_opencode2="$4"
   local with_pebble="${5:-false}" with_toolchains="${6:-false}" release_ref="${7:-}" with_lunardepth="${8:-false}"
   local sandbox_policy="${9:-$SANDBOX_IMAGE_POLICY}" selected_commit="${10:-}"
-  _ensure_marker_dir
-  : >"$(tenant_candidate_lanes_file "$name")"
-  : >"$(tenant_candidate_sandbox_file "$name")"
-  clear_sandbox_image_status "$name"
-  # run-300 TO-3: a new run must not inherit a prior run's pre-promotion ids, or
-  # a later failed run could "restore" a lane to an image this run never had.
-  clear_promote_rollback "$name"
   local lane
+  local -a selected_lanes=()
   for lane in pebble opencode kimi opencode2 lunardepth; do
     case "$lane" in
       pebble)    [[ "$with_pebble" == true ]] || continue ;;
@@ -1480,6 +1474,20 @@ build_candidate_workers() {
       opencode2) [[ "$with_opencode2" == true ]] || continue ;;
       lunardepth) [[ "$with_lunardepth" == true ]] || continue ;;
     esac
+    selected_lanes+=("$lane")
+  done
+  # WI#1138: refuse an unsatisfiable ssh gate before touching any state, so the
+  # operator learns the target is a dead zone in seconds rather than after a
+  # full candidate build of every lane that happens to come first.
+  worker_ssh_gate_preflight "$name" "$selected_commit" "${selected_lanes[@]}"
+  _ensure_marker_dir
+  : >"$(tenant_candidate_lanes_file "$name")"
+  : >"$(tenant_candidate_sandbox_file "$name")"
+  clear_sandbox_image_status "$name"
+  # run-300 TO-3: a new run must not inherit a prior run's pre-promotion ids, or
+  # a later failed run could "restore" a lane to an image this run never had.
+  clear_promote_rollback "$name"
+  for lane in "${selected_lanes[@]}"; do
     say ""
     say "=== Building $lane worker candidate image (tenant still running) ==="
     build_candidate_worker "$name" "$lane" "$with_toolchains" "$release_ref" "$selected_commit" \
@@ -2516,6 +2524,114 @@ worker_receives_ssh_agent() {  # <lane>
     [[ "$1" != "$lane" ]] || return 0
   done < <(worker_ssh_agent_lanes)
   return 1
+}
+
+# WI#1138: the operator revision that introduced each lane's ssh client, i.e.
+# the commit that made the lane's image satisfy the WI#1089/WI#1097 gate. The
+# build gate itself lives in the operator checkout while the image is built from
+# the TARGET ref, so an operator checkout newer than the target applies a gate
+# that ref cannot satisfy (measured: upgrade to v2.2.3.1, whose pebble image
+# predates the client, died at the first lane after minutes of building).
+#
+# Only lanes whose Dockerfile gained the client AFTER the first release need an
+# entry; a lane that has shipped it since its first commit has no floor and is
+# never preflighted. Keep this map in step with worker_ssh_agent_lanes: the
+# preflight reads it per lane, and an unlisted lane simply has no floor.
+#
+# The full sha is deliberate: the preflight compares it with
+# `git merge-base --is-ancestor` against the resolved target commit, so a short
+# sha or a ref name would silently stop matching.
+declare -A WORKER_SSH_CLIENT_GATE_COMMITS=(
+  [pebble]=46c7935919bbdcb297032f36b564c0d60db48de7   # item-1089: install ssh client in pebble worker
+)
+
+# The lane directory that holds <lane>'s Dockerfile, matching the lane names
+# worker_ssh_agent_lanes and _upgrade_validate_lane use.
+worker_lane_dir() {  # <lane>
+  case "$1" in
+    opencode)   printf 'opencode4lunarwing' ;;
+    opencode2)  printf 'opencode2.4lunarwing' ;;
+    kimi)       printf 'kimicode4lunarwing' ;;
+    lunardepth) printf 'lunardepth4lunarwing' ;;
+    *)          printf '%s4lunarwing' "$1" ;;
+  esac
+}
+
+# Does <revision> already ship the ssh client <lane>'s gate requires?
+#   0 — yes: the gate-introducing commit is an ancestor of <revision> (or is it)
+#   1 — no: both are known to the operator checkout and it is not an ancestor
+#   2 — unknown: either side is missing from the operator checkout
+# Ancestry is the signal because the gate commit is the one that added the
+# client to that lane's Dockerfile; a later commit that removes it again still
+# fails the build-time smoke, which this preflight never replaces.
+_worker_revision_ships_ssh_client() {  # <lane> <revision>
+  local lane="$1" revision="$2" gate_commit
+  gate_commit="${WORKER_SSH_CLIENT_GATE_COMMITS[$lane]:-}"
+  [[ -n "$gate_commit" ]] || return 0
+  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 2
+  _operator_upgrade_git cat-file -e "${gate_commit}^{commit}" 2>/dev/null || return 2
+  _operator_upgrade_git cat-file -e "${revision}^{commit}" 2>/dev/null || return 2
+  _operator_upgrade_git merge-base --is-ancestor "$gate_commit" "$revision" 2>/dev/null
+}
+
+# The revision a candidate build's images will be built from: the operator
+# resolved <selected_commit> for an upgrade, otherwise the tenant checkout HEAD
+# the lane builders archive from. Prints nothing when neither is readable.
+_worker_ssh_gate_revision() {  # <tenant> <selected commit>
+  local name="$1" selected_commit="$2" source_root revision
+  if [[ "$selected_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    printf '%s' "$selected_commit"
+    return 0
+  fi
+  source_root="$(tenant_lw_root "$name" 2>/dev/null)" || return 1
+  [[ -n "$source_root" ]] || return 1
+  revision="$(_worker_source_git "$source_root" rev-parse --verify HEAD 2>/dev/null)" || return 1
+  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s' "$revision"
+}
+
+# WI#1138: refuse an upgrade target whose worker images cannot satisfy the
+# operator checkout's ssh gate, BEFORE any lane is built, so the operator sees
+# the dead zone in seconds instead of after a full candidate build.
+#
+# This only ever refuses early: it never disables, skips or relaxes
+# worker_ssh_client_smoke, so a target that does ship the client is still
+# probed on the built image exactly as before. An unknown revision or an
+# operator checkout that does not carry the gate commit cannot be preflighted,
+# so the build-time gate remains the only judge for those.
+worker_ssh_gate_preflight() {  # <tenant> <selected commit> <lane>...
+  local name="$1" selected_commit="$2" lane revision gate_commit status unknown=() missing=()
+  shift 2
+  [[ "$#" -gt 0 ]] || return 0
+  revision="$(_worker_ssh_gate_revision "$name" "$selected_commit")" || revision=""
+  for lane in "$@"; do
+    worker_receives_ssh_agent "$lane" || continue
+    [[ -n "${WORKER_SSH_CLIENT_GATE_COMMITS[$lane]:-}" ]] || continue
+    if [[ -z "$revision" ]]; then status=2; else
+      _worker_revision_ships_ssh_client "$lane" "$revision" && status=0 || status=$?
+    fi
+    case "$status" in
+      0) ;;
+      1) missing+=("$lane") ;;
+      *) unknown+=("$lane") ;;
+    esac
+  done
+  [[ "${#missing[@]}" -eq 0 ]] || _worker_ssh_gate_refuse "$name" "$revision" "${missing[@]}"
+  [[ "${#unknown[@]}" -eq 0 ]] && return 0
+  say "WARNING: cannot preflight the WI#1089 ssh gate for lane(s) ${unknown[*]} (target revision or gate commit not readable in $LUNARWING_ROOT); the build-time gate still applies" >&2
+  return 0
+}
+
+# One refusal message for every lane that cannot satisfy the gate, naming the
+# gate, the ref that introduced it, and the tenant-safe state left behind.
+_worker_ssh_gate_refuse() {  # <tenant> <revision> <lane>...
+  local name="$1" revision="$2" lane gate_commit details=""
+  shift 2
+  for lane in "$@"; do
+    gate_commit="${WORKER_SSH_CLIENT_GATE_COMMITS[$lane]:-}"
+    details+="${details:+, }$lane (gate commit ${gate_commit:-unknown})"
+  done
+  die "refusing to build worker candidate image(s) that cannot satisfy the operator checkout's WI#1089 ssh gate: $details. Target revision ${revision:-unknown} predates that commit, so its image ships no ssh client and the gate can never pass. Upgrade to a release that contains the gate commit, or run the lane builder directly from a checkout at the target. Tenant '$name' was not stopped and no worker image was built."
 }
 
 # WI#1097: the one SSH capability gate for every lane that receives the agent
