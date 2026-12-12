@@ -3028,9 +3028,19 @@ build_opencode2_worker() {
   [[ "$image_id" =~ ^(sha256:)?[0-9a-f]{64}$ ]] \
     || die "opencode2 build did not produce a valid immutable image ID"
 
-  if ! _verify_opencode2_image_out_of_band "$image_id" "$source_root" "$wrapper_anchor"; then
-    "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
-    die "out-of-band opencode2 image verification FAILED for $image_id (WI#425)"
+  # WI#1140: the out-of-band verifier only exists from v2.1.7.0, so a tenant
+  # revision in v2.1.2.0-v2.1.6.0 archives no verifier and has nothing to run
+  # here. Without this gate the snapshot copy below would fail and the build
+  # would die claiming the image failed verification, misattributing a missing
+  # script to the image it never got to check.
+  if [[ -f "$source_root/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py" \
+      && ! -L "$source_root/.gitlab/scripts/verify-opencode2-exposure-out-of-band.py" ]]; then
+    if ! _verify_opencode2_image_out_of_band "$image_id" "$source_root" "$wrapper_anchor"; then
+      "$CONTAINER_RT" rmi "$candidate_tag" >/dev/null 2>&1 || true
+      die "out-of-band opencode2 image verification FAILED for $image_id (WI#425)"
+    fi
+  else
+    say "WARNING: revision $source_revision has no out-of-band exposure verifier; skipping the WI#425 check and promoting an unverified image. Upgrade the tenant to v2.1.7.0 or newer, then rebuild." >&2
   fi
   worker_ssh_client_smoke opencode2 "$image_id"
   "$CONTAINER_RT" tag "$image_id" "$output_tag" \
