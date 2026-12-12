@@ -318,7 +318,11 @@ and the carried-forward privacy limitations below.
   interrupt-ingress tests no longer use fragile wall-clock assertions. SSH
   test-channel drains retain data that arrives after exit status. Integration
   tests now reap an aborted throwaway PostgreSQL server and bound terminal
-  response waits with diagnostics.
+  response waits with diagnostics. The LunarDepth task-runner cancellation test
+  synchronizes on the upstream `connection` event — a deterministic observable
+  for the runner's acceptance state — instead of aborting after a fixed 25 ms,
+  which reddened the lane's candidate build and cascaded into four master jobs
+  on a loaded runner.
   ([WI #1037](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1037),
   [!3017][mr3017];
   [WI #1061](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1061),
@@ -328,7 +332,8 @@ and the carried-forward privacy limitations below.
   [WI #1098](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1098),
   [!3112][mr3112];
   [WI #1109](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1109),
-  [!3160][mr3160], [!3176][mr3176].)
+  [!3160][mr3160], [!3176][mr3176];
+  [WI #1141][wi1141], [!3225][mr3225].)
 
 ## Tools, extensions and computer use
 
@@ -434,6 +439,19 @@ or the images currently deployed on a tenant.
   The `postsmoke-probe` reports inconclusive results separately rather than
   treating them as successful health evidence. See the WIs and MRs in
   Highlights for these changes.
+- **A read-only predicate can no longer end mt-admin.** `_ctr` calls `die`,
+  which is a bare `exit 1`, so a predicate that only asks a question could
+  terminate the process instead of returning an answer. Because
+  `ports_registry_init` runs on every subcommand, one registry tenant with no
+  OS account made every command — including the `remove-tenant` that would fix
+  it — exit 1 before doing anything, and the registry never advanced past v18.
+  Read-only container predicates now answer through `_ctr_probe` /
+  `_ctr_inspect_probe`, which run their call in a subshell; the same
+  containment covers the `status`, worker-status, worker-failure-log and
+  systemd sidecar-asset predicates. Use the probe helpers for any new
+  read-only `_ctr` call site.
+  ([WI #1142][wi1142], [!3223][mr3223];
+  [worker record](docs/ops/WORKER-CONTAINERS.md).)
 - **PostgreSQL images are kept deliberate.** Dev compose and the XMPP harness
   are pinned to the reviewed tenant pgvector image rather than the drifting
   `pg16` tag. CI reads the effective postgres service when checking that pin.
