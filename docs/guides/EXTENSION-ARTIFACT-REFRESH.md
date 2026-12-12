@@ -76,11 +76,68 @@ contains a per-tenant failure in a subshell and reports the fleet status.
 
 ## Refresh policy between daemon releases
 
-`upgrade-tenant` (and the `upgrade-tenant*.sh` wrappers) already requires a
-fresh WASM build (`build-tenant <tenant> --with-wasm --require-wasm`) before
-the installed artifacts are replaced. That build recompiles every registered
+An upgrade contains exactly two `build_tenant` call sites, and only one of
+them is strict. Both live in `ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh`:
+
+| Call site | Path | `with_wasm` | `require_wasm` |
+| --- | --- | --- | --- |
+| `:2392`, in `upgrade_tenant_locked` | **forward** upgrade path | `true` | **`true`** |
+| `:2224`, in `upgrade_converge_after_failure` | **failure-recovery** (restore) path | `true` | **`false`** |
+
+The **forward** path — the one `upgrade-tenant` (and the `upgrade-tenant*.sh`
+wrappers) runs when the upgrade is going somewhere — requires a fresh WASM
+build (`build-tenant <tenant> --with-wasm --require-wasm`) before the
+installed artifacts are replaced. That build recompiles every registered
 extension even when its source is unchanged, so a daemon release transition
 refreshes the installed shell tool and its provenance record.
+
+The **failure-recovery** path deliberately does not. `upgrade_converge_after_failure`
+is reached when a late step of the upgrade fails — a failed target build, a
+failed worker-image promote, or a failed unit render/env patch — and it
+returns the tenant to `previous_commit`. Its non-strict call is intentional
+(TJ-8, `04-tenant-lifecycle.sh:2220-2223`): **if the target build failed
+*because* the WASM toolchain is broken, a strict restore fails the same way
+and leaves the tenant stopped although the previous binary and its installed
+artifacts are intact.** The tenant gets back up on its previous build rather
+than staying down.
+
+`require_wasm` is the 7th positional argument of `build_tenant`
+(`ic/scripts/mt-admin-lib/05-tenant-build.sh:1169-1177`), so the two calls
+read `… "true" "false" "false" "false" "false" "true" "false"` (strict) and
+`… "true" "false" "false" "false" "false" "false" "false"` (non-strict).
+
+What `require_wasm=false` changes in `build_tenant` is whether a WASM problem
+is fatal (`05-tenant-build.sh:1221-1246`):
+
+| Condition | `require_wasm=true` (forward) | `require_wasm=false` (restore) |
+| --- | --- | --- |
+| `ensure_tenant_wasm_toolchain` reports an incomplete toolchain | `die "WASM toolchain incomplete for $name; refusing to continue upgrade"` | warns `skipping WASM build for $name (toolchain incomplete …)`; no build, no install |
+| `scripts/build-wasm-extensions.sh` reports errors | `die "WASM extension build failed for $name; refusing to install stale artifacts"` | warns, then `skipping WASM install for $name; existing installed artifacts were preserved` |
+| The WASM build succeeds | `install_wasm_tenant "$name" built` | `install_wasm_tenant "$name" built` |
+
+So the restore path never installs over a failed build, and it never advances
+the artifacts to the release it is rolling back *from*: the checkout is at
+`previous_commit` both before and after, so the install (if it happens) is a
+re-install of the previous release's artifacts, not a refresh to the new one.
+
+**A tenant left on the restore path reads healthy on both consumers, and
+`verify-extensions` will not tell you the upgrade never landed.** The
+release-axis check reports only a *disagreement*
+(`18-extension-artifacts.sh:978-980`:
+`"$expected_release" != "unknown" && "$release" != "unknown" && "$expected_release" != "$release"`),
+and a rollback checks out `previous_commit`, so the record's release equals
+the checkout's release and the comparison is skipped. Measured on a rolled-back
+tenant whose record and checkout agree: `OK: shell-tool (0.4.2)` /
+`all 1 verified against release 2.2.3`, rc=0. The standing monitor has the
+same guard shape
+(`ic-infrastructure-health-check/health-extension-artifacts.sh:660`), so the
+health tick is blind the same way. **The only signal that the upgrade failed
+is the upgrade's own output** — `upgrade aborted: … tenant '<name>' was
+automatically restored and is running <previous>` — or the `automatically
+restored … FAILED` variant when the restore itself could not finish and the
+tenant is left stopped. After repairing the toolchain, run
+`refresh-extensions <tenant>` (or re-run the upgrade) to move the artifacts to
+the new release.
 
 For a tenant that was not upgraded through the wrappers:
 
