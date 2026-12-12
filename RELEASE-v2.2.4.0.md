@@ -72,11 +72,18 @@ this second pass.
   [!3190][mr3190];
   [WI #1137](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1137),
   [!3209][mr3209].)
-- **Worker exposure checks reach the built image.** Health listeners default
-  to loopback on all five worker lanes. The SSH-agent socket matrix is an
-  allowlist, socket-enabled runtime images must provide a usable SSH client,
-  and protected candidate jobs include a built-image SSH probe and a negative
-  control. Pebble now installs the client its task socket already required.
+- **Worker exposure checks reach the built image, and a routable health bind
+  is refused at startup.** Health listeners default to loopback on all five
+  worker lanes. The SSH-agent socket matrix is an allowlist, socket-enabled
+  runtime images must provide a usable SSH client, and protected candidate jobs
+  include a built-image SSH probe and a negative control. Pebble now installs
+  the client its task socket already required. The Pebble exposure gate no
+  longer reads source alone: it scans the environment surfaces that can
+  republish the unauthenticated listener, pins the resolver's default rather
+  than one fallback literal, and `bind_addr` fails closed at startup unless
+  `HEALTH_BIND_HOST_ALLOW_ROUTABLE=1`. The refusal is applied to the resolved
+  address, so a routable default cannot return past it. These are lane-scoped
+  drift checks, not a boundary against a compromised agent.
   ([WI #1089](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1089),
   [!3098][mr3098];
   [WI #1097](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1097),
@@ -88,12 +95,20 @@ this second pass.
   [WI #1128](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1128),
   [!3187][mr3187];
   [WI #1131](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1131),
-  [!3204][mr3204].)
-- **Operational health reports become more actionable.** Missing paging
-  configuration is visible, disabled vision is not a permanent critical,
-  XMPP health no longer requires a separately installed `nc`, and the new
-  `postsmoke-probe` command lets an operator or harness check health after
-  exercising the tenant rather than reuse a pre-workload result.
+  [!3204][mr3204];
+  [WI #1143][wi1143], [!3222][mr3222];
+  [WI #1145][wi1145], [!3228][mr3228].)
+- **Operational health reports become more actionable, and a read-only probe
+  can no longer end the process.** Missing paging configuration is visible,
+  disabled vision is not a permanent critical, XMPP health no longer requires a
+  separately installed `nc`, and the new `postsmoke-probe` command lets an
+  operator or harness check health after exercising the tenant rather than
+  reuse a pre-workload result. The ports-registry v19 vision probe no longer
+  aborts mt-admin when a rootless tenant has no OS account: read-only container
+  predicates answer through a contained call, and a provably account-less
+  tenant is recorded `vision.mode=disabled` instead of pinning the registry at
+  v18 on every subcommand. An account that merely fails to resolve still keeps
+  the conservative answer.
   ([WI #1133](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1133),
   [!3201][mr3201];
   [WI #1134](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1134),
@@ -101,7 +116,8 @@ this second pass.
   [WI #1135](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1135),
   [!3210][mr3210];
   [WI #1136](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1136),
-  [!3202][mr3202].)
+  [!3202][mr3202];
+  [WI #1142][wi1142], [!3223][mr3223].)
 
 ## Security fixes
 
