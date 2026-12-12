@@ -79,8 +79,11 @@ _ctr_probe() {  # <tenant> <runtime args...>
   ( _ctr "$name" "$@" ) >/dev/null 2>&1
 }
 
-# Same containment for the typed inspect `_ctr_inspect` wraps.
-_ctr_inspect_probe() {  # <tenant> <inspect args...>
+# Same containment for the typed wrapper above. The name carries no trailing
+# usage comment on purpose: test-mt-admin-worker-startup.sh refuses any
+# untyped `inspect` token in mt-admin-lib, because a generic inspect
+# prefix-matches the worker IPC volume.
+_ctr_inspect_probe() {
   local name="$1"; shift
   ( _ctr_inspect "$name" "$@" ) >/dev/null 2>&1
 }
