@@ -126,9 +126,31 @@ Then re-arm the watcher on a **fresh baseline file** for the remainder of the wi
 
 **At a release.** When the maintainer opens the next release branch, change the default target in one commit: `TARGET_DEFAULT` in `review.py`, the table in §0, the shell in §4.1 and the list of targets in §1; no other place repeats the branch, because the examples in §7.2 and §10 name no version. Until that commit is on the target, export `REVIEW_TARGET` in every session. The default stayed at `v2.1.8.0` through two releases, until 2026-11-17; a session that ran the tool without the variable then saw "to review: none" while three MRs were open (measured on WI#741, note 18376).
 
+**The standing items of a new cycle.** The target switch is not the whole job: a cycle has no work until its standing items exist. The loop does not create them (it files findings, not cycle scaffolding), so when a release branch opens, check that the set below exists and offer to file the missing ones. The maintainer confirmed this list on 2026-12-12 and named the crate sweep and the security audit as the main things; the rest is expected too.
+
+| Item | v2.2.3.0 | v2.2.4.0 | Purpose |
+|---|---|---|---|
+| **Crate sweep** | #911 | #1026 | bump owned packages (2.2.x → 2.2.y), update external crates, vendor refresh |
+| **Crate security audit** | #912 | #1027 | sweep follow-up, acceptances re-verified; report in `docs/ops/v<ver>_CARGO_DENY_AUDIT.md` |
+| Standing master-pipeline check | #913 | #1028 | master pipeline green, or its failures triaged |
+| Release notes first draft | #914 | #1029 | `RELEASE-v<ver>.md` at the **repo root** |
+| Documentation refresh | #915 | #1030 | revalidate `docs/architecture` and `docs/ops` |
+| Worker upstream upgrades | #916 | #1031 | kimi-code, opencode2 and opencode v1 pins |
+| Release codename + artistic text | #919 | #1056 | kanji + English gloss + the verse block |
+| Pre-tag secret-history baseline refresh | #1038 (as v2.2.3.1) | #1057 | re-run the baseline draft/review/accept flow **before** the tag |
+| Debian snapshot refresh | — | #1040 | sandbox and worker snapshot pins |
+
+Labels: release-management items take `<version>` + `cluster-release-mgmt`; the codename item adds `cluster-feature-horizon` + `medium`; the security audit and the pre-tag baseline add `security`; the release notes add `documentation` + `release`; the standing pipeline check adds `ci`.
+
+**Do not copy #1028's premise into a new cycle.** It assumes a standing `master-ci` cron schedule exists. It does not: `GET /pipeline_schedules` returns `[]` and no pipeline on either branch carries `source=schedule` across the last 100, so #1028's two acceptance boxes are unsatisfiable as written. Either create the schedule, or write the successor against master **push**-pipeline health, which is what actually runs.
+
+Release notes go at the **repo root**, not `docs/releases`: both #914 and the v2.2.4.0 draft landed there. `verify_release_version.py:94-99` accepts either location, so the convention is the only thing keeping it consistent.
+
 ### 4.6 Work items
 
 The loop reads work items in every review (§4.2 step 1) and writes to them in three cases. The second bullet below is a rule for how an item is written, not a case.
+
+**Standing rule (operator's order, 2026-12-11): at the end of every run, post a comment on each work item the run's findings bear on.** A finding recorded only in the run report does not reach the agent working the item. This is not limited to the three cases below: it covers anything a run learned that changes what an author should do — a newly proven acceptance box, a gap that is still live after a merged fix, a premise in the item that does not hold, a re-attempt's measured fix shape, a sibling MR that landed and changes the rebase. Write the comment for the author, not for the record: what was measured and on what, what it means for their next step, and what is still unproven. A note that only restates the report is not worth posting. Items the run learned nothing new about are not commented on.
 
 - **A finding that no open MR owns.** File a work item when it is a defect of the product or of an operator's tool, a security or isolation weakness (a security check whose test passes when the check is removed counts), anything Medium or above, or a false statement in a document. Do not file test polish, such as a surviving mutant or a missing negative case: say it in the MR note. Before filing, measure the defect at the target's head, and search the open items for it.
 - **How an item is written.** Where it is in the tree (`file:line` taken from the file, not from a diff), what can happen, what was measured and on what, the required outcome, acceptance boxes, references. State the outcome as a property ("a failed listing leaves the crontab as it was") and name its scope (which providers, which init systems, which tools). Name a mechanism only after checking that it works, and say so; an author who implements an unchecked suggestion to the letter ships the reviewer's mistake.
