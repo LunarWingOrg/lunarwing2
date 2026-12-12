@@ -1411,6 +1411,16 @@ Enforced controls (opencode2 lane unless noted):
    verify-time snapshot of the live checkout. A hostile tenant can change
    both its checkout and the image that mt-admin builds as root from it, so
    this is a drift/naive-use check, not a tenant-to-host security boundary.
+   **WI#1140 revision floor:** the out-of-band verifier itself only exists
+   from `v2.1.7.0`, while the opencode2 lane directory exists from
+   `v2.1.2.0`. `_archive_worker_source` therefore probes both optional
+   `.gitlab/scripts` paths at the tenant revision and archives only the ones
+   that revision has, so a tenant in `v2.1.2.0`–`v2.1.6.0` no longer dies at
+   `git archive` (rc=128) with a message blaming the operator checkout. Such
+   a revision has no verifier to run, so `build_opencode2_worker` skips the
+   out-of-band check and prints a WARNING that an unverified image is being
+   promoted; upgrade the tenant to `v2.1.7.0` or newer and rebuild to get the
+   check back. Revisions at `v2.1.7.0` and later are unaffected.
    Note the `PATH` resolution is a *build-time* property:
    at runtime the agent-owned `~/.cargo/bin` and `~/go/bin` (five PATH
    entries — the four toolchain dirs plus `/usr/local/sbin` — precede
