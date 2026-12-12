@@ -3579,8 +3579,13 @@ stop_worker() {
     ports_set_worker_desired_running "$name" "$worker" false
     openrc_worker_stop_disable "$name" "$worker" \
       || die "failed to stop and disable OpenRC worker $worker for tenant '$name'"
+    # WI#1146: this is a pure existence check, so it must not be able to end
+    # the process. A direct `_ctr_inspect` dies on a rootless tenant with no
+    # account; the account-gone guard at the top of `stop_worker` only covers
+    # tenants whose account is provably gone, and the probe keeps a store that
+    # merely cannot be asked from aborting the stop here.
     if [[ ! -x "$OPENRC_INITD_DIR/$container" ]] \
-        && _ctr_inspect "$name" "$container" &>/dev/null; then
+        && _ctr_inspect_probe "$name" "$container"; then
       _ctr "$name" stop "$container" >/dev/null 2>&1 \
         || die "failed to stop container $container"
     fi
