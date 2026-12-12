@@ -29,17 +29,23 @@ Beyond the watch, key exchange becomes an explicit policy, vulnerable pins
 are replaced in the affected lockfiles, and the checks that promise to see a
 failure are given negative controls that prove they can refuse one.
 
-**Draft status — 2026-12-12.** This is a first draft, not a release or a
-declaration that protected release gates passed. Claims and pins below are
-checked against development head `cc88266942801bb114e5bb471ed809d8c89f7dd9`,
-covering changes reachable since `v2.2.3.0`, including the `v2.2.3.1` patch.
+**Draft status — 2026-12-12, second pass.** This is a first draft, not a
+release or a declaration that protected release gates passed. Claims and pins
+below are checked against development head
+`284e2a4a200b957c2ec1a55f9336bcf9eb3d83f5`, covering changes reachable since
+`v2.2.3.0`, including the `v2.2.3.1` patch. The first pass pinned
+`cc88266942801bb114e5bb471ed809d8c89f7dd9`; [WI #1140][wi1140],
+[WI #1141][wi1141], [WI #1142][wi1142], [WI #1143][wi1143] and
+[WI #1145][wi1145] landed after it and are described below.
 **Release date: not yet set.** Recheck the final tree, worker publication
 evidence and advisory state before tagging; the pre-tag secret-history
 baseline has since been re-refreshed and measured clean, so what remains is
 the tag pipeline's own `secret-history` job rather than an unpinned baseline.
 The codename and artistic starting point come from the maintainer's decision
 and the later block on [WI #1056][wi1056]; [WI #1029][wi1029] tracked the
-first draft, and [WI #1139][wi1139] tracks this update.
+first draft, [WI #1139][wi1139] the first update, and
+[WI #1144](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1144)
+this second pass.
 
 ## Highlights
 
