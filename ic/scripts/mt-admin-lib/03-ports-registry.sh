@@ -451,7 +451,10 @@ ports_migrate_v18() {
 # stopped still probes (and still reports critical) as it should (WI#1136).
 # Anything that cannot be positively ruled out counts as "has a sidecar", so an
 # unreadable path or an unavailable container runtime leaves the tenant on its
-# current default (`local`) rather than silently silencing a real service.
+# current default (`local`) rather than silently silencing a real service. The
+# one exception is a rootless tenant whose account is gone (WI#1142): nothing
+# can own a container store for an account that does not exist, so the sidecar
+# is provably absent.
 _tenant_has_vision_sidecar() {  # <tenant>
   local name="$1" container="lunarwing-vision-${1}" home path
   home="$(tenant_home "$name")"
@@ -470,9 +473,15 @@ _tenant_has_vision_sidecar() {  # <tenant>
   # `_ctr` dies when a rootless tenant has no account, and `die` is a bare
   # `exit 1`, so a direct call exited mt-admin here — and since
   # `ports_registry_init` runs on every subcommand, one registry tenant with no
-  # OS account made every command exit 1 and pinned the registry at v18. The
-  # probe helpers contain that exit; their non-zero status is exactly the
-  # "could not ask" answer this function already documents.
+  # OS account made every command exit 1 and pinned the registry at v18.
+  #
+  # A rootless tenant whose account is gone owns no store anything can ask
+  # about: no account means no containers, so the sidecar is provably absent
+  # and the tenant is recorded disabled instead of probing a dead port forever.
+  # That proof is WI#688's `tenant_rootless_account_gone` — absent from the
+  # local files database AND not found by the full lookup — so an account that
+  # merely cannot be resolved (NSS down) still counts as present below.
+  tenant_rootless_account_gone "$name" && return 1
   local rt
   rt="$(detect_container_runtime 2>/dev/null || true)"
   if [[ -n "$rt" ]]; then
