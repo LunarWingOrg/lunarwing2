@@ -97,9 +97,31 @@ pub fn bind_addr(health_port: u16) -> SocketAddr {
     }
     let addr = bind_addr_for(raw.as_deref(), health_port);
     if !addr.ip().is_loopback() {
+        // WI#1143: no static check can close this. The source pin reads
+        // source, the env pin reads the image, and the production value
+        // arrives in a tenant-writable pebble.env outside the lane entirely —
+        // so a routable bind is refused at startup unless the operator opts
+        // in explicitly, in the same file that carries the variable.
+        let opt_in = routable_publish_opted_in(
+            std::env::var("HEALTH_BIND_HOST_ALLOW_ROUTABLE").ok().as_deref(),
+        );
+        if !opt_in {
+            eprintln!(
+                "[health] refusing to publish the unauthenticated listener on {addr}: \
+                 every peer on the tenant's worker egress network is L2-switched \
+                 straight to it and the per-tenant forward chain never sees that \
+                 traffic (WI#1131). Unset HEALTH_BIND_HOST to bind container \
+                 loopback, or set HEALTH_BIND_HOST_ALLOW_ROUTABLE=1 to opt in."
+            );
+            std::process::exit(1);
+        }
         eprintln!("[health] HEALTH_BIND_HOST publishes the unauthenticated listener on {addr}");
     }
     addr
+}
+
+fn routable_publish_opted_in(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| value == "1")
 }
 
 fn bind_addr_for(host: Option<&str>, health_port: u16) -> SocketAddr {
@@ -237,6 +259,16 @@ mod tests {
         for host in ["", "   ", "not-an-ip", "0.0.0.0.example"] {
             let addr = bind_addr_for(Some(host), 8443);
             assert!(addr.ip().is_loopback(), "{host}: {addr}");
+        }
+    }
+
+    #[test]
+    fn routable_publish_requires_an_explicit_opt_in() {
+        // WI#1143: the startup refusal must not be defeated by a stray value;
+        // only the exact opt-in token opens it.
+        assert!(routable_publish_opted_in(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some(" 1")] {
+            assert!(!routable_publish_opted_in(value), "{value:?}");
         }
     }
 
