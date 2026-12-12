@@ -2545,18 +2545,6 @@ declare -A WORKER_SSH_CLIENT_GATE_COMMITS=(
   [pebble]=46c7935919bbdcb297032f36b564c0d60db48de7   # item-1089: install ssh client in pebble worker
 )
 
-# The lane directory that holds <lane>'s Dockerfile, matching the lane names
-# worker_ssh_agent_lanes and _upgrade_validate_lane use.
-worker_lane_dir() {  # <lane>
-  case "$1" in
-    opencode)   printf 'opencode4lunarwing' ;;
-    opencode2)  printf 'opencode2.4lunarwing' ;;
-    kimi)       printf 'kimicode4lunarwing' ;;
-    lunardepth) printf 'lunardepth4lunarwing' ;;
-    *)          printf '%s4lunarwing' "$1" ;;
-  esac
-}
-
 # Does <revision> already ship the ssh client <lane>'s gate requires?
 #   0 — yes: the gate-introducing commit is an ancestor of <revision> (or is it)
 #   1 — no: both are known to the operator checkout and it is not an ancestor
