@@ -465,14 +465,22 @@ _tenant_has_vision_sidecar() {  # <tenant>
   # A container with no surviving unit is not something mt-admin produces, but
   # check the store when a runtime answers; an uninspectable store is treated
   # as "present" (return 0) so the migration stays conservative.
+  #
+  # WI#1142: the container leg must be able to fail without ending the process.
+  # `_ctr` dies when a rootless tenant has no account, and `die` is a bare
+  # `exit 1`, so a direct call exited mt-admin here — and since
+  # `ports_registry_init` runs on every subcommand, one registry tenant with no
+  # OS account made every command exit 1 and pinned the registry at v18. The
+  # probe helpers contain that exit; their non-zero status is exactly the
+  # "could not ask" answer this function already documents.
   local rt
   rt="$(detect_container_runtime 2>/dev/null || true)"
   if [[ -n "$rt" ]]; then
     CONTAINER_RT="$rt"
-    _ctr_inspect "$name" "$container" &>/dev/null && return 0
+    _ctr_inspect_probe "$name" "$container" && return 0
     # Distinguish "absent" from "could not ask": only a clean inspect of an
     # existing store that lacks the container proves absence.
-    _ctr "$name" ps -a --format '{{.Names}}' >/dev/null 2>&1 || return 0
+    _ctr_probe "$name" ps -a --format '{{.Names}}' || return 0
   else
     return 0
   fi
