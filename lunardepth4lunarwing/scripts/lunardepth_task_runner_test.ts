@@ -71,6 +71,15 @@ function success(socket: import("ws").WebSocket, payload: Record<string, unknown
   })))
 }
 
+// The client's pre-acceptance branch is a function of runner state, not of
+// time: it fires when the abort lands before the client has read an `accepted`
+// line. The runner writes that line before it opens the upstream WebSocket, so
+// the upstream `connection` event is a deterministic observable for the
+// acceptance state, and replaces a wall-clock guess.
+function upstreamConnected(server: WebSocketServer): Promise<void> {
+  return new Promise(resolve => { server.once("connection", () => resolve()) })
+}
+
 test("startup refuses hub credentials, root, and a missing local token", () => {
   assert.match(startupRefusal({ AGENT_AUTH_TOKEN: "leaked" }, 10005) ?? "", /hub credentials/)
   assert.match(startupRefusal({ LUNARDEPTH_LOCAL_AUTH_TOKEN: TOKEN }, 0) ?? "", /must not run as root/)
@@ -144,11 +153,14 @@ test("cancels while the upstream handshake is still waiting for ready", async ()
   const runner = new TaskRunner(workspace)
   await runner.listen(fixture.socket)
   const controller = new AbortController()
+  const connected = upstreamConnected(fake.server)
   try {
     const pending = delegateTaskToRunner(fixture.socket,
       { task_id: "job-handshake-cancel", prompt: "wait", timeout_ms: 60_000 },
       () => undefined, controller.signal)
-    setTimeout(() => controller.abort(), 25)
+    pending.catch(() => undefined)
+    await connected
+    controller.abort()
     const result = await pending
     assert.equal(result.status, "cancelled")
     assert.equal(fake.requests.length, 0)
