@@ -2427,7 +2427,11 @@ _archive_worker_source() {  # <tenant source root> <lane> [Dockerfile name]
       "$WORKER_BUILD_SOURCE_REVISION" -- "${paths[@]}" \
     || ! tar -x -f "$archive" -C "$tmp"; then
     rm -rf -- "$tmp"
-    die "cannot archive tenant revision $WORKER_BUILD_SOURCE_REVISION from operator checkout"
+    # WI#1140: this used to name only the operator checkout, which sent triage
+    # after the wrong cause. Every path here is probed at the tenant revision,
+    # so what remains is the lane directory itself or a revision the operator
+    # checkout cannot read — say both.
+    die "cannot archive tenant revision $WORKER_BUILD_SOURCE_REVISION from operator checkout $LUNARWING_ROOT: the revision may lack $lane, or the operator checkout may not contain it (run 'git -C $LUNARWING_ROOT fetch' and retry)"
   fi
   rm -f -- "$archive" || { rm -rf -- "$tmp"; die "cannot remove worker source archive stream"; }
   links="$(find "$tmp" ! -type f ! -type d -print -quit)" \
