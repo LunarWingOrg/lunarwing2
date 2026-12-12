@@ -29,17 +29,23 @@ Beyond the watch, key exchange becomes an explicit policy, vulnerable pins
 are replaced in the affected lockfiles, and the checks that promise to see a
 failure are given negative controls that prove they can refuse one.
 
-**Draft status — 2026-12-12.** This is a first draft, not a release or a
-declaration that protected release gates passed. Claims and pins below are
-checked against development head `cc88266942801bb114e5bb471ed809d8c89f7dd9`,
-covering changes reachable since `v2.2.3.0`, including the `v2.2.3.1` patch.
+**Draft status — 2026-12-12, second pass.** This is a first draft, not a
+release or a declaration that protected release gates passed. Claims and pins
+below are checked against development head
+`284e2a4a200b957c2ec1a55f9336bcf9eb3d83f5`, covering changes reachable since
+`v2.2.3.0`, including the `v2.2.3.1` patch. The first pass pinned
+`cc88266942801bb114e5bb471ed809d8c89f7dd9`; [WI #1140][wi1140],
+[WI #1141][wi1141], [WI #1142][wi1142], [WI #1143][wi1143] and
+[WI #1145][wi1145] landed after it and are described below.
 **Release date: not yet set.** Recheck the final tree, worker publication
 evidence and advisory state before tagging; the pre-tag secret-history
 baseline has since been re-refreshed and measured clean, so what remains is
 the tag pipeline's own `secret-history` job rather than an unpinned baseline.
 The codename and artistic starting point come from the maintainer's decision
 and the later block on [WI #1056][wi1056]; [WI #1029][wi1029] tracked the
-first draft, and [WI #1139][wi1139] tracks this update.
+first draft, [WI #1139][wi1139] the first update, and
+[WI #1144](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1144)
+this second pass.
 
 ## Highlights
 
@@ -66,11 +72,18 @@ first draft, and [WI #1139][wi1139] tracks this update.
   [!3190][mr3190];
   [WI #1137](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1137),
   [!3209][mr3209].)
-- **Worker exposure checks reach the built image.** Health listeners default
-  to loopback on all five worker lanes. The SSH-agent socket matrix is an
-  allowlist, socket-enabled runtime images must provide a usable SSH client,
-  and protected candidate jobs include a built-image SSH probe and a negative
-  control. Pebble now installs the client its task socket already required.
+- **Worker exposure checks reach the built image, and a routable health bind
+  is refused at startup.** Health listeners default to loopback on all five
+  worker lanes. The SSH-agent socket matrix is an allowlist, socket-enabled
+  runtime images must provide a usable SSH client, and protected candidate jobs
+  include a built-image SSH probe and a negative control. Pebble now installs
+  the client its task socket already required. The Pebble exposure gate no
+  longer reads source alone: it scans the environment surfaces that can
+  republish the unauthenticated listener, pins the resolver's default rather
+  than one fallback literal, and `bind_addr` fails closed at startup unless
+  `HEALTH_BIND_HOST_ALLOW_ROUTABLE=1`. The refusal is applied to the resolved
+  address, so a routable default cannot return past it. These are lane-scoped
+  drift checks, not a boundary against a compromised agent.
   ([WI #1089](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1089),
   [!3098][mr3098];
   [WI #1097](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1097),
@@ -82,12 +95,20 @@ first draft, and [WI #1139][wi1139] tracks this update.
   [WI #1128](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1128),
   [!3187][mr3187];
   [WI #1131](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1131),
-  [!3204][mr3204].)
-- **Operational health reports become more actionable.** Missing paging
-  configuration is visible, disabled vision is not a permanent critical,
-  XMPP health no longer requires a separately installed `nc`, and the new
-  `postsmoke-probe` command lets an operator or harness check health after
-  exercising the tenant rather than reuse a pre-workload result.
+  [!3204][mr3204];
+  [WI #1143][wi1143], [!3222][mr3222];
+  [WI #1145][wi1145], [!3228][mr3228].)
+- **Operational health reports become more actionable, and a read-only probe
+  can no longer end the process.** Missing paging configuration is visible,
+  disabled vision is not a permanent critical, XMPP health no longer requires a
+  separately installed `nc`, and the new `postsmoke-probe` command lets an
+  operator or harness check health after exercising the tenant rather than
+  reuse a pre-workload result. The ports-registry v19 vision probe no longer
+  aborts mt-admin when a rootless tenant has no OS account: read-only container
+  predicates answer through a contained call, and a provably account-less
+  tenant is recorded `vision.mode=disabled` instead of pinning the registry at
+  v18 on every subcommand. An account that merely fails to resolve still keeps
+  the conservative answer.
   ([WI #1133](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1133),
   [!3201][mr3201];
   [WI #1134](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1134),
@@ -95,7 +116,8 @@ first draft, and [WI #1139][wi1139] tracks this update.
   [WI #1135](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1135),
   [!3210][mr3210];
   [WI #1136](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1136),
-  [!3202][mr3202].)
+  [!3202][mr3202];
+  [WI #1142][wi1142], [!3223][mr3223].)
 
 ## Security fixes
 
@@ -195,6 +217,34 @@ a separate path.
   [WI #1088](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1088),
   [!3093][mr3093].)
 
+### Worker exposure gate and untrusted worker revisions
+
+- **Pebble's exposure gate no longer passes a republishable image.** The gate
+  introduced by WI #1131 read source text only, so an image environment that
+  set `HEALTH_BIND_HOST` to a routable address satisfied every assertion while
+  republishing the unauthenticated health listener on the tenant's L2-switched
+  egress network, which never enters the per-tenant forward chain. The gate
+  now scans the Dockerfile, compose file, `.env.example` and every
+  `entrypoint*.sh` launcher, strips comments before scanning so documenting
+  the opt-in is not itself a failure, and pins the resolver's default rather
+  than a single fallback literal — closing a routable default synthesized as a
+  constructor, a legacy `ENV NAME value` space form and a newly added launcher.
+  `bind_addr` applies the loopback check to the resolved address through
+  `checked_bind_addr`, so an early return cannot bypass the refusal. This
+  covers the tenant-writable `pebble.env` that no lane-scoped assert can read.
+  ([WI #1143][wi1143], [!3222][mr3222];
+  [WI #1145][wi1145], [!3228][mr3228].)
+- **A tenant revision without the verifier is archived, not refused.**
+  `_archive_worker_source` named the opencode2 out-of-band verifier
+  unconditionally, while the verifier only exists from `v2.1.7.0` and the lane
+  directory from `v2.1.2.0`. A tenant in `v2.1.2.0`–`v2.1.6.0` therefore died at
+  `git archive` (rc=128) with a message blaming the operator checkout. Both
+  optional paths are now probed at the tenant revision; such a revision has no
+  verifier to run, so the out-of-band check is skipped with a WARNING that an
+  unverified image is being promoted. Upgrade to `v2.1.7.0` or newer and
+  rebuild to get the check back.
+  ([WI #1140][wi1140], [!3229][mr3229].)
+
 ### Dependencies and supply-chain gates
 
 - Wasmtime and WASI are pinned to **48.0.11**, with the matching cache patch
@@ -268,7 +318,11 @@ and the carried-forward privacy limitations below.
   interrupt-ingress tests no longer use fragile wall-clock assertions. SSH
   test-channel drains retain data that arrives after exit status. Integration
   tests now reap an aborted throwaway PostgreSQL server and bound terminal
-  response waits with diagnostics.
+  response waits with diagnostics. The LunarDepth task-runner cancellation test
+  synchronizes on the upstream `connection` event — a deterministic observable
+  for the runner's acceptance state — instead of aborting after a fixed 25 ms,
+  which reddened the lane's candidate build and cascaded into four master jobs
+  on a loaded runner.
   ([WI #1037](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1037),
   [!3017][mr3017];
   [WI #1061](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1061),
@@ -278,7 +332,8 @@ and the carried-forward privacy limitations below.
   [WI #1098](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1098),
   [!3112][mr3112];
   [WI #1109](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1109),
-  [!3160][mr3160], [!3176][mr3176].)
+  [!3160][mr3160], [!3176][mr3176];
+  [WI #1141][wi1141], [!3225][mr3225].)
 
 ## Tools, extensions and computer use
 
@@ -384,6 +439,19 @@ or the images currently deployed on a tenant.
   The `postsmoke-probe` reports inconclusive results separately rather than
   treating them as successful health evidence. See the WIs and MRs in
   Highlights for these changes.
+- **A read-only predicate can no longer end mt-admin.** `_ctr` calls `die`,
+  which is a bare `exit 1`, so a predicate that only asks a question could
+  terminate the process instead of returning an answer. Because
+  `ports_registry_init` runs on every subcommand, one registry tenant with no
+  OS account made every command — including the `remove-tenant` that would fix
+  it — exit 1 before doing anything, and the registry never advanced past v18.
+  Read-only container predicates now answer through `_ctr_probe` /
+  `_ctr_inspect_probe`, which run their call in a subshell; the same
+  containment covers the `status`, worker-status, worker-failure-log and
+  systemd sidecar-asset predicates. Use the probe helpers for any new
+  read-only `_ctr` call site.
+  ([WI #1142][wi1142], [!3223][mr3223];
+  [worker record](docs/ops/WORKER-CONTAINERS.md).)
 - **PostgreSQL images are kept deliberate.** Dev compose and the XMPP harness
   are pinned to the reviewed tenant pgvector image rather than the drifting
   `pg16` tag. CI reads the effective postgres service when checking that pin.
@@ -477,10 +545,22 @@ manifests, including the documented patch-ahead exception for multica.
    tier differs from a blank Gotify token. A tenant without a managed vision
    sidecar needs the disabled vision mode, not an unreachable default probe.
    Do not interpret a pre-smoke probe as post-workload health evidence.
+7. **Do not publish a Pebble health listener without the explicit opt-in.**
+   `bind_addr` exits 1 on a non-loopback address unless
+   `HEALTH_BIND_HOST_ALLOW_ROUTABLE=1`; the refusal now applies to the
+   resolved address, so a routable default cannot return past it. The lane
+   asserts are source- and lane-scoped checks: a tenant's own `pebble.env` is
+   outside every assert, which is why the runtime refusal is the layer that
+   matters.
+8. **Check the tenant revision before an opencode2 worker build.** A tenant in
+   `v2.1.2.0`–`v2.1.6.0` has the lane directory but no out-of-band verifier, so
+   its build skips that check and prints a WARNING that an unverified image is
+   being promoted. Upgrade the tenant to `v2.1.7.0` or newer and rebuild to
+   restore the check.
 
 ## Known Limitations
 
-This draft carries **14** limitations. It updates, rather than silently
+This draft carries **15** limitations. It updates, rather than silently
 repeats, the previous release's list.
 
 1. **NetBird custom DNS remains unsupported.** The NetBird sandbox provider
@@ -535,6 +615,13 @@ repeats, the previous release's list.
     publication, affected-tenant upgrade proof and the `secret-history` job on
     the tag pipeline must be checked at the release head, not inferred from
     this draft.
+15. **Worker exposure asserts are lane-scoped and do not bound a compromised
+    agent.** The Pebble gate reads the lane's own sources and environment
+    surfaces; the production bind value arrives in a tenant-writable
+    `pebble.env` that no assert can read, so the startup refusal is the layer
+    that covers it. An opencode2 tenant in `v2.1.2.0`–`v2.1.6.0` is promoted
+    without the out-of-band verifier and is warned, not blocked. The egress
+    allowlist remains the only boundary.
 
 ### Carried-forward cuts and deferred work
 
@@ -561,7 +648,7 @@ is still pending.
 
 ## Contributors
 
-The `v2.2.3.0..cc8826694` history records contributions under these author
+The `v2.2.3.0..284e2a4a2` history records contributions under these author
 names: **cmcsun on Libera Chat, lunarwingorg, SweetieBot (autonomous), Rarity
 (autonomous), Applejack (autonomous), crucible / Crucible, Paseo Lunarwing,
 Baud and LunarWing**. This is an author-history acknowledgement, not an
@@ -574,6 +661,11 @@ independent count of people or a claim that every account is human.
 [wi1058]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1058
 [wi1068]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1068
 [wi1139]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1139
+[wi1140]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1140
+[wi1141]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1141
+[wi1142]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1142
+[wi1143]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1143
+[wi1145]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1145
 [mr3009]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3009
 [mr3014]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3014
 [mr3016]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3016
@@ -666,3 +758,8 @@ independent count of people or a claim that every account is human.
 [mr3209]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3209
 [mr3210]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3210
 [mr3211]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3211
+[mr3222]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3222
+[mr3223]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3223
+[mr3225]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3225
+[mr3228]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3228
+[mr3229]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3229
