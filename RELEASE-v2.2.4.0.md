@@ -532,8 +532,9 @@ repeats, the previous release's list.
     records are validated but cannot prove arbitrary external builds.
     Config drift checks are detectors, not endpoint enforcement. A successful
     rollback can be healthy without completing an upgrade. Protected worker
-    publication, affected-tenant upgrade proof and the pre-tag baseline
-    refresh must be checked at the release head, not inferred from this draft.
+    publication, affected-tenant upgrade proof and the `secret-history` job on
+    the tag pipeline must be checked at the release head, not inferred from
+    this draft.
 
 ### Carried-forward cuts and deferred work
 
@@ -554,12 +555,13 @@ newly deployed capabilities.
 In particular, the proposed AARCH64 acceptance ([WI #1058][wi1058]), pairing
 approve-rate-limit repair ([WI #1068][wi1068]), broader agent coordination
 and computer-use expansion are not claimed here. These belong to follow-up
-work, not to the codename's promises. Release publication and the final
-[secret-history refresh, WI #1057][wi1057] are still pending.
+work, not to the codename's promises. The [secret-history refresh, WI
+#1057][wi1057] has landed and measured clean at this head; release publication
+is still pending.
 
 ## Contributors
 
-The `v2.2.3.0..6681e8273` history records contributions under these author
+The `v2.2.3.0..cc8826694` history records contributions under these author
 names: **cmcsun on Libera Chat, lunarwingorg, SweetieBot (autonomous), Rarity
 (autonomous), Applejack (autonomous), crucible / Crucible, Paseo Lunarwing,
 Baud and LunarWing**. This is an author-history acknowledgement, not an
@@ -571,6 +573,7 @@ independent count of people or a claim that every account is human.
 [wi1057]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1057
 [wi1058]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1058
 [wi1068]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1068
+[wi1139]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1139
 [mr3009]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3009
 [mr3014]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3014
 [mr3016]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3016
