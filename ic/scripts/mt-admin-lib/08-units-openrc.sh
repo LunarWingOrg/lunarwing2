@@ -134,8 +134,14 @@ render_vision_openrc_assets() {
   fi
   direct="$OPENRC_INITD_DIR/$container"
   supervisor="$OPENRC_INITD_DIR/${container}-sup"
+  # WI#1146: this is a pure existence check, so it must not be able to end the
+  # process. A direct `_ctr_inspect` dies on a rootless tenant with no account
+  # (`die` is a bare `exit 1`), which killed `render-units` mid-render on the
+  # OpenRC path — the init system whose repair needs no tenant account. The
+  # probe's non-zero status is the "no container" answer; its stderr is dropped,
+  # so a broken runtime also reads as "no container" and the assets are skipped.
   if [[ ! -e "$direct" && ! -L "$direct" && ! -e "$supervisor" && ! -L "$supervisor" ]] \
-      && ! _ctr_inspect "$name" "$container" &>/dev/null; then
+      && ! _ctr_inspect_probe "$name" "$container"; then
     return 0
   fi
   render_vision_openrc_unit "$name" || return 1
@@ -245,8 +251,10 @@ render_voice_openrc_assets() {
     rm -f -- "$direct" "$supervisor"
     return 0
   fi
+  # WI#1146: pure existence check, so it must not be able to end the process;
+  # the probe's non-zero status is the "no container" answer.
   if [[ ! -e "$direct" && ! -L "$direct" && ! -e "$supervisor" && ! -L "$supervisor" ]] \
-      && ! _ctr_inspect "$name" "$container" &>/dev/null; then
+      && ! _ctr_inspect_probe "$name" "$container"; then
     return 0
   fi
   render_voice_openrc_unit "$name" || return 1

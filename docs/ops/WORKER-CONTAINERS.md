@@ -543,6 +543,22 @@ the `status`, worker-status, worker-failure-log and systemd sidecar-asset
 predicates. Use the probe helpers for any new read-only `_ctr` call site; a
 command substitution contains the exit on its own.
 
+**OpenRC sidecar assets, `stop_tenant_vision` and `stop_worker` (WI#1146).**
+WI#1142 converted the systemd sidecar-asset renderers only, so the OpenRC twins
+still called `_ctr_inspect` directly and `render-units <tenant>` — the
+documented repair path — died mid-render on a rootless tenant whose account is
+gone and whose vision/voice unit files are absent. `stop_tenant_vision` had the
+same defect on the `stop-tenant`/`remove-tenant` paths, and it was sharper: the
+v19 migration records `vision.mode = "disabled"` for precisely that tenant, so
+the migration's own output short-circuited into the dying call and `remove-tenant`
+died on its first lane. All three call sites now use `_ctr_inspect_probe`, and
+`stop_tenant_vision` runs its account-gone guard before its first runtime call
+instead of after it. One trade-off is worth knowing: the probe discards stderr,
+so a predicate that cannot reach a broken runtime reads as "no container" and
+its assets are silently skipped rather than rendered. That is the right answer
+for a predicate that only asks a question, and the wrong one for a lane that
+must not lose a container — those keep the direct call on purpose.
+
 For a tenant without a record:
 
 1. Recover the uid from the former home: `stat -c %u /home/<tenant>`. Take the

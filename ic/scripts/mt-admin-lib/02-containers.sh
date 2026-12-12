@@ -1026,18 +1026,26 @@ start_tenant_vision() {
 
 stop_tenant_vision() {
   local name="$1" container="lunarwing-vision-${1}" running
+  # WI#1146: the account-gone guard must run before any runtime call. `_ctr`
+  # dies on `id -u` for a rootless tenant with no account and `die` is a bare
+  # `exit 1`, so a direct `_ctr_inspect` in the disabled check below ended the
+  # process one frame before the guard that would have skipped the lane — and
+  # ports_migrate_v19 records vision.mode=disabled for exactly that tenant, so
+  # the migration's own output short-circuited straight into the dying call.
+  if _tenant_stop_skips_missing_account "$name" LunarVision; then
+    return 0
+  fi
   # WI#1136: still stop/remove any leftover runtime — a tenant flipped to
   # disabled after a sidecar existed must not keep it running. Only skip when
-  # there is nothing to tear down.
-  if tenant_vision_disabled "$name" && ! _ctr_inspect "$name" "$container" &>/dev/null; then
+  # there is nothing to tear down. The inspect is a predicate, so it uses the
+  # probe: a store that cannot be asked answers "no container" instead of
+  # ending the process.
+  if tenant_vision_disabled "$name" && ! _ctr_inspect_probe "$name" "$container"; then
     say "LunarVision disabled for $name; nothing to stop"
     return 0
   fi
   if tenant_vision_external "$name"; then
     say "external LunarVision remains operator-managed for $name"
-    return 0
-  fi
-  if _tenant_stop_skips_missing_account "$name" LunarVision; then
     return 0
   fi
   ensure_container_runtime
