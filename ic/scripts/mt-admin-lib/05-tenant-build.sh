@@ -2577,9 +2577,14 @@ _worker_revision_ships_ssh_client() {  # <lane> <revision>
 # The revision a candidate build's images will be built from: the operator
 # resolved <selected_commit> for an upgrade, otherwise the tenant checkout HEAD
 # the lane builders archive from. Prints nothing when neither is readable.
+#
+# A selected commit that is NOT a full sha is an unknown answer, not a cue to
+# fall back: an upgrade passes one it already resolved, and quietly reading the
+# tenant HEAD instead would judge a revision the build never uses.
 _worker_ssh_gate_revision() {  # <tenant> <selected commit>
   local name="$1" selected_commit="$2" source_root revision
-  if [[ "$selected_commit" =~ ^[0-9a-f]{40}$ ]]; then
+  if [[ -n "$selected_commit" ]]; then
+    [[ "$selected_commit" =~ ^[0-9a-f]{40}$ ]] || return 1
     printf '%s' "$selected_commit"
     return 0
   fi
