@@ -136,6 +136,48 @@ class HealthBindEnvTests(unittest.TestCase):
         )
         MODULE.source_policy(self.clone)
 
+    def test_dockerfile_legacy_env_space_form_fails(self):
+        # WI#1145 (a): `ENV HEALTH_BIND_HOST 0.0.0.0` has no '=' or ':', so
+        # the old BIND_HOST_ENV never matched and the gate stayed green.
+        self.rewrite(
+            self.clone / "Dockerfile",
+            "HEALTH_PORT=8443",
+            "HEALTH_PORT=8443\nENV HEALTH_BIND_HOST 0.0.0.0",
+        )
+        with self.assertRaisesRegex(ValueError, r"Dockerfile: HEALTH_BIND_HOST='0\.0\.0\.0'"):
+            MODULE.source_policy(self.clone)
+
+    def test_dockerfile_legacy_env_space_form_loopback_passes(self):
+        # The widened regex must not reject the legacy form when it is safe.
+        self.rewrite(
+            self.clone / "Dockerfile",
+            "HEALTH_PORT=8443",
+            "HEALTH_PORT=8443\nENV HEALTH_BIND_HOST 127.0.0.1",
+        )
+        MODULE.source_policy(self.clone)
+
+    def test_new_launcher_republishing_the_listener_fails(self):
+        # WI#1145 (c): ENV_SURFACES hardcoded two launcher names, so a third
+        # entrypoint*.sh carrying the variable was invisible.
+        (self.clone / "entrypoint-extra.sh").write_text(
+            "#!/bin/sh\nexport HEALTH_BIND_HOST=0.0.0.0\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            ValueError, r"entrypoint-extra\.sh: HEALTH_BIND_HOST='0\.0\.0\.0'"
+        ):
+            MODULE.source_policy(self.clone)
+
+    def test_commented_out_routable_value_is_not_a_delivery_surface(self):
+        # WI#1145 minor: the raw regex made a commented example fail the gate,
+        # so the lane could not document the variable it deliberately allows.
+        self.rewrite(
+            self.clone / ".env.example",
+            "# HEALTH_BIND_HOST_ALLOW_ROUTABLE=1",
+            "# HEALTH_BIND_HOST_ALLOW_ROUTABLE=1\n"
+            "# e.g. HEALTH_BIND_HOST=0.0.0.0 (refused at startup, WI#1143)",
+        )
+        MODULE.source_policy(self.clone)
+
 
 class HealthBindDefaultTests(unittest.TestCase):
     """WI#1143 leg N: no variable is needed at all. A default synthesized one
@@ -181,6 +223,49 @@ class HealthBindDefaultTests(unittest.TestCase):
         self.rewrite(self.health_rs, "IpAddr::from([127, 0, 0, 1])", "IpAddr::from([0, 0, 0, 0])")
         with self.assertRaisesRegex(ValueError, "routable health bind literal"):
             MODULE.source_policy(self.clone)
+
+    def test_constructor_synthesized_routable_default_fails(self):
+        # WI#1145 (b): a routable default built as a constructor carries no
+        # string literal, so ROUTABLE_HOST was silent and the old 600-char
+        # pre-call window never reached it.
+        self.rewrite(
+            self.health_rs,
+            "    checked_bind_addr(bind_addr_for(raw.as_deref(), health_port))\n",
+            "    let addr = bind_addr_for(raw.as_deref(), health_port);\n"
+            "    if raw.is_none() {\n"
+            "        return SocketAddr::new(\n"
+            "            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),\n"
+            "            health_port,\n"
+            "        );\n"
+            "    }\n"
+            "    checked_bind_addr(addr)\n",
+        )
+        with self.assertRaisesRegex(ValueError, "builds a routable health bind"):
+            MODULE.source_policy(self.clone)
+
+    def test_early_return_ahead_of_the_refusal_fails(self):
+        # WI#1145: the refusal is the only backstop for the tenant-owned
+        # pebble.env, and the synthesized-default shape returned before it ran.
+        self.rewrite(
+            self.health_rs,
+            "    checked_bind_addr(bind_addr_for(raw.as_deref(), health_port))\n",
+            "    if raw.is_none() {\n"
+            "        return SocketAddr::new(std::net::IpAddr::from([127, 0, 0, 1]), health_port);\n"
+            "    }\n"
+            "    checked_bind_addr(bind_addr_for(raw.as_deref(), health_port))\n",
+        )
+        with self.assertRaisesRegex(ValueError, "returns before the routable-bind refusal"):
+            MODULE.source_policy(self.clone)
+
+    def test_unrelated_handler_returns_are_out_of_scope(self):
+        # The refusal pin is scoped to the brace-matched bind_addr body; the
+        # request handler's `return Ok(..)` must not trip it.
+        self.rewrite(
+            self.health_rs,
+            '"/ready" => {',
+            '"/ready" => {\n            return Ok(response(http::StatusCode::OK, Bytes::new()));',
+        )
+        MODULE.source_policy(self.clone)
 
 
 if __name__ == "__main__":
