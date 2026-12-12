@@ -217,6 +217,34 @@ a separate path.
   [WI #1088](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1088),
   [!3093][mr3093].)
 
+### Worker exposure gate and untrusted worker revisions
+
+- **Pebble's exposure gate no longer passes a republishable image.** The gate
+  introduced by WI #1131 read source text only, so an image environment that
+  set `HEALTH_BIND_HOST` to a routable address satisfied every assertion while
+  republishing the unauthenticated health listener on the tenant's L2-switched
+  egress network, which never enters the per-tenant forward chain. The gate
+  now scans the Dockerfile, compose file, `.env.example` and every
+  `entrypoint*.sh` launcher, strips comments before scanning so documenting
+  the opt-in is not itself a failure, and pins the resolver's default rather
+  than a single fallback literal — closing a routable default synthesized as a
+  constructor, a legacy `ENV NAME value` space form and a newly added launcher.
+  `bind_addr` applies the loopback check to the resolved address through
+  `checked_bind_addr`, so an early return cannot bypass the refusal. This
+  covers the tenant-writable `pebble.env` that no lane-scoped assert can read.
+  ([WI #1143][wi1143], [!3222][mr3222];
+  [WI #1145][wi1145], [!3228][mr3228].)
+- **A tenant revision without the verifier is archived, not refused.**
+  `_archive_worker_source` named the opencode2 out-of-band verifier
+  unconditionally, while the verifier only exists from `v2.1.7.0` and the lane
+  directory from `v2.1.2.0`. A tenant in `v2.1.2.0`–`v2.1.6.0` therefore died at
+  `git archive` (rc=128) with a message blaming the operator checkout. Both
+  optional paths are now probed at the tenant revision; such a revision has no
+  verifier to run, so the out-of-band check is skipped with a WARNING that an
+  unverified image is being promoted. Upgrade to `v2.1.7.0` or newer and
+  rebuild to get the check back.
+  ([WI #1140][wi1140], [!3229][mr3229].)
+
 ### Dependencies and supply-chain gates
 
 - Wasmtime and WASI are pinned to **48.0.11**, with the matching cache patch
