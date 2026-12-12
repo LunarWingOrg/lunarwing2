@@ -118,7 +118,9 @@ fn checked_bind_addr(addr: SocketAddr) -> SocketAddr {
         return addr;
     }
     if routable_publish_opted_in(
-        std::env::var("HEALTH_BIND_HOST_ALLOW_ROUTABLE").ok().as_deref(),
+        std::env::var("HEALTH_BIND_HOST_ALLOW_ROUTABLE")
+            .ok()
+            .as_deref(),
     ) {
         eprintln!("[health] HEALTH_BIND_HOST publishes the unauthenticated listener on {addr}");
         return addr;
@@ -280,7 +282,14 @@ mod tests {
         // WI#1143: the startup refusal must not be defeated by a stray value;
         // only the exact opt-in token opens it.
         assert!(routable_publish_opted_in(Some("1")));
-        for value in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some(" 1")] {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("yes"),
+            Some(" 1"),
+        ] {
             assert!(!routable_publish_opted_in(value), "{value:?}");
         }
     }
