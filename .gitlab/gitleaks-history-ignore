@@ -1002,6 +1002,7 @@
 5b12a1d8b28a069b6edcc14435c1ab1c7aa4ebef:ic/scripts/tests/test-darkirc-adapter-secret-upload.sh:generic-api-key:32
 66a0c9be9160727a70e188ea696097e30919d4b6:ic/crates/lunarwing_safety/src/lib.rs:private-key:922
 68d8b44ec03ec0e6a2095ce47840ba389eb4242f:lunardepth4lunarwing/scripts/lunarwing_bridge_test.ts:generic-api-key:24
+69119f64c3f68b0afee861e3463f9b5778e514a5:ic/vendor/serde_json/.cargo-checksum.json:generic-api-key:1
 7154611c868684bf30142411abe2d7985ffa9ec4:ic/vendor/aws-lc-rs/.cargo-checksum.json:generic-api-key:1
 7154611c868684bf30142411abe2d7985ffa9ec4:ic/vendor/aws-lc-sys/.cargo-checksum.json:generic-api-key:1
 7154611c868684bf30142411abe2d7985ffa9ec4:ic/vendor/cc/.cargo-checksum.json:generic-api-key:1
@@ -1307,8 +1308,10 @@
 9c0c4256b3a1c5693ff985c5a95fc1a072ee646d:ic/vendor/zlib-rs/.cargo-checksum.json:generic-api-key:1
 9c0c4256b3a1c5693ff985c5a95fc1a072ee646d:ic/vendor/zstd-sys-2.0.16+zstd.1.5.7/zstd/lib/common/xxhash.h:generic-api-key:4913
 9c0c4256b3a1c5693ff985c5a95fc1a072ee646d:ic/vendor/zstd-sys-2.0.16+zstd.1.5.7/zstd/lib/common/xxhash.h:generic-api-key:4962
+9d0d6467ea0c6ffb7baf0ad514d18bc9d91c52d2:.gitlab/scripts/install-pg-tls-kex-test-server.sh:generic-api-key:24
 9eb912c6951b8158daf96e8615692ff78c22002b:ic/src/orchestrator/harness.rs:private-key:2908
 9eb912c6951b8158daf96e8615692ff78c22002b:ic/src/orchestrator/harness.rs:private-key:2913
+9ee45274c4b22c88825526209339937a33c7c884:.gitlab/scripts/install-pg-tls-kex-test-server.sh:generic-api-key:24
 a930c5904555adcf9dc551e12dda807d5b35255b:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:22
 a930c5904555adcf9dc551e12dda807d5b35255b:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:23
 aa96ba405425255df91227faeb881e67b959e85b:lunarwing_mt_onboard/secrets_tests.py:generic-api-key:92
@@ -1446,17 +1449,21 @@ b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/wit-parser/.cargo-checksum.js
 b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/x509-cert/.cargo-checksum.json:generic-api-key:1
 b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/zbus/.cargo-checksum.json:generic-api-key:1
 b0e1e1cee3f8ad247ca5139bf0e976d651fee08c:ic/vendor/zlib-rs/.cargo-checksum.json:generic-api-key:1
+b533028dd3ff6376f69c95a4dd2a90685ffe7591:ic/vendor/p521/src/lib.rs:private-key:29
 b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/cranelift-assembler-x64/.cargo-checksum.json:generic-api-key:1
 b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/cranelift-entity/.cargo-checksum.json:generic-api-key:1
 b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/wasmtime-environ/.cargo-checksum.json:generic-api-key:1
 b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/wasmtime-wasi/.cargo-checksum.json:generic-api-key:1
 b63069d9e4cf4baa2abddcc8d400759c22b0316f:ic/vendor/wasmtime/.cargo-checksum.json:generic-api-key:1
+b3385d5775b996c328674a49c068f67f7f29f2cc:ic/tests/fixtures/db_tls_kex_leaf.key:private-key:1
+bb66cd5f16aa7eb0f83bfc2c5dd0052dcf5c7246:ic/tests/fixtures/db_tls_kex_leaf.key:private-key:1
 bdde230946f031357c2631fff0e7ce7fa92e6aa0:ic/src/orchestrator/harness.rs:private-key:2719
 c15226902f4a959fe0bf4f6352411b973771fcb5:ic/src/tools/wasm/wrapper.rs:generic-api-key:3508
 c21b8d30f9dcd691efd5e6333baa4964c68471e9:ic/vendor/monty/.cargo-checksum.json:generic-api-key:1
 c21b8d30f9dcd691efd5e6333baa4964c68471e9:ic/vendor/ruff_python_ast/.cargo-checksum.json:generic-api-key:1
 c21b8d30f9dcd691efd5e6333baa4964c68471e9:ic/vendor/ruff_python_parser/.cargo-checksum.json:generic-api-key:1
 c21b8d30f9dcd691efd5e6333baa4964c68471e9:ic/vendor/ruff_python_trivia/.cargo-checksum.json:generic-api-key:1
+c31d8ef331b2bb7a3d4a83003abc42b3c17f39cd:ic/tests/tls_kex_policy.rs:private-key:166
 c4e3ffd87c1a77e0fc33f73da1b089e2138dd08f:ic/vendor/cc/.cargo-checksum.json:generic-api-key:1
 c4e3ffd87c1a77e0fc33f73da1b089e2138dd08f:ic/vendor/html-to-markdown-rs/.cargo-checksum.json:generic-api-key:1
 c4e3ffd87c1a77e0fc33f73da1b089e2138dd08f:ic/vendor/mio/.cargo-checksum.json:generic-api-key:1
@@ -2323,4 +2330,3 @@ fe0af632a12d5139ebc3bc4bd980c53f785433cb:ic/vendor/zlib-rs/.cargo-checksum.json:
 fe0af632a12d5139ebc3bc4bd980c53f785433cb:ic/vendor/zstd-sys-2.0.16+zstd.1.5.7/zstd/lib/common/xxhash.h:generic-api-key:4913
 fe0af632a12d5139ebc3bc4bd980c53f785433cb:ic/vendor/zstd-sys-2.0.16+zstd.1.5.7/zstd/lib/common/xxhash.h:generic-api-key:4962
 ff68e67208f28aa5cce3a628079f8195c11ea60d:lunarwing_mt_onboard_web/web_tests.py:generic-api-key:117
-9ee45274c4b22c88825526209339937a33c7c884:.gitlab/scripts/install-pg-tls-kex-test-server.sh:generic-api-key:24
