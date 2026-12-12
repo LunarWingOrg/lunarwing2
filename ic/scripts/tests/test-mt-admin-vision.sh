@@ -432,8 +432,18 @@ start_tenant_vision alpha >/dev/null
 assert_call 'wait-external:https://vision.example.test'
 assert_no_call_prefix 'ensure-runtime'
 CALLS=()
+# WI#1150: WI#1146 hoisted the account-gone guard above every runtime call in
+# stop_tenant_vision, and that guard legitimately asks the runtime itself
+# (`tenant_rootless_account_gone` calls `ensure_container_runtime`). Pin this
+# case on its own property instead — nothing to tear down must not touch the
+# runtime — by stubbing the guard's account probe to "present", so any recorded
+# `ensure-runtime` can only come from the stop path after the guard.
+_wi1150_saved_tenant_rootless_account_gone="$(declare -f tenant_rootless_account_gone)"
+tenant_rootless_account_gone() { return 1; }
 stop_tenant_vision alpha >/dev/null
 assert_no_call_prefix 'ensure-runtime'
+eval "$_wi1150_saved_tenant_rootless_account_gone"
+unset _wi1150_saved_tenant_rootless_account_gone
 
 EXTERNAL_HEALTHY=false
 if start_tenant_vision alpha >/dev/null 2>&1; then
