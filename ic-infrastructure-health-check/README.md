@@ -77,7 +77,6 @@ of the report is still produced.
 | launchctl | health-launchd.sh, self-heal (macOS) | Pre-installed on macOS |
 | sudo + podman | health-systemd.sh & self-heal (per-tenant **user** units + container health) | systemd multi-tenant hosts |
 | clickhouse-client | health-clickhouse.sh, health-tensorzero.sh | ClickHouse docs |
-| nc (netcat) | health-xmpp.sh (port reachability) | `apt install netcat-openbsd` / `brew install netcat` |
 | nvidia-smi / rocm-smi | health-tensorzero.sh (GPU utilization) | NVIDIA driver / ROCm package |
 | flock | lunarwing-self-heal.sh (single-instance lock) | util-linux (pre-installed on most Linux) |
 
@@ -90,6 +89,7 @@ of the report is still produced.
 | Previously needed | Replaced by |
 |-------------------|-------------|
 | bc | `awk` for float comparisons in health-tensorzero.sh |
+| nc / ncat / netcat | bash `/dev/tcp` for port reachability in health-xmpp.sh — a missing netcat used to be indistinguishable from an unreachable server and reported a healthy bridge as `critical` (WI#1135) |
 
 ## Quick Start
 
@@ -113,7 +113,7 @@ Every check writes a single JSON object to stdout (logs go to stderr) and exits
 | Component | Script | Inspects | Key metrics |
 |-----------|--------|----------|-------------|
 | gateway | health-gateway.sh | `$BASE/agents` legacy session files — **only when the directory exists**; an absent legacy directory reports healthy with a telemetry note (live gateway health belongs to the runtime component) | `active_sessions`, `stale_locks` (>10 min), `orphan_transcripts` (`*.jsonl` >10 MB), `oversized_sessions` (>500 KB), `legacy_sessions_dir` |
-| xmpp | health-xmpp.sh | TCP reachability of the XMPP server + latency | `connected`, `latency_ms`, `error_count`, `active_sessions` |
+| xmpp | health-xmpp.sh | TCP reachability of the XMPP server (bash `/dev/tcp`, no netcat) + latency | `connected`, `latency_ms`, `error_count`, `active_sessions` |
 | omemo | health-omemo.sh | OMEMO key/bundle/session store | `devices`, `bundles`, `sessions`, `recent_sessions` |
 | ratelimit | health-ratelimit.sh | `$BASE/ratelimit` throttle logs + queue | `throttled_last_hour`, `queue_depth` |
 | clickhouse | health-clickhouse.sh | ClickHouse responsiveness + resources | `query_time_ms`, `disk_pct`, `memory_pct` |
@@ -154,6 +154,7 @@ checks can instead be **disabled** so they report `healthy` with
 |----------|---------|---------|-------------|
 | `HEALTH_XMPP_SERVER` | health-xmpp.sh | `xmpp.sobe.world` | XMPP reachability target; **empty disables the probe** |
 | `HEALTH_XMPP_PORT` | health-xmpp.sh | `5222` | XMPP port to probe |
+| `HEALTH_XMPP_CONNECT_TIMEOUT` | health-xmpp.sh | `10` | Seconds allowed for the TCP reachability probe |
 | `HEALTH_OMEMO_ENABLED` | health-omemo.sh | `true` | Non-`true` disables (reports healthy/disabled) |
 | `AGENT_DIR` | health-omemo.sh | `$BASE/agents` | Agent session directory |
 | `OMEMO_STORE` | health-omemo.sh | `$BASE/omemo` | OMEMO key/bundle/session store |

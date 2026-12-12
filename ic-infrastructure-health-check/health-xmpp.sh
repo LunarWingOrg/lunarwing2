@@ -22,6 +22,9 @@ ERROR_DEGRADED="${HEALTH_XMPP_ERROR_DEGRADED:-1}"
 [[ "$ERROR_DEGRADED" =~ ^[0-9]+$ ]] || ERROR_DEGRADED=1
 ERROR_CRITICAL="${HEALTH_XMPP_ERROR_CRITICAL:-5}"
 [[ "$ERROR_CRITICAL" =~ ^[0-9]+$ ]] || ERROR_CRITICAL=5
+CONNECT_TIMEOUT="${HEALTH_XMPP_CONNECT_TIMEOUT:-10}"
+[[ "$CONNECT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || CONNECT_TIMEOUT=10
+LATENCY_PROBE_TIMEOUT=5
 
 # Initialize
 connected=false
@@ -36,13 +39,69 @@ if [ -z "$XMPP_SERVER" ]; then
     exit 0
 fi
 
-# Check XMPP connectivity
+# Open a TCP connection to the XMPP server using bash's /dev/tcp builtin.
+#
+# This deliberately does NOT use nc/ncat/netcat: on hosts without netcat the
+# probe exited 127, which `2>/dev/null` made indistinguishable from an
+# unreachable server, so a healthy bridge was reported critical. A builtin
+# probe has no external dependency to be missing. Host and port are passed as
+# positional parameters so the child shell never re-parses them as code.
+tcp_probe() {
+    local timeout_s="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$timeout_s" bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$@"
+    else
+        bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$@"
+    fi
+}
+
+# Turn a failed probe into an operator-readable reason. Nothing is swallowed:
+# an unexplained "critical" is the failure mode this replaces.
+describe_probe_failure() {
+    local rc="$1"
+    local detail="$2"
+
+    if [ "$rc" -eq 124 ]; then
+        printf 'no response within %ss (timeout)\n' "$CONNECT_TIMEOUT"
+        return 0
+    fi
+
+    case "$detail" in
+        *"Connection refused"*)
+            printf 'connection refused\n' ;;
+        *"Name or service not known"* | *"Temporary failure in name resolution"* | *"No address associated"*)
+            printf 'hostname could not be resolved\n' ;;
+        *"Network is unreachable"*)
+            printf 'network is unreachable\n' ;;
+        *"Connection timed out"*)
+            printf 'connection timed out\n' ;;
+        *"Permission denied"*)
+            printf 'connection denied by local policy\n' ;;
+        "")
+            printf 'no response from %s:%s\n' "$XMPP_SERVER" "$XMPP_PORT" ;;
+        *)
+            # Last non-empty line of the probe's own diagnostics.
+            printf '%s\n' "$(printf '%s\n' "$detail" | grep -v '^[[:space:]]*$' | tail -1)" ;;
+    esac
+}
+
+# Check XMPP connectivity.
+#
+# Only echoes the verdict; the reason is appended to `issues` by the caller.
+# Mutating `issues` here would run inside the caller's command substitution
+# subshell and be discarded, which is how a critical verdict used to ship with
+# an empty issues array.
 check_connection() {
-    if timeout 10 nc -z "$XMPP_SERVER" "$XMPP_PORT" 2>/dev/null; then
+    local rc=0
+    local detail=""
+    detail=$(tcp_probe "$CONNECT_TIMEOUT" "$XMPP_SERVER" "$XMPP_PORT" 2>&1) || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
         echo "true"
     else
         echo "false"
-        issues+=("XMPP server $XMPP_SERVER:$XMPP_PORT unreachable")
+        printf '%s\n' "$(describe_probe_failure "$rc" "$detail")" >&2
     fi
 }
 
@@ -55,7 +114,7 @@ measure_latency() {
         # For now, simulate with a ping-like test
         local start
         start=$(date +%s%N)
-        timeout 5 bash -c "echo >/dev/tcp/$XMPP_SERVER/$XMPP_PORT" 2>/dev/null || true
+        tcp_probe "$LATENCY_PROBE_TIMEOUT" "$XMPP_SERVER" "$XMPP_PORT" >/dev/null 2>&1 || true
         local end
         end=$(date +%s%N)
         latency=$(( (end - start) / 1000000 ))
@@ -91,7 +150,16 @@ count_sessions() {
 }
 
 # Run checks
-connected=$(check_connection)
+# check_connection echoes the verdict on stdout and the reason on stderr; both
+# are captured here in the parent shell so the reason survives into `issues`
+# (appending to `issues` inside the command substitution would discard it).
+connect_out="$(check_connection 2>&1)"
+connected="${connect_out%%$'\n'*}"
+if [ "$connected" != "true" ]; then
+    connect_reason="$(printf '%s' "${connect_out#*$'\n'}" \
+        | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')" || connect_reason=""
+    issues+=("XMPP server $XMPP_SERVER:$XMPP_PORT unreachable: ${connect_reason:-no response}")
+fi
 latency_ms=$(measure_latency)
 error_count=$(check_errors)
 active_sessions=$(count_sessions)
