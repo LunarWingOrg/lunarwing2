@@ -202,6 +202,20 @@ else
   fail "a missing identity record was recorded as sidecar-less"
 fi
 
+# WI#1147 negative control 3: the record is well formed, but a process of the
+# former uid is still running — the window WI#688's idle proof exists to cover,
+# and the one `remove-tenant` itself refuses to proceed on. Recording
+# `disabled` here would drop a live sidecar from health coverage for good.
+command mkdir -p "$TENANT_PROC_ROOT/4242"
+printf 'Name:\tvision-sidecar\nUid:\t4242\t4242\t4242\t4242\n' >"$TENANT_PROC_ROOT/4242/status"
+write_identity_record ghosttenant
+if _tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1; then
+  pass "a live process of the former uid keeps the sidecar present"
+else
+  fail "a live process of the former uid was recorded as sidecar-less"
+fi
+command rm -rf "$TENANT_PROC_ROOT/4242"
+
 write_identity_record ghosttenant
 
 # The same store, reachable but uninspectable, still counts as present: the
