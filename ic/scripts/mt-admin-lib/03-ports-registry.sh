@@ -452,9 +452,9 @@ ports_migrate_v18() {
 # Anything that cannot be positively ruled out counts as "has a sidecar", so an
 # unreadable path or an unavailable container runtime leaves the tenant on its
 # current default (`local`) rather than silently silencing a real service. The
-# one exception is a rootless tenant whose account is gone (WI#1142): nothing
-# can own a container store for an account that does not exist, so the sidecar
-# is provably absent.
+# one exception is a rootless tenant whose account is gone AND whose former
+# identity is proven idle (WI#1142, WI#1147): nothing can own a container store
+# for an account that does not exist, so the sidecar is provably absent.
 _tenant_has_vision_sidecar() {  # <tenant>
   local name="$1" container="lunarwing-vision-${1}" home path
   home="$(tenant_home "$name")"
@@ -476,17 +476,30 @@ _tenant_has_vision_sidecar() {  # <tenant>
   # OS account made every command exit 1 and pinned the registry at v18.
   #
   # A rootless tenant whose account is gone owns no store anything can ask
-  # about: no account means no containers, so the sidecar is provably absent
-  # and the tenant is recorded disabled instead of probing a dead port forever.
-  # That proof is WI#688's `tenant_rootless_account_gone` — absent from the
-  # local files database AND not found by the full lookup — so an account that
-  # merely cannot be resolved (NSS down) still counts as present below.
+  # about, so the sidecar is recorded disabled instead of probing a dead port
+  # forever. The account half of that proof is WI#688's
+  # `tenant_rootless_account_gone` — absent from the local files database AND
+  # not found by the full lookup — so an account that merely cannot be resolved
+  # (NSS down) still counts as present below.
   #
-  # The proof runs in a subshell for the same reason the probes do: it calls
-  # `ensure_container_runtime`, which `die`s when the host has no runtime at
-  # all, and a predicate must not be able to end the process. A false result
+  # WI#1147: a gone account is NOT proof that the workloads are gone. A
+  # container of the former uid — or of its subordinate range — can outlive
+  # `userdel` and keep serving OCR, and the registry says `disabled` for good:
+  # `health-lunarvision.sh` drops the tenant from its targets (WI#1136) and
+  # `start_tenant_vision` short-circuits, so a live sidecar loses health
+  # coverage permanently and silently. Every other account-gone lane pairs the
+  # same two predicates (`_tenant_stop_skips_missing_account`, `stop_worker`,
+  # `stop_tenant_openrc`, `remove_tenant`); this one now does too.
+  # `tenant_former_identity_idle` returns 1 for a live former-uid process, for a
+  # missing or malformed identity record, and for an unreadable process table or
+  # cgroup tree — each of which must fall through to the conservative
+  # container-store leg below, which answers "present" whenever it cannot ask.
+  #
+  # Both proofs run in one subshell for the same reason the probes do: they
+  # call `ensure_container_runtime`, which `die`s when the host has no runtime
+  # at all, and a predicate must not be able to end the process. A false result
   # means "not provably gone", so the container leg below still decides.
-  if ( tenant_rootless_account_gone "$name" ); then
+  if ( tenant_rootless_account_gone "$name" && tenant_former_identity_idle "$name" ); then
     return 1
   fi
   local rt

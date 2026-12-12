@@ -657,6 +657,7 @@ _wi1142_saved_tenant_has_vision_sidecar="$(declare -f _tenant_has_vision_sidecar
 _wi1142_saved_ensure_container_runtime="$(declare -f ensure_container_runtime)"
 _wi1142_saved_detect="$(declare -f detect_container_runtime)"
 _wi1142_saved_tenant_rootless_account_gone="$(declare -f tenant_rootless_account_gone)"
+_wi1147_saved_tenant_former_identity_idle="$(declare -f tenant_former_identity_idle)"
 
 # The real probe and the real `_ctr`, so the `die` inside `_ctr` is what the
 # containment has to hold. The section above replaced the probe with a stub.
@@ -671,11 +672,35 @@ detect_container_runtime() { printf 'podman'; }
 ensure_container_runtime() { CONTAINER_RT=podman; MT_ROOTLESS=true; }
 tenant_rootless_account_gone() { [[ "$1" == ghosttenant ]]; }
 
+# WI#1147: a gone account alone is no longer proof of absence, so the idle half
+# is stubbed here to keep this section pinned on WI#1142's own property — that
+# the probe RETURNS to its caller instead of exiting the process. The pairing
+# with the real `tenant_former_identity_idle` is covered end to end by
+# test-mt-admin-vision-account-gone.sh.
+tenant_former_identity_idle() { return 0; }
+
 wi1142_rc=0
 _tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1 || wi1142_rc=$?
 [[ "$wi1142_rc" -eq 1 ]] \
-  && pass "an account-less tenant is provably sidecar-less, and the probe returns" \
+  && pass "an account-less tenant with a proven idle identity is provably sidecar-less, and the probe returns" \
   || fail "the sidecar probe did not return 1 for an account-less tenant (rc=$wi1142_rc)"
+
+# WI#1147: with the same gone account but an identity that cannot be proven
+# idle, the probe must not rule the sidecar out — it falls through to the
+# container leg, which answers "present" when it cannot ask. The failing
+# runtime below is used instead of a `_ctr` stub because the containment
+# helpers run their call in a subshell.
+wi1147_rc=0
+tenant_former_identity_idle() { return 1; }
+# shellcheck disable=SC2034  # Read by the sourced `_ctr` under test.
+ensure_container_runtime() { CONTAINER_RT="$ROOT/wi1147-failing-runtime"; MT_ROOTLESS=true; }
+printf '#!/bin/sh\nexit 1\n' >"$ROOT/wi1147-failing-runtime"
+chmod 0755 "$ROOT/wi1147-failing-runtime"
+_tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1 || wi1147_rc=$?
+[[ "$wi1147_rc" -eq 0 ]] \
+  && pass "a gone account whose former identity is not proven idle keeps the sidecar present" \
+  || fail "an unproven former identity was recorded as sidecar-less (rc=$wi1147_rc)"
+tenant_former_identity_idle() { return 0; }
 
 # A resolvable account whose store cannot be inspected still counts as present,
 # so the migration never silences a service it merely could not check. A
@@ -703,8 +728,10 @@ eval "$_wi1142_saved_tenant_has_vision_sidecar"
 eval "$_wi1142_saved_ensure_container_runtime"
 eval "$_wi1142_saved_detect"
 eval "$_wi1142_saved_tenant_rootless_account_gone"
+eval "$_wi1147_saved_tenant_former_identity_idle"
 unset _wi1142_saved_tenant_has_vision_sidecar _wi1142_saved_ensure_container_runtime \
   _wi1142_saved_detect _wi1142_saved_tenant_rootless_account_gone \
+  _wi1147_saved_tenant_former_identity_idle \
   _wi1142_real_tenant_has_vision_sidecar
 
 if [[ "$failures" -ne 0 ]]; then

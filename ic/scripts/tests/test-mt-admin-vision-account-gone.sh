@@ -17,6 +17,13 @@
 #     the abort was `die`'s exit and not the inspect failure.
 #   - status read-only predicates: a report prints what it can and returns.
 #
+# WI#1147 adds the former-identity half of the same proof: a gone account is not
+# proof that the workloads are gone, so the account-gone short-circuit inside
+# `_tenant_has_vision_sidecar` must also prove the former identity idle before
+# it records `vision.mode=disabled`. `tenant_former_identity_idle` is the real
+# function here and returns before any /proc or cgroup access whenever the
+# identity record is missing or malformed, so the host is never touched.
+#
 # Sources the real mt-admin library modules (00-common, 01-detect,
 # 02-containers, 03-ports-registry) and runs entirely against fixtures in a
 # mktemp dir: no host registry, no host account, no container runtime is
@@ -78,6 +85,37 @@ OPENRC_INITD_DIR="$ROOT/init.d"
 command mkdir -p "$OPENRC_INITD_DIR"
 tenant_home() { printf '%s/home/%s' "$ROOT" "$1"; }
 
+# WI#1147: the former-identity half of the proof. `tenant_former_identity_idle`
+# is the real function, driven entirely by fixtures: the constants below are
+# composition-root values the harness would otherwise read from the host, and
+# the fake process and cgroup trees are the smallest ones the proof accepts.
+TENANT_IDENTITY_DIR="$ROOT/tenant-identity"
+command mkdir -p "$TENANT_IDENTITY_DIR"
+# shellcheck disable=SC2034  # Read by the sourced `_tenant_subuid_record_current`.
+TENANT_SUBUID_FILE="$ROOT/subuid"
+# A deleted account normally leaves no subordinate range behind, so the current
+# file holds no entry of its own and the record-side check passes.
+: >"$TENANT_SUBUID_FILE"
+
+# `_tenant_proc_host_visible` insists on PID 1 being a supported host init whose
+# root is the real root, and the process scan needs at least one readable task
+# status; one well-formed entry with an unrelated uid satisfies both.
+TENANT_PROC_ROOT="$ROOT/proc"
+command mkdir -p "$TENANT_PROC_ROOT/1"
+printf 'Name:\tsystemd\nUid:\t0\t0\t0\t0\n' >"$TENANT_PROC_ROOT/1/status"
+printf 'systemd\n' >"$TENANT_PROC_ROOT/1/comm"
+command ln -s / "$TENANT_PROC_ROOT/1/root"
+
+# `_tenant_former_cgroups_idle` requires a readable cgroup v2 root; every tenant
+# cgroup tree is absent from the fixture, which the proof treats as empty.
+TENANT_CGROUP_ROOT="$ROOT/cgroup"
+command mkdir -p "$TENANT_CGROUP_ROOT"
+printf 'cpu memory pids\n' >"$TENANT_CGROUP_ROOT/cgroup.controllers"
+# The proof asks for the init system to locate the tenant cgroup tree; pinning
+# it keeps the case off the dev box's own init.
+# shellcheck disable=SC2034  # Read by the sourced `_tenant_former_cgroups_idle`.
+ensure_init_system() { INIT_SYSTEM=systemd; }
+
 # Rootless podman is the documented default and the only shape that resolves a
 # tenant uid inside `_ctr`; the stub runtime never reaches a real store. The
 # negative control below flips PROBE_ROOTLESS to exercise a rootful store.
@@ -125,13 +163,60 @@ PROBE_ROOTLESS=true
 
 # ── The predicate: sidecar-less only when nothing can be ruled out ───────────
 
-# No unit, no container, and no account to own a rootless store: the sidecar is
-# provably absent, so the predicate rules it out instead of guessing.
+# No unit, no container, no account to own a rootless store, and a well-formed
+# identity record: nothing can own a container, so the sidecar is provably
+# absent and the predicate rules it out instead of guessing. The record is
+# written per case because the negative controls below remove it.
+write_identity_record() {  # <tenant>
+  printf 'UID=4242\nSUBUID=100000:65536\n' >"$TENANT_IDENTITY_DIR/$1"
+}
+
+write_identity_record ghosttenant
 if _tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1; then
   fail "an account-less tenant was treated as having a sidecar"
 else
-  pass "an account-less tenant is provably sidecar-less"
+  pass "an account-less tenant with a recorded identity is provably sidecar-less"
 fi
+
+# WI#1147 negative control 1: a gone account whose former identity is NOT
+# proven idle. The record is replaced by one `tenant_former_identity_idle`
+# refuses (a malformed SUBUID range) for the same reason a live former-uid
+# process makes it refuse: it cannot rule out the tenant's rootless workloads.
+# The predicate must fall through to the container leg and keep the tenant on
+# the conservative `local` default instead of recording disabled for good.
+printf 'UID=4242\nSUBUID=malformed\n' >"$TENANT_IDENTITY_DIR/ghosttenant"
+if _tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1; then
+  pass "a former identity that cannot be proven idle keeps the sidecar present"
+else
+  fail "an unprovable former identity was recorded as sidecar-less"
+fi
+
+# WI#1147 negative control 2: the account is gone and nothing was recorded for
+# it (a tenant added before WI#688, or a removal that deleted the record).
+# Absence of the record is not proof of idleness, so the conservative answer
+# stands as well.
+command rm -f "$TENANT_IDENTITY_DIR/ghosttenant"
+if _tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1; then
+  pass "a missing identity record keeps the sidecar present"
+else
+  fail "a missing identity record was recorded as sidecar-less"
+fi
+
+# WI#1147 negative control 3: the record is well formed, but a process of the
+# former uid is still running — the window WI#688's idle proof exists to cover,
+# and the one `remove-tenant` itself refuses to proceed on. Recording
+# `disabled` here would drop a live sidecar from health coverage for good.
+command mkdir -p "$TENANT_PROC_ROOT/4242"
+printf 'Name:\tvision-sidecar\nUid:\t4242\t4242\t4242\t4242\n' >"$TENANT_PROC_ROOT/4242/status"
+write_identity_record ghosttenant
+if _tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1; then
+  pass "a live process of the former uid keeps the sidecar present"
+else
+  fail "a live process of the former uid was recorded as sidecar-less"
+fi
+command rm -rf "$TENANT_PROC_ROOT/4242"
+
+write_identity_record ghosttenant
 
 # The same store, reachable but uninspectable, still counts as present: the
 # migration must never silence a service it merely could not check. `liveacct`
@@ -160,8 +245,8 @@ LIVEACCT_RESOLVES=true
 GETENT_RC=2
 command sed -i '/^liveacct:/d' "$TENANT_PASSWD_FILE"
 
-# A host with no container runtime at all must not abort either: the
-# account-gone proof resolves the runtime, and that resolution `die`s. The
+# A host with no container runtime at all must not abort either: both halves of
+# the account-gone proof resolve the runtime, and that resolution `die`s. The
 # predicate answers "present" (the conservative default) instead of ending the
 # process, so the migration still completes and never dies here.
 PROBE_RT=""
@@ -186,12 +271,18 @@ else
   fail "a surviving sidecar unit was treated as sidecar-less"
 fi
 
-# ── The migration: v18 -> v19 with an account-less tenant ────────────────────
-# `ports_registry_init` is the entry point every subcommand runs, so the case is
-# driven through it. The final `jq` proves control came back: if the probe had
-# exited the process, this line would never run and the script would stop here.
+# ── The migration: v18 -> v19 with account-less tenants ──────────────────────
+# `ports_registry_init` is the entry point every subcommand runs, so the cases
+# are driven through it. The final `jq` proves control came back: if the probe
+# had exited the process, this line would never run and the script would stop
+# here.
 
-cat >"$PORTS_REGISTRY" <<'JSON'
+# `ghosttenant` has a recorded identity and its former uids are provably idle,
+# so the registry may record `disabled`. `noidletenant` has a gone account and
+# no identity record, so its workloads cannot be ruled out and it must keep the
+# `local` default — the regression WI#1147 reports. `unitter` keeps a unit.
+write_registry() {
+  cat >"$PORTS_REGISTRY" <<'JSON'
 {
   "version": 18,
   "range": {"start": 10000, "end": 19999},
@@ -202,6 +293,10 @@ cat >"$PORTS_REGISTRY" <<'JSON'
       "ports": {"orchestrator": 10000},
       "extended_ports": {"darkirc_adapter": 20000, "vision_service": 20005, "vision_health": 20006}
     },
+    "noidletenant": {
+      "ports": {"orchestrator": 10200},
+      "extended_ports": {"darkirc_adapter": 20200, "vision_service": 20205, "vision_health": 20206}
+    },
     "unitter": {
       "ports": {"orchestrator": 10100},
       "extended_ports": {"darkirc_adapter": 20100, "vision_service": 20105, "vision_health": 20106}
@@ -209,6 +304,10 @@ cat >"$PORTS_REGISTRY" <<'JSON'
   }
 }
 JSON
+}
+
+write_registry
+command rm -f "$TENANT_IDENTITY_DIR/noidletenant"
 
 init_rc=0
 ports_registry_init >/dev/null 2>&1 || init_rc=$?
@@ -216,17 +315,37 @@ assert_eq "ports_registry_init returns 0 with an account-less registry tenant" "
 assert_eq "the registry reaches v19" "$(jq -r '.version' "$PORTS_REGISTRY")" "19"
 assert_eq "the account-less tenant records vision.mode=disabled" \
   "$(jq -r '.tenants.ghosttenant.vision.mode' "$PORTS_REGISTRY")" "disabled"
+assert_eq "a tenant whose former identity cannot be proven idle keeps vision unset (local)" \
+  "$(jq -r '.tenants.noidletenant.vision.mode // "ABSENT"' "$PORTS_REGISTRY")" "ABSENT"
 assert_eq "a tenant with a sidecar unit keeps vision unset (local)" \
   "$(jq -r '.tenants.unitter.vision.mode // "ABSENT"' "$PORTS_REGISTRY")" "ABSENT"
 assert_eq "the migration moves no ports" \
   "$(jq -r '.tenants.ghosttenant.extended_ports.vision_health' "$PORTS_REGISTRY")" "20006"
 
-# Re-running the migration is a no-op for the tenant that still has a sidecar.
+# A sidecar that cannot be ruled out must still be probed by the health
+# pipeline: an absent `vision` stanza reads as `local`, so the tenant stays in
+# the target list of `health-lunarvision.sh` (WI#1136) instead of being dropped
+# from health coverage permanently.
+assert_eq "an unprovable tenant still resolves to the local health mode" \
+  "$(jq -r '.tenants.noidletenant.vision.mode // "local"' "$PORTS_REGISTRY")" "local"
+
+# The registry this migration produced is what `health-lunarvision.sh` reads:
+# an unprovable tenant must not be reported as `disabled` by the same jq that
+# builds the health target list, or it is dropped from health coverage for good.
+assert_eq "no unprovable tenant is reported disabled to the health pipeline" \
+  "$(jq -r '[.tenants[] | select((.vision.mode // "local") == "disabled")] | length' "$PORTS_REGISTRY")" "1"
+assert_eq "the unprovable tenant is not among the disabled ones" \
+  "$(jq -r '[.tenants | to_entries[] | select((.value.vision.mode // "local") == "disabled") | .key] | join(",")' "$PORTS_REGISTRY")" "ghosttenant"
+
+# Re-running the migration is a no-op for the tenants that still have, or
+# cannot be ruled out to have, a sidecar.
 rerun_rc=0
 ports_migrate >/dev/null 2>&1 || rerun_rc=$?
 assert_eq "a re-run is safe" "$rerun_rc" "0"
 assert_eq "a re-run does not flip a tenant that has a sidecar" \
   "$(jq -r '.tenants.unitter.vision.mode // "ABSENT"' "$PORTS_REGISTRY")" "ABSENT"
+assert_eq "a re-run does not flip a tenant that cannot be proven idle" \
+  "$(jq -r '.tenants.noidletenant.vision.mode // "ABSENT"' "$PORTS_REGISTRY")" "ABSENT"
 
 # ── Status: a read-only report prints what it can and returns ────────────────
 

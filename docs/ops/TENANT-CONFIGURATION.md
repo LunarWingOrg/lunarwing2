@@ -237,7 +237,13 @@ sudo ic/scripts/migrate-ports-v19.sh
 
 Detection fails conservative — an unreadable path, a missing tenant uid, or a
 container store that cannot be queried counts as "has a sidecar", so the
-migration can never silence a real service. To mark a tenant by hand:
+migration can never silence a real service. A rootless tenant whose OS account is
+gone is recorded `disabled` only when its former identity is also proven idle
+(WI#1147), the same pairing `remove-tenant` and the stop lanes require: a gone
+account is not proof that the workloads are gone, and a sidecar of the former uid
+can outlive `userdel`. A tenant whose former identity cannot be proven idle —
+live former-uid process, missing or malformed identity record — keeps the `local`
+default and stays in the health target list. To mark a tenant by hand:
 
 ```bash
 sudo jq '.tenants["<tenant>"].vision = {"mode": "disabled"}' \
