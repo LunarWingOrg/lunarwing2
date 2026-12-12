@@ -527,10 +527,18 @@ would fix it — exit 1 before doing anything, and the registry never advanced
 past v18. The read-only container probes now run their call in a subshell
 (`_ctr_probe` / `_ctr_inspect_probe` in `ic/scripts/mt-admin-lib/02-containers.sh`),
 so the exit becomes a non-zero answer the caller already handles. A rootless
-tenant whose account is provably gone owns no container store at all, so the
-v19 migration records `vision.mode = "disabled"` for it instead of leaving it on
-the `local` default; an account that merely fails to resolve (NSS down) is not
-treated as gone and keeps the conservative answer. The same containment covers
+tenant whose account is provably gone **and** whose former identity is proven
+idle (WI#1147) owns no container store at all, so the v19 migration records
+`vision.mode = "disabled"` for it instead of leaving it on the `local` default.
+Both halves are required, exactly as in the stop and removal lanes above: a gone
+account does not prove the workloads are gone, and a sidecar of the former uid
+or its subordinate range can outlive `userdel` and keep serving. `disabled` is
+permanent for the health pipeline, so recording it on the account half alone
+would drop a live sidecar from health coverage for good. An account that merely
+fails to resolve (NSS down) is not treated as gone, and a former identity that
+cannot be proven idle — a live former-uid process, a missing or malformed
+identity record, an unreadable process table or cgroup tree — keeps the
+conservative answer. The same containment covers
 the `status`, worker-status, worker-failure-log and systemd sidecar-asset
 predicates. Use the probe helpers for any new read-only `_ctr` call site; a
 command substitution contains the exit on its own.
