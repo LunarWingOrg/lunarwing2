@@ -2,6 +2,8 @@
 
 ## Codename: Saki-yomi (先読み) — "Foresight."
 
+**FIRST DRAFT COPY**
+
 > The move not yet made,<br>
 > read three moves past the board's edge —<br>
 > the hand arrives first. 先読み
