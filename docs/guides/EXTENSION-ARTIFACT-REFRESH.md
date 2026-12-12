@@ -116,9 +116,10 @@ is fatal (`05-tenant-build.sh:1221-1246`):
 | The WASM build succeeds | `install_wasm_tenant "$name" built` | `install_wasm_tenant "$name" built` |
 
 So the restore path never installs over a failed build, and it never advances
-the artifacts to the release it is rolling back *from*: the checkout is at
-`previous_commit` both before and after, so the install (if it happens) is a
-re-install of the previous release's artifacts, not a refresh to the new one.
+the artifacts to the release the upgrade was heading for: it checks out
+`previous_commit` (`04-tenant-lifecycle.sh:2219`) before it builds, so an
+install that does happen re-installs the *previous* release's artifacts
+rather than refreshing them to the new one.
 
 **A tenant left on the restore path reads healthy on both consumers, and
 `verify-extensions` will not tell you the upgrade never landed.** The
