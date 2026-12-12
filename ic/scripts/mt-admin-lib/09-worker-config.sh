@@ -140,10 +140,12 @@ worker_image_revision() {  # <tenant> <image ref>
 status_worker_line() {  # <tenant> <lane> <label> <wss port slot>
   local name="$1" lane="$2" label="$3" slot="$4"
   local container="lunarwing-${lane}-${name}" port
+  # WI#1142: a status line must print what it can and never end the process.
+  # A direct `_ctr` call dies on a rootless tenant with no OS account.
   if _ctr_inspect "$name" -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q true; then
     port="$(ports_get "$name" "$slot" 2>/dev/null || true)"
     say "$label: running ($container, WSS port ${port:-none}: $(worker_wss_readiness "$port"))"
-  elif _ctr_inspect "$name" "$container" &>/dev/null; then
+  elif _ctr_inspect_probe "$name" "$container"; then
     say "$label: stopped ($container)"
   else
     say "$label: not created"
@@ -218,7 +220,9 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
 
   local target
   for target in "$container" "$task_container"; do
-    _ctr_inspect "$name" "$target" &>/dev/null || continue
+    # WI#1142: this loop decides whether there is a log to read; it must not be
+    # able to end the process on a tenant whose account is gone.
+    _ctr_inspect_probe "$name" "$target" || continue
     say "--- last $lines log lines: $target ---"
     # Redact before the sanitizer cuts the line, so a value that straddles
     # the cut cannot escape the patterns. A failed read or a failed filter is

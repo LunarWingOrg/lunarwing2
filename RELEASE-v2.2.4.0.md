@@ -31,12 +31,15 @@ failure are given negative controls that prove they can refuse one.
 
 **Draft status — 2026-12-12.** This is a first draft, not a release or a
 declaration that protected release gates passed. Claims and pins below are
-checked against development head `6681e82739b4d4f459d1b3766816cc235aebf279`,
+checked against development head `cc88266942801bb114e5bb471ed809d8c89f7dd9`,
 covering changes reachable since `v2.2.3.0`, including the `v2.2.3.1` patch.
 **Release date: not yet set.** Recheck the final tree, worker publication
-evidence, advisory state and pre-tag secret-history baseline before tagging.
+evidence and advisory state before tagging; the pre-tag secret-history
+baseline has since been re-refreshed and measured clean, so what remains is
+the tag pipeline's own `secret-history` job rather than an unpinned baseline.
 The codename and artistic starting point come from the maintainer's decision
-and the later block on [WI #1056][wi1056]; [WI #1029][wi1029] tracks this draft.
+and the later block on [WI #1056][wi1056]; [WI #1029][wi1029] tracked the
+first draft, and [WI #1139][wi1139] tracks this update.
 
 ## Highlights
 
@@ -425,7 +428,7 @@ hardware bridge.
 | Database | No SQL migration file changed since `v2.2.3.0`; PostgreSQL TLS connector changes are separate from the schema |
 | Worker and sandbox inputs | See the worker/upstream table above; no floating upstream-version claim |
 
-The acceptance-count discrepancy in WI #1029 needs a dated answer: the
+The acceptance-count discrepancy raised in WI #1029 has a dated answer: the
 December 5 audit correctly counted **14**, not 18. The later PostgreSQL TLS
 work added `RUSTSEC-2025-0134` (`rustls-pemfile`), bringing the current TOML
 list to **15**. Do not reuse the earlier count as a tag-time verdict.
@@ -529,8 +532,9 @@ repeats, the previous release's list.
     records are validated but cannot prove arbitrary external builds.
     Config drift checks are detectors, not endpoint enforcement. A successful
     rollback can be healthy without completing an upgrade. Protected worker
-    publication, affected-tenant upgrade proof and the pre-tag baseline
-    refresh must be checked at the release head, not inferred from this draft.
+    publication, affected-tenant upgrade proof and the `secret-history` job on
+    the tag pipeline must be checked at the release head, not inferred from
+    this draft.
 
 ### Carried-forward cuts and deferred work
 
@@ -551,12 +555,13 @@ newly deployed capabilities.
 In particular, the proposed AARCH64 acceptance ([WI #1058][wi1058]), pairing
 approve-rate-limit repair ([WI #1068][wi1068]), broader agent coordination
 and computer-use expansion are not claimed here. These belong to follow-up
-work, not to the codename's promises. Release publication and the final
-[secret-history refresh, WI #1057][wi1057] are still pending.
+work, not to the codename's promises. The [secret-history refresh, WI
+#1057][wi1057] has landed and measured clean at this head; release publication
+is still pending.
 
 ## Contributors
 
-The `v2.2.3.0..6681e8273` history records contributions under these author
+The `v2.2.3.0..cc8826694` history records contributions under these author
 names: **cmcsun on Libera Chat, lunarwingorg, SweetieBot (autonomous), Rarity
 (autonomous), Applejack (autonomous), crucible / Crucible, Paseo Lunarwing,
 Baud and LunarWing**. This is an author-history acknowledgement, not an
@@ -568,6 +573,7 @@ independent count of people or a claim that every account is human.
 [wi1057]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1057
 [wi1058]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1058
 [wi1068]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1068
+[wi1139]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1139
 [mr3009]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3009
 [mr3014]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3014
 [mr3016]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3016

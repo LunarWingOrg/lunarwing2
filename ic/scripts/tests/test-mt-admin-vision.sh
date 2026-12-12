@@ -11,6 +11,10 @@ trap 'command rm -rf "$ROOT"' EXIT
 failures=0
 CALLS=()
 
+# WI#1142: the v19 section below replaces `_tenant_has_vision_sidecar` with a
+# stub; keep the real probe so the account-less regression can drive it.
+_wi1142_real_tenant_has_vision_sidecar="$(declare -f _tenant_has_vision_sidecar)"
+
 fail() {
   printf 'FAIL: %s\n' "$1"
   failures=$((failures + 1))
@@ -640,6 +644,68 @@ ports_migrate_v19 >/dev/null 2>&1
 PORTS_REGISTRY="$PORTS_REGISTRY_SAVED"
 [[ "$(jq -r '.tenants.withsidecar.vision.mode // "ABSENT"' "$MIGRATE_REGISTRY")" == ABSENT ]] \
   && pass "v19 re-run does not flip a tenant that gained a sidecar" || fail "v19 idempotence"
+
+# ── WI#1142: an account-less tenant must not end the process ────────────────
+# `_ctr` dies when a rootless tenant has no OS account and `die` is a bare
+# `exit 1`, so the probe's direct container calls terminated mt-admin instead
+# of returning. Because `ports_registry_init` runs on every subcommand, one
+# such registry tenant made every command exit 1 and pinned the registry at
+# v18. The full end-to-end fixture (real probe, real `_ctr`) lives in
+# test-mt-admin-vision-account-gone.sh; here the real probe is driven directly
+# so the regression is pinned next to the v19 cases above.
+_wi1142_saved_tenant_has_vision_sidecar="$(declare -f _tenant_has_vision_sidecar)"
+_wi1142_saved_ensure_container_runtime="$(declare -f ensure_container_runtime)"
+_wi1142_saved_detect="$(declare -f detect_container_runtime)"
+_wi1142_saved_tenant_rootless_account_gone="$(declare -f tenant_rootless_account_gone)"
+
+# The real probe and the real `_ctr`, so the `die` inside `_ctr` is what the
+# containment has to hold. The section above replaced the probe with a stub.
+eval "$_wi1142_real_tenant_has_vision_sidecar"
+
+# The account is gone: `id -u` fails exactly as it does after `userdel`.
+id() {
+  if [[ "${1:-}" == "-u" && "${2:-}" == ghosttenant ]]; then return 1; fi
+  builtin command id "$@"
+}
+detect_container_runtime() { printf 'podman'; }
+ensure_container_runtime() { CONTAINER_RT=podman; MT_ROOTLESS=true; }
+tenant_rootless_account_gone() { [[ "$1" == ghosttenant ]]; }
+
+wi1142_rc=0
+_tenant_has_vision_sidecar ghosttenant >/dev/null 2>&1 || wi1142_rc=$?
+[[ "$wi1142_rc" -eq 1 ]] \
+  && pass "an account-less tenant is provably sidecar-less, and the probe returns" \
+  || fail "the sidecar probe did not return 1 for an account-less tenant (rc=$wi1142_rc)"
+
+# A resolvable account whose store cannot be inspected still counts as present,
+# so the migration never silences a service it merely could not check. A
+# failing runtime is used instead of a `_ctr` stub: the containment helpers run
+# their call in a subshell, and a stub defined in this file's scope is invisible
+# inside one, so only the real `_ctr` can be driven here.
+tenant_rootless_account_gone() { return 1; }
+detect_container_runtime() { printf 'podman'; }
+wi1142_failing_runtime="$ROOT/wi1142-failing-runtime"
+printf '#!/bin/sh\nexit 1\n' >"$wi1142_failing_runtime"
+chmod 0755 "$wi1142_failing_runtime"
+# shellcheck disable=SC2034  # Read by the sourced `_ctr` under test.
+ensure_container_runtime() { CONTAINER_RT="$wi1142_failing_runtime"; MT_ROOTLESS=true; }
+wi1142_rc=0
+# `nosidecar` carries no unit, no Quadlet and no fallback file, so this reaches
+# the container leg the way an unprovisioned tenant does.
+_tenant_has_vision_sidecar nosidecar >/dev/null 2>&1 || wi1142_rc=$?
+[[ "$wi1142_rc" -eq 0 ]] \
+  && pass "an uninspectable store still counts as a present sidecar" \
+  || fail "an uninspectable store was treated as sidecar-less (rc=$wi1142_rc)"
+
+# Restore every function the cases above replaced, so later sections see the
+# harness's own mocks.
+eval "$_wi1142_saved_tenant_has_vision_sidecar"
+eval "$_wi1142_saved_ensure_container_runtime"
+eval "$_wi1142_saved_detect"
+eval "$_wi1142_saved_tenant_rootless_account_gone"
+unset _wi1142_saved_tenant_has_vision_sidecar _wi1142_saved_ensure_container_runtime \
+  _wi1142_saved_detect _wi1142_saved_tenant_rootless_account_gone \
+  _wi1142_real_tenant_has_vision_sidecar
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$failures"

@@ -451,7 +451,10 @@ ports_migrate_v18() {
 # stopped still probes (and still reports critical) as it should (WI#1136).
 # Anything that cannot be positively ruled out counts as "has a sidecar", so an
 # unreadable path or an unavailable container runtime leaves the tenant on its
-# current default (`local`) rather than silently silencing a real service.
+# current default (`local`) rather than silently silencing a real service. The
+# one exception is a rootless tenant whose account is gone (WI#1142): nothing
+# can own a container store for an account that does not exist, so the sidecar
+# is provably absent.
 _tenant_has_vision_sidecar() {  # <tenant>
   local name="$1" container="lunarwing-vision-${1}" home path
   home="$(tenant_home "$name")"
@@ -465,14 +468,35 @@ _tenant_has_vision_sidecar() {  # <tenant>
   # A container with no surviving unit is not something mt-admin produces, but
   # check the store when a runtime answers; an uninspectable store is treated
   # as "present" (return 0) so the migration stays conservative.
+  #
+  # WI#1142: the container leg must be able to fail without ending the process.
+  # `_ctr` dies when a rootless tenant has no account, and `die` is a bare
+  # `exit 1`, so a direct call exited mt-admin here — and since
+  # `ports_registry_init` runs on every subcommand, one registry tenant with no
+  # OS account made every command exit 1 and pinned the registry at v18.
+  #
+  # A rootless tenant whose account is gone owns no store anything can ask
+  # about: no account means no containers, so the sidecar is provably absent
+  # and the tenant is recorded disabled instead of probing a dead port forever.
+  # That proof is WI#688's `tenant_rootless_account_gone` — absent from the
+  # local files database AND not found by the full lookup — so an account that
+  # merely cannot be resolved (NSS down) still counts as present below.
+  #
+  # The proof runs in a subshell for the same reason the probes do: it calls
+  # `ensure_container_runtime`, which `die`s when the host has no runtime at
+  # all, and a predicate must not be able to end the process. A false result
+  # means "not provably gone", so the container leg below still decides.
+  if ( tenant_rootless_account_gone "$name" ); then
+    return 1
+  fi
   local rt
   rt="$(detect_container_runtime 2>/dev/null || true)"
   if [[ -n "$rt" ]]; then
     CONTAINER_RT="$rt"
-    _ctr_inspect "$name" "$container" &>/dev/null && return 0
+    _ctr_inspect_probe "$name" "$container" && return 0
     # Distinguish "absent" from "could not ask": only a clean inspect of an
     # existing store that lacks the container proves absence.
-    _ctr "$name" ps -a --format '{{.Names}}' >/dev/null 2>&1 || return 0
+    _ctr_probe "$name" ps -a --format '{{.Names}}' || return 0
   else
     return 0
   fi
