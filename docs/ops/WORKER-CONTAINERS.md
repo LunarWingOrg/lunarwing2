@@ -516,6 +516,25 @@ would inherit what is in it; remove the home before adding the tenant. A
 rootful runtime needs no account: its stops and removals still run against
 root's store.
 
+**Read-only probes with the account gone (WI#1142).** `_ctr` dies when a
+rootless tenant has no account (`id -u` fails) and `die` is a bare `exit 1`, so
+it ends the process instead of returning to its caller. That is what a mutating
+lane wants, and the wrong answer for a predicate that only asks a question.
+`ports_migrate_v19`'s LunarVision sidecar probe called `_ctr` directly, and since
+`ports_registry_init` runs on every subcommand, a single registry tenant with no
+OS account made every mt-admin command — including the `remove-tenant` that
+would fix it — exit 1 before doing anything, and the registry never advanced
+past v18. The read-only container probes now run their call in a subshell
+(`_ctr_probe` / `_ctr_inspect_probe` in `ic/scripts/mt-admin-lib/02-containers.sh`),
+so the exit becomes a non-zero answer the caller already handles. A rootless
+tenant whose account is provably gone owns no container store at all, so the
+v19 migration records `vision.mode = "disabled"` for it instead of leaving it on
+the `local` default; an account that merely fails to resolve (NSS down) is not
+treated as gone and keeps the conservative answer. The same containment covers
+the `status`, worker-status, worker-failure-log and systemd sidecar-asset
+predicates. Use the probe helpers for any new read-only `_ctr` call site; a
+command substitution contains the exit on its own.
+
 For a tenant without a record:
 
 1. Recover the uid from the former home: `stat -c %u /home/<tenant>`. Take the

@@ -1992,7 +1992,7 @@ _repair_tenant_podman_userns_locked() {
   local lane img missing_images=""
   while read -r lane img; do
     tenant_worker_enabled "$name" "$lane" || continue
-    _ctr "$name" image inspect "$img" &>/dev/null && continue
+    _ctr_probe "$name" image inspect "$img" && continue
     missing_images+="${missing_images:+ }$img"
   done < <(_worker_image_refs)
   if [[ -n "$missing_images" ]]; then
@@ -2626,9 +2626,12 @@ status_tenant() {
   fi
 
   local nanocode_container="lunarwing-nanocode-$name"
+  # WI#1142: status must print what it can and never end the process. A direct
+  # `_ctr` call dies on a rootless tenant with no account, which aborted
+  # `status <tenant>` before any of the lines below.
   if _ctr_inspect "$name" -f '{{.State.Running}}' "$nanocode_container" 2>/dev/null | grep -q true; then
     say "Nanocode (retired): WARNING still running ($nanocode_container)"
-  elif _ctr_inspect "$name" "$nanocode_container" &>/dev/null; then
+  elif _ctr_inspect_probe "$name" "$nanocode_container"; then
     say "Nanocode (retired): stopped container preserved ($nanocode_container)"
   else
     say "Nanocode (retired): no container in active runtime store"
@@ -2653,7 +2656,7 @@ status_tenant() {
   while read -r img_lane img_ref; do
     if ! tenant_worker_enabled "$name" "$img_lane"; then
       say "  $img_ref: not selected for tenant"
-    elif _ctr "$name" image inspect "$img_ref" &>/dev/null; then
+    elif _ctr_probe "$name" image inspect "$img_ref"; then
       say "  $img_ref: present (revision $(worker_image_revision "$name" "$img_ref"))"
     else
       say "  $img_ref: missing"
@@ -2680,7 +2683,7 @@ status_tenant() {
     say "LunarVision: healthy ($vision_container, API/health ports $(ports_get "$name" vision_service)/$(ports_get "$name" vision_health))"
   elif _ctr_inspect "$name" -f '{{.State.Running}}' "$vision_container" 2>/dev/null | grep -q true; then
     say "LunarVision: running but unhealthy ($vision_container)"
-  elif _ctr_inspect "$name" "$vision_container" &>/dev/null; then
+  elif _ctr_inspect_probe "$name" "$vision_container"; then
     say "LunarVision: stopped ($vision_container)"
   else
     say "LunarVision: not created"
@@ -2691,7 +2694,7 @@ status_tenant() {
     say "LunarVoice: ready ($voice_container, API/health ports $(ports_get "$name" voice_service)/$(ports_get "$name" voice_health))"
   elif _ctr_inspect "$name" -f '{{.State.Running}}' "$voice_container" 2>/dev/null | grep -q true; then
     say "LunarVoice: running but unready ($voice_container)"
-  elif _ctr_inspect "$name" "$voice_container" &>/dev/null; then
+  elif _ctr_inspect_probe "$name" "$voice_container"; then
     say "LunarVoice: stopped ($voice_container)"
   else
     say "LunarVoice: not created (enabled=$(tenant_voice_enabled "$name" && echo true || echo false))"
