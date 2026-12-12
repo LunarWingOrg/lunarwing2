@@ -223,10 +223,13 @@ registry baseline both still agree.
 
 ### Periodic refresh between daemon releases
 
-A refresh runs at every daemon release transition, because the upgrade
-wrappers require a fresh WASM build. For the time between releases the host
-maintenance tick (the same timer/cron entry that runs the infrastructure
-health check) carries an **opt-in** refresh step:
+A refresh runs at every daemon release transition an upgrade actually
+completes, because the upgrade wrappers' forward path requires a fresh WASM
+build. An upgrade that ends on the failure-recovery path is the exception: it
+restores the previous artifacts instead of refreshing them, so no release
+transition happened and there is nothing to refresh to. For the time between
+releases the host maintenance tick (the same timer/cron entry that runs the
+infrastructure health check) carries an **opt-in** refresh step:
 
 ```bash
 # /etc/lunarwing/health.env
