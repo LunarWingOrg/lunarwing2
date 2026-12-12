@@ -2399,17 +2399,21 @@ _worker_source_provenance() {  # <tenant source root> <lane> [release ref] [sele
 
 _archive_worker_source() {  # <tenant source root> <lane> [Dockerfile name]
   local source_root="$1" lane="$2" dockerfile_name="${3:-Dockerfile}"
-  local tmp_parent tmp archive links
+  local tmp_parent tmp archive links optional_path
   local -a paths=("$lane")
   if [[ "$lane" == opencode2.4lunarwing ]]; then
-    paths+=(.gitlab/scripts/verify-opencode2-exposure-out-of-band.py)
-    # The verifier's shared module only exists from the revision that split it
-    # out. A tenant at an older revision has a self-contained verifier, and
-    # naming a path that revision lacks makes git archive fail (ZP-4).
-    local optional_path=.gitlab/scripts/worker_candidate_config.py
-    if git -C "$LUNARWING_ROOT" cat-file -e "$WORKER_BUILD_SOURCE_REVISION:$optional_path" 2>/dev/null; then
-      paths+=("$optional_path")
-    fi
+    # WI#1140 (ZP-4): the out-of-band verifier first exists at v2.1.7.0 while
+    # the lane directory exists from v2.1.2.0, so naming it unconditionally
+    # made git archive die for every tenant revision in v2.1.2.0-v2.1.6.0. Every
+    # path below the lane is therefore probed at the tenant revision and only
+    # named when that revision has it; an absent one is skipped, never fatal.
+    for optional_path in \
+        .gitlab/scripts/verify-opencode2-exposure-out-of-band.py \
+        .gitlab/scripts/worker_candidate_config.py; do
+      if git -C "$LUNARWING_ROOT" cat-file -e "$WORKER_BUILD_SOURCE_REVISION:$optional_path" 2>/dev/null; then
+        paths+=("$optional_path")
+      fi
+    done
   fi
   require_cmd tar
   tmp_parent="${LUNARWING_WORKER_BUILD_TMPDIR:-/var/tmp}"
