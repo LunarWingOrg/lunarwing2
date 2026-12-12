@@ -186,7 +186,10 @@ render_vision_systemd_assets() {
     render_vision_systemd_fallback_unit "$name"
   elif [[ "$has_quadlet" == "true" ]]; then
     render_vision_quadlet "$name"
-  elif ! _ctr_inspect "$name" "$container" &>/dev/null; then
+  # WI#1142: this is a pure existence check. A direct `_ctr` call dies on a
+  # rootless tenant with no account, so it must not be able to end the process
+  # here; the probe's non-zero status is the "no container" answer.
+  elif ! _ctr_inspect_probe "$name" "$container"; then
     return 0
   elif podman_supports_quadlet; then
     render_vision_quadlet "$name"
@@ -356,7 +359,8 @@ render_voice_systemd_assets() {
     render_voice_systemd_fallback_unit "$name"
   elif [[ "$has_quadlet" == "true" ]]; then
     render_voice_quadlet "$name"
-  elif ! _ctr_inspect "$name" "$container" &>/dev/null; then
+  # WI#1142: pure existence check, so it must not be able to end the process.
+  elif ! _ctr_inspect_probe "$name" "$container"; then
     return 0
   elif podman_supports_quadlet; then
     render_voice_quadlet "$name"
