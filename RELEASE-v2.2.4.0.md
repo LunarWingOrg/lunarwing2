@@ -428,7 +428,7 @@ hardware bridge.
 | Database | No SQL migration file changed since `v2.2.3.0`; PostgreSQL TLS connector changes are separate from the schema |
 | Worker and sandbox inputs | See the worker/upstream table above; no floating upstream-version claim |
 
-The acceptance-count discrepancy in WI #1029 needs a dated answer: the
+The acceptance-count discrepancy raised in WI #1029 has a dated answer: the
 December 5 audit correctly counted **14**, not 18. The later PostgreSQL TLS
 work added `RUSTSEC-2025-0134` (`rustls-pemfile`), bringing the current TOML
 list to **15**. Do not reuse the earlier count as a tag-time verdict.
