@@ -2,7 +2,7 @@
 
 ## Codename: Saki-yomi (先読み) — "Foresight." (patch release)
 
-v2.2.4.1 is a patch release of v2.2.4.0. It contains no functional changes.
+v2.2.4.1 is a patch release of v2.2.4.0. It contains no functional changes
 
 The single change restores the codename heading in `RELEASE-v2.2.4.0.md`, which
 the protected-tag `release-version` job requires. The guard at
