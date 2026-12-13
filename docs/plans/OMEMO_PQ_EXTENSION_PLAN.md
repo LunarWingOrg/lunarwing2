@@ -1,10 +1,10 @@
 # OMEMO post-quantum extension: compatibility and test plan
 
 **Tracker:** [#1154](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1154)
-(continue introducing PQE into the project). **Status as of 2026-12-13:** the
-four actionable steps below shipped; no protocol change is proposed and none is
-implemented. Gates G2 and G7 (a real second implementation) remain open and
-block any implementation.
+(continue introducing PQE into the project). **Status as of 2026-12-13:** this
+work documents and tests the classical baseline. It neither proposes nor
+implements a protocol change. Gates G2 and G7 (a real second implementation)
+remain open and block implementation.
 
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
@@ -22,41 +22,33 @@ disagree, the inventory wins and this file is wrong.
 
 ## What the shipped path actually negotiates
 
-The inventory's row 8 cites `ic/src/channels/xmpp/omemo/x3dh.rs` and
-`ratchet.rs`. **Neither file is part of the build.** `ic/src/channels/xmpp/omemo/mod.rs`
-declares `pub mod store;` and nothing else; no `mod x3dh`, no `mod ratchet`, no
-`#[path]` attribute and no `include!` pulls them in, and nothing else in
-`ic/src`, `ic/tests` or `ic/benches` references either module. Both carry
-`#![allow(dead_code)]`, are not covered by any compile, lint or test gate, and
-are not compiled as test targets either, because `--all-targets` compiles the
-same module tree.
-
-The code that actually encrypts and decrypts is the libsignal-protocol-c
-session in `ic/src/channels/xmpp/omemo/mod.rs` and `store.rs`, over the
-**legacy** namespace `eu.siacs.conversations.axolotl`
-(`xmpp_parsers::legacy_omemo`, XEP-0384 experimental 0.3.0), not `urn:xmpp:omemo:2`:
+`ic/src/channels/xmpp/omemo/mod.rs` declares `store` (persisted Signal
+sessions) and `pq` (a static algorithm profile). The standalone `x3dh.rs` and
+`ratchet.rs` are **not compiled**. Row 8 of the inventory describes the
+libsignal-protocol-c path over the **legacy** `eu.siacs.conversations.axolotl`
+namespace (`xmpp_parsers::legacy_omemo`, XEP-0384 experimental 0.3.0), not
+`urn:xmpp:omemo:2`. C source references below are relative to
+`ic/vendor/libsignal-protocol-sys/libsignal-protocol-c/src/`.
 
 | Layer | Primitive | Source evidence |
 |---|---|---|
-| Session agreement | X3DH over Curve25519 | `curve.c:curve_calculate_signature`, `ec_public_key_serialize` over `DJB_KEY_LEN` 32 |
-| Per-message ratchet | Curve25519 ECDH ratchet step | `ratchet.c` `ratchet_chain_key_*`, `session_state` |
-| Message encryption | AES-256-CBC-PKCS5 + HMAC-SHA256 (encrypt-then-MAC), 32-byte cipher and MAC keys | `session_cipher.c:804` `SG_CIPHER_AES_CBC_PKCS5` for `version >= 3`; `protocol.h:17` `CIPHERTEXT_CURRENT_VERSION 3`; `signal_protocol_types.h:84-85` |
-| Key derivation | HKDF-SHA256 | `hkdf.c` `hkdf_extract` / `hkdf_expand` over `signal_hmac_sha256_*` |
-| Bundle authentication | XEdDSA (64-byte) over the signed prekey | `curve.c:573` `curve25519_sign`, `curve.h:12` `CURVE_SIGNATURE_LEN 64` |
-| Payload transport | AES-128-GCM, empty AAD | `omemo/mod.rs::encrypt` / `::decrypt` |
+| Session agreement | X3DH over Curve25519 | `ratchet.c:1010–1055` calls `curve_calculate_agreement` for the initial agreements |
+| Double Ratchet | Sending advances the symmetric chain. Receiving reuses a known chain; a new peer ratchet key triggers a Curve25519 DH step. | `session_cipher.c:145,226–231,573–605`; `ratchet.c:318` |
+| Key derivation | HKDF-SHA256 for root and message keys; HMAC-SHA256 for symmetric chain advancement | `ratchet.c:118–136,163–195,228–239,300–332`; `hkdf.c` |
+| Signal v3 encryption | AES-256-CBC with PKCS#7 padding, 32-byte cipher key | `session_cipher.c:804` selects `SG_CIPHER_AES_CBC_PKCS5`; `store.rs:159` installs `DefaultCrypto`, which uses `Pkcs7` in `ic/vendor/libsignal-protocol/src/crypto/native.rs:102–109` |
+| Signal v3 authentication | HMAC-SHA256 over the sender and receiver identity keys followed by the serialized Signal message; 32-byte MAC key, first **8 bytes** of the MAC transmitted | `signal_protocol_types.h:84–85`; `protocol.c:10,455–507` |
+| Signed prekey | 64-byte Curvesig signature over the serialized signed prekey public key, not the entire bundle | `key_helper.c:225–237` signs and `session_builder.c:231–247` verifies via `curve.c:550,573` (`curve25519_verify` / `curve25519_sign` in `curve25519/ed25519/additions/curve_sigs.c`) |
+| Payload | AES-128-GCM with the header IV as nonce and empty AAD; each recipient's Signal message carries the payload key and tag | `omemo/mod.rs::encrypt` / `::decrypt` |
 
-So the path is classical at every layer, and a PQ migration would touch key
-establishment **and** bundle authentication independently. X3DH with a KEM and
-PQ signatures are separate problems; solving one leaves the other classical.
+The path is classical at every layer. Adding a KEM to key establishment would
+still leave signed-prekey authentication classical. A PQ signature requires
+a separate design decision.
 
 Two further properties constrain any future design and are not specific to PQ:
 
-- The payload cipher is AES-128-GCM with **no AAD** (`b""` at both call sites).
-  The header — sender device id, per-recipient keys, IV — is not authenticated
-  by the payload tag, and the recipient list is therefore not bound to the
-  body. That is a conventional-cryptography finding about the current code, not
-  something a PQ extension introduces, and it is recorded here only because an
-  extension would inherit the format.
+- Both payload calls pass empty AAD (`b""`), so the GCM tag does not bind
+  the outer sender device ID or recipient list to the body. The 12-byte IV
+  **is the GCM nonce**: changing it invalidates the tag even with empty AAD.
 - Persisted ratchet, identity and prekey state lives under
   `XmppConfig::omemo_store_dir` in files written by `store.rs`; the ratchet state
   that `ratchet.rs` would serialise is not among them, because that module is
@@ -92,7 +84,7 @@ gate names the artefact that would discharge it.
 | G3 | Capability discovery, so a peer can tell whether an extension is supported | An explicit disco/PEP signal, with the downgrade rule written down |
 | G4 | A documented downgrade rule that never silently reinterprets a failed PQ negotiation as success | Policy wording matching the inventory's existing three-valued scale |
 | G5 | Migration behaviour for existing sessions and persisted state | A stated upgrade path for sessions established before the extension |
-| G6 | PQ authentication treated separately from PQ establishment | A design that says what happens to the XEdDSA signed-prekey signature |
+| G6 | PQ authentication treated separately from PQ establishment | A design that says what happens to the Curvesig signature on the signed prekey |
 | G7 | A test plan with a real second implementation | Named interop peers and the exact transcript both sides must agree on |
 
 G2 and G7 are the ones that block. No interop participant has been identified,
@@ -101,49 +93,23 @@ not interoperability.
 
 ## Test plan for the current classical path
 
-This is the part that is actionable now and does not require a protocol
-decision. It is deliberately narrow: it pins the behaviour the inventory claims,
-so that a future extension has a regression baseline and so the inventory's
-evidence column stops citing files outside the build.
-
-1. **Fix the inventory's evidence column.** Row 8 should cite the compiled
-   modules and the vendored C sources above, and should say that `x3dh.rs` and
-   `ratchet.rs` are not compiled. Until that is corrected, the row asserts an
-   implementation that no build gate covers.
-2. **Assert the negotiated primitives, not the library's capability.** A test
-   that inspects a decrypted session and records the algorithm names, in the
-   shape of the existing `ic/tests/ssh_kex_policy.rs` assertions, so the row is
-   evidence rather than capability.
-3. **Assert no key material in telemetry.** The inventory's telemetry table has
-   no OMEMO row. Any OMEMO log line must carry algorithm names and presence
-   flags only, verified the way `ic/src/net/tls_kex.rs` verifies its own rows.
-4. **Keep the fail-closed direction.** A malformed or unexpected bundle already
-   causes the recipient to be skipped rather than silently downgraded; a test
-   should pin that, so an extension cannot regress it.
-
-Steps 1 to 4 shipped under #1154, each in one file:
-
-1. Row 8 of the inventory now cites the compiled modules and the vendored C
-   sources, and says that `x3dh.rs` and `ratchet.rs` are not compiled.
-2. `ic/src/channels/xmpp/omemo/pq.rs` names the negotiated profile, each name
-   pinned to the C source that selects it, with a no-key-material test on the
-   rendered profile. It deliberately exposes no policy knob — see the module
-   doc.
-3. The inventory's telemetry section now states that OMEMO has no telemetry
-   row and names the three tests that stand in for a per-session observation.
-4. `omemo::tests::established_session_negotiates_the_version_the_profile_assumes`
-   reads the session version back from a real established session, and
-   `omemo::tests::a_rejected_bundle_never_downgrades_to_a_session` pins that a
-   bundle with a tampered signed-prekey signature is refused with a reason and
-   leaves no session behind.
-
-One limit on step 2 is worth stating plainly: libsignal-protocol-c exposes a
-session version and serialized message bytes, but no algorithm-identifier field,
-so the algorithm names cannot be *read back* from a live session the way the
-SSH, TLS and PostgreSQL rows read their negotiated result. The profile is a
-source-pinned claim with a version assertion behind it, not a per-session
-observation. Making it one would mean either parsing the library's internal
-protobuf state or a protocol change, and both are out of scope.
+1. **Check the source.** Compare inventory row 8 and `omemo/pq.rs` against
+   the compiled path above, including the Rust crypto provider. The profile
+   adds no policy control.
+2. **Check the session version.**
+   `omemo::tests::established_session_negotiates_the_version_the_profile_assumes`
+   reads version 3 from the sender's persisted session after encryption.
+   libsignal-protocol-c exposes no per-session algorithm identifier, so this
+   checks the version assumption, not each algorithm or cross-client interop.
+3. **Check the static profile.** `omemo::pq::tests` compares the complete
+   field set, Debug output and JSON against an independent allowlist. The
+   same checks reject synthetic base64 and hex values in algorithm fields.
+   These tests do not inspect emitted logs; OMEMO has no algorithm telemetry.
+4. **Check fresh-session refusal.**
+   `omemo::tests::tampered_signed_prekey_fails_fresh_session_bootstrap`
+   requires a bootstrap failure naming the recipient and device when the
+   signed-prekey signature is tampered with, and verifies no session was
+   created. An existing session is reused without processing the new bundle.
 
 ## Out of scope
 

@@ -4,11 +4,11 @@
 //!
 //! The session is a libsignal-protocol-c session over the **legacy**
 //! `eu.siacs.conversations.axolotl` namespace (`xmpp_parsers::legacy_omemo`,
-//! XEP-0384 experimental 0.3.0), not `urn:xmpp:omemo:2`. Its primitives are
-//! fixed by the vendored C library, not by this module: Curve25519 X3DH and
-//! Double Ratchet, AES-256-CBC-PKCS5 with HMAC-SHA256 per message, HKDF-SHA256,
-//! and XEdDSA signed-prekey signatures. This module adds only the AES-128-GCM
-//! payload wrapper.
+//! XEP-0384 experimental 0.3.0), not `urn:xmpp:omemo:2`. It uses Curve25519
+//! X3DH, the Double Ratchet and HKDF-SHA256. Curvesig authenticates the
+//! serialized signed prekey, not the whole bundle. Signal v3 messages use
+//! AES-256-CBC with PKCS#7 padding and an 8-byte HMAC-SHA256 tag. This module
+//! encrypts the body with AES-128-GCM and sends its key and tag via Signal.
 //!
 //! Every layer is classical; there is no post-quantum slot in this namespace.
 //! [`pq`] records the algorithm names that identify the profile above, for the
@@ -964,13 +964,10 @@ mod tests {
         );
     }
 
-    /// A rejected bundle must drop that recipient rather than fall back to a
-    /// weaker session for it: the fail-closed direction the inventory records.
-    /// The existing skip test asserts the recipient is absent; this one pins the
-    /// reason, so a future extension cannot turn a rejected bundle into a
-    /// silent downgrade.
+    /// With no existing session, a tampered signed prekey must fail at
+    /// bootstrap for the named device. Established sessions bypass bootstrap.
     #[tokio::test]
-    async fn a_rejected_bundle_never_downgrades_to_a_session() {
+    async fn tampered_signed_prekey_fails_fresh_session_bootstrap() {
         let alice_dir = TempDir::new().unwrap();
         let bob_dir = TempDir::new().unwrap();
 
@@ -1003,23 +1000,19 @@ mod tests {
             .await;
 
         let err = result.expect_err("a tampered signature must not yield a session");
+        let expected = format!(
+            "no usable OMEMO recipients; skipped bob@example.com#{bob_device_id} (session bootstrap: "
+        );
         assert!(
-            err.to_string().contains("no usable OMEMO recipients"),
-            "expected a refusal naming the skipped recipient, got: {err}"
+            matches!(&err, OmemoError::Signal(details) if details.starts_with(&expected)),
+            "expected a bootstrap failure for the skipped device, got: {err}"
         );
 
-        let has_session = run_blocking(alice_dir.path().to_path_buf(), 0, move |store| {
-            let open = store.open_signal_state(0)?;
-            let address = Address::new("bob@example.com".as_bytes(), bob_device_id as i32);
-            open.store_context
-                .contains_session(&address)
-                .map_err(|e| OmemoError::Signal(e.to_string()))
-        })
-        .await
-        .unwrap();
-
         assert!(
-            !has_session,
+            !alice
+                .has_session("bob@example.com", bob_device_id)
+                .await
+                .unwrap(),
             "a rejected bundle must leave no session behind for that device"
         );
     }

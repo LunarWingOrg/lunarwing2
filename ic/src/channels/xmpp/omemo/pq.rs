@@ -4,18 +4,16 @@
 //! ## Why this module exists
 //!
 //! The cryptographic algorithm inventory (`docs/security/crypto-inventory.md`)
-//! records what each key-establishment path negotiates. Its OMEMO row used to
-//! cite `x3dh.rs` and `ratchet.rs` in this directory, and neither file is part
-//! of the build: `mod.rs` declares only `store`, and nothing else references
-//! them. A row that cites a file no compile, lint or test gate covers is a
-//! capability claim, not evidence.
+//! records what each key-establishment path uses. `mod.rs` declares `store`
+//! and this `pq` module. The standalone `x3dh.rs` and `ratchet.rs` are not
+//! compiled and are not evidence for the OMEMO row.
 //!
-//! The primitives that are actually negotiated are fixed inside
-//! libsignal-protocol-c. The library exposes a session version and the
+//! The Signal primitives are fixed by libsignal-protocol-c and its Rust
+//! crypto provider. The library exposes a session version and the
 //! serialized message bytes; it does not expose an algorithm-identifier field,
 //! so there is nothing to *read back* from a live session. What this module
 //! does instead is name the profile in one place and pin each name to the
-//! vendored C source that selects it, so a future reader can check the claim
+//! source that selects it, so a future reader can check the claim
 //! rather than trust it.
 //!
 //! ## What is deliberately absent
@@ -39,44 +37,45 @@
 /// `urn:xmpp:omemo:2`, which the daemon does not implement.
 pub const WIRE_NAMESPACE: &str = "eu.siacs.conversations.axolotl";
 
-/// Curve the session agreement and every ratchet step run on.
+/// Curve used for session setup and the DH part of the Double Ratchet.
 ///
-/// libsignal-protocol-c curve implementation: `curve.c` operates on
-/// `DJB_KEY_LEN` (32) with a `DJB_TYPE` (0x05) prefix, i.e. Curve25519, with no
-/// other curve selectable.
+/// `ratchet.c` uses `curve_calculate_agreement` for the initial agreements
+/// and in `ratchet_root_key_create_chain`.
 pub const KEY_AGREEMENT_CURVE: &str = "Curve25519";
 
-/// Session agreement and per-message ratchet step.
+/// Sending advances a symmetric chain. On receipt, `session_cipher.c` reuses
+/// a known chain and performs a DH step only for a new peer ratchet key.
 pub const KEY_AGREEMENT_ALGORITHM: &str = "X3DH + Double Ratchet";
 
-/// Per-message cipher selected for the session version this path negotiates.
+/// Signal message cipher for session version 3 (`CIPHERTEXT_CURRENT_VERSION`).
 ///
-/// `session_cipher.c` picks `SG_CIPHER_AES_CBC_PKCS5` for `version >= 3` and
-/// AES-CTR below it; `protocol.h` sets `CIPHEXT_CURRENT_VERSION` to 3.
-pub const MESSAGE_CIPHER: &str = "AES-256-CBC-PKCS5";
+/// `session_cipher.c` selects `SG_CIPHER_AES_CBC_PKCS5`. With a 32-byte key,
+/// `DefaultCrypto` in `libsignal-protocol/src/crypto/native.rs` uses PKCS#7.
+pub const MESSAGE_CIPHER: &str = "AES-256-CBC (PKCS#7)";
 
-/// Per-message authenticator, applied to the ciphertext.
-///
-/// `session_cipher.c` passes a 32-byte `mac_key` to `signal_message_create`,
-/// which authenticates over the ciphertext — encrypt-then-MAC, not a GCM tag.
+/// In version 3, `protocol.c` authenticates the sender and receiver identity
+/// keys followed by the serialized Signal message. The MAC key is 32 bytes;
+/// only the first 8 bytes of the HMAC are sent (`SIGNAL_MESSAGE_MAC_LENGTH`).
 pub const MESSAGE_MAC: &str = "HMAC-SHA256";
 
-/// Root and chain key derivation.
+/// `ratchet.c` uses HKDF for root and message key derivation and HMAC-SHA256
+/// to advance the symmetric chain.
 pub const KEY_DERIVATION: &str = "HKDF-SHA256";
 
-/// Signature scheme over the signed prekey in a published bundle.
+/// The 64-byte signature in the bundle covers only the serialized signed
+/// prekey public key (`key_helper.c` and `session_builder.c`).
 ///
-/// `curve.c` signs with `curve25519_sign` (XEdDSA), `CURVE_SIGNATURE_LEN` 64.
-/// This authenticates the bundle; it stays classical even if key establishment
-/// were ever made post-quantum.
-pub const BUNDLE_SIGNATURE: &str = "XEdDSA";
+/// `curve.c` calls `curve25519_sign` and `curve25519_verify` in `curve_sigs.c`,
+/// not the separate XEdDSA routines.
+pub const BUNDLE_SIGNATURE: &str = "Curvesig";
 
-/// Body cipher this module wraps the libsignal transport key with.
+/// `OmemoManager` encrypts the body with the header IV as the GCM nonce and
+/// empty AAD. Signal encrypts the payload key and GCM tag for each recipient.
 pub const PAYLOAD_CIPHER: &str = "AES-128-GCM";
 
 /// Session version whose message format this path negotiates.
 ///
-/// Read back from a real session in the tests below rather than asserted here.
+/// Read back from a persisted sender session in `omemo::tests`.
 pub const EXPECTED_SESSION_VERSION: u32 = 3;
 
 /// Whether this path offers any post-quantum key establishment.
@@ -86,8 +85,7 @@ pub const EXPECTED_SESSION_VERSION: u32 = 3;
 /// one place to flip rather than a silent behaviour change.
 pub const OFFERS_POST_QUANTUM: bool = false;
 
-/// The negotiated algorithm names, as a profile, in the order the inventory
-/// lists them.
+/// Static description of the legacy OMEMO algorithms, not session telemetry.
 ///
 /// This is the only data the module carries; there is no session state, no key
 /// material and no ciphertext.
@@ -104,7 +102,7 @@ pub struct OmemoCryptoProfile {
     pub post_quantum: bool,
 }
 
-/// The profile every session on this path negotiates.
+/// The profile for the legacy OMEMO path.
 ///
 /// The const assertion keeps `post_quantum` honest: a future extension that
 /// flips [`OFFERS_POST_QUANTUM`] has to change this block deliberately, which
@@ -122,47 +120,43 @@ pub const PROFILE: OmemoCryptoProfile = OmemoCryptoProfile {
     post_quantum: OFFERS_POST_QUANTUM,
 };
 
-const _: () = assert!(!PROFILE.post_quantum);
+const _: () = assert!(!PROFILE.post_quantum); // safety: compile-time only, no runtime panic
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Tokens shaped like key material: a run of at least 32 characters over
-    /// the base64/hex alphabet, after stripping a short `name=` prefix.
-    ///
-    /// Mirrors `ic/src/net/tls_kex.rs::blob_tokens` so the two telemetry
-    /// surfaces are held to the same standard.
-    fn blob_tokens<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-        lines
-            .iter()
-            .flat_map(|line| line.split_whitespace())
-            .map(|token| {
-                token
-                    .split_once('=')
-                    .filter(|(name, _)| name.len() < 32)
-                    .map_or(token, |(_, value)| value)
-            })
-            .filter(|token| {
-                token.len() >= 32
-                    && token
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-            })
-            .collect()
+    // Independent literals, no struct update: adding a field requires an
+    // explicit decision here. Check each rendering even for negative controls.
+    fn check_profile(profile: OmemoCryptoProfile, should_match: bool) {
+        let allowed = OmemoCryptoProfile {
+            namespace: "eu.siacs.conversations.axolotl",
+            key_agreement: "X3DH + Double Ratchet",
+            curve: "Curve25519",
+            message_cipher: "AES-256-CBC (PKCS#7)",
+            message_mac: "HMAC-SHA256",
+            key_derivation: "HKDF-SHA256",
+            bundle_signature: "Curvesig",
+            payload_cipher: "AES-128-GCM",
+            post_quantum: false,
+        };
+
+        assert_eq!(profile == allowed, should_match, "profile fields");
+        assert_eq!(
+            format!("{profile:?}") == format!("{allowed:?}"),
+            should_match,
+            "Debug rendering"
+        );
+        assert_eq!(
+            serde_json::to_value(profile).unwrap() == serde_json::to_value(allowed).unwrap(),
+            should_match,
+            "JSON rendering"
+        );
     }
 
     #[test]
     fn profile_names_only_algorithms_and_never_key_material() {
-        let rendered = format!("{PROFILE:?}");
-        let serialized = serde_json::to_string(&PROFILE).expect("profile serializes");
-        let lines = [rendered.as_str(), serialized.as_str()];
-
-        assert_eq!(
-            blob_tokens(&lines),
-            Vec::<&str>::new(),
-            "profile must not carry anything shaped like key material"
-        );
+        check_profile(PROFILE, true);
     }
 
     #[test]
@@ -176,27 +170,21 @@ mod tests {
 
     #[test]
     fn profile_distinguishes_the_message_cipher_from_the_payload_cipher() {
-        // The libsignal session cipher and this module's body wrapper are two
-        // different AEAD/crypt combinations; conflating them is how the old
-        // inventory row went wrong.
-        assert_eq!(PROFILE.message_cipher, "AES-256-CBC-PKCS5");
-        assert_eq!(PROFILE.message_mac, "HMAC-SHA256");
-        assert_eq!(PROFILE.payload_cipher, "AES-128-GCM");
         assert_ne!(PROFILE.message_cipher, PROFILE.payload_cipher);
     }
 
     #[test]
-    fn blob_detector_separates_key_material_from_names() {
-        let base64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-        let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-        let lines = [
-            "curve=Curve25519 message_cipher=\"AES-256-CBC-PKCS5\"".to_string(),
-            format!("raw {base64}"),
-            format!("raw {hex}"),
-            "namespace=eu.siacs.conversations.axolotl".to_string(),
-        ];
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    fn profile_rejects_key_material_in_algorithm_fields() {
+        let with_base64 = OmemoCryptoProfile {
+            key_derivation: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ..PROFILE
+        };
+        let with_hex = OmemoCryptoProfile {
+            bundle_signature: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            ..PROFILE
+        };
 
-        assert_eq!(blob_tokens(&refs), vec![base64, hex]);
+        check_profile(with_base64, false);
+        check_profile(with_hex, false);
     }
 }
