@@ -116,7 +116,10 @@ More surfaces: [Rust and browser E2E](ic/tests/e2e/README.md) · [external worke
 | Architecture | [docs/architecture/](docs/architecture/) |
 | Operator guides | [docs/guides/](docs/guides/) |
 | Production operations | [docs/ops/](docs/ops/) |
+| Security | [docs/security/](docs/security/) |
+| Research | [docs/research/](docs/research/) |
 | Release notes | [docs/releases/](docs/releases/) |
+| Release review runbook | [docs/reviews/](docs/reviews/) |
 | Known bugs and status | [docs/bugs/README.md](docs/bugs/README.md) |
 
 ## Project and community
