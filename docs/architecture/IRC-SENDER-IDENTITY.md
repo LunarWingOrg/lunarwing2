@@ -1,6 +1,6 @@
 # IRC Sender Identity
 
-**Source revalidated 2026-12-04 for v2.2.4.0.** The full page was checked
+**Source revalidated 2026-12-13 for v2.2.5.0.** The full page was checked
 against the current tree; the principal formats, owner-actor precedence,
 retention policy, and every cited symbol still hold, and no behavioral change
 was found. The source of truth is:
@@ -81,8 +81,11 @@ is not stored in emitted metadata or treated as an authenticated account.
 
 The adapter may supply `casemapping_ascii`, `casemapping_rfc1459`, or
 `casemapping_strict-rfc1459` in line tags. LunarWing uses that mapping when
-present and defaults to RFC1459 otherwise. Pairing requests and owner actor
-bindings use the same principal as the DM conversation scope.
+present and defaults to RFC1459 otherwise; an unrecognized `casemapping_*` tag
+also falls back to the default. The effective default folds `^` to `~` along
+with `[`→`{`, `]`→`}`, and `\`→`|`, which is the strict-RFC1459 set — the
+`rfc1459` variant alone is the one that leaves `^` alone. Pairing requests and
+owner actor bindings use the same principal as the DM conversation scope.
 
 ## Owner Routing
 
