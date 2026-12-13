@@ -3213,8 +3213,11 @@ def context_copy_input_files(source: str) -> list[str]:
     """Files a context-relative COPY source ships, excluding local build output.
 
     `target` and `node_modules` subtrees are local build output or an
-    installed dependency tree, never checked-in inputs, and a git-ignored
-    file cannot reach a clean CI checkout.
+    installed dependency tree and `__pycache__`/bytecode is a local artefact,
+    never a checked-in input. A git-ignored file cannot reach a clean CI
+    checkout either, so it is dropped when git can answer; the ci-config lint
+    image ships no git binary, and the named subtrees already cover what such
+    a checkout leaves behind.
     """
     path = ROOT / source
     if path.is_file():
@@ -3222,17 +3225,19 @@ def context_copy_input_files(source: str) -> list[str]:
     if not path.is_dir():
         return []
     base_depth = len(pathlib.PurePosixPath(source).parts)
-    inputs: list[str] = []
+    candidates: list[str] = []
     for child in sorted(path.rglob("*")):
         if not child.is_file():
             continue
         relative = child.relative_to(ROOT)
-        if {"target", "node_modules"} & set(relative.parts[base_depth:]):
+        below = relative.parts[base_depth:]
+        if {"target", "node_modules", "__pycache__"} & set(below):
             continue
-        if git_ignored_paths({relative.as_posix()}):
+        if relative.suffix in {".pyc", ".pyo", ".pyd"}:
             continue
-        inputs.append(relative.as_posix())
-    return inputs
+        candidates.append(relative.as_posix())
+    ignored = git_ignored_paths(set(candidates))
+    return [candidate for candidate in candidates if candidate not in ignored]
 
 
 def git_ignored_paths(paths: set[str]) -> set[str]:

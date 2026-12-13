@@ -1340,6 +1340,151 @@ class WorkerInputManifestTests(unittest.TestCase):
                 ))
 
 
+class OpenCodeContextCopyManifestTests(unittest.TestCase):
+    """WI#1167: the OpenCode lanes build from their own directory, so their
+    Dockerfile COPY sources are context-relative and the repository-prefixed
+    #806 reader sees none of them. Every local file a lane copies in any
+    stage — runtime launchers, directory trees and the build-executed suites —
+    must appear in that lane's worker-inputs manifest."""
+
+    LANES = (("opencode", "opencode4lunarwing"), ("opencode2", "opencode2.4lunarwing"))
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        self.entries = {}
+        for worker, context in self.LANES:
+            directory = self.root / context
+            (directory / "scripts" / "nested").mkdir(parents=True)
+            (directory / "config").mkdir()
+            for relative in (
+                "entrypoint.sh",
+                "entrypoint-split.sh",
+                "scripts/bridge.ts",
+                "scripts/bridge_test.ts",
+                "scripts/nested/plugin.ts",
+                "config/settings.json",
+            ):
+                (directory / relative).write_text("# fixture\n", encoding="utf-8")
+            (directory / "Dockerfile").write_text(
+                "FROM scratch AS builder\n"
+                "COPY scripts/ /build/scripts/\n"
+                "COPY --from=builder /out/bin/opencode /usr/local/bin/opencode\n"
+                "FROM scratch AS runtime\n"
+                "COPY entrypoint.sh entrypoint-split.sh ./\n"
+                "COPY scripts/ ./scripts/\n"
+                "COPY config/ ./config/\n",
+                encoding="utf-8",
+            )
+            self.entries[worker] = [f"{context}/{path}" for path in (
+                "Dockerfile", "entrypoint.sh", "entrypoint-split.sh", "scripts/bridge.ts",
+                "scripts/bridge_test.ts", "scripts/nested/plugin.ts", "config/settings.json",
+            )]
+
+    def write_build_script(self, manifests):
+        blocks = "".join(
+            f"    {worker})\n        input_files='{chr(10).join(paths)}'\n        ;;\n"
+            for worker, paths in manifests.items()
+        )
+        (self.root / "build-worker-image.sh").write_text(
+            f"case \"$1\" in\n{blocks}esac\n", encoding="utf-8"
+        )
+
+    def errors(self):
+        self.write_build_script(self.entries)
+        errors = []
+        with mock.patch.multiple(
+            config, WORKER_BUILD_SCRIPT=self.root / "build-worker-image.sh", ROOT=self.root
+        ):
+            config.validate_worker_input_manifest(errors)
+        return errors
+
+    def test_complete_manifest_passes(self):
+        self.assertEqual(self.errors(), [])
+
+    def test_runtime_launcher_omission_is_caught(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                self.entries[worker] = [
+                    path for path in self.entries[worker]
+                    if path != f"{context}/entrypoint-split.sh"
+                ]
+                self.assertTrue(any(
+                    f"{worker} worker-inputs" in error and "entrypoint-split.sh" in error
+                    for error in self.errors()
+                ))
+                self.entries[worker].append(f"{context}/entrypoint-split.sh")
+
+    def test_nested_file_beneath_a_copied_directory_is_caught(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                self.entries[worker] = [
+                    path for path in self.entries[worker]
+                    if path != f"{context}/scripts/nested/plugin.ts"
+                ]
+                self.assertTrue(any("scripts/nested/plugin.ts" in error for error in self.errors()))
+                self.entries[worker].append(f"{context}/scripts/nested/plugin.ts")
+
+    def test_new_test_under_a_copied_directory_requires_a_manifest_entry(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                added = self.root / context / "scripts" / "new_suite_test.ts"
+                added.write_text("// fixture\n", encoding="utf-8")
+                self.assertTrue(any("new_suite_test.ts" in error for error in self.errors()))
+                self.entries[worker].append(f"{context}/scripts/new_suite_test.ts")
+                self.assertEqual(self.errors(), [])
+
+    def test_cross_stage_and_build_output_sources_are_not_inputs(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                dockerfile = self.root / context / "Dockerfile"
+                original = dockerfile.read_text(encoding="utf-8")
+                dockerfile.write_text(
+                    original
+                    + "COPY --from=builder /build/out/app /usr/local/bin/app\n"
+                    + "COPY scripts/*.ts /build/scripts/\n",
+                    encoding="utf-8",
+                )
+                (self.root / context / "target" / "release").mkdir(parents=True)
+                (self.root / context / "target" / "release" / "app").write_text("x", encoding="utf-8")
+                self.assertEqual(self.errors(), [])
+                dockerfile.write_text(original, encoding="utf-8")
+
+    def test_real_manifest_matches_the_real_tree(self):
+        # Binds the check to the checked-in build script and both lanes, so a
+        # Dockerfile or manifest edit that drops a copied file fails here and
+        # in ci-config via main().
+        errors = []
+        config.validate_worker_input_manifest(errors)
+        self.assertEqual(errors, [])
+
+    def test_real_lanes_cover_every_build_executed_suite(self):
+        # The 12 suites the old manifests omitted; a manifest edit that drops
+        # any of them must fail ci-config.
+        build_script = config.WORKER_BUILD_SCRIPT.read_text(encoding="utf-8")
+        blocks = config.worker_case_blocks(build_script)
+        for worker, suites in (
+            ("opencode", (
+                "scripts/path_expand_test.ts", "scripts/task_identity_test.ts",
+                "scripts/opencode_result_test.ts", "scripts/opencode_task_executor_test.ts",
+                "scripts/lunarwing_bridge_test.ts", "scripts/lunarwing_tool_proxy_test.ts",
+                "scripts/lunarwing_tool_plugin_test.ts", "scripts/task_runner_test.ts",
+                "scripts/study_notes_config_test.py",
+            )),
+            ("opencode2", (
+                "scripts/prepare_reproducible_build_test.py",
+                "scripts/study_notes_config_test.py",
+                "scripts/task_runner_test.ts",
+            )),
+        ):
+            context = config.OPENCODE_CONTEXT_COPY_LANES[worker]
+            entries = {entry for entry in config.worker_input_files(blocks[worker]) if entry}
+            for suite in suites:
+                with self.subTest(worker=worker, suite=suite):
+                    self.assertIn(f"{context}/{suite}", entries)
+
+
 class BunImageTieTests(unittest.TestCase):
     """MR !1552 ER-5 ties CI_BUN_IMAGE to the worker Dockerfile's oven/bun
     FROM digest(s); MR !1566 EZ-3 makes that cross-check fail closed."""
