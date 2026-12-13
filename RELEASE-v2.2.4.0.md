@@ -612,10 +612,19 @@ manifests, including the documented patch-ahead exception for multica.
    its build skips that check and prints a WARNING that an unverified image is
    being promoted. Upgrade the tenant to `v2.1.7.0` or newer and rebuild to
    restore the check.
+9. **Re-check any tenant the v19 migration already recorded `disabled`.** The
+   idle-proof pairing in WI #1147 governs what `ports_migrate_v19` *writes*,
+   and the migration only writes a mode that is absent, so a tenant recorded
+   `vision.mode=disabled` by the earlier account-only predicate is not
+   re-evaluated and stays out of the health target list. If such a tenant's
+   former uid may still have been running a sidecar, confirm that directly
+   before trusting the registry, and set the mode by hand if the record is
+   wrong. See
+   [the tenant configuration record](docs/ops/TENANT-CONFIGURATION.md).
 
 ## Known Limitations
 
-This draft carries **15** limitations. It updates, rather than silently
+This draft carries **16** limitations. It updates, rather than silently
 repeats, the previous release's list.
 
 1. **NetBird custom DNS remains unsupported.** The NetBird sandbox provider
@@ -677,6 +686,16 @@ repeats, the previous release's list.
     that covers it. An opencode2 tenant in `v2.1.2.0`–`v2.1.6.0` is promoted
     without the out-of-band verifier and is warned, not blocked. The egress
     allowlist remains the only boundary.
+16. **The v19 `disabled` verdict is not re-derived once written, and the
+    containment trade-off is real.** `ports_migrate_v19` writes a mode only when
+    it is absent, so a tenant recorded `vision.mode=disabled` before WI #1147
+    keeps that record even if its former identity was never proven idle; the
+    registry is the health pipeline's only input, so a wrongly recorded tenant
+    stays unprobed until an operator corrects it. Separately, `_ctr_probe`
+    discards stderr by design: a predicate that cannot reach a broken runtime
+    reads as "no container", which is the right answer for a question and the
+    wrong one for a lane that must not lose a container. Lanes that cannot
+    tolerate that keep the direct `_ctr` call on purpose.
 
 ### Carried-forward cuts and deferred work
 
