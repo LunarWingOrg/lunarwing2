@@ -33,7 +33,7 @@ PROJECT_DEFAULT = os.environ.get("GITLAB_PROJECT", "lunarwing/lunarwing2")
 # The release branch under review. It moves at every release: bump it in the same
 # change that opens the next release branch (runbook 4.5), or `status` on defaults
 # reports "to review: none" while the open MRs sit on the new branch.
-TARGET_DEFAULT = os.environ.get("REVIEW_TARGET", "aragents/kimil00p/v2.2.4.0")
+TARGET_DEFAULT = os.environ.get("REVIEW_TARGET", "aragents/kimil00p/v2.2.5.0")
 # `status` warns when the target's head is this much older than master's.
 STALE_TARGET_DAYS = 7
 
