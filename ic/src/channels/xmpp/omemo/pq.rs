@@ -105,6 +105,11 @@ pub struct OmemoCryptoProfile {
 }
 
 /// The profile every session on this path negotiates.
+///
+/// The const assertion keeps `post_quantum` honest: a future extension that
+/// flips [`OFFERS_POST_QUANTUM`] has to change this block deliberately, which
+/// is the point at which the gates in
+/// `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` should have been cleared.
 pub const PROFILE: OmemoCryptoProfile = OmemoCryptoProfile {
     namespace: WIRE_NAMESPACE,
     key_agreement: KEY_AGREEMENT_ALGORITHM,
@@ -116,6 +121,8 @@ pub const PROFILE: OmemoCryptoProfile = OmemoCryptoProfile {
     payload_cipher: PAYLOAD_CIPHER,
     post_quantum: OFFERS_POST_QUANTUM,
 };
+
+const _: () = assert!(!PROFILE.post_quantum);
 
 #[cfg(test)]
 mod tests {
@@ -159,11 +166,12 @@ mod tests {
     }
 
     #[test]
-    fn profile_pins_the_legacy_namespace_and_stays_classical() {
+    fn profile_pins_the_legacy_namespace_and_the_classical_curve() {
         assert_eq!(PROFILE.namespace, "eu.siacs.conversations.axolotl");
         assert_ne!(PROFILE.namespace, "urn:xmpp:omemo:2");
-        assert!(!PROFILE.post_quantum);
         assert_eq!(PROFILE.curve, "Curve25519");
+        // `post_quantum` is guarded by the const assertion next to `PROFILE`,
+        // which fails the build rather than a test if it is ever flipped.
     }
 
     #[test]

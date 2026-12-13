@@ -962,7 +962,6 @@ mod tests {
             "profile assumes message format version {}",
             pq::EXPECTED_SESSION_VERSION
         );
-        assert!(!pq::OFFERS_POST_QUANTUM);
     }
 
     /// A rejected bundle must drop that recipient rather than fall back to a
