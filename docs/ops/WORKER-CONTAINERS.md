@@ -6425,24 +6425,40 @@ again.
 **WI#1164: harness corrections; runtime acceptance remains open.**
 
 - The fixture withholds the instruction marker at its source until the initial
-  instruction event has been observed and the baseline turn interrupted. The
-  initial event may be textless; its metadata alone cannot establish that the
-  marker was absent. Only then does the fixture enable the marker and reload
-  the Location.
+  instruction event has been observed, the baseline turn interrupted, and the
+  event reader is still open. The initial event may be textless; its metadata
+  alone cannot establish that the marker was absent, so a baseline that never
+  arrived leaves the marker withheld and the observation unproven. Only then
+  does the fixture enable the marker and reload the Location.
 - Warm-up and probe event history is append-only. A notice emitted once during
   warm-up is retained in both control and guarded runs; another prompt is not
   assumed to replay a committed delta. Notices seen before the timed probe are
   labelled `instruction_observed:before-probe`, separately from probe latency.
-  Otherwise the probe uses bounded 10 s and 30 s attempts.
+  Otherwise the probe uses bounded 10 s and 30 s attempts, and a notice that
+  arrives during the final settle is scored and timed rather than counted with
+  a null latency.
+- A dead observer cannot certify guarded silence. The runner records every
+  reason its event reader stopped (`observerStopped`,
+  `instructionObserverHealthy`); a stream that ended or failed after the
+  baseline is INCONCLUSIVE instead of reading as a quiet one, while an
+  observed guarded leak still fails. Live silence remains the positive case.
+- The full-set claim names five observations, not the five run names ending in
+  `control`. It requires both Console catalog halves positively observed in the
+  control and the managed `automations=false` contrast shown in the guarded run
+  as well as against the project document's `true`. An unproven observation is
+  inconclusive and an observed violation fails; neither passes silently.
 - Every verdict path emits an instruction observation class. `PASS` requires
   overall exit 0 as well as observed controls. `OBSERVED` reports all controls
-  observing when the overall run failed or is inconclusive. No nonzero verdict
+  observing when the overall run failed or is unproven. No nonzero verdict
   claims acceptance. A guarded notice fails even if a control or baseline is
   missing. Partial or silent controls never assert that guarded runs withheld
   every Console surface.
 - Deterministic fixtures exercise a textless initial event followed by one
   post-reload notice with no replay, on warm-up and probe turns, feeding the
   retained evidence into the real Python verdict for control and guarded runs.
+  `scripts/console_instruction_probe.mjs` and `config/opencode2.json` are
+  hashed into the lane's `worker-inputs.sha256` promotion evidence, because
+  the image build executes the evaluator and its suite.
 
 This is a harness correction, not runtime evidence at v2.4.4. No pinned-image
 rerun is claimed here. WI#1164 stays open until a pinned-image control observes

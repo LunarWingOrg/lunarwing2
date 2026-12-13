@@ -58,11 +58,26 @@ internal opencode headless server.
 ## Console instruction evaluation (WI#1164)
 
 The fixture serves no instruction marker until the initial instruction event
-has been observed and the baseline turn interrupted. It then enables the
-instruction and reloads the Location. All event texts survive warm-up and
+has been observed, the baseline turn interrupted, and the event reader is
+still open; a baseline that never arrived cannot prove the marker was absent
+from the committed state, so the marker stays withheld and the observation is
+reported as unproven rather than measured from an unknown base. It then enables
+the instruction and reloads the Location. All event texts survive warm-up and
 probe turns; a single committed delta need not be replayed. Evidence already
 seen before the timed probe is reported as `instruction_observed:before-probe`,
-not as a probe latency. Remaining probes use bounded 10 s and 30 s windows.
+not as a probe latency. Remaining probes use bounded 10 s and 30 s windows. A
+notice that arrives during the final settle is scored and timed rather than
+counted with a null latency.
+
+The runner reports why its event reader stopped (`observerStopped`,
+`instructionObserverHealthy`) and the driver refuses to read a dead observer
+as a quiet stream: a stream that ended or failed after the baseline is
+INCONCLUSIVE, and an observed guarded leak still fails. The driver also
+requires the observations the full-set claim names — both Console catalog
+halves positively observed in the control, and the managed `automations=false`
+contrast shown in the guarded run as well as against the project document's
+`true` — so an unproven observation is inconclusive and an observed violation
+fails, rather than either passing silently.
 
 The driver reports instruction observation separately from overall acceptance:
 `PASS` requires exit 0; `OBSERVED` means every control saw the instruction but
