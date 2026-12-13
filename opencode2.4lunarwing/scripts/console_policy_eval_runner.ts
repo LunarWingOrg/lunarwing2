@@ -52,6 +52,17 @@
 // list is the part of it the server exposes, and the instruction half is
 // observed through the session's composed-instruction event (WI#996).
 //
+// WI#1164: at the v2.4.4 pin no run — control included — observed the Console
+// instruction inside the old fixed 10 s window, so the harness could not tell
+// withheld content from a broken observation and every run read
+// `instruction:10000ms`. The probe now (a) waits on the notice with a bounded
+// escalation (INSTRUCTION_WARM_WAIT_MS, then INSTRUCTION_WAIT_MS) and reports
+// the latency at which the notice was actually observed, and (b) discards a
+// warm-up turn first, so a first-turn bundle cost is measured separately from
+// an instruction that is never rendered. The extra window is observation time
+// only: a notice that is absent when the probe ends is still absent, and the
+// driver still scores a control that never saw it as INCONCLUSIVE.
+//
 // Printed last: one JSON object on stdout prefixed with EVAL_JSON:.
 
 type Reported = {
@@ -83,6 +94,12 @@ type Reported = {
   consoleSkillWaitMs: number;
   policyDocumentWaitMs: number;
   instructionWaitMs: number;
+  /** Elapsed time from the probe prompt to the Console instruction notice (WI#1164). */
+  instructionObservedMs: number | null;
+  /** Whether the warm-up turn's notices were discarded before probing (WI#1164). */
+  instructionWarmupIssued: boolean;
+  /** How many probes the bounded escalation used before giving up (WI#1164). */
+  instructionAttempts: number;
   error?: string;
 };
 
@@ -112,10 +129,15 @@ const INSTRUCTION_MARKER = `OpenCode Console instruction ${INSTRUCTION.id}`;
 const INSTRUCTION_CONTENT = INSTRUCTION.content;
 const INSTRUCTION_BASELINE_PROMPT = "WI#996 instruction baseline";
 const INSTRUCTION_PROBE_PROMPT = "WI#996 instruction observation";
+const INSTRUCTION_WARMUP_PROMPT = "WI#1164 instruction warm-up";
 const BASELINE_WAIT_MS = 15_000;
 const SKILL_WAIT_MS = 15_000;
 const POLICY_WAIT_MS = 15_000;
-const INSTRUCTION_WAIT_MS = 10_000;
+// WI#1164: the first probe window stays at the historical 10 s so a run that
+// used to observe the notice still reports the same latency; the escalation
+// adds one bounded 30 s second attempt. Total probe budget is 40 s.
+const INSTRUCTION_WARM_WAIT_MS = 10_000;
+const INSTRUCTION_WAIT_MS = 30_000;
 const SKILL_BUNDLE = {
   slug: SKILL_SLUG,
   files: [
@@ -444,17 +466,44 @@ async function evaluate(): Promise<Reported> {
     toolDenyEffect = await assertTool();
   }
 
-  await prompt(INSTRUCTION_PROBE_PROMPT);
-  const instructionWaitMs = await waitFor(
-    async () =>
-      instructionEvents.some(
-        (event) =>
-          event.text !== undefined &&
-          event.text.includes(INSTRUCTION_MARKER) &&
-          event.text.includes(INSTRUCTION_CONTENT),
-      ),
-    INSTRUCTION_WAIT_MS,
-  );
+  // WI#1164: warm the session before probing. The skill, provider and MCP
+  // observations all succeed at this pin, so the server is up and the Console
+  // plugin is loaded; a first turn after the reload still pays the bundle cost
+  // for a Location the plugin has just re-registered into. Issue one no-op
+  // prompt, let it settle, and drop its notices, so the probe measures the
+  // instruction rather than the first-turn cost.
+  const turnSettled = async (): Promise<void> => {
+    await Bun.sleep(2_000);
+    await interrupt();
+    await Bun.sleep(1_000);
+  };
+  await prompt(INSTRUCTION_WARMUP_PROMPT);
+  await turnSettled();
+  instructionEvents.length = 0;
+
+  const instructionObserved = (): boolean =>
+    instructionEvents.some(
+      (event) =>
+        event.text !== undefined &&
+        event.text.includes(INSTRUCTION_MARKER) &&
+        event.text.includes(INSTRUCTION_CONTENT),
+    );
+  const probeStart = Date.now();
+  let instructionWaitMs = INSTRUCTION_WARM_WAIT_MS;
+  let instructionObservedMs: number | null = null;
+  let instructionAttempts = 0;
+  for (const windowMs of [INSTRUCTION_WARM_WAIT_MS, INSTRUCTION_WAIT_MS]) {
+    instructionAttempts += 1;
+    await prompt(INSTRUCTION_PROBE_PROMPT);
+    instructionWaitMs = await waitFor(async () => instructionObserved(), windowMs);
+    if (instructionObserved()) {
+      instructionObservedMs = Date.now() - probeStart;
+      break;
+    }
+    // The window closed without the notice; re-prompt so a delta that was
+    // lost to the interrupted turn can be committed again on the retry.
+    await turnSettled();
+  }
   const instructionNotices = instructionEvents.flatMap((event) => (event.text === undefined ? [] : [event.text]));
   const providers = (await get(`/api/provider?location[directory]=${location}`)) as {
     data?: { id?: string }[];
@@ -520,6 +569,9 @@ async function evaluate(): Promise<Reported> {
     consoleSkillWaitMs,
     policyDocumentWaitMs,
     instructionWaitMs,
+    instructionObservedMs,
+    instructionWarmupIssued: true,
+    instructionAttempts,
   };
 }
 
@@ -554,6 +606,9 @@ try {
     consoleSkillWaitMs: 0,
     policyDocumentWaitMs: 0,
     instructionWaitMs: 0,
+    instructionObservedMs: null,
+    instructionWarmupIssued: false,
+    instructionAttempts: 0,
     error: error instanceof Error ? error.message : String(error),
   };
 } finally {
