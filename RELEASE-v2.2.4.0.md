@@ -29,23 +29,28 @@ Beyond the watch, key exchange becomes an explicit policy, vulnerable pins
 are replaced in the affected lockfiles, and the checks that promise to see a
 failure are given negative controls that prove they can refuse one.
 
-**Draft status — 2026-12-12, second pass.** This is a first draft, not a
+**Draft status — 2026-12-13, third pass.** This is a first draft, not a
 release or a declaration that protected release gates passed. Claims and pins
 below are checked against development head
-`284e2a4a200b957c2ec1a55f9336bcf9eb3d83f5`, covering changes reachable since
+`89aa9bd55f1c5f4b3bf64e879f75c32c3d39aa22`, covering changes reachable since
 `v2.2.3.0`, including the `v2.2.3.1` patch. The first pass pinned
-`cc88266942801bb114e5bb471ed809d8c89f7dd9`; [WI #1140][wi1140],
+`cc88266942801bb114e5bb471ed809d8c89f7dd9`, the second
+`284e2a4a200b957c2ec1a55f9336bcf9eb3d83f5`; [WI #1140][wi1140],
 [WI #1141][wi1141], [WI #1142][wi1142], [WI #1143][wi1143] and
-[WI #1145][wi1145] landed after it and are described below.
+[WI #1145][wi1145] landed after the first pin, and [WI #1146][wi1146],
+[WI #1147][wi1147] and [WI #1150][wi1150] after the second. All are described
+below.
 **Release date: not yet set.** Recheck the final tree, worker publication
 evidence and advisory state before tagging; the pre-tag secret-history
 baseline has since been re-refreshed and measured clean, so what remains is
 the tag pipeline's own `secret-history` job rather than an unpinned baseline.
 The codename and artistic starting point come from the maintainer's decision
 and the later block on [WI #1056][wi1056]; [WI #1029][wi1029] tracked the
-first draft, [WI #1139][wi1139] the first update, and
+first draft, [WI #1139][wi1139] the first update,
 [WI #1144](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1144)
-this second pass.
+the second pass, and
+[WI #1149](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1149)
+this third one.
 
 ## Highlights
 
@@ -105,10 +110,16 @@ this second pass.
   operator or harness check health after exercising the tenant rather than
   reuse a pre-workload result. The ports-registry v19 vision probe no longer
   aborts mt-admin when a rootless tenant has no OS account: read-only container
-  predicates answer through a contained call, and a provably account-less
-  tenant is recorded `vision.mode=disabled` instead of pinning the registry at
-  v18 on every subcommand. An account that merely fails to resolve still keeps
-  the conservative answer.
+  predicates answer through a contained call, and the containment now reaches
+  the OpenRC sidecar-asset renderers, `stop_tenant_vision` and `stop_worker` as
+  well as the systemd twins. A provably account-less tenant is recorded
+  `vision.mode=disabled` instead of pinning the registry at v18 on every
+  subcommand — but only when its former identity is **also** proven idle. A gone
+  account is not proof that the workloads are gone, and a sidecar of the former
+  uid can outlive `userdel` and keep serving OCR, so the account half alone no
+  longer silences a live service: a tenant whose former identity cannot be
+  proven idle keeps the conservative answer. An account that merely fails to
+  resolve still counts as present.
   ([WI #1133](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1133),
   [!3201][mr3201];
   [WI #1134](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1134),
@@ -117,7 +128,9 @@ this second pass.
   [!3210][mr3210];
   [WI #1136](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1136),
   [!3202][mr3202];
-  [WI #1142][wi1142], [!3223][mr3223].)
+  [WI #1142][wi1142], [!3223][mr3223];
+  [WI #1146][wi1146], [!3235][mr3235];
+  [WI #1147][wi1147], [!3234][mr3234].)
 
 ## Security fixes
 
@@ -334,6 +347,17 @@ and the carried-forward privacy limitations below.
   [WI #1109](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1109),
   [!3160][mr3160], [!3176][mr3176];
   [WI #1141][wi1141], [!3225][mr3225].)
+- The mt-admin shell harness pins `stop_tenant_vision` on its own property
+  again. Hoisting the account-gone guard above every runtime call made the
+  disabled-tenant path legitimately ask the runtime — `tenant_rootless_account_gone`
+  calls `ensure_container_runtime` — while the case still asserted that no
+  `ensure-runtime` call is ever recorded, an assertion that encoded the
+  pre-hoist ordering. That reddened `shell-harnesses` on every pipeline rather
+  than one MR, because the failure sat in merged code. The case now stubs the
+  guard's account probe to "present" so the assertion keeps testing what it was
+  written for — a tenant with nothing to tear down must not touch the runtime —
+  instead of being deleted.
+  ([WI #1150][wi1150], [!3238][mr3238].)
 
 ## Tools, extensions and computer use
 
@@ -452,6 +476,37 @@ or the images currently deployed on a tenant.
   read-only `_ctr` call site.
   ([WI #1142][wi1142], [!3223][mr3223];
   [worker record](docs/ops/WORKER-CONTAINERS.md).)
+- **The containment reached the OpenRC twins, and `stop_tenant_vision` asks
+  its account guard first.** WI #1142 converted the systemd sidecar-asset
+  renderers only, so both OpenRC renderers still called `_ctr_inspect` directly
+  and `render-units <tenant>` — the documented repair path — died mid-render on
+  a rootless tenant whose account is gone and whose vision/voice unit files are
+  absent. `stop_tenant_vision` carried the same defect, and more sharply: the
+  v19 migration records `vision.mode=disabled` for precisely that tenant, so
+  the migration's own output short-circuited into the dying call and
+  `remove-tenant` died on its first lane. All three call sites now use
+  `_ctr_inspect_probe`, and `stop_tenant_vision` runs its account-gone guard
+  before its first runtime call instead of after it. The probe discards stderr,
+  so a predicate that cannot reach a broken runtime now reads as "no container"
+  and skips the assets rather than rendering them: the right answer for a
+  predicate that only asks a question, and the reason lanes that must not lose a
+  container keep the direct call on purpose.
+  ([WI #1146][wi1146], [!3235][mr3235];
+  [worker record](docs/ops/WORKER-CONTAINERS.md).)
+- **A gone account is no longer recorded as a silent monitoring loss.** The v19
+  vision predicate short-circuited on `tenant_rootless_account_gone` alone,
+  which proves only that the *account* is gone, not that the tenant's workloads
+  are. A container of the former uid — or of its subordinate range — can outlive
+  `userdel` and keep serving OCR, while `disabled` is permanent: the health
+  pipeline drops the tenant from its targets and `start_tenant_vision`
+  short-circuits, so a live sidecar lost coverage for good with no alarm. The
+  predicate now pairs the account proof with `tenant_former_identity_idle`, the
+  same pairing the stop and removal lanes already require. An identity that
+  cannot be proven idle — a live former-uid process, a missing or malformed
+  identity record, an unreadable process table or cgroup tree — falls through
+  to the conservative container-store leg and stays probed.
+  ([WI #1147][wi1147], [!3234][mr3234];
+  [tenant configuration](docs/ops/TENANT-CONFIGURATION.md).)
 - **PostgreSQL images are kept deliberate.** Dev compose and the XMPP harness
   are pinned to the reviewed tenant pgvector image rather than the drifting
   `pg16` tag. CI reads the effective postgres service when checking that pin.
@@ -557,10 +612,19 @@ manifests, including the documented patch-ahead exception for multica.
    its build skips that check and prints a WARNING that an unverified image is
    being promoted. Upgrade the tenant to `v2.1.7.0` or newer and rebuild to
    restore the check.
+9. **Re-check any tenant the v19 migration already recorded `disabled`.** The
+   idle-proof pairing in WI #1147 governs what `ports_migrate_v19` *writes*,
+   and the migration only writes a mode that is absent, so a tenant recorded
+   `vision.mode=disabled` by the earlier account-only predicate is not
+   re-evaluated and stays out of the health target list. If such a tenant's
+   former uid may still have been running a sidecar, confirm that directly
+   before trusting the registry, and set the mode by hand if the record is
+   wrong. See
+   [the tenant configuration record](docs/ops/TENANT-CONFIGURATION.md).
 
 ## Known Limitations
 
-This draft carries **15** limitations. It updates, rather than silently
+This draft carries **16** limitations. It updates, rather than silently
 repeats, the previous release's list.
 
 1. **NetBird custom DNS remains unsupported.** The NetBird sandbox provider
@@ -622,6 +686,16 @@ repeats, the previous release's list.
     that covers it. An opencode2 tenant in `v2.1.2.0`–`v2.1.6.0` is promoted
     without the out-of-band verifier and is warned, not blocked. The egress
     allowlist remains the only boundary.
+16. **The v19 `disabled` verdict is not re-derived once written, and the
+    containment trade-off is real.** `ports_migrate_v19` writes a mode only when
+    it is absent, so a tenant recorded `vision.mode=disabled` before WI #1147
+    keeps that record even if its former identity was never proven idle; the
+    registry is the health pipeline's only input, so a wrongly recorded tenant
+    stays unprobed until an operator corrects it. Separately, `_ctr_probe`
+    discards stderr by design: a predicate that cannot reach a broken runtime
+    reads as "no container", which is the right answer for a question and the
+    wrong one for a lane that must not lose a container. Lanes that cannot
+    tolerate that keep the direct `_ctr` call on purpose.
 
 ### Carried-forward cuts and deferred work
 
@@ -648,7 +722,7 @@ is still pending.
 
 ## Contributors
 
-The `v2.2.3.0..284e2a4a2` history records contributions under these author
+The `v2.2.3.0..89aa9bd55` history records contributions under these author
 names: **cmcsun on Libera Chat, lunarwingorg, SweetieBot (autonomous), Rarity
 (autonomous), Applejack (autonomous), crucible / Crucible, Paseo Lunarwing,
 Baud and LunarWing**. This is an author-history acknowledgement, not an
@@ -666,6 +740,9 @@ independent count of people or a claim that every account is human.
 [wi1142]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1142
 [wi1143]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1143
 [wi1145]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1145
+[wi1146]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1146
+[wi1147]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1147
+[wi1150]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1150
 [mr3009]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3009
 [mr3014]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3014
 [mr3016]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3016
@@ -763,3 +840,6 @@ independent count of people or a claim that every account is human.
 [mr3225]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3225
 [mr3228]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3228
 [mr3229]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3229
+[mr3234]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3234
+[mr3235]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3235
+[mr3238]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3238
