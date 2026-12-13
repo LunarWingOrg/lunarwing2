@@ -957,7 +957,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            version, pq::EXPECTED_SESSION_VERSION,
+            version,
+            pq::EXPECTED_SESSION_VERSION,
             "profile assumes message format version {}",
             pq::EXPECTED_SESSION_VERSION
         );
