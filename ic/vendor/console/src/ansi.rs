@@ -182,7 +182,7 @@ impl State {
                 Self::S2 | Self::S4 => Self::S4,
                 _ => Self::Trap,
             },
-            ';' => match self {
+            ';' | ':' => match self {
                 Self::S1 | Self::S2 | Self::S4 => Self::S4,
                 Self::S5 | Self::S6 | Self::S7 | Self::S8 | Self::S10 => Self::S10,
                 _ => Self::Trap,
@@ -212,19 +212,17 @@ impl State {
                 Self::S10 => Self::S5,
                 _ => Self::Trap,
             },
-            'A'..='P' | 'R' | 'Z' | 'c' | 'f'..='n' | 'q' | 'r' | 'y' | '=' | '>' | '<' => {
-                match self {
-                    Self::S1
-                    | Self::S2
-                    | Self::S4
-                    | Self::S5
-                    | Self::S6
-                    | Self::S7
-                    | Self::S8
-                    | Self::S10 => Self::S11,
-                    _ => Self::Trap,
-                }
-            }
+            '@'..='Z' | '`'..='~' | '=' | '>' | '<' => match self {
+                Self::S1
+                | Self::S2
+                | Self::S4
+                | Self::S5
+                | Self::S6
+                | Self::S7
+                | Self::S8
+                | Self::S10 => Self::S11,
+                _ => Self::Trap,
+            },
             _ => Self::Trap,
         };
     }
@@ -279,10 +277,10 @@ fn find_ansi_code_exclusive(it: &mut Peekable<CharIndices>) -> Option<(usize, us
                 it.next();
                 match it.peek() {
                     Some((_, OscSequence::START)) => {
-                        return Some((start, consume_end_exclusive::<OscSequence>(it, start)))
+                        return Some((start, consume_end_exclusive::<OscSequence>(it, start)));
                     }
                     Some((_, DcsSequence::START)) => {
-                        return Some((start, consume_end_exclusive::<DcsSequence>(it, start)))
+                        return Some((start, consume_end_exclusive::<DcsSequence>(it, start)));
                     }
                     _ => {
                         if let Some(end) = find_dfa_end_exclusive_after_entry(it) {
@@ -429,9 +427,9 @@ mod tests {
             Regex::new(concat!(
                 r"(?s)(?:",
                 r"\x1b\].*?(?:\x07|\x9c|\x1b\\|\z)|",
-                r"\x1bP(?:[^\x1b\x9c]|\x1b\x1b|\x1b[^\x1b\\])*?(?:\x9c|\x1b\\|\x1b\z|\z)|",
-                r"[\x1b\x9b]([()][012AB]|[\[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?",
-                r"[0-9A-PRZcf-nqry=><])",
+                r"\x1bP(?:[^\x1b\x9c]|\x1b\x1b|\x1b[^\x1b\\\x9c])*?(?:\x1b?\x9c|\x1b\\|\x1b\z|\z)|",
+                r"[\x1b\x9b]([()][012AB]|[\[()#;:?]*(?:[0-9]{1,4}(?:[;:][0-9]{0,4})*)?",
+                r"[0-9@-Z`-~=><])",
                 r")",
             ))
             .unwrap()
@@ -454,11 +452,19 @@ mod tests {
     }
 
     #[test]
+    fn dfa_matches_regex_on_dcs_escape_before_st() {
+        let s = "\x1bP\x1b\u{9c}a";
+        let old_matches: Vec<_> = strip_ansi_re().find_iter(s).collect();
+        let new_matches: Vec<_> = Matches::new(s).collect();
+        assert_eq!(old_matches, new_matches);
+    }
+
+    #[test]
     fn dfa_matches_regex_on_small_strings() {
         // To make sure the test runs in a reasonable time this is a slimmed down list of
         // characters to reduce the groups that are only used with each other along with one
         // arbitrarily chosen character not used in the regex (' ')
-        const POSSIBLE_BYTES: &[u8] = &[b' ', 0x1b, 0x9b, b'(', b'0', b'[', b';', b'3', b'C'];
+        const POSSIBLE_BYTES: &[u8] = &[b' ', 0x1b, 0x9b, b'(', b'0', b'[', b';', b':', b'3', b'C'];
 
         fn check_all_strings_of_len(len: usize) {
             _check_all_strings_of_len(len, &mut Vec::with_capacity(len));
@@ -568,6 +574,22 @@ mod tests {
             strip_ansi_codes(&format!("{open}hello{close}")).as_ref(),
             "hello"
         );
+    }
+
+    #[test]
+    fn strip_sgr_with_colon_separated_params() {
+        // Curly underline and a true color foreground in the ITU T.416 colon form.
+        let s = "\x1b[4:3mwavy\x1b[0m \x1b[38:2::255:128:0morange\x1b[0m";
+        assert_eq!(strip_ansi_codes(s).as_ref(), "wavy orange");
+    }
+
+    #[test]
+    fn strip_csi_with_any_final_byte() {
+        // Save and restore cursor, scroll up, erase characters, and a tilde-terminated
+        // sequence: any CSI final byte in 0x40..=0x7e ends the sequence.
+        let s = "a\x1b[sb\x1b[uc\x1b[5Sd\x1b[2Xe\x1b[1;5~f";
+        assert_eq!(strip_ansi_codes(s).as_ref(), "abcdef");
+        assert_eq!(crate::measure_text_width(s), 6);
     }
 
     #[test]

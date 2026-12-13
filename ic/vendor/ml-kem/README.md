@@ -23,12 +23,23 @@ secure key establishment using public-key cryptography such as (EC)DH and RSA ke
 Originally developed as [CRYSTALS-Kyber] (a.k.a. "Kyber"), ML-KEM is a refinement of the original
 Kyber algorithm after it was selected for standardization by [NIST]'s [Post-Quantum Cryptography]
 (PQC) competition. The Kyber algorithm received considerable feedback as part of the standardization
-process and as such, ML-KEM includes many changes from the original Kyber. It can be though of as
+process and as such, ML-KEM includes many changes from the original Kyber. It can be thought of as
 the official successor of Kyber.
 
 In summary, ML-KEM stands at the forefront of post-quantum cryptography, offering enhanced security
 and efficiency in key encapsulation mechanisms to safeguard sensitive communications in an era where
 quantum computers potentially pose a looming threat.
+
+## Hardware acceleration
+
+On `x86` and `x86_64` targets with SSE2, ML-KEM detects AVX2 at runtime for forward and
+inverse number-theoretic transforms (NTTs), operand preparation, and NTT-domain
+multiply-accumulate operations. On little-endian `aarch64` targets, ML-KEM uses NEON
+for both transforms when enabled at compile time. Other targets use portable code.
+
+When the `keccak` backend supports parallel permutations, ML-KEM samples the public
+matrix and noise vectors in batches. Hardware acceleration also works in `no_std`
+builds without `alloc`.
 
 ## Features
 
@@ -39,7 +50,8 @@ The following features are provided by this crate:
 * `pem` — Enables PEM encoding/decoding support for PKCS#8 keys
 * `hazmat` — Enables `EncapsulationKey::encapsulate_deterministic`. Useful for testing purposes. Do NOT enable unless you know what you are doing.
 
-The **default** features are `[]` (nothing).
+The **default** feature is `alloc`. It stores key data on the heap and caches the
+expanded public matrix. Disable default features to build without a heap.
 
 ## ⚠️ Security Warning
 
@@ -79,7 +91,7 @@ dual licensed as above, without any additional terms or conditions.
 [build-image]: https://github.com/RustCrypto/KEMs/actions/workflows/ml-kem.yml/badge.svg
 [build-link]: https://github.com/RustCrypto/KEMs/actions/workflows/ml-kem.yml
 [license-image]: https://img.shields.io/badge/license-Apache2.0/MIT-blue.svg
-[rustc-image]: https://img.shields.io/badge/rustc-1.87+-blue.svg
+[rustc-image]: https://img.shields.io/badge/rustc-1.89+-blue.svg
 [chat-image]: https://img.shields.io/badge/zulip-join_chat-blue.svg
 [chat-link]: https://rustcrypto.zulipchat.com/#narrow/stream/406484-KEMs
 

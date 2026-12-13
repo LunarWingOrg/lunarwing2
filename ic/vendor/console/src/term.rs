@@ -329,9 +329,8 @@ impl Term {
         self.write_str(initial)?;
 
         fn read_line_internal(slf: &Term, initial: &str) -> io::Result<String> {
-            let prefix_len = initial.len();
-
             let mut chars: Vec<char> = initial.chars().collect();
+            let prefix_len = chars.len();
 
             loop {
                 match slf.read_key()? {
@@ -626,9 +625,7 @@ impl AsRawFd for Term {
 #[cfg(windows)]
 impl AsRawHandle for Term {
     fn as_raw_handle(&self) -> RawHandle {
-        use windows_sys::Win32::System::Console::{
-            GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-        };
+        use crate::windows_term::bindings::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 
         unsafe {
             GetStdHandle(match self.inner.target {

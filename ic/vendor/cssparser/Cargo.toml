@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
-rust-version = "1.68"
+edition = "2024"
+rust-version = "1.85"
 name = "cssparser"
-version = "0.36.0"
+version = "0.38.0"
 authors = ["Simon Sapin <simon.sapin@exyr.org>"]
 build = false
 exclude = [
@@ -38,7 +38,12 @@ repository = "https://github.com/servo/rust-cssparser"
 
 [features]
 bench = []
-dummy_match_byte = []
+default = [
+    "fast_match_byte",
+    "fast_match_color",
+]
+fast_match_byte = ["dep:cssparser-macros"]
+fast_match_color = ["dep:phf"]
 skip_long_tests = []
 
 [lib]
@@ -46,7 +51,8 @@ name = "cssparser"
 path = "src/lib.rs"
 
 [dependencies.cssparser-macros]
-version = "0.6.1"
+version = "0.7.0"
+optional = true
 
 [dependencies.dtoa-short]
 version = "0.3"
@@ -60,8 +66,9 @@ optional = true
 default-features = false
 
 [dependencies.phf]
-version = "0.13.1"
+version = "0.14.0"
 features = ["macros"]
+optional = true
 
 [dependencies.serde]
 version = "1.0"

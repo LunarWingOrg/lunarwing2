@@ -1,5 +1,7 @@
 use borsh::from_slice;
 
+use crate::common_macro::assert_bounded_parity;
+
 #[cfg(feature = "derive")]
 use borsh::BorshDeserialize;
 
@@ -11,7 +13,8 @@ use alloc::{
 };
 
 #[cfg(feature = "derive")]
-#[derive(BorshDeserialize, Debug)]
+#[derive(BorshDeserialize, Debug, PartialEq)]
+#[cfg_attr(feature = "unstable__bounded", derive(borsh::BorshDeserializeBounded))]
 #[borsh(use_discriminant = true)]
 enum A {
     X,
@@ -19,7 +22,8 @@ enum A {
 }
 
 #[cfg(feature = "derive")]
-#[derive(BorshDeserialize, Debug)]
+#[derive(BorshDeserialize, Debug, PartialEq)]
+#[cfg_attr(feature = "unstable__bounded", derive(borsh::BorshDeserializeBounded))]
 #[borsh(use_discriminant = false)]
 enum AWithUseDiscriminantFalse {
     X,
@@ -27,7 +31,8 @@ enum AWithUseDiscriminantFalse {
 }
 
 #[cfg(feature = "derive")]
-#[derive(BorshDeserialize, Debug)]
+#[derive(BorshDeserialize, Debug, PartialEq)]
+#[cfg_attr(feature = "unstable__bounded", derive(borsh::BorshDeserializeBounded))]
 struct B {
     #[allow(unused)]
     x: u64,
@@ -46,6 +51,7 @@ fn test_missing_bytes() {
         from_slice::<B>(&bytes).unwrap_err().to_string(),
         ERROR_UNEXPECTED_LENGTH_OF_INPUT
     );
+    assert_bounded_parity::<B>(&bytes);
 }
 
 #[cfg(feature = "derive")]
@@ -56,6 +62,7 @@ fn test_invalid_enum_variant() {
         from_slice::<A>(&bytes).unwrap_err().to_string(),
         "Unexpected variant tag: 123"
     );
+    assert_bounded_parity::<A>(&bytes);
 }
 
 #[cfg(feature = "derive")]
@@ -68,6 +75,7 @@ fn test_invalid_enum_variant_old() {
             .to_string(),
         "Unexpected variant tag: 123"
     );
+    assert_bounded_parity::<AWithUseDiscriminantFalse>(&bytes);
 }
 
 #[test]
@@ -77,6 +85,7 @@ fn test_extra_bytes() {
         from_slice::<Vec<u8>>(&bytes).unwrap_err().to_string(),
         "Not all bytes read"
     );
+    assert_bounded_parity::<Vec<u8>>(&bytes);
 }
 
 #[test]
@@ -87,6 +96,7 @@ fn test_invalid_bool() {
             from_slice::<bool>(&bytes).unwrap_err().to_string(),
             format!("Invalid bool representation: {}", i)
         );
+        assert_bounded_parity::<bool>(&bytes);
     }
 }
 
@@ -101,6 +111,7 @@ fn test_invalid_option() {
                 i
             )
         );
+        assert_bounded_parity::<Option<u8>>(&bytes);
     }
 }
 
@@ -117,6 +128,7 @@ fn test_invalid_result() {
                 i
             )
         );
+        assert_bounded_parity::<Result<u64, String>>(&bytes);
     }
 }
 
@@ -127,6 +139,7 @@ fn test_invalid_length() {
         from_slice::<Vec<u64>>(&bytes).unwrap_err().to_string(),
         ERROR_UNEXPECTED_LENGTH_OF_INPUT
     );
+    assert_bounded_parity::<Vec<u64>>(&bytes);
 }
 
 #[test]
@@ -136,6 +149,7 @@ fn test_invalid_length_string() {
         from_slice::<String>(&bytes).unwrap_err().to_string(),
         ERROR_UNEXPECTED_LENGTH_OF_INPUT
     );
+    assert_bounded_parity::<String>(&bytes);
 }
 
 #[test]
@@ -145,6 +159,7 @@ fn test_non_utf_string() {
         from_slice::<String>(&bytes).unwrap_err().to_string(),
         "invalid utf-8 sequence of 1 bytes from index 0"
     );
+    assert_bounded_parity::<String>(&bytes);
 }
 
 #[test]
@@ -154,6 +169,7 @@ fn test_nan_float() {
         from_slice::<f32>(&bytes).unwrap_err().to_string(),
         "For portability reasons we do not allow to deserialize NaNs."
     );
+    assert_bounded_parity::<f32>(&bytes);
 }
 
 #[test]
@@ -165,6 +181,7 @@ fn test_evil_bytes_vec_with_extra() {
         from_slice::<Vec<[u8; 32]>>(&bytes).unwrap_err().to_string(),
         ERROR_UNEXPECTED_LENGTH_OF_INPUT
     );
+    assert_bounded_parity::<Vec<[u8; 32]>>(&bytes);
 }
 
 #[test]
@@ -175,6 +192,7 @@ fn test_evil_bytes_string_extra() {
         from_slice::<String>(&bytes).unwrap_err().to_string(),
         ERROR_UNEXPECTED_LENGTH_OF_INPUT
     );
+    assert_bounded_parity::<String>(&bytes);
 }
 
 #[test]
@@ -186,6 +204,7 @@ fn test_zero_on_nonzero_integer_u8() {
             .to_string(),
         ERROR_INVALID_ZERO_VALUE
     );
+    assert_bounded_parity::<core::num::NonZeroU8>(bytes);
 }
 
 #[test]
@@ -197,6 +216,7 @@ fn test_zero_on_nonzero_integer_u32() {
             .to_string(),
         ERROR_INVALID_ZERO_VALUE
     );
+    assert_bounded_parity::<core::num::NonZeroU32>(bytes);
 }
 
 #[test]
@@ -208,6 +228,7 @@ fn test_zero_on_nonzero_integer_i64() {
             .to_string(),
         ERROR_INVALID_ZERO_VALUE
     );
+    assert_bounded_parity::<core::num::NonZeroI64>(bytes);
 }
 
 #[test]
@@ -219,6 +240,7 @@ fn test_zero_on_nonzero_integer_usize() {
             .to_string(),
         ERROR_INVALID_ZERO_VALUE
     );
+    assert_bounded_parity::<core::num::NonZeroUsize>(bytes);
 }
 
 #[test]
@@ -230,4 +252,5 @@ fn test_zero_on_nonzero_integer_missing_byte() {
             .to_string(),
         ERROR_UNEXPECTED_LENGTH_OF_INPUT
     );
+    assert_bounded_parity::<core::num::NonZeroUsize>(bytes);
 }

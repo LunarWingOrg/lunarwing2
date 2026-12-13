@@ -17,19 +17,19 @@ impl<'a> OpenOptions<'a> {
             access: 0,
             create: false,
             transaction: None,
-            options: REG_OPTION_NON_VOLATILE,
+            options: REG_OPTION_NON_VOLATILE as u32,
         }
     }
 
     /// Sets the option for read access.
     pub fn read(&mut self) -> &mut Self {
-        self.access |= KEY_READ;
+        self.access |= KEY_READ as u32;
         self
     }
 
     /// Sets the option for write access.
     pub fn write(&mut self) -> &mut Self {
-        self.access |= KEY_WRITE;
+        self.access |= KEY_WRITE as u32;
         self
     }
 
@@ -51,9 +51,29 @@ impl<'a> OpenOptions<'a> {
         self
     }
 
-    /// Sets the option to create a volatile registry key that is not preserved when the system restarts.
+    /// Creates a volatile registry key that is not preserved when the system restarts.
     pub fn volatile(&mut self) -> &mut Self {
-        self.options |= REG_OPTION_VOLATILE;
+        self.options |= REG_OPTION_VOLATILE as u32;
+        self
+    }
+
+    /// Accesses the 32-bit view of the registry on a 64-bit system (`KEY_WOW64_32KEY`).
+    ///
+    /// This lets a 64-bit process open a key under the `WOW6432Node` redirected
+    /// view, or a 32-bit process explicitly target that view. Mutually exclusive
+    /// with [`wow64_64`](Self::wow64_64); the last call wins.
+    pub fn wow64_32(&mut self) -> &mut Self {
+        self.access = (self.access & !(KEY_WOW64_64KEY as u32)) | KEY_WOW64_32KEY as u32;
+        self
+    }
+
+    /// Accesses the 64-bit view of the registry on a 64-bit system (`KEY_WOW64_64KEY`).
+    ///
+    /// This lets a 32-bit (WOW64) process bypass registry redirection and open a
+    /// key in the native 64-bit view. Mutually exclusive with
+    /// [`wow64_32`](Self::wow64_32); the last call wins.
+    pub fn wow64_64(&mut self) -> &mut Self {
+        self.access = (self.access & !(KEY_WOW64_32KEY as u32)) | KEY_WOW64_64KEY as u32;
         self
     }
 
@@ -71,11 +91,11 @@ impl<'a> OpenOptions<'a> {
                         null(),
                         self.options,
                         self.access,
-                        null(),
+                        null_mut(),
                         &mut handle,
                         null_mut(),
                         transaction.0,
-                        null(),
+                        null_mut(),
                     )
                 } else {
                     RegOpenKeyTransactedW(
@@ -85,7 +105,7 @@ impl<'a> OpenOptions<'a> {
                         self.access,
                         &mut handle,
                         transaction.0,
-                        null(),
+                        null_mut(),
                     )
                 }
             } else if self.create {
@@ -96,7 +116,7 @@ impl<'a> OpenOptions<'a> {
                     null(),
                     self.options,
                     self.access,
-                    null(),
+                    null_mut(),
                     &mut handle,
                     null_mut(),
                 )

@@ -1,6 +1,6 @@
 [package]
 name = "async-signal"
-version = "0.2.14"
+version = "0.2.15"
 edition = "2021"
 authors = ["John Nunley <dev@notgull.net>"]
 rust-version = "1.85"
@@ -27,7 +27,8 @@ atomic-waker = "1.1.1"
 slab = "0.4.8"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61"
+# When opening a PR updating this, please read the note in https://github.com/smol-rs/smol/issues/391.
+version = "0.101"
 default-features = false
 features = [
     "Win32_Foundation",

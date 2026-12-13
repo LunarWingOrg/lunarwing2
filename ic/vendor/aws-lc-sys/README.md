@@ -32,6 +32,12 @@ libraries AWS-LC requires; a build script linking the static `libcrypto_path`
 artifact must link these too. On `*-windows-gnu` it is `bcrypt`, which MinGW/GCC
 does not pick up from AWS-LC's `#pragma comment(lib, "bcrypt.lib")`.
 
+`bindings` is the path of the Rust bindings file the crate compiles. A build
+script can inspect it to check whether an AWS-LC function is declared, for
+example when a pre-installed AWS-LC (`AWS_LC_SYS_SYSTEM_DIR`) may predate it.
+The file is bindgen output whose formatting is not guaranteed: a declaration
+is written `fn NAME(` when formatted and `fn NAME (` when not.
+
 On Windows, `libcrypto_path` and `libssl_path` refer to the link-time artifact
 -- for dynamic builds this is the import library (`*.lib` for MSVC,
 `lib*.dll.a` for MinGW), not the runtime DLL. For builds from source the DLL is
@@ -171,6 +177,15 @@ The install directory must contain:
   the AWS-LC version (`AWSLC_VERSION_NUMBER_STRING`).
 * `lib/` (or `lib64/` for 64-bit targets, when present) containing `libcrypto`.
   When the `ssl` feature is enabled, `libssl` is also required.
+
+AWS-LC's distribution package (`-DENABLE_DIST_PKG=ON`) can share a prefix with
+OpenSSL: it installs its headers under `include/aws-lc` and names its libraries
+`libcrypto-awslc` and `libssl-awslc`. When `include/aws-lc/openssl/base.h`
+exists, it is used instead of `include/openssl/base.h`. Whenever the headers
+come from an `include/aws-lc` directory -- under a prefix, via
+`OPENSSL_INCLUDE_DIR`, or via pkg-config -- only the `-awslc` libraries are
+linked, never an unsuffixed `libcrypto` or `libssl`, which in a shared prefix
+belongs to OpenSSL.
 
 Static vs. dynamic linking honors `AWS_LC_SYS_STATIC` (the same variable used
 when building from source). When both static and dynamic libraries are present

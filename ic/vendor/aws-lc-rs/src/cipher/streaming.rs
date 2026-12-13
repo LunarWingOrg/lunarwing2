@@ -12,7 +12,7 @@ use crate::cipher::{
 use crate::error::Unspecified;
 use crate::fips::indicator_check;
 use crate::ptr::LcPtr;
-use std::ptr::{null, null_mut};
+use core::ptr::{null, null_mut};
 
 use super::ConstPointer;
 
@@ -133,9 +133,9 @@ impl StreamingEncryptingKey {
             return Err(Unspecified);
         }
         // The streaming path passes raw key bytes to the EVP API rather than
-        // going through `SymmetricCipherKey` construction.  Validate
+        // going through `SymmetricCipherKey` construction, so validate
         // algorithm-specific key constraints (e.g. DES weak-key / K1!=K2
-        // checks) that would otherwise be missed.
+        // checks) here as the other encryption constructors do.
         key.validate_key_material()?;
         let mut cipher_ctx = LcPtr::new(unsafe { EVP_CIPHER_CTX_new() })?;
         let cipher = mode.evp_cipher(key.algorithm);
@@ -581,8 +581,9 @@ impl StreamingDecryptingKey {
         if !algorithm.is_valid_decryption_context(mode, &context) {
             return Err(Unspecified);
         }
-        // See comment in `StreamingEncryptingKey::new`.
-        key.validate_key_material()?;
+        // Unlike encryption, decryption does not validate key strength, so
+        // ciphertexts produced under weak or degenerate DES keys stay
+        // recoverable.
         let mut cipher_ctx = LcPtr::new(unsafe { EVP_CIPHER_CTX_new() })?;
         let cipher = mode.evp_cipher(key.algorithm);
         let key_bytes = key.key_bytes.as_ref();
@@ -778,12 +779,7 @@ impl StreamingDecryptingKey {
     /// The resulting plaintext will be shorter than the ciphertext.
     ///
     /// # Errors
-    /// Returns an error on an internal failure. With `legacy-des` enabled, also
-    /// returned if `key` was constructed with `DES_FOR_LEGACY_USE_ONLY`,
-    /// `DES_EDE_FOR_LEGACY_USE_ONLY` or `DES_EDE3_FOR_LEGACY_USE_ONLY` and the
-    /// provided key material contains weak or semi-weak DES subkeys, or (for
-    /// Triple DES) a degenerate subkey configuration (e.g. `K1 == K2` for 2TDEA,
-    /// or any pairwise equality for 3TDEA).
+    /// Returns an error on an internal failure.
     pub fn cbc_pkcs7(
         key: UnboundCipherKey,
         context: DecryptionContext,
@@ -850,12 +846,7 @@ impl StreamingDecryptingKey {
     /// very likely not what you want to use.
     ///
     /// # Errors
-    /// Returns an error on an internal failure. With `legacy-des` enabled, also
-    /// returned if `key` was constructed with `DES_FOR_LEGACY_USE_ONLY`,
-    /// `DES_EDE_FOR_LEGACY_USE_ONLY` or `DES_EDE3_FOR_LEGACY_USE_ONLY` and the
-    /// provided key material contains weak or semi-weak DES subkeys, or (for
-    /// Triple DES) a degenerate subkey configuration (e.g. `K1 == K2` for 2TDEA,
-    /// or any pairwise equality for 3TDEA).
+    /// Returns an error on an internal failure.
     pub fn ecb_pkcs7(
         key: UnboundCipherKey,
         context: DecryptionContext,
@@ -879,10 +870,10 @@ mod tests {
     use crate::test::from_hex;
     use paste::*;
 
-    // Complementary fills so a stray write matching one canary is caught by
-    // the other. Refilled immediately before each update/finish so a prior
-    // call's (legal) write into a larger slice cannot be mistaken for an
-    // overrun of a later, shorter one.
+    // Complementary fills; every case runs with both so a stray write matching
+    // one canary is caught by the other. Refilled immediately before each
+    // update/finish so a prior call's (legal) write into a larger slice cannot
+    // be mistaken for an overrun of a later, shorter one.
     const OUTPUT_CANARIES: [u8; 2] = [0xAA, 0x55];
 
     fn assert_no_write_past(output: &[u8], slice_start: usize, slice_end: usize, canary: u8) {
@@ -1233,18 +1224,16 @@ mod tests {
                         let key = UnboundCipherKey::new(alg, &key).unwrap();
                         StreamingDecryptingKey::$constructor(key, decryption_ctx).unwrap()
                     };
-                    // Alternate complementary canaries across the (n, step)
-                    // grid so both fills are exercised without doubling the
-                    // already-expensive AES-128 x AES-256 matrix.
                     run_step_matrix(|n, step| {
-                        let canary = OUTPUT_CANARIES[(n + step) % OUTPUT_CANARIES.len()];
-                        $helper(
-                            encrypting_key_creator,
-                            decrypting_key_creator,
-                            n,
-                            step,
-                            canary,
-                        );
+                        for canary in OUTPUT_CANARIES {
+                            $helper(
+                                encrypting_key_creator,
+                                decrypting_key_creator,
+                                n,
+                                step,
+                                canary,
+                            );
+                        }
                     });
                 }
             }
@@ -1426,27 +1415,28 @@ mod tests {
                 let iv = from_hex($iv).unwrap();
 
                 for step in ($from_step..=$to_step) {
-                    let ec = EncryptionContext::Iv128(
-                        FixedLength::<IV_LEN_128_BIT>::try_from(iv.as_slice()).unwrap(),
-                    );
+                    for canary in OUTPUT_CANARIES {
+                        let ec = EncryptionContext::Iv128(
+                            FixedLength::<IV_LEN_128_BIT>::try_from(iv.as_slice()).unwrap(),
+                        );
 
-                    let unbound_key = UnboundCipherKey::new($alg, &key).unwrap();
+                        let unbound_key = UnboundCipherKey::new($alg, &key).unwrap();
 
-                    let encrypting_key =
-                        StreamingEncryptingKey::new(unbound_key, $mode, ec).unwrap();
+                        let encrypting_key =
+                            StreamingEncryptingKey::new(unbound_key, $mode, ec).unwrap();
 
-                    let (ciphertext, decrypt_ctx) =
-                        step_encrypt(encrypting_key, &input, step, OUTPUT_CANARIES[0]);
+                        let (ciphertext, decrypt_ctx) =
+                            step_encrypt(encrypting_key, &input, step, canary);
 
-                    assert_eq!(expected_ciphertext.as_slice(), ciphertext.as_ref());
+                        assert_eq!(expected_ciphertext.as_slice(), ciphertext.as_ref());
 
-                    let unbound_key2 = UnboundCipherKey::new($alg, &key).unwrap();
-                    let decrypting_key =
-                        StreamingDecryptingKey::new(unbound_key2, $mode, decrypt_ctx).unwrap();
+                        let unbound_key2 = UnboundCipherKey::new($alg, &key).unwrap();
+                        let decrypting_key =
+                            StreamingDecryptingKey::new(unbound_key2, $mode, decrypt_ctx).unwrap();
 
-                    let plaintext =
-                        step_decrypt(decrypting_key, &ciphertext, step, OUTPUT_CANARIES[1]);
-                    assert_eq!(input.as_slice(), plaintext.as_ref());
+                        let plaintext = step_decrypt(decrypting_key, &ciphertext, step, canary);
+                        assert_eq!(input.as_slice(), plaintext.as_ref());
+                    }
                 }
             }
         };
@@ -1458,24 +1448,28 @@ mod tests {
                 let expected_ciphertext = from_hex($ciphertext).unwrap();
 
                 for step in ($from_step..=$to_step) {
-                    let unbound_key = UnboundCipherKey::new($alg, &key).unwrap();
+                    for canary in OUTPUT_CANARIES {
+                        let unbound_key = UnboundCipherKey::new($alg, &key).unwrap();
 
-                    let encrypting_key =
-                        StreamingEncryptingKey::new(unbound_key, $mode, EncryptionContext::None)
-                            .unwrap();
+                        let encrypting_key = StreamingEncryptingKey::new(
+                            unbound_key,
+                            $mode,
+                            EncryptionContext::None,
+                        )
+                        .unwrap();
 
-                    let (ciphertext, decrypt_ctx) =
-                        step_encrypt(encrypting_key, &input, step, OUTPUT_CANARIES[0]);
+                        let (ciphertext, decrypt_ctx) =
+                            step_encrypt(encrypting_key, &input, step, canary);
 
-                    assert_eq!(expected_ciphertext.as_slice(), ciphertext.as_ref());
+                        assert_eq!(expected_ciphertext.as_slice(), ciphertext.as_ref());
 
-                    let unbound_key2 = UnboundCipherKey::new($alg, &key).unwrap();
-                    let decrypting_key =
-                        StreamingDecryptingKey::new(unbound_key2, $mode, decrypt_ctx).unwrap();
+                        let unbound_key2 = UnboundCipherKey::new($alg, &key).unwrap();
+                        let decrypting_key =
+                            StreamingDecryptingKey::new(unbound_key2, $mode, decrypt_ctx).unwrap();
 
-                    let plaintext =
-                        step_decrypt(decrypting_key, &ciphertext, step, OUTPUT_CANARIES[1]);
-                    assert_eq!(input.as_slice(), plaintext.as_ref());
+                        let plaintext = step_decrypt(decrypting_key, &ciphertext, step, canary);
+                        assert_eq!(input.as_slice(), plaintext.as_ref());
+                    }
                 }
             }
         };

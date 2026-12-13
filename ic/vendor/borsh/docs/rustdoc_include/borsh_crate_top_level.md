@@ -27,6 +27,11 @@
   Gates [BorshSchema] trait and its derive macro.
   Gates [schema] module.
   This feature requires **derive** to be enabled too.
+* **unstable__bounded** -
+  Gates `BorshDeserializeBounded` trait and the `from_slice_bounded`/`from_reader_bounded`
+  functions, which decode untrusted input with a memory limit.
+  Its derive macro requires **derive** to be enabled too.
+  Without it, the derives reject the bounded `#[borsh(...)]` keys.
 * **rc** -
   Gates implementation of [BorshSerialize] and [BorshDeserialize]
   for [`Rc<T>`](std::rc::Rc)/[`Arc<T>`](std::sync::Arc) respectively.
@@ -38,7 +43,7 @@
   Pulls in [HashMap](std::collections::HashMap)/[HashSet](std::collections::HashSet) when no `std` is available.
   This feature is set to be mutually exclusive with **std** feature.
 * **bytes** -
-  Gates implementation of [BorshSerialize] and [BorshDeserialize]
+  Gates implementation of [BorshSerialize], [BorshDeserialize], [BorshSchema]
   for [Bytes](https://docs.rs/bytes/1.5.0/bytes/struct.Bytes.html) and [BytesMut](https://docs.rs/bytes/1.5.0/bytes/struct.BytesMut.html).
   In `no_std` builds this keeps `bytes` in `no_std` mode; when **std** is enabled,
   `bytes/std` is enabled as well.
@@ -67,6 +72,14 @@
   Gates implementation of [BorshSerialize], [BorshDeserialize]
   and [BorshSchema]
   for [HashMap](std::collections::HashMap)/[HashSet](std::collections::HashSet).
+
+# Lossy encodings
+
+* [`SocketAddrV6`](core::net::SocketAddrV6) (and the `V6` variant of
+  [`SocketAddr`](core::net::SocketAddr)) is encoded as address octets and port only.
+  `flowinfo` and `scope_id` are dropped on serialization and decode as `0`, so a value such as
+  the link-local `[fe80::1%2]:8080` does not round-trip. Serialize those fields separately if
+  they matter to you.
 
 # Shortcuts
 

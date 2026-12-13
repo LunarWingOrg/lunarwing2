@@ -1999,9 +1999,10 @@ impl DateTime {
         other: A,
     ) -> Result<Span, Error> {
         let args: DateTimeDifference = other.into();
-        let span = args.until_with_largest_unit(self)?;
+        let largest = args.largest_unit();
+        let span = args.until_with_largest_unit(self, largest)?;
         if args.rounding_may_change_span() {
-            span.round(args.round.relative(self))
+            span.round(args.round.largest(largest).relative(self))
         } else {
             Ok(span)
         }
@@ -2036,11 +2037,20 @@ impl DateTime {
         other: A,
     ) -> Result<Span, Error> {
         let args: DateTimeDifference = other.into();
-        let span = -args.until_with_largest_unit(self)?;
+        let largest = args.largest_unit();
+        let span = args.until_with_largest_unit(self, largest)?;
         if args.rounding_may_change_span() {
-            span.round(args.round.relative(self))
+            // Keep calendar arithmetic in the direction from self to other.
+            // Negating before rounding measures a different calendar
+            // interval, since months and years vary in length.
+            let round = args
+                .round
+                .largest(largest)
+                .negate_rounding_mode()
+                .relative(self);
+            span.round(round).map(|span| -span)
         } else {
-            Ok(span)
+            Ok(-span)
         }
     }
 
@@ -2364,10 +2374,10 @@ impl DateTime {
         DateTimeSeries { start: self, period, step: 0 }
     }
 
-    /// Converts this datetime to a nanosecond timestamp assuming a Zulu time
-    /// zone offset and where all days are exactly 24 hours long.
+    /// Returns the duration from the civil Unix epoch, treating each day as
+    /// exactly 24 hours.
     #[inline]
-    fn to_duration(self) -> SignedDuration {
+    pub(crate) fn to_duration(self) -> SignedDuration {
         let mut dur = SignedDuration::from_civil_days32(
             self.date().to_unix_epoch_day().day(),
         );
@@ -3263,16 +3273,25 @@ impl DateTimeDifference {
         self.round.rounding_may_change_span()
     }
 
-    /// Returns the span of time from `dt1` to the datetime in this
-    /// configuration. The biggest units allowed are determined by the
-    /// `smallest` and `largest` settings, but defaults to `Unit::Day`.
+    /// Resolves the largest unit for both computing and rounding the
+    /// difference. If left unset, it defaults to days or the smallest unit,
+    /// whichever is larger.
     #[inline]
-    fn until_with_largest_unit(&self, dt1: DateTime) -> Result<Span, Error> {
-        let dt2 = self.datetime;
-        let largest = self
-            .round
+    fn largest_unit(&self) -> Unit {
+        self.round
             .get_largest()
-            .unwrap_or_else(|| self.round.get_smallest().max(Unit::Day));
+            .unwrap_or_else(|| self.round.get_smallest().max(Unit::Day))
+    }
+
+    /// Returns the span from `dt1` to the datetime in this configuration,
+    /// balanced up to the given largest unit.
+    #[inline]
+    fn until_with_largest_unit(
+        &self,
+        dt1: DateTime,
+        largest: Unit,
+    ) -> Result<Span, Error> {
+        let dt2 = self.datetime;
         if largest <= Unit::Day {
             let diff = dt2.to_duration() - dt1.to_duration();
             // Note that this can fail! If largest unit is nanoseconds and the
@@ -4586,6 +4605,71 @@ mod tests {
         let later = date(2024, 5, 9).at(3, 0, 0, 0);
         let earlier = date(2024, 5, 10).at(2, 0, 0, 0);
         span_eq!(later.since(earlier).unwrap(), -23.hours());
+    }
+
+    // `since` must round the span from `self` to `other`, not its negation.
+    // The expected values match Temporal.
+    #[test]
+    fn since_rounds_in_direction_of_other() {
+        use crate::RoundMode;
+
+        // Going back 29 days from 2024-03-02 is exactly one month, so
+        // rounding the negated span gives `-1mo`.
+        let x = date(2024, 3, 2).at(0, 0, 0, 0);
+        let y = date(2024, 3, 31).at(0, 0, 0, 0);
+        span_eq!(x.since((Unit::Month, y)).unwrap(), -29.days());
+        let options = DateTimeDifference::new(y)
+            .largest(Unit::Month)
+            .smallest(Unit::Second);
+        span_eq!(x.since(options).unwrap(), -29.days());
+
+        // Rounding the negated span would overflow the maximum datetime.
+        let options = DateTimeDifference::new(date(9999, 3, 4).at(0, 0, 0, 0))
+            .largest(Unit::Month)
+            .smallest(Unit::Month);
+        span_eq!(
+            date(9999, 8, 31).at(0, 0, 0, 0).since(options).unwrap(),
+            5.months(),
+        );
+
+        // `Ceil` and `Floor` also check that the rounding mode is negated.
+        let cases = [
+            (RoundMode::Ceil, 0, 1),
+            (RoundMode::Floor, -1, 0),
+            (RoundMode::Expand, -1, 1),
+            (RoundMode::Trunc, 0, 0),
+        ];
+        for (mode, x_since_y, y_since_x) in cases {
+            let since = |dt1: DateTime, dt2: DateTime| {
+                let options = DateTimeDifference::new(dt2)
+                    .largest(Unit::Month)
+                    .smallest(Unit::Month)
+                    .mode(mode);
+                dt1.since(options).unwrap()
+            };
+            span_eq!(since(x, y), x_since_y.months(), "{mode:?}");
+            span_eq!(since(y, x), y_since_x.months(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn difference_rounds_up_to_a_day_by_default() {
+        let start = date(2024, 1, 1).at(0, 0, 0, 0);
+        let end = date(2024, 1, 1).at(23, 59, 59, 999_999_999);
+        let options = |dt| {
+            DateTimeDifference::new(dt)
+                .increment(5)
+                .mode(crate::RoundMode::HalfEven)
+        };
+
+        span_eq!(start.until(options(end)).unwrap(), 1.day());
+        span_eq!(end.until(options(start)).unwrap(), -1.day());
+        span_eq!(end.since(options(start)).unwrap(), 1.day());
+        span_eq!(start.since(options(end)).unwrap(), -1.day());
+        span_eq!(
+            start.until(options(end).largest(Unit::Hour)).unwrap(),
+            24.hours(),
+        );
     }
 
     #[test]

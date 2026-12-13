@@ -73,6 +73,12 @@ mod generated {
 #[cfg(use_bindgen_pregenerated)]
 pub use generated::*;
 
+#[cfg(not(aws_lc_has_native_private_seed))]
+#[path = "../sys-common/src/private_seed.rs"]
+mod private_seed;
+#[cfg(not(aws_lc_has_native_private_seed))]
+pub use private_seed::EVP_PKEY_get_private_seed;
+
 #[allow(non_snake_case, clippy::cast_possible_wrap)]
 #[must_use]
 pub fn ERR_GET_LIB(packed_error: u32) -> i32 {
@@ -92,11 +98,24 @@ pub fn ERR_GET_FUNC(_packed_error: u32) -> i32 {
 }
 
 #[cfg(feature = "all-bindings")]
-use std::os::raw::{c_char, c_long, c_void};
+use core::ffi::{c_char, c_long, c_void};
 
+/// Returns a memory BIO's length and writes a pointer to its contents to `pp`.
+///
+/// # Safety
+///
+/// `b` must point to a valid memory BIO, and `pp` must be non-null, properly
+/// aligned, and valid for writing a `*mut c_char`. The data pointer written to
+/// `*pp` borrows the BIO's contents and must not be used after the BIO is modified
+/// or freed. `*pp` may be null (for example, when the BIO is empty), so check it
+/// before building a slice from it, even if the returned length is zero.
+///
+/// ```compile_fail,E0133
+/// aws_lc_sys::BIO_get_mem_data(core::ptr::null_mut(), core::ptr::null_mut());
+/// ```
 #[cfg(feature = "all-bindings")]
-#[allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
-pub fn BIO_get_mem_data(b: *mut BIO, pp: *mut *mut c_char) -> c_long {
+#[allow(non_snake_case)]
+pub unsafe fn BIO_get_mem_data(b: *mut BIO, pp: *mut *mut c_char) -> c_long {
     unsafe { BIO_ctrl(b, BIO_CTRL_INFO, 0, pp.cast::<c_void>()) }
 }
 

@@ -3,8 +3,6 @@
 // Modifications copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0 OR ISC
 
-// Needed until MSRV >= 1.70
-#![allow(clippy::unnecessary_map_or)]
 #![allow(clippy::ref_option)]
 // Clippy can only be run on nightly toolchain
 #![cfg_attr(clippy, feature(custom_inner_attributes))]
@@ -14,10 +12,11 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::{env, fmt};
 
-use binding_names::strip_binding_link_prefixes;
+use binding_names::{declares_private_seed, strip_binding_link_prefixes};
 use cc_builder::CcBuilder;
 use cmake_builder::CmakeBuilder;
 use system_library::SystemLib;
@@ -392,7 +391,6 @@ fn prefix_string() -> String {
     )
 }
 
-#[cfg(any(feature = "bindgen", feature = "fips"))]
 fn target_platform_prefix(name: &str) -> String {
     if is_all_bindings() {
         format!("{}_{}", effective_target().replace('-', "_"), name)
@@ -420,9 +418,60 @@ pub(crate) fn is_lto_flag(flag: &str) -> bool {
     flag.starts_with("-flto") || flag == "-ffat-lto-objects" || flag == "-fno-fat-lto-objects"
 }
 
+/// Returns `ld_library_path` without the entries that resolve inside `native_sysroot`,
+/// or `None` if no entry was removed.
+fn filter_ld_library_path(ld_library_path: &OsStr, native_sysroot: &Path) -> Option<OsString> {
+    let native_sysroot = native_sysroot.canonicalize().ok()?;
+    let mut removed = false;
+    let kept: Vec<PathBuf> = env::split_paths(ld_library_path)
+        .filter(|entry| {
+            if entry.as_os_str().is_empty() {
+                return true;
+            }
+            let inside = entry
+                .canonicalize()
+                .is_ok_and(|entry| entry.starts_with(&native_sysroot));
+            removed |= inside;
+            !inside
+        })
+        .collect();
+    if !removed {
+        return None;
+    }
+    env::join_paths(kept).ok()
+}
+
+/// The Yocto SDK's `cargo` is a wrapper script that exports `LD_LIBRARY_PATH` pointing at
+/// the SDK's own glibc. Host executables spawned during the build (e.g., `/bin/sh` run by
+/// the SDK's `make` under `CMake`) then load that glibc with the host's dynamic loader and
+/// fail with symbol lookup errors. SDK executables don't need these entries since their
+/// interpreter is relocated to the SDK's loader.
+/// See: <https://github.com/aws/aws-lc-rs/issues/673>
+fn yocto_sdk_ld_library_path() -> Option<&'static OsString> {
+    static FILTERED: OnceLock<Option<OsString>> = OnceLock::new();
+    FILTERED
+        .get_or_init(|| {
+            let native_sysroot = optional_env("OECORE_NATIVE_SYSROOT")?;
+            let ld_library_path = env::var_os("LD_LIBRARY_PATH")?;
+            let filtered = filter_ld_library_path(&ld_library_path, Path::new(&native_sysroot))?;
+            emit_warning(format!(
+                "Yocto SDK detected; removing OECORE_NATIVE_SYSROOT entries from LD_LIBRARY_PATH \
+                 for spawned build tools: '{}'",
+                filtered.to_string_lossy()
+            ));
+            Some(filtered)
+        })
+        .as_ref()
+}
+
 const MAX_CMD_OUTPUT_SIZE: usize = 1 << 15;
 fn execute_command(executable: &OsStr, args: &[&OsStr]) -> CommandResult {
-    match Command::new(executable).args(args).output() {
+    let mut command = Command::new(executable);
+    command.args(args);
+    if let Some(ld_library_path) = yocto_sdk_ld_library_path() {
+        command.env("LD_LIBRARY_PATH", ld_library_path);
+    }
+    match command.output() {
         Ok(mut result) => {
             let exit_code = result.status.code();
             result.stderr.truncate(MAX_CMD_OUTPUT_SIZE);
@@ -489,6 +538,50 @@ pub(crate) fn emit_rustc_cfg(cfg: &str) {
 
 fn emit_warning<T: AsRef<str>>(message: T) {
     println!("cargo:warning={}", message.as_ref());
+}
+
+/// Set once the crate is configured to compile `OUT_DIR/bindings.rs` instead of the bindings
+/// under `src/`.
+static USE_OUT_DIR_BINDINGS: AtomicBool = AtomicBool::new(false);
+
+/// Configures the crate to compile `OUT_DIR/bindings.rs`, which takes precedence over the
+/// bindings under `src/` (see `src/lib.rs`).
+pub(crate) fn use_out_dir_bindings() {
+    USE_OUT_DIR_BINDINGS.store(true, Ordering::Relaxed);
+    emit_rustc_cfg("use_bindgen_pregenerated");
+}
+
+const NATIVE_PRIVATE_SEED_CFG: &str = "aws_lc_has_native_private_seed";
+
+/// Exports the path of the bindings file the crate compiles as `bindings`, so that dependents'
+/// build scripts can check which AWS-LC functions it declares. This mirrors the `cfg` selection
+/// in `src/lib.rs`.
+///
+/// Also sets `cfg(aws_lc_has_native_private_seed)` if those bindings declare
+/// `EVP_PKEY_get_private_seed`.
+fn emit_bindings_metadata(manifest_dir: &Path) {
+    let bindings = if USE_OUT_DIR_BINDINGS.load(Ordering::Relaxed) {
+        out_dir().join("bindings.rs")
+    } else {
+        let bindings = manifest_dir
+            .join("src")
+            .join(format!("{}.rs", target_platform_prefix("crypto")));
+        // Watch binding inputs, not files written by this build script.
+        if !is_pregenerating_bindings() {
+            println!("cargo:rerun-if-changed={}", bindings.display());
+        }
+        bindings
+    };
+    println!("cargo:bindings={}", bindings.display());
+    let contents = std::fs::read_to_string(&bindings).unwrap_or_else(|err| {
+        panic!(
+            "Unable to read selected bindings {}: {err}",
+            bindings.display()
+        )
+    });
+    if declares_private_seed(&contents) {
+        emit_rustc_cfg(NATIVE_PRIVATE_SEED_CFG);
+    }
 }
 
 #[allow(dead_code)]
@@ -759,6 +852,16 @@ fn get_builder(prefix: &Option<String>, manifest_dir: &Path, out_dir: &Path) -> 
         );
     }
 
+    if is_no_asm() {
+        let opt_level = cargo_env("OPT_LEVEL");
+        assert!(
+            no_asm_allowed(&opt_level),
+            "{}=1 requires Cargo opt-level 0, s, or z (got {opt_level})",
+            crate_env_var_name("NO_ASM")
+        );
+        emit_warning("Disabling assembly code usage.");
+    }
+
     if is_fips_build() {
         return cmake_builder_builder();
     }
@@ -963,6 +1066,10 @@ fn is_no_asm() -> bool {
     unsafe { SYS_NO_ASM }
 }
 
+fn no_asm_allowed(opt_level: &str) -> bool {
+    matches!(opt_level, "0" | "s" | "z")
+}
+
 pub(crate) fn is_small() -> bool {
     // An explicit setting takes precedence over opt-level detection.
     if let Some(explicit) = unsafe { SYS_SMALL } {
@@ -1108,48 +1215,78 @@ fn probe_apple_core_services() -> bool {
     available
 }
 
-// Per the cc-rs convention, `TARGET_*` vars apply only when cross-compiling and
-// `HOST_*` vars only to native builds. This keeps cross-target flags out of the
-// host build when this crate is compiled for both in one cargo invocation
-// (e.g., as a transitive build-dependency).
-// See: https://github.com/aws/aws-lc-rs/issues/1169
-fn get_crate_cc() -> Option<String> {
-    let host_or_target = if is_cross_compiling() {
-        optional_env_optional_crate_target("TARGET_CC")
+fn build_kind() -> &'static str {
+    if is_cross_compiling() {
+        "TARGET"
     } else {
-        optional_env_optional_crate_target("HOST_CC")
-    };
-    host_or_target.or(optional_env_optional_crate_target("CC"))
-}
-
-fn get_crate_cxx() -> Option<String> {
-    let host_or_target = if is_cross_compiling() {
-        optional_env_optional_crate_target("TARGET_CXX")
-    } else {
-        optional_env_optional_crate_target("HOST_CXX")
-    };
-    host_or_target.or(optional_env_optional_crate_target("CXX"))
-}
-
-/// Exports the crate's compiler selection (e.g. `AWS_LC_SYS_CC`) as the
-/// target-specific `CC`/`CXX` that cc reads. Each `cc::Build` caches its env
-/// reads, so this must run before a builder's first compiler lookup.
-fn export_crate_compilers() {
-    if let Some(cc) = get_crate_cc() {
-        set_env_for_target("CC", &cc);
-    }
-    if let Some(cxx) = get_crate_cxx() {
-        set_env_for_target("CXX", &cxx);
+        "HOST"
     }
 }
 
-fn get_crate_cflags() -> Option<String> {
-    let host_or_target = if is_cross_compiling() {
-        optional_env_optional_crate_target("TARGET_CFLAGS")
-    } else {
-        optional_env_optional_crate_target("HOST_CFLAGS")
-    };
-    host_or_target.or(optional_env_optional_crate_target("CFLAGS"))
+/// The crate-prefixed (e.g. `AWS_LC_SYS_CC`) override of a standard variable.
+/// As in cc-rs, a target-specific variable beats a build-kind one, which beats
+/// the plain one.
+fn crate_tool_override(name: &str) -> Option<String> {
+    let kind_name = crate_env_var_name(&format!("{}_{name}", build_kind()));
+    let plain_name = crate_env_var_name(name);
+    [
+        env_name_for_target(&kind_name),
+        env_name_for_target(&plain_name),
+        kind_name,
+        plain_name,
+    ]
+    .into_iter()
+    .find_map(optional_env)
+}
+
+/// Names cc-rs checks for `name`, from most specific to least specific, with a
+/// `<kind>_<name>` form for each of `kinds`. Free of duplicates, so that each
+/// name can be guarded independently.
+fn cc_env_names_for_kinds(name: &str, kinds: &[&str]) -> Vec<String> {
+    let target = target();
+    let mut names = vec![format!("{name}_{target}")];
+    let normalized = format!("{name}_{}", target.replace(['-', '.'], "_"));
+    if !names.contains(&normalized) {
+        names.push(normalized);
+    }
+    names.extend(kinds.iter().map(|kind| format!("{kind}_{name}")));
+    names.push(name.to_owned());
+    names
+}
+
+/// Names cc-rs checks for `name` in this build, from most specific to least specific.
+fn cc_env_names(name: &str) -> Vec<String> {
+    cc_env_names_for_kinds(name, &[build_kind()])
+}
+
+/// Promotes explicit crate overrides (e.g. `AWS_LC_SYS_CC`) into the variables
+/// cc-rs reads; cc-rs's own variables are otherwise left to its precedence.
+/// An override goes in the most specific name, the literal triple, so that it
+/// wins even over a user-set one. Must run before the first compiler lookup.
+fn export_crate_overrides() {
+    // cmake-rs disables cc's Cargo metadata, so track cc's inputs here.
+    for name in ["CC", "CXX", "CFLAGS", "CPPFLAGS"] {
+        for key in cc_env_names(name) {
+            println!("cargo:rerun-if-env-changed={key}");
+        }
+    }
+    for name in ["CC", "CXX", "CFLAGS"] {
+        let Some(value) = crate_tool_override(name) else {
+            continue;
+        };
+        let names = cc_env_names(name);
+        if name == "CFLAGS" {
+            // cc accumulates the flags of every name, so an override replaces
+            // the CFLAGS family (not CPPFLAGS) only if the others are cleared.
+            for key in &names[1..] {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    env::remove_var(key);
+                }
+            }
+        }
+        set_env(&names[0], value);
+    }
 }
 
 fn use_prebuilt_nasm() -> bool {
@@ -1238,6 +1375,7 @@ fn test_clang_cl_command() -> bool {
 
 fn prepare_cargo_cfg() {
     if cfg!(clippy) {
+        println!("cargo:rustc-check-cfg=cfg({NATIVE_PRIVATE_SEED_CFG})");
         println!("cargo:rustc-check-cfg=cfg(use_bindgen_pregenerated)");
         println!("cargo:rustc-check-cfg=cfg(aarch64_linux_android)");
         println!("cargo:rustc-check-cfg=cfg(aarch64_apple_darwin)");
@@ -1271,7 +1409,7 @@ fn handle_bindgen(manifest_dir: &Path, prefix: &Option<String>) -> bool {
         ));
         let gen_bindings_path = out_dir().join("bindings.rs");
         generate_bindings(manifest_dir, prefix, &gen_bindings_path);
-        emit_rustc_cfg("use_bindgen_pregenerated");
+        use_out_dir_bindings();
         true
     } else {
         false
@@ -1409,7 +1547,7 @@ fn main() {
             let result = invoke_external_bindgen(&manifest_dir, &prefix, &gen_bindings_path);
             match result {
                 Ok(()) => {
-                    emit_rustc_cfg("use_bindgen_pregenerated");
+                    use_out_dir_bindings();
                     bindings_available = true;
                 }
                 Err(msg) => eprintln!("Failure invoking external bindgen! {msg}"),
@@ -1423,6 +1561,9 @@ fn main() {
         For more information, see the aws-lc-rs User Guide: https://aws.github.io/aws-lc-rs/index.html"
     );
     builder.build().unwrap();
+
+    // After `build()`: the system-library builder selects its bindings there.
+    emit_bindings_metadata(&manifest_dir);
 
     // Emitted unconditionally regardless of which builder ran: the OpenSSL
     // compatibility-conf macro list is a property of AWS-LC's API surface,
@@ -1533,6 +1674,23 @@ pub(crate) fn emit_source_library_metadata(
     }
 }
 
+/// Merge a nested include directory, keeping the header from the first include path.
+fn copy_include_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = target.join(entry.file_name());
+        // Installed include trees can contain symlinks to both headers and directories.
+        if std::fs::metadata(&source)?.is_dir() {
+            copy_include_dir(&source, &target)?;
+        } else if !target.try_exists()? {
+            std::fs::copy(source, target)?;
+        }
+    }
+    Ok(())
+}
+
 fn setup_include_paths(out_dir: &Path, manifest_dir: &Path) -> PathBuf {
     let mut include_paths = vec![
         get_rust_include_path(manifest_dir),
@@ -1559,11 +1717,7 @@ fn setup_include_paths(out_dir: &Path, manifest_dir: &Path) -> PathBuf {
                 continue;
             }
 
-            // prefer the earliest paths
-            let options = fs_extra::dir::CopyOptions::new()
-                .skip_exist(true)
-                .copy_inside(true);
-            fs_extra::dir::copy(child.path(), &include_dir, &options)
+            copy_include_dir(&child.path(), &include_dir.join(child.file_name()))
                 .expect("Failed to copy include directory during build setup");
         }
     }
@@ -1820,6 +1974,116 @@ const COPYRIGHT: &str = r"
 mod tests {
     use super::*;
 
+    #[test]
+    fn no_asm_is_allowed_only_for_unoptimized_or_size_optimized_builds() {
+        for opt_level in ["0", "s", "z"] {
+            assert!(no_asm_allowed(opt_level), "opt-level {opt_level}");
+        }
+        for opt_level in ["1", "2", "3"] {
+            assert!(!no_asm_allowed(opt_level), "opt-level {opt_level}");
+        }
+    }
+
+    #[test]
+    fn include_directory_merge_preserves_earlier_headers_and_empty_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let later = temp.path().join("later");
+        let output = temp.path().join("out");
+        std::fs::create_dir_all(first.join("nested/empty")).unwrap();
+        std::fs::create_dir_all(later.join("nested")).unwrap();
+        std::fs::write(first.join("nested/shared.h"), "first").unwrap();
+        std::fs::write(later.join("nested/shared.h"), "later").unwrap();
+        std::fs::write(later.join("new.h"), "new").unwrap();
+
+        super::copy_include_dir(&first, &output).unwrap();
+        super::copy_include_dir(&later, &output).unwrap();
+
+        assert_eq!(
+            std::fs::read(output.join("nested/shared.h")).unwrap(),
+            b"first"
+        );
+        assert_eq!(std::fs::read(output.join("new.h")).unwrap(), b"new");
+        assert!(output.join("nested/empty").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn include_directory_follows_links_to_headers_and_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let external = temp.path().join("external");
+        let output = temp.path().join("out");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join("header.h"), "header").unwrap();
+        std::os::unix::fs::symlink(&external, source.join("linked_dir")).unwrap();
+        std::os::unix::fs::symlink(external.join("header.h"), source.join("linked.h")).unwrap();
+
+        super::copy_include_dir(&source, &output).unwrap();
+        assert_eq!(
+            std::fs::read(output.join("linked_dir/header.h")).unwrap(),
+            b"header"
+        );
+        assert_eq!(std::fs::read(output.join("linked.h")).unwrap(), b"header");
+    }
+
+    #[test]
+    fn test_crate_tool_override_uses_only_active_build_kind() {
+        let _lock = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _target = EnvGuard::new("TARGET", "aarch64-unknown-linux-gnu");
+        let _pkg = EnvGuard::new("CARGO_PKG_NAME", "aws-lc-fips-sys");
+        let _base = EnvGuard::new("AWS_LC_FIPS_SYS_CXX", "base");
+        let _native = EnvGuard::new("AWS_LC_FIPS_SYS_HOST_CXX", "native");
+        let _cross = EnvGuard::new("AWS_LC_FIPS_SYS_TARGET_CXX", "cross");
+        let _specific = EnvGuard::new(
+            "AWS_LC_FIPS_SYS_TARGET_CXX_aarch64_unknown_linux_gnu",
+            "specific",
+        );
+        let _native_specific =
+            EnvGuard::remove("AWS_LC_FIPS_SYS_HOST_CXX_aarch64_unknown_linux_gnu");
+        let _plain_specific = EnvGuard::remove("AWS_LC_FIPS_SYS_CXX_aarch64_unknown_linux_gnu");
+        for (host, expected) in [
+            ("aarch64-unknown-linux-gnu", "native"),
+            ("x86_64-unknown-linux-gnu", "specific"),
+        ] {
+            let _host = EnvGuard::new("HOST", host);
+            assert_eq!(crate_tool_override("CXX").as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_crate_tool_override_prefers_target_specific() {
+        let _lock = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _target = EnvGuard::new("TARGET", "aarch64-unknown-linux-gnu");
+        let _host = EnvGuard::new("HOST", "aarch64-unknown-linux-gnu");
+        let _pkg = EnvGuard::new("CARGO_PKG_NAME", "aws-lc-sys");
+        let _plain = EnvGuard::new("AWS_LC_SYS_CC", "plain");
+        let _kind = EnvGuard::new("AWS_LC_SYS_HOST_CC", "kind");
+        let _target_specific =
+            EnvGuard::new("AWS_LC_SYS_CC_aarch64_unknown_linux_gnu", "target-specific");
+        let _kind_target_specific =
+            EnvGuard::remove("AWS_LC_SYS_HOST_CC_aarch64_unknown_linux_gnu");
+        assert_eq!(
+            crate_tool_override("CC").as_deref(),
+            Some("target-specific"),
+            "a target-specific override must beat the build-kind one"
+        );
+
+        let _kind_target_specific = EnvGuard::new(
+            "AWS_LC_SYS_HOST_CC_aarch64_unknown_linux_gnu",
+            "kind-target-specific",
+        );
+        assert_eq!(
+            crate_tool_override("CC").as_deref(),
+            Some("kind-target-specific")
+        );
+    }
+
     // -------------------------------------------------------------------------
     // parse_to_bool tests
     // -------------------------------------------------------------------------
@@ -1973,5 +2237,71 @@ mod tests {
         assert!(!is_lto_flag("-ffunction-sections"));
         assert!(!is_lto_flag("-fdata-sections"));
         assert!(!is_lto_flag("-fuse-ld=lld"));
+    }
+
+    // -------------------------------------------------------------------------
+    // filter_ld_library_path tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_filter_ld_library_path_removes_sysroot_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let sysroot = temp.path().join("sysroots").join("x86_64-pokysdk-linux");
+        let sdk_bin = sysroot.join("usr").join("bin");
+        let sdk_lib = sysroot.join("lib");
+        let sdk_usr_lib = sysroot.join("usr").join("lib");
+        let outside = temp.path().join("target").join("debug").join("deps");
+        for dir in [&sdk_bin, &sdk_lib, &sdk_usr_lib, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        // The Yocto cargo wrapper writes `$bindir/../../lib`-style entries.
+        let ld_library_path = env::join_paths([
+            outside.clone(),
+            sdk_usr_lib,
+            sdk_bin.join("..").join("..").join("lib"),
+            PathBuf::from("/nonexistent/lib"),
+        ])
+        .unwrap();
+
+        let filtered = filter_ld_library_path(&ld_library_path, &sysroot).unwrap();
+        assert_eq!(
+            env::split_paths(&filtered).collect::<Vec<_>>(),
+            vec![outside, PathBuf::from("/nonexistent/lib")]
+        );
+    }
+
+    #[test]
+    fn test_filter_ld_library_path_all_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdk_lib = temp.path().join("lib");
+        std::fs::create_dir_all(&sdk_lib).unwrap();
+
+        let filtered = filter_ld_library_path(sdk_lib.as_os_str(), temp.path()).unwrap();
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_filter_ld_library_path_unchanged() {
+        let sysroot = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            filter_ld_library_path(other.path().as_os_str(), sysroot.path()),
+            None
+        );
+        // A sysroot sharing a string prefix is not a parent directory.
+        let sibling = PathBuf::from(format!("{}-other", sysroot.path().display()));
+        std::fs::create_dir_all(&sibling).unwrap();
+        let result = filter_ld_library_path(sibling.as_os_str(), sysroot.path());
+        std::fs::remove_dir_all(&sibling).unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_filter_ld_library_path_missing_sysroot() {
+        assert_eq!(
+            filter_ld_library_path(OsStr::new("/usr/lib"), Path::new("/nonexistent/sysroot")),
+            None
+        );
     }
 }

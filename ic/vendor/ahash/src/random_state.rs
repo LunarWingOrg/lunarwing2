@@ -25,7 +25,7 @@ use portable_atomic as atomic;
 
 use alloc::boxed::Box;
 use atomic::{AtomicUsize, Ordering};
-use core::any::{Any, TypeId};
+use core::any::TypeId;
 use core::fmt;
 use core::hash::BuildHasher;
 use core::hash::Hasher;
@@ -115,7 +115,12 @@ cfg_if::cfg_if! {
     if #[cfg(not(all(target_arch = "arm", target_os = "none")))] {
         use once_cell::race::OnceBox;
 
-        static RAND_SOURCE: OnceBox<Box<dyn RandomSource + Send + Sync>> = OnceBox::new();
+        struct RandomSourceEntry {
+            source: Box<dyn RandomSource + Send + Sync>,
+            type_id: TypeId,
+        }
+
+        static RAND_SOURCE: OnceBox<RandomSourceEntry> = OnceBox::new();
     }
 }
 /// A supplier of Randomness used for different hashers.
@@ -156,9 +161,13 @@ impl RandomSource for DefaultRandomSource {
     cfg_if::cfg_if! {
         if #[cfg(all(target_arch = "arm", target_os = "none"))] {
             fn gen_hasher_seed(&self) -> usize {
-                let stack = self as *const _ as usize;
+                // The load and store are not one operation, so a caller which preempts another can read the same
+                // count. They run at different stack addresses, which mostly keeps their seeds apart.
+                // (Not `black_box`, which needs a newer compiler than the minimum supported one.)
+                let local = 0_u8;
+                let stack = &local as *const u8 as usize;
                 let previous = self.counter.load(Ordering::Relaxed);
-                let new = previous.wrapping_add(stack);
+                let new = previous.wrapping_add(stack | 1);
                 self.counter.store(new, Ordering::Relaxed);
                 new
             }
@@ -188,13 +197,25 @@ cfg_if::cfg_if! {
             /// If the source has already been specified `Err` is returned with a `bool` indicating if the set failed because
             /// method was previously invoked (true) or if the default source is already being used (false).
             #[cfg(not(all(target_arch = "arm", target_os = "none")))]
-            pub fn set_random_source(source: impl RandomSource + Send + Sync + 'static) -> Result<(), bool> {
-                RAND_SOURCE.set(Box::new(Box::new(source))).map_err(|s| s.as_ref().type_id() != TypeId::of::<&DefaultRandomSource>())
+            pub fn set_random_source<T: RandomSource + Send + Sync + 'static>(source: T) -> Result<(), bool> {
+                let entry = RandomSourceEntry {
+                    source: Box::new(source),
+                    type_id: TypeId::of::<T>(),
+                };
+                RAND_SOURCE.set(Box::new(entry)).map_err(|_| {
+                    RAND_SOURCE.get().unwrap().type_id != TypeId::of::<DefaultRandomSource>()
+                })
             }
 
             #[inline]
             fn get_src() -> &'static dyn RandomSource {
-                RAND_SOURCE.get_or_init(|| Box::new(Box::new(DefaultRandomSource::new()))).as_ref()
+                let entry = RAND_SOURCE.get_or_init(|| {
+                    Box::new(RandomSourceEntry {
+                        source: Box::new(DefaultRandomSource::new()),
+                        type_id: TypeId::of::<DefaultRandomSource>(),
+                    })
+                });
+                entry.source.as_ref()
             }
         }
 }
@@ -354,7 +375,9 @@ impl RandomState {
     /// implementation of [`Hash`].  The way to create a combined hash of
     /// multiple values is to call [`Hash::hash`] multiple times using the same
     /// [`Hasher`], not to call this method repeatedly and combine the results.
-    #[inline]
+    // Always inlined: LLVM's cost limit would otherwise decide, at each map lookup, whether the hash is a call.
+    // `inline_check/check.py` tests this.
+    #[inline(always)]
     pub fn hash_one<T: Hash>(&self, x: T) -> u64
     where
         Self: Sized,
@@ -415,7 +438,7 @@ impl BuildHasher for RandomState {
     /// [Hasher]: std::hash::Hasher
     /// [BuildHasher]: std::hash::BuildHasher
     /// [HashMap]: std::collections::HashMap
-    #[inline]
+    #[inline(always)]
     fn build_hasher(&self) -> AHasher {
         AHasher::from_random_state(self)
     }
@@ -462,7 +485,8 @@ impl BuildHasher for RandomState {
     // This is overridden wherever the compiler has the method (it was added in Rust 1.71), not only with
     // specialization. Generic code, such as a `HashMap`, calls this one and not `RandomState::hash_one`.
     #[cfg(build_hasher_hash_one)]
-    #[inline]
+    // Always inlined, like the inherent method it forwards to.
+    #[inline(always)]
     fn hash_one<T: Hash>(&self, x: T) -> u64 {
         RandomState::hash_one(self, x)
     }
@@ -504,6 +528,23 @@ mod test {
         let a = RandomState::generate_with(1, 2, 3, 4);
         let b = RandomState::generate_with(1, 2, 3, 4);
         assert_ne!(a.build_hasher().finish(), b.build_hasher().finish());
+    }
+
+    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    #[test]
+    fn test_set_random_source_detects_default() {
+        struct TestSource;
+
+        impl RandomSource for TestSource {
+            fn gen_hasher_seed(&self) -> usize {
+                0
+            }
+        }
+
+        // Creating a RandomState initializes the default source. A later
+        // setter must report false, meaning the default is already in use.
+        RandomState::new();
+        assert_eq!(set_random_source(TestSource), Err(false));
     }
 
     #[cfg(all(feature = "runtime-rng", not(all(feature = "compile-time-rng", test))))]

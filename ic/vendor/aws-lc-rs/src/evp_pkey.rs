@@ -4,7 +4,7 @@
 use crate::aws_lc::{
     EVP_DigestSign, EVP_DigestSignInit, EVP_DigestVerify, EVP_DigestVerifyInit, EVP_PKEY_CTX_new,
     EVP_PKEY_CTX_new_id, EVP_PKEY_bits, EVP_PKEY_cmp, EVP_PKEY_derive, EVP_PKEY_derive_init,
-    EVP_PKEY_derive_set_peer, EVP_PKEY_get0_EC_KEY, EVP_PKEY_get0_RSA,
+    EVP_PKEY_derive_set_peer, EVP_PKEY_get0_EC_KEY, EVP_PKEY_get0_RSA, EVP_PKEY_get_private_seed,
     EVP_PKEY_get_raw_private_key, EVP_PKEY_get_raw_public_key, EVP_PKEY_id, EVP_PKEY_keygen,
     EVP_PKEY_keygen_init, EVP_PKEY_new_raw_private_key, EVP_PKEY_new_raw_public_key,
     EVP_PKEY_pqdsa_new_raw_private_key, EVP_PKEY_pqdsa_new_raw_public_key, EVP_PKEY_sign,
@@ -22,7 +22,7 @@ use crate::pkcs8::Version;
 use crate::ptr::{ConstPointer, LcPtr};
 use crate::{cbs, digest};
 use core::ffi::c_int;
-use std::ptr::{null, null_mut};
+use core::ptr::{null, null_mut};
 use zeroize::Zeroizing;
 
 impl PartialEq<Self> for LcPtr<EVP_PKEY> {
@@ -168,6 +168,20 @@ impl ConstPointer<'_, EVP_PKEY> {
             EVP_PKEY_get_raw_private_key(self.as_const_ptr(), buffer.as_mut_ptr(), &mut key_len)
         } {
             Ok(key_len)
+        } else {
+            Err(Unspecified)
+        }
+    }
+
+    pub(crate) fn marshal_private_seed_to_buffer(
+        &self,
+        buffer: &mut [u8],
+    ) -> Result<usize, Unspecified> {
+        let mut seed_len = buffer.len();
+        if 1 == unsafe {
+            EVP_PKEY_get_private_seed(self.as_const_ptr(), buffer.as_mut_ptr(), &mut seed_len)
+        } {
+            Ok(seed_len)
         } else {
             Err(Unspecified)
         }

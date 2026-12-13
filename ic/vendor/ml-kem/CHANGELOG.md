@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.8 (2026-12-12)
+### Changed
+- Use AVX2 for forward and inverse NTTs and NTT-domain products when detected at
+  runtime on x86 and x86-64 targets with SSE2 ([#450], [#459], [#466]).
+- Use NEON for forward and inverse NTTs on little-endian AArch64 ([#465]).
+- Reduce branching during public matrix sampling and use parallel Keccak states
+  to sample the matrix and noise vectors ([#452], [#464]).
+- Speed up key import by decoding 12-bit coefficients directly. CI checks a 16 KiB
+  stack budget for ML-KEM-1024 key import without `alloc` on Cortex-M0 and RV32I
+  ([#461], [#462]).
+- Raise the MSRV to Rust 1.89 for `keccak` v0.2.3 ([#464]).
+
+### Fixed
+- Preserve all 12 bits of compressed ciphertext coefficients in custom parameter
+  sets by using the fixed-width encodings in `module-lattice` v0.2.7. Key decoding
+  still reduces coefficients modulo 3329 ([#458]).
+
+[#450]: https://github.com/RustCrypto/KEMs/pull/450
+[#452]: https://github.com/RustCrypto/KEMs/pull/452
+[#458]: https://github.com/RustCrypto/KEMs/pull/458
+[#459]: https://github.com/RustCrypto/KEMs/pull/459
+[#461]: https://github.com/RustCrypto/KEMs/pull/461
+[#462]: https://github.com/RustCrypto/KEMs/pull/462
+[#464]: https://github.com/RustCrypto/KEMs/pull/464
+[#465]: https://github.com/RustCrypto/KEMs/pull/465
+[#466]: https://github.com/RustCrypto/KEMs/pull/466
+
+## 0.3.7 (2026-12-08)
+### Security
+- Use fixed-iteration multiplication for secret coefficients on plain RV32I. The
+  compiler's software multiply can otherwise expose secret-dependent timing
+  during encapsulation and decapsulation.
+
+## 0.3.6 (2026-12-08)
+### Fixed
+- Restore the pre-0.3.5 ciphertext encoding for custom parameter sets with 15-bit
+  `Du` or `Dv`, while retaining the Cortex-M3 compression hardening ([#442]).
+
+### Changed
+- Use the shared 16-bit Montgomery NTT kernels from `module-lattice` v0.2.5 ([#427]).
+
+[#427]: https://github.com/RustCrypto/KEMs/pull/427
+[#442]: https://github.com/RustCrypto/KEMs/pull/442
+
+## 0.3.5 (2026-12-08)
+### Security
+- Avoid operand-dependent timing in `Compress_d` on Arm Cortex-M3 by replacing the
+  long multiplication on a secret-derived coefficient with 32-bit multiplies ([47ea724]).
+
+### Changed
+- Speed up key generation, encapsulation, and decapsulation with 16-bit NTT arithmetic.
+  The default `alloc` feature also caches the expanded public matrix, using 2 KiB per key
+  for ML-KEM-512, 4.5 KiB for ML-KEM-768, and 8 KiB for ML-KEM-1024 ([#421]).
+- Check the derived encapsulation key and shared secret in the Wycheproof semi-expanded
+  decapsulation tests ([#430]).
+
+[#421]: https://github.com/RustCrypto/KEMs/pull/421
+[#430]: https://github.com/RustCrypto/KEMs/pull/430
+[47ea724]: https://github.com/RustCrypto/KEMs/commit/47ea7244fe5bb935ae580d7959a021197fa19a8e
+
 ## 0.3.4 (2026-10-31)
 ### Changed
 - Improve performance by sampling NTT coefficients block-wise from the XOF ([#387])

@@ -13,7 +13,7 @@
 edition = "2018"
 rust-version = "1.77.0"
 name = "borsh-derive"
-version = "1.8.1"
+version = "1.9.0"
 authors = ["Near Inc <hello@nearprotocol.com>"]
 build = false
 exclude = ["*.snap"]
@@ -35,10 +35,14 @@ license = "Apache-2.0"
 repository = "https://github.com/near/borsh-rs"
 
 [package.metadata.docs.rs]
-features = ["schema"]
+features = [
+    "schema",
+    "bounded",
+]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
+bounded = []
 default = []
 force_exhaustive_checks = []
 schema = []

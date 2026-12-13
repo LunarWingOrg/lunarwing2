@@ -1,12 +1,6 @@
 #![doc = include_str!("../readme.md")]
 #![cfg(windows)]
 #![no_std]
-#![expect(
-    dead_code,
-    non_snake_case,
-    non_camel_case_types,
-    clippy::upper_case_acronyms
-)]
 
 #[macro_use]
 extern crate alloc;
@@ -15,6 +9,7 @@ use alloc::{string::String, vec::Vec};
 use core::ops::Deref;
 use core::ptr::{null, null_mut};
 
+#[expect(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 mod bindings;
 use bindings::*;
 
@@ -66,16 +61,16 @@ pub const LOCAL_MACHINE: &Key = &Key(HKEY_LOCAL_MACHINE);
 /// The predefined `HKEY_USERS` registry key.
 pub const USERS: &Key = &Key(HKEY_USERS);
 
-fn win32_error(result: u32) -> Result<()> {
+fn win32_error(result: i32) -> Result<()> {
     if result == 0 {
         Ok(())
     } else {
-        Err(Error::from_hresult(HRESULT::from_win32(result)))
+        Err(Error::from_hresult(WIN32_ERROR(result as u32).to_hresult()))
     }
 }
 
 fn invalid_data() -> Error {
-    Error::from_hresult(HRESULT::from_win32(ERROR_INVALID_DATA))
+    Error::from_hresult(WIN32_ERROR(ERROR_INVALID_DATA as u32).to_hresult())
 }
 
 fn from_le_bytes(ty: Type, from: &[u8]) -> Result<u64> {

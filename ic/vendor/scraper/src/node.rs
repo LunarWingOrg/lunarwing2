@@ -218,6 +218,12 @@ pub type Attributes = indexmap::IndexMap<QualName, StrTendril>;
 pub type Attributes = Vec<(QualName, StrTendril)>;
 
 /// An HTML element.
+///
+/// This is the data stored in a [`Node::Element`] node. It is distinct from the
+/// [`Element`](selectors::Element) trait re-exported at the crate root, which is
+/// implemented by [`ElementRef`](crate::ElementRef) for CSS selector matching.
+/// To access the underlying element of a selected element, call
+/// [`ElementRef::value`](crate::ElementRef::value).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Element {
     /// The element name.
@@ -262,7 +268,7 @@ impl Element {
             .get_or_init(|| {
                 self.attrs
                     .iter()
-                    .find(|(name, _)| name.local.as_ref() == "id")
+                    .find(|(name, _)| name.local.as_str() == "id")
                     .map(|(_, value)| value.clone())
             })
             .as_deref()
@@ -280,7 +286,7 @@ impl Element {
             let mut classes = self
                 .attrs
                 .iter()
-                .filter(|(name, _)| name.local.as_ref() == "class")
+                .filter(|(name, _)| name.local.as_str() == "class")
                 .flat_map(|(_, value)| value.split_ascii_whitespace().map(LocalName::from))
                 .collect::<Vec<_>>();
 
