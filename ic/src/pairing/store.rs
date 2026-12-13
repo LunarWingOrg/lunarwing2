@@ -188,32 +188,50 @@ impl PairingStore {
     }
 
     /// List pending pairing requests for a channel.
+    ///
+    /// The read, the expiry prune and the rewrite are one critical section
+    /// under the same exclusive flock `upsert_request` and `approve` take.
+    /// Reading without the lock and writing the pruned snapshot back both lost
+    /// requests another writer had committed and resurrected rows a concurrent
+    /// approve had removed.
     pub fn list_pending(&self, channel: &str) -> Result<Vec<PairingRequest>, PairingStoreError> {
         let path = pairing_path(&self.base_dir, channel)?;
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Vec::new());
-            }
+
+        // Opened without `create` so polling the list never materializes an
+        // empty pairing file; the handle stays read-write because the prune
+        // rewrites through it.
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(false)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
 
-        let file: PairingStoreFile = serde_json::from_str(&content).unwrap_or(PairingStoreFile {
+        file.lock()?;
+
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        let store: PairingStoreFile = serde_json::from_str(&content).unwrap_or(PairingStoreFile {
             version: 1,
             requests: Vec::new(),
         });
 
         let now = now_secs();
-        let original_len = file.requests.len();
-        let mut requests: Vec<_> = file
+        let original_len = store.requests.len();
+        let mut requests: Vec<_> = store
             .requests
             .into_iter()
             .filter(|r| !is_expired(r, now))
             .collect();
 
         if requests.len() != original_len {
-            self.write_pairing_file(channel, &requests)?;
+            self.write_pairing_file_locked(&mut file, channel, &requests)?;
         }
+        file.unlock()?;
 
         requests.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         Ok(requests)
@@ -520,23 +538,12 @@ impl PairingStore {
         Ok(())
     }
 
-    fn write_pairing_file(
-        &self,
-        channel: &str,
-        requests: &[PairingRequest],
-    ) -> Result<(), PairingStoreError> {
-        let path = pairing_path(&self.base_dir, channel)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        file.lock()?;
-        self.write_pairing_file_locked(&mut file, channel, requests)?;
-        file.unlock()?;
-        Ok(())
-    }
-
+    /// Rewrite the pairing file through an already exclusively locked handle.
+    ///
+    /// The caller must hold the flock on `file` for the whole read-modify-write
+    /// it belongs to: rewriting in place through a second, truncate-on-open
+    /// handle emptied the file before the lock was taken and dropped whatever a
+    /// concurrent writer had committed.
     fn write_pairing_file_locked(
         &self,
         file: &mut fs::File,
@@ -776,6 +783,137 @@ mod tests {
         let mut expected = senders;
         expected.sort();
         assert_eq!(allow, expected, "every concurrent grant must survive");
+    }
+
+    /// Write a pairing file directly: one already-expired row and one live row,
+    /// so `list_pending` always takes its prune-and-rewrite branch.
+    fn seed_expired_and_live(store: &PairingStore, dir: &TempDir, channel: &str, live_id: &str) {
+        let path = pairing_path(dir.path(), channel).unwrap();
+        let expired_at = chrono::DateTime::from_timestamp(
+            now_secs().saturating_sub(PAIRING_PENDING_TTL_SECS + 60) as i64,
+            0,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let live_at = chrono::DateTime::from_timestamp(now_secs() as i64, 0)
+            .unwrap()
+            .to_rfc3339();
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&PairingStoreFile {
+                version: 1,
+                requests: vec![
+                    PairingRequest {
+                        id: "expired-sender".to_string(),
+                        code: "EXPIRED1".to_string(),
+                        created_at: expired_at,
+                        last_seen_at: live_at.clone(),
+                        meta: None,
+                    },
+                    PairingRequest {
+                        id: live_id.to_string(),
+                        code: "LIVE0001".to_string(),
+                        created_at: live_at.clone(),
+                        last_seen_at: live_at,
+                        meta: None,
+                    },
+                ],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(store.list_pending(channel).unwrap().len() <= 1);
+    }
+
+    #[test]
+    fn test_concurrent_list_pending_and_upsert_preserves_new_request() {
+        // A DM arriving while the settings page polls the list must never be
+        // dropped by the prune-and-rewrite: the whole read/prune/write is one
+        // critical section under the same flock the writers take.
+        for round in 0..25 {
+            let (store, dir) = test_store();
+            seed_expired_and_live(&store, &dir, "xmpp", "live-sender");
+
+            let store_a = store.clone();
+            let store_b = store.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || store_a.upsert_request("xmpp", "new-sender", None).unwrap());
+                s.spawn(move || {
+                    store_b.list_pending("xmpp").unwrap();
+                });
+            });
+
+            let ids: Vec<String> = store
+                .list_pending("xmpp")
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            assert!(
+                ids.contains(&"new-sender".to_string()),
+                "round {round}: concurrent upsert lost, pending = {ids:?}"
+            );
+            assert!(
+                ids.contains(&"live-sender".to_string()),
+                "round {round}: live request lost, pending = {ids:?}"
+            );
+            assert!(
+                !ids.contains(&"expired-sender".to_string()),
+                "round {round}: expired request survived, pending = {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_concurrent_list_pending_and_approve_keeps_removal() {
+        // Listing must not resurrect a row a concurrent approve removed, and
+        // the approved sender must never reappear in the pending list.
+        for round in 0..25 {
+            let (store, dir) = test_store();
+            seed_expired_and_live(&store, &dir, "xmpp", "live-sender");
+
+            let store_a = store.clone();
+            let store_b = store.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    store_a.approve("xmpp", "LIVE0001").unwrap().unwrap();
+                });
+                s.spawn(move || {
+                    store_b.list_pending("xmpp").unwrap();
+                });
+            });
+
+            let ids: Vec<String> = store
+                .list_pending("xmpp")
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            assert!(
+                ids.is_empty(),
+                "round {round}: approved request resurrected, pending = {ids:?}"
+            );
+            assert_eq!(store.read_allow_from("xmpp").unwrap(), vec!["live-sender"]);
+        }
+    }
+
+    #[test]
+    fn test_list_pending_never_creates_pairing_file() {
+        // Polling an empty channel must stay read-only on disk.
+        let (store, dir) = test_store();
+        assert!(store.list_pending("xmpp").unwrap().is_empty());
+        assert!(!pairing_path(dir.path(), "xmpp").unwrap().exists());
+    }
+
+    #[test]
+    fn test_list_pending_does_not_rewrite_without_expired_rows() {
+        let (store, dir) = test_store();
+        store.upsert_request("xmpp", "user123", None).unwrap();
+        let path = pairing_path(dir.path(), "xmpp").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert_eq!(store.list_pending("xmpp").unwrap().len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]
