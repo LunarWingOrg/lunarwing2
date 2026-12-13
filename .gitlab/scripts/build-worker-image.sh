@@ -62,12 +62,48 @@ SOURCE_REVISION=$CI_COMMIT_SHA"
         # WI#529: the mode-normalization RUN now executes the real
         # entrypoint-task-setup.sh as the task uid against the baked config,
         # so both are build-read inputs.
+        # WI#1167: this list is the complete set of local files the Dockerfile
+        # copies from its own build context (opencode4lunarwing/), in any
+        # stage — the runtime launchers, every file beneath the copied
+        # scripts/ and config/ trees, and the nine suites the build executes.
+        # validate_config.py (OPENCODE_CONTEXT_COPY_LANES) recomputes that set
+        # from the Dockerfile and fails ci-config on any omission, so a new
+        # copied file must join this list in the same commit.
         input_files='opencode4lunarwing/Dockerfile
-opencode4lunarwing/entrypoint-task-setup.sh
+opencode4lunarwing/agent_comm_protocol.json
 opencode4lunarwing/config/opencode.json
+opencode4lunarwing/entrypoint-split.sh
+opencode4lunarwing/entrypoint-task-setup.sh
+opencode4lunarwing/entrypoint.sh
+opencode4lunarwing/health_server.py
 opencode4lunarwing/models-dev/api.json
+opencode4lunarwing/scripts/bridge_auth.ts
 opencode4lunarwing/scripts/check_models_dev_snapshot.py
-opencode4lunarwing/scripts/worker-download-retry.sh'
+opencode4lunarwing/scripts/lunarwing_bridge.ts
+opencode4lunarwing/scripts/lunarwing_bridge_test.ts
+opencode4lunarwing/scripts/lunarwing_runtime.ts
+opencode4lunarwing/scripts/lunarwing_tool_plugin.ts
+opencode4lunarwing/scripts/lunarwing_tool_plugin_test.ts
+opencode4lunarwing/scripts/lunarwing_tool_proxy.ts
+opencode4lunarwing/scripts/lunarwing_tool_proxy_test.ts
+opencode4lunarwing/scripts/opencode_result.ts
+opencode4lunarwing/scripts/opencode_result_test.ts
+opencode4lunarwing/scripts/opencode_task_executor.ts
+opencode4lunarwing/scripts/opencode_task_executor_test.ts
+opencode4lunarwing/scripts/path_expand_test.ts
+opencode4lunarwing/scripts/smoke_test.ts
+opencode4lunarwing/scripts/study_notes_config.py
+opencode4lunarwing/scripts/study_notes_config_test.py
+opencode4lunarwing/scripts/task_identity.ts
+opencode4lunarwing/scripts/task_identity_test.ts
+opencode4lunarwing/scripts/task_prompt_test.ts
+opencode4lunarwing/scripts/task_runner.ts
+opencode4lunarwing/scripts/task_runner_client.ts
+opencode4lunarwing/scripts/task_runner_runtime.ts
+opencode4lunarwing/scripts/task_runner_test.ts
+opencode4lunarwing/scripts/tsconfig.json
+opencode4lunarwing/scripts/worker-download-retry.sh
+opencode4lunarwing/scripts/workspace_path.ts'
         source_ref=f4e363c8295fa90a03dddc451882fffe8fbce357
         build_args="OPENCODE_VERSION=v1.19.6
 OPENCODE_REF=f4e363c8295fa90a03dddc451882fffe8fbce357
