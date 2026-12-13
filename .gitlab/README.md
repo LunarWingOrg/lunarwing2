@@ -1336,6 +1336,24 @@ the BuildKit-parser Dockerfile policy gate; cross-stage copies are not local
 checkout inputs. See `docs/ops/WORKER-CONTAINERS.md` checklist item 7 when retiring the
 photon fixer after an upstream bump.
 
+That builder-stage check could not see the rest of either lane, and both had
+drifted the same way pebble did (WI#1167): v1 recorded 6 paths while its
+Dockerfile copies 34 distinct local files, v2 recorded 38 while copying 53 —
+29 and 16 unhashed files, including 12 build-executed suites (9 of 9 for v1,
+3 of 18 for v2). `OPENCODE_CONTEXT_COPY_LANES` now binds each lane to its
+own build context, which is the lane directory itself (`--local
+context=$CI_PROJECT_DIR/opencode4lunarwing`), and `ci-config` requires every
+local COPY source in **any** stage to appear in that lane's manifest —
+runtime launchers, every file beneath a copied directory such as
+`COPY scripts/ ./scripts/` and `COPY config/ ./config/` (nested files
+included), and anything a build step executes from the copied tree. Sources
+resolve against the build context, so a new copied file or a new suite under a
+copied directory must join `input_files` in `build-worker-image.sh` in the
+same commit or `ci-config` fails before any protected build. Cross-stage
+`--from=` sources, globs, `target`/`node_modules` build output, bytecode
+caches and git-ignored paths are not checkout inputs, and a malformed COPY
+fails closed.
+
 The pebble lane (WI#806) is checked against its whole Dockerfile instead,
 because its manifest is a hand-maintained per-file list that had already
 drifted from the image: `entrypoint-split.sh` and `src/task_runner.rs` were
