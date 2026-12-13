@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use lunarwing::channels::IncomingMessage;
+use lunarwing::channels::{IncomingMessage, OutgoingResponse};
 use lunarwing::error::LlmError;
 use lunarwing::llm::{
     CompletionRequest, CompletionResponse, FinishReason, LlmProvider, ToolCompletionRequest,
@@ -164,6 +164,17 @@ fn gateway_message(thread_id: Uuid, content: &str) -> IncomingMessage {
 /// drain below (WI#1067), so the bound is a stall guard, not a throughput budget.
 const BARRIER_BOUND: Duration = Duration::from_secs(30);
 
+/// How long a barrier that must *not* fire is watched.
+///
+/// The only waits that keep a short bound are the two negative assertions:
+/// "no later provider call while a same-thread follow-up is queued" and "no
+/// leaked reply after the detached handler finishes". They cannot be made
+/// event-driven, because the thing being asserted is the absence of an event.
+/// A loaded runner makes the *negative* direction safe (a stall cannot fake an
+/// early start), so these are deliberately generous; what they cost is only the
+/// wall-clock time of the test, never a red pipeline.
+const QUIET_WINDOW: Duration = Duration::from_secs(5);
+
 /// Poll `check` until it holds, with `bound` serving as a stuck-system guard.
 ///
 /// Only barriers that expose no notification use this; interval polling adds no
@@ -181,6 +192,36 @@ where
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Await a `Notify` barrier that the system is expected to reach.
+///
+/// The wait is bounded only by [`BARRIER_BOUND`], so a slow runner extends the
+/// wait instead of failing the assertion the way a fixed per-step margin did
+/// (WI#1151). A timeout here means the system is genuinely stuck, not slow.
+async fn await_barrier(notify: &Notify, what: &str) {
+    tokio::time::timeout(BARRIER_BOUND, notify.notified())
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not start within {BARRIER_BOUND:?}"));
+}
+
+/// Wait for at least `n` responses, failing if they never arrive.
+///
+/// `TestRig::wait_for_responses` returns whatever has been captured when its
+/// bound elapses, so the caller cannot tell "arrived" from "gave up". Every
+/// assertion here indexes or counts that slice, so a short bound turns a slow
+/// runner into a misleading panic (or, worse, a silent pass). This asserts the
+/// barrier was actually reached.
+async fn await_responses(rig: &support::test_rig::TestRig, n: usize) -> Vec<OutgoingResponse> {
+    let delivered = rig
+        .wait_for_delivery(BARRIER_BOUND, |responses, _| responses.len() >= n)
+        .await;
+    assert!(
+        delivered,
+        "expected {n} response(s) within {BARRIER_BOUND:?}, captured {}",
+        rig.captured_responses().len()
+    );
+    rig.captured_responses()
 }
 
 #[tokio::test]
@@ -201,24 +242,21 @@ async fn gateway_interrupt_is_dispatched_while_llm_acquisition_is_pending() {
 
     rig.send_incoming(gateway_message(thread_id, "produce a long response"))
         .await;
-    tokio::time::timeout(Duration::from_secs(2), pending.started.notified())
-        .await
-        .expect("LLM acquisition should start");
+    await_barrier(&pending.started, "LLM acquisition").await;
 
     rig.send_incoming(gateway_message(thread_id, "/interrupt"))
         .await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 1).await;
 
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].content, "Interrupted.");
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while dropped.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
+    wait_until(BARRIER_BOUND, || async {
+        dropped.load(Ordering::SeqCst) != 0
     })
-    .await
-    .expect("interrupt should drop the pending LLM future");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    .await;
+    // The drop barrier above is the real synchronisation; this settle window
+    // only exists so a leaked second reply would be visible in the count below.
+    tokio::time::sleep(QUIET_WINDOW).await;
     assert_eq!(rig.captured_responses().len(), 1);
 
     rig.shutdown_and_wait().await;
@@ -242,18 +280,13 @@ async fn aborting_agent_task_cancels_the_active_handler() {
 
     rig.send_incoming(gateway_message(Uuid::new_v4(), "stay pending"))
         .await;
-    tokio::time::timeout(Duration::from_secs(2), pending.started.notified())
-        .await
-        .expect("LLM acquisition should start");
+    await_barrier(&pending.started, "LLM acquisition").await;
 
     rig.shutdown_and_wait().await;
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while dropped.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
+    wait_until(BARRIER_BOUND, || async {
+        dropped.load(Ordering::SeqCst) != 0
     })
-    .await
-    .expect("aborting the agent task should drop the active LLM future");
+    .await;
     env.cleanup().await;
 }
 
@@ -281,9 +314,7 @@ async fn interrupt_overtaking_a_queued_prompt_cancels_it_and_acknowledges() {
         "first",
     ))
     .await;
-    tokio::time::timeout(Duration::from_secs(2), provider.first_started.notified())
-        .await
-        .expect("first provider call should start");
+    await_barrier(&provider.first_started, "first provider call").await;
 
     // A different user is a fairness barrier, so user two's prompt queues
     // behind the active turn instead of running.
@@ -303,12 +334,12 @@ async fn interrupt_overtaking_a_queued_prompt_cancels_it_and_acknowledges() {
         "/interrupt",
     ))
     .await;
-    let responses = rig.wait_for_responses(1, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 1).await;
     assert_eq!(responses[0].content, "Interrupted.");
 
     // Release user one's turn; it completes normally.
     provider.release_first.notify_one();
-    let responses = rig.wait_for_responses(2, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 2).await;
     assert_eq!(responses[1].content, "late-first-response");
 
     // The cancelled prompt never reached the provider.
@@ -335,26 +366,19 @@ async fn queued_same_thread_message_starts_after_interrupt_acknowledgement() {
     let thread_id = Uuid::new_v4();
 
     rig.send_incoming(gateway_message(thread_id, "first")).await;
-    tokio::time::timeout(Duration::from_secs(2), provider.first_started.notified())
-        .await
-        .expect("first provider call should start");
+    await_barrier(&provider.first_started, "first provider call").await;
     rig.send_incoming(gateway_message(thread_id, "second"))
         .await;
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            provider.later_started.notified()
-        )
-        .await
-        .is_err(),
+        tokio::time::timeout(QUIET_WINDOW, provider.later_started.notified())
+            .await
+            .is_err(),
         "same-thread follow-up must remain queued"
     );
     rig.send_incoming(gateway_message(thread_id, "/interrupt"))
         .await;
 
-    tokio::time::timeout(Duration::from_secs(2), provider.later_started.notified())
-        .await
-        .expect("deferred ordinary message should start after cancellation");
+    await_barrier(&provider.later_started, "deferred ordinary message").await;
     let at_second_start = rig.captured_responses();
     assert_eq!(
         at_second_start
@@ -364,7 +388,7 @@ async fn queued_same_thread_message_starts_after_interrupt_acknowledgement() {
         vec!["Interrupted."]
     );
 
-    let responses = rig.wait_for_responses(2, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 2).await;
     assert_eq!(responses[1].content, "response-1");
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 
@@ -391,22 +415,18 @@ async fn distinct_gateway_threads_do_not_head_of_line_block() {
 
     rig.send_incoming(gateway_message(first_thread_id, "first"))
         .await;
-    tokio::time::timeout(Duration::from_secs(2), provider.first_started.notified())
-        .await
-        .expect("first provider call should start");
+    await_barrier(&provider.first_started, "first provider call").await;
     rig.send_incoming(gateway_message(second_thread_id, "second"))
         .await;
 
-    tokio::time::timeout(Duration::from_secs(2), provider.later_started.notified())
-        .await
-        .expect("an independent gateway thread should start without waiting for the first");
-    let responses = rig.wait_for_responses(1, Duration::from_secs(2)).await;
+    await_barrier(&provider.later_started, "independent gateway thread").await;
+    let responses = await_responses(&rig, 1).await;
     assert_eq!(responses[0].content, "response-1");
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
 
     rig.send_incoming(gateway_message(first_thread_id, "/interrupt"))
         .await;
-    let responses = rig.wait_for_responses(2, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 2).await;
     assert_eq!(responses[1].content, "Interrupted.");
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 
@@ -433,13 +453,11 @@ async fn unmatched_scoped_interrupt_falls_back_without_stopping_the_active_engin
 
     rig.send_incoming(gateway_message(active_thread_id, "active"))
         .await;
-    tokio::time::timeout(Duration::from_secs(2), pending.started.notified())
-        .await
-        .expect("active provider call should start");
+    await_barrier(&pending.started, "active provider call").await;
     rig.send_incoming(gateway_message(unmatched_thread_id, "/interrupt"))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 1).await;
     assert_eq!(
         responses[0].content,
         "Error: Invalid or unauthorized thread ID."
@@ -448,7 +466,7 @@ async fn unmatched_scoped_interrupt_falls_back_without_stopping_the_active_engin
 
     rig.send_incoming(gateway_message(active_thread_id, "/interrupt"))
         .await;
-    let responses = rig.wait_for_responses(2, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 2).await;
     assert_eq!(responses[1].content, "Interrupted.");
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 
@@ -474,23 +492,20 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
 
     rig.send_incoming(gateway_message(thread_id, "active"))
         .await;
-    tokio::time::timeout(Duration::from_secs(2), provider.first_started.notified())
-        .await
-        .expect("active provider call should start");
-    tokio::time::timeout(Duration::from_secs(2), async {
-        for _ in 0..255 {
-            rig.send_incoming(gateway_message(thread_id, "/clear"))
-                .await;
-        }
-        rig.send_incoming(gateway_message(thread_id, "drain sentinel"))
-            .await;
+    await_barrier(&provider.first_started, "active provider call").await;
+    // No bound on the flood itself: it is pure local channel writes and the
+    // dispatcher drains them at whatever rate the runner allows. The busy
+    // response below is the barrier that proves the dispatcher kept up.
+    for _ in 0..255 {
         rig.send_incoming(gateway_message(thread_id, "/clear"))
             .await;
-    })
-    .await
-    .expect("dispatcher should keep draining channel input while the turn is active");
+    }
+    rig.send_incoming(gateway_message(thread_id, "drain sentinel"))
+        .await;
+    rig.send_incoming(gateway_message(thread_id, "/clear"))
+        .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 1).await;
     assert_eq!(responses.len(), 1);
     assert_eq!(
         responses[0].content,
@@ -499,7 +514,7 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
 
     rig.send_incoming(gateway_message(thread_id, "/interrupt"))
         .await;
-    let responses = rig.wait_for_responses(2, Duration::from_secs(2)).await;
+    let responses = await_responses(&rig, 2).await;
     assert_eq!(responses[1].content, "Interrupted.");
 
     // The sentinel is the last deferred message, and is delivered before its
@@ -538,7 +553,7 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
     let provider = Arc::new(FirstPendingThenReplyLlm::new(Arc::clone(&dropped)));
     let llm: Arc<dyn LlmProvider> = provider.clone();
     // The second user's turn is queued behind the first and only starts when
-    // the first soft-times out, so its 2 s call budget has to survive a loaded
+    // the first soft-times out, so its call budget has to survive a loaded
     // runner too. At 2 s the reply itself timed out before it was delivered
     // (WI#1067); 5 s still detaches the first handler quickly but leaves the
     // second turn enough room to answer.
@@ -552,9 +567,7 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
 
     rig.send_incoming(gateway_message(first_thread_id, "first"))
         .await;
-    tokio::time::timeout(Duration::from_secs(2), provider.first_started.notified())
-        .await
-        .expect("first provider call should start");
+    await_barrier(&provider.first_started, "first provider call").await;
     rig.send_incoming(gateway_message_for_user(
         "other-user",
         Uuid::new_v4(),
@@ -564,7 +577,7 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
 
     // This wait spans the first turn's soft timeout plus the queued second
     // turn, so it is a stall guard over two turns rather than one deadline.
-    let responses = rig.wait_for_responses(2, BARRIER_BOUND).await;
+    let responses = await_responses(&rig, 2).await;
     assert_eq!(
         responses[0].content,
         "Sorry, your request timed out. Please try again."
@@ -584,7 +597,7 @@ async fn soft_timeout_detaches_and_suppresses_the_original_handler() {
             .await
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(QUIET_WINDOW).await;
     assert_eq!(
         rig.captured_responses().len(),
         2,
