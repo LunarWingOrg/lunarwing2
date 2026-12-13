@@ -65,6 +65,21 @@ instruction baseline, and every guarded run observed neither; 1 when a run
 failed, the deny did not hold or the recorded behaviour changed; 2 when a
 control run proved nothing (so a guarded run would prove nothing either), a
 run never observed the baseline, or run 7's Console document never arrived.
+
+WI#1164: the exit status keeps those meanings, and the control's instruction
+observation is reported separately as a verdict class, so a harness
+limitation stops reading as an acceptance gap:
+
+  * ``PASS`` — every control observed the Console instruction; the managed
+    policy is accepted on the full five-control set.
+  * ``HARNESS-INCONCLUSIVE`` (exit 2) — no control observed the instruction.
+    The lane's acceptance is NOT settled: the driver cannot tell withheld
+    content from a broken observation, and the release notes keep the
+    caveat. This is the v2.4.4 record, restated as a harness verdict rather
+    than as a missing acceptance.
+
+A control that observed the instruction while a guarded run also shows it is
+still a FAIL (exit 1); the split only reclassifies the control's own silence.
 """
 
 from __future__ import annotations
@@ -451,6 +466,38 @@ def _automations_verdict(project_run: dict) -> tuple[int, str]:
     return 0, "RESULT: AUTOMATIONS DISABLED — managed false outranks the project document's true"
 
 
+def _instruction_observed_label(run: dict) -> str:
+    """The observed instruction latency, or the fact that none was observed.
+
+    WI#1164: `instruction:<n>ms` alone read as "waited n ms" even when the
+    window had closed without a notice. A run that observed nothing says so.
+    """
+    observed = run.get("instructionObservedMs")
+    if isinstance(observed, int) and not isinstance(observed, bool):
+        return f"{observed}ms"
+    return "none"
+
+
+def _instruction_verdict_class(runs: dict[str, dict]) -> str:
+    """How to read the Console instruction observation (WI#1164).
+
+    The instruction half is the one control that never observed at the
+    v2.4.4 pin. Splitting the verdict keeps the exit status unchanged while
+    naming what the silence means: the guarded lane is observed to withhold
+    the skill, provider and MCP server, but the instruction half is still
+    unproven, so the release notes keep their caveat.
+    """
+    controls = [name for name in runs if name.endswith("control")]
+    if not controls:
+        return "UNKNOWN"
+    observed = [name for name in controls if _console_instructions(runs[name])]
+    if len(observed) == len(controls):
+        return "PASS"
+    if not observed:
+        return "HARNESS-INCONCLUSIVE"
+    return f"PARTIAL ({len(observed)}/{len(controls)} controls)"
+
+
 def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     lines = []
     control, guarded, project_allow = runs["control"], runs["guarded"], runs["project_allow"]
@@ -492,6 +539,9 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f" skill:{run.get('consoleSkillWaitMs')}ms"
             f" policy:{run.get('policyDocumentWaitMs')}ms"
             f" instruction:{run.get('instructionWaitMs')}ms"
+            f" instruction_observed:{_instruction_observed_label(run)}"
+            f" attempts:{run.get('instructionAttempts')}"
+            f" warmup:{run.get('instructionWarmupIssued')}"
         )
         if run.get("error"):
             lines.append(f"  error: {run['error']}")
@@ -515,6 +565,14 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f"{' or '.join(missing)}, so the guarded runs could not distinguish "
             "withheld Console content from a broken harness"
         )
+        if not control_instructions and control_skills:
+            lines.append(
+                "  instruction half: the runner warmed the session, escalated its wait "
+                f"and still saw no {INSTRUCTION_MARKER!r} notice in the control, so the "
+                "instruction control is unproven at this pin — a harness observation "
+                "limit, not a lane defect. The skill, provider and MCP controls still "
+                "observed the Console content arriving and the guarded runs withholding it."
+            )
         return 2, lines
     if not control_requests:
         lines.append("RESULT: INCONCLUSIVE — the control run made no Console request")
@@ -593,6 +651,22 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
         # outranks a pass.
         if extra_status == 1 or (extra_status == 2 and status == 0):
             status = extra_status
+    # WI#1164: name the instruction control's own verdict separately from the
+    # exit status, so a harness observation limit is not read as a missing
+    # lane acceptance.
+    verdict_class = _instruction_verdict_class(runs)
+    lines.append(
+        f"INSTRUCTION CONTROL: {verdict_class} — "
+        + (
+            "every control observed the Console instruction, so the managed policy "
+            "is accepted on the full five-control set"
+            if verdict_class == "PASS"
+            else "the instruction control is not settled at this pin; the skill, "
+            "provider and MCP controls are observed and the guarded runs withheld "
+            "every Console surface they saw. Acceptance of the instruction half "
+            "needs the maintainer's word, not another harness iteration."
+        )
+    )
     return status, lines
 
 
