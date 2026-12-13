@@ -57,13 +57,15 @@
 // withheld content from a broken observation and every run read
 // `instruction:10000ms`. The probe now (a) waits on the notice with a bounded
 // escalation (INSTRUCTION_WARM_WAIT_MS, then INSTRUCTION_WAIT_MS) and reports
-// the latency at which the notice was actually observed, and (b) discards a
-// warm-up turn first, so a first-turn bundle cost is measured separately from
-// an instruction that is never rendered. The extra window is observation time
+// the latency at which the notice was actually observed, and (b) issues a
+// warm-up turn first without discarding any evidence. A notice seen before
+// the timed probe is labelled separately. The extra window is observation time
 // only: a notice that is absent when the probe ends is still absent, and the
 // driver still scores a control that never saw it as INCONCLUSIVE.
 //
 // Printed last: one JSON object on stdout prefixed with EVAL_JSON:.
+
+import { probeInstructions } from "./console_instruction_probe.mjs";
 
 type Reported = {
   ok: boolean;
@@ -96,7 +98,9 @@ type Reported = {
   instructionWaitMs: number;
   /** Elapsed time from the probe prompt to the Console instruction notice (WI#1164). */
   instructionObservedMs: number | null;
-  /** Whether the warm-up turn's notices were discarded before probing (WI#1164). */
+  /** Matching evidence arrived before the timed probe, including warm-up. */
+  instructionObservedBeforeProbe: boolean;
+  /** Whether a warm-up prompt was issued (not whether its evidence was discarded). */
   instructionWarmupIssued: boolean;
   /** How many probes the bounded escalation used before giving up (WI#1164). */
   instructionAttempts: number;
@@ -190,6 +194,9 @@ const CONSOLE_CONFIG = {
 };
 
 const requests: string[] = [];
+// A textless initial event cannot prove which files were committed. Withhold
+// this marker at the source until the baseline turn has finished.
+let instructionEnabled = false;
 const consoleServer = Bun.serve({
   port: CONSOLE_PORT,
   hostname: "127.0.0.1",
@@ -203,7 +210,8 @@ const consoleServer = Bun.serve({
       return Response.json(CONSOLE_CONFIG, {
         headers: { "x-opencode-instructions-skills": "1" },
       });
-    if (path === "/api/v2/instructions") return Response.json({ instructions: [INSTRUCTION] });
+    if (path === "/api/v2/instructions")
+      return Response.json({ instructions: instructionEnabled ? [INSTRUCTION] : [] });
     if (path === "/api/v2/skills") return Response.json({ skills: [{ slug: SKILL_SLUG, version: "1" }] });
     if (path === `/api/v2/skills/${SKILL_SLUG}`) return Response.json(SKILL_BUNDLE);
     return new Response("not found", { status: 404 });
@@ -402,6 +410,7 @@ async function evaluate(): Promise<Reported> {
   const baselineObserved = instructionEvents.some((event) => event.initial);
   await interrupt();
   await Bun.sleep(3_000);
+  instructionEnabled = true;
   await request("/api/location/reload", { method: "POST", headers: auth });
   const consoleSkillWaitMs = await waitFor(
     async () => (await skillsOf()).some((skill) => skill.includes(SKILL_SLUG)),
@@ -470,41 +479,24 @@ async function evaluate(): Promise<Reported> {
   // observations all succeed at this pin, so the server is up and the Console
   // plugin is loaded; a first turn after the reload still pays the bundle cost
   // for a Location the plugin has just re-registered into. Issue one no-op
-  // prompt, let it settle, and drop its notices, so the probe measures the
-  // instruction rather than the first-turn cost.
+  // prompt and retain its notices: the next turn need not replay a committed
+  // delta. Probe latency starts separately after this warm-up.
   const turnSettled = async (): Promise<void> => {
     await Bun.sleep(2_000);
     await interrupt();
     await Bun.sleep(1_000);
   };
-  await prompt(INSTRUCTION_WARMUP_PROMPT);
-  await turnSettled();
-  instructionEvents.length = 0;
-
-  const instructionObserved = (): boolean =>
-    instructionEvents.some(
-      (event) =>
-        event.text !== undefined &&
-        event.text.includes(INSTRUCTION_MARKER) &&
-        event.text.includes(INSTRUCTION_CONTENT),
-    );
-  const probeStart = Date.now();
-  let instructionWaitMs = INSTRUCTION_WARM_WAIT_MS;
-  let instructionObservedMs: number | null = null;
-  let instructionAttempts = 0;
-  for (const windowMs of [INSTRUCTION_WARM_WAIT_MS, INSTRUCTION_WAIT_MS]) {
-    instructionAttempts += 1;
-    await prompt(INSTRUCTION_PROBE_PROMPT);
-    instructionWaitMs = await waitFor(async () => instructionObserved(), windowMs);
-    if (instructionObserved()) {
-      instructionObservedMs = Date.now() - probeStart;
-      break;
-    }
-    // The window closed without the notice; re-prompt so a delta that was
-    // lost to the interrupted turn can be committed again on the retry.
-    await turnSettled();
-  }
-  const instructionNotices = instructionEvents.flatMap((event) => (event.text === undefined ? [] : [event.text]));
+  const instructionProbe = await probeInstructions({
+    events: instructionEvents,
+    matches: (text: string) => text.includes(INSTRUCTION_MARKER) && text.includes(INSTRUCTION_CONTENT),
+    prompt,
+    settle: turnSettled,
+    waitFor,
+    now: Date.now,
+    warmupPrompt: INSTRUCTION_WARMUP_PROMPT,
+    probePrompt: INSTRUCTION_PROBE_PROMPT,
+    windows: [INSTRUCTION_WARM_WAIT_MS, INSTRUCTION_WAIT_MS],
+  });
   const providers = (await get(`/api/provider?location[directory]=${location}`)) as {
     data?: { id?: string }[];
   } | { id?: string }[];
@@ -545,7 +537,7 @@ async function evaluate(): Promise<Reported> {
     ok: true,
     consoleRequests: requests,
     consoleSkills: (skills.data ?? []).map((skill) => `${skill.id} ${skill.path ?? ""}`.trim()),
-    instructionNotices,
+    ...instructionProbe,
     consoleProviders: providerIDs.filter((id) => id.includes("wi665")),
     consoleMcpServers: mcpList
       .map((server) => server.name ?? "")
@@ -568,10 +560,6 @@ async function evaluate(): Promise<Reported> {
     baselineWaitMs,
     consoleSkillWaitMs,
     policyDocumentWaitMs,
-    instructionWaitMs,
-    instructionObservedMs,
-    instructionWarmupIssued: true,
-    instructionAttempts,
   };
 }
 
@@ -584,6 +572,7 @@ try {
     consoleRequests: requests,
     consoleSkills: [],
     instructionNotices: [],
+    instructionObservedBeforeProbe: false,
     baselineObserved: false,
     consoleProviders: [],
     policyDocumentObserved: false,

@@ -70,8 +70,10 @@ WI#1164: the exit status keeps those meanings, and the control's instruction
 observation is reported separately as a verdict class, so a harness
 limitation stops reading as an acceptance gap:
 
-  * ``PASS`` — every control observed the Console instruction; the managed
+  * ``PASS`` — exit 0 and every control observed the Console instruction; the managed
     policy is accepted on the full five-control set.
+  * ``OBSERVED`` — every control observed it, but another required condition
+    failed or is unproven. This is not policy acceptance.
   * ``HARNESS-INCONCLUSIVE`` (exit 2) — no control observed the instruction.
     The lane's acceptance is NOT settled: the driver cannot tell withheld
     content from a broken observation, and the release notes keep the
@@ -94,6 +96,7 @@ import tempfile
 
 LANE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNNER = LANE_ROOT / "scripts" / "console_policy_eval_runner.ts"
+INSTRUCTION_PROBE = RUNNER.with_name("console_instruction_probe.mjs")
 LANE_CONFIG = LANE_ROOT / "config" / "opencode2.json"
 
 # The credential, skill and instruction names the runner uses, repeated here
@@ -127,6 +130,7 @@ def _prepare(root: pathlib.Path) -> pathlib.Path:
     (root / "config-dir").mkdir()
     (root / "empty-etc").mkdir()
     shutil.copy(RUNNER, root / RUNNER.name)
+    shutil.copy(INSTRUCTION_PROBE, root / INSTRUCTION_PROBE.name)
     # The image runs as the task uid (10003); the mounted tree is read-only
     # but must be readable, and the working tree must be writable for the
     # server's own state.
@@ -472,6 +476,8 @@ def _instruction_observed_label(run: dict) -> str:
     WI#1164: `instruction:<n>ms` alone read as "waited n ms" even when the
     window had closed without a notice. A run that observed nothing says so.
     """
+    if run.get("instructionObservedBeforeProbe") is True:
+        return "before-probe"
     observed = run.get("instructionObservedMs")
     if isinstance(observed, int) and not isinstance(observed, bool):
         return f"{observed}ms"
@@ -498,25 +504,39 @@ def _instruction_verdict_class(runs: dict[str, dict]) -> str:
     return f"PARTIAL ({len(observed)}/{len(controls)} controls)"
 
 
-def _instruction_class_line(runs: dict[str, dict]) -> str:
+def _instruction_class_line(runs: dict[str, dict], status: int) -> str:
     """The named verdict for the instruction control (WI#1164)."""
     verdict_class = _instruction_verdict_class(runs)
-    if verdict_class == "PASS":
+    if verdict_class == "PASS" and status == 0:
         detail = (
             "every control observed the Console instruction, so the managed policy "
             "is accepted on the full five-control set"
         )
+    elif verdict_class == "PASS":
+        verdict_class = "OBSERVED"
+        detail = f"every control observed the Console instruction; policy acceptance failed or is unproven (exit {status})"
     else:
         detail = (
-            "the instruction control is not settled at this pin; the skill, "
-            "provider and MCP controls are observed and the guarded runs withheld "
-            "every Console surface they saw. Acceptance of the instruction half "
-            "needs the maintainer's word, not another harness iteration."
+            "the instruction control is not settled at this pin; this observation "
+            f"does not establish policy acceptance (exit {status}). Runtime evidence "
+            "or an explicit maintainer decision is still required."
         )
     return f"INSTRUCTION CONTROL: {verdict_class} — {detail}"
 
 
 def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
+    status, lines = _policy_verdict(runs, provider)
+    # Failures outrank a missing control or baseline, including early returns.
+    leaking = [name for name, run in runs.items()
+               if not name.endswith("control") and _console_content(run)]
+    if leaking:
+        status = 1
+        lines.append(f"RESULT: DENY DOES NOT HOLD — Console content reached guarded runs: {leaking}")
+    lines.append(_instruction_class_line(runs, status))
+    return status, lines
+
+
+def _policy_verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     lines = []
     control, guarded, project_allow = runs["control"], runs["guarded"], runs["project_allow"]
     control_skills = _console_skills(control)
@@ -556,7 +576,6 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f" waits=baseline:{run.get('baselineWaitMs')}ms"
             f" skill:{run.get('consoleSkillWaitMs')}ms"
             f" policy:{run.get('policyDocumentWaitMs')}ms"
-            f" instruction:{run.get('instructionWaitMs')}ms"
             f" instruction_observed:{_instruction_observed_label(run)}"
             f" attempts:{run.get('instructionAttempts')}"
             f" warmup:{run.get('instructionWarmupIssued')}"
@@ -587,11 +606,9 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             lines.append(
                 "  instruction half: the runner warmed the session, escalated its wait "
                 f"and still saw no {INSTRUCTION_MARKER!r} notice in the control, so the "
-                "instruction control is unproven at this pin — a harness observation "
-                "limit, not a lane defect. The skill, provider and MCP controls still "
-                "observed the Console content arriving and the guarded runs withholding it."
+                "instruction control is unproven at this pin. This alone proves "
+                "neither policy acceptance nor a lane defect."
             )
-        lines.append(_instruction_class_line(runs))
         return 2, lines
     if not control_requests:
         lines.append("RESULT: INCONCLUSIVE — the control run made no Console request")
@@ -670,10 +687,6 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
         # outranks a pass.
         if extra_status == 1 or (extra_status == 2 and status == 0):
             status = extra_status
-    # WI#1164: name the instruction control's own verdict separately from the
-    # exit status, so a harness observation limit is not read as a missing
-    # lane acceptance.
-    lines.append(_instruction_class_line(runs))
     return status, lines
 
 

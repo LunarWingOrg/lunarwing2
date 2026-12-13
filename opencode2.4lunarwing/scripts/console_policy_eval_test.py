@@ -2,6 +2,11 @@
 """Regression checks for the built-image evaluation's fail-closed verdicts."""
 
 import copy
+import json
+import pathlib
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 from console_policy_eval import (
@@ -15,6 +20,7 @@ from console_policy_eval import (
     _instruction_observed_label,
     _instruction_verdict_class,
     _integration_policy_verdict,
+    _prepare,
     _verdict,
 )
 
@@ -214,6 +220,10 @@ class InstructionVerdictClassTests(unittest.TestCase):
         runs = _complete_runs()
         runs["guarded"]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
         self.assertEqual(_instruction_verdict_class(runs), "PASS")
+        status, lines = _verdict(runs, PROVIDER)
+        self.assertEqual(status, 1)
+        self.assertIn("INSTRUCTION CONTROL: OBSERVED", "\n".join(lines))
+        self.assertNotIn("accepted on the full", "\n".join(lines))
 
     def test_class_line_is_emitted(self):
         lines = _verdict(_complete_runs(), PROVIDER)[1]
@@ -241,6 +251,7 @@ class InstructionVerdictClassTests(unittest.TestCase):
         )
 
     def test_observed_latency_is_reported(self):
+        self.assertEqual(_instruction_observed_label({"instructionObservedBeforeProbe": True}), "before-probe")
         self.assertEqual(_instruction_observed_label({"instructionObservedMs": 1234}), "1234ms")
         self.assertEqual(_instruction_observed_label({"instructionObservedMs": None}), "none")
         self.assertEqual(_instruction_observed_label({}), "none")
@@ -325,11 +336,107 @@ def _complete_runs() -> dict[str, dict]:
     return runs
 
 
-class VerdictTests(unittest.TestCase):
+class VerdictReportingTests(unittest.TestCase):
     """WI#996: strict PASS/INCONCLUSIVE/FAIL over both observed surfaces."""
 
     def test_control_observing_skill_and_instruction_passes(self):
         self.assertEqual(_verdict(_complete_runs(), PROVIDER)[0], 0)
+
+    def test_every_nonpass_path_has_no_acceptance_claim(self):
+        for field, value in (("ok", False), ("baselineObserved", False)):
+            runs = _complete_runs()
+            runs["guarded"][field] = value
+            status, lines = _verdict(runs, PROVIDER)
+            self.assertNotEqual(status, 0)
+            text = "\n".join(lines)
+            self.assertIn("INSTRUCTION CONTROL: OBSERVED", text)
+            self.assertNotIn("accepted on the full", text)
+
+        runs = _complete_runs()
+        runs["control"]["consoleRequests"] = []
+        status, lines = _verdict(runs, PROVIDER)
+        self.assertEqual(status, 2)
+        self.assertIn("INSTRUCTION CONTROL: OBSERVED", "\n".join(lines))
+
+    def test_missing_main_control_does_not_hide_guarded_leaks(self):
+        for name in ("guarded", "project_allow", "organization_guarded", "console_policy",
+                     "integration_all", "integration_provider"):
+            runs = _complete_runs()
+            runs["control"]["instructionNotices"] = []
+            runs[name]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
+            status, lines = _verdict(runs, PROVIDER)
+            self.assertEqual(status, 1, name)
+            text = "\n".join(lines)
+            self.assertIn("DENY DOES NOT HOLD", text)
+            self.assertNotIn("accepted on the full", text)
+            self.assertNotIn("guarded runs withheld every Console surface", text)
+
+
+class InstructionArrivalTests(unittest.TestCase):
+    """Drive the runner's real probe with a textless initial and no replay."""
+
+    def test_prepared_container_mount_includes_probe_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = _prepare(pathlib.Path(directory))
+            self.assertTrue((root / "console_instruction_probe.mjs").is_file())
+            self.assertTrue((root / "console_policy_eval_runner.ts").is_file())
+
+    @unittest.skipUnless(shutil.which("node") or shutil.which("bun"), "Node or Bun is needed for probe fixtures")
+    def test_single_post_reload_notice_is_preserved_and_scored(self):
+        helper = pathlib.Path(__file__).with_name("console_instruction_probe.mjs").resolve()
+        script = r"""
+import { probeInstructions } from HELPER;
+const notice = NOTICE;
+const phase = PHASE;
+const events = [{initial: true}]; // upstream's initial commit carries no text
+let turns = 0;
+const report = await probeInstructions({
+  events, matches: text => text === notice,
+  prompt: async () => {
+    turns++;
+    if ((phase === 'warmup' && turns === 1) || (phase === 'probe' && turns === 2))
+      events.push({initial: false, text: notice}); // once only, never replayed
+  },
+  settle: async () => {}, waitFor: async probe => (await probe()) ? 0 : 30,
+  now: () => 100, warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
+});
+console.log(JSON.stringify(report));
+"""
+        for phase in ("warmup", "probe", "silent"):
+            fixture = script.replace("HELPER", json.dumps(helper.as_uri())).replace(
+                "NOTICE", json.dumps(CONSOLE_INSTRUCTION_NOTICE)
+            ).replace("PHASE", json.dumps(phase))
+            with tempfile.TemporaryDirectory() as directory:
+                script_file = pathlib.Path(directory) / "probe.mjs"
+                script_file.write_text(fixture)
+                result = subprocess.run(
+                    [shutil.which("node") or shutil.which("bun"), str(script_file)],
+                    capture_output=True, text=True, check=True, timeout=10,
+                )
+            report = json.loads(result.stdout)
+            self.assertEqual(len(report["instructionNotices"]), 0 if phase == "silent" else 1)
+            self.assertEqual(report["instructionObservedBeforeProbe"], phase == "warmup")
+            self.assertEqual(report["instructionAttempts"], {"warmup": 0, "probe": 1, "silent": 2}[phase])
+            for guarded in (False, True):
+                runs = _complete_runs()
+                runs["guarded" if guarded else "control"].update(report)
+                status, lines = _verdict(runs, PROVIDER)
+                expected = (0 if guarded else 2) if phase == "silent" else (1 if guarded else 0)
+                self.assertEqual(status, expected, (phase, guarded))
+                if status:
+                    self.assertNotIn("accepted on the full", "\n".join(lines))
+
+    def test_runner_withholds_instruction_until_after_baseline(self):
+        source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()
+        self.assertIn("let instructionEnabled = false", source)
+        self.assertIn("instructions: instructionEnabled ? [INSTRUCTION] : []", source)
+        self.assertLess(source.index("const baselineObserved ="), source.index("instructionEnabled = true"))
+        self.assertLess(source.index("instructionEnabled = true"), source.index('await request("/api/location/reload"'))
+        self.assertNotIn("instructionEvents.length = 0", source)
+
+
+class VerdictTests(unittest.TestCase):
+    """Policy failures and incomplete observations keep their strict verdicts."""
 
     def test_guarded_instruction_fails(self):
         runs = _complete_runs()
