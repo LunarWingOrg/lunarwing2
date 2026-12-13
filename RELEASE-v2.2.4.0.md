@@ -1,6 +1,6 @@
-# LunarWing v2.2.4.0 — Saki-yomi (先読み)
+# Release Notes for LunarWing v2.2.4.0
 
-*Foresight*
+## Codename: Saki-yomi (先読み) — "Foresight."
 
 > The move not yet made,  
 > read three moves past the board's edge —  
