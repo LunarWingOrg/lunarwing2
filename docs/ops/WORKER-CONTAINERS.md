@@ -131,7 +131,7 @@ but transient fetches for all remaining packages get the fixed client's three
 bounded attempts instead of making the whole build fragile to one response.
 
 All five worker Dockerfiles, the generic sandbox Dockerfile
-(`ic/docker/sandbox.Dockerfile`) and `CI_DEBIAN_SNAPSHOT` use `20261205T023315Z`;
+(`ic/docker/sandbox.Dockerfile`) and `CI_DEBIAN_SNAPSHOT` use `20261213T145723Z`;
 `validate_config.validate_worker_snapshots()` gates all six and the CVE floor
 now tracks the newest released value, so a mixed or reverted set is an error. Its
 Bookworm security archive serves `apt_2.6.2_amd64.deb`; its Trixie security
@@ -2040,7 +2040,7 @@ The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
 
-A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `22.23.4-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261205T023315Z` snapshot (WI#1040) with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
+A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `22.23.4-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261213T145723Z` snapshot (WI#1162) with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
 
 The build runs LunarDepth's focused worker tests/typechecks and materializes the production closure with `build-exe-for-python-sdk.ts --deploy-to`. Both `@lunardepth/dsh-lunarwing-worker-app` and `@lunardepth/dsh-lunarwing-worker` must resolve from that deployed closure, not a source checkout. The runtime launches built artifacts, never `tsx`. The optional `--with-toolchains` image adds the lane's Python/C++ job toolchain, not the other lanes' Rust/Go sets. Podman 4.5+ or Docker BuildKit/buildx is required for the real entrypoint's `RUN --network=none` split-role smoke.
 
@@ -2446,7 +2446,7 @@ changed tree remain required.
 
 All five worker `DEBIAN_SNAPSHOT` defaults, the sixth
 `ic/docker/sandbox.Dockerfile` pin (WI#1062) and `CI_DEBIAN_SNAPSHOT` now use
-`20261205T023315Z` (WI#1040). All six are validated against `CI_DEBIAN_SNAPSHOT`
+`20261213T145723Z` (WI#1162). All six are validated against `CI_DEBIAN_SNAPSHOT`
 and a `LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT` value that differs from it is
 rejected, so a refresh must move every pin or fail. Its security indexes still supply patched
 `libbrotli1` `1.0.9-2+deb12u1` (Bookworm) and `1.1.0-2+deb13u1` (Trixie),
