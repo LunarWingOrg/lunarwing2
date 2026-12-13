@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: ISC
 // Modifications copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0 OR ISC
-use super::signature::{RsaEncoding, RsaPadding};
+use super::signature::{configure_signature_padding, RsaEncoding};
 use super::{encoding, RsaParameters};
 use crate::aws_lc::{
     EVP_PKEY_CTX_set_rsa_keygen_bits, EVP_PKEY_CTX_set_signature_md, EVP_PKEY_assign_RSA,
@@ -24,14 +24,11 @@ use aws_lc::RSA_check_fips;
 use core::fmt::{self, Debug, Formatter};
 use core::ptr::null_mut;
 
-// TODO: Uncomment when MSRV >= 1.64
-// use core::ffi::c_int;
-use std::os::raw::c_int;
+use core::ffi::c_int;
 
 use crate::digest::{match_digest_type, Digest};
 use crate::pkcs8::Version;
 use crate::rsa::encoding::{rfc5280, rfc8017};
-use crate::rsa::signature::configure_rsa_pkcs1_pss_padding;
 #[cfg(feature = "ring-io")]
 use untrusted::Input;
 use zeroize::Zeroize;
@@ -227,40 +224,46 @@ impl KeyPair {
     /// This function does *not* take a precomputed digest; instead, `sign`
     /// calculates the digest itself. See `sign_digest`.
     ///
+    /// `padding_alg` is one of the predefined encodings, such as
+    /// [`RSA_PKCS1_SHA256`](crate::signature::RSA_PKCS1_SHA256), or one selected
+    /// with [`RsaSignatureEncoding::get`](crate::signature::RsaSignatureEncoding::get).
+    ///
     /// # *ring* Compatibility
-    /// Our implementation ignores the `SecureRandom` parameter.
+    /// Our implementation ignores the `SecureRandom` parameter. `padding_alg` is
+    /// not required to be a `'static` reference. As a result, an array or `match`
+    /// that mixes `RsaKeyPair::sign` with a function taking `&'static dyn RsaEncoding`,
+    /// as *ring* and earlier versions of this crate do, may fail to compile. Give it an
+    /// explicit function-pointer type with that `'static` parameter instead.
     // # FIPS
     // The following conditions must be met:
-    // * RSA Key Sizes: 2048, 3072, 4096
-    // * Digest Algorithms: SHA256, SHA384, SHA512
+    // * RSA Key Sizes: 2048 bits or larger (an even number of bits)
+    // * Digest Algorithms: SHA224, SHA256, SHA384, SHA512, SHA512_256, SHA3_256, SHA3_384, SHA3_512
+    // * RSA-PSS salt length: the digest length
     //
     /// # Errors
     /// `error::Unspecified` on error.
     /// With "fips" feature enabled, errors if digest length is greater than `u32::MAX`.
     pub fn sign(
         &self,
-        padding_alg: &'static dyn RsaEncoding,
+        padding_alg: &dyn RsaEncoding,
         _rng: &dyn rand::SecureRandom,
         msg: &[u8],
         signature: &mut [u8],
     ) -> Result<(), Unspecified> {
         let encoding = padding_alg.encoding();
-        let padding_fn = if let RsaPadding::RSA_PKCS1_PSS_PADDING = encoding.padding() {
-            Some(|pctx: *mut EVP_PKEY_CTX| {
-                configure_rsa_pkcs1_pss_padding(
-                    pctx,
-                    encoding.pss_salt_length(),
-                    encoding.digest_algorithm(),
-                    &self.evp_pkey,
-                )
-            })
-        } else {
-            None
+        let padding_fn = |pctx| {
+            configure_signature_padding(
+                pctx,
+                encoding.padding(),
+                encoding.pss_salt_length(),
+                encoding.digest_algorithm(),
+                &self.evp_pkey,
+            )
         };
 
-        let sig_bytes = self
-            .evp_pkey
-            .sign(msg, Some(encoding.digest_algorithm()), padding_fn)?;
+        let sig_bytes =
+            self.evp_pkey
+                .sign(msg, Some(encoding.digest_algorithm()), Some(padding_fn))?;
 
         signature.copy_from_slice(&sig_bytes);
         Ok(())
@@ -271,8 +274,8 @@ impl KeyPair {
     /// `signature`'s length must be exactly the length returned by
     /// `public_modulus_len()`.
     ///
-    /// # *ring* Compatibility
-    /// Our implementation ignores the `SecureRandom` parameter.
+    /// `padding_alg` is not required to be a `'static` reference. The note on
+    /// function-pointer types in [`Self::sign`] applies here too.
     //
     // # FIPS
     // Not allowed
@@ -282,7 +285,7 @@ impl KeyPair {
     /// With "fips" feature enabled, errors if digest length is greater than `u32::MAX`.
     pub fn sign_digest(
         &self,
-        padding_alg: &'static dyn RsaEncoding,
+        padding_alg: &dyn RsaEncoding,
         digest: &Digest,
         signature: &mut [u8],
     ) -> Result<(), Unspecified> {
@@ -297,16 +300,13 @@ impl KeyPair {
                 if 1 != unsafe { EVP_PKEY_CTX_set_signature_md(pctx, evp_md.as_const_ptr()) } {
                     return Err(());
                 }
-                if let RsaPadding::RSA_PKCS1_PSS_PADDING = encoding.padding() {
-                    configure_rsa_pkcs1_pss_padding(
-                        pctx,
-                        encoding.pss_salt_length(),
-                        encoding.digest_algorithm(),
-                        &self.evp_pkey,
-                    )
-                } else {
-                    Ok(())
-                }
+                configure_signature_padding(
+                    pctx,
+                    encoding.padding(),
+                    encoding.pss_salt_length(),
+                    encoding.digest_algorithm(),
+                    &self.evp_pkey,
+                )
             }
         });
 
@@ -508,20 +508,29 @@ impl PublicKey {
         Ok(PublicKey { key })
     }
 
-    /// Parses an RSA public key from either RFC8017 or RFC5280
+    /// Parses a DER-encoded `RSAPublicKey` (RFC 8017) or `SubjectPublicKeyInfo` (RFC 5280).
+    ///
+    /// This type stores only the modulus and public exponent. To preserve the restrictions of
+    /// an `id-RSASSA-PSS` key for verification, pass the original `SubjectPublicKeyInfo`
+    /// bytes to [`ParsedPublicKey::new`] or [`UnparsedPublicKey::new`].
+    ///
+    /// [`ParsedPublicKey::new`]: crate::signature::ParsedPublicKey::new
+    /// [`UnparsedPublicKey::new`]: crate::signature::UnparsedPublicKey::new
+    ///
     /// # Errors
     /// `KeyRejected` if the encoding is not for a valid RSA key.
     pub fn from_der(input: &[u8]) -> Result<Self, KeyRejected> {
         // These both invoke `RSA_check_key`:
         // https://github.com/aws/aws-lc/blob/4368aaa6975ba41bd76d3bb12fac54c4680247fb/crypto/rsa_extra/rsa_asn1.c#L105-L109
         PublicKey::new(
-            &rfc8017::decode_public_key_der(input).or(rfc5280::decode_public_key_der(input))?,
+            &rfc8017::decode_public_key_der(input)
+                .or_else(|_| rfc5280::decode_public_key_der(input))?,
         )
     }
 }
 
 pub(crate) fn parse_rsa_public_key(input: &[u8]) -> Result<LcPtr<EVP_PKEY>, KeyRejected> {
-    rfc8017::decode_public_key_der(input).or(rfc5280::decode_public_key_der(input))
+    rfc8017::decode_public_key_der(input).or_else(|_| rfc5280::decode_public_key_der(input))
 }
 
 impl Debug for PublicKey {
@@ -577,6 +586,10 @@ impl PublicKey {
 /// will handle the parsing in that case. Otherwise, this function can be used
 /// to pass in the raw bytes for the public key components as
 /// `untrusted::Input` arguments.
+///
+/// Every API that consumes these components rejects them unless the modulus
+/// (`n`) is odd and no longer than 16384 bits, and the public exponent (`e`)
+/// is odd, greater than 1, and no longer than 33 bits.
 #[allow(clippy::module_name_repetitions)]
 #[derive(Clone)]
 pub struct PublicKeyComponents<B> {
@@ -614,9 +627,9 @@ where
     B: AsRef<[u8]>,
 {
     #[inline]
-    fn build_rsa(&self) -> Result<LcPtr<EVP_PKEY>, ()> {
-        let mut n_bn = public_component_to_bn(self.n.as_ref()).map_err(|_| ())?;
-        let mut e_bn = public_component_to_bn(self.e.as_ref()).map_err(|_| ())?;
+    fn build_rsa(&self) -> Result<LcPtr<EVP_PKEY>, KeyRejected> {
+        let mut n_bn = public_component_to_bn(self.n.as_ref())?;
+        let mut e_bn = public_component_to_bn(self.e.as_ref())?;
 
         let mut rsa = DetachableLcPtr::new(unsafe { RSA_new() })?;
         if 1 != unsafe {
@@ -627,14 +640,22 @@ where
                 null_mut(),
             )
         } {
-            return Err(());
+            return Err(KeyRejected::unspecified());
         }
         n_bn.detach();
         e_bn.detach();
 
+        // The DER-parsing paths (`RSA_parse_public_key`, `RSA_public_key_from_bytes`) run
+        // `RSA_check_key` on the decoded `(n, e)`. Apply the same validation here so that a
+        // given `(n, e)` is accepted or rejected regardless of how it arrives, and so that
+        // `as_der` cannot emit a `SubjectPublicKeyInfo` this crate would itself reject.
+        if 1 != unsafe { RSA_check_key(rsa.as_mut_ptr()) } {
+            return Err(KeyRejected::inconsistent_components());
+        }
+
         let mut pkey = LcPtr::new(unsafe { EVP_PKEY_new() })?;
         if 1 != unsafe { EVP_PKEY_assign_RSA(pkey.as_mut_ptr(), rsa.as_mut_ptr()) } {
-            return Err(());
+            return Err(KeyRejected::unspecified());
         }
         rsa.detach();
 
@@ -662,7 +683,7 @@ where
             &rsa,
             message,
             signature,
-            params.bit_size_range(),
+            &params.bit_size_range(),
         )
     }
 
@@ -680,7 +701,11 @@ where
     /// behavior of [`crate::signature::ParsedPublicKey::new`].
     ///
     /// # Errors
-    /// `KeyRejected` if `self` does not form a valid RSA public key.
+    /// `KeyRejected` if `self` does not form a valid RSA public key. This
+    /// includes `InvalidEncoding` when a component is empty or has a leading
+    /// zero byte, and `InconsistentComponents` when `n` or `e` is not a valid
+    /// RSA public component (for example, an even `n`, an even `e`, `e = 1`,
+    /// or an `e` longer than 33 bits).
     ///
     /// # Examples
     ///
@@ -706,15 +731,15 @@ where
         &self,
         params: &'static RsaParameters,
     ) -> Result<crate::signature::ParsedPublicKey, KeyRejected> {
-        let pkey = self
-            .build_rsa()
-            .map_err(|()| KeyRejected::inconsistent_components())?;
+        let pkey = self.build_rsa()?;
         Ok(crate::signature::ParsedPublicKey::from_rsa_evp_pkey(
             params, pkey,
         )?)
     }
 }
 
+// Public items naming an `alloc` collection type require the `alloc` feature, which
+// `ring-io` enables.
 #[cfg(feature = "ring-io")]
 impl From<&PublicKey> for PublicKeyComponents<Vec<u8>> {
     fn from(public_key: &PublicKey) -> Self {

@@ -14,28 +14,34 @@ pub struct HStringHeader {
 }
 
 impl HStringHeader {
+    /// Bytes required for `len` code units plus the header's inline terminator.
+    fn alloc_bytes(len: u32) -> usize {
+        size_of::<Self>()
+            .checked_add((len as usize).checked_mul(2).unwrap())
+            .unwrap()
+    }
+
     pub fn alloc(len: u32) -> *mut Self {
         if len == 0 {
             return core::ptr::null_mut();
         }
 
-        // Allocate enough space for header and two bytes per character.
-        // The space for the terminating null character is already accounted for inside of `HStringHeader`.
-        let bytes = core::mem::size_of::<Self>() + 2 * len as usize;
+        let bytes = Self::alloc_bytes(len);
+        let header = unsafe { heap_alloc(bytes) } as *mut Self;
 
-        let header =
-            unsafe { bindings::HeapAlloc(bindings::GetProcessHeap(), 0, bytes) } as *mut Self;
-
-        if header.is_null() {
-            panic!("allocation failed");
-        }
+        assert!(!header.is_null(), "allocation failed");
 
         unsafe {
-            // Use `ptr::write` (since `header` is uninitialized). `HStringHeader` is safe to be all zeros.
-            header.write(core::mem::MaybeUninit::<Self>::zeroed().assume_init());
-            (*header).len = len;
-            (*header).count = RefCount::new(1);
-            (*header).data = &mut (*header).buffer_start;
+            header.write(Self {
+                flags: 0,
+                len,
+                _0: 0,
+                _1: 0,
+                data: core::ptr::null_mut(), // set below
+                count: RefCount::new(1),
+                buffer_start: 0,
+            });
+            (*header).data = &raw mut (*header).buffer_start;
         }
 
         header
@@ -47,24 +53,86 @@ impl HStringHeader {
         }
 
         unsafe {
-            bindings::HeapFree(bindings::GetProcessHeap(), 0, header as *mut _);
+            heap_free(header.cast());
         }
     }
 
-    pub fn duplicate(&self) -> *mut Self {
-        if self.flags & HSTRING_REFERENCE_FLAG == 0 {
-            // If this is not a "fast pass" string then simply increment the reference count.
-            self.count.add_ref();
-            self as *const Self as *mut Self
-        } else {
-            // Otherwise, allocate a new string and copy the value into the new string.
-            let copy = Self::alloc(self.len);
-            // SAFETY: since we are duplicating the string it is safe to copy all data from self to the initialized `copy`.
-            // We copy `len + 1` characters since `len` does not account for the terminating null character.
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.data, (*copy).data, self.len as usize + 1);
+    pub unsafe fn duplicate(header: *mut Self) -> *mut Self {
+        unsafe {
+            if header.is_null() {
+                return header;
             }
-            copy
+
+            if (*header).flags & HSTRING_REFERENCE_FLAG == 0 {
+                (*header).count.add_ref();
+                header
+            } else {
+                let copy = Self::alloc((*header).len);
+                // Fast-pass strings keep the terminator in the referenced buffer.
+                core::ptr::copy_nonoverlapping(
+                    (*header).data,
+                    (*copy).data,
+                    (*header).len as usize + 1,
+                );
+                copy
+            }
         }
     }
 }
+
+// HSTRING storage uses the host platform's heap on Windows (compatible with
+// `WindowsDeleteString` / `HeapFree`) and the Rust global allocator elsewhere.
+
+/// Allocates memory for an `HStringHeader`, returning null on failure.
+///
+/// # Safety
+/// `bytes` must be non-zero.
+unsafe fn heap_alloc(bytes: usize) -> *mut u8 {
+    #[cfg(windows)]
+    {
+        unsafe { bindings::HeapAlloc(bindings::GetProcessHeap(), 0, bytes) as *mut u8 }
+    }
+    #[cfg(not(windows))]
+    {
+        // The logical string length can shrink. Keep the allocation size outside the ABI header.
+        let layout =
+            alloc::alloc::Layout::from_size_align(bytes.checked_add(PREFIX).unwrap(), ALIGN)
+                .unwrap();
+        unsafe {
+            let allocation = alloc::alloc::alloc(layout);
+            if allocation.is_null() {
+                return allocation;
+            }
+            allocation.cast::<usize>().write(layout.size());
+            allocation.add(PREFIX)
+        }
+    }
+}
+
+/// Frees a block previously returned by `heap_alloc`.
+///
+/// # Safety
+/// `ptr` must come from an unfreed `heap_alloc` call.
+unsafe fn heap_free(ptr: *mut u8) {
+    #[cfg(windows)]
+    {
+        unsafe {
+            bindings::HeapFree(bindings::GetProcessHeap(), 0, ptr as *mut _);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe {
+            let allocation = ptr.sub(PREFIX);
+            let bytes = allocation.cast::<usize>().read();
+            let layout = alloc::alloc::Layout::from_size_align(bytes, ALIGN).unwrap();
+            alloc::alloc::dealloc(allocation, layout);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+const ALIGN: usize = align_of::<HStringHeader>();
+
+#[cfg(not(windows))]
+const PREFIX: usize = size_of::<usize>().next_multiple_of(ALIGN);

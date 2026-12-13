@@ -12,7 +12,7 @@
 [package]
 edition = "2018"
 name = "clipboard-win"
-version = "5.4.3"
+version = "5.5.0"
 authors = ["Douman <douman@gmx.se>"]
 build = false
 include = [
@@ -48,6 +48,10 @@ std = ["error-code/std"]
 [lib]
 name = "clipboard_win"
 path = "src/lib.rs"
+
+[[test]]
+name = "enh_metafile"
+path = "tests/enh_metafile.rs"
 
 [[test]]
 name = "formats"

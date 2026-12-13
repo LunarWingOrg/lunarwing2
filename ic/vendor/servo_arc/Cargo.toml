@@ -10,9 +10,9 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
+edition = "2024"
 name = "servo_arc"
-version = "0.4.3"
+version = "0.5.0"
 authors = ["The Servo Project Developers"]
 build = false
 autolib = false
@@ -24,6 +24,16 @@ description = "A fork of std::sync::Arc with some extra functionality and withou
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/servo/stylo"
+resolver = "2"
+
+[features]
+default = ["track_alloc_size"]
+gecko_refcount_logging = []
+servo = [
+    "serde",
+    "track_alloc_size",
+]
+track_alloc_size = []
 
 [lib]
 name = "servo_arc"
@@ -35,12 +45,3 @@ optional = true
 
 [dependencies.stable_deref_trait]
 version = "1.0.0"
-
-[features]
-default = ["track_alloc_size"]
-gecko_refcount_logging = []
-servo = [
-    "serde",
-    "track_alloc_size",
-]
-track_alloc_size = []

@@ -1,56 +1,39 @@
-## Windows registry
+# windows-registry
 
-The [windows-registry](https://crates.io/crates/windows-registry) crate provides simple, safe, and efficient access to the Windows registry.
+Safe Windows registry access with owned keys and typed values.
 
-* [Getting started](https://kennykerr.ca/rust-getting-started/)
-* [Samples](https://github.com/microsoft/windows-rs/tree/master/crates/samples)
-* [Releases](https://github.com/microsoft/windows-rs/releases)
+- 📦 [crates.io](https://crates.io/crates/windows-registry)
+- 📖 [docs.rs](https://docs.rs/windows-registry)
+- 🧩 [Samples](https://github.com/microsoft/windows-rs/tree/master/crates/samples/registry)
+- 📁 [Source](https://github.com/microsoft/windows-rs/tree/master/crates/libs/registry)
 
-Start by adding the following to your Cargo.toml file:
+## Get started
 
 ```toml
-[dependencies.windows-registry]
-version = "0.6"
+[dependencies]
+windows-registry = "0.101"
 ```
-
-Read and write registry keys and values as needed:
 
 ```rust,no_run
 use windows_registry::*;
 
 fn main() -> Result<()> {
-    let key = CURRENT_USER.create("software\\windows-rs")?;
-
+    let key = CURRENT_USER.create(r"Software\windows-rs")?;
     key.set_u32("number", 123)?;
     key.set_string("name", "Rust")?;
-
     println!("{}", key.get_u32("number")?);
     println!("{}", key.get_string("name")?);
-
     Ok(())
 }
 ```
 
-Use the `options()` method for even more control:
+## Choose access and update values
 
-```rust,no_run
-use windows_registry::*;
+`open` requests read access; `create` opens or creates a key with read/write access. A returned
+`Key` closes its handle when dropped. Use `options()` for custom permissions.
 
-fn main() -> Result<()> {
-    let tx = Transaction::new()?;
+Use `CURRENT_USER` for per-user settings. Machine-wide locations under `LOCAL_MACHINE` may need
+elevation. A 32-bit process can see a different redirected view; choose `wow64_32` or `wow64_64`
+when multiple processes must address the same data.
 
-    let key = CURRENT_USER
-        .options()
-        .read()
-        .write()
-        .create()
-        .transaction(&tx)
-        .open("software\\windows-rs")?;
-
-    key.set_u32("name", 123)?;
-
-    tx.commit()?;
-
-    Ok(())
-}
-```
+Use `keys()` and `values()` to enumerate child keys and values.

@@ -1094,16 +1094,10 @@ impl Date {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
-    /// Since this uses
-    /// [`Disambiguation::Compatible`](crate::tz::Disambiguation::Compatible),
-    /// and since that also chooses the "later" time in a forward transition,
-    /// it follows that the date of the returned `ZonedDateTime` will always
-    /// match this civil date. (Unless there is a pathological time zone with a
-    /// 24+ hour transition forward.)
-    ///
-    /// But if a different disambiguation strategy is used, even when only
-    /// dealing with standard one hour transitions, the date returned can be
-    /// different:
+    /// When a forward transition skips midnight, this routine returns the
+    /// instant of the transition. A transition that skips the whole day can
+    /// therefore return a later date. To apply a disambiguation strategy to
+    /// a specific clock time, use a [`DateTime`]:
     ///
     /// ```
     /// use jiff::{civil::date, tz::TimeZone};
@@ -1124,14 +1118,11 @@ impl Date {
         self.to_zoned_datetime(tz)
     }
 
-    /// Converts a civil datetime to a [`ZonedDateTime`] datetime by adding the
-    /// given [`TimeZone`] and setting the clock time to midnight.
+    /// Returns the first instant of this date in the given [`TimeZone`].
     ///
-    /// This is a convenience function for
-    /// `date.to_datetime(midnight).to_zoned_datetime(tz)`. See
-    /// [`DateTime::to_zoned_datetime`] for more details. Note that ambiguous
-    /// datetimes are handled in the same way as
-    /// `DateTime::to_zoned_datetime`.
+    /// If a forward transition skips midnight, this returns the instant of
+    /// the transition. If that transition skips the whole date, the result
+    /// is on a later date.
     ///
     /// In the common case of a time zone being represented as a name string,
     /// like `Australia/Tasmania`, consider using [`Date::in_tz`]
@@ -1164,7 +1155,7 @@ impl Date {
         self,
         tz: TimeZone,
     ) -> Result<ZonedDateTime, Error> {
-        DateTime::from(self).to_zoned_datetime(tz)
+        Ok(tz.start_of_day(self)?.to_zoned_datetime(tz))
     }
 
     /// Given a [`Time`], this constructs a [`DateTime`] value with its time
@@ -1666,11 +1657,15 @@ impl Date {
         other: A,
     ) -> Result<Span, Error> {
         let args: DateDifference = other.into();
-        let span = -args.since_with_largest_unit(self)?;
+        let span = args.since_with_largest_unit(self)?;
         if args.rounding_may_change_span() {
-            span.round(args.round.relative(self))
+            // Keep calendar arithmetic in the direction from self to other.
+            // Negating before rounding measures a different calendar
+            // interval, since months and years vary in length.
+            span.round(args.round.negate_rounding_mode().relative(self))
+                .map(|span| -span)
         } else {
-            Ok(span)
+            Ok(-span)
         }
     }
 
@@ -3669,6 +3664,57 @@ mod tests {
         span_eq!(span, 144.days());
         let span = d2.since((Unit::Day, d1)).unwrap();
         span_eq!(span, -144.days());
+    }
+
+    // `since` must round the span from `self` to `other`, not its negation.
+    // The expected values match Temporal.
+    #[test]
+    fn since_rounds_in_direction_of_other() {
+        use crate::RoundMode;
+
+        // Temporal.PlainDate.from("2024-12-31").since("2024-03-31", {
+        //   largestUnit: "month", smallestUnit: "day",
+        //   roundingIncrement: 2, roundingMode: "floor",
+        // })
+        // // => P9M
+        let options = DateDifference::new(date(2024, 3, 31))
+            .largest(Unit::Month)
+            .smallest(Unit::Day)
+            .increment(2)
+            .mode(RoundMode::Floor);
+        span_eq!(date(2024, 12, 31).since(options).unwrap(), 9.months());
+
+        // Rounding the negated span would overflow the maximum date.
+        let options = DateDifference::new(date(9999, 3, 4))
+            .largest(Unit::Month)
+            .smallest(Unit::Month);
+        span_eq!(date(9999, 8, 31).since(options).unwrap(), 5.months());
+        let options = DateDifference::new(date(-9999, 8, 31))
+            .largest(Unit::Month)
+            .smallest(Unit::Month);
+        span_eq!(date(-9999, 3, 4).since(options).unwrap(), -5.months());
+
+        // Going back 29 days from 2024-03-02 is exactly one month, so
+        // rounding the negated span gives a different answer. `Ceil` and
+        // `Floor` also check that the rounding mode is negated.
+        let (x, y) = (date(2024, 3, 2), date(2024, 3, 31));
+        let cases = [
+            (RoundMode::Ceil, 0, 1),
+            (RoundMode::Floor, -1, 0),
+            (RoundMode::Expand, -1, 1),
+            (RoundMode::Trunc, 0, 0),
+        ];
+        for (mode, x_since_y, y_since_x) in cases {
+            let since = |d1: Date, d2: Date| {
+                let options = DateDifference::new(d2)
+                    .largest(Unit::Month)
+                    .smallest(Unit::Month)
+                    .mode(mode);
+                d1.since(options).unwrap()
+            };
+            span_eq!(since(x, y), x_since_y.months(), "{mode:?}");
+            span_eq!(since(y, x), y_since_x.months(), "{mode:?}");
+        }
     }
 
     #[test]

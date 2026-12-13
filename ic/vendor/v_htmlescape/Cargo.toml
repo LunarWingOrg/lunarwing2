@@ -10,10 +10,16 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
+edition = "2024"
 name = "v_htmlescape"
-version = "0.15.8"
+version = "0.17.0"
 authors = ["Juan Aguilar Santillana <mhpoin@gmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "The simd optimized HTML escaping code"
 documentation = "https://docs.rs/v_htmlescape"
 readme = "README.md"
@@ -23,17 +29,38 @@ keywords = [
     "simd",
 ]
 license = "MIT/Apache-2.0"
-repository = "https://github.com/botika/v_escape"
+repository = "https://github.com/zzau13/v_escape"
+resolver = "2"
 
 [package.metadata.docs.rs]
 all-features = true
 
-[dependencies.buf-min]
-version = "0.7"
-optional = true
-
-[features]
-bytes-buf = ["buf-min"]
-
 [badges.maintenance]
 status = "actively-developed"
+
+[features]
+alloc = ["v_escape-base/alloc"]
+bytes = ["v_escape-base/bytes"]
+default = [
+    "std",
+    "string",
+    "fmt",
+    "bytes",
+]
+fmt = ["v_escape-base/fmt"]
+std = [
+    "v_escape-base/std",
+    "alloc",
+]
+string = ["v_escape-base/string"]
+
+[lib]
+name = "v_htmlescape"
+path = "src/lib.rs"
+
+[[test]]
+name = "lib"
+path = "tests/lib.rs"
+
+[dependencies.v_escape-base]
+version = "0.1.0"

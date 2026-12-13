@@ -1,9 +1,9 @@
 [package]
 name = "aws-lc-rs"
 authors = ["AWS-LibCrypto"]
-version = "1.19.0"
+version = "1.20.0"
 # this crate re-exports whatever sys crate that was selected
-links = "aws_lc_rs_1_19_0_sys"
+links = "aws_lc_rs_1_20_0_sys"
 edition = "2021"
 rust-version = "1.71.0"
 keywords = ["crypto", "cryptography", "security"]
@@ -31,7 +31,7 @@ features = ["unstable", "legacy-des"]
 [features]
 alloc = []
 default = ["aws-lc-sys", "alloc", "ring-io", "ring-sig-verify"]
-ring-io = ["dep:untrusted"]
+ring-io = ["dep:untrusted", "alloc"]
 ring-sig-verify = ["dep:untrusted"]
 bindgen = ["aws-lc-sys?/bindgen", "aws-lc-fips-sys?/bindgen"]
 asan = ["aws-lc-sys?/asan", "aws-lc-fips-sys?/asan"]
@@ -49,8 +49,8 @@ fips = ["dep:aws-lc-fips-sys"]
 
 [dependencies]
 untrusted = { workspace = true, optional = true }
-aws-lc-sys = { version = "0.47.0", path = "../aws-lc-sys", default-features = false, optional = true }
-aws-lc-fips-sys = { version = "0.14.2", path = "../aws-lc-fips-sys", optional = true }
+aws-lc-sys = { version = "0.48.0", path = "../aws-lc-sys", default-features = false, optional = true }
+aws-lc-fips-sys = { version = "0.14.5", path = "../aws-lc-fips-sys", optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]

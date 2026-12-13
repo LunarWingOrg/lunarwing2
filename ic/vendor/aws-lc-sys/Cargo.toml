@@ -13,10 +13,10 @@
 edition = "2021"
 rust-version = "1.71.0"
 name = "aws-lc-sys"
-version = "0.47.0"
+version = "0.48.0"
 authors = ["AWS-LC"]
 build = "builder/main.rs"
-links = "aws_lc_0_47_0"
+links = "aws_lc_0_48_0"
 include = [
     "LICENSE",
     "/aws-lc/**/*.c",
@@ -64,6 +64,7 @@ include = [
     "/generated-include/**",
     "/include/**",
     "/src/**/*.rs",
+    "/sys-common/**/*.rs",
     "/tests/**/*.rs",
 ]
 autolib = false
@@ -77,7 +78,7 @@ license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause A
 repository = "https://github.com/aws/aws-lc-rs"
 
 [package.metadata.aws-lc-sys]
-commit-hash = "cd481c207e38f06aeb5766f4a1cdfce10a4c0af8"
+commit-hash = "aadfbaa4c5d9ca44715cba9848157354c56c21bb"
 
 [features]
 all-bindings = []
@@ -114,9 +115,6 @@ version = "0.1.54"
 
 [build-dependencies.dunce]
 version = "1.0.5"
-
-[build-dependencies.fs_extra]
-version = "1.3.0"
 
 [target."cfg(unix)".build-dependencies.pkg-config]
 version = "0.3.31"

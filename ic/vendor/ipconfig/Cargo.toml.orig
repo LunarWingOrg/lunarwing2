@@ -1,27 +1,30 @@
 [package]
 name = "ipconfig"
-version = "0.3.4"  # Remember to also update the html_root_url in lib.rs and the documentation links here and in README.md
-authors = ["Liran Ringel <liranringel@gmail.com>"]
+version = "0.3.5"
 description = "Get network adapters information and network configuration for windows."
-license = "MIT/Apache-2.0"
+license = "MIT OR Apache-2.0"
 keywords = ["ipconfig", "network", "adapter", "interface", "windows"]
 repository = "https://github.com/liranringel/ipconfig"
-homepage = "https://github.com/liranringel/ipconfig"
-documentation = "https://docs.rs/ipconfig/0.3.2/x86_64-pc-windows-msvc/ipconfig/"
+documentation = "https://docs.rs/ipconfig"
 readme = "README.md"
-edition = "2018"
-rust-version = "1.71"
-
-[badges]
-appveyor = { repository = "liranringel/ipconfig" }
+edition = "2024"
+rust-version = "1.85"
 
 [features]
 default = ["computer"]
 computer = ["dep:windows-registry", "dep:windows-result"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Registry"] }
 widestring = "1.0.2"
 socket2 = "0.6.0"
-windows-registry = { version = "0.6.1", optional = true }
-windows-result = { version = "0.4.1", optional = true }
+windows-registry = { version = "0.101", optional = true }
+windows-result = { version = "0.101", optional = true }
+windows-link = "0.101"
+
+[dev-dependencies]
+similar-asserts = "2"
+windows-bindgen = "0.103"
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc", "aarch64-pc-windows-msvc"]

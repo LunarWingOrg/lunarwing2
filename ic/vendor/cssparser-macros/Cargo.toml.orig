@@ -1,6 +1,6 @@
 [package]
 name = "cssparser-macros"
-version = "0.6.1"
+version = "0.7.1"
 authors = ["Simon Sapin <simon.sapin@exyr.org>"]
 description = "Procedural macros for cssparser"
 documentation = "https://docs.rs/cssparser-macros/"
@@ -13,5 +13,5 @@ path = "lib.rs"
 proc-macro = true
 
 [dependencies]
-quote = "1"
-syn = {version = "2", features = ["full", "extra-traits"]}
+quote = "1.0.29"
+syn = { version = ">=2,<4", features = ["full", "extra-traits"] }

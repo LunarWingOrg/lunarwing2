@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.71"
+edition = "2024"
+rust-version = "1.85"
 name = "console"
-version = "0.16.6"
+version = "0.16.8"
 build = false
 include = [
     "CHANGELOG.md",
@@ -29,7 +29,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "A terminal and console abstraction for Rust"
-homepage = "https://github.com/console-rs/console"
 documentation = "https://docs.rs/console"
 readme = "README.md"
 keywords = [
@@ -80,14 +79,14 @@ default-features = false
 [dev-dependencies.regex]
 version = "1.4.2"
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies.similar-asserts]
+version = "2"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies.windows-bindgen]
+version = "0.103"
+
 [target."cfg(windows)".dependencies.encode_unicode]
 version = "1"
 
-[target."cfg(windows)".dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_System_Console",
-    "Win32_Storage_FileSystem",
-    "Win32_UI_Input_KeyboardAndMouse",
-]
+[target."cfg(windows)".dependencies.windows-link]
+version = "0.101"

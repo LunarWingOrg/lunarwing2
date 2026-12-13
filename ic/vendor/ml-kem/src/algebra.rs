@@ -1,11 +1,14 @@
-use crate::{
-    B32,
-    crypto::{PRF, PrfOutput, XOF},
-    param::CbdSamplingSize,
-};
-use array::{Array, ArraySize, typenum::U256};
-use module_lattice::{Encode, Field, MultiplyNtt, Truncate};
+use crate::{B32, crypto::PrfOutput, param::CbdSamplingSize};
+use array::{Array, ArraySize, typenum::U1};
+use module_lattice::{Field, MultiplyNtt};
 use sha3::digest::XofReader;
+
+mod montgomery;
+mod parallel;
+
+pub(crate) use montgomery::{
+    PreparedNtt, matrix_multiply, matrix_transpose_multiply, multiply_accumulate, prepare,
+};
 
 module_lattice::define_field!(BaseField, u16, u32, u64, 3329);
 
@@ -58,21 +61,16 @@ pub(crate) fn sample_ntt(B: &mut impl XofReader) -> NttPolynomial {
 /// new number of coefficients (Algorithm 7, steps 3-15).
 fn rej_uniform(coeffs: &mut [Elem; 256], mut n: usize, bytes: &[u8]) -> usize {
     for b in bytes.chunks_exact(3) {
-        if n == coeffs.len() {
-            break;
-        }
-
         let d1 = Int::from(b[0]) + ((Int::from(b[1]) & 0xf) << 8);
         let d2 = (Int::from(b[1]) >> 4) + (Int::from(b[2]) << 4);
 
-        if d1 < BaseField::Q {
-            coeffs[n] = Elem::new(d1);
-            n += 1;
-        }
-
-        if d2 < BaseField::Q && n < coeffs.len() {
-            coeffs[n] = Elem::new(d2);
-            n += 1;
+        for d in [d1, d2] {
+            let Some(slot) = coeffs.get_mut(n) else {
+                return n;
+            };
+            // A rejected candidate leaves its slot available for the next write.
+            *slot = Elem::new(d);
+            n += usize::from(d < BaseField::Q);
         }
     }
 
@@ -80,49 +78,41 @@ fn rej_uniform(coeffs: &mut [Elem; 256], mut n: usize, bytes: &[u8]) -> usize {
 }
 
 pub(crate) fn matrix_sample_ntt<K: ArraySize>(rho: &B32, transpose: bool) -> NttMatrix<K> {
-    NttMatrix::new(Array::from_fn(|i| {
-        NttVector::new(Array::from_fn(|j| {
-            let (i, j) = if transpose { (j, i) } else { (i, j) };
-            let mut xof = XOF(rho, Truncate::truncate(j), Truncate::truncate(i));
-            sample_ntt(&mut xof)
-        }))
-    }))
+    parallel::matrix_sample_ntt(rho, transpose)
 }
 
 /// Algorithm 8: `SamplePolyCBD_eta(B)`
 ///
-/// To avoid all the bitwise manipulation in the algorithm as written, we reuse the logic in
-/// `ByteDecode`.  We decode the PRF output into integers with `2 * eta` bits, then use
-/// `count_ones` to perform the summation described in the algorithm.
+/// Bits are summed in parallel within a word (SWAR), as in the CRYSTALS-Kyber reference code.
+/// Each `eta` bytes hold four coefficients.
 ///
 /// The PRF output is secret, so each coefficient is computed arithmetically: no memory access
 /// or branch depends on the sampled bits (in particular, there is no lookup table).
+#[allow(clippy::cast_possible_truncation, reason = "x and y are at most eta")]
 pub(crate) fn sample_poly_cbd<Eta>(B: &PrfOutput<Eta>) -> Polynomial
 where
     Eta: CbdSamplingSize,
 {
-    let vals: Polynomial = Encode::<Eta::SampleSize>::decode(B);
-    Polynomial::new(
-        vals.0
+    let eta = Eta::USIZE;
+    let ones: u32 = (0..8).fold(0, |m, k| m | (1 << (k * eta)));
+    let field: u32 = (1 << eta) - 1;
+
+    let mut f = [0i16; 256];
+    for (bytes, coeffs) in B.chunks_exact(eta).zip(f.chunks_exact_mut(4)) {
+        let t = bytes
             .iter()
-            .map(|val| cbd_coefficient::<Eta>(val.0))
-            .collect(),
-    )
-}
+            .rev()
+            .fold(0u32, |t, &b| (t << 8) | u32::from(b));
+        let d = (0..eta).fold(0, |d, k| d + ((t >> k) & ones));
 
-/// Map `2 * eta` sampled bits to a CBD coefficient: the number of ones in the low `eta` bits
-/// minus the number of ones in the high `eta` bits, reduced mod `q`.
-fn cbd_coefficient<Eta>(bits: Int) -> Elem
-where
-    Eta: CbdSamplingSize,
-{
-    let low_mask: Int = (1 << Eta::USIZE) - 1;
-    let x = <Int as Truncate<u32>>::truncate((bits & low_mask).count_ones());
-    let y = <Int as Truncate<u32>>::truncate((bits >> Eta::USIZE).count_ones());
+        for (j, c) in coeffs.iter_mut().enumerate() {
+            let x = (d >> (2 * eta * j)) & field;
+            let y = (d >> (2 * eta * j + eta)) & field;
+            *c = x as i16 - y as i16;
+        }
+    }
 
-    // x, y <= eta, so `x + Q - y` is in `[Q - eta, Q + eta]` and one conditional subtraction
-    // fully reduces it.
-    Elem::new(BaseField::small_reduce(x + BaseField::Q - y))
+    Polynomial::new(montgomery::canonicalize(&f))
 }
 
 pub(crate) fn sample_poly_vec_cbd<Eta, K>(sigma: &B32, start_n: u8) -> Vector<K>
@@ -130,12 +120,35 @@ where
     Eta: CbdSamplingSize,
     K: ArraySize,
 {
-    Vector::new(Array::from_fn(|i| {
-        let i: u8 = Truncate::truncate(i);
-        let N = start_n + i;
-        let prf_output = PRF::<Eta>(sigma, N);
-        sample_poly_cbd::<Eta>(&prf_output)
-    }))
+    parallel::sample_poly_vec_cbd::<Eta, K>(sigma, start_n)
+}
+
+/// Algorithm 6: `ByteDecode_12` on the 384 bytes of one polynomial, written to `out`.
+///
+/// Each value is reduced modulo `q`, as the algorithm requires for `d = 12`. The input can be a
+/// secret key, so the reduction is arithmetic. Sixteen coefficients are in flight at a time, which
+/// keeps the stack frame small.
+#[allow(clippy::cast_possible_wrap, reason = "Q is below 2^15")]
+#[allow(clippy::cast_sign_loss, reason = "the value is in [0, q)")]
+#[inline(never)]
+pub(crate) fn byte_decode_12(bytes: &[u8], out: &mut NttPolynomial) {
+    const Q: i16 = BaseField::Q as i16;
+    debug_assert_eq!(bytes.len(), 384);
+
+    for (coefficients, bytes) in out.0.chunks_exact_mut(16).zip(bytes.chunks_exact(24)) {
+        // A 12-bit value less `q` is in `[-q, q)`.
+        let mut f = [0i16; 16];
+        for (pair, b) in f.chunks_exact_mut(2).zip(bytes.chunks_exact(3)) {
+            pair[0] = (i16::from(b[0]) | (i16::from(b[1] & 0xf) << 8)) - Q;
+            pair[1] = (i16::from(b[1] >> 4) | (i16::from(b[2]) << 4)) - Q;
+        }
+        // The masks are opaque, as in `canonicalize`, so that no select is formed from them.
+        let mut masks = f.map(|x| x >> 15);
+        core::hint::black_box(&mut masks);
+        for ((coefficient, x), mask) in coefficients.iter_mut().zip(f).zip(masks) {
+            *coefficient = Elem::new((x + (mask & Q)) as u16);
+        }
+    }
 }
 
 /// The Number Theoretic Transform (NTT) is a variant of the Discrete Fourier Transform (DFT)
@@ -146,44 +159,12 @@ pub(crate) trait Ntt {
     fn ntt(&self) -> Self::Output;
 }
 
-/// One layer of the forward NTT butterfly.
-///
-/// `LEN` is the butterfly half-length and `ITERATIONS = 128 / LEN` is the number of
-/// butterfly groups in the layer. Making both compile-time constants lets the compiler
-/// eliminate the iterator length calculation (`256 / (2 * LEN)`) that `step_by` would
-/// otherwise compute with a `UDIV` instruction.
-#[inline(always)]
-fn ntt_layer<const LEN: usize, const ITERATIONS: usize>(f: &mut Array<Elem, U256>, k: &mut usize) {
-    for i in 0..ITERATIONS {
-        let start = i * 2 * LEN;
-        let zeta = ZETA_POW_BITREV[*k];
-        *k += 1;
-
-        for j in start..(start + LEN) {
-            let t = zeta * f[j + LEN];
-            f[j + LEN] = f[j] - t;
-            f[j] = f[j] + t;
-        }
-    }
-}
-
 /// Algorithm 9: `NTT`
 impl Ntt for Polynomial {
     type Output = NttPolynomial;
 
     fn ntt(&self) -> NttPolynomial {
-        let mut k = 1;
-        let mut f = self.0;
-
-        ntt_layer::<128, 1>(&mut f, &mut k);
-        ntt_layer::<64, 2>(&mut f, &mut k);
-        ntt_layer::<32, 4>(&mut f, &mut k);
-        ntt_layer::<16, 8>(&mut f, &mut k);
-        ntt_layer::<8, 16>(&mut f, &mut k);
-        ntt_layer::<4, 32>(&mut f, &mut k);
-        ntt_layer::<2, 64>(&mut f, &mut k);
-
-        f.into()
+        montgomery::ntt(&self.0)
     }
 }
 
@@ -191,8 +172,25 @@ impl<K: ArraySize> Ntt for Vector<K> {
     type Output = NttVector<K>;
 
     fn ntt(&self) -> NttVector<K> {
-        NttVector::new(self.0.iter().map(Ntt::ntt).collect())
+        NttVector::new(Array::from_fn(|i| self.0[i].ntt()))
     }
+}
+
+/// `a + b` in `R_q`.
+pub(crate) fn poly_add(a: &Polynomial, b: &Polynomial) -> Polynomial {
+    Polynomial::new(montgomery::add(&a.0, &b.0))
+}
+
+/// `a - b` in `R_q`.
+pub(crate) fn poly_sub(a: &Polynomial, b: &Polynomial) -> Polynomial {
+    Polynomial::new(montgomery::sub(&a.0, &b.0))
+}
+
+/// `a + b` for vectors over `T_q`.
+pub(crate) fn ntt_vector_add<K: ArraySize>(a: &NttVector<K>, b: &NttVector<K>) -> NttVector<K> {
+    NttVector::new(Array::from_fn(|i| {
+        NttPolynomial::new(montgomery::add(&a.0[i].0, &b.0[i].0))
+    }))
 }
 
 /// The inverse NTT is the reverse of the Number Theoretic Transform, converting coefficient-wise
@@ -203,44 +201,12 @@ pub(crate) trait NttInverse {
     fn ntt_inverse(&self) -> Self::Output;
 }
 
-/// One layer of the inverse NTT butterfly.
-///
-/// See [`ntt_layer`] for the rationale behind the const generics.
-#[inline(always)]
-fn ntt_inverse_layer<const LEN: usize, const ITERATIONS: usize>(
-    f: &mut Array<Elem, U256>,
-    k: &mut usize,
-) {
-    for i in 0..ITERATIONS {
-        let start = i * 2 * LEN;
-        let zeta = ZETA_POW_BITREV[*k];
-        *k -= 1;
-
-        for j in start..(start + LEN) {
-            let t = f[j];
-            f[j] = t + f[j + LEN];
-            f[j + LEN] = zeta * (f[j + LEN] - t);
-        }
-    }
-}
-
 /// Algorithm 10: `NTT^{-1}`
 impl NttInverse for NttPolynomial {
     type Output = Polynomial;
 
     fn ntt_inverse(&self) -> Polynomial {
-        let mut f: Array<Elem, U256> = self.0.clone();
-        let mut k = 127;
-
-        ntt_inverse_layer::<2, 64>(&mut f, &mut k);
-        ntt_inverse_layer::<4, 32>(&mut f, &mut k);
-        ntt_inverse_layer::<8, 16>(&mut f, &mut k);
-        ntt_inverse_layer::<16, 8>(&mut f, &mut k);
-        ntt_inverse_layer::<32, 4>(&mut f, &mut k);
-        ntt_inverse_layer::<64, 2>(&mut f, &mut k);
-        ntt_inverse_layer::<128, 1>(&mut f, &mut k);
-
-        Elem::new(3303) * &Polynomial::new(f)
+        Polynomial::new(montgomery::ntt_inverse(&self.0))
     }
 }
 
@@ -248,49 +214,16 @@ impl<K: ArraySize> NttInverse for NttVector<K> {
     type Output = Vector<K>;
 
     fn ntt_inverse(&self) -> Vector<K> {
-        Vector::new(self.0.iter().map(NttInverse::ntt_inverse).collect())
+        Vector::new(Array::from_fn(|i| self.0[i].ntt_inverse()))
     }
 }
 
 /// Algorithm 11: `MultiplyNTTs`
 impl MultiplyNtt for BaseField {
     fn multiply_ntt(lhs: &NttPolynomial, rhs: &NttPolynomial) -> NttPolynomial {
-        let mut out = NttPolynomial::new(Array::default());
-
-        for i in 0..128 {
-            let (c0, c1) = base_case_multiply(
-                lhs.0[2 * i],
-                lhs.0[2 * i + 1],
-                rhs.0[2 * i],
-                rhs.0[2 * i + 1],
-                i,
-            );
-
-            out.0[2 * i] = c0;
-            out.0[2 * i + 1] = c1;
-        }
-
-        out
+        let lhs = NttVector::<U1>::new(Array([lhs.clone()]));
+        multiply_accumulate(&lhs, &Array([PreparedNtt::new(rhs)]))
     }
-}
-
-/// Algorithm 12: `BaseCaseMultiply`
-///
-/// This is a hot loop.  We promote to u64 so that we can do the absolute minimum number of
-/// modular reductions, since these are the expensive operation.
-#[inline]
-fn base_case_multiply(a0: Elem, a1: Elem, b0: Elem, b1: Elem, i: usize) -> (Elem, Elem) {
-    let a0 = u32::from(a0.0);
-    let a1 = u32::from(a1.0);
-    let b0 = u32::from(b0.0);
-    let b1 = u32::from(b1.0);
-    let g = u32::from(GAMMA[i].0);
-
-    let b1g = u32::from(BaseField::barrett_reduce(b1 * g));
-
-    let c0 = BaseField::barrett_reduce(a0 * b0 + a1 * b1g);
-    let c1 = BaseField::barrett_reduce(a0 * b1 + a1 * b0);
-    (Elem::new(c0), Elem::new(c1))
 }
 
 /// Since the powers of zeta used in the `NTT` and `MultiplyNTTs` are fixed, we use pre-computed
@@ -358,11 +291,12 @@ const GAMMA: [Elem; 128] = {
 mod test {
     use super::{
         Array, B32, BaseField, Elem, Field, Int, Ntt, NttInverse, NttMatrix, NttPolynomial,
-        NttVector, PRF, Polynomial, U256, XOF,
+        NttVector, Polynomial, U1,
     };
+    use crate::crypto::{PRF, XOF};
     use array::{
         ArraySize, Flatten,
-        typenum::{U2, U3, U8},
+        typenum::{U2, U3, U8, U256},
     };
 
     /// A polynomial with only a scalar component, to make simple test cases
@@ -394,6 +328,136 @@ mod test {
         NttMatrix::new(Array::from_fn(|i| {
             NttVector::new(Array::from_fn(|j| matrix.0[j].0[i].clone()))
         }))
+    }
+
+    #[test]
+    fn matrix_transpose_multiply() {
+        let rho = B32::from([7; 32]);
+        let a: NttMatrix<U3> = super::matrix_sample_ntt(&rho, false);
+        let v: NttVector<U3> =
+            super::matrix_sample_ntt::<U3>(&B32::from([8; 32]), false).0[0].clone();
+        let v = super::prepare(&v);
+        assert_eq!(
+            super::matrix_transpose_multiply(&a.0, &v),
+            super::matrix_multiply(&matrix_transpose(&a).0, &v)
+        );
+        assert_eq!(
+            super::matrix_transpose_multiply(&a.0, &v),
+            super::matrix_multiply(&super::matrix_sample_ntt::<U3>(&rho, true).0, &v)
+        );
+    }
+
+    /// Algorithm 9 over `Elem`. Test oracle.
+    pub(super) fn ntt_reference(p: &Polynomial) -> NttPolynomial {
+        let mut f = p.0;
+        let mut k = 1;
+        let mut len = 128;
+        while len >= 2 {
+            for start in (0..256).step_by(2 * len) {
+                let zeta = super::ZETA_POW_BITREV[k];
+                k += 1;
+                for j in start..(start + len) {
+                    let t = zeta * f[j + len];
+                    f[j + len] = f[j] - t;
+                    f[j] = f[j] + t;
+                }
+            }
+            len /= 2;
+        }
+        NttPolynomial::new(f)
+    }
+
+    /// Algorithm 10 over `Elem`. Test oracle.
+    pub(super) fn ntt_inverse_reference(p: &NttPolynomial) -> Polynomial {
+        let mut f = p.0.clone();
+        let mut k = 127;
+        let mut len = 2;
+        while len <= 128 {
+            for start in (0..256).step_by(2 * len) {
+                let zeta = super::ZETA_POW_BITREV[k];
+                k -= 1;
+                for j in start..(start + len) {
+                    let t = f[j];
+                    f[j] = t + f[j + len];
+                    f[j + len] = zeta * (f[j + len] - t);
+                }
+            }
+            len *= 2;
+        }
+        Elem::new(3303) * &Polynomial::new(f)
+    }
+
+    /// Algorithms 11 and 12 over `Elem`, summed over a vector. Test oracle.
+    pub(super) fn multiply_accumulate_reference<K: ArraySize>(
+        a: &NttVector<K>,
+        b: &NttVector<K>,
+    ) -> NttPolynomial {
+        let mut out = NttPolynomial::default();
+        for (a, b) in a.0.iter().zip(b.0.iter()) {
+            for i in 0..128 {
+                let (a0, a1) = (a.0[2 * i], a.0[2 * i + 1]);
+                let (b0, b1) = (b.0[2 * i], b.0[2 * i + 1]);
+                let gamma = super::GAMMA[i];
+                out.0[2 * i] = out.0[2 * i] + a0 * b0 + a1 * b1 * gamma;
+                out.0[2 * i + 1] = out.0[2 * i + 1] + a0 * b1 + a1 * b0;
+            }
+        }
+        out
+    }
+
+    /// Deterministic pseudo-random polynomial.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::integer_division_remainder_used
+    )]
+    pub(super) fn pseudo_random_poly(seed: u64) -> Array<Elem, U256> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        Array::from_fn(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            Elem::new(((x >> 16) % u64::from(BaseField::Q)) as Int)
+        })
+    }
+
+    #[test]
+    #[allow(clippy::integer_division_remainder_used, reason = "test inputs")]
+    fn montgomery_kernels_match_reference() {
+        const FILLS: [Int; 4] = [0, 1, BaseField::Q - 1, (BaseField::Q - 1) / 2];
+        let inputs: [Array<Elem, U256>; 210] = core::array::from_fn(|n| match n {
+            0..200 => pseudo_random_poly(n as u64),
+            200..204 => Array::from_fn(|_| Elem::new(FILLS[n - 200])),
+            _ => Array::from_fn(|i| {
+                Elem::new(if (i + n) % 2 == 0 {
+                    BaseField::Q - 1
+                } else {
+                    0
+                })
+            }),
+        });
+
+        for coeffs in &inputs {
+            let p = Polynomial::new(*coeffs);
+            assert_eq!(p.ntt(), ntt_reference(&p));
+
+            let p_hat = NttPolynomial::new(*coeffs);
+            assert_eq!(p_hat.ntt_inverse(), ntt_inverse_reference(&p_hat));
+        }
+
+        for pair in inputs.chunks_exact(6) {
+            let a: NttVector<U3> = NttVector::new(Array::from_fn(|i| NttPolynomial::new(pair[i])));
+            let b: NttVector<U3> =
+                NttVector::new(Array::from_fn(|i| NttPolynomial::new(pair[i + 3])));
+            assert_eq!(
+                super::multiply_accumulate(&a, &super::prepare(&b)),
+                multiply_accumulate_reference(&a, &b)
+            );
+            assert_eq!(&a.0[0] * &b.0[0], {
+                let a1: NttVector<U1> = NttVector::new(Array([a.0[0].clone()]));
+                let b1: NttVector<U1> = NttVector::new(Array([b.0[0].clone()]));
+                multiply_accumulate_reference(&a1, &b1)
+            });
+        }
     }
 
     #[test]
@@ -600,6 +664,30 @@ mod test {
     }
 
     #[test]
+    #[allow(clippy::cast_possible_truncation, reason = "the value is below 256")]
+    #[allow(clippy::integer_division_remainder_used, reason = "test inputs")]
+    fn byte_decode_12_of_every_value() {
+        use module_lattice::{Encode, EncodedPolynomial};
+
+        for offset in 0..4096u16 {
+            let values: [u16; 256] = core::array::from_fn(|i| (offset + 17 * i as u16) % 4096);
+            let mut encoded = EncodedPolynomial::<array::typenum::U12>::default();
+            for (bytes, pair) in encoded.chunks_exact_mut(3).zip(values.chunks_exact(2)) {
+                let packed = u32::from(pair[0]) | (u32::from(pair[1]) << 12);
+                bytes.copy_from_slice(&packed.to_le_bytes()[..3]);
+            }
+
+            let mut decoded = NttPolynomial::default();
+            super::byte_decode_12(&encoded, &mut decoded);
+            for (coefficient, value) in decoded.0.iter().zip(values) {
+                assert_eq!(coefficient.0, value % BaseField::Q);
+            }
+            let generic: NttPolynomial = Encode::<array::typenum::U12>::decode(&encoded);
+            assert_eq!(decoded, generic);
+        }
+    }
+
+    #[test]
     fn sample_ntt_matches_reference() {
         let mut needed_extra_blocks = 0;
         for seed in 0..2000u16 {
@@ -633,21 +721,54 @@ mod test {
         test_sample(&sample, &CBD3);
     }
 
-    /// Check `cbd_coefficient` against Algorithm 8 (`x - y mod q`, where `x` and `y` are the sums
-    /// of the first and last `eta` bits) for every possible input.
-    #[test]
+    /// Algorithm 8 as written in FIPS 203. Test oracle.
     #[allow(
         clippy::integer_division_remainder_used,
         reason = "test oracle on public values"
     )]
-    fn cbd_coefficient_matches_definition() {
+    fn sample_poly_cbd_reference<Eta: crate::param::CbdSamplingSize>(
+        B: &crate::crypto::PrfOutput<Eta>,
+    ) -> Polynomial {
+        let eta = Eta::USIZE;
+        let bit = |i: usize| Int::from((B[i / 8] >> (i % 8)) & 1);
+        Polynomial::new(Array::from_fn(|i| {
+            let x: Int = (0..eta).map(|j| bit(2 * i * eta + j)).sum();
+            let y: Int = (0..eta).map(|j| bit(2 * i * eta + eta + j)).sum();
+            Elem::new((x + BaseField::Q - y) % BaseField::Q)
+        }))
+    }
+
+    /// Every `2 * eta`-bit pattern in every position, plus PRF outputs.
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::integer_division_remainder_used,
+        reason = "test inputs"
+    )]
+    fn sample_poly_cbd_matches_definition() {
         fn check<Eta: crate::param::CbdSamplingSize>() {
-            let eta = Eta::U32;
-            for bits in 0..(1u16 << (2 * eta)) {
-                let x: u16 = (0..eta).map(|i| (bits >> i) & 1).sum();
-                let y: u16 = (eta..2 * eta).map(|i| (bits >> i) & 1).sum();
-                let expected = (x + BaseField::Q - y) % BaseField::Q;
-                assert_eq!(super::cbd_coefficient::<Eta>(bits), Elem::new(expected));
+            let width = 2 * Eta::USIZE;
+            for offset in 0..(1 << width) {
+                let mut B = crate::crypto::PrfOutput::<Eta>::default();
+                for i in 0..256 {
+                    let pattern = (i + offset) % (1 << width);
+                    for j in 0..width {
+                        let pos = i * width + j;
+                        B[pos / 8] |= (((pattern >> j) & 1) as u8) << (pos % 8);
+                    }
+                }
+                assert_eq!(
+                    super::sample_poly_cbd::<Eta>(&B),
+                    sample_poly_cbd_reference::<Eta>(&B)
+                );
+            }
+
+            for seed in 0..64u8 {
+                let B = PRF::<Eta>(&B32::from([seed; 32]), seed);
+                assert_eq!(
+                    super::sample_poly_cbd::<Eta>(&B),
+                    sample_poly_cbd_reference::<Eta>(&B)
+                );
             }
         }
 

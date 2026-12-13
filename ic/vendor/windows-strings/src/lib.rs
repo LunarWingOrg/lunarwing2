@@ -1,12 +1,25 @@
 #![doc = include_str!("../readme.md")]
-#![cfg(windows)]
-#![debugger_visualizer(natvis_file = "../windows-strings.natvis")]
+#![cfg_attr(
+    windows,
+    debugger_visualizer(natvis_file = "../windows-strings.natvis")
+)]
 #![cfg_attr(all(not(feature = "std")), no_std)]
+
+// `HSTRING` and its supporting types are cross-platform: the only Win32 dependency is the
+// heap allocator, which `hstring_header` swaps at compile time. On Windows it uses the
+// process heap (so HSTRINGs interoperate with native code); elsewhere it uses the Rust
+// global allocator.
+//
+// `BSTR` and the `bindings` module are inherently Win32 - `BSTR` is part of the OLE
+// Automation ABI and must use `SysAllocStringLen`/`SysFreeString` so callers across the
+// FFI boundary can free strings allocated here - and therefore stay gated to Windows.
 
 extern crate alloc;
 use alloc::string::String;
 
+#[cfg(windows)]
 mod bstr;
+#[cfg(windows)]
 pub use bstr::*;
 
 mod hstring;
@@ -18,6 +31,8 @@ pub use hstring_builder::*;
 mod hstring_header;
 use hstring_header::*;
 
+#[cfg(windows)]
+#[expect(non_camel_case_types, clippy::upper_case_acronyms)]
 mod bindings;
 
 mod decode;
@@ -42,5 +57,5 @@ mod pwstr;
 pub use pwstr::*;
 
 unsafe extern "C" {
-    fn strlen(s: PCSTR) -> usize;
+    fn strlen(s: *const core::ffi::c_char) -> usize;
 }
