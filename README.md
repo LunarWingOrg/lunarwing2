@@ -47,11 +47,17 @@ LunarWing is a self-hosted, privacy-focused AI agent runtime written in Rust. It
 
 **A real security model for tools.** MCP-over-WASM servers run as sandboxed component actors with no ambient filesystem, network, or process access, bounded by memory, fuel, and time limits. Host stdio servers can be sandboxed with seccomp, Landlock, and network isolation, and pinned artifacts are verified before execution. An optional marketplace trust stack adds signed manifests, dependency lockfiles, and revocation lists. Automatic npm/pip package installation stays disabled by design. Details: [MCP overall status](docs/ops/MCP_OVERALL_STATUS.md).
 
+**Installed extensions you can verify.** A WASM tool or channel is an installed artifact in the tenant state directory, and it can silently lag the daemon if it is never rebuilt. Each install records the artifact's own package version, its SHA-256 and size, and whether the install rebuilt it, so `verify-extensions` can check what is actually installed against the checkout and `refresh-extensions` can bring it forward. Verification treats tenant-writable records as untrusted and constrains artifact paths. Periodic refresh is opt-in. Provenance does not attest arbitrary external builds. Details: [extension artifact refresh](docs/guides/EXTENSION-ARTIFACT-REFRESH.md).
+
+**Workers that do not self-expose.** LunarWing owns every public exposure path; external workers never open their own inbound path or publish session content to third-party share services. Health listeners default to loopback across all worker lanes, and Pebble refuses a routable health bind at startup unless `HEALTH_BIND_HOST_ALLOW_ROUTABLE=1` is set deliberately. The only legitimate instruction channel is daemon job dispatch → in-container bridge → the worker's agent API on loopback. Those checks are detection and configuration safeguards, not containment against a compromised agent — the egress allowlist is. Details: [worker containers](docs/ops/WORKER-CONTAINERS.md).
+
 **Sandboxed execution and networking.** On Linux, the generic shell defaults to kernel-enforced `proxy-enforced` networking: the container has no direct egress and reaches only allowlisted public HTTP(S) destinations through a per-execution relay. Optional [per-call capability manifests](docs/guides/SANDBOX_CAPABILITY_MANIFEST.md) can only narrow host-approved filesystem, network, and resource limits; an explicit Git extension grants credential-free access to operator-approved remotes. Opt-in [tunnel networking](docs/guides/SANDBOX_TUNNEL_NETWORKING.md) provides egress-only NetBird or WireGuard connectivity with verified nftables rules and no new inbound flows.
 
 **Memory and learning.** Workspace memory gives agents durable, file-like documents with hybrid keyword and vector search. The native [Study-Notes knowledge store](ic/src/workspace/README.md#study-notes-knowledge-store) adds provenance-aware notes with staleness tracking. Skills provide reusable prompt-driven capabilities, with optional self-improvement missions that stay proposals until a user approves them.
 
-**Automation and health.** An optional reflex compiler turns recurring prompts into WASM fast paths. An opt-in [multi-agent coordination pipeline](docs/proposals/MULTIAGENTTEAMORCHESTRATION/DEPLOYMENT.md) adds policy, secret detection, and rate limiting for designated rooms. Detached turns earn bounded late-completion time from completed tool actions, while read-only runtime calibration reports observed tool and LLM timings without changing behavior by default. The bundled [infrastructure health system](ic-infrastructure-health-check/README.md) checks services, filesystems, and worker egress, can remediate services with backoff and flapping protection, and exports Prometheus metrics — on both systemd and OpenRC.
+**Automation and health.** An optional reflex compiler turns recurring prompts into WASM fast paths. An opt-in [multi-agent coordination pipeline](docs/proposals/MULTIAGENTTEAMORCHESTRATION/DEPLOYMENT.md) adds policy, secret detection, and rate limiting for designated rooms. Detached turns earn bounded late-completion time from completed tool actions, while read-only runtime calibration reports observed tool and LLM timings without changing behavior by default. The bundled [infrastructure health system](ic-infrastructure-health-check/README.md) checks services, filesystems, and worker egress, can remediate services with backoff and flapping protection, and exports Prometheus metrics — on both systemd and OpenRC. Its evidence distinguishes a missing escalation-paging configuration from notifications an operator deliberately disabled, and a [post-smoke health probe](docs/ops/POSTSMOKE-HEALTH-PROBE.md) re-checks a tenant after workload testing so a run that passed readiness and then degraded cannot be reported as clean.
+
+**Post-quantum key exchange.** SSH, outbound TLS, and PostgreSQL TLS each negotiate on a three-valued policy — `hybrid-first` (the default, offering hybrid PQ key exchange with a documented classical fallback), `hybrid-required` (fails closed on a classical session), and `classical-only` (a migration escape hatch). Downgrades are never silent: the negotiated result is classified against the configured policy and logged or refused. This covers key establishment only — not SSH authentication, OMEMO, every tunnel, or deployment-managed TLS termination. What each path actually negotiates, with evidence, is recorded in the [cryptographic algorithm inventory](docs/security/crypto-inventory.md).
 
 **Model providers.** Local Ollama and OpenAI-compatible endpoints (including gateways like TensorZero), with declarative provider overrides, response caching, failover, and bounded retry budgets. Browser and Wingtip clients can opt into streamed reasoning updates.
 
@@ -86,7 +92,7 @@ Prefer the terminal? The [Python onboarding CLI](lunarwing_mt_onboard/README.md)
 
 ## Upgrades and migration
 
-The GUI upgrade workflow wraps `upgrade-tenant`, accepting a branch, tag, or commit, with PostgreSQL backup and unit rendering on by default. Upgrades build candidate worker and sandbox images before stopping the tenant, refresh enabled worker containers after promotion, and retain previous image IDs for rollback.
+The GUI upgrade workflow wraps `upgrade-tenant`, accepting a branch, tag, or commit, with PostgreSQL backup and unit rendering on by default. Upgrades build candidate worker and sandbox images before stopping the tenant, refresh enabled worker containers after promotion, and retain previous image IDs for rollback. Rebuild the daemon, the XMPP bridge, and enabled WASM extensions as part of an upgrade: an installed extension is a separate artifact that does not move with the daemon binary, and `verify-extensions <tenant>` / `refresh-extensions <tenant>` tell you what is actually installed. A successful rollback does not mean the forward upgrade completed.
 
 Moving a v1 tenant to v2 uses a staged Kawarimi export/import: rehearse on a separate v2 deployment, validate the restored tenant, and stop the old daemon and bridge before cutover when both sides share an XMPP identity. Bundles are AES-256 encrypted, and import mints fresh gateway and webhook tokens. Back up first and delete bundles after verification. Runbooks: [machine migration](docs/ops/MT-MACHINE-MIGRATION.md), [legacy notes](docs/ops/MT-LEGACY-UPGRADE-NOTES.md).
 
@@ -110,7 +116,10 @@ More surfaces: [Rust and browser E2E](ic/tests/e2e/README.md) · [external worke
 | Architecture | [docs/architecture/](docs/architecture/) |
 | Operator guides | [docs/guides/](docs/guides/) |
 | Production operations | [docs/ops/](docs/ops/) |
+| Security | [docs/security/](docs/security/) |
+| Research | [docs/research/](docs/research/) |
 | Release notes | [docs/releases/](docs/releases/) |
+| Release review runbook | [docs/reviews/](docs/reviews/) |
 | Known bugs and status | [docs/bugs/README.md](docs/bugs/README.md) |
 
 ## Project and community
@@ -119,4 +128,4 @@ LunarWing focuses on user freedom, self-hostable infrastructure, and open protoc
 
 [![Chat on IRC](https://img.shields.io/badge/IRC-%23lunarwing-00b0aa?style=for-the-badge&labelColor=000000)](https://web.libera.chat/?channel=#lunarwing)
 
-LunarWing is fully funded and maintained by a thriving community of volunteers, ranging from individuals to small organizations. The LunarWing organization ensures project governance. This repository is AGPL-3.0-or-later (see LICENSE.md) [AGPL-3.0-or-later](LICENSE). Vendored third-party crates under ic/vendor/ keep their own licenses. The companion apps are licensed separately.
+LunarWing is fully funded and maintained by a thriving community of volunteers, ranging from individuals to small organizations. The LunarWing organization ensures project governance. This repository is [AGPL-3.0-or-later](LICENSE). Vendored third-party crates under ic/vendor/ keep their own licenses. The companion apps are licensed separately.
