@@ -121,7 +121,7 @@ if install and not bootstrap and mode == "fail_package":
                 "PATH": str(self.bin),
                 "APT_CALLS": str(self.calls),
                 "APT_STATE": str(self.root / "apt-count"),
-            "APT_HANG_MARKER": str(self.root / "apt-hang-fired"),
+                "APT_HANG_MARKER": str(self.root / "apt-hang-fired"),
                 "CI_JOB_ID": "2",
                 "CI_PROJECT_DIR": str(self.root),
             }
