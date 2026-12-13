@@ -185,6 +185,19 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
 
+OMEMO has **no telemetry row**: `ic/src/channels/xmpp/omemo/mod.rs` logs only
+recipient-skip warnings (`jid`, `device_id`, `error`), and no negotiated
+algorithm is emitted per message or per session. The algorithm names live in
+`ic/src/channels/xmpp/omemo/pq.rs` as a static profile rather than as a
+per-session observation, because libsignal-protocol-c exposes a session version
+and serialized bytes but no algorithm-identifier field to read back. What is
+asserted instead is the session version a real established session negotiates
+(`omemo::tests::established_session_negotiates_the_version_the_profile_assumes`)
+and that a rejected bundle leaves no session behind
+(`omemo::tests::a_rejected_bundle_never_downgrades_to_a_session`). The profile
+is held to the same no-key-material standard as the TLS row by
+`omemo::pq::tests::profile_names_only_algorithms_and_never_key_material`.
+
 The KEX-wire tests back that (all in `rust-test-kex-policy`):
 
 - `ic/tests/tls_kex_policy.rs` runs a rustls server pinned to one group per case
