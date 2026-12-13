@@ -259,6 +259,93 @@ class InstructionVerdictClassTests(unittest.TestCase):
         self.assertEqual(_instruction_observed_label({"instructionObservedMs": True}), "none")
 
 
+class FullSetEvidenceTests(unittest.TestCase):
+    """WI#1164 (AZQ-2): the claim names five observations, not five run names."""
+
+    def _probe(self, mutate):
+        runs = _complete_runs()
+        mutate(runs)
+        status, lines = _verdict(runs, PROVIDER)
+        return status, "\n".join(lines)
+
+    def test_complete_runs_are_accepted(self):
+        status, text = self._probe(lambda runs: None)
+        self.assertEqual(status, 0)
+        self.assertIn("accepted on the full five-control set", text)
+
+    def test_each_missing_catalog_half_is_inconclusive(self):
+        for field in ("consoleProviders", "consoleMcpServers"):
+            with self.subTest(field=field):
+                status, text = self._probe(lambda runs: runs["control"].__setitem__(field, []))
+                self.assertEqual(status, 2)
+                self.assertNotIn("accepted on the full", text)
+                self.assertIn("INCONCLUSIVE for the config merge", text)
+
+    def test_guarded_automations_contrast_must_be_shown(self):
+        status, text = self._probe(
+            lambda runs: runs["guarded"].__setitem__("effectiveAutomations", True)
+        )
+        self.assertEqual(status, 1)
+        self.assertNotIn("accepted on the full", text)
+        self.assertIn("AUTOMATIONS CONTRAST NOT SHOWN", text)
+
+    def test_unproven_project_automations_is_inconclusive(self):
+        status, text = self._probe(
+            lambda runs: runs["project_allow"].__setitem__("automationDocuments", [])
+        )
+        self.assertEqual(status, 2)
+        self.assertNotIn("accepted on the full", text)
+
+    def test_full_set_claim_never_appears_on_a_nonpass(self):
+        for mutate in (
+            lambda runs: runs["guarded"].__setitem__("instructionNotices", [CONSOLE_INSTRUCTION_NOTICE]),
+            lambda runs: runs["guarded"].__setitem__("consoleSkills", [CONSOLE_SKILL]),
+            lambda runs: runs["guarded"].__setitem__("baselineObserved", False),
+            lambda runs: runs["control"].__setitem__("instructionNotices", []),
+            lambda runs: runs["guarded"].__setitem__("ok", False),
+        ):
+            status, text = self._probe(mutate)
+            self.assertNotEqual(status, 0)
+            self.assertNotIn("accepted on the full", text)
+
+
+class ObserverHealthTests(unittest.TestCase):
+    """WI#1164 (AZQ-1): a dead observer must never certify guarded silence."""
+
+    def test_stopped_stream_after_a_baseline_is_inconclusive(self):
+        for reason in ("stream ended", "read failed: boom"):
+            with self.subTest(reason=reason):
+                runs = _complete_runs()
+                runs["guarded"]["observerStopped"] = [reason]
+                status, lines = _verdict(runs, PROVIDER)
+                text = "\n".join(lines)
+                self.assertEqual(status, 2)
+                self.assertIn("the instruction event stream stopped in: guarded", text)
+                self.assertIn("INSTRUCTION CONTROL: HARNESS-INCONCLUSIVE", text)
+                self.assertNotIn("accepted on the full", text)
+
+    def test_unhealthy_observer_flag_is_inconclusive(self):
+        runs = _complete_runs()
+        runs["control"]["instructionObserverHealthy"] = False
+        status, lines = _verdict(runs, PROVIDER)
+        self.assertEqual(status, 2)
+        self.assertNotIn("accepted on the full", "\n".join(lines))
+
+    def test_a_leak_still_fails_when_the_observer_died(self):
+        runs = _complete_runs()
+        runs["guarded"]["observerStopped"] = ["stream ended"]
+        runs["guarded"]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
+        status, lines = _verdict(runs, PROVIDER)
+        self.assertEqual(status, 1)
+        self.assertIn("DENY DOES NOT HOLD", "\n".join(lines))
+
+    def test_live_silence_is_the_positive_comparison(self):
+        runs = _complete_runs()
+        runs["guarded"]["observerStopped"] = []
+        runs["guarded"]["instructionObserverHealthy"] = True
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 0)
+
+
 def _complete_runs() -> dict[str, dict]:
     """A run set the driver passes: every control observes both kinds of
     Console content and every guarded run observes neither."""
@@ -274,12 +361,19 @@ def _complete_runs() -> dict[str, dict]:
             "consoleMcpServers": [],
             "providerIDs": [PROVIDER],
             "websearchIDs": ["exa"],
+            # The managed file pins automations=false, so every guarded run
+            # reads false; a control run masks the managed directory and reads
+            # the default true. The contrast is what the full set names.
+            "effectiveAutomations": False,
+            "instructionObserverHealthy": True,
+            "observerStopped": [],
         }
         run.update(overrides)
         return run
 
     control = guarded(
         managedPolicyPresent=False,
+        effectiveAutomations=True,
         consoleSkills=[CONSOLE_SKILL],
         instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
         consoleProviders=["wi665-console-provider"],
@@ -299,6 +393,7 @@ def _complete_runs() -> dict[str, dict]:
         ),
         "organization_control": guarded(
             credentialOrganization=ORGANIZATION,
+            effectiveAutomations=True,
             consoleSkills=[CONSOLE_SKILL],
             instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
             consoleProviders=["wi665-console-provider"],
@@ -307,6 +402,7 @@ def _complete_runs() -> dict[str, dict]:
         "organization_guarded": guarded(credentialOrganization=ORGANIZATION),
         "console_policy_control": guarded(
             managedPolicyPresent=False,
+            effectiveAutomations=True,
             consoleToolEffect="deny",
             providerIDs=[],
             consoleSkills=[CONSOLE_SKILL],
@@ -322,12 +418,14 @@ def _complete_runs() -> dict[str, dict]:
         ),
         "integration_all_control": guarded(
             managedPolicyPresent=False,
+            effectiveAutomations=True,
             consolePolicyDeniesIntegration="*", providerIDs=[], websearchIDs=[],
             consoleSkills=[CONSOLE_SKILL], instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
         ),
         "integration_all": guarded(consolePolicyDeniesIntegration="*"),
         "integration_provider_control": guarded(
             managedPolicyPresent=False,
+            effectiveAutomations=True,
             consolePolicyDeniesIntegration=f"{PROVIDER}*", providerIDs=[], websearchIDs=[],
             consoleSkills=[CONSOLE_SKILL], instructionNotices=[CONSOLE_INSTRUCTION_NOTICE],
         ),
@@ -433,6 +531,100 @@ console.log(JSON.stringify(report));
         self.assertLess(source.index("const baselineObserved ="), source.index("instructionEnabled = true"))
         self.assertLess(source.index("instructionEnabled = true"), source.index('await request("/api/location/reload"'))
         self.assertNotIn("instructionEvents.length = 0", source)
+
+    def test_runner_keeps_the_marker_withheld_without_a_baseline(self):
+        # AZQ-4: an unobserved baseline cannot prove the marker was absent, so
+        # the marker must not be enabled from that state.
+        source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()
+        guard = source.index("if (baselineObserved && observerStopped.length === 0)")
+        self.assertLess(guard, source.index("instructionEnabled = true"))
+
+    def test_runner_records_why_the_event_reader_stopped(self):
+        source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()
+        self.assertIn('observerStopped.push("stream ended")', source)
+        self.assertIn("observerStopped.push(`read failed:", source)
+        self.assertIn("healthy: () => observerStopped.length === 0", source)
+
+    def _run_probe(self, fixture: str) -> dict:
+        helper = pathlib.Path(__file__).with_name("console_instruction_probe.mjs").resolve()
+        script = fixture.replace("HELPER", json.dumps(helper.as_uri())).replace(
+            "NOTICE", json.dumps(CONSOLE_INSTRUCTION_NOTICE)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            script_file = pathlib.Path(directory) / "probe.mjs"
+            script_file.write_text(script)
+            result = subprocess.run(
+                [shutil.which("node") or shutil.which("bun"), str(script_file)],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+        return json.loads(result.stdout)
+
+    @unittest.skipUnless(shutil.which("node") or shutil.which("bun"), "Node or Bun is needed for probe fixtures")
+    def test_a_notice_arriving_during_the_final_settle_is_scored_and_timed(self):
+        # AZQ-4: the snapshot included a late notice but reported no latency.
+        report = self._run_probe(r"""
+import { probeInstructions } from HELPER;
+const notice = NOTICE;
+const events = [{initial: true}];
+let settled = 0;
+const report = await probeInstructions({
+  events, matches: text => text === notice,
+  prompt: async () => {},
+  settle: async () => { if (++settled === 2) events.push({initial: false, text: notice}); },
+  waitFor: async probe => (await probe()) ? 0 : 30,
+  now: () => 100 + settled * 7,
+  warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
+});
+console.log(JSON.stringify(report));
+""")
+        self.assertEqual(report["instructionNotices"], [CONSOLE_INSTRUCTION_NOTICE])
+        self.assertEqual(report["instructionObservedBeforeProbe"], False)
+        self.assertIsInstance(report["instructionObservedMs"], int)
+
+    @unittest.skipUnless(shutil.which("node") or shutil.which("bun"), "Node or Bun is needed for probe fixtures")
+    def test_a_dead_observer_is_reported_and_stops_the_escalation(self):
+        # AZQ-1: a reader that stops mid-window cannot look like a quiet stream.
+        # The runner's reader records its own stop reason; the probe sees it
+        # through the health predicate, so no notice and no replay.
+        report = self._run_probe(r"""
+import { probeInstructions } from HELPER;
+const events = [{initial: true}];
+let alive = true;
+const report = await probeInstructions({
+  events, matches: text => text === NOTICE,
+  prompt: async () => { alive = false; },
+  settle: async () => {},
+  waitFor: async probe => (await probe()) ? 0 : 30,
+  now: () => 100,
+  healthy: () => alive,
+  warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
+});
+console.log(JSON.stringify(report));
+""")
+        self.assertEqual(report["instructionNotices"], [])
+        self.assertEqual(report["instructionObserverHealthy"], False)
+        self.assertIsNone(report["instructionObservedMs"])
+        self.assertLessEqual(report["instructionAttempts"], 1)
+
+    @unittest.skipUnless(shutil.which("node") or shutil.which("bun"), "Node or Bun is needed for probe fixtures")
+    def test_a_live_quiet_stream_is_the_positive_comparison(self):
+        report = self._run_probe(r"""
+import { probeInstructions } from HELPER;
+const events = [{initial: true}];
+const report = await probeInstructions({
+  events, matches: text => text === NOTICE,
+  prompt: async () => {},
+  settle: async () => {},
+  waitFor: async probe => (await probe()) ? 0 : 30,
+  now: () => 100,
+  healthy: () => true,
+  warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
+});
+console.log(JSON.stringify(report));
+""")
+        self.assertEqual(report["instructionNotices"], [])
+        self.assertEqual(report["instructionObserverHealthy"], True)
+        self.assertEqual(report["instructionAttempts"], 2)
 
 
 class VerdictTests(unittest.TestCase):
