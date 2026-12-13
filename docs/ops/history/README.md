@@ -24,9 +24,12 @@ operational procedures.
 - Older archived ops material also exists under
   [`docs/internal/history/archive/ops/`](../../internal/history/archive/ops/).
 
-The maintained entry point is [`docs/ops/README.md`](../README.md). The active
-release checklist is the `AGENT_GOALS_*.md` file kept in the parent directory;
-current long-range planning lives in [`ROADMAP_2026.md`](../ROADMAP_2026.md).
+The maintained entry point is [`docs/ops/README.md`](../README.md). Release
+work is assigned through work items, not through a goals file — the
+`AGENT_GOALS_*.md` checklist was retired on 2026-11-16 and
+[`AGENT_GOALS_2.2.0.0.md`](../AGENT_GOALS_2.2.0.0.md) in the parent directory
+is kept as history only. Current long-range planning lives in
+[`ROADMAP_2026.md`](../ROADMAP_2026.md).
 
 When archiving another release, move its completed evidence into a versioned
 record matching the adjacent release's layout and repair repository links. Do not add raw CI transcripts or
