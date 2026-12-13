@@ -122,11 +122,24 @@ SOURCE_REVISION=$CI_COMMIT_SHA"
         # Also covers the WI#369 SDK-surface gate files and the WI#324
         # tool-proxy relay/plugin/bridge sources plus every bun suite the
         # Dockerfile self-test chain executes (KL-13).
+        # WI#1167: the complete set of local files the Dockerfile copies from
+        # its own build context (opencode2.4lunarwing/), in any stage — the
+        # runtime launchers, every file beneath the copied scripts/ and config/
+        # trees (including the nested lunarwing_tool_plugin/index.ts) and the
+        # 18 suites the build executes. validate_config.py
+        # (OPENCODE_CONTEXT_COPY_LANES) recomputes that set from the
+        # Dockerfile and fails ci-config on any omission.
         input_files='opencode2.4lunarwing/Dockerfile
+opencode2.4lunarwing/agent_comm_protocol.json
 opencode2.4lunarwing/config/managed/opencode.json
+opencode2.4lunarwing/config/opencode2.json
+opencode2.4lunarwing/entrypoint-split.sh
 opencode2.4lunarwing/entrypoint.sh
+opencode2.4lunarwing/health_server.py
 opencode2.4lunarwing/scripts/prepare_reproducible_build.py
+opencode2.4lunarwing/scripts/prepare_reproducible_build_test.py
 opencode2.4lunarwing/scripts/path_expand_test.ts
+opencode2.4lunarwing/scripts/opencode_result.ts
 opencode2.4lunarwing/scripts/opencode_result_test.ts
 opencode2.4lunarwing/scripts/sdk_surface.ts
 opencode2.4lunarwing/scripts/sdk_surface_assert.ts
@@ -136,12 +149,22 @@ opencode2.4lunarwing/scripts/tsconfig.sdk-surface.json
 opencode2.4lunarwing/scripts/gate-env.d.ts
 opencode2.4lunarwing/scripts/opencode_task_executor.ts
 opencode2.4lunarwing/scripts/opencode_task_executor_test.ts
+opencode2.4lunarwing/scripts/bridge_auth.ts
 opencode2.4lunarwing/scripts/lunarwing_runtime.ts
 opencode2.4lunarwing/scripts/lunarwing_bridge.ts
 opencode2.4lunarwing/scripts/lunarwing_bridge_test.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_proxy.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_proxy_test.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_plugin/index.ts
+opencode2.4lunarwing/scripts/smoke_test.ts
+opencode2.4lunarwing/scripts/study_notes_config.py
+opencode2.4lunarwing/scripts/study_notes_config_test.py
+opencode2.4lunarwing/scripts/task_prompt_test.ts
+opencode2.4lunarwing/scripts/task_runner.ts
+opencode2.4lunarwing/scripts/task_runner_client.ts
+opencode2.4lunarwing/scripts/task_runner_runtime.ts
+opencode2.4lunarwing/scripts/task_runner_test.ts
+opencode2.4lunarwing/scripts/workspace_path.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_plugin_test.ts
 opencode2.4lunarwing/scripts/opencode-exposure-guard.sh
 opencode2.4lunarwing/scripts/exposure_policy_assert.py
