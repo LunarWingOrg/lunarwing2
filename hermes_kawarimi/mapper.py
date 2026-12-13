@@ -21,6 +21,7 @@ from hermes_kawarimi.model import (
     MappedSecret,
     MappedSetting,
 )
+from hermes_kawarimi.skills_mapper import map_skills
 
 # Fixed namespace so conversation/message UUIDs are stable across runs.
 NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://lunarwing/hermes_kawarimi")
@@ -67,6 +68,7 @@ def map_agent(snap: HermesAgentSnapshot) -> MappedAgent:
     _map_conversations(snap, out)
     _map_secrets(snap, out)
     _map_settings(snap, out)
+    _map_skills(snap, out)
     return out
 
 
@@ -215,6 +217,20 @@ def _provider_for(key: str) -> str | None:
         prefix = key[: -len("_API_KEY")]
         return prefix.lower() or None
     return None
+
+
+# --------------------------------------------------------------------------- #
+# skills (Phase 2 — flat-layout LunarWing skills)
+# --------------------------------------------------------------------------- #
+
+
+def _map_skills(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
+    """Map Hermes ``skills/`` into ``MappedSkill`` rows (flattened)."""
+    if not snap.skills:
+        return
+    mapped, warnings = map_skills(snap.skills)
+    out.skills.extend(mapped)
+    out.warnings.extend(warnings)
 
 
 # --------------------------------------------------------------------------- #

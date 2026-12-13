@@ -52,6 +52,52 @@ class HermesSession:
 
 
 @dataclass
+class HermesSkillFile:
+    """One file inside a skill directory (``SKILL.md`` or a sidecar)."""
+
+    # Path relative to the skill's own directory, e.g. "SKILL.md",
+    # "scripts/run.py", "references/api.md".
+    rel_path: str
+    content: str
+    # Byte size, kept so the report can flag large sidecars without re-reading.
+    size: int = 0
+
+
+@dataclass
+class HermesSkill:
+    """One Hermes skill directory, read verbatim from disk.
+
+    No translation happens here — this is the source IR. ``frontmatter`` holds
+    the parsed YAML mapping (or ``None`` when the file has no frontmatter);
+    ``raw`` holds the whole file text so the mapper can preserve anything the
+    parser did not model.
+    """
+
+    # Directory name on disk (the identity LunarWing would use if flattened).
+    dir_name: str
+    # Path relative to the Hermes skills root, e.g. "creative/volta-rp-ideas".
+    source_rel: str
+    # Parsed YAML frontmatter mapping, or None if absent/unparseable.
+    frontmatter: dict[str, Any] | None = None
+    # Markdown body after the frontmatter (empty when there is no frontmatter).
+    body: str = ""
+    # Whole-file text of SKILL.md, exactly as on disk.
+    raw: str = ""
+    # Every file in the skill dir.
+    files: list[HermesSkillFile] = field(default_factory=list)
+    # Problems found while reading this skill (surfaced in the report).
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def has_scripts(self) -> bool:
+        return any(f.rel_path.startswith("scripts/") for f in self.files)
+
+    @property
+    def sidecar_count(self) -> int:
+        return sum(1 for f in self.files if f.rel_path != "SKILL.md")
+
+
+@dataclass
 class HermesAgentSnapshot:
     """Everything ``extract.py`` reads from a single Hermes agent home."""
 
@@ -63,6 +109,8 @@ class HermesAgentSnapshot:
     config: dict[str, Any] = field(default_factory=dict)  # parsed config.yaml
     env: dict[str, str] = field(default_factory=dict)  # parsed .env
     auth: dict[str, Any] = field(default_factory=dict)  # parsed auth.json
+    # Skills discovered under <home>/skills/ (read-only source IR).
+    skills: list[HermesSkill] = field(default_factory=list)
     # Non-fatal problems encountered while reading (surfaced in reports).
     warnings: list[str] = field(default_factory=list)
 
@@ -127,6 +175,34 @@ class MappedSetting:
 
 
 @dataclass
+class MappedSkill:
+    """A LunarWing skill, ready to write as ``skills/<name>/SKILL.md``.
+
+    LunarWing discovers skills with a single-level ``read_dir``: a directory is
+    a skill only when ``SKILL.md`` sits directly inside it. Hermes nests skills
+    under category dirs (``creative/volta-rp-ideas/SKILL.md``), so the importer
+    flattens to ``skills/<name>/`` and drops the category level.
+    """
+
+    # Validated skill name (LunarWing regex) — also the target directory name.
+    name: str
+    # The original Hermes path, e.g. "creative/volta-rp-ideas" (for the report).
+    source_rel: str
+    # Rendered SKILL.md: translated frontmatter + original body.
+    skill_md: str
+    # Sidecar files keyed by path relative to the skill dir (scripts/... etc).
+    sidecars: dict[str, str] = field(default_factory=dict)
+    # Translated activation keywords, kept for reporting/verification.
+    keywords: list[str] = field(default_factory=list)
+    # Notes about lossy translation (dropped keys, synthesized keywords, ...).
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def sidecar_count(self) -> int:
+        return len(self.sidecars)
+
+
+@dataclass
 class MappedAgent:
     """The full owner-agnostic mapping produced by ``mapper.py``."""
 
@@ -134,6 +210,7 @@ class MappedAgent:
     conversations: list[MappedConversation] = field(default_factory=list)
     secrets: list[MappedSecret] = field(default_factory=list)
     settings: list[MappedSetting] = field(default_factory=list)
+    skills: list[MappedSkill] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -148,4 +225,5 @@ class MappedAgent:
             "messages": self.message_count,
             "secrets": len(self.secrets),
             "settings": len(self.settings),
+            "skills": len(self.skills),
         }
