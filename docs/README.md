@@ -16,6 +16,7 @@ every **active** file is listed below. Archived material lives under
 * Updated on October 1st, 2026 for the v2.1.4.0 pre-release pass: indexed the new tenant system-prompts guide (WI#220); release index now points at v2.1.3.0 as latest.*
 * Updated on October 5th, 2026 for the v2.1.5.0 pre-release pass: release index now points at v2.1.4.0 as latest; new v2.1.5.0 ops docs (cargo-deny audit, open work-item status) indexed under [`ops/README.md`](ops/README.md).*
 * Updated on November 20th, 2026 for WI#794: [`plans/README.md`](plans/README.md) is now the active plan index; delivered and dated plans moved to [`plans/history/`](plans/history/README.md) with status banners, and inbound plan links updated.*
+* Updated on December 13th, 2026 for WI#1154: indexed [`plans/OMEMO_PQ_EXTENSION_PLAN.md`](plans/OMEMO_PQ_EXTENSION_PLAN.md), the OMEMO post-quantum compatibility and test plan.*
 
 ## Companion applications
 
@@ -158,6 +159,7 @@ verified status and current authorities.
 | [`plans/README.md`](plans/README.md) | Active plan index and classification/archival rules (WI#794) |
 | [`ENGINE_V2_CHANNEL_PARITY_WORK_ITEMS_2026-07-18.md`](plans/ENGINE_V2_CHANNEL_PARITY_WORK_ITEMS_2026-07-18.md) | Engine V2 XMPP/DarkIRC/WeeChat parity backlog; CHPAR-012 live DarkIRC/XMPP validation and teardown remain unrecorded since 2026-07-19 |
 | [`WI191_PERFORMANCE_EMA_INTEGRATION.md`](plans/WI191_PERFORMANCE_EMA_INTEGRATION.md) | Shipped tool-runtime EMA slice plus later estimation design; #318 owns remaining rollout and measurement phases |
+| [`plans/OMEMO_PQ_EXTENSION_PLAN.md`](plans/OMEMO_PQ_EXTENSION_PLAN.md) | What the shipped OMEMO path negotiates, why a local PQ addition would be a protocol fork, and the gates an interoperable extension must clear (WI#1154) |
 | [`plans/history/README.md`](plans/history/README.md) | Implemented plans and dated status snapshots, with completion caveats and current references |
 
 ---
