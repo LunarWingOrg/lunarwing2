@@ -88,16 +88,30 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
 - [`WI920_MSRV_MIGRATION_SCOPE.md`](WI920_MSRV_MIGRATION_SCOPE.md) —
   dependency candidates that fit Rust 1.96.1 after the v2.2.3.0 sweep, with
   separate review gates for Wasmtime, rig-core, and HTML converter upgrades.
-- The current `AGENT_GOALS_*.md` file is the active pre-release checklist.
-- Current v2.1.6.0 release evidence:
-  [`v2.1.6.0_CARGO_DENY_AUDIT.md`](v2.1.6.0_CARGO_DENY_AUDIT.md) (dependency
-  advisory audit and accepted-findings dispositions) and
+- Release work is assigned through **work items**, not a goals file. The
+  `AGENT_GOALS_*.md` checklist was retired on 2026-11-16
+  (`4473ae365`); [`AGENT_GOALS_2.2.0.0.md`](AGENT_GOALS_2.2.0.0.md) is kept
+  as history only. Check the open work items labelled for the release, their
+  assignees, and their notes before opening an MR.
+- **Development cycle: v2.2.5.0** (`ic/Cargo.toml` declares daemon version
+  `2.2.5`). The most recent published release is **v2.2.4.1**; its notes are
+  in [`../releases/RELEASE-v2.2.4.1.md`](../releases/RELEASE-v2.2.4.1.md).
+  Published release evidence is distinct from the cycle in development: the
+  latest audit record on disk is
+  [`v2.2.4.0_CARGO_DENY_AUDIT.md`](v2.2.4.0_CARGO_DENY_AUDIT.md) (dependency
+  advisory audit and accepted-findings dispositions, WI#1027), with
+  [`v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md`](v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md)
+  as its companion decision record. No v2.2.5.0 audit exists yet — the
+  standing audit item for this cycle has not produced its evidence.
+- Historical release evidence, retained for provenance and **not** current
+  procedure: [`v2.1.6.0_CARGO_DENY_AUDIT.md`](v2.1.6.0_CARGO_DENY_AUDIT.md)
+  (dependency advisory audit and accepted-findings dispositions),
   [`v2.1.6.0_OPEN_WORK_ITEMS_STATUS.md`](v2.1.6.0_OPEN_WORK_ITEMS_STATUS.md)
   (open work-item audit with per-item repository disposition, sorted by
-  release label). Prior release:
-  [`v2.1.5.0_CARGO_DENY_AUDIT.md`](v2.1.5.0_CARGO_DENY_AUDIT.md) and
-  [`v2.1.5.0_OPEN_WORK_ITEMS_STATUS.md`](v2.1.5.0_OPEN_WORK_ITEMS_STATUS.md)
-  (open work-item audit with per-item repository disposition).
+  release label), and the release before it:
+  [`v2.1.5.0_CARGO_DENY_AUDIT.md`](v2.1.5.0_CARGO_DENY_AUDIT.md),
+  [`v2.1.5.0_OPEN_WORK_ITEMS_STATUS.md`](v2.1.5.0_OPEN_WORK_ITEMS_STATUS.md).
+  Each describes the tree it audited, not the current one.
 - [`ROADMAP_2026.md`](ROADMAP_2026.md) and
   [`RELEASE_CADENCE.md`](RELEASE_CADENCE.md) define forward planning.
 - [`SUNBURST_BUG_LIST.md`](SUNBURST_BUG_LIST.md),
