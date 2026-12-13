@@ -92,7 +92,7 @@ Prefer the terminal? The [Python onboarding CLI](lunarwing_mt_onboard/README.md)
 
 ## Upgrades and migration
 
-The GUI upgrade workflow wraps `upgrade-tenant`, accepting a branch, tag, or commit, with PostgreSQL backup and unit rendering on by default. Upgrades build candidate worker and sandbox images before stopping the tenant, refresh enabled worker containers after promotion, and retain previous image IDs for rollback.
+The GUI upgrade workflow wraps `upgrade-tenant`, accepting a branch, tag, or commit, with PostgreSQL backup and unit rendering on by default. Upgrades build candidate worker and sandbox images before stopping the tenant, refresh enabled worker containers after promotion, and retain previous image IDs for rollback. Rebuild the daemon, the XMPP bridge, and enabled WASM extensions as part of an upgrade: an installed extension is a separate artifact that does not move with the daemon binary, and `verify-extensions <tenant>` / `refresh-extensions <tenant>` tell you what is actually installed. A successful rollback does not mean the forward upgrade completed.
 
 Moving a v1 tenant to v2 uses a staged Kawarimi export/import: rehearse on a separate v2 deployment, validate the restored tenant, and stop the old daemon and bridge before cutover when both sides share an XMPP identity. Bundles are AES-256 encrypted, and import mints fresh gateway and webhook tokens. Back up first and delete bundles after verification. Runbooks: [machine migration](docs/ops/MT-MACHINE-MIGRATION.md), [legacy notes](docs/ops/MT-LEGACY-UPGRADE-NOTES.md).
 
@@ -128,4 +128,4 @@ LunarWing focuses on user freedom, self-hostable infrastructure, and open protoc
 
 [![Chat on IRC](https://img.shields.io/badge/IRC-%23lunarwing-00b0aa?style=for-the-badge&labelColor=000000)](https://web.libera.chat/?channel=#lunarwing)
 
-LunarWing is fully funded and maintained by a thriving community of volunteers, ranging from individuals to small organizations. The LunarWing organization ensures project governance. This repository is AGPL-3.0-or-later (see LICENSE.md) [AGPL-3.0-or-later](LICENSE). Vendored third-party crates under ic/vendor/ keep their own licenses. The companion apps are licensed separately.
+LunarWing is fully funded and maintained by a thriving community of volunteers, ranging from individuals to small organizations. The LunarWing organization ensures project governance. This repository is [AGPL-3.0-or-later](LICENSE). Vendored third-party crates under ic/vendor/ keep their own licenses. The companion apps are licensed separately.
