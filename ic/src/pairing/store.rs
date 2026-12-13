@@ -787,7 +787,7 @@ mod tests {
 
     /// Write a pairing file directly: one already-expired row and one live row,
     /// so `list_pending` always takes its prune-and-rewrite branch.
-    fn seed_expired_and_live(store: &PairingStore, dir: &TempDir, channel: &str, live_id: &str) {
+    fn seed_expired_and_live(dir: &TempDir, channel: &str, live_id: &str) {
         let path = pairing_path(dir.path(), channel).unwrap();
         let expired_at = chrono::DateTime::from_timestamp(
             now_secs().saturating_sub(PAIRING_PENDING_TTL_SECS + 60) as i64,
@@ -822,7 +822,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(store.list_pending(channel).unwrap().len() <= 1);
+        // No list_pending call here: it would prune the expired row before the
+        // concurrent phase and the prune-and-rewrite branch would never run.
+        let seeded: PairingStoreFile =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(seeded.requests.len(), 2, "seed must keep the expired row");
     }
 
     #[test]
@@ -832,7 +836,7 @@ mod tests {
         // critical section under the same flock the writers take.
         for round in 0..25 {
             let (store, dir) = test_store();
-            seed_expired_and_live(&store, &dir, "xmpp", "live-sender");
+            seed_expired_and_live(&dir, "xmpp", "live-sender");
 
             let store_a = store.clone();
             let store_b = store.clone();
@@ -870,7 +874,7 @@ mod tests {
         // the approved sender must never reappear in the pending list.
         for round in 0..25 {
             let (store, dir) = test_store();
-            seed_expired_and_live(&store, &dir, "xmpp", "live-sender");
+            seed_expired_and_live(&dir, "xmpp", "live-sender");
 
             let store_a = store.clone();
             let store_b = store.clone();
