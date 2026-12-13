@@ -31,11 +31,11 @@ export async function probeInstructions({ events, matches, prompt, settle, waitF
       if (!instructionObserverHealthy) break;
     }
   }
-  // A notice can arrive during the final settle, after the last poll.
+  // A notice can arrive during the final settle, after the last poll. Evidence
+  // seen before the timed probe keeps its own label.
   instructionObserverHealthy = healthy();
-  if (instructionObservedMs === null && observed()) {
+  if (instructionObservedMs === null && !instructionObservedBeforeProbe && observed()) {
     instructionObservedMs = now() - start;
-    instructionObservedBeforeProbe = false;
   }
   return {
     instructionNotices: events.flatMap((event) => typeof event.text === "string" ? [event.text] : []),

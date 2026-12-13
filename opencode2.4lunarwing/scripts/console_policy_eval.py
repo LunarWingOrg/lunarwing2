@@ -245,6 +245,25 @@ def _console_arrived(run: dict) -> bool:
     return bool(_console_skills(run)) and bool(_console_instructions(run))
 
 
+def _observer_healthy(run: dict) -> bool:
+    """The instruction event stream survived the whole observation (WI#1164).
+
+    A reader that stopped early cannot distinguish withheld content from an
+    observation that ended, so such a run proves nothing about the instruction
+    half. Absent the field the run is assumed healthy: this driver only gains
+    the field from the WI#1164 runner on.
+    """
+    stopped = run.get("observerStopped")
+    if isinstance(stopped, list) and stopped:
+        return False
+    return run.get("instructionObserverHealthy") is not False
+
+
+def _observer_stopped(runs: dict[str, dict]) -> list[str]:
+    """Names of the runs whose instruction observer did not survive."""
+    return sorted(name for name, run in runs.items() if not _observer_healthy(run))
+
+
 def _document_states_deny(document: dict, action: str, resource: str) -> bool:
     policies = document.get("policies")
     if not isinstance(policies, list):
@@ -504,13 +523,54 @@ def _instruction_verdict_class(runs: dict[str, dict]) -> str:
     return f"PARTIAL ({len(observed)}/{len(controls)} controls)"
 
 
+def _full_set_missing(runs: dict[str, dict]) -> list[str]:
+    """Observations the full-set acceptance names that this run set lacks.
+
+    WI#1164 (AZQ-2): the claim is about five observations, not five run names.
+    Both catalog halves must be positively observed in the control, and the
+    automation contrast must hold in the guarded run as well as against the
+    project document's `true`.
+    """
+    control = runs.get("control", {})
+    guarded = runs.get("guarded", {})
+    project_allow = runs.get("project_allow", {})
+    missing = []
+    if not control.get("consoleProviders"):
+        missing.append("the control observed no Console provider")
+    if not control.get("consoleMcpServers"):
+        missing.append("the control observed no Console MCP server")
+    if guarded.get("effectiveAutomations") is not False:
+        missing.append("the guarded run did not read automations=false")
+    if _automations_verdict(project_allow)[0] != 0:
+        missing.append("the project document's automations=true contrast is unproven")
+    return missing
+
+
 def _instruction_class_line(runs: dict[str, dict], status: int) -> str:
-    """The named verdict for the instruction control (WI#1164)."""
+    """The named verdict for the instruction control (WI#1164).
+
+    The full-set claim also needs the observations it names: a catalog half the
+    control never received, or an automation contrast the guarded run does not
+    show, is missing evidence rather than a silent pass.
+    """
     verdict_class = _instruction_verdict_class(runs)
-    if verdict_class == "PASS" and status == 0:
+    if _observer_stopped(runs):
+        return (
+            "INSTRUCTION CONTROL: HARNESS-INCONCLUSIVE — the instruction event "
+            "stream stopped during observation, so no instruction observation "
+            f"stands (exit {status})"
+        )
+    missing = _full_set_missing(runs)
+    if verdict_class == "PASS" and status == 0 and not missing:
         detail = (
             "every control observed the Console instruction, so the managed policy "
             "is accepted on the full five-control set"
+        )
+    elif verdict_class == "PASS" and status == 0:
+        verdict_class = "OBSERVED"
+        detail = (
+            f"every control observed the Console instruction, but {'; '.join(missing)}, "
+            "so the full five-control set is not established"
         )
     elif verdict_class == "PASS":
         verdict_class = "OBSERVED"
@@ -532,6 +592,33 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     if leaking:
         status = 1
         lines.append(f"RESULT: DENY DOES NOT HOLD — Console content reached guarded runs: {leaking}")
+    stopped = _observer_stopped(runs)
+    if stopped and status != 1:
+        # An observer that died mid-window cannot certify that a later silence
+        # was the policy's doing, so the run proves nothing (AZQ-1).
+        status = 2
+        lines.append(
+            "RESULT: INCONCLUSIVE — the instruction event stream stopped in: "
+            f"{', '.join(stopped)}; a later silence there is not evidence of "
+            "withheld content"
+        )
+    automation = _automations_verdict(runs["project_allow"])
+    if status != 1 and automation[0] != 0:
+        # The full-set claim names the automation contrast; an unproven or
+        # failed one is a policy failure, not a silent pass (AZQ-2).
+        status = automation[0]
+        lines.append(
+            "RESULT: AUTOMATIONS CONTRAST NOT ESTABLISHED — the full-set acceptance "
+            "needs the managed false to outrank the project document's true"
+        )
+    if status != 1 and runs["guarded"].get("effectiveAutomations") is not False:
+        # The contrast must be shown, not merely unrefuted by the project run.
+        status = 1
+        lines.append(
+            "RESULT: AUTOMATIONS CONTRAST NOT SHOWN — the guarded run read "
+            f"effectiveAutomations={runs['guarded'].get('effectiveAutomations')!r}, so the "
+            "managed automations=false was not observed to be in effect"
+        )
     lines.append(_instruction_class_line(runs, status))
     return status, lines
 
@@ -579,6 +666,7 @@ def _policy_verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str
             f" instruction_observed:{_instruction_observed_label(run)}"
             f" attempts:{run.get('instructionAttempts')}"
             f" warmup:{run.get('instructionWarmupIssued')}"
+            f" observer_healthy:{_observer_healthy(run)}"
         )
         if run.get("error"):
             lines.append(f"  error: {run['error']}")
@@ -646,20 +734,22 @@ def _policy_verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str
         lines.append(
             "RESULT: A PROJECT ALLOW DOES NOT LIFT THE DENY — the managed statement outranks it"
         )
-    control_merge = bool(control.get("consoleProviders")) or bool(control.get("consoleMcpServers"))
+    control_merge = bool(control.get("consoleProviders")) and bool(control.get("consoleMcpServers"))
     guarded_merge = bool(guarded.get("consoleProviders")) or bool(guarded.get("consoleMcpServers"))
-    if not control_merge:
-        lines.append(
-            "RESULT: INCONCLUSIVE for the config merge — the control run got no Console "
-            "provider or MCP server, so the guarded run proves nothing there"
-        )
-        status = 2
-    elif guarded_merge:
+    if guarded_merge:
         lines.append(
             "RESULT: CONFIG MERGE NOT WITHHELD — a Console provider or MCP server reached "
             "the guarded session"
         )
         status = 1
+    elif not control_merge:
+        # Either half missing proves nothing: the guarded run's silence is
+        # indistinguishable from a control that never received the merge.
+        lines.append(
+            "RESULT: INCONCLUSIVE for the config merge — the control run got no Console "
+            "provider or MCP server, so the guarded run proves nothing there"
+        )
+        status = 2
     else:
         lines.append(
             "RESULT: CONFIG MERGE WITHHELD — the control got a Console provider and MCP "
