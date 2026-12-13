@@ -907,4 +907,120 @@ mod tests {
         );
         assert!(encrypted.header.keys.iter().all(|key| key.rid != 999_999));
     }
+
+    /// The profile in [`pq`] claims a message format and a key-agreement curve
+    /// for the session this path negotiates. The library exposes neither as an
+    /// algorithm identifier, so the claim is pinned to the one thing it does
+    /// expose — the session version that selects `SG_CIPHER_AES_CBC_PKCS5` over
+    /// AES-CTR in `session_cipher.c` — read back from a real established
+    /// session rather than asserted from a constant.
+    #[tokio::test]
+    async fn established_session_negotiates_the_version_the_profile_assumes() {
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+        alice
+            .encrypt(
+                "establish a session",
+                vec![remote_bundle("bob@example.com", bob_device_id, bob_bundle)],
+            )
+            .await
+            .unwrap();
+
+        let version = run_blocking(alice_dir.path().to_path_buf(), 0, move |store| {
+            let open = store.open_signal_state(0)?;
+            // `Address` wraps an `Rc`, so it is built inside the blocking
+            // closure rather than captured by it.
+            let address = Address::new("bob@example.com".as_bytes(), bob_device_id as i32);
+            let record = open
+                .store_context
+                .load_session(&address)
+                .map_err(|e| OmemoError::Signal(e.to_string()))?;
+            Ok(record.state().version())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            version, pq::EXPECTED_SESSION_VERSION,
+            "profile assumes message format version {}",
+            pq::EXPECTED_SESSION_VERSION
+        );
+        assert!(!pq::OFFERS_POST_QUANTUM);
+    }
+
+    /// A rejected bundle must drop that recipient rather than fall back to a
+    /// weaker session for it: the fail-closed direction the inventory records.
+    /// The existing skip test asserts the recipient is absent; this one pins the
+    /// reason, so a future extension cannot turn a rejected bundle into a
+    /// silent downgrade.
+    #[tokio::test]
+    async fn a_rejected_bundle_never_downgrades_to_a_session() {
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let mut tampered = bob.bundle().await.unwrap();
+        tampered
+            .signed_pre_key_signature
+            .as_mut()
+            .expect("signed prekey signature")
+            .data[0] ^= 0xFF;
+
+        let bob_device_id = bob.device_id().await;
+        let result = alice
+            .encrypt(
+                "should not produce a key",
+                vec![remote_bundle("bob@example.com", bob_device_id, tampered)],
+            )
+            .await;
+
+        let err = result.expect_err("a tampered signature must not yield a session");
+        assert!(
+            err.to_string().contains("no usable OMEMO recipients"),
+            "expected a refusal naming the skipped recipient, got: {err}"
+        );
+
+        let has_session = run_blocking(alice_dir.path().to_path_buf(), 0, move |store| {
+            let open = store.open_signal_state(0)?;
+            let address = Address::new("bob@example.com".as_bytes(), bob_device_id as i32);
+            open.store_context
+                .contains_session(&address)
+                .map_err(|e| OmemoError::Signal(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            !has_session,
+            "a rejected bundle must leave no session behind for that device"
+        );
+    }
 }
