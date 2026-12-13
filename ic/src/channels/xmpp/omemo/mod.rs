@@ -1,7 +1,22 @@
 //! OMEMO encryption manager backed by persisted Signal sessions.
+//!
+//! ## Protocol actually negotiated
+//!
+//! The session is a libsignal-protocol-c session over the **legacy**
+//! `eu.siacs.conversations.axolotl` namespace (`xmpp_parsers::legacy_omemo`,
+//! XEP-0384 experimental 0.3.0), not `urn:xmpp:omemo:2`. Its primitives are
+//! fixed by the vendored C library, not by this module: Curve25519 X3DH and
+//! Double Ratchet, AES-256-CBC-PKCS5 with HMAC-SHA256 per message, HKDF-SHA256,
+//! and XEdDSA signed-prekey signatures. This module adds only the AES-128-GCM
+//! payload wrapper.
+//!
+//! Every layer is classical; there is no post-quantum slot in this namespace.
+//! [`pq`] records the algorithm names that identify the profile above, for the
+//! cryptographic algorithm inventory.
 
 #![allow(dead_code)]
 
+pub mod pq;
 pub mod store;
 
 use std::path::PathBuf;
