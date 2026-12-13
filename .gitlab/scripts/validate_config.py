@@ -239,6 +239,18 @@ OPENCODE_BUILD_CONTEXTS = {
 DOCKERFILE_BUILD_CONTEXTS = {
     "pebble": "pebble4lunarwing",
 }
+# WI#1167: the two OpenCode lanes build from their own directory, so their
+# Dockerfile COPY sources are context-relative (`COPY scripts/ ./scripts/`)
+# and carry no repository prefix the #806 check can match. They drifted the
+# same way pebble did: 29 of 34 (v1) and 16 of 53 (v2) copied files were
+# absent from worker-inputs.sha256, including 12 build-executed suites.
+# OPENCODE_CONTEXT_COPY_LANES resolves sources against the lane's own build
+# context instead; OPENCODE_BUILD_CONTEXTS keeps the narrower builder-stage
+# scripts/<file> check that both lanes already satisfied.
+OPENCODE_CONTEXT_COPY_LANES = {
+    "opencode": "opencode4lunarwing",
+    "opencode2": "opencode2.4lunarwing",
+}
 # Fixed build-read inputs of the kimi worker image build (the Dockerfile
 # cross-checks kimi-cli/package.json, npm-ci's both package dirs, tsc reads
 # tsconfig.json, and the in-build test gate reads entrypoint.sh, hooks/,
@@ -3106,27 +3118,7 @@ def dockerfile_local_copy_sources(text: str, context: str) -> set[str]:
     for instruction in dockerfile_instructions(text):
         if not instruction.startswith("COPY "):
             continue
-        arguments = instruction.removeprefix("COPY ")
-        from_stage = False
-        while arguments.startswith("--"):
-            option, _, arguments = arguments.partition(" ")
-            from_stage |= option.startswith("--from=")
-        if from_stage:
-            continue
-        if arguments.startswith("["):
-            try:
-                paths = json.loads(arguments)
-            except ValueError as exc:
-                raise ValueError(f"COPY JSON form does not parse: {exc}") from None
-        else:
-            paths = shlex.split(arguments)
-        if (
-            not isinstance(paths, list)
-            or len(paths) < 2
-            or not all(isinstance(path, str) for path in paths)
-        ):
-            raise ValueError("COPY must have source paths and a destination")
-        for source in paths[:-1]:
+        for source in dockerfile_copy_paths(instruction) or []:
             normalized = source.removeprefix("./")
             if not normalized.startswith(prefix):
                 continue
@@ -3136,6 +3128,34 @@ def dockerfile_local_copy_sources(text: str, context: str) -> set[str]:
                 continue
             sources.add(normalized)
     return sources
+
+
+def dockerfile_copy_paths(instruction: str) -> list[str] | None:
+    """Source paths of one COPY instruction, or None when it is not local.
+
+    Cross-stage and cross-image (`--from=`) sources are not checkout files.
+    Options, shell and JSON forms all come from the shared logical-instruction
+    reader, and a malformed instruction fails closed.
+    """
+    arguments = instruction.removeprefix("COPY ")
+    while arguments.startswith("--"):
+        option, _, arguments = arguments.partition(" ")
+        if option.startswith("--from="):
+            return None
+    if arguments.startswith("["):
+        try:
+            paths = json.loads(arguments)
+        except ValueError as exc:
+            raise ValueError(f"COPY JSON form does not parse: {exc}") from None
+    else:
+        paths = shlex.split(arguments)
+    if (
+        not isinstance(paths, list)
+        or len(paths) < 2
+        or not all(isinstance(path, str) for path in paths)
+    ):
+        raise ValueError("COPY must have source paths and a destination")
+    return paths[:-1]
 
 
 def dockerfile_copy_input_files(source: str) -> list[str]:
@@ -3162,6 +3182,93 @@ def dockerfile_copy_input_files(source: str) -> list[str]:
             continue
         inputs.append(relative.as_posix())
     return inputs
+
+
+def context_local_copy_sources(text: str, context: str) -> set[str]:
+    """Repo-relative local COPY sources, resolved against the lane's own
+    build context instead of the repository root.
+
+    The OpenCode lanes build from their own directory (`--local
+    context=$CI_PROJECT_DIR/opencode4lunarwing`), so every local source is
+    context-relative and the pebble-prefixed reader cannot see them. Sources
+    that resolve to a directory ship every file beneath it; globs and
+    repository-escaping sources carry no per-file identity and are skipped.
+    """
+    base = pathlib.PurePosixPath(context)
+    sources: set[str] = set()
+    for instruction in dockerfile_instructions(text):
+        if not instruction.startswith("COPY "):
+            continue
+        for source in dockerfile_copy_paths(instruction) or []:
+            normalized = pathlib.PurePosixPath(source.removeprefix("./"))
+            if normalized.is_absolute() or ".." in normalized.parts:
+                continue
+            if any(char in source for char in "*?["):
+                continue
+            sources.add((base / normalized).as_posix())
+    return sources
+
+
+def context_copy_input_files(source: str) -> list[str]:
+    """Files a context-relative COPY source ships, excluding local build output.
+
+    `target` and `node_modules` subtrees are local build output or an
+    installed dependency tree, never checked-in inputs, and a git-ignored
+    file cannot reach a clean CI checkout.
+    """
+    path = ROOT / source
+    if path.is_file():
+        return [source]
+    if not path.is_dir():
+        return []
+    base_depth = len(pathlib.PurePosixPath(source).parts)
+    inputs: list[str] = []
+    for child in sorted(path.rglob("*")):
+        if not child.is_file():
+            continue
+        relative = child.relative_to(ROOT)
+        if {"target", "node_modules"} & set(relative.parts[base_depth:]):
+            continue
+        if git_ignored_paths({relative.as_posix()}):
+            continue
+        inputs.append(relative.as_posix())
+    return inputs
+
+
+def git_ignored_paths(paths: set[str]) -> set[str]:
+    """Which of `paths` git excludes; an empty set when git cannot answer."""
+    if not paths:
+        return set()
+    try:
+        result = subprocess.run(
+            ["git", "check-ignore", "-z", "--stdin"],
+            cwd=ROOT,
+            input="\0".join(sorted(paths)) + "\0",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+    if result.returncode not in (0, 1):
+        return set()
+    return {path for path in result.stdout.split("\0") if path}
+
+
+def opencode_context_copy_errors(worker: str, context: str, entries: list[str]) -> list[str]:
+    """Every local file the lane's Dockerfile copies must be in the manifest."""
+    dockerfile = ROOT / context / "Dockerfile"
+    if not dockerfile.is_file():
+        return []  # missing listed files are reported by the caller
+    try:
+        sources = context_local_copy_sources(dockerfile.read_text(encoding="utf-8"), context)
+    except ValueError as exc:
+        return [f"{worker} cannot inspect Dockerfile COPY inputs: {exc}"]
+    required = {path for source in sources for path in context_copy_input_files(source)}
+    return [
+        f"{worker} worker-inputs manifest omits Dockerfile COPY input {path!r}"
+        for path in sorted(required - set(entries))
+    ]
 
 
 def opencode_builder_copy_errors(worker: str, context: str, entries: list[str]) -> list[str]:
@@ -3263,6 +3370,9 @@ def validate_worker_input_manifest(errors: list[str]) -> None:
         copy_context = DOCKERFILE_BUILD_CONTEXTS.get(worker)
         if copy_context is not None:
             errors.extend(dockerfile_copy_errors(worker, copy_context, entries))
+        context_lane = OPENCODE_CONTEXT_COPY_LANES.get(worker)
+        if context_lane is not None:
+            errors.extend(opencode_context_copy_errors(worker, context_lane, entries))
     kimi_block = blocks.get("kimi")
     if kimi_block is None:
         return
