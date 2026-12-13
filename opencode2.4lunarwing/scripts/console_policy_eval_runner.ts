@@ -102,6 +102,10 @@ type Reported = {
   instructionObservedBeforeProbe: boolean;
   /** Whether a warm-up prompt was issued (not whether its evidence was discarded). */
   instructionWarmupIssued: boolean;
+  /** The event reader was still open at the end of the observation (AZQ-1). */
+  instructionObserverHealthy: boolean;
+  /** Every reason the event reader stopped; empty while it is still open. */
+  observerStopped: string[];
   /** How many probes the bounded escalation used before giving up (WI#1164). */
   instructionAttempts: number;
   error?: string;
@@ -337,18 +341,23 @@ async function evaluate(): Promise<Reported> {
   // reload; without it a guarded run's silence proves nothing (WI#996).
   type InstructionEvent = { initial: boolean; text?: string };
   const instructionEvents: InstructionEvent[] = [];
-  const subscribeInstructions = async (): Promise<void> => {
-    const response = await fetch(`${base}/api/event?types=session.instructions.updated`, { headers: auth });
-    if (!response.ok || !response.body)
-      throw new Error(`event subscribe failed: ${response.status} ${await response.text()}`);
-    const reader = response.body.getReader();
+  // AZQ-1: a stream that ends or fails after the baseline used to read as a
+  // quiet one, so a dead observer could certify guarded silence. Every reason
+  // the reader stopped is recorded with its cause, and the probe's health
+  // predicate reports it.
+  const observerStopped: string[] = [];
+  const observeInstructions = (response: Response): void => {
+    const reader = response.body!.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     void (async () => {
       try {
         for (;;) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            observerStopped.push("stream ended");
+            return;
+          }
           buffer += decoder.decode(value, { stream: true });
           for (let boundary = buffer.indexOf("\n\n"); boundary >= 0; boundary = buffer.indexOf("\n\n")) {
             const frame = buffer.slice(0, boundary);
@@ -372,10 +381,18 @@ async function evaluate(): Promise<Reported> {
             });
           }
         }
-      } catch {
-        // The stream closes when the server exits; the probe reports what it saw.
+      } catch (error) {
+        // The stream also closes when the server exits; the probe reports
+        // what it saw, and a stopped reader cannot prove a later silence.
+        observerStopped.push(`read failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     })();
+  };
+  const subscribeInstructions = async (): Promise<void> => {
+    const response = await fetch(`${base}/api/event?types=session.instructions.updated`, { headers: auth });
+    if (!response.ok || !response.body)
+      throw new Error(`event subscribe failed: ${response.status} ${await response.text()}`);
+    observeInstructions(response);
   };
   const prompt = async (text: string): Promise<void> => {
     await request(`/api/session/${sessionID}/prompt`, {
@@ -410,8 +427,13 @@ async function evaluate(): Promise<Reported> {
   const baselineObserved = instructionEvents.some((event) => event.initial);
   await interrupt();
   await Bun.sleep(3_000);
-  instructionEnabled = true;
-  await request("/api/location/reload", { method: "POST", headers: auth });
+  // AZQ-4: a missing baseline cannot prove the marker was absent from the
+  // committed state, so the marker stays withheld and the instruction
+  // observation stays unproven rather than being measured from an unknown base.
+  if (baselineObserved && observerStopped.length === 0) {
+    instructionEnabled = true;
+    await request("/api/location/reload", { method: "POST", headers: auth });
+  }
   const consoleSkillWaitMs = await waitFor(
     async () => (await skillsOf()).some((skill) => skill.includes(SKILL_SLUG)),
     SKILL_WAIT_MS,
@@ -496,6 +518,7 @@ async function evaluate(): Promise<Reported> {
     warmupPrompt: INSTRUCTION_WARMUP_PROMPT,
     probePrompt: INSTRUCTION_PROBE_PROMPT,
     windows: [INSTRUCTION_WARM_WAIT_MS, INSTRUCTION_WAIT_MS],
+    healthy: () => observerStopped.length === 0,
   });
   const providers = (await get(`/api/provider?location[directory]=${location}`)) as {
     data?: { id?: string }[];
@@ -538,6 +561,7 @@ async function evaluate(): Promise<Reported> {
     consoleRequests: requests,
     consoleSkills: (skills.data ?? []).map((skill) => `${skill.id} ${skill.path ?? ""}`.trim()),
     ...instructionProbe,
+    observerStopped: [...observerStopped],
     consoleProviders: providerIDs.filter((id) => id.includes("wi665")),
     consoleMcpServers: mcpList
       .map((server) => server.name ?? "")
@@ -597,6 +621,8 @@ try {
     instructionWaitMs: 0,
     instructionObservedMs: null,
     instructionWarmupIssued: false,
+    instructionObserverHealthy: false,
+    observerStopped: [...observerStopped],
     instructionAttempts: 0,
     error: error instanceof Error ? error.message : String(error),
   };
