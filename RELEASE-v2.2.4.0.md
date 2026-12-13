@@ -347,6 +347,17 @@ and the carried-forward privacy limitations below.
   [WI #1109](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1109),
   [!3160][mr3160], [!3176][mr3176];
   [WI #1141][wi1141], [!3225][mr3225].)
+- The mt-admin shell harness pins `stop_tenant_vision` on its own property
+  again. Hoisting the account-gone guard above every runtime call made the
+  disabled-tenant path legitimately ask the runtime — `tenant_rootless_account_gone`
+  calls `ensure_container_runtime` — while the case still asserted that no
+  `ensure-runtime` call is ever recorded, an assertion that encoded the
+  pre-hoist ordering. That reddened `shell-harnesses` on every pipeline rather
+  than one MR, because the failure sat in merged code. The case now stubs the
+  guard's account probe to "present" so the assertion keeps testing what it was
+  written for — a tenant with nothing to tear down must not touch the runtime —
+  instead of being deleted.
+  ([WI #1150][wi1150], [!3238][mr3238].)
 
 ## Tools, extensions and computer use
 
@@ -710,6 +721,9 @@ independent count of people or a claim that every account is human.
 [wi1142]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1142
 [wi1143]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1143
 [wi1145]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1145
+[wi1146]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1146
+[wi1147]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1147
+[wi1150]: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1150
 [mr3009]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3009
 [mr3014]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3014
 [mr3016]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3016
@@ -807,3 +821,6 @@ independent count of people or a claim that every account is human.
 [mr3225]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3225
 [mr3228]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3228
 [mr3229]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3229
+[mr3234]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3234
+[mr3235]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3235
+[mr3238]: https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3238
