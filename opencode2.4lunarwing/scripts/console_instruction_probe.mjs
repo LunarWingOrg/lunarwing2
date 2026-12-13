@@ -2,48 +2,39 @@
 // The event list is append-only: a committed delta may never be replayed.
 export async function probeInstructions({ events, matches, prompt, settle, waitFor, now,
   warmupPrompt, probePrompt, windows, healthy = () => true }) {
-  const observed = () => events.some((event) => typeof event.text === "string" && matches(event.text));
-  // An observer that died mid-window must never score as a quiet stream.
-  const live = () => healthy() && observed();
+  const observed = () => events.find((event) => typeof event.text === "string" && matches(event.text));
   await prompt(warmupPrompt);
   await settle();
-  let instructionObservedBeforeProbe = observed();
+  const instructionObservedBeforeProbe = Boolean(observed());
   const start = now();
-  let instructionObservedMs = null;
   let instructionAttempts = 0;
   let instructionWaitMs = 0;
-  let instructionObserverHealthy = healthy();
   if (!instructionObservedBeforeProbe) {
     for (const windowMs of windows) {
       instructionAttempts += 1;
       await prompt(probePrompt);
       // Stop waiting as soon as the stream is gone; a dead observer cannot
       // turn a missing notice into evidence that none was published.
-      instructionWaitMs = await waitFor(async () => !healthy() || observed(), windowMs);
-      if (observed()) {
-        instructionObservedMs = now() - start;
-        break;
-      }
+      instructionWaitMs = await waitFor(async () => !healthy() || Boolean(observed()), windowMs);
+      if (observed()) break;
       // Another turn may discover a new delta, but cannot be assumed to
       // replay an already committed one. Keep all earlier evidence.
       await settle();
-      instructionObserverHealthy = healthy();
-      if (!instructionObserverHealthy) break;
+      if (!healthy() || observed()) break;
     }
   }
-  // A notice can arrive during the final settle, after the last poll. Evidence
-  // seen before the timed probe keeps its own label.
-  instructionObserverHealthy = healthy();
-  if (instructionObservedMs === null && !instructionObservedBeforeProbe && observed()) {
-    instructionObservedMs = now() - start;
-  }
-  return {
-    instructionNotices: events.flatMap((event) => typeof event.text === "string" ? [event.text] : []),
-    instructionObservedMs,
-    instructionObservedBeforeProbe,
-    instructionAttempts,
-    instructionWaitMs,
-    instructionWarmupIssued: true,
-    instructionObserverHealthy,
+  // The reader stays active through the remaining HTTP probes. Snapshot only
+  // at shutdown, using the first match's arrival time, not the shutdown time.
+  return () => {
+    const match = observed();
+    return {
+      instructionNotices: events.flatMap((event) => typeof event.text === "string" ? [event.text] : []),
+      instructionObservedMs: match && !instructionObservedBeforeProbe ? (match.receivedAt ?? now()) - start : null,
+      instructionObservedBeforeProbe,
+      instructionAttempts,
+      instructionWaitMs,
+      instructionWarmupIssued: true,
+      instructionObserverHealthy: healthy(),
+    };
   };
 }

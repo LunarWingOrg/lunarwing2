@@ -67,12 +67,10 @@
 
 import { probeInstructions } from "./console_instruction_probe.mjs";
 
-type Reported = {
+type Evaluation = {
   ok: boolean;
   consoleRequests: string[];
   consoleSkills: string[];
-  /** Composed-instruction delta texts from the session's event stream (WI#996). */
-  instructionNotices: string[];
   /** The initial instruction observation committed before the reload (WI#996). */
   baselineObserved: boolean;
   consoleProviders: string[];
@@ -82,7 +80,7 @@ type Reported = {
   consolePolicyDeniesIntegration: string;
   integrationDocuments: unknown[];
   automationDocuments: { path?: string; automations: boolean }[];
-  effectiveAutomations: boolean;
+  effectiveAutomations: boolean | null;
   credentialOrganization: string;
   consolePolicyDeniesProvider: string;
   consolePolicyDeniesTool: string;
@@ -95,6 +93,12 @@ type Reported = {
   baselineWaitMs: number;
   consoleSkillWaitMs: number;
   policyDocumentWaitMs: number;
+  error?: string;
+};
+
+type ProbeEvidence = {
+  /** Composed-instruction delta texts from the session's event stream (WI#996). */
+  instructionNotices: string[];
   instructionWaitMs: number;
   /** Elapsed time from the probe prompt to the Console instruction notice (WI#1164). */
   instructionObservedMs: number | null;
@@ -104,12 +108,11 @@ type Reported = {
   instructionWarmupIssued: boolean;
   /** The event reader was still open at the end of the observation (AZQ-1). */
   instructionObserverHealthy: boolean;
-  /** Every reason the event reader stopped; empty while it is still open. */
-  observerStopped: string[];
   /** How many probes the bounded escalation used before giving up (WI#1164). */
   instructionAttempts: number;
-  error?: string;
 };
+
+type Reported = Evaluation & ProbeEvidence & { observerStopped: string[] };
 
 const CONSOLE_PORT = 9912;
 const SERVE_PORT = 4097;
@@ -224,7 +227,15 @@ const consoleServer = Bun.serve({
 
 const auth = { authorization: `Basic ${btoa(`opencode:${PASSWORD}`)}` };
 
-async function evaluate(): Promise<Reported> {
+// One evaluation per process. Keep partial evidence available to the error
+// reporter, including failures before the event subscription is established.
+type InstructionEvent = { initial: boolean; text?: string; receivedAt: number };
+const instructionEvents: InstructionEvent[] = [];
+const observerStopped: string[] = [];
+let snapshotProbe: (() => ProbeEvidence) | undefined;
+let child: ReturnType<typeof Bun.spawn> | undefined;
+
+async function evaluate(): Promise<Evaluation> {
   const serverEnv: Record<string, string | undefined> = {
     ...process.env,
     OPENCODE_CONFIG: "/eval/workdir/opencode2.json",
@@ -236,7 +247,7 @@ async function evaluate(): Promise<Reported> {
   delete serverEnv.WI665_EVAL_DENY_PROVIDER;
   delete serverEnv.WI665_EVAL_DENY_TOOL;
   delete serverEnv.WI745_EVAL_DENY_INTEGRATION;
-  const child = Bun.spawn([BIN, "serve", "--port", String(SERVE_PORT), "--hostname", "127.0.0.1"], {
+  child = Bun.spawn([BIN, "serve", "--port", String(SERVE_PORT), "--hostname", "127.0.0.1"], {
     cwd: "/eval/workdir",
     env: serverEnv,
     stdout: "inherit",
@@ -339,13 +350,10 @@ async function evaluate(): Promise<Reported> {
   // public event stream (packages/server/src/handlers/event.ts). An initial
   // event proves the session's instruction state was committed before the
   // reload; without it a guarded run's silence proves nothing (WI#996).
-  type InstructionEvent = { initial: boolean; text?: string };
-  const instructionEvents: InstructionEvent[] = [];
   // AZQ-1: a stream that ends or fails after the baseline used to read as a
   // quiet one, so a dead observer could certify guarded silence. Every reason
   // the reader stopped is recorded with its cause, and the probe's health
   // predicate reports it.
-  const observerStopped: string[] = [];
   const observeInstructions = (response: Response): void => {
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
@@ -376,6 +384,7 @@ async function evaluate(): Promise<Reported> {
             if (event.type !== "session.instructions.updated") continue;
             if (event.data?.sessionID !== undefined && event.data.sessionID !== sessionID) continue;
             instructionEvents.push({
+              receivedAt: Date.now(),
               initial: event.metadata?.instructions?.initial === true,
               ...(typeof event.data?.text === "string" ? { text: event.data.text } : {}),
             });
@@ -508,7 +517,7 @@ async function evaluate(): Promise<Reported> {
     await interrupt();
     await Bun.sleep(1_000);
   };
-  const instructionProbe = await probeInstructions({
+  snapshotProbe = await probeInstructions({
     events: instructionEvents,
     matches: (text: string) => text.includes(INSTRUCTION_MARKER) && text.includes(INSTRUCTION_CONTENT),
     prompt,
@@ -555,13 +564,10 @@ async function evaluate(): Promise<Reported> {
     // absent in the control run
   }
 
-  child.kill();
   return {
     ok: true,
     consoleRequests: requests,
     consoleSkills: (skills.data ?? []).map((skill) => `${skill.id} ${skill.path ?? ""}`.trim()),
-    ...instructionProbe,
-    observerStopped: [...observerStopped],
     consoleProviders: providerIDs.filter((id) => id.includes("wi665")),
     consoleMcpServers: mcpList
       .map((server) => server.name ?? "")
@@ -587,26 +593,23 @@ async function evaluate(): Promise<Reported> {
   };
 }
 
-let reported: Reported;
+let evaluation: Evaluation;
 try {
-  reported = await evaluate();
+  evaluation = await evaluate();
 } catch (error) {
-  reported = {
+  evaluation = {
     ok: false,
     consoleRequests: requests,
     consoleSkills: [],
-    instructionNotices: [],
-    instructionObservedBeforeProbe: false,
-    baselineObserved: false,
+    baselineObserved: instructionEvents.some((event) => event.initial),
     consoleProviders: [],
-    policyDocumentObserved: false,
     consoleMcpServers: [],
     providerIDs: [],
     websearchIDs: [],
     consolePolicyDeniesIntegration: EVAL_DENY_INTEGRATION,
     integrationDocuments: [],
     automationDocuments: [],
-    effectiveAutomations: true,
+    effectiveAutomations: null,
     credentialOrganization: EVAL_ORG,
     consolePolicyDeniesProvider: EVAL_DENY_PROVIDER,
     consolePolicyDeniesTool: EVAL_DENY_TOOL,
@@ -618,16 +621,24 @@ try {
     baselineWaitMs: 0,
     consoleSkillWaitMs: 0,
     policyDocumentWaitMs: 0,
+    error: error instanceof Error ? error.message : String(error),
+  };
+}
+// No await between the final reader snapshot and stopping the worker.
+const reported: Reported = {
+  ...evaluation,
+  ...(snapshotProbe?.() ?? {
+    instructionNotices: instructionEvents.flatMap(({ text }) => text === undefined ? [] : [text]),
+    instructionObservedBeforeProbe: false,
     instructionWaitMs: 0,
     instructionObservedMs: null,
     instructionWarmupIssued: false,
     instructionObserverHealthy: false,
-    observerStopped: [...observerStopped],
     instructionAttempts: 0,
-    error: error instanceof Error ? error.message : String(error),
-  };
-} finally {
-  consoleServer.stop(true);
-}
+  }),
+  observerStopped: [...observerStopped],
+};
+child?.kill();
+consoleServer.stop(true);
 console.log(`EVAL_JSON:${JSON.stringify(reported)}`);
 process.exit(reported.ok ? 0 : 1);

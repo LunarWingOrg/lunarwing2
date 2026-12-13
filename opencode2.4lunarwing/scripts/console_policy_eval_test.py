@@ -296,6 +296,26 @@ class FullSetEvidenceTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertNotIn("accepted on the full", text)
 
+    def test_each_automation_role_requires_a_measured_contrast(self):
+        for name in _complete_runs():
+            for absent in (True, False):
+                with self.subTest(name=name, absent=absent):
+                    runs = _complete_runs()
+                    control = name.endswith("control")
+                    if absent:
+                        del runs[name]["effectiveAutomations"]
+                    else:
+                        runs[name]["effectiveAutomations"] = not control
+                    status, lines = _verdict(runs, PROVIDER)
+                    self.assertEqual(status, 2 if absent or control else 1)
+                    self.assertNotIn("accepted on the full", "\n".join(lines))
+
+    def test_enabled_automation_outranks_missing_control(self):
+        runs = _complete_runs()
+        runs["control"]["effectiveAutomations"] = False
+        runs["organization_guarded"]["effectiveAutomations"] = True
+        self.assertEqual(_verdict(runs, PROVIDER)[0], 1)
+
     def test_full_set_claim_never_appears_on_a_nonpass(self):
         for mutate in (
             lambda runs: runs["guarded"].__setitem__("instructionNotices", [CONSOLE_INSTRUCTION_NOTICE]),
@@ -311,6 +331,14 @@ class FullSetEvidenceTests(unittest.TestCase):
 
 class ObserverHealthTests(unittest.TestCase):
     """WI#1164 (AZQ-1): a dead observer must never certify guarded silence."""
+
+    def test_incomplete_observation_does_not_claim_deny_holds(self):
+        for field in ("baselineObserved", "instructionObserverHealthy"):
+            runs = _complete_runs()
+            runs["guarded"][field] = False
+            status, lines = _verdict(runs, PROVIDER)
+            self.assertEqual(status, 2)
+            self.assertNotIn("DENY HOLDS for Console content", "\n".join(lines))
 
     def test_stopped_stream_after_a_baseline_is_inconclusive(self):
         for reason in ("stream ended", "read failed: boom"):
@@ -470,6 +498,99 @@ class VerdictReportingTests(unittest.TestCase):
             self.assertNotIn("guarded runs withheld every Console surface", text)
 
 
+class RunnerTests(unittest.TestCase):
+    """Run the TypeScript entrypoint with in-memory HTTP, SSE and a fake clock."""
+
+    def _run(self, scenario):
+        runtime = shutil.which("bun") or shutil.which("node")
+        if not runtime:
+            self.skipTest("requires Bun or Node with TypeScript support")
+        scripts = pathlib.Path(__file__).resolve().parent
+        fixture = r"""
+if (!globalThis.Bun && !process.features.typescript) process.exit(77);
+const scenario = process.argv[2];
+let clock = 0;
+Date.now = () => clock;
+const Bun = {
+  serve: () => ({ stop() {} }), spawn: () => ({ kill() {} }),
+  sleep: async ms => { clock += ms; },
+  file: () => ({ text: async () => "integration.use" }),
+};
+let stream;
+function emit(initial, text) {
+  const event = {type: "session.instructions.updated", data: {sessionID: "s", text},
+                 metadata: {instructions: {initial}}};
+  stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+}
+const fetch = async url => {
+  const path = new URL(url).pathname;
+  if (path === scenario) return new Response("fixture failure", {status: 503});
+  if (path === "/api/session") return Response.json({data: {id: "s"}});
+  if (path === "/api/event") return new Response(new ReadableStream({
+    start(controller) { stream = controller; emit(true); }
+  }));
+  if (path === "/api/provider") {
+    if (scenario !== "quiet") emit(false, NOTICE);
+    if (scenario === "eof") stream.close();
+    return Response.json([{id: LANE_PROVIDER}]);
+  }
+  if (path === "/api/mcp") clock += 5000; // not part of the notice latency
+  if (path === "/api/websearch/provider") return Response.json([{id: "exa"}]);
+  if (path === "/api/config") return Response.json([
+    {type: "document", info: {policies: []}},
+    {type: "document", path: "/etc/opencode/opencode.json", info: {automations: false}}
+  ]);
+  return Response.json({data: []});
+};
+"""
+        fixture = fixture.replace("NOTICE", json.dumps(CONSOLE_INSTRUCTION_NOTICE)).replace(
+            "LANE_PROVIDER", json.dumps(PROVIDER)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            entry = pathlib.Path(directory) / "runner.mts"
+            entry.write_text(fixture + (scripts / "console_policy_eval_runner.ts").read_text())
+            shutil.copy(scripts / "console_instruction_probe.mjs", directory)
+            result = subprocess.run([runtime, str(entry), scenario], capture_output=True,
+                                    text=True, timeout=10)
+        if result.returncode == 77 or "ERR_UNKNOWN_FILE_EXTENSION" in result.stderr:
+            self.skipTest("requires native TypeScript support")
+        self.assertEqual(result.returncode, int(scenario.startswith("/")), result.stderr)
+        reports = [line.removeprefix("EVAL_JSON:") for line in result.stdout.splitlines()
+                   if line.startswith("EVAL_JSON:")]
+        self.assertEqual(len(reports), 1, result.stderr)
+        return json.loads(reports[0])
+
+    def test_late_notice_before_shutdown(self):
+        for scenario in ("quiet", "late", "eof"):
+            with self.subTest(scenario=scenario):
+                report = self._run(scenario)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["instructionObserverHealthy"], scenario != "eof")
+                self.assertEqual(report["observerStopped"], ["stream ended"] if scenario == "eof" else [])
+                quiet = scenario == "quiet"
+                self.assertEqual(report["instructionNotices"], [] if quiet else [CONSOLE_INSTRUCTION_NOTICE])
+                self.assertEqual(report["instructionObservedMs"], None if quiet else 46000)
+                runs = _complete_runs()
+                runs["guarded"] = report
+                status, lines = _verdict(runs, PROVIDER)
+                self.assertEqual(status, 0 if quiet else 1, lines)
+
+    def test_http_failures_preserve_the_report(self):
+        for path in ("/api/session", "/api/event", "/api/mcp"):
+            with self.subTest(path=path):
+                report = self._run(path)
+                self.assertFalse(report["ok"])
+                self.assertIn("503 fixture failure", report["error"])
+                self.assertEqual(report["observerStopped"], [])
+                if path == "/api/mcp":
+                    self.assertEqual(report["instructionNotices"], [CONSOLE_INSTRUCTION_NOTICE])
+                runs = _complete_runs()
+                runs["guarded"] = report
+                status, lines = _verdict(runs, PROVIDER)
+                self.assertEqual(status, 1)
+                self.assertIn("INSTRUCTION CONTROL:", "\n".join(lines))
+
+
 class InstructionArrivalTests(unittest.TestCase):
     """Drive the runner's real probe with a textless initial and no replay."""
 
@@ -498,7 +619,7 @@ const report = await probeInstructions({
   settle: async () => {}, waitFor: async probe => (await probe()) ? 0 : 30,
   now: () => 100, warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
 });
-console.log(JSON.stringify(report));
+console.log(JSON.stringify(report()));
 """
         for phase in ("warmup", "probe", "silent"):
             fixture = script.replace("HELPER", json.dumps(helper.as_uri())).replace(
@@ -575,7 +696,7 @@ const report = await probeInstructions({
   now: () => 100 + settled * 7,
   warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
 });
-console.log(JSON.stringify(report));
+console.log(JSON.stringify(report()));
 """)
         self.assertEqual(report["instructionNotices"], [CONSOLE_INSTRUCTION_NOTICE])
         self.assertEqual(report["instructionObservedBeforeProbe"], False)
@@ -599,7 +720,7 @@ const report = await probeInstructions({
   healthy: () => alive,
   warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
 });
-console.log(JSON.stringify(report));
+console.log(JSON.stringify(report()));
 """)
         self.assertEqual(report["instructionNotices"], [])
         self.assertEqual(report["instructionObserverHealthy"], False)
@@ -620,7 +741,7 @@ const report = await probeInstructions({
   healthy: () => true,
   warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
 });
-console.log(JSON.stringify(report));
+console.log(JSON.stringify(report()));
 """)
         self.assertEqual(report["instructionNotices"], [])
         self.assertEqual(report["instructionObserverHealthy"], True)

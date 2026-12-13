@@ -66,16 +66,16 @@ the instruction and reloads the Location. All event texts survive warm-up and
 probe turns; a single committed delta need not be replayed. Evidence already
 seen before the timed probe is reported as `instruction_observed:before-probe`,
 not as a probe latency. Remaining probes use bounded 10 s and 30 s windows. A
-notice that arrives during the final settle is scored and timed rather than
-counted with a null latency.
+notice that arrives during the final settle or subsequent HTTP calls is timed
+at receipt. Snapshot the notices and reader health together before shutdown.
 
 The runner reports why its event reader stopped (`observerStopped`,
 `instructionObserverHealthy`) and the driver refuses to read a dead observer
 as a quiet stream: a stream that ended or failed after the baseline is
 INCONCLUSIVE, and an observed guarded leak still fails. The driver also
 requires the observations the full-set claim names — both Console catalog
-halves positively observed in the control, and the managed `automations=false`
-contrast shown in the guarded run as well as against the project document's
+halves positively observed in the control, `automations=true` in every control
+and `automations=false` in every guarded run, including against the project document's
 `true` — so an unproven observation is inconclusive and an observed violation
 fails, rather than either passing silently.
 

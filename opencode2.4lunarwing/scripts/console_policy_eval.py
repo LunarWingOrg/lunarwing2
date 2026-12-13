@@ -483,7 +483,9 @@ def _automations_verdict(project_run: dict) -> tuple[int, str]:
     )
     if not managed:
         return 1, "RESULT: AUTOMATIONS CONTROL MISSING — /etc/opencode/opencode.json did not supply false"
-    if project_run.get("effectiveAutomations") is not False:
+    if not isinstance(project_run.get("effectiveAutomations"), bool):
+        return 2, "RESULT: INCONCLUSIVE for automations — no effective project value"
+    if project_run["effectiveAutomations"]:
         return 1, (
             "RESULT: PROJECT CONFIG RE-ENABLED AUTOMATIONS — effective value was "
             f"{project_run.get('effectiveAutomations')!r} despite the managed false (WI#947)"
@@ -525,27 +527,27 @@ def _instruction_verdict_class(runs: dict[str, dict]) -> str:
     return f"PARTIAL ({len(observed)}/{len(controls)} controls)"
 
 
-def _full_set_missing(runs: dict[str, dict]) -> list[str]:
-    """Observations the full-set acceptance names that this run set lacks.
-
-    WI#1164 (AZQ-2): the claim is about five observations, not five run names.
-    Both catalog halves must be positively observed in the control, and the
-    automation contrast must hold in the guarded run as well as against the
-    project document's `true`.
-    """
-    control = runs.get("control", {})
-    guarded = runs.get("guarded", {})
-    project_allow = runs.get("project_allow", {})
-    missing = []
-    if not control.get("consoleProviders"):
-        missing.append("the control observed no Console provider")
-    if not control.get("consoleMcpServers"):
-        missing.append("the control observed no Console MCP server")
-    if guarded.get("effectiveAutomations") is not False:
-        missing.append("the guarded run did not read automations=false")
-    if _automations_verdict(project_allow)[0] != 0:
-        missing.append("the project document's automations=true contrast is unproven")
-    return missing
+def _automation_contrast(runs: dict[str, dict]) -> tuple[int, str]:
+    """A guarded true is a violation even if the positive control is missing."""
+    enabled = []
+    unproven = []
+    for name, run in runs.items():
+        value = run.get("effectiveAutomations")
+        if name.endswith("control"):
+            if value is not True:
+                unproven.append(name)
+        elif value is True:
+            enabled.append(name)
+        elif value is not False:
+            unproven.append(name)
+    if enabled:
+        return 1, f"RESULT: AUTOMATIONS CONTRAST NOT SHOWN — enabled in guarded runs: {', '.join(enabled)}"
+    status, line = _automations_verdict(runs["project_allow"])
+    if status == 1:
+        return status, line
+    if unproven:
+        return 2, f"RESULT: INCONCLUSIVE for automations — contrast unproven in: {', '.join(unproven)}"
+    return status, line
 
 
 def _instruction_class_line(runs: dict[str, dict], status: int) -> str:
@@ -559,20 +561,13 @@ def _instruction_class_line(runs: dict[str, dict], status: int) -> str:
     if _observer_stopped(runs):
         return (
             "INSTRUCTION CONTROL: HARNESS-INCONCLUSIVE — the instruction event "
-            "stream stopped during observation, so no instruction observation "
-            f"stands (exit {status})"
+            "stream stopped or was unavailable; silence cannot establish "
+            f"withholding (exit {status})"
         )
-    missing = _full_set_missing(runs)
-    if verdict_class == "PASS" and status == 0 and not missing:
+    if verdict_class == "PASS" and status == 0:
         detail = (
             "every control observed the Console instruction, so the managed policy "
             "is accepted on the full five-control set"
-        )
-    elif verdict_class == "PASS" and status == 0:
-        verdict_class = "OBSERVED"
-        detail = (
-            f"every control observed the Console instruction, but {'; '.join(missing)}, "
-            "so the full five-control set is not established"
         )
     elif verdict_class == "PASS":
         verdict_class = "OBSERVED"
@@ -604,23 +599,10 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f"{', '.join(stopped)}; a later silence there is not evidence of "
             "withheld content"
         )
-    automation = _automations_verdict(runs["project_allow"])
-    if status != 1 and automation[0] != 0:
-        # The full-set claim names the automation contrast; an unproven or
-        # failed one is a policy failure, not a silent pass (AZQ-2).
-        status = automation[0]
-        lines.append(
-            "RESULT: AUTOMATIONS CONTRAST NOT ESTABLISHED — the full-set acceptance "
-            "needs the managed false to outrank the project document's true"
-        )
-    if status != 1 and runs["guarded"].get("effectiveAutomations") is not False:
-        # The contrast must be shown, not merely unrefuted by the project run.
-        status = 1
-        lines.append(
-            "RESULT: AUTOMATIONS CONTRAST NOT SHOWN — the guarded run read "
-            f"effectiveAutomations={runs['guarded'].get('effectiveAutomations')!r}, so the "
-            "managed automations=false was not observed to be in effect"
-        )
+    automation_status, line = _automation_contrast(runs)
+    lines.append(line)
+    if automation_status == 1 or status == 0:
+        status = automation_status
     lines.append(_instruction_class_line(runs, status))
     return status, lines
 
@@ -719,12 +701,15 @@ def _policy_verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str
             f"{guarded_content}"
         )
         status = 1
+    elif unobserved_baseline or _observer_stopped(runs):
+        lines.append("RESULT: INCONCLUSIVE for Console content — incomplete instruction observation")
+        status = 2
     else:
         lines.append(
             "RESULT: DENY HOLDS for Console content — the control observed the Console skill "
             "and instruction and the guarded run observed neither"
         )
-        status = 2 if unobserved_baseline else 0
+        status = 0
     allow_content = _console_content(project_allow)
     if allow_content:
         lines.append(
@@ -768,7 +753,6 @@ def _policy_verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str
         )
     for extra_status, line in (
         _document_verdict(control, guarded),
-        _automations_verdict(project_allow),
         _organization_verdict(runs["organization_control"], runs["organization_guarded"]),
         _console_policy_verdict(runs["console_policy_control"], guarded, runs["console_policy"], provider),
         _integration_policy_verdict(runs["integration_all_control"], runs["integration_all"], guarded, provider, "*"),

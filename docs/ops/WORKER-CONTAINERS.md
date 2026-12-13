@@ -6435,8 +6435,9 @@ again.
   assumed to replay a committed delta. Notices seen before the timed probe are
   labelled `instruction_observed:before-probe`, separately from probe latency.
   Otherwise the probe uses bounded 10 s and 30 s attempts, and a notice that
-  arrives during the final settle is scored and timed rather than counted with
-  a null latency.
+  arrives during the final settle or subsequent HTTP calls is timed when
+  parsed. Notices and reader health are captured together before shutdown.
+  HTTP failures still produce an `EVAL_JSON:` report with the original error.
 - A dead observer cannot certify guarded silence. The runner records every
   reason its event reader stopped (`observerStopped`,
   `instructionObserverHealthy`); a stream that ended or failed after the
@@ -6444,8 +6445,9 @@ again.
   observed guarded leak still fails. Live silence remains the positive case.
 - The full-set claim names five observations, not the five run names ending in
   `control`. It requires both Console catalog halves positively observed in the
-  control and the managed `automations=false` contrast shown in the guarded run
-  as well as against the project document's `true`. An unproven observation is
+  control, `automations=true` in every control and `automations=false` in
+  every guarded run, including against the project document's `true`.
+  An unproven observation is
   inconclusive and an observed violation fails; neither passes silently.
 - Every verdict path emits an instruction observation class. `PASS` requires
   overall exit 0 as well as observed controls. `OBSERVED` reports all controls
@@ -6458,7 +6460,8 @@ again.
   retained evidence into the real Python verdict for control and guarded runs.
   `scripts/console_instruction_probe.mjs` and `config/opencode2.json` are
   hashed into the lane's `worker-inputs.sha256` promotion evidence, because
-  the image build executes the evaluator and its suite.
+  the image build runs the evaluator test suite. The live evaluation is a
+  separate step against the built image.
 
 This is a harness correction, not runtime evidence at v2.4.4. No pinned-image
 rerun is claimed here. WI#1164 stays open until a pinned-image control observes
