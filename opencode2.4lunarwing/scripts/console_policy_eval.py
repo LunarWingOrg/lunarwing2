@@ -70,15 +70,17 @@ WI#1164: the exit status keeps those meanings, and the control's instruction
 observation is reported separately as a verdict class, so a harness
 limitation stops reading as an acceptance gap:
 
-  * ``PASS`` — exit 0 and every control observed the Console instruction; the managed
+  * ``PASS`` — exit 0 and every control observed the Console instruction, with
+    every observation the full set names actually observed; the managed
     policy is accepted on the full five-control set.
   * ``OBSERVED`` — every control observed it, but another required condition
     failed or is unproven. This is not policy acceptance.
-  * ``HARNESS-INCONCLUSIVE`` (exit 2) — no control observed the instruction.
-    The lane's acceptance is NOT settled: the driver cannot tell withheld
-    content from a broken observation, and the release notes keep the
-    caveat. This is the v2.4.4 record, restated as a harness verdict rather
-    than as a missing acceptance.
+  * ``HARNESS-INCONCLUSIVE`` (exit 2) — no control observed the instruction,
+    or the instruction event stream stopped during observation. The lane's
+    acceptance is NOT settled: the driver cannot tell withheld content from a
+    broken observation, and the release notes keep the caveat. This is the
+    v2.4.4 record, restated as a harness verdict rather than as a missing
+    acceptance.
 
 A control that observed the instruction while a guarded run also shows it is
 still a FAIL (exit 1); the split only reclassifies the control's own silence.
