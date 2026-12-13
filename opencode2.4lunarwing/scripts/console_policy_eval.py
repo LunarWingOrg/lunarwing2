@@ -498,6 +498,24 @@ def _instruction_verdict_class(runs: dict[str, dict]) -> str:
     return f"PARTIAL ({len(observed)}/{len(controls)} controls)"
 
 
+def _instruction_class_line(runs: dict[str, dict]) -> str:
+    """The named verdict for the instruction control (WI#1164)."""
+    verdict_class = _instruction_verdict_class(runs)
+    if verdict_class == "PASS":
+        detail = (
+            "every control observed the Console instruction, so the managed policy "
+            "is accepted on the full five-control set"
+        )
+    else:
+        detail = (
+            "the instruction control is not settled at this pin; the skill, "
+            "provider and MCP controls are observed and the guarded runs withheld "
+            "every Console surface they saw. Acceptance of the instruction half "
+            "needs the maintainer's word, not another harness iteration."
+        )
+    return f"INSTRUCTION CONTROL: {verdict_class} — {detail}"
+
+
 def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     lines = []
     control, guarded, project_allow = runs["control"], runs["guarded"], runs["project_allow"]
@@ -573,6 +591,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
                 "limit, not a lane defect. The skill, provider and MCP controls still "
                 "observed the Console content arriving and the guarded runs withholding it."
             )
+        lines.append(_instruction_class_line(runs))
         return 2, lines
     if not control_requests:
         lines.append("RESULT: INCONCLUSIVE — the control run made no Console request")
@@ -654,19 +673,7 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     # WI#1164: name the instruction control's own verdict separately from the
     # exit status, so a harness observation limit is not read as a missing
     # lane acceptance.
-    verdict_class = _instruction_verdict_class(runs)
-    lines.append(
-        f"INSTRUCTION CONTROL: {verdict_class} — "
-        + (
-            "every control observed the Console instruction, so the managed policy "
-            "is accepted on the full five-control set"
-            if verdict_class == "PASS"
-            else "the instruction control is not settled at this pin; the skill, "
-            "provider and MCP controls are observed and the guarded runs withheld "
-            "every Console surface they saw. Acceptance of the instruction half "
-            "needs the maintainer's word, not another harness iteration."
-        )
-    )
+    lines.append(_instruction_class_line(runs))
     return status, lines
 
 

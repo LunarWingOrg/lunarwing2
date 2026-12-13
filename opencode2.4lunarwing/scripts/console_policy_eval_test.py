@@ -12,6 +12,8 @@ from console_policy_eval import (
     _automations_verdict,
     _console_instructions,
     _console_policy_verdict,
+    _instruction_observed_label,
+    _instruction_verdict_class,
     _integration_policy_verdict,
     _verdict,
 )
@@ -187,6 +189,63 @@ class InstructionObservationTests(unittest.TestCase):
 
     def test_non_list_notices_are_ignored(self):
         self.assertEqual(_console_instructions({"instructionNotices": None}), [])
+
+
+class InstructionVerdictClassTests(unittest.TestCase):
+    """WI#1164: the control's instruction silence is named, not just exit 2."""
+
+    def test_every_control_observing_passes(self):
+        runs = _complete_runs()
+        self.assertEqual(_instruction_verdict_class(runs), "PASS")
+
+    def test_no_control_observing_is_harness_inconclusive(self):
+        runs = _complete_runs()
+        for name in runs:
+            if name.endswith("control"):
+                runs[name]["instructionNotices"] = []
+        self.assertEqual(_instruction_verdict_class(runs), "HARNESS-INCONCLUSIVE")
+
+    def test_one_silent_control_is_partial(self):
+        runs = _complete_runs()
+        runs["control"]["instructionNotices"] = []
+        self.assertEqual(_instruction_verdict_class(runs), "PARTIAL (4/5 controls)")
+
+    def test_guarded_runs_are_not_counted_as_controls(self):
+        runs = _complete_runs()
+        runs["guarded"]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
+        self.assertEqual(_instruction_verdict_class(runs), "PASS")
+
+    def test_class_line_is_emitted(self):
+        lines = _verdict(_complete_runs(), PROVIDER)[1]
+        self.assertTrue(any(line.startswith("INSTRUCTION CONTROL: PASS") for line in lines))
+
+    def test_silent_control_reports_the_harness_limit(self):
+        runs = _complete_runs()
+        for name in runs:
+            if name.endswith("control"):
+                runs[name]["instructionNotices"] = []
+        status, lines = _verdict(runs, PROVIDER)
+        self.assertEqual(status, 2)
+        self.assertTrue(any("instruction half:" in line for line in lines))
+        self.assertTrue(
+            any(line.startswith("INSTRUCTION CONTROL: HARNESS-INCONCLUSIVE") for line in lines)
+        )
+
+    def test_one_silent_control_still_reports_the_class(self):
+        runs = _complete_runs()
+        runs["control"]["instructionNotices"] = []
+        status, lines = _verdict(runs, PROVIDER)
+        self.assertEqual(status, 2)
+        self.assertTrue(
+            any(line.startswith("INSTRUCTION CONTROL: PARTIAL (4/5 controls)") for line in lines)
+        )
+
+    def test_observed_latency_is_reported(self):
+        self.assertEqual(_instruction_observed_label({"instructionObservedMs": 1234}), "1234ms")
+        self.assertEqual(_instruction_observed_label({"instructionObservedMs": None}), "none")
+        self.assertEqual(_instruction_observed_label({}), "none")
+        # A bool is not a latency: a stray `true` must not read as 1 ms.
+        self.assertEqual(_instruction_observed_label({"instructionObservedMs": True}), "none")
 
 
 def _complete_runs() -> dict[str, dict]:
