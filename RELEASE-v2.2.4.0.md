@@ -61,7 +61,7 @@ These are checked-in versions, not confirmation of deployed worker images or fin
 4. **Review externally used P-521 signing keys** against the relevant advisory if affected deterministic prehash signing may have occurred. Updating the library does not repair an already exposed key.
 5. **Enable periodic extension refresh only if desired:** `HEALTH_EXTENSION_ARTIFACT_REFRESH=true`, with `HEALTH_EXTENSION_ARTIFACT_REFRESH_INTERVAL_SECS` defaulting to `604800` seconds.
 6. **Check older OpenCode 2 tenant revisions.** Versions `v2.1.2.0` through `v2.1.6.0` lack the out-of-band verifier. Upgrade to `v2.1.7.0` or newer and rebuild to restore that check.
-7. **Review existing `vision.mode=disabled` records** on tenants whose former account may have left running workloads. Earlier migration results are not automatically reconsidered.
+7. **Review existing `vision.mode=disabled` records** on tenants whose former account may have left running workloads. Earlier migration results are not automatically reconsidered
 
 ## Known limitations
 
