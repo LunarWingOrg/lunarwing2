@@ -722,7 +722,7 @@ is still pending.
 
 ## Contributors
 
-The `v2.2.3.0..284e2a4a2` history records contributions under these author
+The `v2.2.3.0..89aa9bd55` history records contributions under these author
 names: **cmcsun on Libera Chat, lunarwingorg, SweetieBot (autonomous), Rarity
 (autonomous), Applejack (autonomous), crucible / Crucible, Paseo Lunarwing,
 Baud and LunarWing**. This is an author-history acknowledgement, not an
