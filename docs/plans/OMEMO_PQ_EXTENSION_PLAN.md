@@ -1,8 +1,10 @@
 # OMEMO post-quantum extension: compatibility and test plan
 
 **Tracker:** [#1154](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1154)
-(continue introducing PQE into the project). **Status:** planning only — no
-protocol change is proposed for this cycle and none is implemented.
+(continue introducing PQE into the project). **Status as of 2026-12-13:** the
+four actionable steps below shipped; no protocol change is proposed and none is
+implemented. Gates G2 and G7 (a real second implementation) remain open and
+block any implementation.
 
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
@@ -119,9 +121,29 @@ evidence column stops citing files outside the build.
    causes the recipient to be skipped rather than silently downgraded; a test
    should pin that, so an extension cannot regress it.
 
-Steps 1 to 4 are each a small change in one file. They are the measurable
-outcome for this cycle: the OMEMO row becomes accurate and asserted, and the
-gates for a later extension are written down.
+Steps 1 to 4 shipped under #1154, each in one file:
+
+1. Row 8 of the inventory now cites the compiled modules and the vendored C
+   sources, and says that `x3dh.rs` and `ratchet.rs` are not compiled.
+2. `ic/src/channels/xmpp/omemo/pq.rs` names the negotiated profile, each name
+   pinned to the C source that selects it, with a no-key-material test on the
+   rendered profile. It deliberately exposes no policy knob — see the module
+   doc.
+3. The inventory's telemetry section now states that OMEMO has no telemetry
+   row and names the three tests that stand in for a per-session observation.
+4. `omemo::tests::established_session_negotiates_the_version_the_profile_assumes`
+   reads the session version back from a real established session, and
+   `omemo::tests::a_rejected_bundle_never_downgrades_to_a_session` pins that a
+   bundle with a tampered signed-prekey signature is refused with a reason and
+   leaves no session behind.
+
+One limit on step 2 is worth stating plainly: libsignal-protocol-c exposes a
+session version and serialized message bytes, but no algorithm-identifier field,
+so the algorithm names cannot be *read back* from a live session the way the
+SSH, TLS and PostgreSQL rows read their negotiated result. The profile is a
+source-pinned claim with a version assertion behind it, not a per-session
+observation. Making it one would mean either parsing the library's internal
+protobuf state or a protocol change, and both are out of scope.
 
 ## Out of scope
 
