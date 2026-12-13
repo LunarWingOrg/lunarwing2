@@ -110,10 +110,16 @@ this third one.
   operator or harness check health after exercising the tenant rather than
   reuse a pre-workload result. The ports-registry v19 vision probe no longer
   aborts mt-admin when a rootless tenant has no OS account: read-only container
-  predicates answer through a contained call, and a provably account-less
-  tenant is recorded `vision.mode=disabled` instead of pinning the registry at
-  v18 on every subcommand. An account that merely fails to resolve still keeps
-  the conservative answer.
+  predicates answer through a contained call, and the containment now reaches
+  the OpenRC sidecar-asset renderers, `stop_tenant_vision` and `stop_worker` as
+  well as the systemd twins. A provably account-less tenant is recorded
+  `vision.mode=disabled` instead of pinning the registry at v18 on every
+  subcommand — but only when its former identity is **also** proven idle. A gone
+  account is not proof that the workloads are gone, and a sidecar of the former
+  uid can outlive `userdel` and keep serving OCR, so the account half alone no
+  longer silences a live service: a tenant whose former identity cannot be
+  proven idle keeps the conservative answer. An account that merely fails to
+  resolve still counts as present.
   ([WI #1133](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1133),
   [!3201][mr3201];
   [WI #1134](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1134),
@@ -122,7 +128,9 @@ this third one.
   [!3210][mr3210];
   [WI #1136](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1136),
   [!3202][mr3202];
-  [WI #1142][wi1142], [!3223][mr3223].)
+  [WI #1142][wi1142], [!3223][mr3223];
+  [WI #1146][wi1146], [!3235][mr3235];
+  [WI #1147][wi1147], [!3234][mr3234].)
 
 ## Security fixes
 
@@ -457,6 +465,37 @@ or the images currently deployed on a tenant.
   read-only `_ctr` call site.
   ([WI #1142][wi1142], [!3223][mr3223];
   [worker record](docs/ops/WORKER-CONTAINERS.md).)
+- **The containment reached the OpenRC twins, and `stop_tenant_vision` asks
+  its account guard first.** WI #1142 converted the systemd sidecar-asset
+  renderers only, so both OpenRC renderers still called `_ctr_inspect` directly
+  and `render-units <tenant>` — the documented repair path — died mid-render on
+  a rootless tenant whose account is gone and whose vision/voice unit files are
+  absent. `stop_tenant_vision` carried the same defect, and more sharply: the
+  v19 migration records `vision.mode=disabled` for precisely that tenant, so
+  the migration's own output short-circuited into the dying call and
+  `remove-tenant` died on its first lane. All three call sites now use
+  `_ctr_inspect_probe`, and `stop_tenant_vision` runs its account-gone guard
+  before its first runtime call instead of after it. The probe discards stderr,
+  so a predicate that cannot reach a broken runtime now reads as "no container"
+  and skips the assets rather than rendering them: the right answer for a
+  predicate that only asks a question, and the reason lanes that must not lose a
+  container keep the direct call on purpose.
+  ([WI #1146][wi1146], [!3235][mr3235];
+  [worker record](docs/ops/WORKER-CONTAINERS.md).)
+- **A gone account is no longer recorded as a silent monitoring loss.** The v19
+  vision predicate short-circuited on `tenant_rootless_account_gone` alone,
+  which proves only that the *account* is gone, not that the tenant's workloads
+  are. A container of the former uid — or of its subordinate range — can outlive
+  `userdel` and keep serving OCR, while `disabled` is permanent: the health
+  pipeline drops the tenant from its targets and `start_tenant_vision`
+  short-circuits, so a live sidecar lost coverage for good with no alarm. The
+  predicate now pairs the account proof with `tenant_former_identity_idle`, the
+  same pairing the stop and removal lanes already require. An identity that
+  cannot be proven idle — a live former-uid process, a missing or malformed
+  identity record, an unreadable process table or cgroup tree — falls through
+  to the conservative container-store leg and stays probed.
+  ([WI #1147][wi1147], [!3234][mr3234];
+  [tenant configuration](docs/ops/TENANT-CONFIGURATION.md).)
 - **PostgreSQL images are kept deliberate.** Dev compose and the XMPP harness
   are pinned to the reviewed tenant pgvector image rather than the drifting
   `pg16` tag. CI reads the effective postgres service when checking that pin.
