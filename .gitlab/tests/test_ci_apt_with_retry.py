@@ -14,6 +14,16 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".gitlab/scripts/ci-apt-with-retry.sh"
 
+# The retry tests drive the real `timeout`, so their bounds have to be short to
+# stay fast -- but a bound that short cannot survive a loaded CI runner: python
+# startup plus a few file writes can exceed it, and `timeout` then kills an
+# invocation that was never meant to hang. That is what made
+# test_hung_update_times_out_and_is_retried see two retries on job 251869.
+# The margins below are the contract for the hung cases: the injected stall
+# must outlast the bound, and the bound must outlast ordinary runner jitter.
+HANG_SECONDS = 20
+TIMEOUT_SECONDS = 10
+
 
 class CiAptWithRetryTests(unittest.TestCase):
     def setUp(self):
@@ -66,30 +76,56 @@ args = sys.argv[1:]
 with open(os.environ["APT_CALLS"], "a") as log:
     log.write(json.dumps(args) + "\\n")
 state = pathlib.Path(os.environ["APT_STATE"])
-count = int(state.read_text().strip()) + 1 if state.exists() else 1
+prior = int(state.read_text().strip()) if state.exists() else 0
+count = prior + 1
 state.write_text(str(count))
 mode = os.environ.get("APT_MODE", "ok")
 install = "install" in args
 bootstrap = install and args[-1] == "apt"
-if mode == "hang_update_once" and count == 1:
-    time.sleep(2)
-if mode == "hang_install_once" and count == 2:
-    time.sleep(2)
-if install and (mode == "fail_snapshot_always" or (mode == "fail_snapshot_once" and count == 2)):
+# The stall is gated on the invocation itself, never on the invocation count:
+# a count-derived hang fires on the wrong call whenever `timeout` kills an
+# earlier one before it could record, which under a loaded runner turned a
+# one-retry test into a two-retry test (job 251869). "Once" is a marker file
+# claimed with O_EXCL, so exactly one invocation stalls no matter how many
+# get killed, and none stalls when the marker is already taken.
+hang = os.environ.get("APT_HANG")
+if hang:
+    verb, _, selector = hang.partition(":")
+    # apt-get is invoked with leading -o options, so the subcommand is matched
+    # as an argument rather than as argv[0]. An empty selector means "any".
+    if verb in args and (not selector or selector in args):
+        marker = pathlib.Path(os.environ["APT_HANG_MARKER"])
+        try:
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            pass
+        else:
+            time.sleep(float(os.environ.get("APT_HANG_SECONDS", "2")))
+if install and (mode == "fail_snapshot_always" or (mode == "fail_snapshot_once" and prior == 1)):
     print("E: Failed to fetch https://snapshot.debian.org/archive/debian/pool/python3.deb  504  Gateway Timeout", file=sys.stderr)
     sys.exit(100)
 if install and not bootstrap and mode == "fail_package":
     print("E: Unable to locate package python3", file=sys.stderr)
     sys.exit(100)
 """)
+        # The timeout budget is the thing under test, so nothing may widen it:
+        # a CI runner that exports these would otherwise make an injected hang
+        # outlast the bound and silently turn a retry test into a no-op.
         self.env = {
-            **os.environ,
-            "PATH": str(self.bin),
-            "APT_CALLS": str(self.calls),
-            "APT_STATE": str(self.root / "apt-count"),
-            "CI_JOB_ID": "2",
-            "CI_PROJECT_DIR": str(self.root),
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("CI_APT_UPDATE_TIMEOUT", "CI_APT_INSTALL_TIMEOUT")
         }
+        self.env.update(
+            {
+                "PATH": str(self.bin),
+                "APT_CALLS": str(self.calls),
+                "APT_STATE": str(self.root / "apt-count"),
+            "APT_HANG_MARKER": str(self.root / "apt-hang-fired"),
+                "CI_JOB_ID": "2",
+                "CI_PROJECT_DIR": str(self.root),
+            }
+        )
 
     def write_shim(self, name, source):
         path = self.bin / name
@@ -104,7 +140,7 @@ if install and not bootstrap and mode == "fail_package":
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=30 + HANG_SECONDS,
         )
 
     def apt_calls(self):
@@ -147,7 +183,9 @@ if install and not bootstrap and mode == "fail_package":
         self.assert_attempt_files_removed()
 
     def test_hung_update_times_out_and_is_retried(self):
-        self.env["CI_APT_UPDATE_TIMEOUT"] = "1"
+        self.env["CI_APT_UPDATE_TIMEOUT"] = str(TIMEOUT_SECONDS)
+        self.env["APT_HANG"] = "update:"
+        self.env["APT_HANG_SECONDS"] = str(HANG_SECONDS)
         result = self.run_apt("hang_update_once")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.apt_calls()), 4)
@@ -156,7 +194,9 @@ if install and not bootstrap and mode == "fail_package":
         self.assert_attempt_files_removed()
 
     def test_hung_install_times_out_and_is_retried(self):
-        self.env["CI_APT_INSTALL_TIMEOUT"] = "1"
+        self.env["CI_APT_INSTALL_TIMEOUT"] = str(TIMEOUT_SECONDS)
+        self.env["APT_HANG"] = "install:apt"
+        self.env["APT_HANG_SECONDS"] = str(HANG_SECONDS)
         result = self.run_apt("hang_install_once")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.apt_calls()), 5)
