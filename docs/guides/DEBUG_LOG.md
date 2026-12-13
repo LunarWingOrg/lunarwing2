@@ -6,7 +6,7 @@ The daemon logs its Cargo package version and build identity at INFO after it
 initializes tracing. For example:
 
 ```text
-Starting LunarWing v2.2.5 (commit c58fcfb2, built 2026-11-27T12:00:00Z)
+Starting LunarWing v2.2.5 (commit <revision>, built <UTC timestamp>)
 ```
 
 `ic/build.rs` uses a nonempty `LUNARWING_BUILD_COMMIT` when supplied. Otherwise

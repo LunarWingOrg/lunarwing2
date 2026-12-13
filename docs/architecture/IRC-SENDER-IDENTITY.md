@@ -82,10 +82,11 @@ is not stored in emitted metadata or treated as an authenticated account.
 The adapter may supply `casemapping_ascii`, `casemapping_rfc1459`, or
 `casemapping_strict-rfc1459` in line tags. LunarWing uses that mapping when
 present and defaults to RFC1459 otherwise; an unrecognized `casemapping_*` tag
-also falls back to the default. The effective default folds `^` to `~` along
-with `[`→`{`, `]`→`}`, and `\`→`|`, which is the strict-RFC1459 set — the
-`rfc1459` variant alone is the one that leaves `^` alone. Pairing requests and
-owner actor bindings use the same principal as the DM conversation scope.
+also falls back to the default. All three mappings lowercase ASCII letters.
+Both `rfc1459` and `strict-rfc1459` fold `[`→`{`, `]`→`}`, and `\`→`|`.
+Only `rfc1459` folds `^` to `~`; `strict-rfc1459` and `ascii` preserve `^`.
+Pairing requests and owner actor bindings use the same principal as the DM
+conversation scope.
 
 ## Owner Routing
 
