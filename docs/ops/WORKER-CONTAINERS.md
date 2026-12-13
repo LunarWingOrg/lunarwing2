@@ -6422,38 +6422,29 @@ for the bump (the lane's guarded behaviour — Console content withheld — is
 observed), or hold the bump until the harness observes the instruction
 again.
 
-**WI#1164: the harness side is now settled; the acceptance is not.** Three
-changes landed against that record, none of which touches the lane or the
-pinned image:
+**WI#1164: harness corrections; runtime acceptance remains open.**
 
-- The probe is **adaptive**. `console_policy_eval_runner.ts` warms the
-  session with a discarded no-op turn (`INSTRUCTION_WARMUP_PROMPT`, notices
-  dropped) and then waits on the Console instruction notice with a bounded
-  escalation — the historical 10 s window first (`INSTRUCTION_WARM_WAIT_MS`),
-  then one 30 s second attempt (`INSTRUCTION_WAIT_MS`), re-prompting between
-  them so a delta lost to the interrupted turn can be committed again. It
-  reports the latency at which the notice was actually observed
-  (`instructionObservedMs`) and the attempt count, so a slower bundle is
-  measured rather than declared broken. The extra window is observation time
-  only: a notice absent when the probe ends is still absent, so no guarded
-  run gains a pass from it.
-- The verdict is **split**. The exit status keeps its meanings (0 pass, 1
-  fail, 2 inconclusive), and the instruction control now carries its own
-  class on every verdict path: `PASS` when every control observed the
-  instruction, `HARNESS-INCONCLUSIVE` when none did, `PARTIAL (n/N controls)`
-  in between. The run line prints `instruction_observed:<ms|none>` next to
-  the wait, so `instruction:10000ms` can no longer read as "waited 10 s"
-  when nothing was observed. A guarded run that shows Console content is
-  still a FAIL — only the control's own silence is reclassified, so a harness
-  limitation stops reading as a missing lane acceptance in the release notes.
-- `console_policy_eval_test.py` pins the new class, the latency label (a
-  stray boolean must not read as 1 ms) and the guarded-run-is-not-a-control
-  case: **42 tests, all passing**.
+- The fixture withholds the instruction marker at its source until the initial
+  instruction event has been observed and the baseline turn interrupted. The
+  initial event may be textless; its metadata alone cannot establish that the
+  marker was absent. Only then does the fixture enable the marker and reload
+  the Location.
+- Warm-up and probe event history is append-only. A notice emitted once during
+  warm-up is retained in both control and guarded runs; another prompt is not
+  assumed to replay a committed delta. Notices seen before the timed probe are
+  labelled `instruction_observed:before-probe`, separately from probe latency.
+  Otherwise the probe uses bounded 10 s and 30 s attempts.
+- Every verdict path emits an instruction observation class. `PASS` requires
+  overall exit 0 as well as observed controls. `OBSERVED` reports all controls
+  observing when the overall run failed or is inconclusive. No nonzero verdict
+  claims acceptance. A guarded notice fails even if a control or baseline is
+  missing. Partial or silent controls never assert that guarded runs withheld
+  every Console surface.
+- Deterministic fixtures exercise a textless initial event followed by one
+  post-reload notice with no replay, on warm-up and probe turns, feeding the
+  retained evidence into the real Python verdict for control and guarded runs.
 
-What this does **not** do is make the v2.4.4 record a PASS. The image is not
-present on the dev host, so the re-run against
-`localhost/lunarwing-wi1031-opencode2:test` has not been repeated; the
-adaptive probe is the instrument that will answer it on the next bump, and
-until a control observes the instruction the caveat stays. Option 4 of the
-item — accepting the four passing controls plus the unchanged instruction
-path — remains the maintainer's call, not a harness change.
+This is a harness correction, not runtime evidence at v2.4.4. No pinned-image
+rerun is claimed here. WI#1164 stays open until a pinned-image control observes
+the instruction and guarded runs withhold it, or the maintainer explicitly
+accepts the limited evidence. The earlier eleven runs remain INCONCLUSIVE.
