@@ -4,17 +4,20 @@
 use crate::aws_lc::{
     EVP_PKEY_CTX_pqdsa_set_params, EVP_PKEY_pqdsa_new_raw_private_key, EVP_PKEY, EVP_PKEY_PQDSA,
 };
-use crate::encoding::{AsDer, AsRawBytes, Pkcs8V1Der, PqdsaPrivateKeyRaw};
+use crate::encoding::{AsDer, AsRawBytes, Pkcs8V1Der, PqdsaPrivateKeyRaw, PqdsaSeedRaw};
 use crate::error::{KeyRejected, Unspecified};
-use crate::evp_pkey::No_EVP_PKEY_CTX_consumer;
 use crate::pkcs8;
 use crate::pkcs8::{Document, Version};
+#[cfg(feature = "unstable")]
+use crate::pqdsa::signature::PqdsaVerifier;
 use crate::pqdsa::signature::{PqdsaSigningAlgorithm, PublicKey};
-use crate::pqdsa::validate_pqdsa_evp_key;
+use crate::pqdsa::{signature_context_consumer, validate_pqdsa_evp_key};
 use crate::ptr::LcPtr;
 use crate::signature::KeyPair;
+#[cfg(feature = "unstable")]
+use crate::signature::MAX_SIGNATURE_CONTEXT_LEN;
+use core::ffi::c_int;
 use core::fmt::{Debug, Formatter};
-use std::ffi::c_int;
 
 /// A PQDSA (Post-Quantum Digital Signature Algorithm) key pair, used for signing and verification.
 #[derive(Clone)]
@@ -27,7 +30,7 @@ pub struct PqdsaKeyPair {
 
 #[allow(clippy::missing_fields_in_debug)]
 impl Debug for PqdsaKeyPair {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PqdsaKeyPair")
             .field("algorithm", &self.algorithm)
             .finish()
@@ -46,7 +49,7 @@ impl KeyPair for PqdsaKeyPair {
 pub struct PqdsaPrivateKey<'a>(pub(crate) &'a PqdsaKeyPair);
 
 impl Debug for PqdsaPrivateKey<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.write_str(&format!("PqdsaPrivateKey({:?})", self.0.algorithm.0.id))
     }
 }
@@ -157,10 +160,11 @@ impl PqdsaKeyPair {
     ///
     /// The seed should be produced from random entropy such as through [`crate::rand::fill`].
     /// However, for users requiring FIPS, the seed must be produced from
-    /// [`Self::generate`]. The [`Self::to_pkcs8v1`] method serializes the private key in seed form.
+    /// [`Self::generate`]. The [`Self::seed`] method returns the seed of a key pair, and the
+    /// [`Self::to_pkcs8v1`] method serializes the private key in seed form.
     /// AWS-LC keeps the seed in the internal representation when possible, but if [`PqdsaKeyPair`]
     /// is constructed from the expanded form (via [`Self::from_raw_private_key`]) the seed cannot
-    /// be obtained and [`Self::to_pkcs8v1`] will fail.
+    /// be obtained and both [`Self::seed`] and [`Self::to_pkcs8v1`] will fail.
     ///
     /// This method expands the seed into the full private key internally. The expanded private key
     /// can be retrieved via [`Self::private_key`] and serialized via
@@ -203,7 +207,8 @@ impl PqdsaKeyPair {
     /// This currently serializes the seed. If the seed is not available (for example when this
     /// [`PqdsaKeyPair`] was constructed from the expanded private key via
     /// [`Self::from_raw_private_key`]), serialization fails and this currently returns an error. A
-    /// future implementation may encode the expanded form of the key instead.
+    /// future implementation may encode the expanded form of the key instead. The seed itself is
+    /// returned by [`Self::seed`].
     ///
     /// # Errors
     /// Returns `Unspecified` if serialization fails.
@@ -213,6 +218,34 @@ impl PqdsaKeyPair {
                 .as_const()
                 .marshal_rfc5208_private_key(Version::V1)?,
         ))
+    }
+
+    /// Returns the seed that this key pair is derived from.
+    ///
+    /// The raw seed is the most compact representation of the private key, but it does not
+    /// identify the signing algorithm. To reconstruct this key pair, pass the same signing
+    /// algorithm and this seed to [`Self::from_seed`]. [`Self::to_pkcs8v1`] encodes both
+    /// the algorithm and the seed. Compromise of the seed is equivalent to compromise of the
+    /// private key.
+    ///
+    /// # Errors
+    /// Returns `Unspecified` if the seed is not available, for example when this
+    /// [`PqdsaKeyPair`] was constructed from the expanded private key via
+    /// [`Self::from_raw_private_key`].
+    pub fn seed(&self) -> Result<PqdsaSeedRaw<'static>, Unspecified> {
+        let seed_len = self.algorithm.0.id.seed_size_bytes();
+        let mut seed = vec![0u8; seed_len];
+        let result = self
+            .evp_pkey
+            .as_const()
+            .marshal_private_seed_to_buffer(&mut seed);
+        // Wrap first, so that the buffer is zeroized on failure too.
+        let seed = PqdsaSeedRaw::new(seed);
+        if result == Ok(seed_len) {
+            Ok(seed)
+        } else {
+            Err(Unspecified)
+        }
     }
 
     /// Deprecated alias for [`Self::to_pkcs8v1`].
@@ -232,17 +265,96 @@ impl PqdsaKeyPair {
     /// slice provided, which must be at least [`PqdsaSigningAlgorithm::signature_len`] bytes
     /// long. It returns the length of the signature on success.
     ///
+    /// This signs with an empty context string. See `Self::sign_with_context`, available with
+    /// the `unstable` feature, to supply one.
+    ///
     /// # Errors
     /// Returns `Unspecified` if `signature` is too small or if signing fails.
     //
     // # FIPS
     // Approved for all supported algorithms: ML-DSA-44, ML-DSA-65, ML-DSA-87.
     pub fn sign(&self, msg: &[u8], signature: &mut [u8]) -> Result<usize, Unspecified> {
+        self.sign_context(msg, b"", signature)
+    }
+
+    /// Uses this key to sign the message provided, with a domain-separation context string.
+    ///
+    /// `context` is an octet string of at most
+    /// [`MAX_SIGNATURE_CONTEXT_LEN`](crate::signature::MAX_SIGNATURE_CONTEXT_LEN) bytes. For
+    /// ML-DSA it is the `ctx` input to `ML-DSA.Sign` (FIPS 204 section 5.2). An empty context
+    /// is equivalent to calling [`Self::sign`].
+    ///
+    /// Verify the signature with
+    /// [`PqdsaVerifier::verify_with_context`](crate::signature::PqdsaVerifier::verify_with_context),
+    /// using the same context.
+    ///
+    /// With the `fips` feature, support depends on the selected AWS-LC FIPS module. The module
+    /// bundled with `aws-lc-fips-sys` rejects non-empty contexts; a system-provided module may
+    /// support them. To find out before making a call, check
+    /// [`fips_version`](crate::fips_version): module version 4 rejects non-empty contexts, and
+    /// version 5 and later support them.
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "fips"))]
+    /// # fn main() -> Result<(), aws_lc_rs::error::Unspecified> {
+    /// use aws_lc_rs::signature::{PqdsaKeyPair, PqdsaVerifier, ML_DSA_65_SIGNING};
+    ///
+    /// const CONTEXT: &[u8] = b"example protocol v1";
+    ///
+    /// let key_pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)?;
+    /// let mut signature = vec![0; key_pair.algorithm().signature_len()];
+    /// let signature_len = key_pair.sign_with_context(b"message", CONTEXT, &mut signature)?;
+    /// signature.truncate(signature_len);
+    ///
+    /// let verifier = PqdsaVerifier::from(&key_pair);
+    /// verifier.verify_with_context(b"message", CONTEXT, &signature)?;
+    /// # Ok(())
+    /// # }
+    /// # // The bundled FIPS module does not support non-empty contexts.
+    /// # #[cfg(feature = "fips")]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Errors
+    /// Returns `Unspecified` if `context` is longer than
+    /// [`MAX_SIGNATURE_CONTEXT_LEN`](crate::signature::MAX_SIGNATURE_CONTEXT_LEN), if the
+    /// linked AWS-LC library does not support a non-empty `context`, if `signature` is too
+    /// small, or if signing fails.
+    //
+    // # FIPS
+    // Non-empty contexts are not approved by the bundled FIPS module, which rejects them.
+    #[cfg(feature = "unstable")]
+    pub fn sign_with_context(
+        &self,
+        msg: &[u8],
+        context: &[u8],
+        signature: &mut [u8],
+    ) -> Result<usize, Unspecified> {
+        if context.len() > MAX_SIGNATURE_CONTEXT_LEN {
+            return Err(Unspecified);
+        }
+        self.sign_context(msg, context, signature)
+    }
+
+    /// Shared implementation of [`Self::sign`] and [`Self::sign_with_context`].
+    fn sign_context(
+        &self,
+        msg: &[u8],
+        context: &[u8],
+        signature: &mut [u8],
+    ) -> Result<usize, Unspecified> {
         let sig_length = self.algorithm.signature_len();
         if signature.len() < sig_length {
             return Err(Unspecified);
         }
-        let sig_bytes = self.evp_pkey.sign(msg, None, No_EVP_PKEY_CTX_consumer)?;
+        let sig_bytes = self
+            .evp_pkey
+            .sign(msg, None, Some(signature_context_consumer(context)))?;
+        // Signatures have a fixed length for every supported algorithm. Return an error,
+        // rather than let `copy_from_slice` panic, if that ever fails to hold.
+        if sig_bytes.len() != sig_length {
+            return Err(Unspecified);
+        }
         signature[0..sig_length].copy_from_slice(&sig_bytes);
         Ok(sig_length)
     }
@@ -263,6 +375,20 @@ impl PqdsaKeyPair {
 unsafe impl Send for PqdsaKeyPair {}
 
 unsafe impl Sync for PqdsaKeyPair {}
+
+#[cfg(feature = "unstable")]
+impl From<&PqdsaKeyPair> for PqdsaVerifier {
+    /// Builds a verifier for the public key of `key_pair`, without encoding and re-parsing it.
+    ///
+    /// The verifier shares the key pair's underlying key, so the private key is not freed
+    /// until both the key pair and the verifier have been dropped.
+    fn from(key_pair: &PqdsaKeyPair) -> Self {
+        PqdsaVerifier::from_evp_pkey(
+            key_pair.evp_pkey.clone(),
+            key_pair.algorithm.verification_algorithm(),
+        )
+    }
+}
 
 pub(crate) fn evp_key_pqdsa_generate(nid: c_int) -> Result<LcPtr<EVP_PKEY>, Unspecified> {
     let params_fn = |ctx| {
@@ -586,6 +712,91 @@ mod tests {
                 kp.to_pkcs8().unwrap().as_ref(),
                 kp.to_pkcs8v1().unwrap().as_ref()
             );
+        }
+    }
+
+    // DER-encodes an element with the single-byte identifier `tag`.
+    fn der(tag: u8, contents: &[u8]) -> Vec<u8> {
+        let mut element = vec![tag];
+        if let Ok(len) = u8::try_from(contents.len()) {
+            if len >= 0x80 {
+                element.push(0x81);
+            }
+            element.push(len);
+        } else {
+            element.push(0x82);
+            element.extend_from_slice(&u16::try_from(contents.len()).unwrap().to_be_bytes());
+        }
+        element.extend_from_slice(contents);
+        element
+    }
+
+    // Returns the PKCS#8 v1 encoding of `kp` with the contents of its `privateKey` replaced.
+    fn pkcs8v1_with_private_key(kp: &PqdsaKeyPair, private_key: &[u8]) -> Vec<u8> {
+        let pkcs8 = kp.to_pkcs8v1().unwrap();
+        // The version and the AlgorithmIdentifier are the 16 bytes after the outer header.
+        let version_and_algorithm = &pkcs8.as_ref()[2..18];
+        der(
+            0x30,
+            &[version_and_algorithm, &der(0x04, private_key)].concat(),
+        )
+    }
+
+    #[test]
+    fn test_seed_roundtrip() {
+        for &alg in TEST_ALGORITHMS {
+            let kp = PqdsaKeyPair::generate(alg).unwrap();
+            let seed = kp.seed().unwrap();
+            assert_eq!(seed.as_ref().len(), alg.seed_len());
+
+            let from_seed = PqdsaKeyPair::from_seed(alg, seed.as_ref()).unwrap();
+            assert_eq!(kp.public_key().as_ref(), from_seed.public_key().as_ref());
+            assert_eq!(from_seed.seed().unwrap().as_ref(), seed.as_ref());
+
+            let pkcs8 = kp.to_pkcs8v1().unwrap();
+            let from_pkcs8 = PqdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref()).unwrap();
+            assert_eq!(from_pkcs8.seed().unwrap().as_ref(), seed.as_ref());
+        }
+    }
+
+    #[test]
+    fn test_seed_matches_pkcs8v1() {
+        for &alg in TEST_ALGORITHMS {
+            let kp = PqdsaKeyPair::generate(alg).unwrap();
+            let seed = kp.seed().unwrap();
+            let pkcs8 = kp.to_pkcs8v1().unwrap();
+            assert!(pkcs8.as_ref().ends_with(&der(0x80, seed.as_ref())));
+        }
+    }
+
+    #[test]
+    fn test_seed_unavailable_for_expanded_key() {
+        for &alg in TEST_ALGORITHMS {
+            let kp = PqdsaKeyPair::generate(alg).unwrap();
+            let raw = kp.private_key().as_raw_bytes().unwrap();
+
+            let from_raw = PqdsaKeyPair::from_raw_private_key(alg, raw.as_ref()).unwrap();
+            assert!(from_raw.seed().is_err());
+
+            let pkcs8 = pkcs8v1_with_private_key(&kp, &der(0x04, raw.as_ref()));
+            let from_pkcs8 = PqdsaKeyPair::from_pkcs8(alg, &pkcs8).unwrap();
+            assert_eq!(kp.public_key().as_ref(), from_pkcs8.public_key().as_ref());
+            assert!(from_pkcs8.seed().is_err());
+        }
+    }
+
+    // The `both` encoding holds the seed and the expanded private key.
+    #[test]
+    fn test_seed_available_for_pkcs8_with_both() {
+        for &alg in TEST_ALGORITHMS {
+            let kp = PqdsaKeyPair::generate(alg).unwrap();
+            let seed = kp.seed().unwrap();
+            let raw = kp.private_key().as_raw_bytes().unwrap();
+
+            let both = [der(0x04, seed.as_ref()), der(0x04, raw.as_ref())].concat();
+            let pkcs8 = pkcs8v1_with_private_key(&kp, &der(0x30, &both));
+            let from_pkcs8 = PqdsaKeyPair::from_pkcs8(alg, &pkcs8).unwrap();
+            assert_eq!(from_pkcs8.seed().unwrap().as_ref(), seed.as_ref());
         }
     }
 

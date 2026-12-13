@@ -1,20 +1,23 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0 OR ISC
 
-use crate::cc_builder::{asm_debug_prefix_map_flag, CcBuilder};
+use crate::cc_builder::{
+    asm_debug_prefix_map_flag, cc_env_flags_names, is_optimization_flag, CcBuilder,
+};
 use crate::OutputLib::{Crypto, Ssl};
 use crate::{
     allow_prebuilt_nasm, cargo_env, effective_target, emit_warning, execute_command,
-    export_crate_compilers, get_crate_cflags, is_crt_static, is_fips_build, is_fips_crate,
-    is_no_asm, is_no_pregenerated_src, is_small, optional_env, optional_env_optional_crate_target,
-    sanitizer, set_env, set_env_for_target, should_build_jitter_entropy, target, target_arch,
-    target_env, target_is_msvc, target_os, test_clang_cl_command, test_nasm_command,
-    use_prebuilt_nasm, OutputLibType,
+    export_crate_overrides, is_crt_static, is_fips_build, is_fips_crate, is_no_asm,
+    is_no_pregenerated_src, is_small, optional_env, optional_env_optional_crate_target, sanitizer,
+    set_env, set_env_for_target, should_build_jitter_entropy, target, target_arch, target_env,
+    target_is_msvc, target_os, test_clang_cl_command, test_nasm_command, use_prebuilt_nasm,
+    yocto_sdk_ld_library_path, OutputLibType,
 };
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 
 use crate::is_lto_flag;
@@ -28,10 +31,40 @@ use crate::is_lto_flag;
 /// See also: aws-lc `CMakeLists.txt` which disables assembly when LTO is active.
 fn strip_lto_flags(cflags: &str) -> String {
     cflags
-        .split_whitespace()
+        .split_ascii_whitespace()
         .filter(|flag| !is_lto_flag(flag))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// cc accumulates all CFLAGS variants, and newer releases also take CPPFLAGS.
+/// Filter each input in place so none can reintroduce LTO.
+fn strip_fips_lto_flags() {
+    for name in cc_env_flags_names() {
+        if let Ok(flags) = env::var(&name) {
+            let stripped = strip_lto_flags(&flags);
+            if stripped != flags {
+                set_env(&name, stripped);
+            }
+        }
+    }
+}
+
+fn cflag_optimization_flags() -> Vec<String> {
+    let mut optimizations = Vec::new();
+    for cflags in crate::cc_env_names("CFLAGS")
+        .iter()
+        .rev()
+        .filter_map(|name| env::var(name).ok())
+    {
+        optimizations.extend(
+            cflags
+                .split_ascii_whitespace()
+                .filter(|arg| is_optimization_flag(arg))
+                .map(str::to_owned),
+        );
+    }
+    optimizations
 }
 
 const fn cmake_bool(value: bool) -> &'static str {
@@ -48,6 +81,53 @@ const fn cmake_nasm_small_flags(value: bool) -> &'static str {
     } else {
         ""
     }
+}
+
+fn msvc_tools_component(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+        _ => "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+    }
+}
+
+fn parse_printenv_output(stdout: &[u8]) -> Result<HashMap<String, String>, &'static str> {
+    // cmd /d /u /c set writes UTF-16LE without a BOM to the pipe.
+    let pairs = stdout.chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return Err("odd byte count");
+    }
+    let units: Vec<_> = pairs
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    // An ill-formed variable should not fail the build: only its own value is affected.
+    let stdout = String::from_utf16_lossy(&units);
+    Ok(stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(var, val)| (var.to_string(), val.to_string()))
+        .collect())
+}
+
+fn capture_printenv(command: &mut Command) -> Result<HashMap<String, String>, String> {
+    // stdout is environment data, not a log: capture it in full and never print it.
+    let output = command.output();
+    let program = command.get_program().to_string_lossy();
+    let output = output.map_err(|err| format!("Failed to start {program}: {err}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim_end();
+    if !output.status.success() {
+        let mut error = format!("{program} failed ({})", output.status);
+        if !stderr.is_empty() {
+            error.push_str(":\n");
+            error.push_str(stderr);
+        }
+        return Err(error);
+    }
+    if !stderr.is_empty() {
+        eprintln!("{stderr}");
+    }
+    parse_printenv_output(&output.stdout)
+        .map_err(|err| format!("{program} returned invalid UTF-16LE on stdout: {err}"))
 }
 
 pub(crate) struct CmakeBuilder {
@@ -113,7 +193,6 @@ impl CmakeBuilder {
             self.build_prefix.clone(),
             self.output_lib_type,
         );
-        export_crate_compilers();
         let cc_build = cc::Build::new();
         let (is_cl_like, build_options) =
             cc_builder.collect_universal_build_options(&cc_build, true);
@@ -149,6 +228,9 @@ impl CmakeBuilder {
         }
 
         let mut cmake_cfg = self.get_cmake_config();
+        if let Some(ld_library_path) = yocto_sdk_ld_library_path() {
+            cmake_cfg.env("LD_LIBRARY_PATH", ld_library_path);
+        }
         if let Some(generator) = optional_env_optional_crate_target("CMAKE_GENERATOR") {
             set_env("CMAKE_GENERATOR", generator);
         }
@@ -204,12 +286,10 @@ impl CmakeBuilder {
         }
 
         if is_no_asm() {
-            let opt_level = cargo_env("OPT_LEVEL");
-            if opt_level == "0" {
-                cmake_cfg.define("OPENSSL_NO_ASM", "1");
-            } else {
-                panic!("AWS_LC_SYS_NO_ASM only allowed for debug builds!")
-            }
+            cmake_cfg.define("OPENSSL_NO_ASM", "1");
+        } else {
+            // Forget a previous opt-in without overriding the toolchain's default.
+            cmake_cfg.configure_arg("-UOPENSSL_NO_ASM");
         }
 
         // Always set these cache entries (ON/OFF, flags/empty): the CMake cache in
@@ -234,22 +314,9 @@ impl CmakeBuilder {
 
         Self::configure_sanitizer(&mut cmake_cfg);
 
-        if let Some(cflags) = get_crate_cflags() {
-            let cflags = if is_fips_build() {
-                strip_lto_flags(&cflags)
-            } else {
-                cflags
-            };
-            // Set both the target-specific and base CFLAGS. cmake-rs reads
-            // the base CFLAGS env var directly, so we must override it too.
-            set_env_for_target("CFLAGS", &cflags);
-            set_env("CFLAGS", &cflags);
+        if is_fips_build() {
+            strip_fips_lto_flags();
         }
-
-        // cmake-rs has logic that strips Optimization/Debug options that are passed via CFLAGS:
-        // https://github.com/rust-lang/cmake-rs/issues/240
-        // This breaks build configurations that generate warnings when optimizations
-        // are disabled.
         Self::preserve_cflag_optimization_flags(&mut cmake_cfg);
 
         if target_os() == "windows" {
@@ -285,7 +352,7 @@ impl CmakeBuilder {
 
             return cmake_cfg;
         }
-        // We only consider compiler CFLAGS when no cmake toolchain is set
+        // A toolchain file skips these Rust-side probes and their derived flags.
         self.apply_universal_build_options(&mut cmake_cfg);
 
         // See issue: https://github.com/aws/aws-lc-rs/issues/453
@@ -335,14 +402,13 @@ impl CmakeBuilder {
     }
 
     fn preserve_cflag_optimization_flags(cmake_cfg: &mut cmake::Config) {
-        if let Some(cflags) = get_crate_cflags() {
-            let split = cflags.split_whitespace();
-            for arg in split {
-                if arg.starts_with("-O") || arg.starts_with("/O") {
-                    emit_warning(format!("Preserving optimization flag: {arg}"));
-                    cmake_cfg.cflag(arg);
-                }
-            }
+        // cmake-rs seeds CMAKE_C_FLAGS with cc's compiler arguments, but drops
+        // -O*, /O* and bare -g from those arguments (cmake-rs#240). Restore only
+        // optimization flags, in cc's order. CMake still adds its profile flags
+        // after CMAKE_C_FLAGS; cmake-rs lets CMake choose the debug flags.
+        for arg in cflag_optimization_flags() {
+            emit_warning(format!("Preserving optimization flag: {arg}"));
+            cmake_cfg.cflag(arg);
         }
     }
 
@@ -486,22 +552,11 @@ impl CmakeBuilder {
     }
 
     fn collect_vcvarsall_bat(&self) -> Result<HashMap<String, String>, String> {
-        let mut map: HashMap<String, String> = HashMap::new();
         let script_path = self.manifest_dir.join("builder").join("printenv.bat");
-        let arch = OsString::from(Self::vcvarsall_arch());
-        let result = execute_command(script_path.as_os_str(), &[arch.as_os_str()]);
-        if !result.status {
-            eprintln!("{}", result.stdout);
-            return Err("Failed to run vcvarsall.bat.".to_owned());
-        }
-        eprintln!("{}", result.stdout);
-        let lines = result.stdout.lines();
-        for line in lines {
-            if let Some((var, val)) = line.split_once('=') {
-                map.insert(var.to_string(), val.to_string());
-            }
-        }
-        Ok(map)
+        capture_printenv(
+            Command::new(script_path)
+                .args([Self::vcvarsall_arch(), msvc_tools_component(&target_arch())]),
+        )
     }
 
     fn configure_prebuilt_nasm(&self, cmake_cfg: &mut cmake::Config) {
@@ -574,8 +629,10 @@ impl CmakeBuilder {
         };
 
         if let Some(san) = active_sanitizer {
-            set_env_for_target("CC", "clang");
-            set_env_for_target("CXX", "clang++");
+            // Default to clang through the generic variables: as in cc-rs, any
+            // target-specific or build-kind compiler selection takes precedence.
+            set_env("CC", "clang");
+            set_env("CXX", "clang++");
 
             match san {
                 "asan" => {
@@ -674,6 +731,8 @@ impl CmakeBuilder {
     }
 
     fn build_library(&self) -> PathBuf {
+        // Before any compiler probe, so that they all see the crate's overrides.
+        export_crate_overrides();
         self.prepare_cmake_build()
             .configure_arg("--no-warn-unused-cli")
             .build()
@@ -763,7 +822,14 @@ impl crate::Builder for CmakeBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{cmake_bool, cmake_nasm_small_flags, strip_lto_flags};
+    #[cfg(any(unix, windows))]
+    use super::{capture_printenv, Command};
+    use super::{
+        cflag_optimization_flags, cmake_bool, cmake_nasm_small_flags, msvc_tools_component,
+        parse_printenv_output, strip_fips_lto_flags, strip_lto_flags,
+    };
+    use crate::{EnvGuard, ENV_MUTEX};
+    use std::env;
 
     #[test]
     fn test_cmake_bool() {
@@ -778,6 +844,131 @@ mod tests {
             "-DOPENSSL_SMALL=1 -DMY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX=1"
         );
         assert_eq!(cmake_nasm_small_flags(false), "");
+    }
+
+    #[test]
+    fn test_msvc_tools_component() {
+        assert_eq!(
+            msvc_tools_component("x86_64"),
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+        );
+        assert_eq!(
+            msvc_tools_component("x86"),
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+        );
+        assert_eq!(
+            msvc_tools_component("aarch64"),
+            "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+        );
+    }
+
+    #[test]
+    fn test_parse_printenv_output() {
+        let stdout: Vec<_> =
+            "LIB=C:\\VS\\lib\\x64\r\nPATH=C:\\VS=\u{e9}\u{1f680}\\bin;C:\\Windows\r\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+        let environment = parse_printenv_output(&stdout).unwrap();
+        assert_eq!(environment.len(), 2);
+        assert_eq!(environment["LIB"], "C:\\VS\\lib\\x64");
+        assert_eq!(
+            environment["PATH"],
+            "C:\\VS=\u{e9}\u{1f680}\\bin;C:\\Windows"
+        );
+    }
+
+    #[test]
+    fn test_parse_printenv_invalid_utf16le() {
+        assert_eq!(parse_printenv_output(&[b'A']), Err("odd byte count"));
+    }
+
+    #[test]
+    fn test_parse_printenv_unpaired_surrogate() {
+        let mut units: Vec<u16> = "A=1\r\nB=".encode_utf16().collect();
+        units.push(0xd800);
+        units.extend("\r\nC=3\r\n".encode_utf16());
+        let stdout: Vec<_> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+        let environment = parse_printenv_output(&stdout).unwrap();
+        assert_eq!(environment.len(), 3);
+        assert_eq!(environment["A"], "1");
+        assert_eq!(environment["B"], "\u{fffd}");
+        assert_eq!(environment["C"], "3");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_capture_printenv_large_stdout() {
+        let mut command = Command::new(std::env::var_os("ComSpec").expect("ComSpec"));
+        let sentinel = "caf\u{e9}=\u{1f680}";
+        command
+            .args(["/d", "/u", "/c", "set"])
+            .env_clear()
+            .env(
+                "SystemRoot",
+                std::env::var_os("SystemRoot").expect("SystemRoot"),
+            )
+            .env("AWS_LC_PRINTENV_Z_SENTINEL", sentinel);
+        // These six values sort before the sentinel and take up 36 KiB in UTF-16LE.
+        let filler = "x".repeat(3072);
+        for i in 0..6 {
+            command.env(format!("AWS_LC_PRINTENV_A_{i}"), &filler);
+        }
+        let environment = capture_printenv(&mut command).unwrap();
+        assert_eq!(environment["AWS_LC_PRINTENV_A_0"], filler);
+        assert_eq!(environment["AWS_LC_PRINTENV_Z_SENTINEL"], sentinel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_capture_printenv_failure() {
+        let script =
+            "printf 'ENV_VAR=not for logging\\n'; printf 'no usable toolset\\n' >&2; exit 7";
+        let error = capture_printenv(Command::new("sh").args(["-c", script])).unwrap_err();
+        assert!(error.contains("exit status: 7"), "{error}");
+        assert!(error.contains("no usable toolset"), "{error}");
+        assert!(!error.contains("ENV_VAR"), "{error}");
+    }
+
+    #[test]
+    fn test_cmake_cflag_optimizations_follow_cc_order() {
+        let _lock = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _target = EnvGuard::new("TARGET", "thumbv8m.main-none-eabi");
+        let variants = [
+            ("CFLAGS", "-DTEST -O1 -g"),
+            ("HOST_CFLAGS", "-O2"),
+            ("TARGET_CFLAGS", "-O3"),
+            ("CFLAGS_thumbv8m.main-none-eabi", "-Oz"),
+            ("CFLAGS_thumbv8m_main_none_eabi", "-Os"),
+        ];
+        let _variants = variants.map(|(name, value)| EnvGuard::new(name, value));
+        {
+            let _host = EnvGuard::new("HOST", "thumbv8m.main-none-eabi");
+            assert_eq!(cflag_optimization_flags(), ["-O1", "-O2", "-Os", "-Oz"]);
+        }
+        {
+            let _host = EnvGuard::new("HOST", "x86_64-unknown-linux-gnu");
+            assert_eq!(cflag_optimization_flags(), ["-O1", "-O3", "-Os", "-Oz"]);
+        }
+    }
+
+    #[test]
+    fn test_fips_lto_flags_stripped_from_all_flag_variants() {
+        let _lock = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _target = EnvGuard::new("TARGET", "thumbv8m.main-none-eabi");
+        let names = super::cc_env_flags_names();
+        let _variants: Vec<_> = names
+            .iter()
+            .map(|name| EnvGuard::new(name, "-DTEST -flto=auto -ffat-lto-objects"))
+            .collect();
+        strip_fips_lto_flags();
+        for name in &names {
+            assert_eq!(env::var(name).unwrap(), "-DTEST", "{name}");
+        }
     }
 
     #[test]

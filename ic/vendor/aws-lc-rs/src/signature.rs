@@ -17,6 +17,29 @@
 //! reduce the risks of algorithm agility and to provide consistency with ECDSA
 //! and `EdDSA`.
 //!
+//! Prefer the recommended ECDSA constants, which pair curves with digests of
+//! matching security strength. For other combinations, use
+//! [`EcdsaSigningAlgorithm::get`] or [`EcdsaVerificationAlgorithm::get`]. Both
+//! are `const fn` lookups that take a curve, digest, and signature format and
+//! return `Option<&'static Self>` without allocating, at compile time or at
+//! runtime. The returned algorithm does not borrow the caller's digest algorithm.
+//! Callers must enforce their protocol's algorithm policy: `Some` means the
+//! combination is supported, not that the protocol permits it.
+//! Legacy SHA-1 verification is available only via existing named constants
+//! such as [`ECDSA_P256_SHA1_ASN1`], not through either lookup.
+//!
+//! An [`EcdsaKeyPair`] is bound to one algorithm; to sign with the same key
+//! under another algorithm for its curve, use [`EcdsaKeyPair::with_algorithm`].
+//!
+//! Likewise, prefer the recommended RSA constants. For other combinations, use
+//! [`RsaSignatureEncoding::get`], which takes a padding scheme and digest, or
+//! [`RsaParameters::get`], which also takes the minimum key size to accept.
+//! These are `const fn` lookups with the same properties as the ECDSA ones.
+//! Legacy SHA-1 and 1024-bit verification are available only via existing
+//! named constants such as [`RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY`],
+//! not through either lookup. An [`RsaKeyPair`] is not bound to an algorithm:
+//! pass the encoding to each [`RsaKeyPair::sign`] call.
+//!
 //! For most use cases, prefer passing the full message to the signing and
 //! verification APIs, which hash it as part of the operation. Signing and
 //! verifying a separately-computed digest is also supported for ECDSA and RSA:
@@ -76,10 +99,10 @@
 //! [RFC 3447 Section 8.2].
 //!
 //! The public key is encoded as an ASN.1 `RSAPublicKey` as described in
-//! [RFC 3447 Appendix-A.1.1]. The public key modulus length, rounded *up* to
-//! the nearest (larger) multiple of 8 bits, must be in the range given in the
-//! name of the algorithm. The public exponent must be an odd integer of 2-33
-//! bits, inclusive.
+//! [RFC 3447 Appendix-A.1.1], or as a DER-encoded X.509 `SubjectPublicKeyInfo`
+//! structure. The exact modulus length in bits must be within the inclusive range
+//! specified by the verification algorithm; it is not rounded to a byte boundary.
+//! The public exponent must be an odd integer of 2-33 bits, inclusive.
 //!
 //!
 //! ## `RSA_PSS_*` Details: RSA PSS Signatures
@@ -87,31 +110,36 @@
 //! The signature is an RSASSA-PSS signature as described in
 //! [RFC 3447 Section 8.1].
 //!
-//! The public key is encoded as an ASN.1 `RSAPublicKey` as described in
-//! [RFC 3447 Appendix-A.1.1]. The public key modulus length, rounded *up* to
-//! the nearest (larger) multiple of 8 bits, must be in the range given in the
-//! name of the algorithm. The public exponent must be an odd integer of 2-33
-//! bits, inclusive.
+//! As with PKCS#1 v1.5, verification accepts DER-encoded `RSAPublicKey` or
+//! `SubjectPublicKeyInfo`, checks the exact modulus length in bits against the
+//! algorithm's inclusive range, and requires an odd public exponent of 2-33 bits.
 //!
-//! During verification, signatures will only be accepted if the MGF1 digest
-//! algorithm is the same as the message digest algorithm and if the salt
-//! length is the same length as the message digest. This matches the
-//! requirements in TLS 1.3 and other recent specifications.
+//! Signing and verification use the message digest algorithm for MGF1. The salt length
+//! defaults to the digest length, as required by TLS 1.3. For a different salt length,
+//! use [`RsaSignatureEncoding::copy_with_pss_salt_length`] when signing and the matching
+//! [`RsaParameters::copy_with_pss_salt_length`] when verifying. AWS-LC generates the salt
+//! separately for each signature.
 //!
-//! During signing, the message digest algorithm will be used as the MGF1
-//! digest algorithm. The salt will be the same length as the message digest.
-//! This matches the requirements in TLS 1.3 and other recent specifications.
-//! Additionally, the entire salt is randomly generated separately for each
-//! signature using the secure random number generator passed to `sign()`.
+//! A public key given as a `SubjectPublicKeyInfo` whose algorithm is `id-RSASSA-PSS`
+//! ([RFC 4055 Section 3.3]) can only verify RSA PSS signatures. RSA PKCS#1 1.5 verification
+//! rejects it. If the key carries `RSASSA-PSS-params`, RFC 4055 requires the message
+//! digest and MGF1 digest to match the key parameters. The key's `saltLength` specifies
+//! a minimum; the verification algorithm selects the exact salt length to expect.
+//! AWS-LC recognizes only SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512 in these
+//! key parameters. PSS signatures using SHA-512/256 or SHA-3 can still be verified
+//! with an `rsaEncryption` key or an `id-RSASSA-PSS` key with absent parameters.
 //!
 //!
 //! ## `ML_DSA_*` Details: ML-DSA (FIPS 204) Signatures
 //!
 //! The signature is the raw ML-DSA signature encoding described in [FIPS 204].
-//! Signing and verification use the "pure" ML-DSA mode with an empty context
-//! string. The pre-hash (HashML-DSA) mode is not supported, and neither is the
-//! "external mu" variant, in which the message representative `mu` is computed
-//! separately and signed or verified in place of the message.
+//! Signing and verification use the "pure" ML-DSA mode. By default the context
+//! string is empty; a context string of up to 255 bytes may be supplied with
+//! `PqdsaKeyPair::sign_with_context` and `PqdsaVerifier::verify_with_context`,
+//! both of which require the `unstable` feature. The pre-hash (HashML-DSA) mode
+//! is not supported, and neither is the "external mu" variant, in which the
+//! message representative `mu` is computed separately and signed or verified in
+//! place of the message.
 //!
 //! The public key may be provided either as the raw public key bytes or as a
 //! DER-encoded X.509 `SubjectPublicKeyInfo` structure; both encodings are
@@ -132,11 +160,43 @@
 //!     https://tools.ietf.org/html/rfc3447#section-8.1
 //! [RFC 3447 Appendix-A.1.1]:
 //!     https://tools.ietf.org/html/rfc3447#appendix-A.1.1
+//! [RFC 4055 Section 3.3]:
+//!     https://www.rfc-editor.org/rfc/rfc4055#section-3.3
 //! [FIPS 204]:
 //!     https://csrc.nist.gov/pubs/fips/204/final
 //!
 //!
 //! # Examples
+//!
+//! ## Selecting ECDSA parameters for signing and verification
+//!
+//! This example selects P-256 with SHA-512 at compile time for a protocol
+//! that requires this pairing. For runtime selection, call the same methods
+//! with parameters allowed by your protocol.
+//!
+//! ```
+//! use aws_lc_rs::{
+//!     digest::SHA512,
+//!     error::Unspecified,
+//!     rand::SystemRandom,
+//!     signature::{
+//!         EcdsaCurve, EcdsaKeyPair, EcdsaSignatureFormat, EcdsaSigningAlgorithm,
+//!         EcdsaVerificationAlgorithm, KeyPair, UnparsedPublicKey,
+//!     },
+//! };
+//!
+//! const SIGNING: Option<&EcdsaSigningAlgorithm> =
+//!     EcdsaSigningAlgorithm::get(EcdsaCurve::P256, &SHA512, EcdsaSignatureFormat::ASN1);
+//! const VERIFYING: Option<&EcdsaVerificationAlgorithm> =
+//!     EcdsaVerificationAlgorithm::get(EcdsaCurve::P256, &SHA512, EcdsaSignatureFormat::ASN1);
+//!
+//! let key_pair = EcdsaKeyPair::generate(SIGNING.ok_or(Unspecified)?)?;
+//! let signature = key_pair.sign(&SystemRandom::new(), b"message")?;
+//! let verifying = VERIFYING.ok_or(Unspecified)?;
+//! let public_key = UnparsedPublicKey::new(verifying, key_pair.public_key().as_ref());
+//! public_key.verify(b"message", signature.as_ref())?;
+//! # Ok::<(), Unspecified>(())
+//! ```
 //!
 //! ## Signing and verifying with Ed25519
 //!
@@ -197,31 +257,21 @@
 //!
 //! ## Signing and verifying with RSA (PKCS#1 1.5 padding)
 //!
-//! By default OpenSSL writes RSA public keys in `SubjectPublicKeyInfo` format,
-//! not `RSAPublicKey` format, and Base64-encodes them (“PEM” format).
-//!
-//! To convert the PEM `SubjectPublicKeyInfo` format (“BEGIN PUBLIC KEY”) to the
-//! binary `RSAPublicKey` format needed by `verify()`, use:
+//! To convert a PEM public key (`BEGIN PUBLIC KEY`) to DER, keep the
+//! `SubjectPublicKeyInfo` so verification can enforce any RSA-PSS restrictions:
 //!
 //! ```sh
-//! openssl rsa -pubin \
-//!             -in public_key.pem \
-//!             -inform PEM \
-//!             -RSAPublicKey_out \
-//!             -outform DER \
-//!             -out public_key.der
+//! openssl pkey -pubin -in public_key.pem -outform DER -out public_key.der
 //! ```
 //!
-//! To extract the RSAPublicKey-formatted public key from an ASN.1 (binary)
-//! DER-encoded `RSAPrivateKey` format private key file, use:
+//! To extract the public key in the same format from a DER-encoded `RSAPrivateKey`:
 //!
 //! ```sh
-//! openssl rsa -in private_key.der \
-//!             -inform DER \
-//!             -RSAPublicKey_out \
-//!             -outform DER \
-//!             -out public_key.der
+//! openssl pkey -inform DER -in private_key.der -pubout -outform DER -out public_key.der
 //! ```
+//!
+//! Verification also accepts a DER-encoded `RSAPublicKey`, which is the format of the
+//! public key file used in this example.
 //!
 //! ```
 //! use aws_lc_rs::{rand, signature};
@@ -284,29 +334,30 @@
 //! }
 //! ```
 use crate::aws_lc::EVP_PKEY;
-pub use crate::rsa::signature::{RsaEncoding, RsaPssSaltLength, RsaSignatureEncoding};
+pub use crate::rsa::signature::{
+    RsaEncoding, RsaPssSaltLength, RsaSignatureEncoding, RsaSignaturePadding,
+};
 pub use crate::rsa::{
     KeyPair as RsaKeyPair, PublicKey as RsaSubjectPublicKey,
     PublicKeyComponents as RsaPublicKeyComponents, RsaParameters,
 };
+use core::any::{Any, TypeId};
 use core::fmt::{Debug, Formatter};
-use std::any::{Any, TypeId};
 #[cfg(feature = "ring-sig-verify")]
 use untrusted::Input;
 
-use crate::rsa::signature::RsaSigningAlgorithmId;
-use crate::rsa::RsaVerificationAlgorithmId;
-
 pub use crate::ec::key_pair::{EcdsaKeyPair, PrivateKey as EcdsaPrivateKey};
-use crate::ec::signature::EcdsaSignatureFormat;
 pub use crate::ec::signature::{
-    EcdsaSigningAlgorithm, EcdsaVerificationAlgorithm, PublicKey as EcdsaPublicKey,
+    EcdsaCurve, EcdsaSignatureFormat, EcdsaSigningAlgorithm, EcdsaVerificationAlgorithm,
+    PublicKey as EcdsaPublicKey,
 };
 pub use crate::ed25519::{
     Ed25519KeyPair, EdDSAParameters, PublicKey as Ed25519PublicKey, Seed as Ed25519Seed,
     ED25519_PUBLIC_KEY_LEN,
 };
 pub use crate::pqdsa::key_pair::{PqdsaKeyPair, PqdsaPrivateKey};
+#[cfg(feature = "unstable")]
+pub use crate::pqdsa::signature::PqdsaVerifier;
 pub use crate::pqdsa::signature::{
     PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, PublicKey as PqdsaPublicKey,
 };
@@ -319,7 +370,7 @@ use crate::error::{KeyRejected, Unspecified};
 use crate::pqdsa::{parse_pqdsa_public_key, AlgorithmID as PqdsaAlgorithmID};
 use crate::ptr::LcPtr;
 use crate::rsa::key::parse_rsa_public_key;
-use crate::{digest, ec, error, hex, rsa, sealed};
+use crate::{digest, ec, error, hex, sealed};
 
 /// The longest signature is for ML-DSA-87
 pub(crate) const MAX_LEN: usize = 4627;
@@ -362,6 +413,13 @@ pub trait KeyPair: Debug + Send + Sized + Sync {
     fn public_key(&self) -> &Self::PublicKey;
 }
 
+/// The maximum length, in bytes, of a signature context string.
+///
+/// ML-DSA (FIPS 204), SLH-DSA (FIPS 205) and Ed25519ph (RFC 8032) share this limit. See
+/// [`PqdsaKeyPair::sign_with_context`] and [`PqdsaVerifier::verify_with_context`].
+#[cfg(feature = "unstable")]
+pub const MAX_SIGNATURE_CONTEXT_LEN: usize = 255;
+
 // Private trait
 pub(crate) trait ParsedVerificationAlgorithm: Debug + Sync {
     fn parsed_verify_sig(
@@ -386,9 +444,10 @@ pub trait VerificationAlgorithm: Debug + Sync + Any + sealed::Sealed {
     ///
     // # FIPS
     // The following conditions must be met:
-    // * RSA Key Sizes: 1024, 2048, 3072, 4096
+    // * RSA Key Sizes: 1024 bits (legacy constants only), or 2048 bits or larger (an even number of bits)
     // * NIST Elliptic Curves: P256, P384, P521
-    // * Digest Algorithms: SHA1, SHA256, SHA384, SHA512
+    // * Digest Algorithms: SHA1, SHA224, SHA256, SHA384, SHA512, SHA512_256, SHA3_256, SHA3_384, SHA3_512
+    // * RSA-PSS salt length: the digest length
     //
     /// # Errors
     /// `error::Unspecified` if inputs not verified.
@@ -409,9 +468,10 @@ pub trait VerificationAlgorithm: Debug + Sync + Any + sealed::Sealed {
     ///
     // # FIPS
     // The following conditions must be met:
-    // * RSA Key Sizes: 1024, 2048, 3072, 4096
+    // * RSA Key Sizes: 1024 bits (legacy constants only), or 2048 bits or larger (an even number of bits)
     // * NIST Elliptic Curves: P256, P384, P521
-    // * Digest Algorithms: SHA1, SHA256, SHA384, SHA512
+    // * Digest Algorithms: SHA1, SHA224, SHA256, SHA384, SHA512, SHA512_256, SHA3_256, SHA3_384, SHA3_512
+    // * RSA-PSS salt length: the digest length
     //
     /// # Errors
     /// `error::Unspecified` if inputs not verified.
@@ -518,6 +578,23 @@ impl ParsedPublicKey {
         &self.key
     }
 
+    /// Returns the `PqdsaVerificationAlgorithm` this key was parsed under, or `None` if the
+    /// key is not a PQDSA key.
+    #[cfg(feature = "unstable")]
+    pub(crate) fn pqdsa_verification_algorithm(
+        &self,
+    ) -> Option<&'static PqdsaVerificationAlgorithm> {
+        if self.algorithm.type_id() != TypeId::of::<PqdsaVerificationAlgorithm>() {
+            return None;
+        }
+        // Same downcast as `parse_public_key` performs when selecting the parse routine.
+        #[allow(clippy::cast_ptr_alignment)]
+        Some(unsafe {
+            &*(self.algorithm as *const dyn VerificationAlgorithm)
+                .cast::<PqdsaVerificationAlgorithm>()
+        })
+    }
+
     /// Constructs a `ParsedPublicKey` directly from an already-built RSA
     /// `EVP_PKEY`, skipping the DER-encode / DER-decode round-trip that
     /// [`parse_public_key`] would otherwise perform. The SubjectPublicKeyInfo
@@ -554,9 +631,10 @@ impl ParsedPublicKey {
     ///
     // # FIPS
     // The following conditions must be met:
-    // * RSA Key Sizes: 1024, 2048, 3072, 4096
+    // * RSA Key Sizes: 1024 bits (legacy constants only), or 2048 bits or larger (an even number of bits)
     // * NIST Elliptic Curves: P256, P384, P521
-    // * Digest Algorithms: SHA1, SHA256, SHA384, SHA512
+    // * Digest Algorithms: SHA1, SHA224, SHA256, SHA384, SHA512, SHA512_256, SHA3_256, SHA3_384, SHA3_512
+    // * RSA-PSS salt length: the digest length
     //
     /// # Errors
     /// `error::Unspecified` if the signature is invalid or verification fails.
@@ -651,9 +729,10 @@ impl<B: AsRef<[u8]>> UnparsedPublicKey<B> {
     ///
     // # FIPS
     // The following conditions must be met:
-    // * RSA Key Sizes: 1024, 2048, 3072, 4096
+    // * RSA Key Sizes: 1024 bits (legacy constants only), or 2048 bits or larger (an even number of bits)
     // * NIST Elliptic Curves: P256, P384, P521
-    // * Digest Algorithms: SHA1, SHA256, SHA384, SHA512
+    // * Digest Algorithms: SHA1, SHA224, SHA256, SHA384, SHA512, SHA512_256, SHA3_256, SHA3_384, SHA3_512
+    // * RSA-PSS salt length: the digest length
     //
     /// # Errors
     /// `error::Unspecified` if inputs not verified.
@@ -749,132 +828,76 @@ pub(crate) fn parse_public_key(
 /// Verification of signatures using RSA keys of 1024-8192 bits, PKCS#1.5 padding, and SHA-1.
 pub const RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY: RsaParameters = RsaParameters::new(
     &digest::SHA1_FOR_LEGACY_USE_ONLY,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
+    RsaSignaturePadding::PKCS1,
     1024..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
 );
 
 /// Verification of signatures using RSA keys of 1024-8192 bits, PKCS#1.5 padding, and SHA-256.
-pub const RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY: RsaParameters = RsaParameters::new(
-    &digest::SHA256,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    1024..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-);
+pub const RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY: RsaParameters =
+    RsaParameters::new(&digest::SHA256, RsaSignaturePadding::PKCS1, 1024..=8192);
 
 /// Verification of signatures using RSA keys of 1024-8192 bits, PKCS#1.5 padding, and SHA-512.
-pub const RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY: RsaParameters = RsaParameters::new(
-    &digest::SHA512,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    1024..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
-);
+pub const RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY: RsaParameters =
+    RsaParameters::new(&digest::SHA512, RsaSignaturePadding::PKCS1, 1024..=8192);
 
 /// Verification of signatures using RSA keys of 2048-8192 bits, PKCS#1.5 padding, and SHA-1.
 pub const RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY: RsaParameters = RsaParameters::new(
     &digest::SHA1_FOR_LEGACY_USE_ONLY,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
+    RsaSignaturePadding::PKCS1,
     2048..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY,
 );
 
 /// Verification of signatures using RSA keys of 2048-8192 bits, PKCS#1.5 padding, and SHA-256.
-pub const RSA_PKCS1_2048_8192_SHA256: RsaParameters = RsaParameters::new(
-    &digest::SHA256,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    2048..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_2048_8192_SHA256,
-);
+pub const RSA_PKCS1_2048_8192_SHA256: RsaParameters =
+    RsaParameters::new(&digest::SHA256, RsaSignaturePadding::PKCS1, 2048..=8192);
 
 /// Verification of signatures using RSA keys of 2048-8192 bits, PKCS#1.5 padding, and SHA-384.
-pub const RSA_PKCS1_2048_8192_SHA384: RsaParameters = RsaParameters::new(
-    &digest::SHA384,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    2048..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_2048_8192_SHA384,
-);
+pub const RSA_PKCS1_2048_8192_SHA384: RsaParameters =
+    RsaParameters::new(&digest::SHA384, RsaSignaturePadding::PKCS1, 2048..=8192);
 
 /// Verification of signatures using RSA keys of 2048-8192 bits, PKCS#1.5 padding, and SHA-512.
-pub const RSA_PKCS1_2048_8192_SHA512: RsaParameters = RsaParameters::new(
-    &digest::SHA512,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    2048..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_2048_8192_SHA512,
-);
+pub const RSA_PKCS1_2048_8192_SHA512: RsaParameters =
+    RsaParameters::new(&digest::SHA512, RsaSignaturePadding::PKCS1, 2048..=8192);
 
 /// Verification of signatures using RSA keys of 3072-8192 bits, PKCS#1.5 padding, and SHA-384.
-pub const RSA_PKCS1_3072_8192_SHA384: RsaParameters = RsaParameters::new(
-    &digest::SHA384,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    3072..=8192,
-    &RsaVerificationAlgorithmId::RSA_PKCS1_3072_8192_SHA384,
-);
+pub const RSA_PKCS1_3072_8192_SHA384: RsaParameters =
+    RsaParameters::new(&digest::SHA384, RsaSignaturePadding::PKCS1, 3072..=8192);
 
 /// Verification of signatures using RSA keys of 2048-8192 bits, PSS padding, and SHA-256.
-pub const RSA_PSS_2048_8192_SHA256: RsaParameters = RsaParameters::new(
-    &digest::SHA256,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PSS_PADDING,
-    2048..=8192,
-    &RsaVerificationAlgorithmId::RSA_PSS_2048_8192_SHA256,
-);
+pub const RSA_PSS_2048_8192_SHA256: RsaParameters =
+    RsaParameters::new(&digest::SHA256, RsaSignaturePadding::PSS, 2048..=8192);
 
 /// Verification of signatures using RSA keys of 2048-8192 bits, PSS padding, and SHA-384.
-pub const RSA_PSS_2048_8192_SHA384: RsaParameters = RsaParameters::new(
-    &digest::SHA384,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PSS_PADDING,
-    2048..=8192,
-    &RsaVerificationAlgorithmId::RSA_PSS_2048_8192_SHA384,
-);
+pub const RSA_PSS_2048_8192_SHA384: RsaParameters =
+    RsaParameters::new(&digest::SHA384, RsaSignaturePadding::PSS, 2048..=8192);
 
 /// Verification of signatures using RSA keys of 2048-8192 bits, PSS padding, and SHA-512.
-pub const RSA_PSS_2048_8192_SHA512: RsaParameters = RsaParameters::new(
-    &digest::SHA512,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PSS_PADDING,
-    2048..=8192,
-    &RsaVerificationAlgorithmId::RSA_PSS_2048_8192_SHA512,
-);
+pub const RSA_PSS_2048_8192_SHA512: RsaParameters =
+    RsaParameters::new(&digest::SHA512, RsaSignaturePadding::PSS, 2048..=8192);
 
 /// RSA PSS padding using SHA-256 for RSA signatures.
-pub const RSA_PSS_SHA256: RsaSignatureEncoding = RsaSignatureEncoding::new(
-    &digest::SHA256,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PSS_PADDING,
-    &RsaSigningAlgorithmId::RSA_PSS_SHA256,
-);
+pub const RSA_PSS_SHA256: RsaSignatureEncoding =
+    RsaSignatureEncoding::new(&digest::SHA256, RsaSignaturePadding::PSS);
 
 /// RSA PSS padding using SHA-384 for RSA signatures.
-pub const RSA_PSS_SHA384: RsaSignatureEncoding = RsaSignatureEncoding::new(
-    &digest::SHA384,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PSS_PADDING,
-    &RsaSigningAlgorithmId::RSA_PSS_SHA384,
-);
+pub const RSA_PSS_SHA384: RsaSignatureEncoding =
+    RsaSignatureEncoding::new(&digest::SHA384, RsaSignaturePadding::PSS);
 
 /// RSA PSS padding using SHA-512 for RSA signatures.
-pub const RSA_PSS_SHA512: RsaSignatureEncoding = RsaSignatureEncoding::new(
-    &digest::SHA512,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PSS_PADDING,
-    &RsaSigningAlgorithmId::RSA_PSS_SHA512,
-);
+pub const RSA_PSS_SHA512: RsaSignatureEncoding =
+    RsaSignatureEncoding::new(&digest::SHA512, RsaSignaturePadding::PSS);
 
 /// PKCS#1 1.5 padding using SHA-256 for RSA signatures.
-pub const RSA_PKCS1_SHA256: RsaSignatureEncoding = RsaSignatureEncoding::new(
-    &digest::SHA256,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    &RsaSigningAlgorithmId::RSA_PKCS1_SHA256,
-);
+pub const RSA_PKCS1_SHA256: RsaSignatureEncoding =
+    RsaSignatureEncoding::new(&digest::SHA256, RsaSignaturePadding::PKCS1);
 
 /// PKCS#1 1.5 padding using SHA-384 for RSA signatures.
-pub const RSA_PKCS1_SHA384: RsaSignatureEncoding = RsaSignatureEncoding::new(
-    &digest::SHA384,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    &RsaSigningAlgorithmId::RSA_PKCS1_SHA384,
-);
+pub const RSA_PKCS1_SHA384: RsaSignatureEncoding =
+    RsaSignatureEncoding::new(&digest::SHA384, RsaSignaturePadding::PKCS1);
 
 /// PKCS#1 1.5 padding using SHA-512 for RSA signatures.
-pub const RSA_PKCS1_SHA512: RsaSignatureEncoding = RsaSignatureEncoding::new(
-    &digest::SHA512,
-    &rsa::signature::RsaPadding::RSA_PKCS1_PADDING,
-    &RsaSigningAlgorithmId::RSA_PKCS1_SHA512,
-);
+pub const RSA_PKCS1_SHA512: RsaSignatureEncoding =
+    RsaSignatureEncoding::new(&digest::SHA512, RsaSignaturePadding::PKCS1);
 
 /// Verification of fixed-length (PKCS#11 style) ECDSA signatures using the P-256 curve and SHA-256.
 pub const ECDSA_P256_SHA256_FIXED: EcdsaVerificationAlgorithm = EcdsaVerificationAlgorithm {
@@ -1067,101 +1090,101 @@ pub const ECDSA_P256K1_SHA3_256_ASN1: EcdsaVerificationAlgorithm = EcdsaVerifica
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-256 curve and SHA-256.
 pub const ECDSA_P256_SHA256_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P256_SHA256_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P256_SHA256_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-384 curve and SHA-384.
 pub const ECDSA_P384_SHA384_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P384_SHA384_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P384_SHA384_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-384 curve and SHA3-384.
 pub const ECDSA_P384_SHA3_384_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P384_SHA3_384_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P384_SHA3_384_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-521 curve and SHA-224.
 /// # ⚠️ Warning
 /// The security design strength of SHA-224 digests is less then security strength of P-521.
 /// This scheme should only be used for backwards compatibility purposes.
 pub const ECDSA_P521_SHA224_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA224_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA224_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-521 curve and SHA-256.
 /// # ⚠️ Warning
 /// The security design strength of SHA-256 digests is less then security strength of P-521.
 /// This scheme should only be used for backwards compatibility purposes.
 pub const ECDSA_P521_SHA256_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA256_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA256_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-521 curve and SHA-384.
 /// # ⚠️ Warning
 /// The security design strength of SHA-384 digests is less then security strength of P-521.
 /// This scheme should only be used for backwards compatibility purposes.
 pub const ECDSA_P521_SHA384_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA384_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA384_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-521 curve and SHA-512.
 pub const ECDSA_P521_SHA512_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA512_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA512_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-521 curve and SHA3-512.
 pub const ECDSA_P521_SHA3_512_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA3_512_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA3_512_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-256K1 curve and SHA-256.
 pub const ECDSA_P256K1_SHA256_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P256K1_SHA256_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P256K1_SHA256_FIXED);
 
 /// Signing of fixed-length (PKCS#11 style) ECDSA signatures using the P-256K1 curve and SHA3-256.
 pub const ECDSA_P256K1_SHA3_256_FIXED_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P256K1_SHA3_256_FIXED);
+    EcdsaSigningAlgorithm(ECDSA_P256K1_SHA3_256_FIXED);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-256 curve and SHA-256.
 pub const ECDSA_P256_SHA256_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P256_SHA256_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P256_SHA256_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-384 curve and SHA-384.
 pub const ECDSA_P384_SHA384_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P384_SHA384_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P384_SHA384_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-384 curve and SHA3-384.
 pub const ECDSA_P384_SHA3_384_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P384_SHA3_384_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P384_SHA3_384_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-521 curve and SHA-224.
 /// # ⚠️ Warning
 /// The security design strength of SHA-224 digests is less then security strength of P-521.
 /// This scheme should only be used for backwards compatibility purposes.
 pub const ECDSA_P521_SHA224_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA224_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA224_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-521 curve and SHA-256.
 /// # ⚠️ Warning
 /// The security design strength of SHA-256 digests is less then security strength of P-521.
 /// This scheme should only be used for backwards compatibility purposes.
 pub const ECDSA_P521_SHA256_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA256_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA256_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-521 curve and SHA-384.
 /// # ⚠️ Warning
 /// The security design strength of SHA-384 digests is less then security strength of P-521.
 /// This scheme should only be used for backwards compatibility purposes.
 pub const ECDSA_P521_SHA384_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA384_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA384_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-521 curve and SHA-512.
 pub const ECDSA_P521_SHA512_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA512_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA512_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-521 curve and SHA3-512.
 pub const ECDSA_P521_SHA3_512_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P521_SHA3_512_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P521_SHA3_512_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-256K1 curve and SHA-256.
 pub const ECDSA_P256K1_SHA256_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P256K1_SHA256_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P256K1_SHA256_ASN1);
 
 /// Signing of ASN.1 DER-encoded ECDSA signatures using the P-256K1 curve and SHA3-256.
 pub const ECDSA_P256K1_SHA3_256_ASN1_SIGNING: EcdsaSigningAlgorithm =
-    EcdsaSigningAlgorithm(&ECDSA_P256K1_SHA3_256_ASN1);
+    EcdsaSigningAlgorithm(ECDSA_P256K1_SHA3_256_ASN1);
 
 /// Verification of Ed25519 signatures.
 pub const ED25519: EdDSAParameters = EdDSAParameters {};

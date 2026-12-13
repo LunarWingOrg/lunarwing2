@@ -10,20 +10,18 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
-rust-version = "1.71"
+edition = "2024"
+rust-version = "1.85"
 name = "ipconfig"
-version = "0.3.4"
-authors = ["Liran Ringel <liranringel@gmail.com>"]
-build = "build.rs"
+version = "0.3.5"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
 description = "Get network adapters information and network configuration for windows."
-homepage = "https://github.com/liranringel/ipconfig"
-documentation = "https://docs.rs/ipconfig/0.3.2/x86_64-pc-windows-msvc/ipconfig/"
+documentation = "https://docs.rs/ipconfig"
 readme = "README.md"
 keywords = [
     "ipconfig",
@@ -32,11 +30,16 @@ keywords = [
     "interface",
     "windows",
 ]
-license = "MIT/Apache-2.0"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/liranringel/ipconfig"
 
-[badges.appveyor]
-repository = "liranringel/ipconfig"
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = [
+    "x86_64-pc-windows-msvc",
+    "i686-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
 
 [features]
 computer = [
@@ -54,8 +57,18 @@ name = "priority_list"
 path = "examples/priority_list.rs"
 
 [[test]]
+name = "codegen"
+path = "tests/codegen.rs"
+
+[[test]]
 name = "test"
 path = "tests/test.rs"
+
+[dev-dependencies.similar-asserts]
+version = "2"
+
+[dev-dependencies.windows-bindgen]
+version = "0.103"
 
 [target."cfg(windows)".dependencies.socket2]
 version = "0.6.0"
@@ -63,18 +76,13 @@ version = "0.6.0"
 [target."cfg(windows)".dependencies.widestring]
 version = "1.0.2"
 
+[target."cfg(windows)".dependencies.windows-link]
+version = "0.101"
+
 [target."cfg(windows)".dependencies.windows-registry]
-version = "0.6.1"
+version = "0.101"
 optional = true
 
 [target."cfg(windows)".dependencies.windows-result]
-version = "0.4.1"
+version = "0.101"
 optional = true
-
-[target."cfg(windows)".dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_Networking_WinSock",
-    "Win32_System_Registry",
-]

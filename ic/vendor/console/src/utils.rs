@@ -7,7 +7,7 @@ use std::env;
 
 use std::sync::OnceLock;
 
-use crate::term::{wants_emoji, Term};
+use crate::term::{Term, wants_emoji};
 
 #[cfg(feature = "ansi-parsing")]
 use crate::ansi::AnsiCodeIterator;
@@ -341,6 +341,7 @@ impl Style {
                 "on_bright" => rv.on_bright(),
                 "bold" => rv.bold(),
                 "dim" => rv.dim(),
+                "italic" => rv.italic(),
                 "underlined" => rv.underlined(),
                 "blink" => rv.blink(),
                 "blink_fast" => rv.blink_fast(),
@@ -907,6 +908,39 @@ pub(crate) fn char_width(c: char) -> usize {
     }
 }
 
+/// Returns the byte index of the longest prefix that fits in `budget` columns.
+///
+/// The index never splits a display cluster: a base character stays with its
+/// trailing zero-width characters (e.g. combining marks), and a
+/// `U+200D ZERO WIDTH JOINER` keeps the character that follows it in the same
+/// cluster, so joined sequences such as the family emoji are never split
+/// apart.
+fn cut_index(s: &str, budget: usize) -> usize {
+    let mut columns = 0;
+    let mut cluster_start = 0;
+    let mut joins_next = false;
+    for (index, c) in s.char_indices() {
+        let keeps_cluster = index == cluster_start || joins_next || char_width(c) == 0;
+        joins_next = c == '\u{200d}';
+        if keeps_cluster {
+            continue;
+        }
+        // `c` starts a new cluster, so the previous one is complete: keep it
+        // if it still fits, otherwise stop right before it.
+        let cluster_width = str_width(&s[cluster_start..index]);
+        if columns + cluster_width > budget {
+            return cluster_start;
+        }
+        columns += cluster_width;
+        cluster_start = index;
+    }
+    if columns + str_width(&s[cluster_start..]) <= budget {
+        s.len()
+    } else {
+        cluster_start
+    }
+}
+
 /// Truncates a string to a certain number of characters.
 ///
 /// This ensures that escape codes are not screwed up in the process.
@@ -920,7 +954,6 @@ pub fn truncate_str<'a>(s: &'a str, width: usize, tail: &str) -> Cow<'a, str> {
 
     #[cfg(feature = "ansi-parsing")]
     {
-        use core::cmp::Ordering;
         let mut iter = AnsiCodeIterator::new(s);
         let mut length = 0;
         let mut rv = None;
@@ -933,24 +966,9 @@ pub fn truncate_str<'a>(s: &'a str, width: usize, tail: &str) -> Cow<'a, str> {
                         if str_width(s) + length > width.saturating_sub(tail_width) {
                             let ts = iter.current_slice();
 
-                            let mut s_byte = 0;
-                            let mut s_width = 0;
                             let rest_width =
                                 width.saturating_sub(tail_width).saturating_sub(length);
-                            for c in s.chars() {
-                                s_byte += c.len_utf8();
-                                s_width += char_width(c);
-                                match s_width.cmp(&rest_width) {
-                                    Ordering::Equal => break,
-                                    Ordering::Greater => {
-                                        s_byte -= c.len_utf8();
-                                        break;
-                                    }
-                                    Ordering::Less => continue,
-                                }
-                            }
-
-                            let idx = ts.len() - s.len() + s_byte;
+                            let idx = ts.len() - s.len() + cut_index(s, rest_width);
                             let mut buf = ts[..idx].to_string();
                             buf.push_str(tail);
                             rv = Some(buf);
@@ -979,15 +997,7 @@ pub fn truncate_str<'a>(s: &'a str, width: usize, tail: &str) -> Cow<'a, str> {
         // byte offset from `char_indices`, which a multi-byte char advances by
         // more than its width.
         let column_budget = width.saturating_sub(str_width(tail));
-        let mut columns = 0;
-        let mut cut_at = s.len();
-        for (byte_index, c) in s.char_indices() {
-            columns += char_width(c);
-            if columns > column_budget {
-                cut_at = byte_index;
-                break;
-            }
-        }
+        let cut_at = cut_index(s, column_budget);
 
         let mut buf = String::with_capacity(cut_at + tail.len());
         buf.push_str(&s[..cut_at]);
@@ -1010,7 +1020,12 @@ pub fn pad_str<'a>(
 ) -> Cow<'a, str> {
     pad_str_with(s, width, align, truncate, ' ')
 }
-/// Pads a string with specific padding to fill a certain number of characters.
+/// Pads a string with specific padding to fill a certain number of terminal columns.
+///
+/// Only whole padding characters are added. If the remaining columns cannot
+/// fit another padding character, they are left unused, so the result can be
+/// narrower than `width` for any alignment. Zero-width padding characters are
+/// repeated as if they occupied one column.
 ///
 /// This will honor ansi codes correctly and allows you to align a string
 /// on the left, right or centered.  Additionally truncation can be enabled
@@ -1032,7 +1047,7 @@ pub fn pad_str_with<'a>(
         };
     }
 
-    let diff = width - cols;
+    let diff = (width - cols) / Ord::max(char_width(pad), 1);
 
     let (left_pad, right_pad) = match align {
         Alignment::Left => (0, diff),
@@ -1125,6 +1140,43 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "unicode-width")]
+    fn test_truncate_str_combining_marks() {
+        assert_eq!(&truncate_str("e\u{301}xy", 1, ""), "e\u{301}");
+        assert_eq!(
+            &truncate_str("a\u{308}\u{301}xy", 2, "!"),
+            "a\u{308}\u{301}!"
+        );
+        assert_eq!(&truncate_str("e\u{301}xy", 0, ""), "");
+        assert_eq!(&truncate_str("界\u{301}xy", 2, ""), "界\u{301}");
+        #[cfg(feature = "ansi-parsing")]
+        assert_eq!(
+            &truncate_str("\x1b[31me\u{301}xy\x1b[0m", 1, ""),
+            "\x1b[31me\u{301}\x1b[0m"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "unicode-width")]
+    fn test_truncate_str_zwj_sequence() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        assert_eq!(measure_text_width(family), 2);
+        // The joined sequence fits the requested width as a whole, so it
+        // must not be split (#306).
+        assert_eq!(&truncate_str(&format!("{family}X"), 2, ""), family);
+        // Too narrow for the sequence: drop it entirely rather than leaving
+        // a dangling joiner behind.
+        assert_eq!(&truncate_str(&format!("{family}X"), 1, ""), "");
+        // The tail is taken into account.
+        assert_eq!(
+            &truncate_str(&format!("{family}XY"), 3, ">"),
+            &format!("{family}>")
+        );
+        // The wide control character keeps its behaviour.
+        assert_eq!(&truncate_str("界X", 2, ""), "界");
+    }
+
+    #[test]
     #[cfg(feature = "ansi-parsing")]
     fn test_truncate_str_ansi_tail() {
         // escape sequences in the tail take no columns, so they cost no budget
@@ -1193,6 +1245,73 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "unicode-width")]
+    #[test]
+    fn test_pad_str_with_wide_padding() {
+        for (input, width, align, pad, expected) in [
+            ("a", 5, Alignment::Left, '界', "a界界"),
+            ("a", 5, Alignment::Right, '界', "界界a"),
+            ("a", 5, Alignment::Center, '界', "界a界"),
+            ("a", 8, Alignment::Center, '界', "界a界界"),
+            ("a", 7, Alignment::Center, '界', "界a界界"),
+            ("a", 4, Alignment::Left, '界', "a界"),
+            ("a", 4, Alignment::Right, '界', "界a"),
+            ("a", 4, Alignment::Center, '界', "a界"),
+            ("a", 2, Alignment::Right, '界', "a"),
+            ("", 4, Alignment::Center, '界', "界界"),
+            ("界", 6, Alignment::Center, '🤖', "🤖界🤖"),
+            ("界", 5, Alignment::Right, '.', "...界"),
+        ] {
+            let output = pad_str_with(input, width, align, None, pad);
+            assert_eq!(output, expected);
+            assert!(measure_text_width(&output) <= width);
+        }
+    }
+
+    #[cfg(all(feature = "unicode-width", feature = "ansi-parsing"))]
+    #[test]
+    fn test_pad_str_with_wide_padding_ansi() {
+        let input = "\x1b[31ma\x1b[0m";
+        let output = pad_str_with(input, 5, Alignment::Center, None, '界');
+        assert_eq!(output, "界\x1b[31ma\x1b[0m界");
+        assert_eq!(measure_text_width(&output), 5);
+    }
+
+    #[cfg(feature = "unicode-width")]
+    #[test]
+    fn test_pad_str_with_zero_width_padding() {
+        for pad in ['\u{301}', '\0', '\x1b'] {
+            assert_eq!(
+                pad_str_with("a", 3, Alignment::Right, None, pad),
+                format!("{pad}{pad}a")
+            );
+        }
+    }
+
+    #[cfg(feature = "unicode-width")]
+    #[test]
+    fn test_pad_str_with_wide_padding_no_room() {
+        let output = pad_str_with("a", 2, Alignment::Right, Some("..."), '界');
+        assert_eq!(output, "a");
+        assert!(matches!(output, Cow::Owned(_)));
+        assert!(matches!(
+            pad_str_with("界", 2, Alignment::Right, None, '界'),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            pad_str_with("界a", 2, Alignment::Right, Some(""), '界'),
+            "界"
+        );
+    }
+
+    #[cfg(not(feature = "unicode-width"))]
+    #[test]
+    fn test_pad_str_with_without_unicode_width() {
+        let output = pad_str_with("a", 5, Alignment::Right, None, '界');
+        assert_eq!(output, "界界界界a");
+        assert_eq!(measure_text_width(&output), 5);
+    }
+
     #[test]
     fn test_attributes_single() {
         for attr in Attribute::MAP {
@@ -1235,6 +1354,15 @@ mod tests {
             );
             assert_eq!(&attrs.attrs().collect::<Vec<_>>(), test_attrs);
         }
+    }
+
+    #[test]
+    fn test_style_from_dotted_italic() {
+        assert_eq!(Style::from_dotted_str("italic"), Style::new().italic());
+        assert_eq!(
+            Style::from_dotted_str("bold.italic.underlined"),
+            Style::new().bold().italic().underlined()
+        );
     }
 
     #[test]

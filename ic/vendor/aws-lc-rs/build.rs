@@ -75,6 +75,7 @@ fn main() {
     export_sys_vars(sys_crate);
 }
 
+/// Re-exports the selected sys crate's metadata.
 fn export_sys_vars(sys_crate: &str) {
     let prefix = if sys_crate == "aws-lc-fips-sys" {
         "DEP_AWS_LC_FIPS_"
@@ -119,7 +120,6 @@ fn try_export_var(selected: &str, name: &str, value: &str) {
     assert!(!selected.is_empty(), "missing selected prefix");
 
     if let Some(var) = name.strip_prefix(selected) {
-        eprintln!("cargo:rerun-if-env-changed={name}");
         let var = var.to_lowercase();
         println!("cargo:{var}={value}");
     }

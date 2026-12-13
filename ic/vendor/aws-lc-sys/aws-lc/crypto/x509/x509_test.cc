@@ -1705,6 +1705,52 @@ TEST(X509Test, PartialChain) {
   }
 }
 
+// |X509_STORE_CTX_set0_trusted_stack| replaces the |X509_STORE| as the source
+// of trust anchors, including under |X509_V_FLAG_PARTIAL_CHAIN|.
+TEST(X509Test, PartialChainTrustedStackIgnoresStore) {
+  bssl::UniquePtr<X509> leaf(CertFromPEM(kLeafPEM));
+  ASSERT_TRUE(leaf);
+
+  auto verify = [&](const std::vector<X509 *> &store_certs,
+                    const std::vector<X509 *> &trusted_certs) {
+    bssl::UniquePtr<STACK_OF(X509)> trusted_stack(CertsToStack(trusted_certs));
+    bssl::UniquePtr<STACK_OF(X509)> untrusted(sk_X509_new_null());
+    bssl::UniquePtr<X509_STORE> store(X509_STORE_new());
+    bssl::UniquePtr<X509_STORE_CTX> ctx(X509_STORE_CTX_new());
+    if (!trusted_stack || !untrusted || !store || !ctx) {
+      return X509_V_ERR_UNSPECIFIED;
+    }
+    for (X509 *cert : store_certs) {
+      if (!X509_STORE_add_cert(store.get(), cert)) {
+        return X509_V_ERR_UNSPECIFIED;
+      }
+    }
+    if (!X509_STORE_CTX_init(ctx.get(), store.get(), leaf.get(),
+                             untrusted.get())) {
+      return X509_V_ERR_UNSPECIFIED;
+    }
+    X509_STORE_CTX_set0_trusted_stack(ctx.get(), trusted_stack.get());
+    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx.get());
+    X509_VERIFY_PARAM_set_time_posix(param, kReferenceTime);
+    X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_PARTIAL_CHAIN);
+    if (X509_verify_cert(ctx.get()) != 1) {
+      return X509_STORE_CTX_get_error(ctx.get());
+    }
+    return X509_V_OK;
+  };
+
+  const std::vector<X509 *> none;
+  const std::vector<X509 *> leaf_only = {leaf.get()};
+
+  // The target certificate matches a store entry exactly, but the store is not
+  // the trust source, so the chain has no anchor.
+  EXPECT_EQ(X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+            verify(leaf_only, none));
+
+  // The same match against the trusted stack supplies the anchor.
+  EXPECT_EQ(X509_V_OK, verify(none, leaf_only));
+}
+
 #if defined(OPENSSL_THREADS)
 // Verifying the same |X509| objects on two threads should be safe.
 TEST(X509Test, VerifyThreads) {
@@ -1944,6 +1990,37 @@ TEST(X509Test, ZeroLengthsWithX509PARAM) {
                      X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
                      ASSERT_FALSE(X509_VERIFY_PARAM_set1_ip(param, nullptr, 0));
                    }));
+
+  // A malformed address leaves the parameters alone, so the OpenSSL idiom of
+  // trying |X509_VERIFY_PARAM_set1_ip_asc| before
+  // |X509_VERIFY_PARAM_set1_host| still verifies.
+  ASSERT_EQ(X509_V_OK,
+            Verify(leaf.get(), {root.get()}, {}, empty_crls, 0,
+                   [](X509_STORE_CTX *ctx) {
+                     X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
+                     ASSERT_FALSE(
+                         X509_VERIFY_PARAM_set1_ip_asc(param, "example.com"));
+                   }));
+
+  // A NULL parameter is rejected before the address is parsed.
+  ASSERT_FALSE(X509_VERIFY_PARAM_set1_ip_asc(nullptr, "127.0.0.1"));
+  ASSERT_FALSE(X509_VERIFY_PARAM_set1_ip_asc(nullptr, "example.com"));
+
+  // A poisoned store fails |X509_STORE_CTX_init|, so a caller that ignores a
+  // failed setter cannot reach |X509_verify_cert|.
+  {
+    bssl::UniquePtr<X509_STORE> store(X509_STORE_new());
+    ASSERT_TRUE(store);
+    ASSERT_TRUE(X509_STORE_add_cert(store.get(), root.get()));
+    // An embedded NUL fails and poisons the store's parameters.
+    ASSERT_FALSE(X509_VERIFY_PARAM_set1_host(X509_STORE_get0_param(store.get()),
+                                             "a", 2));
+    bssl::UniquePtr<X509_STORE_CTX> ctx(X509_STORE_CTX_new());
+    ASSERT_TRUE(ctx);
+    ASSERT_FALSE(
+        X509_STORE_CTX_init(ctx.get(), store.get(), leaf.get(), nullptr));
+    ERR_clear_error();
+  }
 
   // Zero bytes in an IP address are, of course, fine. This is tested above
   // because |kIP| contains zeros.
@@ -2342,6 +2419,86 @@ TEST(X509Test, CRLDistributionPointScope) {
               Verify(leaf.get(), {root.get()}, {root.get()},
                      {crl_a.get(), crl_b.get()}, X509_V_FLAG_CRL_CHECK));
   }
+}
+
+// A critical CRL distribution points extension is only handled when CRL
+// checking will process it. Otherwise it is an unhandled critical extension,
+// per RFC 5280 Section 4.2. |X509_V_FLAG_CRL_CHECK| alone only checks the leaf.
+TEST(X509Test, CriticalCRLDistributionPoints) {
+  bssl::UniquePtr<EVP_PKEY> key(PrivateKeyFromPEM(kP256Key));
+  ASSERT_TRUE(key);
+
+  const char *kCRLURI = "http://example.com/crl.pem";
+  bssl::UniquePtr<CRL_DIST_POINTS> crldp(sk_DIST_POINT_new_null());
+  ASSERT_TRUE(crldp);
+  bssl::UniquePtr<DIST_POINT> dp(DIST_POINT_new());
+  ASSERT_TRUE(dp);
+  dp->distpoint = MakeDistPointName(kCRLURI);
+  ASSERT_TRUE(dp->distpoint);
+  ASSERT_TRUE(bssl::PushToStack(crldp.get(), std::move(dp)));
+
+  const unsigned long kCheckAll =
+      X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL;
+  // Place the critical extension on the leaf, intermediate, and trust anchor.
+  for (int depth = 0; depth < 3; depth++) {
+    SCOPED_TRACE(depth);
+    bssl::UniquePtr<X509> root =
+        MakeTestCert("Root", "Root", key.get(), /*is_ca=*/true);
+    bssl::UniquePtr<X509> intermediate =
+        MakeTestCert("Root", "Intermediate", key.get(), /*is_ca=*/true);
+    bssl::UniquePtr<X509> leaf =
+        MakeTestCert("Intermediate", "Leaf", key.get(), /*is_ca=*/false);
+    ASSERT_TRUE(root);
+    ASSERT_TRUE(intermediate);
+    ASSERT_TRUE(leaf);
+    X509 *chain[] = {leaf.get(), intermediate.get(), root.get()};
+    ASSERT_TRUE(X509_add1_ext_i2d(chain[depth], NID_crl_distribution_points,
+                                  crldp.get(), /*crit=*/1, /*flags=*/0));
+    for (X509 *cert : chain) {
+      ASSERT_TRUE(X509_sign(cert, key.get(), EVP_sha256()));
+    }
+
+    // CRLs without an issuing distribution point cover every certificate.
+    auto root_crl = MakeTestCRL(root.get(), key.get(), /*idp_uri=*/nullptr, {});
+    ASSERT_TRUE(root_crl);
+    auto intermediate_crl =
+        MakeTestCRL(intermediate.get(), key.get(), /*idp_uri=*/nullptr, {});
+    ASSERT_TRUE(intermediate_crl);
+    std::vector<X509_CRL *> crls = {root_crl.get(), intermediate_crl.get()};
+
+    // Without CRL checking, the extension is not processed.
+    EXPECT_EQ(X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION,
+              Verify(leaf.get(), {root.get()}, {intermediate.get()}, crls,
+                     /*flags=*/0));
+    // |X509_V_FLAG_CRL_CHECK_ALL| has no effect without
+    // |X509_V_FLAG_CRL_CHECK|.
+    EXPECT_EQ(X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION,
+              Verify(leaf.get(), {root.get()}, {intermediate.get()}, crls,
+                     X509_V_FLAG_CRL_CHECK_ALL));
+    // |X509_V_FLAG_IGNORE_CRITICAL| skips the check.
+    EXPECT_EQ(X509_V_OK, Verify(leaf.get(), {root.get()}, {intermediate.get()},
+                                crls, X509_V_FLAG_IGNORE_CRITICAL));
+    // |X509_V_FLAG_CRL_CHECK| alone only processes the extension on the leaf.
+    EXPECT_EQ(depth == 0 ? X509_V_OK : X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION,
+              Verify(leaf.get(), {root.get()}, {intermediate.get()}, crls,
+                     X509_V_FLAG_CRL_CHECK));
+    // With |X509_V_FLAG_CRL_CHECK_ALL|, it is processed on every certificate.
+    EXPECT_EQ(X509_V_OK, Verify(leaf.get(), {root.get()}, {intermediate.get()},
+                                crls, kCheckAll));
+  }
+
+  // A non-critical extension is accepted without CRL checking.
+  bssl::UniquePtr<X509> root =
+      MakeTestCert("Root", "Root", key.get(), /*is_ca=*/true);
+  bssl::UniquePtr<X509> leaf =
+      MakeTestCert("Root", "Leaf", key.get(), /*is_ca=*/false);
+  ASSERT_TRUE(root);
+  ASSERT_TRUE(leaf);
+  ASSERT_TRUE(X509_add1_ext_i2d(leaf.get(), NID_crl_distribution_points,
+                                crldp.get(), /*crit=*/0, /*flags=*/0));
+  ASSERT_TRUE(X509_sign(root.get(), key.get(), EVP_sha256()));
+  ASSERT_TRUE(X509_sign(leaf.get(), key.get(), EVP_sha256()));
+  EXPECT_EQ(X509_V_OK, Verify(leaf.get(), {root.get()}, {}, {}, /*flags=*/0));
 }
 
 static DIST_POINT_NAME *MakeRelativeDistPointName(const char *cn) {
@@ -2956,6 +3113,68 @@ TEST(X509Test, NameConstraints) {
       {GEN_EMAIL, "foo@example.com", "a@b@example.com",
        X509_V_ERR_UNSUPPORTED_NAME_SYNTAX,
        X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      // Trailing dot on the domain is ignored, in both the name and the
+      // constraint.
+      {GEN_EMAIL, "foo@example.com.", "example.com", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@example.com", "example.com.", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@bar.example.com.", ".example.com", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@bar.example.com", ".example.com.", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@example.com.", "foo@example.com", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@example.com", "foo@example.com.", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@evil.example.com.", "example.com",
+       X509_V_ERR_PERMITTED_VIOLATION, X509_V_OK},
+      // Only a single trailing dot is removed. Domains with empty labels, or
+      // that are empty after normalization, are rejected.
+      {GEN_EMAIL, "foo@example.com..", "example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@.example.com.", ".example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@.example.com", ".example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@bar..example.com.", ".example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@example.com", "example..com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@bar.example.com", "..example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@example.com", "foo@example..com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      // Labels must begin and end with an alphanumeric.
+      {GEN_EMAIL, "foo@-bar.example.com.", ".example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@bar-.example.com.", ".example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@b-r.example.com.", ".example.com", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@1.example.com", ".example.com", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@bar.example.com", ".-example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@example.com", "example-.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@example.com", "foo@-example.com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      // Labels are at most 63 bytes.
+      {GEN_EMAIL, "foo@" + std::string(63, 'a') + ".example.com.",
+       ".example.com", X509_V_OK, X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@" + std::string(64, 'a') + ".example.com.",
+       ".example.com", X509_V_ERR_UNSUPPORTED_NAME_SYNTAX,
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@" + std::string(63, 'a') + ".com",
+       std::string(63, 'a') + ".com", X509_V_OK,
+       X509_V_ERR_EXCLUDED_VIOLATION},
+      {GEN_EMAIL, "foo@example.com", "." + std::string(64, 'a') + ".com",
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@.", "example.com", X509_V_ERR_UNSUPPORTED_NAME_SYNTAX,
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {GEN_EMAIL, "foo@example.com", ".", X509_V_ERR_UNSUPPORTED_NAME_SYNTAX,
+       X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
 
       // Basic syntax check.
       {GEN_URI, "not-a-url", "not-a-url", X509_V_ERR_UNSUPPORTED_NAME_SYNTAX,
@@ -3137,6 +3356,69 @@ TEST(X509Test, NameConstraints) {
   }
 }
 
+TEST(X509Test, NameConstraintsIntermediateCN) {
+  bssl::UniquePtr<EVP_PKEY> key = PrivateKeyFromPEM(kP256Key);
+  ASSERT_TRUE(key);
+
+  bssl::UniquePtr<NAME_CONSTRAINTS> nc =
+      MakeNameConstraint(GEN_DNS, ".example.com", /*excluded=*/false);
+  ASSERT_TRUE(nc);
+
+  bssl::UniquePtr<X509> root =
+      MakeTestCert("Root", "Root", key.get(), /*is_ca=*/true);
+  ASSERT_TRUE(root);
+  ASSERT_TRUE(X509_add1_ext_i2d(root.get(), NID_name_constraints, nc.get(),
+                                /*crit=*/1, /*flags=*/0));
+  ASSERT_TRUE(X509_sign(root.get(), key.get(), EVP_sha256()));
+
+  // An intermediate CA whose CN is an organization name with an internal dot
+  // and spaces, and no SAN. The CN fallback is a hostname heuristic and only
+  // applies to the end-entity certificate, so this must not be treated as a
+  // DNS name.
+  static const char kIntermediateCN[] = "ACME Corp. Issuing CA G2";
+  bssl::UniquePtr<X509> intermediate =
+      MakeTestCert("Root", kIntermediateCN, key.get(), /*is_ca=*/true);
+  ASSERT_TRUE(intermediate);
+  ASSERT_TRUE(X509_sign(intermediate.get(), key.get(), EVP_sha256()));
+
+  bssl::UniquePtr<X509> leaf = MakeTestCert(kIntermediateCN, "www.example.com",
+                                            key.get(), /*is_ca=*/false);
+  ASSERT_TRUE(leaf);
+  ASSERT_TRUE(X509_sign(leaf.get(), key.get(), EVP_sha256()));
+  EXPECT_EQ(X509_V_OK,
+            Verify(leaf.get(), {root.get()}, {intermediate.get()}, {}, 0));
+
+  // The end-entity CN is still checked through the same intermediate.
+  bssl::UniquePtr<X509> leaf_bad =
+      MakeTestCert(kIntermediateCN, "www.evil.com", key.get(), /*is_ca=*/false);
+  ASSERT_TRUE(leaf_bad);
+  ASSERT_TRUE(X509_sign(leaf_bad.get(), key.get(), EVP_sha256()));
+  EXPECT_EQ(X509_V_ERR_PERMITTED_VIOLATION,
+            Verify(leaf_bad.get(), {root.get()}, {intermediate.get()}, {}, 0));
+
+  bssl::UniquePtr<X509> leaf_space = MakeTestCert(
+      kIntermediateCN, "foo .evil.com", key.get(), /*is_ca=*/false);
+  ASSERT_TRUE(leaf_space);
+  ASSERT_TRUE(X509_sign(leaf_space.get(), key.get(), EVP_sha256()));
+  EXPECT_EQ(
+      X509_V_ERR_UNSUPPORTED_NAME_SYNTAX,
+      Verify(leaf_space.get(), {root.get()}, {intermediate.get()}, {}, 0));
+
+  // The same for an intermediate CN that is a well-formed DNS name outside
+  // the permitted subtree.
+  bssl::UniquePtr<X509> intermediate_dns =
+      MakeTestCert("Root", "issuing.evil.com", key.get(), /*is_ca=*/true);
+  ASSERT_TRUE(intermediate_dns);
+  ASSERT_TRUE(X509_sign(intermediate_dns.get(), key.get(), EVP_sha256()));
+
+  bssl::UniquePtr<X509> leaf_dns = MakeTestCert(
+      "issuing.evil.com", "www.example.com", key.get(), /*is_ca=*/false);
+  ASSERT_TRUE(leaf_dns);
+  ASSERT_TRUE(X509_sign(leaf_dns.get(), key.get(), EVP_sha256()));
+  EXPECT_EQ(X509_V_OK, Verify(leaf_dns.get(), {root.get()},
+                              {intermediate_dns.get()}, {}, 0));
+}
+
 // Test that wildcard CNs are checked against name constraints when no
 // dNSName SAN is present.
 TEST(X509Test, NameConstraintsWildcardCN) {
@@ -3266,6 +3548,172 @@ TEST(X509Test, NameConstraintsWildcardCN) {
   ASSERT_TRUE(X509_sign(leaf_punycode_ok.get(), key.get(), EVP_sha256()));
   EXPECT_EQ(X509_V_OK,
             Verify(leaf_punycode_ok.get(), {root.get()}, {}, {}, 0));
+
+  // Boundary hyphens and trailing dots must not exempt a CN from DNS
+  // constraints. |X509_check_host| matches these CNs literally, so they would
+  // otherwise pass hostname verification while escaping the constraint. A
+  // trailing dot also must not exempt a name from the non-ASCII, control
+  // character, and whitespace rejection above.
+  const struct {
+    const char *cn;
+    bool excluded;
+    int expected;
+  } kBoundaryTests[] = {
+      {"a-.evil.com", false, X509_V_ERR_PERMITTED_VIOLATION},
+      {"www.-a.evil.com", false, X509_V_ERR_PERMITTED_VIOLATION},
+      {"*.a-.evil.com", false, X509_V_ERR_PERMITTED_VIOLATION},
+      {"www.evil.com.", false, X509_V_ERR_PERMITTED_VIOLATION},
+      {"*.evil.com.", false, X509_V_ERR_PERMITTED_VIOLATION},
+      {"a-.example.com", false, X509_V_OK},
+      {"www.example.com.", false, X509_V_OK},
+      {"a-.evil.com", true, X509_V_ERR_EXCLUDED_VIOLATION},
+      {"www.evil.com.", true, X509_V_ERR_EXCLUDED_VIOLATION},
+      {"r\xc3\xa4ger-.evil.com", false, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {"r\xc3\xa4ger.evil.com.", false, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+      {"foo .evil.com.", false, X509_V_ERR_UNSUPPORTED_NAME_SYNTAX},
+  };
+  for (const auto &t : kBoundaryTests) {
+    SCOPED_TRACE(t.cn);
+    bssl::UniquePtr<X509> leaf_boundary = MakeTestCert(
+        t.excluded ? "Root2" : "Root", t.cn, key.get(), /*is_ca=*/false);
+    ASSERT_TRUE(leaf_boundary);
+    ASSERT_TRUE(X509_sign(leaf_boundary.get(), key.get(), EVP_sha256()));
+    EXPECT_EQ(1, X509_check_host(leaf_boundary.get(), t.cn, strlen(t.cn),
+                                 /*flags=*/0, /*peername=*/nullptr));
+    EXPECT_EQ(t.expected,
+              Verify(leaf_boundary.get(),
+                     {t.excluded ? root_excl.get() : root.get()}, {}, {}, 0));
+    EXPECT_EQ(
+        t.expected,
+        Verify(leaf_boundary.get(),
+               {t.excluded ? root_excl.get() : root.get()}, {}, {}, 0,
+               [&](X509_STORE_CTX *ctx) {
+                 ASSERT_TRUE(X509_VERIFY_PARAM_set1_host(
+                     X509_STORE_CTX_get0_param(ctx), t.cn, strlen(t.cn)));
+               }));
+  }
+}
+
+// Retain legacy exemptions outside the boundary-hyphen/trailing-dot fix,
+// even though these CNs still match literally.
+TEST(X509Test, NameConstraintsLegacyCNCompatibility) {
+  bssl::UniquePtr<EVP_PKEY> key = PrivateKeyFromPEM(kP256Key);
+  ASSERT_TRUE(key);
+
+  for (bool excluded : {false, true}) {
+    SCOPED_TRACE(excluded);
+    // An empty excluded DNS subtree matches every DNS name.
+    bssl::UniquePtr<NAME_CONSTRAINTS> nc =
+        MakeNameConstraint(GEN_DNS, excluded ? "" : "example.net", excluded);
+    ASSERT_TRUE(nc);
+    bssl::UniquePtr<X509> root =
+        MakeTestCert("Root", "Root", key.get(), /*is_ca=*/true);
+    ASSERT_TRUE(root);
+    ASSERT_TRUE(X509_add1_ext_i2d(root.get(), NID_name_constraints, nc.get(),
+                                  /*crit=*/1, /*flags=*/0));
+    ASSERT_TRUE(X509_sign(root.get(), key.get(), EVP_sha256()));
+
+    for (const char *cn : {"intranet", "intranet.", "www.example.com:443",
+                           "www.example.com:443.", "www..example.com",
+                           "www.example.com..", "www.example.com!"}) {
+      SCOPED_TRACE(cn);
+      bssl::UniquePtr<X509> leaf =
+          MakeTestCert("Root", cn, key.get(), /*is_ca=*/false);
+      ASSERT_TRUE(leaf);
+      ASSERT_TRUE(X509_sign(leaf.get(), key.get(), EVP_sha256()));
+      EXPECT_EQ(1, X509_check_host(leaf.get(), cn, strlen(cn), /*flags=*/0,
+                                   /*peername=*/nullptr));
+      EXPECT_EQ(X509_V_OK, Verify(leaf.get(), {root.get()}, {}, {}, 0));
+      EXPECT_EQ(
+          X509_V_OK,
+          Verify(leaf.get(), {root.get()}, {}, {}, 0, [&](X509_STORE_CTX *ctx) {
+            ASSERT_TRUE(X509_VERIFY_PARAM_set1_host(
+                X509_STORE_CTX_get0_param(ctx), cn, strlen(cn)));
+          }));
+    }
+  }
+}
+
+// CN syntax checks only run when the constraint set includes a DNS subtree, so
+// decorative CNs that happen to look like malformed DNS names are not rejected
+// under IP, email, or URI constraints alone.
+TEST(X509Test, NameConstraintsCNRequiresDNSConstraint) {
+  bssl::UniquePtr<EVP_PKEY> key = PrivateKeyFromPEM(kP256Key);
+  ASSERT_TRUE(key);
+
+  const struct {
+    const char *constraint;
+    bool has_dns;
+  } kConstraints[] = {
+      {"critical,permitted;IP:10.0.0.0/255.0.0.0", false},
+      {"critical,excluded;IP:10.0.0.0/255.0.0.0", false},
+      {"critical,permitted;email:example.net", false},
+      {"critical,excluded;email:example.net", false},
+      {"critical,permitted;URI:example.net", false},
+      {"critical,excluded;URI:example.net", false},
+      {"critical,permitted;DNS:example.net", true},
+      // A DNS subtree anywhere in a mixed constraint set triggers CN screening.
+      {"critical,permitted;IP:10.0.0.0/255.0.0.0,permitted;DNS:example.net",
+       true},
+      {"critical,permitted;IP:10.0.0.0/255.0.0.0,excluded;DNS:example.net",
+       true},
+      {"critical,excluded;IP:10.0.0.0/255.0.0.0,permitted;DNS:example.net",
+       true},
+      {"critical,excluded;IP:10.0.0.0/255.0.0.0,excluded;DNS:example.net",
+       true},
+  };
+
+  const struct {
+    const char *cn;
+    // Whether the CN is DNS-shaped but contains characters not permitted in
+    // DNS names, and so is rejected under DNS constraints.
+    bool malformed;
+  } kNames[] = {
+      // A trailing dot alone, or punctuation such as ',', does not make a name
+      // DNS-shaped, so these are never screened.
+      {"Acme Inc.", false},
+      {"Acme, Inc. Engineering", false},
+      {"intranet.", false},
+      // Multi-label-shaped names with ".-" adjacency or a trailing dot are
+      // screened like their plain multi-label forms.
+      {"Acme Inc.-Root CA", true},
+      {"Example Co. Ltd", true},
+      {"Example Co. Ltd.", true},
+      {"M\xc3\xbcnchen Co. Ltd.", true},
+      {"r\xc3\xa4ger-.example.com", true},
+      {"r\xc3\xa4ger.example.com.", true},
+      {"foo\x01-.example.com", true},
+  };
+
+  for (const auto &constraint : kConstraints) {
+    SCOPED_TRACE(constraint.constraint);
+    bssl::UniquePtr<X509_EXTENSION> nc(X509V3_EXT_conf_nid(
+        nullptr, nullptr, NID_name_constraints, constraint.constraint));
+    ASSERT_TRUE(nc);
+    bssl::UniquePtr<X509> root =
+        MakeTestCert("Root", "Root", key.get(), /*is_ca=*/true);
+    ASSERT_TRUE(root);
+    ASSERT_TRUE(X509_add_ext(root.get(), nc.get(), -1));
+    ASSERT_TRUE(X509_sign(root.get(), key.get(), EVP_sha256()));
+
+    for (const auto &name : kNames) {
+      SCOPED_TRACE(name.cn);
+      bssl::UniquePtr<X509> leaf =
+          MakeTestCert("Root", name.cn, key.get(), /*is_ca=*/false);
+      ASSERT_TRUE(leaf);
+      ASSERT_TRUE(X509_sign(leaf.get(), key.get(), EVP_sha256()));
+      int expected = (constraint.has_dns && name.malformed)
+                         ? X509_V_ERR_UNSUPPORTED_NAME_SYNTAX
+                         : X509_V_OK;
+      EXPECT_EQ(expected, Verify(leaf.get(), {root.get()}, {}, {}, 0));
+      EXPECT_EQ(
+          expected,
+          Verify(leaf.get(), {root.get()}, {}, {}, 0, [&](X509_STORE_CTX *ctx) {
+            ASSERT_TRUE(X509_VERIFY_PARAM_set1_host(
+                X509_STORE_CTX_get0_param(ctx), name.cn, strlen(name.cn)));
+          }));
+    }
+  }
 }
 
 TEST(X509Test, PrintGeneralName) {
@@ -6880,6 +7328,20 @@ TEST(X509Test, Names) {
           /*invalid_emails=*/{},
           /*flags=*/0,
       },
+
+      // RFC 6125 Section 6.4.4: a duplicate/non-matching SAN must not cause
+      // fallback to an attacker-controlled CN.
+      {
+          /*cert_subject=*/{{NID_commonName, "attacker-chosen.example"}},
+          /*cert_dns_names=*/
+          {"other.example", "other.example", "another.example"},
+          /*cert_emails=*/{},
+          /*valid_dns_names=*/{"other.example", "another.example"},
+          /*invalid_dns_names=*/{"attacker-chosen.example"},
+          /*valid_emails=*/{},
+          /*invalid_emails=*/{},
+          /*flags=*/0,
+      },
   };
 
   size_t i = 0;
@@ -7378,6 +7840,96 @@ TEST(X509Test, NamePrintMissingAttributeName) {
               -1);
     EXPECT_EQ(X509_NAME_print_ex(nullptr, name.get(), /*indent=*/0, t.flags),
               -1);
+  }
+}
+
+TEST(X509Test, NamePrintLargeOutputOverflow) {
+  // Each value dumps as '#' plus two hex digits per byte. Exercise overflow
+  // when adding each part of the printed name, as well as exact-fit outputs.
+  const struct {
+    int value_lengths[2];
+    int second_set;
+    int indent;
+    unsigned long flags;
+    int expected_len;
+  } kTests[] = {
+      // Two values of |INT_MAX / 2| characters and a comma fit exactly.
+      {{INT_MAX / 4, INT_MAX / 4},
+       0,
+       0,
+       XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_FN_NONE,
+       INT_MAX},
+      // A two-character separator overflows when adding the second value.
+      {{INT_MAX / 4, INT_MAX / 4},
+       0,
+       0,
+       XN_FLAG_SEP_CPLUS_SPC | XN_FLAG_FN_NONE,
+       -1},
+      // The first value reaches |INT_MAX|, so the ',' or '+' overflows.
+      {{INT_MAX / 2, 0}, 0, 0, XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_FN_NONE, -1},
+      {{INT_MAX / 2, 0}, -1, 0, XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_FN_NONE, -1},
+      // Initial indentation, the first value, and '\n' reach |INT_MAX|.
+      // Indenting the second line overflows.
+      {{(INT_MAX - 3) / 2, 0},
+       0,
+       1,
+       XN_FLAG_SEP_MULTILINE | XN_FLAG_FN_NONE,
+       -1},
+      // "CN=", the first value, and ',' reach |INT_MAX|. The second "CN"
+      // overflows.
+      {{(INT_MAX - 5) / 2, 0},
+       0,
+       0,
+       XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_FN_SN,
+       -1},
+      // Leave room for the second "CN", but not its '='.
+      {{(INT_MAX - 7) / 2, 0},
+       0,
+       0,
+       XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_FN_SN,
+       -1},
+      // Leave room for the second "CN=#", reaching |INT_MAX| exactly.
+      {{(INT_MAX - 9) / 2, 0},
+       0,
+       0,
+       XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_FN_SN,
+       INT_MAX},
+      // The padded first "CN=", value, and ',' reach |INT_MAX|. Alignment
+      // padding for the second field overflows.
+      {{(INT_MAX - 13) / 2, 0},
+       0,
+       0,
+       XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_FN_SN | XN_FLAG_FN_ALIGN,
+       -1},
+  };
+  for (const auto &t : kTests) {
+    SCOPED_TRACE(t.value_lengths[0]);
+    SCOPED_TRACE(t.second_set);
+    SCOPED_TRACE(t.flags);
+    // Parsed names are bounded, but a caller-constructed name may print more
+    // than |INT_MAX| characters in total. As in
+    // |ASN1Test.PrintExLargeStringOverflow|, fake each value's length. With a
+    // NULL |BIO| and |ASN1_STRFLGS_DUMP_ALL|, the values are only measured and
+    // never read.
+    bssl::UniquePtr<X509_NAME> name(X509_NAME_new());
+    ASSERT_TRUE(name);
+    for (int i = 0; i < 2; i++) {
+      ASSERT_TRUE(X509_NAME_add_entry_by_NID(
+          name.get(), NID_commonName, V_ASN1_UTF8STRING,
+          reinterpret_cast<const uint8_t *>("x"), 1, /*loc=*/-1,
+          /*set=*/i == 0 ? 0 : t.second_set));
+      ASN1_STRING *val =
+          X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name.get(), i));
+      ASSERT_TRUE(val);
+      val->length = t.value_lengths[i];
+    }
+
+    EXPECT_EQ(t.expected_len,
+              X509_NAME_print_ex(nullptr, name.get(), t.indent,
+                                 t.flags | ASN1_STRFLGS_DUMP_ALL));
+    if (t.expected_len < 0) {
+      EXPECT_TRUE(ErrorEquals(ERR_get_error(), ERR_LIB_X509, ERR_R_OVERFLOW));
+    }
   }
 }
 
@@ -9263,6 +9815,21 @@ TEST(X509Test, ParamInheritance) {
     // The new value is used.
     EXPECT_EQ(X509_VERIFY_PARAM_get_depth(dest.get()), 10);
   }
+
+  // Poison fails the copy in either direction, for both functions.
+  {
+    bssl::UniquePtr<X509_VERIFY_PARAM> poisoned(X509_VERIFY_PARAM_new());
+    ASSERT_TRUE(poisoned);
+    bssl::UniquePtr<X509_VERIFY_PARAM> clean(X509_VERIFY_PARAM_new());
+    ASSERT_TRUE(clean);
+    // An embedded NUL fails and poisons the parameters.
+    ASSERT_FALSE(X509_VERIFY_PARAM_set1_host(poisoned.get(), "a", 2));
+    EXPECT_FALSE(X509_VERIFY_PARAM_inherit(clean.get(), poisoned.get()));
+    EXPECT_FALSE(X509_VERIFY_PARAM_inherit(poisoned.get(), clean.get()));
+    EXPECT_FALSE(X509_VERIFY_PARAM_set1(clean.get(), poisoned.get()));
+    EXPECT_FALSE(X509_VERIFY_PARAM_set1(poisoned.get(), clean.get()));
+    ERR_clear_error();
+  }
 }
 
 TEST(X509Test, PublicKeyCache) {
@@ -10046,7 +10613,7 @@ TEST(X509Test, BlockedSPKI) {
   // Test callback is invoked on the blocked list path.
   auto suppress_revoked = [](X509_STORE_CTX *ctx) {
     X509_STORE_CTX_set_verify_cb(ctx, [](int ok, X509_STORE_CTX *c) -> int {
-      return ok || X509_STORE_CTX_get_error(c) == X509_V_ERR_CERT_REVOKED;
+      return ok || X509_STORE_CTX_get_error(c) == X509_V_ERR_CERT_REJECTED;
     });
   };
 
@@ -10054,7 +10621,7 @@ TEST(X509Test, BlockedSPKI) {
     SCOPED_TRACE(i);
     X509 *cert = sk_X509_value(certs.get(), i);
     int depth = -1;
-    EXPECT_EQ(X509_V_ERR_CERT_REVOKED,
+    EXPECT_EQ(X509_V_ERR_CERT_REJECTED,
               Verify(cert, {root}, /*intermediates=*/{}, /*crls=*/{},
                      /*flags=*/0, /*configure_callback=*/nullptr, &depth));
     EXPECT_EQ(0, depth);
@@ -10075,7 +10642,7 @@ TEST(X509Test, BlockedSPKIAtDepth) {
   ASSERT_TRUE(leaf);
 
   int depth = -1;
-  EXPECT_EQ(X509_V_ERR_CERT_REVOKED,
+  EXPECT_EQ(X509_V_ERR_CERT_REJECTED,
             Verify(leaf.get(), {sk_X509_value(certs.get(), 0)},
                    {sk_X509_value(certs.get(), 1)}, /*crls=*/{},
                    /*flags=*/0, /*configure_callback=*/nullptr, &depth));

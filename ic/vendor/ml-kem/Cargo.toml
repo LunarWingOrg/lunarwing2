@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.89"
 name = "ml-kem"
-version = "0.3.4"
+version = "0.3.8"
 build = false
 exclude = [
     "tests/key-gen.rs",
@@ -72,6 +72,14 @@ name = "ml_kem"
 path = "src/lib.rs"
 
 [[test]]
+name = "accumulated"
+path = "tests/accumulated.rs"
+
+[[test]]
+name = "custom_params"
+path = "tests/custom_params.rs"
+
+[[test]]
 name = "debug"
 path = "tests/debug.rs"
 
@@ -102,11 +110,15 @@ features = ["db"]
 optional = true
 default-features = false
 
+[dependencies.keccak]
+version = "0.2.3"
+features = ["parallel"]
+
 [dependencies.kem]
 version = "0.3"
 
 [dependencies.module-lattice]
-version = "0.2.4"
+version = "0.2.7"
 features = ["ctutils"]
 
 [dependencies.pkcs8]
@@ -155,6 +167,9 @@ features = ["derive"]
 
 [dev-dependencies.serde_json]
 version = "1.0.125"
+
+[target.'cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))'.dependencies.cpufeatures]
+version = "0.3"
 
 [lints.clippy]
 borrow_as_ptr = "warn"

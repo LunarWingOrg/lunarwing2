@@ -382,6 +382,7 @@ add_library(
   cipher_extra/derive_key.c
   cipher_extra/e_aesctrhmac.c
   cipher_extra/e_aesgcmsiv.c
+  cipher_extra/e_chacha20.c
   cipher_extra/e_chacha20poly1305.c
   cipher_extra/e_aes_cbc_hmac_sha1.c
   cipher_extra/e_aes_cbc_hmac_sha256.c
@@ -614,12 +615,10 @@ function(build_libcrypto)
   endif()
   if(WIN32)
     target_link_libraries(${arg_NAME} PUBLIC ws2_32)
-    # MinGW (non-Clang) builds target Windows 7 (see the top-level
-    # CMakeLists.txt, which adds -D_WIN32_WINNT=_WIN32_WINNT_WIN7), so
-    # `crypto/rand_extra/windows.c` compiles under the AWSLC_WINDOWS_7_COMPAT
-    # branch and calls BCryptGenRandom from bcrypt.dll. On MSVC this is
-    # handled by `#pragma comment(lib, "bcrypt.lib")` in that file, but
-    # MinGW ignores that pragma so we need to add the link explicitly.
+    # To support `crypto/rand_extra/windows.c` when compiling under the
+    # AWSLC_WINDOWS_7_COMPAT branch and calling BCryptGenRandom from bcrypt.dll.
+    # On MSVC this is handled by `#pragma comment(lib, "bcrypt.lib")` in that file,
+    # but MinGW ignores that pragma so we need to add the link explicitly.
     if(MINGW)
       target_link_libraries(${arg_NAME} PUBLIC bcrypt)
     endif()
@@ -752,6 +751,9 @@ if(BUILD_TESTING)
   add_test_executable(${RANDOM_ISOLATED_EXEC} fipsmodule/rand/rand_isolated_test.cc)
   add_test_executable(${TREE_DRBG_JITTER_ENTROPY_ISOLATED_EXEC} fipsmodule/rand/entropy/tree_drbg_jitter_entropy_isolated_test.cc)
 
+  # Test ML-KEM private key parsing from a process with no prior ML-KEM use
+  add_test_executable(${KEM_ISOLATED_EXEC} fipsmodule/kem/kem_isolated_test.cc)
+
   # urandom_test is a separate binary because it needs to be able to observe the
   # PRNG initialisation, which means that it can't have other tests running before
   # it does.
@@ -836,7 +838,6 @@ if(BUILD_TESTING)
     hpke/hpke_test.cc
     hmac_extra/hmac_test.cc
     hrss/hrss_test.cc
-    impl_dispatch_test.cc
     keccak/keccak256_test.cc
     lhash/lhash_test.cc
     obj/obj_test.cc

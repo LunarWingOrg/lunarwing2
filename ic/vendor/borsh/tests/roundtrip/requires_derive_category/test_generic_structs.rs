@@ -1,6 +1,8 @@
 use borsh::{from_slice, to_vec, BorshDeserialize, BorshSerialize};
 use core::marker::PhantomData;
 
+use crate::common_macro::assert_bounded_parity;
+
 #[cfg(feature = "hashbrown")]
 use hashbrown::HashMap;
 
@@ -17,12 +19,14 @@ use alloc::{
 };
 
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Debug)]
+#[cfg_attr(feature = "unstable__bounded", derive(borsh::BorshDeserializeBounded))]
 enum B<W, G> {
     X { f: Vec<W> },
     Y(G),
 }
 
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Debug)]
+#[cfg_attr(feature = "unstable__bounded", derive(borsh::BorshDeserializeBounded))]
 struct A<T, F, G> {
     x: Vec<T>,
     y: String,
@@ -46,6 +50,7 @@ fn test_generic_struct() {
     #[cfg(feature = "std")]
     insta::assert_debug_snapshot!(data);
     let actual_a = from_slice::<A<String, u64, String>>(&data).unwrap();
+    assert_bounded_parity::<A<String, u64, String>>(&data);
     assert_eq!(a, actual_a);
 }
 
@@ -61,6 +66,7 @@ impl TraitName for u32 {
 }
 
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Debug)]
+#[cfg_attr(feature = "unstable__bounded", derive(borsh::BorshDeserializeBounded))]
 struct Parametrized<T, V>
 where
     T: TraitName,
@@ -79,13 +85,15 @@ fn test_generic_associated_type_field() {
     #[cfg(feature = "std")]
     insta::assert_debug_snapshot!(data);
     let actual_a = from_slice::<Parametrized<u32, String>>(&data).unwrap();
+    assert_bounded_parity::<Parametrized<u32, String>>(&data);
     assert_eq!(a, actual_a);
 }
 
 /// `T: PartialOrd` bound is required for `BorshSerialize` derive to be successful
 /// `T: Hash + Eq` bound is required for `BorshDeserialize` derive to be successful
 #[cfg(hash_collections)]
-#[derive(BorshSerialize, BorshDeserialize)]
+#[derive(BorshSerialize, BorshDeserialize, PartialEq, Debug)]
+#[cfg_attr(feature = "unstable__bounded", derive(borsh::BorshDeserializeBounded))]
 struct C<T: Ord + Hash + Eq, U> {
     a: String,
     b: HashMap<T, U>,
@@ -105,6 +113,101 @@ fn test_generic_struct_hashmap() {
     #[cfg(feature = "std")]
     insta::assert_debug_snapshot!(data);
     let actual_a = from_slice::<C<u32, String>>(&data).unwrap();
+    assert_bounded_parity::<C<u32, String>>(&data);
     assert_eq!(actual_a.b.get(&14), Some("value".to_string()).as_ref());
     assert_eq!(actual_a.b.get(&34), Some("another".to_string()).as_ref());
+}
+
+#[test]
+fn test_skipped_collections_do_not_require_default_elements() {
+    struct NoDefault;
+
+    #[derive(BorshDeserialize)]
+    struct Skipped<T> {
+        value: u8,
+        #[borsh(skip)]
+        vec: Vec<T>,
+        #[borsh(skip)]
+        option: Option<T>,
+        #[borsh(skip)]
+        tree: alloc::collections::BTreeMap<T, T>,
+        #[cfg(hash_collections)]
+        #[borsh(skip)]
+        hash: HashMap<T, T>,
+    }
+
+    let actual = from_slice::<Skipped<NoDefault>>(&[42]).unwrap();
+    assert_eq!(actual.value, 42);
+    assert!(actual.vec.is_empty());
+    assert!(actual.option.is_none());
+    assert!(actual.tree.is_empty());
+    #[cfg(hash_collections)]
+    assert!(actual.hash.is_empty());
+}
+
+#[test]
+fn test_skipped_collection_enum() {
+    struct NoDefault;
+
+    #[derive(BorshDeserialize)]
+    enum Skipped<T> {
+        Named {
+            value: u8,
+            #[borsh(skip)]
+            tree: alloc::collections::BTreeMap<T, T>,
+        },
+        Tuple(#[borsh(skip)] Option<Vec<T>>, u8),
+    }
+
+    match from_slice::<Skipped<NoDefault>>(&[0, 42]).unwrap() {
+        Skipped::Named { value, tree } => {
+            assert_eq!(value, 42);
+            assert!(tree.is_empty());
+        }
+        _ => panic!("unexpected variant"),
+    }
+    match from_slice::<Skipped<NoDefault>>(&[1, 43]).unwrap() {
+        Skipped::Tuple(option, value) => {
+            assert_eq!(value, 43);
+            assert!(option.is_none());
+        }
+        _ => panic!("unexpected variant"),
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn test_skipped_hashmap_retains_default_hasher_bound() {
+    struct NoDefault;
+
+    #[derive(BorshDeserialize)]
+    struct Skipped<T, S> {
+        #[borsh(skip)]
+        map: HashMap<T, T, S>,
+    }
+
+    let actual = from_slice::<Skipped<NoDefault, std::collections::hash_map::RandomState>>(&[])
+        .unwrap();
+    assert!(actual.map.is_empty());
+}
+
+#[test]
+fn test_skipped_type_parameters_named_like_collections() {
+    #[derive(BorshDeserialize)]
+    struct Skipped<Vec, Option, HashMap, BTreeMap> {
+        #[borsh(skip)]
+        vec: Vec,
+        #[borsh(skip)]
+        option: Option,
+        #[borsh(skip)]
+        hash: HashMap,
+        #[borsh(skip)]
+        tree: BTreeMap,
+    }
+
+    let actual = from_slice::<Skipped<u8, u16, u32, u64>>(&[]).unwrap();
+    assert_eq!(actual.vec, 0);
+    assert_eq!(actual.option, 0);
+    assert_eq!(actual.hash, 0);
+    assert_eq!(actual.tree, 0);
 }

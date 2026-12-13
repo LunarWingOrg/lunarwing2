@@ -22,6 +22,10 @@
 #define CHACHA_IV_LEN 12
 #define CHACHA_BLOCK_LEN 64
 #define CHACHA_CTR_IV_LEN 16
+// Counter zero is reserved for Poly1305 key generation. This exclusive limit
+// matches EVP_AEAD and prevents the 32-bit payload counter from wrapping.
+#define CHACHA20_POLY1305_INPUT_LIMIT \
+  ((UINT64_C(1) << 32) * CHACHA_BLOCK_LEN - CHACHA_BLOCK_LEN)
 
 // ChaCha-Poly specific context within an EVP_CIPHER_CTX
 #define CCP_CTX(ctx) ((CIPHER_CHACHA_POLY_CTX *) ctx->cipher_data)
@@ -49,12 +53,23 @@ typedef struct {
 typedef struct cipher_chacha_poly_ctx {
   CIPHER_CHACHA_KEY key;
   uint32_t iv[CHACHA_IV_LEN / 4];
+  // The number of valid bytes in |tag|. When decrypting, this is the expected
+  // tag length set by |EVP_CTRL_AEAD_SET_TAG|. When encrypting, it is zero
+  // until the tag is computed and |POLY1305_TAG_LEN| afterwards.
   uint8_t tag_len;
   uint8_t tag[POLY1305_TAG_LEN];
   // Use 64-bit integers so this struct can be passed directly into poly1305
   struct { uint64_t aad, text; } len;
   int32_t poly_initialized;
   int32_t pad_aad;
+  // Whether a key has been set, and whether an unused nonce has been set. Each
+  // message consumes the nonce when it starts, so a new message requires a
+  // fresh nonce, regardless of how the context is reinitialized.
+  uint8_t key_set;
+  uint8_t iv_set;
+  // Whether the last message was successfully finalized. Repeated finalization
+  // is then a no-op rather than a new message under the same nonce.
+  uint8_t finished;
   poly1305_state poly_ctx;
 } CIPHER_CHACHA_POLY_CTX;
 
@@ -64,6 +79,14 @@ OPENSSL_STATIC_ASSERT(sizeof(((EVP_AEAD_CTX *)NULL)->state) >=
 OPENSSL_STATIC_ASSERT(alignof(union evp_aead_ctx_st_state) >=
                           alignof(AEAD_CHACHA_POLY_CTX),
                       AEAD_state_has_insufficient_alignment)
+
+static int chacha20_poly1305_input_len_valid(uint64_t processed_len,
+                                             size_t current_len) {
+  // |processed_len| and |CHACHA20_POLY1305_INPUT_LIMIT| are uint64_t, so
+  // |current_len| is promoted before comparison when size_t is 32 bits.
+  return processed_len < CHACHA20_POLY1305_INPUT_LIMIT &&
+         current_len < CHACHA20_POLY1305_INPUT_LIMIT - processed_len;
+}
 
 static int aead_chacha20_poly1305_init(EVP_AEAD_CTX *ctx, const uint8_t *key,
                                        size_t key_len, size_t tag_len) {
@@ -156,12 +179,7 @@ static int chacha20_poly1305_seal_scatter(
 
   // |CRYPTO_chacha_20| uses a 32-bit block counter. Therefore we disallow
   // individual operations that work on more than 256GB at a time.
-  // |in_len_64| is needed because, on 32-bit platforms, size_t is only
-  // 32-bits and this produces a warning because it's always false.
-  // Casting to uint64_t inside the conditional is not sufficient to stop
-  // the warning.
-  const uint64_t in_len_64 = in_len;
-  if (in_len_64 >= (UINT64_C(1) << 32) * 64 - 64) {
+  if (!chacha20_poly1305_input_len_valid(0, in_len)) {
     OPENSSL_PUT_ERROR(CIPHER, CIPHER_R_TOO_LARGE);
     return 0;
   }
@@ -270,12 +288,7 @@ static int chacha20_poly1305_open_gather(const uint8_t *key, uint8_t *out,
 
   // |CRYPTO_chacha_20| uses a 32-bit block counter. Therefore we disallow
   // individual operations that work on more than 256GB at a time.
-  // |in_len_64| is needed because, on 32-bit platforms, size_t is only
-  // 32-bits and this produces a warning because it's always false.
-  // Casting to uint64_t inside the conditional is not sufficient to stop
-  // the warning.
-  const uint64_t in_len_64 = in_len;
-  if (in_len_64 >= (UINT64_C(1) << 32) * 64 - 64) {
+  if (!chacha20_poly1305_input_len_valid(0, in_len)) {
     OPENSSL_PUT_ERROR(CIPHER, CIPHER_R_TOO_LARGE);
     return 0;
   }
@@ -416,6 +429,17 @@ static int cipher_chacha20_poly1305_init(EVP_CIPHER_CTX *ctx,
   cipher_ctx->len.text = 0;
   cipher_ctx->pad_aad = 0;
   cipher_ctx->poly_initialized = 0;
+  cipher_ctx->finished = 0;
+  if (enc) {
+    cipher_ctx->tag_len = 0;
+    OPENSSL_memset(cipher_ctx->tag, 0, sizeof(cipher_ctx->tag));
+  }
+  if (key != NULL) {
+    cipher_ctx->key_set = 1;
+  }
+  if (iv != NULL) {
+    cipher_ctx->iv_set = 1;
+  }
   if (!key && !iv) {
     return 1;
   }
@@ -542,7 +566,23 @@ static int cipher_chacha20_poly1305_do_cipher(
   poly1305_state *poly_ctx = POLY_CTX(cipher_ctx);
   size_t remainder;
 
+  if (in != NULL && out != NULL &&
+      !chacha20_poly1305_input_len_valid(cipher_ctx->len.text, in_len)) {
+    OPENSSL_PUT_ERROR(CIPHER, CIPHER_R_TOO_LARGE);
+    return -1;
+  }
+  
+  if (in == NULL && cipher_ctx->finished) {
+    return 0;
+  }
+
   if (!cipher_ctx->poly_initialized) {
+    // Starting a message requires a key and consumes the nonce.
+    if (!cipher_ctx->key_set || !cipher_ctx->iv_set) {
+      OPENSSL_PUT_ERROR(CIPHER, CIPHER_R_INPUT_NOT_INITIALIZED);
+      return -1;
+    }
+    cipher_ctx->iv_set = 0;
 #ifdef OPENSSL_BIG_ENDIAN
     // |CRYPTO_chacha_20| expects the input as a little-endian byte array.
     uint8_t chacha_key[CHACHA_KEY_LEN];
@@ -645,13 +685,19 @@ static int cipher_chacha20_poly1305_do_cipher(
     CRYPTO_poly1305_finish(poly_ctx, EVP_CIPHER_CTX_encrypting(ctx) ?
       cipher_ctx->tag : temp);
     cipher_ctx->poly_initialized = 0;
+    if (EVP_CIPHER_CTX_encrypting(ctx)) {
+      cipher_ctx->tag_len = POLY1305_TAG_LEN;
+    }
 
-    // Check the tags if we're decrypting
+    // Check the tags if we're decrypting. A tag must have been set.
     if (!EVP_CIPHER_CTX_encrypting(ctx)) {
-      if (CRYPTO_memcmp(temp, cipher_ctx->tag, cipher_ctx->tag_len)) {
+      if (cipher_ctx->tag_len == 0 ||
+          CRYPTO_memcmp(temp, cipher_ctx->tag, cipher_ctx->tag_len)) {
+        OPENSSL_PUT_ERROR(CIPHER, CIPHER_R_BAD_DECRYPT);
         return -1;
       }
     }
+    cipher_ctx->finished = 1;
   }
   return (int32_t) in_len;
 }
@@ -680,6 +726,10 @@ static int32_t cipher_chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int32_t type,
         cipher_ctx->poly_initialized = 0;
         cipher_ctx->tag_len = 0;
       }
+      OPENSSL_memset(cipher_ctx->tag, 0, sizeof(cipher_ctx->tag));
+      cipher_ctx->key_set = 0;
+      cipher_ctx->iv_set = 0;
+      cipher_ctx->finished = 0;
 
       return 1;
     case EVP_CTRL_COPY:
@@ -702,20 +752,21 @@ static int32_t cipher_chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int32_t type,
       }
       return 1;
     case EVP_CTRL_AEAD_GET_TAG:
-      if (arg <= 0 || arg > POLY1305_TAG_LEN ||
-              !EVP_CIPHER_CTX_encrypting(ctx)) {
+      if (cipher_ctx == NULL || arg <= 0 || arg > POLY1305_TAG_LEN ||
+          !EVP_CIPHER_CTX_encrypting(ctx) || cipher_ctx->tag_len == 0) {
         return 0;
       }
       OPENSSL_memcpy(ptr, cipher_ctx->tag, arg);
       return 1;
     case EVP_CTRL_AEAD_SET_TAG:
-      if (arg <= 0 || arg > POLY1305_TAG_LEN ||
-              EVP_CIPHER_CTX_encrypting(ctx)) {
+      if (cipher_ctx == NULL || arg <= 0 || arg > POLY1305_TAG_LEN ||
+          EVP_CIPHER_CTX_encrypting(ctx)) {
         return 0;
       }
       if (ptr != NULL) {
         OPENSSL_memcpy(cipher_ctx->tag, ptr, arg);
         cipher_ctx->tag_len = arg;
+        cipher_ctx->finished = 0;
       }
       return 1;
     default:

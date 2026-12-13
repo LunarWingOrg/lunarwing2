@@ -7,6 +7,16 @@ use super::*;
 pub struct HRESULT(pub i32);
 
 impl HRESULT {
+    /// Creates an `HRESULT` from its severity, facility, and code, like `MAKE_HRESULT`.
+    ///
+    /// Severity is 0 for success and 1 for failure. Inputs are combined using 32-bit shifts and
+    /// bitwise OR, without masking or range validation.
+    #[doc(alias = "MAKE_HRESULT")]
+    #[inline]
+    pub const fn from_components(severity: u32, facility: u32, code: u32) -> Self {
+        Self(((severity << 31) | (facility << 16) | code) as i32)
+    }
+
     /// Returns [`true`] if `self` is a success code.
     #[inline]
     pub const fn is_ok(self) -> bool {
@@ -81,12 +91,12 @@ impl HRESULT {
                     module = LoadLibraryExA(
                         c"ntdll.dll".as_ptr() as _,
                         core::ptr::null_mut(),
-                        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS as u32,
                     );
                 }
 
                 let size = FormatMessageW(
-                    flags,
+                    flags as u32,
                     module as _,
                     code as _,
                     0,
@@ -108,7 +118,7 @@ impl HRESULT {
 
         #[cfg(not(windows))]
         {
-            return alloc::format!("0x{:08x}", self.0 as u32);
+            alloc::format!("0x{:08x}", self.0 as u32)
         }
     }
 
@@ -116,31 +126,12 @@ impl HRESULT {
     pub fn from_thread() -> Self {
         #[cfg(windows)]
         {
-            let error = unsafe { GetLastError() };
-            Self::from_win32(error)
+            WIN32_ERROR::from_thread().into()
         }
         #[cfg(not(windows))]
         {
             unimplemented!()
         }
-    }
-
-    /// Maps a Win32 error code to an HRESULT value.
-    pub const fn from_win32(error: u32) -> Self {
-        Self(if error as i32 <= 0 {
-            error
-        } else {
-            (error & 0x0000_FFFF) | (7 << 16) | 0x8000_0000
-        } as i32)
-    }
-
-    /// Maps an NT error code to an HRESULT value.
-    pub const fn from_nt(error: i32) -> Self {
-        Self(if error >= 0 {
-            error
-        } else {
-            error | 0x1000_0000
-        })
     }
 }
 

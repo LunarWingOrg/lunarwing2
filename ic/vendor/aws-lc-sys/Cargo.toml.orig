@@ -1,8 +1,8 @@
 [package]
 name = "aws-lc-sys"
 description = "AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography team for AWS and their customers. It іs based on code from the Google BoringSSL project and the OpenSSL project."
-version = "0.47.0"
-links = "aws_lc_0_47_0"
+version = "0.48.0"
+links = "aws_lc_0_48_0"
 authors = ["AWS-LC"]
 edition = "2021"
 repository = "https://github.com/aws/aws-lc-rs"
@@ -55,6 +55,7 @@ include = [
     "/generated-include/**",
     "/include/**",
     "/src/**/*.rs",
+    "/sys-common/**/*.rs",
     "/tests/**/*.rs",
 ]
 build = "builder/main.rs"
@@ -76,7 +77,6 @@ fips = ['dep:bindgen']
 [build-dependencies]
 cmake.workspace = true
 dunce.workspace = true
-fs_extra.workspace = true
 cc = { workspace = true, features = ["parallel"] }
 bindgen = { workspace = true, optional = true }
 
@@ -86,4 +86,4 @@ bindgen = { workspace = true, optional = true }
 pkg-config = { workspace = true }
 
 [package.metadata.aws-lc-sys]
-commit-hash = "cd481c207e38f06aeb5766f4a1cdfce10a4c0af8"
+commit-hash = "aadfbaa4c5d9ca44715cba9848157354c56c21bb"

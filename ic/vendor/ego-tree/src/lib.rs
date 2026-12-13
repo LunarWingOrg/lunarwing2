@@ -34,9 +34,13 @@
     missing_debug_implementations,
     missing_copy_implementations
 )]
+#![no_std]
 
-use std::fmt::{self, Debug, Display, Formatter};
-use std::num::NonZeroUsize;
+use alloc::vec::Vec;
+use core::fmt::{self, Debug, Display, Formatter};
+use core::num::NonZeroUsize;
+
+extern crate alloc;
 
 #[cfg(feature = "serde")]
 pub mod serde;
@@ -60,7 +64,7 @@ impl NodeId {
     // (This is never the case for `Vec::len()`, that would mean it owns
     // the entire address space without leaving space even for its pointer.)
     unsafe fn from_index(n: usize) -> Self {
-        NodeId(NonZeroUsize::new_unchecked(n + 1))
+        unsafe { NodeId(NonZeroUsize::new_unchecked(n + 1)) }
     }
 
     fn to_index(self) -> usize {
@@ -81,7 +85,7 @@ fn _static_assert_size_of_node() {
     // "Instantiating" the generic `transmute` function without calling it
     // still triggers the magic compile-time check
     // that input and output types have the same `size_of()`.
-    let _ = std::mem::transmute::<Node<()>, [usize; 5]>;
+    let _ = core::mem::transmute::<Node<()>, [usize; 5]>;
 }
 
 impl<T> Node<T> {
@@ -157,8 +161,8 @@ impl<'a, T: 'a> Eq for NodeRef<'a, T> {}
 impl<'a, T: 'a> PartialEq for NodeRef<'a, T> {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
-            && std::ptr::eq(self.tree, other.tree)
-            && std::ptr::eq(self.node, other.node)
+            && core::ptr::eq(self.tree, other.tree)
+            && core::ptr::eq(self.node, other.node)
     }
 }
 
@@ -166,7 +170,7 @@ impl<T> Tree<T> {
     /// Creates a tree with a root node.
     pub fn new(root: T) -> Self {
         Tree {
-            vec: vec![Node::new(root)],
+            vec: alloc::vec![Node::new(root)],
         }
     }
 
@@ -178,7 +182,7 @@ impl<T> Tree<T> {
     }
 
     /// Returns a reference to the specified node.
-    pub fn get(&self, id: NodeId) -> Option<NodeRef<T>> {
+    pub fn get(&self, id: NodeId) -> Option<NodeRef<'_, T>> {
         self.vec.get(id.to_index()).map(|node| NodeRef {
             id,
             node,
@@ -187,49 +191,51 @@ impl<T> Tree<T> {
     }
 
     /// Returns a mutator of the specified node.
-    pub fn get_mut(&mut self, id: NodeId) -> Option<NodeMut<T>> {
+    pub fn get_mut(&mut self, id: NodeId) -> Option<NodeMut<'_, T>> {
         let exists = self.vec.get(id.to_index()).map(|_| ());
         exists.map(move |_| NodeMut { id, tree: self })
     }
 
     unsafe fn node(&self, id: NodeId) -> &Node<T> {
-        self.vec.get_unchecked(id.to_index())
+        unsafe { self.vec.get_unchecked(id.to_index()) }
     }
 
     unsafe fn node_mut(&mut self, id: NodeId) -> &mut Node<T> {
-        self.vec.get_unchecked_mut(id.to_index())
+        unsafe { self.vec.get_unchecked_mut(id.to_index()) }
     }
 
     /// Returns a reference to the specified node.
     /// # Safety
     /// The caller must ensure that `id` is a valid node ID.
-    pub unsafe fn get_unchecked(&self, id: NodeId) -> NodeRef<T> {
-        NodeRef {
-            id,
-            node: self.node(id),
-            tree: self,
+    pub unsafe fn get_unchecked(&self, id: NodeId) -> NodeRef<'_, T> {
+        unsafe {
+            NodeRef {
+                id,
+                node: self.node(id),
+                tree: self,
+            }
         }
     }
 
     /// Returns a mutator of the specified node.
     /// # Safety
     /// The caller must ensure that `id` is a valid node ID.
-    pub unsafe fn get_unchecked_mut(&mut self, id: NodeId) -> NodeMut<T> {
+    pub unsafe fn get_unchecked_mut(&mut self, id: NodeId) -> NodeMut<'_, T> {
         NodeMut { id, tree: self }
     }
 
     /// Returns a reference to the root node.
-    pub fn root(&self) -> NodeRef<T> {
+    pub fn root(&self) -> NodeRef<'_, T> {
         unsafe { self.get_unchecked(NodeId::from_index(0)) }
     }
 
     /// Returns a mutator of the root node.
-    pub fn root_mut(&mut self) -> NodeMut<T> {
+    pub fn root_mut(&mut self) -> NodeMut<'_, T> {
         unsafe { self.get_unchecked_mut(NodeId::from_index(0)) }
     }
 
     /// Creates an orphan node.
-    pub fn orphan(&mut self, value: T) -> NodeMut<T> {
+    pub fn orphan(&mut self, value: T) -> NodeMut<'_, T> {
         let id = unsafe { NodeId::from_index(self.vec.len()) };
         self.vec.push(Node::new(value));
         unsafe { self.get_unchecked_mut(id) }
@@ -238,7 +244,7 @@ impl<T> Tree<T> {
     /// Merge with another tree as orphan, returning the new root of tree being merged.
     // Allowing this for compactness.
     #[allow(clippy::option_map_unit_fn)]
-    pub fn extend_tree(&mut self, mut other_tree: Tree<T>) -> NodeMut<T> {
+    pub fn extend_tree(&mut self, mut other_tree: Tree<T>) -> NodeMut<'_, T> {
         let offset = self.vec.len();
         let offset_id = |id: NodeId| -> NodeId {
             let old_index = id.to_index();
@@ -255,7 +261,7 @@ impl<T> Tree<T> {
                 *id2 = offset_id(*id2);
             });
         }
-        self.vec.extend(other_tree.vec);
+        self.vec.append(&mut other_tree.vec);
         unsafe { self.get_unchecked_mut(other_tree_root_id) }
     }
 
@@ -369,7 +375,12 @@ impl<'a, T: 'a> NodeMut<'a, T> {
         &mut self.node().value
     }
 
-    fn axis<F>(&mut self, f: F) -> Option<NodeMut<T>>
+    /// Downcast `NodeMut` to `NodeRef`.
+    pub fn as_ref(&mut self) -> NodeRef<'_, T> {
+        unsafe { self.tree.get_unchecked(self.id) }
+    }
+
+    fn axis<F>(&mut self, f: F) -> Option<NodeMut<'_, T>>
     where
         F: FnOnce(&mut Node<T>) -> Option<NodeId>,
     {
@@ -389,7 +400,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     }
 
     /// Returns the parent of this node.
-    pub fn parent(&mut self) -> Option<NodeMut<T>> {
+    pub fn parent(&mut self) -> Option<NodeMut<'_, T>> {
         self.axis(|node| node.parent)
     }
 
@@ -402,7 +413,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     }
 
     /// Returns the previous sibling of this node.
-    pub fn prev_sibling(&mut self) -> Option<NodeMut<T>> {
+    pub fn prev_sibling(&mut self) -> Option<NodeMut<'_, T>> {
         self.axis(|node| node.prev_sibling)
     }
 
@@ -415,7 +426,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     }
 
     /// Returns the next sibling of this node.
-    pub fn next_sibling(&mut self) -> Option<NodeMut<T>> {
+    pub fn next_sibling(&mut self) -> Option<NodeMut<'_, T>> {
         self.axis(|node| node.next_sibling)
     }
 
@@ -428,7 +439,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     }
 
     /// Returns the first child of this node.
-    pub fn first_child(&mut self) -> Option<NodeMut<T>> {
+    pub fn first_child(&mut self) -> Option<NodeMut<'_, T>> {
         self.axis(|node| node.children.map(|(id, _)| id))
     }
 
@@ -441,7 +452,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     }
 
     /// Returns the last child of this node.
-    pub fn last_child(&mut self) -> Option<NodeMut<T>> {
+    pub fn last_child(&mut self) -> Option<NodeMut<'_, T>> {
         self.axis(|node| node.children.map(|(_, id)| id))
     }
 
@@ -463,26 +474,136 @@ impl<'a, T: 'a> NodeMut<'a, T> {
         unsafe { self.tree.get_unchecked(self.id).has_children() }
     }
 
+    /// Apply function for each ancestor mutable node reference.
+    pub fn for_each_ancestor<'b, F>(&'b mut self, mut f: F)
+    where
+        F: FnMut(&mut NodeMut<'b, T>),
+    {
+        let mut current = self.parent();
+        while let Some(mut node) = current {
+            f(&mut node);
+            current = node.into_parent().ok();
+        }
+    }
+
+    /// Apply function for each next sibling mutable node reference.
+    pub fn for_each_next_sibling<'b, F>(&'b mut self, mut f: F)
+    where
+        F: FnMut(&mut NodeMut<'b, T>),
+    {
+        let mut current = self.next_sibling();
+        while let Some(mut node) = current {
+            f(&mut node);
+            current = node.into_next_sibling().ok();
+        }
+    }
+
+    /// Apply function for each previout sibling mutable node reference.
+    pub fn for_each_prev_sibling<'b, F>(&'b mut self, mut f: F)
+    where
+        F: FnMut(&mut NodeMut<'b, T>),
+    {
+        let mut current = self.prev_sibling();
+        while let Some(mut node) = current {
+            f(&mut node);
+            current = node.into_prev_sibling().ok();
+        }
+    }
+
+    /// Apply function for this node and each sibling mutable node reference.
+    pub fn for_each_sibling<F>(&mut self, mut f: F)
+    where
+        F: for<'b> FnMut(&mut NodeMut<'b, T>),
+    {
+        self.for_each_prev_sibling(&mut f);
+        f(self);
+        self.for_each_next_sibling(&mut f);
+    }
+
+    /// Apply function for each children mutable node reference.
+    pub fn for_each_child<F>(&mut self, mut f: F)
+    where
+        F: for<'b> FnMut(&mut NodeMut<'b, T>),
+    {
+        let Some(mut first_child) = self.first_child() else {
+            return;
+        };
+        f(&mut first_child);
+        first_child.for_each_next_sibling(f);
+    }
+
+    /// Apply function for this node and each descendant mutable node reference.
+    pub fn for_each_descendant<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut NodeMut<'_, T>),
+    {
+        let id = self.id();
+
+        f(self);
+
+        // Start at our first child, if any.
+        let Some(mut node) = self.first_child() else {
+            return;
+        };
+
+        loop {
+            f(&mut node);
+
+            // Try to go deeper into its first child.
+            match node.into_first_child() {
+                Ok(child) => {
+                    node = child;
+                    continue;
+                }
+                Err(n) => {
+                    node = n;
+                }
+            }
+
+            // No deeper child, so climb until we find a next sibling or hit self.
+            loop {
+                match node.into_next_sibling() {
+                    Ok(sib) => {
+                        node = sib;
+                        break;
+                    }
+                    Err(n) => {
+                        node = n;
+                    }
+                }
+
+                // No sibling, so climb up.
+                let Ok(parent) = node.into_parent() else {
+                    unreachable!();
+                };
+                if parent.id() == id {
+                    return;
+                }
+                node = parent;
+            }
+        }
+    }
+
     /// Appends a new child to this node.
-    pub fn append(&mut self, value: T) -> NodeMut<T> {
+    pub fn append(&mut self, value: T) -> NodeMut<'_, T> {
         let id = self.tree.orphan(value).id;
         self.append_id(id)
     }
 
     /// Prepends a new child to this node.
-    pub fn prepend(&mut self, value: T) -> NodeMut<T> {
+    pub fn prepend(&mut self, value: T) -> NodeMut<'_, T> {
         let id = self.tree.orphan(value).id;
         self.prepend_id(id)
     }
 
     /// Appends a subtree, return the root of the merged subtree.
-    pub fn append_subtree(&mut self, subtree: Tree<T>) -> NodeMut<T> {
+    pub fn append_subtree(&mut self, subtree: Tree<T>) -> NodeMut<'_, T> {
         let root_id = self.tree.extend_tree(subtree).id;
         self.append_id(root_id)
     }
 
     /// Prepends a subtree, return the root of the merged subtree.
-    pub fn prepend_subtree(&mut self, subtree: Tree<T>) -> NodeMut<T> {
+    pub fn prepend_subtree(&mut self, subtree: Tree<T>) -> NodeMut<'_, T> {
         let root_id = self.tree.extend_tree(subtree).id;
         self.prepend_id(root_id)
     }
@@ -492,7 +613,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     /// # Panics
     ///
     /// Panics if this node is an orphan.
-    pub fn insert_before(&mut self, value: T) -> NodeMut<T> {
+    pub fn insert_before(&mut self, value: T) -> NodeMut<'_, T> {
         let id = self.tree.orphan(value).id;
         self.insert_id_before(id)
     }
@@ -502,7 +623,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     /// # Panics
     ///
     /// Panics if this node is an orphan.
-    pub fn insert_after(&mut self, value: T) -> NodeMut<T> {
+    pub fn insert_after(&mut self, value: T) -> NodeMut<'_, T> {
         let id = self.tree.orphan(value).id;
         self.insert_id_after(id)
     }
@@ -549,7 +670,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     /// # Panics
     ///
     /// Panics if `new_child_id` is not valid.
-    pub fn append_id(&mut self, new_child_id: NodeId) -> NodeMut<T> {
+    pub fn append_id(&mut self, new_child_id: NodeId) -> NodeMut<'_, T> {
         assert_ne!(
             self.id(),
             new_child_id,
@@ -588,7 +709,7 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     /// # Panics
     ///
     /// Panics if `new_child_id` is not valid.
-    pub fn prepend_id(&mut self, new_child_id: NodeId) -> NodeMut<T> {
+    pub fn prepend_id(&mut self, new_child_id: NodeId) -> NodeMut<'_, T> {
         assert_ne!(
             self.id(),
             new_child_id,
@@ -628,19 +749,20 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     ///
     /// - Panics if `new_sibling_id` is not valid.
     /// - Panics if this node is an orphan.
-    pub fn insert_id_before(&mut self, new_sibling_id: NodeId) -> NodeMut<T> {
+    pub fn insert_id_before(&mut self, new_sibling_id: NodeId) -> NodeMut<'_, T> {
         assert_ne!(
             self.id(),
             new_sibling_id,
             "Cannot insert node as a sibling of itself"
         );
 
+        self.tree.get_mut(new_sibling_id).unwrap().detach();
+
         let parent_id = self.node().parent.unwrap();
         let prev_sibling_id = self.node().prev_sibling;
 
         {
             let mut new_sibling = self.tree.get_mut(new_sibling_id).unwrap();
-            new_sibling.detach();
             new_sibling.node().parent = Some(parent_id);
             new_sibling.node().prev_sibling = prev_sibling_id;
             new_sibling.node().next_sibling = Some(self.id);
@@ -671,19 +793,20 @@ impl<'a, T: 'a> NodeMut<'a, T> {
     ///
     /// - Panics if `new_sibling_id` is not valid.
     /// - Panics if this node is an orphan.
-    pub fn insert_id_after(&mut self, new_sibling_id: NodeId) -> NodeMut<T> {
+    pub fn insert_id_after(&mut self, new_sibling_id: NodeId) -> NodeMut<'_, T> {
         assert_ne!(
             self.id(),
             new_sibling_id,
             "Cannot insert node as a sibling of itself"
         );
 
+        self.tree.get_mut(new_sibling_id).unwrap().detach();
+
         let parent_id = self.node().parent.unwrap();
         let next_sibling_id = self.node().next_sibling;
 
         {
             let mut new_sibling = self.tree.get_mut(new_sibling_id).unwrap();
-            new_sibling.detach();
             new_sibling.node().parent = Some(parent_id);
             new_sibling.node().prev_sibling = Some(self.id);
             new_sibling.node().next_sibling = next_sibling_id;
@@ -728,9 +851,14 @@ impl<'a, T: 'a> NodeMut<'a, T> {
             }
         };
 
-        unsafe {
-            self.tree.node_mut(new_child_ids.0).parent = Some(self.id);
-            self.tree.node_mut(new_child_ids.1).parent = Some(self.id);
+        let mut child_id = new_child_ids.0;
+        loop {
+            let child = unsafe { self.tree.node_mut(child_id) };
+            child.parent = Some(self.id);
+            child_id = match child.next_sibling {
+                Some(id) => id,
+                None => break,
+            };
         }
 
         if self.node().children.is_none() {
@@ -767,9 +895,14 @@ impl<'a, T: 'a> NodeMut<'a, T> {
             }
         };
 
-        unsafe {
-            self.tree.node_mut(new_child_ids.0).parent = Some(self.id);
-            self.tree.node_mut(new_child_ids.1).parent = Some(self.id);
+        let mut child_id = new_child_ids.0;
+        loop {
+            let child = unsafe { self.tree.node_mut(child_id) };
+            child.parent = Some(self.id);
+            child_id = match child.next_sibling {
+                Some(id) => id,
+                None => break,
+            };
         }
 
         if self.node().children.is_none() {
@@ -784,6 +917,92 @@ impl<'a, T: 'a> NodeMut<'a, T> {
         }
 
         self.node().children = Some((new_child_ids.0, old_child_ids.1));
+    }
+
+    /// Clone a subtree as orphan, returning the cloned root node.
+    pub fn clone_subtree(&mut self) -> NodeMut<'_, T>
+    where
+        T: Clone,
+    {
+        enum Edge {
+            Open {
+                cur: NodeId,
+                cloned_parent: Option<NodeId>,
+            },
+            Close {
+                cur: NodeId,
+                cloned_cur: NodeId,
+                cloned_parent: Option<NodeId>,
+            },
+        }
+
+        let mut edge = Edge::Open {
+            cur: self.id,
+            cloned_parent: None,
+        };
+
+        loop {
+            match edge {
+                Edge::Open { cur, cloned_parent } => {
+                    let node = unsafe { self.tree.node(cur) };
+                    let first_child = node.children.map(|(id, _)| id);
+
+                    let cloned_value = node.value.clone();
+                    let cloned_node = self.tree.orphan(cloned_value).id;
+
+                    if let Some(cloned_parent) = cloned_parent {
+                        unsafe {
+                            self.tree
+                                .get_unchecked_mut(cloned_parent)
+                                .append_id(cloned_node);
+                        }
+                    }
+
+                    if let Some(first_child) = first_child {
+                        edge = Edge::Open {
+                            cur: first_child,
+                            cloned_parent: Some(cloned_node),
+                        };
+                    } else {
+                        edge = Edge::Close {
+                            cur,
+                            cloned_cur: cloned_node,
+                            cloned_parent,
+                        };
+                    }
+                }
+                Edge::Close {
+                    cur,
+                    cloned_cur,
+                    cloned_parent,
+                } => {
+                    if cur == self.id {
+                        return unsafe { self.tree.get_unchecked_mut(cloned_cur) };
+                    }
+
+                    let node = unsafe { self.tree.node(cur) };
+                    if let Some(next_sibling) = node.next_sibling {
+                        edge = Edge::Open {
+                            cur: next_sibling,
+                            cloned_parent,
+                        };
+                    } else {
+                        // Since the current node is not the root, both its parent and
+                        // cloned node parent are guaranteed to exist.
+                        let parent = node.parent.unwrap();
+                        let cloned_node = unsafe { self.tree.node(cloned_cur) };
+                        let cloned_parent = cloned_node.parent.unwrap();
+                        let cloned_grandparent = unsafe { self.tree.node(cloned_parent).parent };
+
+                        edge = Edge::Close {
+                            cur: parent,
+                            cloned_cur: cloned_parent,
+                            cloned_parent: cloned_grandparent,
+                        };
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -822,17 +1041,33 @@ pub mod iter;
 /// };
 /// # }
 /// ```
+/// Compose trees using the `@` marker:
+/// ```
+/// #[macro_use] extern crate ego_tree;
+/// # fn main() {
+/// let subtree = tree! {
+///     "foo" => { "bar", "baz" }
+/// };
+/// let new_tree = tree! {
+///     "root" => {
+///         "child x",
+///         "child y",
+///         @ subtree,
+///     }
+/// };
+/// # }
+/// ```
 #[macro_export]
 macro_rules! tree {
     (@ $n:ident { }) => { };
 
     // Last leaf.
-    (@ $n:ident { $value:expr }) => {
+    (@ $n:ident { $value:expr_2021 }) => {
         { $n.append($value); }
     };
 
     // Leaf.
-    (@ $n:ident { $value:expr, $($tail:tt)* }) => {
+    (@ $n:ident { $value:expr_2021, $($tail:tt)* }) => {
         {
             $n.append($value);
             tree!(@ $n { $($tail)* });
@@ -840,7 +1075,7 @@ macro_rules! tree {
     };
 
     // Last node with children.
-    (@ $n:ident { $value:expr => $children:tt }) => {
+    (@ $n:ident { $value:expr_2021 => $children:tt }) => {
         {
             let mut node = $n.append($value);
             tree!(@ node $children);
@@ -848,7 +1083,7 @@ macro_rules! tree {
     };
 
     // Node with children.
-    (@ $n:ident { $value:expr => $children:tt, $($tail:tt)* }) => {
+    (@ $n:ident { $value:expr_2021 => $children:tt, $($tail:tt)* }) => {
         {
             {
                 let mut node = $n.append($value);
@@ -858,9 +1093,16 @@ macro_rules! tree {
         }
     };
 
-    ($root:expr) => { $crate::Tree::new($root) };
+    // Append subtree from expression.
+    (@ $n:ident { @ $subtree:expr_2021 $(, $($tail:tt)*)? }) => {{
+        $n.append_subtree($subtree);
+        $( tree!(@ $n { $($tail)* }); )?
+    }};
 
-    ($root:expr => $children:tt) => {
+
+    ($root:expr_2021) => { $crate::Tree::new($root) };
+
+    ($root:expr_2021 => $children:tt) => {
         {
             let mut tree = $crate::Tree::new($root);
             {

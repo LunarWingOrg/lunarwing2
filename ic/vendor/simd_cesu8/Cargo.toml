@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.85.0"
 name = "simd_cesu8"
-version = "1.2.0"
+version = "1.2.1"
 authors = ["Sean C. Roach <me@seancroach.dev>"]
 build = false
 autolib = false
@@ -22,7 +22,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "An extremely fast, SIMD accelerated, encoding and decoding library for CESU-8 and Modified UTF-8."
-homepage = "https://github.com/seancroach/simd_cesu8"
 readme = "README.md"
 keywords = [
     "cesu8",
@@ -75,9 +74,6 @@ version = "1.1.0"
 [dev-dependencies.criterion]
 version = "0.5.1"
 features = ["html_reports"]
-
-[build-dependencies.rustc_version]
-version = "0.4.0"
 
 [lints.clippy]
 alloc_instead_of_core = "deny"

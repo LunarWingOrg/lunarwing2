@@ -36,12 +36,15 @@
 //!
 //! #### alloc (default)
 //!
-//! Allows implementation to allocate values of arbitrary size. (The meaning of this feature differs
-//! from the "alloc" feature of *ring*.) Currently, this is required by the `io::writer` module.
+//! Enables public functions whose signatures use collection types from the `alloc` crate, such
+//! as `Vec`. (The meaning of this feature differs from the "alloc" feature of *ring*.) Currently,
+//! this is required by `seal_out_of_place_append` on `aead::LessSafeKey` and
+//! `aead::TlsRecordSealingKey`. This feature does not determine whether the implementation
+//! allocates memory.
 //!
 //! #### ring-io (default)
 //!
-//! Enable feature to access the  `io`  module.
+//! Enable feature to access the  `io`  module. This feature also enables `alloc`.
 //!
 //! #### ring-sig-verify (default)
 //!
@@ -287,10 +290,8 @@ pub mod rsa;
 pub mod tls_prf;
 pub mod unstable;
 
+use core::ffi::CStr;
 pub(crate) use debug::derive_debug_via_id;
-// TODO: Uncomment when MSRV >= 1.64
-// use core::ffi::CStr;
-use std::ffi::CStr;
 
 use crate::aws_lc::{
     BORINGSSL_self_test, CRYPTO_library_init, ERR_error_string, ERR_get_error, FIPS_mode,
