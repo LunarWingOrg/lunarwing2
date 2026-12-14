@@ -826,6 +826,104 @@ class CheckNoPanicsTests(unittest.TestCase):
             is_test_only_path(pathlib.Path("src/channels/unix_socket_repl/mod.rs"))
         )
 
+    def _write_gated_fixture(self, project_root: pathlib.Path) -> None:
+        (project_root / "src" / "testing").mkdir(parents=True)
+        (project_root / "src" / "lib.rs").write_text(
+            "pub mod agent;\n\n#[cfg(test)]\npub mod testing;\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "testing" / "mod.rs").write_text(
+            "pub mod group_chat_memory;\npub mod pairing_diagnostics;\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "testing" / "group_chat_memory.rs").write_text(
+            "async fn seed_workspaces() {\n"
+            '    workspace.write(path).await.expect("seed document");\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "agent.rs").write_text(
+            "pub fn helper() {\n"
+            '    value.expect("production helper");\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "agent").mkdir()
+        (project_root / "src" / "agent" / "mod.rs").write_text(
+            "pub mod group_chat_memory;\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "agent" / "group_chat_memory.rs").write_text(
+            "pub fn prod() {\n"
+            '    value.expect("production module");\n'
+            "}\n",
+            encoding="utf-8",
+        )
+
+    def test_cfg_test_module_declaration_is_inherited(self) -> None:
+        # A module gated by `#[cfg(test)]` in its *parent* never compiles into
+        # a production binary, but the declaration is not in the changed file:
+        # without resolving the declaring parent the checker reported the
+        # test-only subtree's `expect`/`assert!` as production panics. The
+        # `// safety:` explanation on the line is not a substitute — it only
+        # silences that one line.
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = pathlib.Path(directory)
+            self._write_gated_fixture(project_root)
+            gated = project_root / "src" / "testing" / "group_chat_memory.rs"
+
+            with mock.patch(f"{__name__}.PROJECT_ROOT", project_root):
+                self.assertTrue(is_cfg_test_module_path(gated))
+
+    def test_collect_violations_inherits_parent_cfg_test_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = pathlib.Path(directory)
+            self._write_gated_fixture(project_root)
+
+            with (
+                mock.patch(f"{__name__}.PROJECT_ROOT", project_root),
+                mock.patch(
+                    f"{__name__}.changed_rust_files",
+                    return_value=[pathlib.Path("src/testing/group_chat_memory.rs")],
+                ),
+                mock.patch(f"{__name__}.added_lines_for_file", return_value={2}),
+            ):
+                violations = collect_violations("base", "head")
+
+        self.assertEqual(violations, [])
+
+    def test_ungated_production_modules_are_still_checked(self) -> None:
+        # The inherited gate must not leak: an ordinary production helper and a
+        # same-named module outside the test-only subtree stay checkable.
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = pathlib.Path(directory)
+            self._write_gated_fixture(project_root)
+
+            with (
+                mock.patch(f"{__name__}.PROJECT_ROOT", project_root),
+                mock.patch(
+                    f"{__name__}.changed_rust_files",
+                    return_value=[
+                        pathlib.Path("src/agent.rs"),
+                        pathlib.Path("src/agent/group_chat_memory.rs"),
+                    ],
+                ),
+                mock.patch(f"{__name__}.added_lines_for_file", return_value={2}),
+            ):
+                violations = collect_violations("base", "head")
+
+        self.assertEqual(
+            violations,
+            [
+                ("src/agent.rs", 2, '    value.expect("production helper");'),
+                (
+                    "src/agent/group_chat_memory.rs",
+                    2,
+                    '    value.expect("production module");',
+                ),
+            ],
+        )
+
 
 if __name__ == "__main__":
     sys.exit(main())
