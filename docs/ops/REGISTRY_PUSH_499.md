@@ -2,17 +2,17 @@
 
 Status: **diagnosed 2026-08-22, extended 2026-11-19 (WI#706); the server-side
 fix must be applied on the GitLab host — it cannot be done from the dev box /
-this repo.** CI-side retry mitigations are already in
-`.gitlab/ci/containers.yml`. The interim runner mitigation for WI#706 is
-applied (see “Artifact uploads” below). On 2026-11-19 the 60-second cut was
+this repo.** The worker build script retries transient registry errors (see
+[current CI behavior](#current-ci-behavior)). The interim runner mitigation
+for WI#706 is applied (see “Artifact uploads” below). On 2026-11-19 the 60-second cut was
 reproduced on demand from the dev box and the edge's own error page was
 fingerprinted (see “Live confirmation” below); only the edge's access-log line
 and the timeout change itself still need the host administrator.
 
-## Symptom
+## Original symptom (Kaniko, 2026-08-22)
 
 Manual worker image jobs (`worker-opencode-image`, `worker-pebble-image`)
-fail during the Kaniko push phase:
+failed during the Kaniko push phase:
 
 ```
 WARN[0205] Retrying operation after 2s due to PATCH
@@ -20,9 +20,12 @@ https://registry.git.lunarwing.org/v2/lunarwing/lunarwing2/worker-pebble/blobs/u
 unexpected status code 499 : Client Closed Request
 ```
 
-Kaniko retries (`--push-retry=5`), each retry restarts the whole blob upload,
-and the job eventually fails. Only the **opencode** and **pebble** images are
-affected — those carry the largest layers. `worker-kimi` (slim) pushes fine.
+Each Kaniko retry (`--push-retry=5`) restarted the whole blob upload, and
+the job eventually failed. Only the **opencode** and **pebble** images were
+affected — those carried the largest layers. `worker-kimi` (slim) pushed fine.
+
+The Kaniko-era instructions to pull short-SHA, `v2.0.8.0` or `:latest` tags
+are historical. CI no longer publishes those tags.
 
 ## Artifact uploads: the same 60-second cut (WI#706, 2026-11-19)
 
@@ -133,11 +136,10 @@ multi-GB blob `PATCH` that streams for minutes, the abandonment is a **timeout
 firing somewhere in the proxy chain**, not a registry fault — the registry
 stays up and small pushes succeed.
 
-The previous CI mitigation (`GODEBUG=http2client=0`, commit `18e91b03`) fixed
-the earlier HTTP/2 `502 Bad Gateway` failures, and `--push-retry=5` covers
-transient errors — but a deterministic timeout is not transient: every retry
-re-uploads the same oversized blob into the same too-short window and dies the
-same way. That is why the warnings repeat and the job still fails.
+The Kaniko workaround (`GODEBUG=http2client=0`, commit `18e91b03`) fixed
+the earlier HTTP/2 `502 Bad Gateway` failures, and `--push-retry=5` covered
+transient errors. Neither could fix a deterministic timeout: every retry
+had the same short window to upload the same oversized blob.
 
 Two timeout layers are the realistic suspects, in order:
 
@@ -325,14 +327,15 @@ Neither result replaces a successful rate-limited upload for box 2.
    upload routes; run the long transfer on the affected route and entry point.
    Record the edge access-log line for a cut upload with its duration and
    status (WI#706 acceptance box 1).
-2. Re-run the manual `worker-opencode-image` job (largest image).
-   Expect: no `499` retries in the push phase.
+2. Run the manual `worker-opencode-candidate` job in a protected default-branch
+   push pipeline. Both the candidate and clean rebuild should push successfully
+   without `499` retries.
 3. Re-run `worker-opencode2-candidate` and confirm it can pass on runner 17
    again — only after step 1 succeeds. Otherwise leave runner 17 off
    `container-build`.
-4. If pushes still fail after both layers are raised, replay the manual job
-   with `WORKER_IMAGE_NAME=worker-opencode-2080` (fresh repository) to rule
-   out a wedged upload session/tag, per the registry doc's housekeeping notes.
+4. If pushes still fail, correlate the failing request with the edge and
+   registry logs. Each new candidate job gets a fresh tag; the build script
+   selects the repository from the worker name.
 
 ## Open items (WI#706, as of 2026-11-19)
 
@@ -354,13 +357,17 @@ restart/recreate the respective container. No data or registry content is
 touched. The runner 17 mitigation is also reversible: add `container-build`
 back to its tag list with the same `PUT /api/v4/runners/17` call.
 
-## CI-side state (this repo)
+## Current CI behavior
 
-- `GODEBUG=http2client=0` (forces HTTP/1.1 — GitLab's documented workaround
-  for the earlier HTTP/2 502s) and `--push-retry=5` remain in place.
-- Worker images now push an immutable `$CI_COMMIT_SHORT_SHA` tag next to the
-  moving `v2.0.8.0`/`:latest` tags so consumers can pin (see
-  `GITLAB_CONTAINER_REGISTRY.md` §2). Enable the server-side cleanup policy
-  (§4) so SHA tags get pruned automatically.
-- Nothing else client-side can cure a deterministic server timeout — do not
-  keep bumping `--push-retry`; it re-uploads whole blobs each time.
+Rootless BuildKit pushes a candidate tagged `<full-sha>-<pipeline-id>-<job-id>`
+and appends `-rebuild` for the uncached rebuild. The two digests must match.
+[The build script](../../.gitlab/scripts/build-worker-image.sh)
+retries transient registry errors, including `499` on registry `PUT` or
+`PATCH`. Those retries cannot extend a proxy deadline or retry a runner's
+artifact upload.
+
+On a protected release-tag push, manual promotion copies the verified
+manifest to the immutable `<release-tag>-<worker>` tag. Pin the digest from
+`worker-image-evidence.json` as `repository@sha256:<digest>`. See the
+[registry guide](GITLAB_CONTAINER_REGISTRY.md) §§2–4 for verification,
+promotion and cleanup.

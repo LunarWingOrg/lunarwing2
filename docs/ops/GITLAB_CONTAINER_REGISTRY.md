@@ -1,11 +1,8 @@
-# GitLab Container Registry — setup and usage'
-
-## may need another update since migration
+# GitLab Container Registry — setup and usage
 
 Goal: enable GitLab's built-in container registry for `lunarwing/lunarwing2`
-and publish supported external-worker images (`worker-pebble`,
-`worker-opencode`, and `worker-kimi`) from CI, so MT hosts can pull prebuilt images instead of
-building locally on every upgrade.
+and publish external-worker images from CI so MT hosts can pull prebuilt
+images instead of building locally on every upgrade.
 
 The active CI definition lives in `.gitlab/ci/containers.yml`; the original
 implementation branch was `c0ntainers/mcr/v2.0.3.0`, but operators should use
@@ -177,47 +174,52 @@ condition for reverting it.
 
 ## 2. CI: build and push worker images
 
-`.gitlab/ci/containers.yml` defines three jobs per worker:
+[The container pipeline](../../.gitlab/ci/containers.yml) covers five workers:
+`pebble`, `opencode`, `opencode2`, `kimi` and `lunardepth`. The three phases
+below include separate verification jobs depending on the worker.
 
-| Step | Jobs | Contract |
+| Phase | Jobs | Contract |
 |---|---|---|
-| Candidate | `worker-{pebble,opencode,kimi}-candidate` | Rootless BuildKit pushes a unique `<full-sha>-<pipeline>-<job>` tag, then performs one uncached rebuild and requires the same digest |
-| Verify | `worker-*-scan` | Trivy scans that exact digest for critical findings and emits a CycloneDX SBOM; the gate honors `.gitlab/trivy-ignore`, where every ignored CVE carries a rationale and an `exp:YYYY-MM-DD` date (Trivy's parser only recognises the `exp:` prefix and stops suppressing on its date) — expired entries stop being ignored and the scan fails |
-| Promote | `worker-*-promote` | A serialized, non-interruptible job copies the tested manifest to immutable `vX.Y.Z.W[-rcN]-<worker>` without rebuilding |
+| Candidate | `worker-*-candidate` | Start manually. Rootless BuildKit pushes `<full-sha>-<pipeline-id>-<job-id>` and requires an uncached rebuild to reproduce the digest. |
+| Verify | `worker-*-scan`, `worker-*-ssh-probe` and worker-specific checks below | Trivy scans the exact digest for critical findings and emits a CycloneDX SBOM. The SSH probe checks the exported filesystem against the SSH-agent policy. |
+| Promote | `worker-*-promote` | On protected release-tag pushes only, manually promote the verified manifest to immutable `vX.Y.Z.W[-rcN]-<worker>` without rebuilding. |
+
+Every worker has an SSH probe. Only `pebble`, `opencode` and `opencode2`
+receive the agent socket, so those probes require a usable SSH client and
+each has a `worker-*-ssh-negative-control` job. `opencode2` and `lunardepth`
+also have separate `worker-*-exposure-verify` jobs.
+
+The scan honors `.gitlab/trivy-ignore`. Each exception needs a rationale and
+an `exp:YYYY-MM-DD` date; expired entries no longer suppress findings.
 
 Details:
 
 - Registry-writing jobs exist only for a protected default-branch push or a
   protected push-created tag matching `vX.Y.Z.W[-rcN]`. They never exist in an
   MR, ordinary branch, web/API/trigger pipeline, schedule, or unprotected tag.
-- Candidate and promotion jobs are non-interruptible and have retries disabled,
-  so redundant-pipeline cancellation or automatic timeout retries cannot hide a
-  partial registry operation.
+- Candidate and promotion jobs are non-interruptible with automatic job retries
+  disabled. The [build script](../../.gitlab/scripts/build-worker-image.sh)
+  retries selected transient errors within the candidate job.
 - The digest-pinned `moby/buildkit:v0.34.1-rootless` image runs without a Docker
   daemon or privileged container. The protected `container-build` runner must
   allow the narrow user-namespace/mount syscall set BuildKit needs; never mount
   a Docker socket or disable seccomp wholesale.
-- WI#495 rollout remains pending until all four protected candidates (pebble,
-  opencode, opencode2 and kimi) pass on the new daemon. A green MR pipeline does
-  not exercise these jobs. Rootless output changed in BuildKit v0.33.0, so image
-  digests may differ from older-daemon builds; the reproducibility gate compares
-  two builds on the same daemon. If rollout fails, revert the complete MR with
-  `git revert -m 1 <MR-merge-commit>` (or `git revert <squash-commit>` if squashed),
-  not the YAML alone: validator, fixtures and docs must stay synchronized.
-  Rollback reinstates a daemon with known advisories; pause candidate publication
-  until repaired rather than weakening the runner's isolation or verification.
+- A green MR pipeline does not exercise publication. For example, protected
+  `master` [pipeline 9823](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/9823)
+  ran all five candidates on `v0.34.1-rootless`.
 - Worker source revisions, base images, npm/Bun/Cargo locks, Debian snapshots,
   and optional Rust/Go downloads are fixed in source. Build arguments are
   hard-coded in `.gitlab/scripts/build-worker-image.sh`, not pipeline variables.
   `SOURCE_DATE_EPOCH` comes from the source commit and BuildKit rewrites layer
-  timestamps. A second `--no-cache` build is pushed under a sibling tag; any
-  digest mismatch blocks scanning and promotion.
+  timestamps. The `--no-cache` build appends `-rebuild` to the candidate tag.
+  Both builds use the same BuildKit version; a digest mismatch fails the candidate.
 - `worker-image.env`, both BuildKit metadata records, and
-  `worker-inputs.sha256` bind the verification jobs to the candidate. Promotion
-  also requires the recorded rebuild digest, re-reads the registry manifest,
+  `worker-inputs.sha256` bind the verification jobs to the candidate.
+  [Promotion](../../.gitlab/scripts/promote-worker-image.py) is serialized per
+  worker. It checks the recorded rebuild digest, re-reads the registry manifest,
   checks its digest and source revision label, validates the health check and
   entrypoint, and refuses to retarget an existing worker-specific release tag
-  (`vX.Y.Z.W[-rcN]-pebble`, `-opencode`, or `-kimi`) to another digest.
+  to another digest.
 - The retained `worker-image-evidence.json` records full source SHA, source/input
   hashes, image digest, SBOM/scan hashes, configuration proof, and pipeline URL.
   Tenant configuration should consume `repository@sha256:...`; `latest` and
@@ -253,9 +255,10 @@ plus an integrity check (digest pin per release).
 ## 4. Housekeeping
 
 - **Cleanup policy**: project → Settings → Packages and registries → Cleanup
-  policy for container repositories. Preserve release tags and prune unique
-  `<full-sha>-<pipeline>-<job>` candidate tags after retained evidence no longer
-  needs them. Never protect `latest`; CI does not create it.
+  policy for container repositories. Preserve worker release tags. Prune
+  `<full-sha>-<pipeline-id>-<job-id>` candidates and their `-rebuild` tags
+  only when verification, promotion and retained evidence no longer need them.
+  CI does not create `latest`.
 - Registry-side garbage collection runs via omnibus defaults; no action
   needed unless storage grows.
 - **`502 Bad Gateway` on `PATCH .../blobs/uploads/...`:** inspect BuildKit and

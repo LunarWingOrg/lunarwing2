@@ -101,10 +101,9 @@ upgrade aliases, not as permission to defer unit regeneration indefinitely.
 
 ## Deadline
 
-The original v2.0.0 deadline passed without alias removal. Current v2.0.4
-checkouts still provide both compatibility symlinks, but operators should
-re-render now and verify clean unit paths before any future release removes
-them. Do not build an upgrade procedure that depends on the aliases remaining.
+The original v2.0.0 deadline passed without alias removal. Both compatibility
+symlinks were still present in v2.2.4.1. Re-render units now and verify that
+they use the renamed paths. Do not rely on future releases keeping the aliases.
 
 ## Remaining WeeChat Caveat
 

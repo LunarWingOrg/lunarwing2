@@ -3,13 +3,13 @@
 Step-by-step git / **GitLab** commands to cut a release for this remote:
 
 ```text
-https://git.lunarwing.org/LunarWing/LunarWing_v2
+https://git.lunarwing.org/lunarwing/lunarwing2
 ```
 
 Self-hosted GitLab CE (v19.2.0). Replace `<version>` (e.g. `1.1.9`) and
 `<codename>` with the target release values. This guide uses the current
 `master` → `release/v<version>` branching flow and the GitLab origin used by
-`LunarWing_v2`.
+`lunarwing/lunarwing2`.
 
 ---
 
@@ -18,7 +18,7 @@ Self-hosted GitLab CE (v19.2.0). Replace `<version>` (e.g. `1.1.9`) and
 ```bash
 # origin should be your self-hosted GitLab
 git remote -v
-# origin  https://git.lunarwing.org/LunarWing/LunarWing_v2.git (fetch/push)
+# origin  https://git.lunarwing.org/lunarwing/lunarwing2.git (fetch/push)
 
 # Auth for API release creation (pick one):
 #  1) User Settings → Access Tokens → scope: api (or the narrower
@@ -67,7 +67,7 @@ git push origin v<version>
 NOTES_FILE=RELEASE-v<version>.md
 # NOTES_FILE=docs/releases/RELEASE-v<version>.md
 
-# Project path, URL-encoded (avoids needing the numeric project ID)
+# Numeric project ID for lunarwing/lunarwing2
 PROJECT=35
 TAG=v<version>
 TITLE="v<version> - Codename <codename>"
@@ -95,7 +95,7 @@ curl -sS -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
   | jq '{tag: .tag_name, name: .name, url: ._links.self}'
 
 # Browser
-echo "https://git.lunarwing.org/LunarWing/LunarWing_v2/-/releases/${TAG}"
+echo "https://git.lunarwing.org/lunarwing/lunarwing2/-/releases/${TAG}"
 ```
 
 ---
@@ -103,7 +103,7 @@ echo "https://git.lunarwing.org/LunarWing/LunarWing_v2/-/releases/${TAG}"
 ## tl;dr (example: v1.1.5 / Kawarimi on GitLab)
 
 ```bash
-cd /path/to/LunarWing_v2
+cd /path/to/lunarwing2
 
 git checkout master
 git pull --ff-only origin master
@@ -127,15 +127,15 @@ jq -n \
     -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
     -H "Content-Type: application/json" \
     -d @- \
-    "https://git.lunarwing.org/api/v4/projects/LunarWing%2FLunarWing_v2/releases"
+    "https://git.lunarwing.org/api/v4/projects/lunarwing%2Flunarwing2/releases"
 
 # Verify
 curl -sS -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-  "https://git.lunarwing.org/api/v4/projects/LunarWing%2FLunarWing_v2/releases/v1.1.5" \
+  "https://git.lunarwing.org/api/v4/projects/lunarwing%2Flunarwing2/releases/v1.1.5" \
   | jq '{tag: .tag_name, name: .name}'
 
 # Open in browser:
-# https://git.lunarwing.org/LunarWing/LunarWing_v2/-/releases/v1.1.5
+# https://git.lunarwing.org/lunarwing/lunarwing2/-/releases/v1.1.5
 ```
 
 **No `draft`/`prerelease` flags** — GitLab's Releases API doesn't have an
@@ -156,7 +156,7 @@ against your self-hosted instance:
 glab auth login --hostname git.lunarwing.org --token "$GITLAB_TOKEN"
 
 glab release create v<version> \
-  --repo LunarWing/LunarWing_v2 \
+  --repo lunarwing/lunarwing2 \
   --name "v<version> - Codename <codename>" \
   --notes-file RELEASE-v<version>.md \
   --ref release/v<version>
@@ -179,7 +179,7 @@ curl -sS -X POST \
   -H "Content-Type: application/json" \
   --data '{
     "name": "lunarwing-linux-x86_64",
-    "url": "https://git.lunarwing.org/LunarWing/LunarWing_v2/-/jobs/artifacts/'"${TAG}"'/raw/target/release/lunarwing?job=build",
+    "url": "https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/artifacts/'"${TAG}"'/raw/target/release/lunarwing?job=build",
     "link_type": "other"
   }' \
   "https://git.lunarwing.org/api/v4/projects/${PROJECT}/releases/${TAG}/assets/links"
