@@ -51,7 +51,7 @@ fallback)`; PostgreSQL: `PostgreSQL TLS negotiated classical key exchange`).
 | 5 | XMPP client TLS | `ic/src/channels/xmpp/` via `tokio-xmpp` + rustls | process default provider → aws-lc-rs, hybrid offer per policy | `tokio-xmpp` uses `ClientConfig::builder()`, i.e. the process default from row 3's `activate()`. No per-connection provider override; no KEX row is logged here yet. | none (inherits process default, and with it `LUNARWING_TLS_KEX_POLICY`) | channels/xmpp | Hybrid-capable via the shared process provider |
 | 6 | NetBird tunnel | `ic/src/tunnel/netbird.rs` | Curve25519 ECDH + ChaCha20-Poly1305 in WireGuard, via the host `netbird` binary (0.74.2 on this host; not Cargo-pinned) | `NetBirdTunnel::start` logs `curve`, `cipher`, `quantum_resistance`, `rosenpass`, and `wireguard_psk=present\|absent` from `netbird status --json` (`quantumResistance` was `false` on this host). No key bytes. Gateway path only: `netbird expose` rides an enrolled peer, so this row has no policy control of its own. | none here (`SANDBOX_TUNNEL_NETBIRD_ROSENPASS` covers the sidecar, row 7) | tunnel | **Classical holdout** |
 | 7 | Sandbox tunnel sidecar / kernel WireGuard | `ic/src/sandbox/tunnel_sidecar.rs`, knob in `ic/src/config/sandbox.rs` | Curve25519 ECDH (`wg`); Rosenpass (Classic McEliece + Kyber) optional | The sidecar carries `NB_ENABLE_ROSENPASS` / `NB_ROSENPASS_PERMISSIVE` in its credential env file only when enabled, and the flags form part of the config hash so a toggle recreates the sidecar. `start_fresh` warns once when enabled. Sidecar image is digest-pinned to NetBird 0.82.0, which has the deprecation warning. | `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` (+`_PERMISSIVE`, default off) | sandbox | **Classical by default; hybrid optional** (deprecated upstream, #1064) |
-| 8 | OMEMO (XMPP E2EE) | `ic/src/channels/xmpp/omemo/` (`x3dh.rs`, `ratchet.rs`) | X25519 X3DH + Double Ratchet; AES-256-GCM + HKDF-SHA256 inside the ratchet | `ratchet.rs:4-11` imports `Aes256Gcm`, `Hkdf`, `x25519_dalek`. XEP-0384 0.9.1 has no PQ slot; a local KEM addition would be a new protocol. | none | channels/xmpp | **Classical, not near-term** |
+| 8 | OMEMO (XMPP E2EE) | `ic/src/channels/xmpp/omemo/` — libsignal-protocol-c over legacy `eu.siacs.conversations.axolotl`, not `urn:xmpp:omemo:2` | Curve25519 X3DH + Double Ratchet; HKDF-SHA256; Curvesig over the serialized signed prekey only; Signal v3 AES-256-CBC (PKCS#7) + HMAC-SHA256 (8-byte tag); AES-128-GCM payload | `mod.rs` declares `store` and `pq`; `x3dh.rs` and `ratchet.rs` are **not compiled**. `ratchet.c` establishes the session. `key_helper.c` and `session_builder.c` sign and verify the prekey via `curve.c` (`curve25519_sign` / `curve25519_verify`). `session_cipher.c` selects `SG_CIPHER_AES_CBC_PKCS5`; `DefaultCrypto` in `crypto/native.rs` uses PKCS#7. `protocol.c` authenticates both identity keys and the serialized Signal message with a 32-byte MAC key. `mod.rs` uses the header IV as the GCM nonce with empty AAD. Neither legacy 0.3.0 nor XEP-0384 0.9.1 has a PQ slot; see the [source evidence and interoperability gates](../plans/OMEMO_PQ_EXTENSION_PLAN.md). | none | channels/xmpp | **Classical, not near-term** |
 | 9 | Tenant Traefik + ACME | `ic/scripts/` (mt-admin tenant templates) | TLS termination algorithm family and key size are Traefik/Go defaults; ACME account key algorithm is ACME-client default | Deployment-side, outside the rustls configuration. A separate proxy termination hop cannot be upgraded by LunarWing client changes. | none | ops/multi-tenant | **External, unverified from here** |
 | 10 | At-rest secrets | `ic/src/secrets/crypto.rs` | AES-256-GCM + HKDF-SHA256 under a random ≥32-byte master secret | `crypto.rs:3` documents the scheme; no KEM involved, so PQ changes nothing. | n/a | secrets | **In scope, correct** |
 | 11 | SSH host-key and user authentication | `ic/src/bridge/ssh_hostkeys.rs` | Ed25519 / ECDSA host keys, RSA rejected; Ed25519 user keys | `HOST_KEY_ALGORITHMS` in `ssh_client.rs` and `map_connect_error`'s RSA rejection message. | n/a | bridge/ssh | **Classical signatures** (PQ KEX does not cover authentication) |
@@ -171,7 +171,10 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
   item number of its own. Must not be enabled where `wireguard_psk` is already
   set. (No advisory drives a rosenpass version floor here: see the audit table.)
 - **OMEMO** — versioned hybrid X3DH extension, namespace + bundle format, no
-  local protocol fork. No item number yet.
+  local protocol fork. No item number of its own; #1154 took the compatibility
+  and test plan for it, and the gates an interoperable extension must clear
+  before any code is written are in
+  [`docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 
 ## Telemetry
 
@@ -182,7 +185,21 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
 
-The KEX-wire tests back that (all in `rust-test-kex-policy`):
+OMEMO has **no algorithm telemetry row**. The recipient-skip warnings in
+`ic/src/channels/xmpp/omemo/mod.rs` carry `jid`, `device_id` and `error`.
+libsignal-protocol-c exposes a session version but no algorithm identifier.
+The tests cover three narrower claims:
+
+- `omemo::tests::established_session_negotiates_the_version_the_profile_assumes`
+  reads version 3 from a persisted sender session.
+- `omemo::tests::tampered_signed_prekey_fails_fresh_session_bootstrap` checks
+  that a tampered signature causes a device-specific bootstrap failure and
+  leaves no new session. Existing sessions bypass bundle processing.
+- `omemo::pq::tests` checks the static profile's exact fields, Debug and JSON
+  against an independent allowlist, including negative controls with base64
+  and hex values. It does not inspect emitted logs or observe live algorithms.
+
+The SSH and TLS checks below run in `rust-test-kex-policy`:
 
 - `ic/tests/tls_kex_policy.rs` runs a rustls server pinned to one group per case
   and drives the policy provider against it: hybrid under both hybrid policies,

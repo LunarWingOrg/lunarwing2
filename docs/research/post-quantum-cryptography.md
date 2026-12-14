@@ -54,11 +54,11 @@ Options:
 Do not invent a WireGuard config field or locally fork the wire protocol.
 
 ### P2/P3: XMPP/OMEMO
-Current in-repo OMEMO uses X3DH over X25519 (`ic/src/channels/xmpp/omemo/x3dh.rs`) and a Double Ratchet with X25519 and AES-256-GCM (`ratchet.rs`). XEP-0384 0.9.1 remains a specific interoperable protocol, not an algorithm plug-in.
+LunarWing's [legacy OMEMO path](../plans/OMEMO_PQ_EXTENSION_PLAN.md) uses libsignal-protocol-c for Curve25519 X3DH and the Double Ratchet (AES-256-CBC with PKCS#7 padding and a truncated HMAC-SHA256 tag), and AES-128-GCM for the payload. The standalone `x3dh.rs` and `ratchet.rs` are not compiled. XEP-0384 0.9.1 remains a specific interoperable protocol, not an algorithm plug-in.
 - Adding ML-KEM locally to X3DH or ratchet outputs would produce a new incompatible protocol, not PQ OMEMO.
 - Keep existing OMEMO for compatibility. Pursue a versioned PQ/hybrid extension only with an explicit namespace, bundle/prekey format, downgrade rules, peer capability discovery, migration, and interoperability participants.
 - Use Signal's PQXDH work as a design reference only, not a drop-in XEP-0384 replacement.
-- PQ establishment and PQ authentication are separate: existing Ed25519 identity/prekey signatures remain classical even after a KEM upgrade.
+- PQ establishment and PQ authentication are separate: the legacy Curvesig signature over the serialized signed prekey remains classical even after a KEM upgrade.
 - Persisted ratchet/prekey state and backups need their own protection review.
 
 ### Separate at-rest work: no PQ KEM needed
