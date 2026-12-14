@@ -42,41 +42,42 @@ guard was not weakened. See bump checklist item 7 below before moving either
 pin.
 
 Rebuild worker images and recreate tenant containers to deploy these fixes.
-Protected candidate reproducibility and all four scan jobs must pass before
-promotion; local runtime/package checks do not replace those gates. WI#514
-stays open until that protected pipeline acceptance is recorded.
+Each worker must pass its protected reproducibility and scan checks before
+promotion; local runtime/package checks do not replace those gates.
 
 ## Snapshot apt time bounds (WI#559, 2026-11-05; install bound raised WI#1176, 2026-12-14)
 
-All worker Dockerfiles bound `apt-get update` with `timeout -k 30 240`
-and `apt-get install` with `timeout -k 30 1200`; the `WITH_TOOLCHAINS` install
-gets 1800 s because `build-essential`/`clang` are far larger than the slim
-package sets. The `worker-kimi-ts` provisioning helper uses the same 240/600
-limits with `timeout -k 30`. A stall therefore exits 124 — or is KILLed 30 s
-after it ignores TERM — and enters the existing three-attempt snapshot retry
-ladder instead of running until the runner kills the job. Build-wrapper trace
-matching accepts 137 or 124 only when the quoted process command itself names
-`snapshot.debian.org` (BuildKit escapes the command's inner double quotes as
-`\"`, and the matcher handles them); an earlier snapshot step header does not
-make an unrelated compile kill transient. Package pins and snapshot contents
-are unchanged, but the Dockerfile command edits re-key their layers.
-Protected candidate-versus-clean-rebuild digests, all four scans, and the
-opencode2 exposure verifier remain the image acceptance gates.
+All five worker Dockerfiles time each command separately. In both builder
+and runtime stages, `apt-get update` gets 240 s, the `apt` bootstrap install
+gets 1200 s and the remaining package install gets another 1200 s. The larger
+`WITH_TOOLCHAINS` install gets 1800 s. By contrast, `worker-kimi-ts` uses
+`ci-apt-with-retry.sh`, which defaults to 240 s for the update and **600 s
+shared by both installs**. Both paths allow 30 s between TERM and KILL.
 
-The base/runtime install bound was **600 s until WI#1176**, and it was the
-cause of the master [pipeline 9907](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/9907)
-candidate failures on `a4dccc365`. Three lanes (opencode, opencode2,
-lunardepth) each spent 563–598 s between `Fetched` and the last package
-install message and were killed with exit 124 while `dpkg` was still
-unpacking; the healthy baseline for those same apt steps is 10–60 s, and a
-*Pebble* build on the same contended runner host took 741.5 s for one
-runtime apt step against 34.4 s in a quiet pipeline. The downloads
-themselves completed in 1–4 s and the same snapshot was green in pipeline
-9861, so the label "snapshot outage" in the retry ladder does not apply —
-the bound was simply shorter than the contended unpack it had to cover. It
-is now 1200 s, which clears the observed 741.5 s worst case with headroom
-while still killing a genuinely stalled apt step. The 240 s update bound
-and the three-attempt snapshot ladder are unchanged.
+The image-build wrapper allows up to three snapshot attempts. It retries a
+timeout (exit 124 or 137) only when the failed command itself names
+`snapshot.debian.org`. An earlier snapshot step cannot make an unrelated
+compile failure retryable. This classification does not establish an outage.
+
+**Why 1200 s is provisional.** In [master pipeline 9907](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/9907),
+OpenCode, OpenCode 2 and LunarDepth hit the old 600 s install limit on
+runner 13 while `dpkg` was unpacking. Between `Fetched` and the last install
+message, 563–598 s elapsed. All three stopped with exit 124, so their
+completion times are unknown. Reruns succeeded on runners 15 and 16 with
+the old limit.
+
+In [Pebble job 257486](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/257486),
+741.5 s was the **whole runtime step** (`#11`): one update and two separately
+timed installs. The last download finished at 197.2 s, leaving 544.3 s
+until `DONE`. The new limit gives slow installs more time, but
+does not address the [delay before the build script started on runner 13](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1176#note_31673).
+
+**Verification for WI#1176.** The timeout edits change the Dockerfile inputs
+without changing the package pins or snapshot. On protected `master`, check
+the updated inputs, matching candidate and clean-rebuild digests, all five
+scans, the SSH probes and applicable negative controls, and the OpenCode 2
+and LunarDepth exposure checks. On runner 13, record the time before the
+script starts separately from each install's duration.
 
 ## Pinned-input download retry (WI#862, 2026-11-23)
 
@@ -138,8 +139,9 @@ runtime, the old base client's update and apt-only bootstrap install use
 `3.0.4` on Trixie) must pass before the fixed client installs every remaining
 package with `Acquire::Retries=3`; toolchain updates and installs likewise use
 the fixed client with three retries. Every update uses `--error-on=any`, so a
-failed security index cannot pass silently. The WI#559 process timeouts are
-unchanged. Protected candidate builds and the CI helper retain their
+failed security index cannot pass silently. WI#561 retained the WI#559
+timeouts; WI#1176 later raised the Dockerfile install limit as described
+above. Protected candidate builds and the CI helper retain their
 three-attempt outer ladders and recognize HTTP and HTTPS traces. Direct
 mt-admin builds have no outer ladder: the small bootstrap still fails fast,
 but transient fetches for all remaining packages get the fixed client's three
@@ -177,9 +179,8 @@ The current inventory covers five worker Dockerfiles plus
 `.gitlab/ci/validate.yml`; mt-admin renders those same lane Dockerfiles and
 has no independent mirror recipe. Independent second-host SHA-256 verification
 (WI#561 lane C) is not implemented. Rebuild every worker image and recreate
-its containers to deploy this fix. Protected candidate/rebuild digests, all
-four scans, and the opencode2 exposure verifier remain mandatory acceptance;
-local package-index probes and hermetic tests do not replace them.
+its containers to deploy this fix. Local package-index probes and hermetic
+tests do not replace the protected image checks described above.
 
 ## Hub-handshake credential boundary (WI#373)
 

@@ -552,6 +552,7 @@ for index, argument in enumerate(args):
     def test_every_worker_dockerfile_apt_call_has_a_time_limit(self):
         for lane in (
             "kimicode4lunarwing",
+            "lunardepth4lunarwing",
             "opencode4lunarwing",
             "opencode2.4lunarwing",
             "pebble4lunarwing",
@@ -572,11 +573,9 @@ for index, argument in enumerate(args):
                         expected_retries = 3 if line.startswith("      ") else 0
                         self.assertIn(f"Acquire::Retries={expected_retries}", line)
                     elif " install" in line:
-                        # Base and runtime installs keep the 1200 s limit
-                        # (WI#1176: a contended dpkg unpack on runner 13
-                        # needed 563-598 s against the old 600 s bound); the
-                        # WITH_TOOLCHAINS install (six-space continuation) gets
-                        # 1800 s because build-essential/clang are far larger.
+                        # WI#1176 bounds each install separately. Only the
+                        # WITH_TOOLCHAINS install (six-space continuation)
+                        # gets 1800 s for build-essential/clang.
                         if line.startswith("      "):
                             self.assertIn("timeout -k 30 1800 apt-get -o ", line)
                         else:
