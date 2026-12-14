@@ -315,7 +315,10 @@ impl SignalChannel {
             // its own truncated body for its connection-level failures.
             return Err(ChannelError::SendFailed {
                 name: "signal".to_string(),
-                reason: format!("HTTP error {} from the pairing reply endpoint", status.as_u16()),
+                reason: format!(
+                    "HTTP error {} from the pairing reply endpoint",
+                    status.as_u16()
+                ),
             });
         }
 

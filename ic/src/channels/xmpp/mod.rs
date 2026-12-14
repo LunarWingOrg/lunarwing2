@@ -3976,6 +3976,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
 
     #[test]
     fn test_xml_escape() {
@@ -5839,6 +5840,169 @@ mod tests {
         assert_eq!(outbound.to, "eve@example.com");
         assert!(!outbound.groupchat);
         assert!(outbound.body.contains("lunarwing pairing approve xmpp"));
+    }
+
+    /// Deliver one pairing-gated DM from `eve@example.com` through the real
+    /// stanza handler.
+    async fn deliver_pairing_dm(
+        channel: &XmppChannel,
+        config: &XmppConfig,
+        tx: &mpsc::Sender<IncomingMessage>,
+        pairing_store: &PairingStore,
+    ) -> Result<(), ChannelError> {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        let mut msg = xmpp_parsers::message::Message::chat(
+            "bot@example.com".parse::<Jid>().expect("valid bot jid"),
+        )
+        .with_body(Lang::from(""), "hello bot".to_string());
+        msg.from = Some(
+            "eve@example.com/phone"
+                .parse::<Jid>()
+                .expect("valid sender jid"),
+        );
+        handle_message_stanza(
+            msg,
+            tx,
+            config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+    }
+
+    /// One pairing-gated DM, the pending code it produced and the capture.
+    struct PairingRun {
+        first_reply: OutboundMessage,
+        code: String,
+        capture: DiagnosticCapture,
+    }
+
+    /// Run a first and a repeat pairing DM under a live capture.
+    async fn run_pairing_dms(channel: &XmppChannel, config: &XmppConfig) -> PairingRun {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+        let capture = DiagnosticCapture::new();
+        let guard = capture.install();
+
+        deliver_pairing_dm(channel, config, &tx, &pairing_store)
+            .await
+            .expect("first request");
+        let first_reply = recv_outbound(channel).await;
+        // The store returns the same code with created=false, so no second
+        // reply is queued.
+        deliver_pairing_dm(channel, config, &tx, &pairing_store)
+            .await
+            .expect("repeat request");
+        let repeat_reply = channel
+            .outbound_rx
+            .lock()
+            .await
+            .as_mut()
+            .and_then(|rx| rx.try_recv().ok());
+        capture.emit_scrubber_control();
+        drop(guard);
+
+        assert!(rx.try_recv().is_err(), "pairing-gated DM should be blocked");
+        let pending = pairing_store
+            .list_pending("xmpp")
+            .expect("pending requests");
+        assert_eq!(pending.len(), 1, "repeat request must not add a record");
+        let code = pending[0].code.clone();
+        assert_eq!(code.len(), 8, "ordinary pairing codes are eight bytes");
+        assert!(
+            repeat_reply.is_none(),
+            "repeat request must not resend instructions"
+        );
+
+        PairingRun {
+            first_reply,
+            code,
+            capture,
+        }
+    }
+
+    /// Assert every sink carried both lifecycle records, kept the sender and
+    /// the created transition, and never carried the code. Messages are
+    /// value-free: a failure must not print the code.
+    fn assert_pairing_diagnostics(run: &mut PairingRun, marker: &str, sender: &str) {
+        for (sink, text) in run.capture.sink_texts() {
+            pairing_diagnostics::assert_count(sink, &text, marker, 2, "pairing lifecycle event");
+            pairing_diagnostics::assert_present(sink, &text, "created=true", "first-request state");
+            pairing_diagnostics::assert_present(
+                sink,
+                &text,
+                "created=false",
+                "repeat-request state",
+            );
+            pairing_diagnostics::assert_present(sink, &text, sender, "sender");
+            pairing_diagnostics::assert_absent(sink, &text, &run.code, "pairing code");
+        }
+        pairing_diagnostics::assert_positive_control(&mut run.capture);
+    }
+
+    /// WI#1170: the pairing code reaches the sender through the pairing reply
+    /// (the intended flow) and must not reach any diagnostic sink — on the
+    /// first request or on a repeat, which re-reads the stored code.
+    #[tokio::test]
+    async fn pairing_request_keeps_the_code_out_of_every_diagnostic_sink() {
+        let mut config = test_config();
+        config.allow_from.clear();
+        config.dm_policy = "pairing".to_string();
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+
+        let mut run = run_pairing_dms(&channel, &config).await;
+
+        assert!(
+            run.first_reply.body.contains(&run.code),
+            "first request must send the intended instructions with the code"
+        );
+        assert_pairing_diagnostics(&mut run, "XMPP pairing request upserted", "eve@example.com");
+    }
+
+    /// The authorized side of the flow is untouched: after an operator
+    /// approves the pending request the sender is allowed and the record is
+    /// gone.
+    #[tokio::test]
+    async fn pairing_approval_still_authorizes_and_clears_the_request() {
+        let mut config = test_config();
+        config.allow_from.clear();
+        config.dm_policy = "pairing".to_string();
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+        let (tx, _rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        deliver_pairing_dm(&channel, &config, &tx, &pairing_store)
+            .await
+            .expect("first request");
+        let pending = pairing_store
+            .list_pending("xmpp")
+            .expect("pending requests");
+        assert_eq!(pending.len(), 1);
+
+        pairing_store
+            .approve("xmpp", &pending[0].code)
+            .expect("operator approves");
+        assert!(
+            pairing_store
+                .list_pending("xmpp")
+                .expect("pending requests")
+                .is_empty(),
+            "an approved request must leave the pending list"
+        );
+        assert!(
+            is_sender_allowed_with_pairing(&config, "eve@example.com", &pairing_store),
+            "an approved sender must be authorized"
+        );
     }
 
     #[tokio::test]
