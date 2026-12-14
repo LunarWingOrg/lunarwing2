@@ -126,7 +126,7 @@ opencode2.4lunarwing/scripts/runtime_smoke_entrypoint.sh
 opencode2.4lunarwing/scripts/config_integrity.py
 opencode2.4lunarwing/scripts/config_integrity_test.py
 opencode2.4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=5b84793faccfc258d866080ae3d9bdc3586c6ae9
+        source_ref=d98c6c183c72d0f9aa66108721b2a27c04936df2
         # WI#357 run-106 GJ-3(a): the checkout's wrapper digest, compared by
         # the in-image --image-filesystem assert against the installed wrapper.
         # Detects accidental drift; an adversarial Dockerfile can still defeat
@@ -143,8 +143,8 @@ opencode2.4lunarwing/scripts/worker-download-retry.sh'
         [ "${#wrapper_anchor}" -eq 64 ] || {
             echo "invalid wrapper sha256 for $wrapper_file" >&2; exit 1;
         }
-        build_args="OPENCODE_VERSION=v2.4.4
-OPENCODE_REF=5b84793faccfc258d866080ae3d9bdc3586c6ae9
+        build_args="OPENCODE_VERSION=v2.5.1
+OPENCODE_REF=d98c6c183c72d0f9aa66108721b2a27c04936df2
 WITH_TOOLCHAINS=false
 LUNARWING_WRAPPER_SHA256=$wrapper_anchor
 SOURCE_REVISION=$CI_COMMIT_SHA"
