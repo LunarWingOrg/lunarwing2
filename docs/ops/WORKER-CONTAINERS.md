@@ -6536,3 +6536,132 @@ This is a harness correction, not runtime evidence at v2.4.4. No pinned-image
 rerun is claimed here. WI#1164 stays open until a pinned-image control observes
 the instruction and guarded runs withhold it, or the maintainer explicitly
 accepts the limited evidence. The earlier eleven runs remain INCONCLUSIVE.
+
+## v2.2.5.0 worker upstream re-check and bumps — WI#1159 (2026-12-14)
+
+**Re-check at 2026-12-14 06:00Z.** `@moonshot-ai/kimi-code` was read from the
+npm packument's `dist-tags` and `time` map: `latest` is **2.10.0** (published
+2026-12-10 08:43:29Z). `git ls-remote --tags` on `anomalyco/opencode` lists
+**v2.5.1** as the newest stable `v2.*` tag and **v1.19.6** as the newest
+`v1.*` tag; the GitHub releases API gives the publication times below.
+Pre-releases and the `cli-rs`/`process-daemon` lines were excluded.
+
+| Lane | Pin | Found by | Published | Window ended |
+|---|---|---|---|---|
+| kimi-code | **2.10.0 — not taken** (see below) | npm `dist-tags.latest` | 2026-12-10 08:43:29Z | 2026-12-11 08:43:29Z |
+| opencode2 | **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2` | `git ls-remote` (newest `v2.*` tag) | 2026-12-09 20:39:51Z | 2026-12-10 20:39:51Z |
+| opencode v1 | **v1.19.6** @ `f4e363c8295fa90a03dddc451882fffe8fbce357` (re-checked, unchanged) | `git ls-remote` (newest `v1.*` tag) | 2026-11-17 07:21:32Z | 2026-11-18 07:21:32Z |
+
+Both opencode tags are lightweight: `git ls-remote` returns the commit
+directly and no `^{}` line exists. Nothing was fetched, installed or built
+before its window closed: the v2.5.1 source archive was read at 06:01Z, four
+days after publication. **v2.4.5, v2.4.6, v2.5.0** were superseded inside
+their windows and were not taken; no pre-release was considered.
+
+### kimi-code — re-checked, **not bumped** (blocked)
+
+2.10.0 is the newest stable and its 24-hour window closed 2026-12-11, but it
+declares `engines.node: ">=24.15.0"`. The lane builds and runs on the pinned
+`node:22.23.4-bookworm-slim` (`kimicode4lunarwing/Dockerfile:10,85`), which
+2.10.0 refuses. 2.9.1 (published 2026-12-07 12:56:08Z) declares
+`>=22.19.0`, but it is **older than the taken 2.9.0's successor line and not
+the `latest` tag**, so it is not a forward bump either.
+
+Moving the lane to Node 24 is not a lane-local change. `.gitlab/scripts/
+validate_config.py` ties `CI_NODE_IMAGE` to **both** the kimi and LunarDepth
+Dockerfiles (`:4306-4313`), pins `22.23.4-bookworm-slim` in the LunarDepth
+exposure-verify job (`:562-567`) and in the LunarDepth version check
+(`:2934-2935`), and `ic/scripts/mt-admin-lib/17-lunardepth.sh:399` carries an
+independent verifier. Widening that to a shared Node change is coordinated
+with #1168 and needs the maintainer's decision; this item does not make it.
+The lane therefore stays at **2.9.0**, recorded as re-checked on 2026-12-14.
+Two further 2.10.0 preconditions are named for whoever takes the bump:
+`disable_kimi_feedback.ts` has no reviewed 2.10.0 bundle entry (the patch
+throws without one), and `validate_config.py:2841-2855` requires the kimi
+`source_ref` to equal `KIMI_CODE_VERSION`, so a reviewed commit pin has to be
+carried separately.
+
+### opencode v1 — re-checked, unchanged
+
+`git ls-remote --tags` and the GitHub releases API both list **v1.19.6** as
+the newest `v1.*` tag (published 2026-11-17 07:21:32Z, window closed
+2026-11-18). The pin `f4e363c8295fa90a03dddc451882fffe8fbce357` is that tag's
+commit and did not move. Nothing in `opencode4lunarwing/` changed, and the
+lane was not retired or restructured (out of scope for this item).
+
+### opencode2 — v2.4.4 → v2.5.1
+
+**Files that moved together.** `opencode2.4lunarwing/Dockerfile`
+(`OPENCODE_VERSION`, `OPENCODE_REF`, two pin comments), the `opencode2` case
+of `.gitlab/scripts/build-worker-image.sh` (`source_ref` and both build args),
+`scripts/compile_out_remote_tunnel.py` (registry, digest, prose),
+`scripts/exposure_policy_assert.py` (registry, pinned-off set, wrapper
+digest, prose), `scripts/opencode-exposure-guard.sh` (the pin itself),
+`scripts/compile_out_remote_tunnel_test.py` and
+`scripts/exposure_policy_assert_test.py` (fixtures), the four lane scripts
+whose pin cites moved, `README.md` and `AGENTS.md`.
+
+**Registry 17 → 22, re-read at `d98c6c18`.** Added `codemode_repl`,
+`env_secrets`, `identities`, `litellm`, `mcp_apps`, `model_promotions`,
+`rich_media`; removed `google_ai_plan` (was `localOnly`, always off in a
+release build) and `mcp_resilience` (release default off, never pinned). The
+wrapper's negatives must name real registry keys, so the two removed keys
+were dropped from the review and the pin was widened by five:
+
+| New pin | Surface it closes | Why |
+|---|---|---|
+| `env_secrets` | write-only environment secrets injected into shell commands and scrubbed from output | a workspace document could name a secret and have it injected into every shell the agent runs |
+| `identities` | a provider or remote MCP server sends a named identity's token as a bearer token (OIDC sign-in or token command) | an outbound credential channel the lane did not configure |
+| `litellm` | LiteLLM offered in `/connect` through a proxy or key, loading the models it allows | a second provider path around the lane's own endpoint |
+| `mcp_apps` | an MCP server's interactive app rendered in a sandboxed frame that can call that server's tools; app-only tools are hidden from the model | changes what a server can do beyond the tool list the model sees |
+| `codemode_repl` | Code Mode declarations kept alive across execute calls, persisted to SQLite | state that survives a task |
+
+`model_promotions` (model-picker metadata), `rich_media` (TUI video display)
+and `full_codemode`'s new `codemode_repl` dependency were reviewed and left at
+their release-channel defaults. `optInOnly` is now `todo`, `env_secrets` and
+`model_speeds`; `localOnly` is `opencode_api` only — the resolver still reads
+`OPENCODE_FLAGS` before every config document, so an explicit value wins over
+the wildcard, and each of the five new negatives is what keeps the value
+explicitly off.
+
+**Anchors that held unchanged.** `packages/core/src/flag.ts` and
+`packages/core/src/flag/resolve.ts` digests did not move; only
+`packages/schema/src/config/flag.ts` changed (`d2bebf66…` → `452b4276…`). The
+Console watch gate is byte-identical at `opencode.ts:338-339`.
+`WATCH_FILE_COUNTS` is unchanged (`OpencodeWatches` 3, `Flag.Overrides` 1).
+The MCP connect block, the four client event anchors, the RemoteTunnel
+importer surface (`ensure`, `hostname`, `run`) and
+`prepare_reproducible_build.py`'s two settings all hold at v2.5.1. The
+registry digest, the facade and resolver digests and the watch-gate check are
+all in `compile_out_remote_tunnel.py`.
+
+**Console anchors re-read at v2.5.1.** The managed-config discovery and the
+managed-policies-first split (`packages/core/src/config.ts:347-360`) are
+unchanged; the remote-config allow-list (`packages/core/src/config/
+integration.ts:32-38`) still carries only providers, mcp, policies and
+websearch; the Console instruction and skill adds are still at
+`opencode.ts:513-514`. `packages/core/src/config/discovery.ts` no longer
+matches the v2.4.4 line numbers cited in the Dockerfile comment, so the
+comment now names the file without them.
+
+**WI#369 typecheck compiler.** v2.5.1 still pins `@typescript/native` as
+`npm:typescript@7.1.0-beta` in the root catalog; the gate is unchanged. The
+bridge's six SDK method paths and all eight event literals are still members
+of the pinned generated client and `V2Event` union.
+
+**Gates re-run on the new pin (source level, no image).**
+`compile_out_remote_tunnel.py` against the real v2.5.1 tree: registry,
+digests, watch gate, MCP compile-out and tunnel stub all pass (exit 0), and
+the same script still exits 0 on the v2.4.4 tree as a control.
+`compile_out_remote_tunnel_test.py` 35/35 and `exposure_policy_assert_test.py`
+97/97 pass. `.gitlab/scripts/check-worker-exposure-policy.sh` and
+`.gitlab/scripts/validate_config.py` pass, and `.gitlab/tests/test_goal1_ci.py`
+passes 348 tests. `bash ic/scripts/check-mt-admin.sh` is not affected: this
+change touches no mt-admin file.
+
+**Not re-run here — the image gates.** `worker_ssh_client_smoke`, the
+out-of-band exposure verification, the typed-inspect static pin and the
+protected candidate/rebuild digest match all need the built v2.5.1 image and
+the protected pipeline; they are the MR pipeline's jobs, not this branch's.
+The WI#1164 Console instruction control stays open at v2.4.4 and is unchanged
+by this bump: no pinned-image rerun is claimed here.
