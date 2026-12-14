@@ -2150,6 +2150,70 @@ Local verification produced rootless candidate `sha256:5555282843d259037f5fee643
 
 These are source-review and local rootless results, not claims of protected publication or live gateway inference. The protected candidate/rebuild digest match, protected out-of-band exposure verification, CRITICAL scan, and disposable-tenant TensorZero smoke remain required on the exact head.
 
+### WI#1168 application-side ws assessment (GHSA-37g9-w4hg-h9qr) — repin pending upstream merge
+
+The v2.2.5.0 crate audit (WI #1156) measured `ws 8.21.0` at
+`/opt/lunardepth/node_modules/ws/package.json` in the LunarDepth worker image.
+It is a **separate copy** from the two bridge copies under `/app/scripts`
+(both `8.21.1` before this item, `8.23.2` after it), it comes from the upstream
+`deepseek-harness/pnpm-lock.yaml`, and **the bridge locks cannot change it**.
+This section records the application disposition independently of the bridge
+bearer checks, as WI #1168 requires.
+
+**Reachability: reachable, not a transitive non-issue.** At the pinned
+`30dd277ec`, `deepseek-harness/packages/api/lunarwing-worker/src/server.ts:37`
+constructs `new WebSocketServer({ noServer: true, maxPayload: options.maxFrameBytes, ... })`
+and that package is deployed into the image by
+`build-exe-for-python-sdk.ts --deploy-to=/opt/lunardepth`. The advisory's
+mechanism is a server-side unbounded automatic pong, so the shipped shape
+matches. The package declares `ws: ^8.21.0` directly in both
+`packages/api/lunarwing-worker/package.json` and
+`packages/bundle/lunarwing-worker/package.json`; the lock resolved `8.21.0`
+for every importer, the `openai@6.40.0` optional peer, and the
+`@earendil-works/pi-ai@0.87.1` peer suffix.
+
+**Mitigations present, and their limits.** `server.ts:114` calls
+`validBearer(request.headers.authorization, this.options.authToken)` and
+rejects the upgrade with 401 before `handleUpgrade` at `:122`, so no socket
+exists unauthenticated; `maxPayload` is set from `options.maxFrameBytes`. The
+bind is container-loopback (`127.0.0.1:19091`) behind the task-runner Unix
+socket, and only the bridge publishes anything. **Neither the bearer check nor
+the frame cap bounds the pong path**, so the exposure is not zero — but it is
+not an unauthenticated internet-facing DoS either. This is why the item is
+Medium for the bridges and the application copy is still a HIGH advisory with
+real reachability.
+
+**Fix (upstream, in flight).** [lunardepth !52](https://git.lunarwing.org/lunarwing/lunardepth/-/merge_requests/52)
+adds a `pnpm` override `ws: 8.23.2` — the same shape as the existing
+`cross-spawn: 7.1.2` pin — and regenerates the lock at `55bae6355c5da12974083495f397da4e7aa63805`.
+`ws@8.21.0` is gone from the lock entirely. Verified with pnpm `11.7.0`:
+`pnpm install --frozen-lockfile` leaves `pnpm-lock.yaml` byte-identical
+(sha256 compared before and after) and the tree resolves
+`node_modules/.pnpm/ws@8.23.2` only. `8.23.2` is outside the affected range
+`>=8.0.0 <8.23.0` and was published 2026-12-09, so the 24-hour rule holds.
+
+**The repin is deliberately not in this change.** `LUNARDEPTH_REF` still points
+at `30dd277ec…`; no fixed upstream commit existed to repin to when this item
+ran (upstream `master` was still `30dd277ec…`). Bumping it before !52 merges
+would pin an unreviewed branch head and break the `pnpm install --frozen-lockfile`
+byte-identity gate, and the image cannot be built here to prove the SBOM. The
+repin is a follow-up that must move **every** inventory together:
+`lunardepth4lunarwing/Dockerfile` (`ARG LUNARDEPTH_REF`),
+`.gitlab/scripts/build-worker-image.sh` (`source_ref` and `build_args`),
+`.gitlab/scripts/validate_config.py:2922,2932`,
+`.gitlab/go/dockerfile-parse/lunardepth.go` and its test,
+`lunardepth4lunarwing/scripts/{exposure_policy_assert.py:127,image_config_policy.py:55,image_config_policy_test.py:27,runtime_smoke_entrypoint.sh:46,55}`,
+plus `lunardepth4lunarwing/{AGENTS.md,README.md}` and this file's provenance
+section. It must then confirm both ancestry markers
+(`17aef23e05cc…`, `8c610180c84a…`) are still ancestors and that the WI#902
+patch still applies.
+
+**Verification still required after the repin.** Inspect the rebuilt image's
+`worker-sbom.cdx.json` by package **and path**, including
+`/opt/lunardepth/node_modules/ws` and both `/app/scripts/node_modules/ws`
+copies. `.gitlab/ci/containers.yml:166` fails only on CRITICAL, so a HIGH
+advisory can coexist with a green scan.
+
 ### WI#1008 bump to 30dd277ec (cross-spawn 7.1.2; npm removed from the runtime stage)
 
 `worker-lunardepth-scan` failed its Trivy CRITICAL gate on CVE-2026-137199
