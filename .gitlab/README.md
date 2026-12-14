@@ -646,6 +646,12 @@ host's concurrent builds before retrying manually.
   `ic/crates` only; test bodies are excluded via the `#[test]`-attribute and
   `mod tests` walk in `ic/scripts/check_no_panics.py`, and cargo-fuzz targets
   under `fuzz/fuzz_targets/` are skipped outright as test-only harness code.
+  The walk also resolves each changed file's declaring parent (`mod.rs`, the
+  `<name>.rs` sibling, or the crate root for a `src/` directory): a module
+  declared behind a `#[cfg(test)]` gate in that parent (e.g. `#[cfg(test)] pub
+  mod testing;` in `ic/src/lib.rs`) is test-only as a whole, so its helpers
+  need no per-line `// safety:` explanations. Modules the parent declares
+  without such a gate stay fully checkable.
 - `standalone-deliverables` verifies locked Cargo metadata for every unit
   selected for that job in `.gitlab/deliverables.json`. Every non-vendor
   lockfile must be classified: Cargo roots belong in `deliverables`, while
