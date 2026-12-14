@@ -928,10 +928,16 @@ async fn handle_pairing_request(
             reason: format!("failed to create pairing request: {e}"),
         })?;
 
+    // WI#1170: the code is never a field of a diagnostic event. It is eight
+    // bytes, under the log scrubber's 12-byte literal-match floor, so every
+    // sink (stderr, the sandbox copy, the SSE stream and its history) would
+    // carry it verbatim — and the event fires before the `created` check, so
+    // repeat requests re-emitted the existing code. A log reader does not
+    // need the authorization of the operator who approves pairing.
     tracing::info!(
         sender = %sender_bare,
-        code = %result.code,
         created = result.created,
+        instructions_sent = result.created,
         "XMPP pairing request upserted"
     );
 
