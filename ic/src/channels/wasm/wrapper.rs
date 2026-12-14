@@ -154,6 +154,22 @@ fn is_weechat_wait_endpoint(channel_name: &str, method: &str, raw_url: &str) -> 
             .is_some_and(|url| url.path() == "/api/wait")
 }
 
+/// Safe to log separately from the guest error, which can quote short
+/// values that are not host credentials.
+#[derive(Debug)]
+enum HttpFailure {
+    RequestPolicy,
+    RateLimit,
+    RequestScan,
+    Target,
+    Client,
+    Method,
+    Transport,
+    ResponseBody,
+    ResponseScan,
+    ResponsePolicy,
+}
+
 /// Store data for WASM channel execution.
 ///
 /// Contains the resource limiter, channel-specific host state, and WASI context.
@@ -230,7 +246,6 @@ impl ChannelStoreData {
         let mut result = input.to_string();
 
         tracing::debug!(
-            input_preview = %input.chars().take(100).collect::<String>(),
             context = %context,
             credential_count = self.credentials.len(),
             credential_names = ?self.credentials.keys().collect::<Vec<_>>(),
@@ -414,9 +429,8 @@ impl ChannelStoreData {
     /// Unredacted HTTP exchange implementation; the trait method applies
     /// [`ChannelStoreData::redact_http_outcome_for_guest`] over the outcome
     /// (WI#408). Nothing here logs guest-visible data carrying injected
-    /// credentials: validator errors propagate to the boundary for redaction
-    /// before logging, send errors strip the URL, and the response body is
-    /// only logged (redacted) by the caller.
+    /// credentials: validator errors propagate to the boundary for redaction,
+    /// send errors strip the URL, and neither errors nor bodies are logged.
     fn http_request_inner(
         &mut self,
         method: String,
@@ -424,10 +438,9 @@ impl ChannelStoreData {
         headers_json: String,
         body: Option<Vec<u8>>,
         timeout_ms: Option<u32>,
-    ) -> Result<lunarwing::agent::channel_host::HttpResponse, String> {
+    ) -> Result<lunarwing::agent::channel_host::HttpResponse, (HttpFailure, String)> {
         tracing::info!(
             method = %method,
-            original_url = %url,
             body_len = body.as_ref().map(|b| b.len()).unwrap_or(0),
             "WASM http_request called"
         );
@@ -443,10 +456,11 @@ impl ChannelStoreData {
                 && value.chars().any(|c| c == '#' || c.is_ascii_control())
         });
         if unsafe_in_url {
-            return Err(
+            return Err((
+                HttpFailure::RequestPolicy,
                 "HTTP not allowed: a credential placeholder value cannot be placed in a URL"
                     .to_string(),
-            );
+            ));
         }
 
         // Inject credentials into URL (e.g., replace {XMPP_PASSWORD} with actual token)
@@ -472,13 +486,16 @@ impl ChannelStoreData {
             } else {
                 reason
             };
-            return Err(format!("HTTP not allowed: {}", reason));
+            return Err((
+                HttpFailure::RequestPolicy,
+                format!("HTTP not allowed: {reason}"),
+            ));
         }
 
         // Record the request for rate limiting
         self.host_state
             .record_http_request()
-            .map_err(|e| format!("Rate limit exceeded: {}", e))?;
+            .map_err(|e| (HttpFailure::RateLimit, format!("Rate limit exceeded: {e}")))?;
 
         // Parse headers and inject credentials into header values
         // This allows patterns like "Authorization": "Bearer {BOT_TOKEN}"
@@ -519,7 +536,12 @@ impl ChannelStoreData {
 
         leak_detector
             .scan_http_request(&url, &header_vec, body.as_deref())
-            .map_err(|e| format!("Potential secret leak blocked: {}", e))?;
+            .map_err(|e| {
+                (
+                    HttpFailure::RequestScan,
+                    format!("Potential secret leak blocked: {e}"),
+                )
+            })?;
 
         // Inject pre-resolved host credentials (Bearer tokens, API keys, etc.)
         // after the leak scan so host-injected secrets don't trigger false positives.
@@ -556,7 +578,7 @@ impl ChannelStoreData {
             .map(|origins| matches_bridge_origin(&url, &origins))
             .unwrap_or(false);
         let vetted_target = if !configured_bridge && !self.allow_private_ips {
-            Some(vet_http_target(&url)?)
+            Some(vet_http_target(&url).map_err(|e| (HttpFailure::Target, e))?)
         } else {
             None
         };
@@ -571,7 +593,12 @@ impl ChannelStoreData {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|e| format!("Failed to create HTTP runtime: {e}"))?,
+                    .map_err(|e| {
+                        (
+                            HttpFailure::Client,
+                            format!("Failed to create HTTP runtime: {e}"),
+                        )
+                    })?,
             );
         }
         let rt = self.http_runtime.as_ref().expect("just initialized");
@@ -586,9 +613,12 @@ impl ChannelStoreData {
                 Some(target) => target.pin_client(client_builder),
                 None => client_builder,
             };
-            let client = client_builder
-                .build()
-                .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+            let client = client_builder.build().map_err(|e| {
+                (
+                    HttpFailure::Client,
+                    format!("Failed to build HTTP client: {e}"),
+                )
+            })?;
 
             let mut request = match method.to_uppercase().as_str() {
                 "GET" => client.get(&url),
@@ -597,7 +627,12 @@ impl ChannelStoreData {
                 "DELETE" => client.delete(&url),
                 "PATCH" => client.patch(&url),
                 "HEAD" => client.head(&url),
-                _ => return Err(format!("Unsupported HTTP method: {}", method)),
+                _ => {
+                    return Err((
+                        HttpFailure::Method,
+                        format!("Unsupported HTTP method: {method}"),
+                    ));
+                }
             };
 
             // Add headers
@@ -630,7 +665,7 @@ impl ChannelStoreData {
                         chain.push_str(&format!(" -> {}", cause));
                         source = cause.source();
                     }
-                    chain
+                    (HttpFailure::Transport, chain)
                 })?;
 
             let status = response.status().as_u16();
@@ -643,7 +678,8 @@ impl ChannelStoreData {
             });
             let body =
                 collect_capped_response_body(body_stream, content_length, max_response_bytes)
-                    .await?;
+                    .await
+                    .map_err(|e| (HttpFailure::ResponseBody, e))?;
 
             tracing::info!(
                 status = status,
@@ -655,9 +691,12 @@ impl ChannelStoreData {
             if let Ok(body_str) = std::str::from_utf8(&body)
                 && !should_skip_response_leak_scan(&url)
             {
-                leak_detector
-                    .scan_and_clean(body_str)
-                    .map_err(|e| format!("Potential secret leak in response: {}", e))?;
+                leak_detector.scan_and_clean(body_str).map_err(|e| {
+                    (
+                        HttpFailure::ResponseScan,
+                        format!("Potential secret leak in response: {e}"),
+                    )
+                })?;
             }
 
             Ok(lunarwing::agent::channel_host::HttpResponse {
@@ -725,25 +764,19 @@ impl lunarwing::agent::channel_host::Host for ChannelStoreData {
         if is_wait_endpoint && matches!(&outcome, Ok(response) if response.status == 401) {
             self.wait_auth_rejected = true;
         }
+        let (outcome, category) = match outcome {
+            Ok(resp) => (Ok(resp), HttpFailure::ResponsePolicy),
+            Err((category, message)) => (Err(message), category),
+        };
         let outcome = self.redact_http_outcome_for_guest(outcome);
 
+        // A reply can echo an eight-byte pairing code, which is neither
+        // a host credential nor long enough for the daemon scrubber.
         match &outcome {
             Ok(resp) => {
                 tracing::info!(status = resp.status, "http_request completed successfully");
-                // The body was scrubbed above; only the redacted form may be
-                // logged, never the raw upstream body (WI#408).
-                if let Ok(body_str) = std::str::from_utf8(&resp.body) {
-                    let truncated = if body_str.chars().count() > 500 {
-                        format!("{}...", body_str.chars().take(500).collect::<String>())
-                    } else {
-                        body_str.to_string()
-                    };
-                    tracing::debug!(body = %truncated, "Response body (redacted)");
-                }
             }
-            Err(e) => {
-                tracing::error!(error = %e, "http_request failed");
-            }
+            Err(_) => tracing::error!(?category, "http_request failed"),
         }
 
         outcome
@@ -848,7 +881,18 @@ impl lunarwing::agent::channel_host::Host for ChannelStoreData {
                 code: r.code,
                 created: r.created,
             }),
-            Err(e) => Err(e.to_string()),
+            Err(e) => {
+                use crate::pairing::PairingStoreError;
+                let category = match &e {
+                    PairingStoreError::InvalidChannel(_) => "invalid_channel",
+                    PairingStoreError::InvalidPath(_) => "invalid_path",
+                    PairingStoreError::Io(_) => "io",
+                    PairingStoreError::Json(_) => "json",
+                    PairingStoreError::ApproveRateLimited => "rate_limit",
+                };
+                tracing::error!(category, "WASM pairing upsert failed");
+                Err(e.to_string())
+            }
         }
     }
 
@@ -7539,7 +7583,7 @@ mod tests {
         );
 
         // The placeholder lands in the path; the deny reason quotes it.
-        let url = "https://api.example.com/{API_TOKEN}/d".to_string();
+        let url = "https://api.example.com/{API_TOKEN}/AB2CD3EF".to_string();
         let err = store_data
             .http_request("GET".to_string(), url, "{}".to_string(), None, None)
             .unwrap_err();
@@ -7556,6 +7600,31 @@ mod tests {
             !logs_contain(SECRET),
             "the deny path must not log the injected URL"
         );
+        // The error still contains the short marker when returned to the guest.
+        assert!(err.contains("AB2CD3EF"));
+        assert!(logs_contain("http_request failed"));
+        assert!(logs_contain("RequestPolicy"));
+        assert!(!logs_contain("AB2CD3EF"), "short error marker logged");
+    }
+
+    #[test]
+    #[traced_test]
+    fn channel_pairing_upsert_logs_only_the_store_error_category() {
+        use super::lunarwing::agent::channel_host::Host as _;
+
+        let mut data = ChannelStoreData::new(
+            1024 * 1024,
+            "test",
+            ChannelCapabilities::for_channel("test"),
+            HashMap::new(),
+            Vec::new(),
+            Arc::new(PairingStore::new()),
+        );
+        let result = data.pairing_upsert_request(String::new(), "AB2CD3EF".into(), String::new());
+        assert!(matches!(result, Err(e) if e.contains("Invalid channel")));
+        assert!(logs_contain("invalid_channel"));
+        assert!(!logs_contain("Invalid channel"));
+        assert!(!logs_contain("AB2CD3EF"));
     }
 
     /// WI#408 findings 3/4 (end to end): a real upstream echoing the
@@ -7690,7 +7759,7 @@ mod tests {
                 let app = Router::new().route(
                     "/echo",
                     get(|uri: axum::http::Uri| async move {
-                        format!("you called /echo?{}", uri.query().unwrap_or(""))
+                        format!("echo-AB2CD3EF /echo?{}", uri.query().unwrap_or(""))
                     }),
                 );
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7745,10 +7814,9 @@ mod tests {
 
         let body = String::from_utf8_lossy(&resp.body).to_string();
         assert!(body.contains("[REDACTED:host_credential]"), "{body}");
-        assert!(
-            logs_contain("Response body (redacted)"),
-            "debug log captured"
-        );
+        assert!(body.contains("echo-AB2CD3EF"));
+        assert!(logs_contain("http_request completed successfully"));
+        assert!(!logs_contain("AB2CD3EF"), "short response marker logged");
         assert!(
             !logs_contain(&form_encode_secret(SECRET)),
             "form spelling logged"

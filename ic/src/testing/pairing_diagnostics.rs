@@ -249,14 +249,6 @@ pub(crate) fn assert_positive_control(capture: &mut DiagnosticCapture) {
     }
 }
 
-/// The record a WASM pairing producer must produce for a lifecycle log line:
-/// the sender and the creation state, never the code. The two shipped guests
-/// (darkirc and the WeeChat relay) format their line exactly this way, so a
-/// guest that regressed to interpolating the code fails the regression below.
-pub(crate) fn guest_pairing_record(nick: &str, created: bool) -> String {
-    format!("Pairing request for '{nick}': created={created}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,48 +288,146 @@ mod tests {
         format!("{}{}", "AB2", "CD3EF")
     }
 
-    fn guest_entry(message: String) -> LogEntry {
-        LogEntry {
-            level: LogLevel::Info,
-            message,
-            timestamp_millis: 0,
+    // Compile both shipped producers with the WIT upsert/log imports replaced
+    // by a thread-local host. Only the outbound transport is a closure.
+    mod darkirc {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../darkirc_channel_for_lunarwing/darkirc/src/pairing.rs"
+        ));
+    }
+
+    mod weechat {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lunarwing_weechat_wss/weechat_relay/src/pairing.rs"
+        ));
+    }
+
+    mod channel_host {
+        use std::cell::RefCell;
+
+        use super::{LogEntry, synthetic_code};
+        pub(super) use crate::tools::wasm::LogLevel;
+
+        pub(super) struct PairingUpsertResult {
+            pub code: String,
+            pub created: bool,
+        }
+
+        thread_local! {
+            pub(super) static LOGS: RefCell<Vec<LogEntry>> = const { RefCell::new(Vec::new()) };
+            pub(super) static UPSERT: RefCell<Option<(&'static str, Option<bool>)>> = const { RefCell::new(None) };
+        }
+
+        pub(super) fn pairing_upsert_request(
+            channel: &str,
+            principal: &str,
+            meta_json: &str,
+        ) -> Result<PairingUpsertResult, String> {
+            let (expected, created) = UPSERT.take().expect("unexpected upsert");
+            assert_eq!(channel, expected);
+            assert_eq!(principal, "principal");
+            let meta: serde_json::Value = serde_json::from_str(meta_json).expect("guest metadata");
+            assert_eq!(meta["principal"], principal);
+            assert_eq!(meta["nick"], "eve");
+            if channel == "weechat" {
+                assert_eq!(meta["buffer"], "irc.net.eve");
+            }
+            let created = created.ok_or_else(|| format!("upsert echo: {}", synthetic_code()))?;
+            Ok(PairingUpsertResult {
+                code: if created {
+                    synthetic_code()
+                } else {
+                    repeat_code()
+                },
+                created,
+            })
+        }
+
+        pub(super) fn repeat_code() -> String {
+            format!("{}{}", "XY2", "CD3EF")
+        }
+
+        pub(super) fn log(level: LogLevel, message: &str) {
+            LOGS.with_borrow_mut(|logs| {
+                logs.push(LogEntry {
+                    level,
+                    message: message.to_owned(),
+                    timestamp_millis: 0,
+                });
+            });
         }
     }
 
-    /// The two guest producers reach the daemon sinks through
-    /// `channel_host::log` -> `WasmChannel::log_callback_entries`, not through
-    /// a native tracing site. Draining a first and a repeat record through
-    /// that real path must put the lifecycle line in every sink and leave the
-    /// code out of all of them.
-    #[test]
-    fn guest_pairing_records_reach_every_sink_without_the_code() {
+    fn check_guest(channel: &'static str, fail_send: bool) {
         let code = synthetic_code();
-        assert_eq!(code.len(), 8, "ordinary pairing codes are eight bytes");
         let mut capture = DiagnosticCapture::new();
         let guard = capture.install();
-
-        for channel in ["darkirc", "weechat_relay"] {
-            for created in [true, false] {
-                let record = guest_pairing_record("eve", created);
-                assert!(
-                    !record.contains(&code),
-                    "a guest record must never carry the code"
-                );
-                WasmChannel::drain_guest_logs_for_test(channel, vec![guest_entry(record)]);
+        for created in [Some(true), Some(false), None] {
+            channel_host::UPSERT.set(Some((channel, created)));
+            let mut sent = false;
+            let send = |reply: &str| {
+                sent = true;
+                assert!(reply.contains(&format!("lunarwing pairing approve {channel} {code}")));
+                if fail_send {
+                    return Err(format!("upstream echo: {reply}"));
+                }
+                Ok(())
+            };
+            match channel {
+                "darkirc" => darkirc::request("eve", "principal", send),
+                "weechat" => weechat::request("irc.net.eve", "eve", "principal", send),
+                _ => unreachable!(),
             }
+            assert!(channel_host::UPSERT.take().is_none());
+            assert_eq!(sent, created == Some(true));
+            let entries = channel_host::LOGS.take();
+            for entry in &entries {
+                assert_absent(channel, &entry.message, &code, "guest log before filtering");
+                assert_absent(
+                    channel,
+                    &entry.message,
+                    &channel_host::repeat_code(),
+                    "repeat code",
+                );
+                assert_absent(channel, &entry.message, "echo:", "upstream error text");
+            }
+            WasmChannel::drain_guest_logs_for_test(channel, entries);
         }
         capture.emit_scrubber_control();
         drop(guard);
 
         for (sink, text) in capture.sink_texts() {
-            assert_count(sink, &text, "Pairing request for 'eve'", 4, "guest record");
-            assert_present(sink, &text, "created=true", "first-request state");
-            assert_present(sink, &text, "created=false", "repeat-request state");
-            assert_present(sink, &text, "darkirc", "channel name");
-            assert_present(sink, &text, "weechat_relay", "channel name");
+            assert_count(sink, &text, "Pairing request for 'eve'", 2, "guest record");
+            assert_count(sink, &text, "created=true", 1, "first-request state");
+            assert_count(sink, &text, "created=false", 1, "repeat-request state");
+            assert_count(sink, &text, "Pairing upsert failed", 1, "upsert failure");
+            assert_count(
+                sink,
+                &text,
+                "Failed to send pairing reply",
+                usize::from(fail_send),
+                "send failure",
+            );
+            assert_present(sink, &text, channel, "channel name");
             assert_absent(sink, &text, &code, "pairing code");
+            assert_absent(sink, &text, &channel_host::repeat_code(), "repeat code");
+            assert_absent(sink, &text, "lunarwing pairing approve", "pairing reply");
         }
         assert_positive_control(&mut capture);
+    }
+
+    #[test]
+    fn darkirc_pairing_producer_and_drain_keep_the_code_private() {
+        check_guest("darkirc", false);
+        check_guest("darkirc", true);
+    }
+
+    #[test]
+    fn weechat_pairing_producer_and_drain_keep_the_code_private() {
+        check_guest("weechat", false);
+        check_guest("weechat", true);
     }
 
     /// A guest that regressed to logging the code must be caught by the same
@@ -348,7 +438,8 @@ mod tests {
         let leaked = format!("Pairing request for 'eve': code {code}");
         let mut capture = DiagnosticCapture::new();
         let guard = capture.install();
-        WasmChannel::drain_guest_logs_for_test("darkirc", vec![guest_entry(leaked)]);
+        channel_host::log(LogLevel::Info, &leaked);
+        WasmChannel::drain_guest_logs_for_test("darkirc", channel_host::LOGS.take());
         drop(guard);
 
         for (sink, text) in capture.sink_texts() {

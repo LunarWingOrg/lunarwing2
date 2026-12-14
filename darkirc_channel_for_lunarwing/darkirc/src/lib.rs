@@ -35,6 +35,9 @@ use exports::lunarwing::agent::channel::{
     StatusType, StatusUpdate,
 };
 use lunarwing::agent::channel_host::{self, EmittedMessage};
+use pairing::CHANNEL_NAME;
+
+mod pairing;
 
 // === Adapter API Types ===
 
@@ -190,8 +193,6 @@ fn darkirc_principal(nick: &str) -> String {
 }
 
 // === Workspace Paths (Tenant-Aware) ===
-
-const CHANNEL_NAME: &str = "darkirc";
 
 // NEW: Tenant-aware path helpers
 fn adapter_url_path(tenant_id: &str) -> String {
@@ -541,51 +542,12 @@ fn handle_inbound_dm(msg: &AdapterMessage) {
 
         if !is_allowed {
             if dm_policy == "pairing" {
-                let meta = serde_json::json!({ "nick": nick, "principal": principal }).to_string();
-
-                match channel_host::pairing_upsert_request(CHANNEL_NAME, &principal, &meta) {
-                    Ok(result) => {
-                        // The code is never part of a log line: it is eight
-                        // bytes, under the daemon log scrubber's 12-byte
-                        // literal-match floor, and this record is drained into
-                        // a tracing INFO event that reaches the sandbox-visible
-                        // log copy. A repeat request re-reads the stored code,
-                        // so the lifecycle record carries only the nick and
-                        // whether the request was created.
-                        channel_host::log(
-                            channel_host::LogLevel::Info,
-                            &format!(
-                                "Pairing request for '{}': created={}",
-                                nick, result.created
-                            ),
-                        );
-
-                        if result.created {
-                            let adapter_url =
-                                channel_host::workspace_read(&adapter_url_path(&tenant_id))
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_default();
-
-                            let reply = format!(
-                                "To pair with this agent, run: lunarwing pairing approve darkirc {}",
-                                result.code
-                            );
-
-                            if let Err(e) = adapter_send(&adapter_url, nick, &reply) {
-                                channel_host::log(
-                                    channel_host::LogLevel::Error,
-                                    &format!("Failed to send pairing reply: {}", e),
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        channel_host::log(
-                            channel_host::LogLevel::Error,
-                            &format!("Pairing upsert failed: {}", e),
-                        );
-                    }
-                }
+                pairing::request(nick, &principal, |reply| {
+                    let adapter_url = channel_host::workspace_read(&adapter_url_path(&tenant_id))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    adapter_send(&adapter_url, nick, reply)
+                });
             } else {
                 channel_host::log(
                     channel_host::LogLevel::Debug,

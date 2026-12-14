@@ -2839,6 +2839,8 @@ mod tests {
         assert!(ctx.is_empty());
     }
 
+    const RPC_ERROR_MARKER: &str = "synthetic-rpc-failure-body";
+
     /// Loopback stand-in for the signal-cli daemon's JSON-RPC endpoint.
     ///
     /// Accepts one connection per request, reads the headers and the body
@@ -2869,7 +2871,15 @@ mod tests {
                         if let Ok(mut sink) = sink.lock() {
                             sink.push(body);
                         }
-                        let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                        let payload = if status.starts_with('2') {
+                            ""
+                        } else {
+                            RPC_ERROR_MARKER
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{payload}",
+                            payload.len()
+                        );
                         let _ = conn.write_all(response.as_bytes()).await;
                         let _ = conn.flush().await;
                     });
@@ -3062,6 +3072,7 @@ mod tests {
                 "failed to send pairing reply",
                 "pairing reply failure diagnostic",
             );
+            pairing_diagnostics::assert_absent(sink, &text, RPC_ERROR_MARKER, "RPC error body");
             pairing_diagnostics::assert_absent(sink, &text, &code, "pairing code");
             pairing_diagnostics::assert_absent(
                 sink,
