@@ -83,7 +83,7 @@ if mode == "fail_snapshot_killed_once" and count == 1:
     print('error: failed to solve: process "/bin/sh -c set -eu;     rm -f /etc/apt/sources.list.d/debian.sources;     printf \\'%s\\\\n\\'       \\\\"deb http://snapshot.debian.org/archive/debian/${{DEBIAN_SNAPSHOT}}/ trixie main\\\\"       > /etc/apt/sources.list;     timeout 240 apt-get update" did not complete successfully: exit code: 137', file=sys.stderr)
     sys.exit(1)
 if mode == "fail_snapshot_timeout_once" and count == 1:
-    print('ERROR: failed to solve: process "/bin/sh -c timeout 600 apt-get install from snapshot.debian.org" did not complete successfully: exit code: 124', file=sys.stderr)
+    print('ERROR: failed to solve: process "/bin/sh -c timeout 1200 apt-get install from snapshot.debian.org" did not complete successfully: exit code: 124', file=sys.stderr)
     sys.exit(1)
 if mode == "fail_compile_killed_after_snapshot_header":
     print('#7 [runtime 2/18] RUN set -eu; printf "deb http://snapshot.debian.org/archive/debian/..."', file=sys.stderr)
@@ -572,13 +572,15 @@ for index, argument in enumerate(args):
                         expected_retries = 3 if line.startswith("      ") else 0
                         self.assertIn(f"Acquire::Retries={expected_retries}", line)
                     elif " install" in line:
-                        # Base and runtime installs keep the 600 s limit; the
+                        # Base and runtime installs keep the 1200 s limit
+                        # (WI#1176: a contended dpkg unpack on runner 13
+                        # needed 563-598 s against the old 600 s bound); the
                         # WITH_TOOLCHAINS install (six-space continuation) gets
                         # 1800 s because build-essential/clang are far larger.
                         if line.startswith("      "):
                             self.assertIn("timeout -k 30 1800 apt-get -o ", line)
                         else:
-                            self.assertIn("timeout -k 30 600 apt-get -o ", line)
+                            self.assertIn("timeout -k 30 1200 apt-get -o ", line)
                         if "Acquire::Retries=0" in line:
                             self.assertIn("--no-install-recommends apt;", line)
                         else:
