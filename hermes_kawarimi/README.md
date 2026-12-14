@@ -77,6 +77,27 @@ Frontmatter is translated between two different contracts:
 When a skill carries no triggers, keywords are **synthesized** from its name and
 description so it stays selectable. Every lossy step is reported.
 
+**Scalar quoting (WI#1175).** Emitted frontmatter is written for
+`ic/src/skills/parser.rs`, which parses it with `serde_norway` (libyaml, YAML
+1.1). A value is therefore emitted plain only when it provably loads back as
+the same string — a restricted charset, no leading indicator (`- `, `? `,
+`: `, `,`, `#`, ...), no YAML 1.1 boolean/null word, and a dotted version
+(`1.2.3`) when it starts with a digit. Everything else is double-quoted, with
+DEL, the C1 controls (including NEL U+0085), LS U+2028 and PS U+2029 escaped:
+emitted raw, those line-break characters turn a following `---` into a document
+separator and silently drop the `activation` and `metadata.openclaw.requires`
+gating blocks, and a leading `- `/`? ` makes the whole `SKILL.md` unparseable.
+`skills_mapper_tests.py` asserts the round trip — `yaml.safe_load` of the
+emitted frontmatter equals the manifest the mapper intended — plus a negative
+control that fails if the quoting rule is reverted.
+
+**Known gap — version is read as a resolved YAML value.** `skills_extract.parse_frontmatter`
+loads the *source* frontmatter with `yaml.safe_load`, so an unquoted source
+`version: 1.10` arrives as the float `1.1` and is emitted as `1.1` (quoting on
+the write side cannot recover the lost digit). Only a quoted source
+`version: '1.10'` survives; `1.2.3` is unaffected. Fixing it means preserving
+the source scalar as text at load time — tracked separately from WI#1175.
+
 **Archived skills.** Dot-directories at the skills root (`.archive/`, ...) hold
 retired skills and are **skipped by default** — importing them would resurrect
 everything the agent ever retired. Pass `--include-archived` to take them too.
