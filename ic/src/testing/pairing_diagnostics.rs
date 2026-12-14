@@ -142,6 +142,18 @@ impl DiagnosticCapture {
         ]
     }
 
+    /// Wait until the on-disk copy shows `marker`, so a test that depends on a
+    /// spawned producer does not race the capture. Returns whether it did.
+    pub(crate) async fn wait_for_sandbox_marker(&self, marker: &str) -> bool {
+        for _ in 0..200 {
+            if self.sandbox_log_text().contains(marker) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
     fn stderr_text(&self) -> String {
         let bytes = self
             .stderr

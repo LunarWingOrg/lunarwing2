@@ -1416,7 +1416,12 @@ async fn sse_listener(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+    use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
 
     fn make_config() -> SignalConfig {
         SignalConfig {
@@ -2832,5 +2837,280 @@ mod tests {
         });
         let ctx = ch.conversation_context(&metadata);
         assert!(ctx.is_empty());
+    }
+
+    /// Loopback stand-in for the signal-cli daemon's JSON-RPC endpoint.
+    ///
+    /// Accepts one connection per request, reads the headers and the body
+    /// announced by `Content-Length`, answers `status`, and appends the
+    /// request body to `bodies`. Bodies are held in memory only and are never
+    /// printed by an assertion.
+    struct RpcStub {
+        url: String,
+        bodies: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RpcStub {
+        async fn start(status: &'static str) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&bodies);
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    let sink = Arc::clone(&sink);
+                    tokio::spawn(async move {
+                        let Some(len) = read_request(&mut conn).await else {
+                            return;
+                        };
+                        let raw = read_body(&mut conn, len).await;
+                        let body = String::from_utf8_lossy(&raw).into_owned();
+                        if let Ok(mut sink) = sink.lock() {
+                            sink.push(body);
+                        }
+                        let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                        let _ = conn.write_all(response.as_bytes()).await;
+                        let _ = conn.flush().await;
+                    });
+                }
+            });
+            Self { url, bodies }
+        }
+
+        fn bodies(&self) -> Vec<String> {
+            self.bodies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    /// Read one request head; returns the announced content length.
+    async fn read_request(conn: &mut tokio::net::TcpStream) -> Option<usize> {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0_u8; 2048];
+            let n = conn.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                return Some(content_length_of(&buf[..pos]));
+            }
+        }
+    }
+
+    /// Read a request body of `len` bytes.
+    async fn read_body(conn: &mut tokio::net::TcpStream, len: usize) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(len);
+        while buf.len() < len {
+            let mut chunk = [0_u8; 4096];
+            let Ok(n) = conn.read(&mut chunk).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf.truncate(len);
+        buf
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    fn content_length_of(headers: &[u8]) -> usize {
+        String::from_utf8_lossy(headers)
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    /// Wait until `predicate` holds or the deadline passes, so a test never
+    /// depends on how fast a spawned pairing reply reaches the stub.
+    async fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if predicate() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        predicate()
+    }
+
+    /// A pairing channel on a temporary store, pointed at `http_url`.
+    fn pairing_channel(http_url: &str, dir: &std::path::Path) -> SignalChannel {
+        let mut config = make_config();
+        config.http_url = http_url.to_string();
+        config.allow_from.clear();
+        config.dm_policy = "pairing".to_string();
+        SignalChannel::new_with_pairing_base_dir(config, dir.to_path_buf()).expect("channel")
+    }
+
+    const PAIRING_SENDER: &str = "+19998887777";
+    const PAIRING_MARKER: &str = "Signal: pairing request upserted";
+
+    /// Assert every sink carried both lifecycle records, kept the sender and
+    /// the created transition, and never carried the code or the reply text.
+    /// Messages are value-free: a failure must not print the code.
+    fn assert_pairing_diagnostics(capture: &mut DiagnosticCapture, code: &str) {
+        for (sink, text) in capture.sink_texts() {
+            pairing_diagnostics::assert_count(sink, &text, PAIRING_MARKER, 2, "lifecycle event");
+            pairing_diagnostics::assert_present(sink, &text, "created=true", "first-request state");
+            pairing_diagnostics::assert_present(
+                sink,
+                &text,
+                "created=false",
+                "repeat-request state",
+            );
+            pairing_diagnostics::assert_present(sink, &text, PAIRING_SENDER, "sender");
+            pairing_diagnostics::assert_absent(sink, &text, code, "pairing code");
+            pairing_diagnostics::assert_absent(
+                sink,
+                &text,
+                "lunarwing pairing approve",
+                "pairing reply text",
+            );
+        }
+        pairing_diagnostics::assert_positive_control(capture);
+    }
+
+    /// WI#1170: the pairing code reaches the sender through the pairing reply
+    /// (the intended flow) and must not reach any diagnostic sink — on the
+    /// first request or on a repeat, which re-reads the stored code.
+    #[tokio::test]
+    async fn pairing_request_keeps_the_code_out_of_every_diagnostic_sink() {
+        let stub = RpcStub::start("201 Created").await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let channel = pairing_channel(&stub.url, dir.path());
+        let store = PairingStore::with_base_dir(dir.path().to_path_buf());
+
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install();
+        // The real dispatch path: an unapproved sender under the pairing policy.
+        let first = channel.process_envelope(&make_envelope(Some(PAIRING_SENDER), Some("hi")));
+        let sent_once = wait_until(|| !stub.bodies().is_empty()).await;
+        let repeat = channel.process_envelope(&make_envelope(Some(PAIRING_SENDER), Some("hi")));
+        // Give a second reply a chance to appear before asserting there is none.
+        let sent_twice = wait_until(|| stub.bodies().len() > 1).await;
+        capture.emit_scrubber_control();
+        assert!(
+            capture.wait_for_sandbox_marker(PAIRING_MARKER).await,
+            "the lifecycle event must reach the on-disk copy"
+        );
+        drop(guard);
+
+        assert!(first.is_none(), "pairing-gated DM should be blocked");
+        assert!(repeat.is_none(), "repeat DM should be blocked too");
+        let pending = store.list_pending("signal").expect("pending requests");
+        assert_eq!(pending.len(), 1, "repeat request must not add a record");
+        let code = pending[0].code.clone();
+        assert_eq!(code.len(), 8, "ordinary pairing codes are eight bytes");
+        assert!(sent_once, "first request must send the pairing reply");
+        let bodies = stub.bodies();
+        assert!(
+            bodies[0].contains(&code),
+            "first reply must carry the intended instructions with the code"
+        );
+        assert!(
+            !sent_twice && bodies.len() == 1,
+            "repeat request must not resend instructions"
+        );
+
+        assert_pairing_diagnostics(&mut capture, &code);
+    }
+
+    /// WI#1170: a failed pairing reply must not carry the code into the
+    /// diagnostics either. The reply helper reports the HTTP status alone, so
+    /// an upstream body that echoed the request never reaches a sink.
+    #[tokio::test]
+    async fn failed_pairing_reply_keeps_the_code_out_of_every_diagnostic_sink() {
+        let stub = RpcStub::start("500 Internal Server Error").await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let channel = pairing_channel(&stub.url, dir.path());
+        let store = PairingStore::with_base_dir(dir.path().to_path_buf());
+
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install();
+        let blocked = channel.process_envelope(&make_envelope(Some(PAIRING_SENDER), Some("hi")));
+        let attempted = wait_until(|| !stub.bodies().is_empty()).await;
+        capture.emit_scrubber_control();
+        assert!(
+            capture
+                .wait_for_sandbox_marker("failed to send pairing reply")
+                .await,
+            "the failure diagnostic must reach the on-disk copy"
+        );
+        drop(guard);
+
+        assert!(blocked.is_none(), "pairing-gated DM should be blocked");
+        assert!(attempted, "the pairing reply must have been attempted");
+        let code = store.list_pending("signal").expect("pending")[0]
+            .code
+            .clone();
+
+        for (sink, text) in capture.sink_texts() {
+            pairing_diagnostics::assert_present(
+                sink,
+                &text,
+                "failed to send pairing reply",
+                "pairing reply failure diagnostic",
+            );
+            pairing_diagnostics::assert_absent(sink, &text, &code, "pairing code");
+            pairing_diagnostics::assert_absent(
+                sink,
+                &text,
+                "lunarwing pairing approve",
+                "pairing reply text",
+            );
+        }
+        pairing_diagnostics::assert_positive_control(&mut capture);
+    }
+
+    /// The authorized side of the flow is untouched: after an operator
+    /// approves the pending request the sender is allowed and the record is
+    /// gone.
+    #[tokio::test]
+    async fn pairing_approval_still_authorizes_and_clears_the_request() {
+        let stub = RpcStub::start("201 Created").await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let channel = pairing_channel(&stub.url, dir.path());
+        let store = PairingStore::with_base_dir(dir.path().to_path_buf());
+
+        let blocked = channel.process_envelope(&make_envelope(Some(PAIRING_SENDER), Some("hi")));
+        assert!(blocked.is_none(), "pairing-gated DM should be blocked");
+        let pending = store.list_pending("signal").expect("pending requests");
+        assert_eq!(pending.len(), 1);
+        assert!(
+            !channel.is_sender_allowed_with_pairing(PAIRING_SENDER),
+            "an unapproved sender must stay blocked"
+        );
+
+        store
+            .approve("signal", &pending[0].code)
+            .expect("operator approves");
+        assert!(
+            store
+                .list_pending("signal")
+                .expect("pending requests")
+                .is_empty(),
+            "an approved request must leave the pending list"
+        );
+        assert!(
+            channel.is_sender_allowed_with_pairing(PAIRING_SENDER),
+            "an approved sender must be authorized"
+        );
     }
 }
