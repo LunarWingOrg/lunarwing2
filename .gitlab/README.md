@@ -1352,9 +1352,14 @@ copied directories such as `scripts/` and `config/`.
   Paths start at the lane directory, even with a leading slash (`/README.md`).
   `*` and `?` match within a path component, as in `COPY *.md /app/docs/`.
 - `ci-config` rejects local sources containing `..` path components, brackets,
-  `**`, `$` or backslashes after parsing. Use literal paths or simple wildcard
+  `**`, `$` or backslashes. Shell-form COPY cannot use literal backslashes
+  in operands. Use literal paths or simple wildcard
   patterns instead. A malformed `COPY` also fails validation.
-- `--from=` copies are not local sources. The directory walk excludes
+- Only a nonempty `--from` names a stage or image. An empty value (including
+  `--from=""`) selects the local context in BuildKit and fails validation here.
+  Use a stage name without whitespace. JSON filenames keep embedded
+  whitespace, and a backslash continuation
+  joins the lines without inserting a space. The directory walk excludes
   `target`, `node_modules`, Python bytecode and its caches. Git-ignored paths
   are excluded when Git is available.
 

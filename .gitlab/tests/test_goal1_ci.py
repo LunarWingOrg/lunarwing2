@@ -1453,6 +1453,53 @@ class OpenCodeContextCopyManifestTests(unittest.TestCase):
                 self.assertEqual(self.errors(), [])
                 dockerfile.write_text(original, encoding="utf-8")
 
+    def test_empty_copy_stage_is_not_a_cross_stage_exemption(self):
+        for worker, context in self.LANES:
+            dockerfile = self.root / context / "Dockerfile"
+            original = dockerfile.read_text(encoding="utf-8")
+            for options, expected in (
+                ("--from= ", "empty COPY --from"),
+                ('--from="" ', "empty COPY --from"),
+                ("--from='' ", "empty COPY --from"),
+                ("--chmod=0444  --from=\t", "empty COPY --from"),
+                ('--from=" " ', "unsupported COPY --from"),
+                ("--chmod=0444  --from=builder\t", None),
+            ):
+                with self.subTest(worker=worker, options=options):
+                    dockerfile.write_text(
+                        original + f"COPY {options}NOTES.md /app/\n",
+                        encoding="utf-8",
+                    )
+                    errors = self.errors()
+                    if expected is None:
+                        self.assertEqual(errors, [])
+                    else:
+                        prefix = f"{worker} cannot inspect Dockerfile COPY inputs: {expected}"
+                        self.assertTrue(any(error.startswith(prefix) for error in errors), errors)
+            dockerfile.write_text(original, encoding="utf-8")
+
+    def test_copy_arguments_retain_filename_whitespace_and_continuations(self):
+        for worker, context in self.LANES:
+            dockerfile = self.root / context / "Dockerfile"
+            original = dockerfile.read_text(encoding="utf-8")
+            (dockerfile.parent / "Guide  v1.md").write_text("fixture", encoding="utf-8")
+            for instruction, name in (
+                ('COPY --chmod=0444  ["Guide  v1.md", "/app/"]', "Guide  v1.md"),
+                ("COPY NOT\\\nES.md /app/", "NOTES.md"),
+                ("COPY entrypoint.sh\\\n  NOT\\\nES.md /app/", "NOTES.md"),
+            ):
+                with self.subTest(worker=worker, instruction=instruction):
+                    dockerfile.write_text(original + instruction + "\n", encoding="utf-8")
+                    path = f"{context}/{name}"
+                    self.assertIn(
+                        f"{worker} worker-inputs manifest omits Dockerfile COPY input {path!r}",
+                        self.errors(),
+                    )
+                    self.entries[worker].append(path)
+                    self.assertEqual(self.errors(), [])
+                    self.entries[worker].remove(path)
+            dockerfile.write_text(original, encoding="utf-8")
+
     def test_dropping_the_dockerfile_row_is_caught(self):
         # AZV-1: the Dockerfile is a build input of its own, not a copy of
         # itself, so no COPY-derived row can stand in for it.
@@ -1515,6 +1562,7 @@ class OpenCodeContextCopyManifestTests(unittest.TestCase):
                 "ARG MANUAL=NOTES.md\nCOPY ${MANUAL} /app/docs/",
                 'ARG MANUAL=NOTES.md\nCOPY ["$MANUAL", "/app/docs/"]',
                 r'COPY ["NOT\\ES.md", "/app/docs/"]',
+                r"COPY -- NOT\ES.md /app/docs/",
             ):
                 with self.subTest(worker=worker, instruction=instruction):
                     dockerfile.write_text(original + instruction + "\n", encoding="utf-8")

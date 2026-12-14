@@ -2689,28 +2689,38 @@ OPENCODE_MODELS_DEV_BUILD_STEPS = (
 )
 
 
-def dockerfile_instructions(text: str) -> list[str]:
+def dockerfile_instructions(text: str, *, preserve_args: bool = False) -> list[str]:
     """Logical Dockerfile instructions: comment and blank lines dropped (also
     inside a continuation, as Docker does), backslash continuations joined,
     whitespace runs collapsed to one space and the keyword upper-cased, so a
-    pin compares instructions rather than layout."""
+    pin compares instructions rather than layout. COPY readers instead need
+    the actual arguments: continuations don't insert a separator and even
+    consecutive spaces can be part of a JSON filename."""
     instructions: list[str] = []
     current: list[str] = []
+
+    def flush() -> None:
+        if preserve_args:
+            words = "".join(current).split(maxsplit=1)
+        else:
+            words = " ".join(current).split()
+        if words:
+            instructions.append(" ".join([words[0].upper(), *words[1:]]))
+        current.clear()
+
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+        if preserve_args:
+            line = raw.rstrip(" \t")
         if line.endswith("\\"):
             current.append(line[:-1])
             continue
         current.append(line)
-        words = " ".join(current).split()
-        current = []
-        instructions.append(" ".join([words[0].upper(), *words[1:]]))
+        flush()
     if current:
-        words = " ".join(current).split()
-        if words:
-            instructions.append(" ".join([words[0].upper(), *words[1:]]))
+        flush()
     return instructions
 
 
@@ -3080,22 +3090,12 @@ def opencode_builder_script_inputs(text: str) -> set[str]:
     """
     inputs: set[str] = set()
     stage = -1
-    for instruction in dockerfile_instructions(text):
+    for instruction in dockerfile_instructions(text, preserve_args=True):
         if instruction.startswith("FROM "):
             stage += 1
         if stage != 0 or not instruction.startswith("COPY "):
             continue
-        arguments = instruction.removeprefix("COPY ")
-        from_stage = False
-        while arguments.startswith("--"):
-            option, _, arguments = arguments.partition(" ")
-            from_stage |= option.startswith("--from=")
-        if from_stage:
-            continue
-        paths = json.loads(arguments) if arguments.startswith("[") else shlex.split(arguments)
-        if not isinstance(paths, list) or len(paths) < 2 or not all(isinstance(path, str) for path in paths):
-            raise ValueError("COPY must have source paths and a destination")
-        for source in paths[:-1]:
+        for source in dockerfile_copy_paths(instruction) or []:
             path = pathlib.PurePosixPath(source)
             if (len(path.parts) > 1 and path.parts[0] == "scripts"
                     and not source.endswith("/") and not any(char in source for char in "*?[")):
@@ -3116,7 +3116,7 @@ def dockerfile_local_copy_sources(text: str, context: str) -> set[str]:
     """
     sources: set[str] = set()
     prefix = f"{context}/"
-    for instruction in dockerfile_instructions(text):
+    for instruction in dockerfile_instructions(text, preserve_args=True):
         if not instruction.startswith("COPY "):
             continue
         for source in dockerfile_copy_paths(instruction) or []:
@@ -3140,8 +3140,19 @@ def dockerfile_copy_paths(instruction: str) -> list[str] | None:
     """
     arguments = instruction.removeprefix("COPY ")
     while arguments.startswith("--"):
-        option, _, arguments = arguments.partition(" ")
+        option, *rest = arguments.split(maxsplit=1)
+        arguments = rest[0] if rest else ""
+        if option == "--":
+            break
         if option.startswith("--from="):
+            # BuildKit dispatches an empty From to the local build context.
+            # Reject it rather than dropping a required manifest row.
+            try:
+                stage = shlex.split(option)
+            except ValueError:
+                raise ValueError("unsupported COPY --from: use one name without whitespace") from None
+            if stage == ["--from="]:
+                raise ValueError("empty COPY --from")
             return None
     if arguments.startswith("["):
         try:
@@ -3149,6 +3160,10 @@ def dockerfile_copy_paths(instruction: str) -> list[str] | None:
         except ValueError as exc:
             raise ValueError(f"COPY JSON form does not parse: {exc}") from None
     else:
+        # shlex would otherwise remove a literal backslash before the
+        # unsupported-source check, including after the option terminator.
+        if "\\" in arguments:
+            raise ValueError("unsupported local COPY source or destination: literal backslash")
         paths = shlex.split(arguments)
     if (
         not isinstance(paths, list)
@@ -3197,7 +3212,7 @@ def context_local_copy_sources(text: str, context: str) -> set[str]:
     """
     base = pathlib.PurePosixPath(context)
     sources: set[str] = set()
-    for instruction in dockerfile_instructions(text):
+    for instruction in dockerfile_instructions(text, preserve_args=True):
         if not instruction.startswith("COPY "):
             continue
         for source in dockerfile_copy_paths(instruction) or []:
