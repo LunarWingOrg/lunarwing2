@@ -1444,6 +1444,7 @@ class OpenCodeContextCopyManifestTests(unittest.TestCase):
                 dockerfile.write_text(
                     original
                     + "COPY --from=builder /build/out/app /usr/local/bin/app\n"
+                    + 'COPY --from=builder ["/out/[^Z]*.md", "/app/docs/"]\n'
                     + "COPY scripts/*.ts /build/scripts/\n",
                     encoding="utf-8",
                 )
@@ -1493,12 +1494,36 @@ class OpenCodeContextCopyManifestTests(unittest.TestCase):
             with self.subTest(worker=worker):
                 dockerfile = self.root / context / "Dockerfile"
                 original = dockerfile.read_text(encoding="utf-8")
-                dockerfile.write_text(original + "COPY *.md /app/docs/\n", encoding="utf-8")
-                self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
-                self.entries[worker].append(f"{context}/NOTES.md")
-                self.assertEqual(self.errors(), [])
-                self.entries[worker].remove(f"{context}/NOTES.md")
+                for source in ("*.md", "//NOT?S.md"):
+                    dockerfile.write_text(original + f"COPY {source} /app/docs/\n", encoding="utf-8")
+                    self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
+                    self.entries[worker].append(f"{context}/NOTES.md")
+                    self.assertEqual(self.errors(), [])
+                    self.entries[worker].remove(f"{context}/NOTES.md")
                 dockerfile.write_text(original, encoding="utf-8")
+
+    def test_unsupported_local_copy_sources_fail_closed(self):
+        # BAM-1: these sources must not disappear as if they were --from= copies.
+        for worker, context in self.LANES:
+            dockerfile = self.root / context / "Dockerfile"
+            original = dockerfile.read_text(encoding="utf-8")
+            for instruction in (
+                "COPY ../NOTES.md /app/docs/",
+                "COPY config/../NOTES.md /app/docs/",
+                'COPY ["[^Z]*.md", "/app/docs/"]',
+                "COPY --chmod=0444 entrypoint.sh **/*.md /app/docs/",
+                "ARG MANUAL=NOTES.md\nCOPY ${MANUAL} /app/docs/",
+                'ARG MANUAL=NOTES.md\nCOPY ["$MANUAL", "/app/docs/"]',
+                r'COPY ["NOT\\ES.md", "/app/docs/"]',
+            ):
+                with self.subTest(worker=worker, instruction=instruction):
+                    dockerfile.write_text(original + instruction + "\n", encoding="utf-8")
+                    errors = self.errors()
+                    self.assertTrue(any(
+                        f"{worker} cannot inspect Dockerfile COPY inputs" in error
+                        and "unsupported local COPY source" in error for error in errors
+                    ), errors)
+            dockerfile.write_text(original, encoding="utf-8")
 
     def test_real_manifest_matches_the_real_tree(self):
         # Binds the check to the checked-in build script and both lanes, so a

@@ -1326,37 +1326,37 @@ with no assignments outside the blocks (IL-3); `export`, `declare`,
 `readonly` and `+=` assignment lines also count, so a later assignment
 cannot replace the checked list before hashing.
 
-Both OpenCode lanes also require every literal local `COPY scripts/<file>`
-source in the first (builder) stage to appear in that lane's manifest. This
-includes the photon-node whitespace fixer, the models.dev guard and v2's
-build/tunnel patchers; shell/JSON COPY forms, options and continuations are
-covered. A missing entry is a `ci-config` error. This narrow check does not
-claim completeness for directory/glob COPYs or replace the BuildKit-parser
-Dockerfile policy gate; cross-stage copies are not local checkout inputs. See
-`docs/ops/WORKER-CONTAINERS.md` checklist item 7 when retiring the photon
-fixer after an upstream bump.
+Both OpenCode lanes require every literal local `COPY scripts/<file>` source
+in the first (builder) stage to appear in that lane's manifest. Examples are
+`scripts/worker-download-retry.sh` in both lanes, the v1 models.dev guard and
+v2's build and tunnel patchers. The BuildKit-parser Dockerfile policy gate is
+separate.
 
-That builder-stage check could not see the rest of either lane, and both had
-drifted the same way pebble did (WI#1167): v1 recorded 6 paths while its
-Dockerfile copies 34 distinct local files, v2 recorded 38 while copying 53 —
-29 and 16 unhashed files, including 12 build-executed suites (9 of 9 for v1,
-3 of 18 for v2). `OPENCODE_CONTEXT_COPY_LANES` now binds each lane to its
-own build context, which is the lane directory itself (`--local
-context=$CI_PROJECT_DIR/opencode4lunarwing`), and `ci-config` requires every
-local COPY source in **any** stage, plus the lane's own `Dockerfile`, to
-appear in that lane's manifest — runtime launchers, every file beneath a
-copied directory such as `COPY scripts/ ./scripts/` and `COPY config/
-./config/` (nested files included), and anything a build step executes from
-the copied tree. The Dockerfile is a build input in its own right, not a copy
-of itself, so no COPY-derived row can stand in for it. Sources resolve
-against the build context, the way BuildKit resolves them: a leading slash is
-context-root-relative (`COPY /README.md …` is `README.md` inside the lane
-directory) and a Go `filepath.Match` pattern expands inside the context
-(`COPY *.md …`), so both are recorded rather than dropped. A source that
-escapes the context (`..`) carries no per-file identity and is left out.
-Cross-stage `--from=` sources, `target`/`node_modules` build output, bytecode
-caches and git-ignored paths are not checkout inputs, and a malformed COPY
-fails closed.
+The original WI#1167 audit found that this builder-only check missed 12
+build-executed suites (9 of 9 for v1, 3 of 18 for v2). The hash rows below
+include the Dockerfile; the distinct local files copied do not.
+
+| Revision | Lane | Hash rows | Files copied | Copies without a hash |
+| --- | --- | ---: | ---: | ---: |
+| Original audit (`b1707b5c1`) | v1 | 6 | 34 | 29 |
+| Original audit (`b1707b5c1`) | v2 | 38 | 53 | 16 |
+| Base of !3275 (`94e13b5b1`) | v1 | 6 | 34 | 29 |
+| Base of !3275 (`94e13b5b1`) | v2 | 40 | 54 | 15 |
+
+`OPENCODE_CONTEXT_COPY_LANES` binds each lane to its own build context.
+`ci-config` requires a row for the lane's `Dockerfile` and for every local
+file copied in **any** stage, including runtime launchers and all files under
+copied directories such as `scripts/` and `config/`.
+
+- Shell and JSON `COPY` forms, options and continuations are supported.
+  Paths start at the lane directory, even with a leading slash (`/README.md`).
+  `*` and `?` match within a path component, as in `COPY *.md /app/docs/`.
+- `ci-config` rejects local sources containing `..` path components, brackets,
+  `**`, `$` or backslashes after parsing. Use literal paths or simple wildcard
+  patterns instead. A malformed `COPY` also fails validation.
+- `--from=` copies are not local sources. The directory walk excludes
+  `target`, `node_modules`, Python bytecode and its caches. Git-ignored paths
+  are excluded when Git is available.
 
 This describes what `ci-config` rejects, not when it runs relative to a
 candidate: `.worker-candidate` has `needs: []`, so a protected candidate job

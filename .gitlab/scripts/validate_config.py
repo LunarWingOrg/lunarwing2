@@ -241,9 +241,10 @@ DOCKERFILE_BUILD_CONTEXTS = {
 }
 # WI#1167: the two OpenCode lanes build from their own directory, so their
 # Dockerfile COPY sources are context-relative (`COPY scripts/ ./scripts/`)
-# and carry no repository prefix the #806 check can match. They drifted the
-# same way pebble did: 29 of 34 (v1) and 16 of 53 (v2) copied files were
-# absent from worker-inputs.sha256, including 12 build-executed suites.
+# and carry no repository prefix the #806 check can match. The original audit
+# (b1707b5c1) found 29 of 34 v1 and 16 of 53 v2 copies missing from the
+# manifests, including 12 build-executed suites. At the base of !3275
+# (94e13b5b1), v2 had 40 rows including the Dockerfile and missed 15 of 54.
 # OPENCODE_CONTEXT_COPY_LANES resolves sources against the lane's own build
 # context instead; OPENCODE_BUILD_CONTEXTS keeps the narrower builder-stage
 # scripts/<file> check that both lanes already satisfied.
@@ -3190,12 +3191,9 @@ def context_local_copy_sources(text: str, context: str) -> set[str]:
 
     The OpenCode lanes build from their own directory (`--local
     context=$CI_PROJECT_DIR/opencode4lunarwing`), so every local source is
-    context-relative and the pebble-prefixed reader cannot see them. BuildKit
-    resolves a leading slash against the build context root, not the
-    filesystem, and expands Go `filepath.Match` patterns inside the context,
-    so both forms are local inputs; a source that resolves to a directory
-    ships every file beneath it. Only a source escaping the context (`..`)
-    carries no per-file identity here.
+    context-relative and the pebble-prefixed reader cannot see them. A leading
+    slash refers to the context root. Accept literal paths and simple `*`/`?`
+    patterns; reject forms we cannot expand reliably before looking up files.
     """
     base = pathlib.PurePosixPath(context)
     sources: set[str] = set()
@@ -3203,13 +3201,15 @@ def context_local_copy_sources(text: str, context: str) -> set[str]:
         if not instruction.startswith("COPY "):
             continue
         for source in dockerfile_copy_paths(instruction) or []:
-            normalized = pathlib.PurePosixPath(source)
-            if ".." in normalized.parts:
-                continue
-            # A leading slash is context-root-relative (BuildKit), not a
-            # filesystem path: PurePosixPath("/x") / "/y" would replace the
-            # base and resolve outside the context.
-            relative = normalized.relative_to("/") if normalized.is_absolute() else normalized
+            relative = pathlib.PurePosixPath(source.lstrip("/"))
+            # BuildKit normalizes parents within the context and expands
+            # variables. Python and Go also disagree on patterns like [^Z].
+            # Treating these as unmatched paths would silently omit hashes.
+            if ".." in relative.parts or any(token in source for token in ("[", "]", "**", "$", "\\")):
+                raise ValueError(
+                    f"unsupported local COPY source {source!r}; use a path from the "
+                    "context root with only '*' and '?' as wildcards"
+                )
             sources.add((base / relative).as_posix())
     return sources
 
@@ -3218,10 +3218,8 @@ def context_copy_input_files(source: str) -> list[str]:
     """Files a context-relative COPY source ships, excluding local build output.
 
     The source is already repo-relative and confined to the lane's build
-    context, so it is expanded from the repository root the way BuildKit
-    expands it: a Go `filepath.Match` pattern (`*`, `?`, `[`, with `**`
-    crossing directories) resolves to every path it matches, anything else is
-    a literal file or a directory tree. `target` and `node_modules` subtrees
+    context. Expand `*` and `?` within path components, then collect each
+    matching file or directory tree. `target` and `node_modules` subtrees
     are local build output or an installed dependency tree and
     `__pycache__`/bytecode is a local artefact, never a checked-in input. A
     git-ignored file cannot reach a clean CI checkout either, so it is
@@ -3354,8 +3352,8 @@ def validate_worker_input_manifest(errors: list[str]) -> None:
     `scripts/*.ts` via its in-build test gate, the manifest must additionally
     cover the fixed build-read set and every on-disk scripts/*.ts, so the Dockerfile's
     `COPY scripts/*.ts` glob cannot silently outgrow the recorded inputs.
-    For both OpenCode lanes, literal builder COPY scripts/<file> inputs must
-    also be listed, so a new build-time patcher cannot lose its provenance.
+    Both OpenCode lanes require the Dockerfile and the local COPY inputs of
+    every stage, in addition to the literal builder scripts/<file> check.
     For pebble, whose hand-maintained per-file list had already drifted from
     its Dockerfile, every literal local COPY source under the context in any
     stage must be listed — including every file beneath a directory source
