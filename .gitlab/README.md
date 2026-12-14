@@ -336,10 +336,12 @@ the fixed-version floor passes, the fixed client installs all remaining
 packages with `Acquire::Retries=3`, including the toolchain layer. Every call
 sets `Acquire::https::Timeout=60`, and every update uses `--error-on=any`.
 The bounded outer ladders remain: `timeout -k 30 240` bounds each update and
-`timeout -k 30 600` bounds each install (the `WITH_TOOLCHAINS` install gets
+`timeout -k 30 1200` bounds each install (the `WITH_TOOLCHAINS` install gets
 1800 s — its package set is far larger), so a hung apt run exits 124 — or is
 KILLed 30 s after it ignores TERM — instead of waiting for the runner to kill
-the job. The image-build wrapper gives classified HTTP or HTTPS snapshot
+the job. The install bound was 600 s until WI#1176; see
+`docs/ops/WORKER-CONTAINERS.md` for the contended-unpack evidence behind the
+raise. The image-build wrapper gives classified HTTP or HTTPS snapshot
 failures and these timeouts a separate three-attempt ladder with
 120/300-second delays plus job-id-based jitter. A 137 or 124 kill is in this
 class only when the quoted process command itself names the snapshot host
