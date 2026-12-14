@@ -894,8 +894,8 @@ contract. Results/progress between 1 and 16 MiB are accepted (MR !1540 DX-1/DX-3
 Note the interplay with the WI#324 tool proxy (MR !1549 EF-9): raising the
 hub's tool-output safety cap (`SAFETY_MAX_OUTPUT_LENGTH`, default 100,000
 bytes) past the worker bridge's inbound `maxPayload` (Kimi default 1 MiB)
-means a large `tool_result` trips the worker's own WS layer — ws 8.21.1
-closes the connection with a 1009 (message too big) error, and the bridge
+means a large `tool_result` trips the worker's own WS layer — ws (8.23.2
+since WI#1168) closes the connection with a 1009 (message too big) error, and the bridge
 then aborts the task that was running on that socket (MR !1561 EV-5). Keep
 the worker's `WS_MAX_PAYLOAD_BYTES` at or above the hub cap when tuning it.
 
