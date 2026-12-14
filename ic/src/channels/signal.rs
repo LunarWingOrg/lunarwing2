@@ -1412,6 +1412,10 @@ async fn sse_listener(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     fn make_config() -> SignalConfig {
@@ -2939,7 +2943,6 @@ mod tests {
     #[tokio::test]
     async fn pairing_request_keeps_the_code_out_of_every_diagnostic_sink() {
         use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let stub = RpcStub::start().await;
         let dir = tempfile::tempdir().expect("temp dir");

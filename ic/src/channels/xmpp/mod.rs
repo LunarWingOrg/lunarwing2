@@ -5841,14 +5841,45 @@ mod tests {
         assert!(outbound.body.contains("lunarwing pairing approve xmpp"));
     }
 
+    /// Deliver one pairing-gated DM from `eve@example.com` through the real
+    /// stanza handler.
+    async fn deliver_pairing_dm(
+        channel: &XmppChannel,
+        config: &XmppConfig,
+        tx: &mpsc::Sender<IncomingMessage>,
+        pairing_store: &PairingStore,
+    ) -> Result<(), ChannelError> {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        let mut msg = xmpp_parsers::message::Message::chat(
+            "bot@example.com".parse::<Jid>().expect("valid bot jid"),
+        )
+        .with_body(Lang::from(""), "hello bot".to_string());
+        msg.from = Some(
+            "eve@example.com/phone"
+                .parse::<Jid>()
+                .expect("valid sender jid"),
+        );
+        handle_message_stanza(
+            msg,
+            tx,
+            config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+    }
+
     /// WI#1170: the pairing code reaches the sender through the pairing reply
     /// (the intended flow) and must not reach any diagnostic sink — on the
     /// first request or on a repeat, which re-reads the stored code.
     #[tokio::test]
     async fn pairing_request_keeps_the_code_out_of_every_diagnostic_sink() {
-        use xmpp_parsers::jid::Jid;
-        use xmpp_parsers::message::Lang;
-
         let mut config = test_config();
         config.allow_from.clear();
         config.dm_policy = "pairing".to_string();
@@ -5861,39 +5892,23 @@ mod tests {
         let capture = crate::testing::pairing_diagnostics::DiagnosticCapture::new();
         let control_secret = format!("wi1170-ctl-{}", "Cq7".repeat(6));
 
-        let deliver = |store: &PairingStore| {
-            let mut msg = xmpp_parsers::message::Message::chat(
-                "bot@example.com".parse::<Jid>().expect("valid bot jid"),
-            )
-            .with_body(Lang::from(""), "hello bot".to_string());
-            msg.from = Some(
-                "eve@example.com/phone"
-                    .parse::<Jid>()
-                    .expect("valid sender jid"),
-            );
-            handle_message_stanza(
-                msg,
-                &tx,
-                &config,
-                &channel.reply_targets,
-                &channel.omemo,
-                &channel.muc_participants,
-                &channel.encrypted_room_states,
-                store,
-                &channel.outbound_tx,
-            )
-        };
-
         let guard = capture.install();
-        deliver(&pairing_store).await.expect("first request");
+        deliver_pairing_dm(&channel, &config, &tx, &pairing_store)
+            .await
+            .expect("first request");
         let first_reply = recv_outbound(&channel).await;
 
         // Repeat request: the store returns the same code with created=false,
         // so no second reply is queued.
-        deliver(&pairing_store).await.expect("repeat request");
-        let repeat_reply = channel.outbound_rx.lock().await.as_mut().and_then(|rx| {
-            rx.try_recv().ok()
-        });
+        deliver_pairing_dm(&channel, &config, &tx, &pairing_store)
+            .await
+            .expect("repeat request");
+        let repeat_reply = channel
+            .outbound_rx
+            .lock()
+            .await
+            .as_mut()
+            .and_then(|rx| rx.try_recv().ok());
         capture.emit_scrubber_control(&control_secret);
         drop(guard);
 
