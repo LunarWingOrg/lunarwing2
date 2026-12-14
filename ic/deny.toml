@@ -181,8 +181,9 @@ ignore = [
     { id = "RUSTSEC-2021-0145", reason = "atty 0.2.14 unsound (Windows-only unaligned read, no patched release); dev-graph only via vendored libsignal-protocol dev-dep env_logger 0.6.2; production-graph absence enforced by check-lockfile-only-advisories.sh no-dev; [bans] restricts atty to env_logger and env_logger <0.10.0 to libsignal-protocol; historical clearing owner WI#367 (closed 2026-10-18); (re-verified 2026-11-27); clearing owner docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md" },
 
     # chrono and chrono-tz — unmaintained (informational, no vulnerability).
-    # WI#749 (2026-11-17): RustSec assigned RUSTSEC-2026-0543 (chrono
-    # 0.4.45) and RUSTSEC-2026-0555 (chrono-tz 0.10.4) by advisory-db
+    # WI#749 (2026-11-17): RustSec assigned RUSTSEC-2026-0543 (chrono,
+    # pinned 0.4.45 at acceptance and 0.4.46 since the WI#1155 sweep)
+    # and RUSTSEC-2026-0555 (chrono-tz 0.10.4) by advisory-db
     # backfill (database commit 233155b4) against the upstream announcement
     # in chronotope/chrono issue 1768; no dependency changed, so a tree
     # green for weeks started failing both advisories gates at once. Both
@@ -205,7 +206,15 @@ ignore = [
     # two standing, so WI#779 (2026-11-21) moved their clearing owner to
     # docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md; a closed work item
     # cannot own a standing acceptance.
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained (informational, no vulnerability, patched = [] so no bump or floor clears it); direct dependency of ic, lunarwing_engine and lunarwing_skills, compiled into every feature set; no migration off chrono is planned (maintainer decision 2026-11-17, WI#749), clearing would require moving to jiff or time; accepted 2026-11-17 against advisory-db 233155b4; (re-verified 2026-11-27); clearing owner docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md" },
+    #
+    # WI#1169 (2026-12-14): the `0.4.45` above and in the reason string was
+    # stale text, not stale policy. The WI#1155 sweep moved the chrono pin
+    # 0.4.45 -> 0.4.46 in ic/Cargo.lock and ic/bridges/xmpp-bridge/Cargo.lock.
+    # The acceptance itself is unaffected: RUSTSEC-2026-0543 declares
+    # `patched = []` and its body says all versions are affected, and the
+    # ignore is ID-keyed, so it covers 0.4.46 exactly as it covered 0.4.45
+    # and cargo-deny stayed green throughout. Only the recorded pin changed.
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 unmaintained (informational, no vulnerability, patched = [] so no bump or floor clears it); direct dependency of ic, lunarwing_engine and lunarwing_skills, compiled into every feature set; no migration off chrono is planned (maintainer decision 2026-11-17, WI#749), clearing would require moving to jiff or time; accepted 2026-11-17 against advisory-db 233155b4; (re-verified 2026-11-27); (pin moved 0.4.45 to 0.4.46 by the WI#1155 sweep; the ID-keyed ignore covers it unchanged; reason text corrected by WI#1169); clearing owner docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4 unmaintained (informational, no vulnerability, patched = []); direct dependency of ic and lunarwing_engine, compiled into every feature set; no migration planned, as for RUSTSEC-2026-0543 (WI#749); accepted 2026-11-17 against advisory-db 233155b4; (re-verified 2026-11-27); clearing owner docs/ops/v2.2.2.0_STANDING_ADVISORY_OWNERS.md" },
 
     # WI#1053 (2026-12-06): rustls-pemfile is a dev-dependency of ic added by
