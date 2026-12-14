@@ -5890,7 +5890,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (_pairing_dir, pairing_store) = temp_pairing_store();
         let capture = crate::testing::pairing_diagnostics::DiagnosticCapture::new();
-        let control_secret = format!("wi1170-ctl-{}", "Cq7".repeat(6));
 
         let guard = capture.install();
         deliver_pairing_dm(&channel, &config, &tx, &pairing_store)
@@ -5909,7 +5908,7 @@ mod tests {
             .await
             .as_mut()
             .and_then(|rx| rx.try_recv().ok());
-        capture.emit_scrubber_control(&control_secret);
+        capture.emit_scrubber_control();
         drop(guard);
 
         assert!(rx.try_recv().is_err(), "pairing-gated DM should be blocked");
@@ -5941,7 +5940,7 @@ mod tests {
             pairing_diagnostics::assert_absent(sink, &text, &code, "pairing code");
             assert!(text.contains("eve@example.com"), "{sink} lost the sender");
         }
-        pairing_diagnostics::assert_positive_control(&mut capture, &control_secret);
+        pairing_diagnostics::assert_positive_control(&mut capture);
     }
 
     #[tokio::test]

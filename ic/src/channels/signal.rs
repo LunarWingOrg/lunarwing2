@@ -2959,8 +2959,7 @@ mod tests {
         let first = channel.process_envelope(&make_envelope(Some("+19998887777"), Some("hi")));
         let sent_once = wait_until(|| !stub.bodies().is_empty()).await;
         let repeat = channel.process_envelope(&make_envelope(Some("+19998887777"), Some("hi")));
-        let control_secret = format!("wi1170-ctl-{}", "Cq7".repeat(6));
-        capture.emit_scrubber_control(&control_secret);
+        capture.emit_scrubber_control();
         // Give a second reply a chance to appear before asserting there is none.
         let sent_twice = wait_until(|| stub.bodies().len() > 1).await;
         drop(guard);
@@ -2998,6 +2997,6 @@ mod tests {
             pairing_diagnostics::assert_absent(sink, &text, &code, "pairing code");
             assert!(text.contains("+19998887777"), "{sink} lost the sender");
         }
-        pairing_diagnostics::assert_positive_control(&mut capture, &control_secret);
+        pairing_diagnostics::assert_positive_control(&mut capture);
     }
 }

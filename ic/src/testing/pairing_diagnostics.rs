@@ -35,6 +35,13 @@ const DEFAULT_FILTER: &str = "lunarwing=info";
 /// Marker of the positive-control event.
 pub(crate) const CONTROL_MARKER: &str = "wi1170-scrubber-positive-control";
 
+/// Synthetic long secret (above the scrubber's 12-byte literal floor) used as
+/// the positive control. Built at runtime so the CI secret scan does not read
+/// the source as a credential (WI#287 review S1).
+pub(crate) fn control_secret() -> String {
+    format!("wi1170-ctl-{}", "Cq7".repeat(6))
+}
+
 /// Name of each sink in assertion messages (never a captured value).
 pub(crate) const SINK_STDERR: &str = "stderr";
 pub(crate) const SINK_SANDBOX_LOG: &str = "sandbox-visible log copy";
@@ -49,7 +56,18 @@ pub(crate) struct DiagnosticCapture {
     sandbox_dir: PathBuf,
     broadcaster: Arc<LogBroadcaster>,
     live: tokio::sync::broadcast::Receiver<LogEntry>,
+    /// Everything the live stream delivered so far, so a second pass over the
+    /// sinks (the positive control) still sees earlier entries.
+    live_seen: String,
     _dir: TempDir,
+}
+
+impl Drop for DiagnosticCapture {
+    /// Leave the process-wide daemon scrubber as this capture found it, even
+    /// when an assertion unwinds.
+    fn drop(&mut self) {
+        daemon_log_scrubber().remove_secret(&control_secret());
+    }
 }
 
 impl DiagnosticCapture {
@@ -58,10 +76,15 @@ impl DiagnosticCapture {
     /// emitted so live entries are not missed.
     pub(crate) fn new() -> Self {
         let dir = TempDir::new().expect("temp dir");
+        // The process-wide daemon scrubber, plus this capture's long-secret
+        // positive control (>= 12 bytes, so it is matched literally). The
+        // control is unregistered again by `finish`, because the daemon
+        // scrubber is shared by every test in the process (WI#633).
         let scrubber = daemon_log_scrubber();
+        scrubber.add_secret(&control_secret());
         let (stderr_writer, stderr) = TruncatingStderr::scrubbed_into(Arc::clone(&scrubber));
-        let sandbox_writer =
-            SandboxLogWriter::open(dir.path(), scrubber).expect("open sandbox-visible log");
+        let sandbox_writer = SandboxLogWriter::open(dir.path(), Arc::clone(&scrubber))
+            .expect("open sandbox-visible log");
         let broadcaster = Arc::new(LogBroadcaster::new());
         let live = broadcaster.subscribe();
 
@@ -72,6 +95,7 @@ impl DiagnosticCapture {
             sandbox_dir: dir.path().to_path_buf(),
             broadcaster,
             live,
+            live_seen: String::new(),
             _dir: dir,
         }
     }
@@ -97,8 +121,8 @@ impl DiagnosticCapture {
     /// Emit the long-secret positive control through the same sinks: a value
     /// registered with the daemon scrubber must still be redacted everywhere,
     /// proving each sink is live and scrubbing rather than dropping records.
-    pub(crate) fn emit_scrubber_control(&self, secret: &str) {
-        tracing::info!(control = %secret, marker = CONTROL_MARKER, "WI#1170 scrubber control");
+    pub(crate) fn emit_scrubber_control(&self) {
+        tracing::info!(control = %control_secret(), marker = CONTROL_MARKER, "WI#1170 scrubber control");
     }
 
     /// Every sink's captured text, in a fixed order, as `(sink name, text)`.
@@ -125,12 +149,11 @@ impl DiagnosticCapture {
     }
 
     fn live_text(&mut self) -> String {
-        let mut out = String::new();
         while let Ok(entry) = self.live.try_recv() {
-            out.push_str(&entry.message);
-            out.push('\n');
+            self.live_seen.push_str(&entry.message);
+            self.live_seen.push('\n');
         }
-        out
+        self.live_seen.clone()
     }
 
     fn history_text(&self) -> String {
@@ -159,9 +182,10 @@ pub(crate) fn assert_absent(sink: &str, text: &str, needle: &str, what: &str) {
 /// cannot be a sink that silently dropped the record — the scrubber's 12-byte
 /// literal floor is unchanged, which is why the producers must not log short
 /// secrets in the first place.
-pub(crate) fn assert_positive_control(capture: &mut DiagnosticCapture, secret: &str) {
+pub(crate) fn assert_positive_control(capture: &mut DiagnosticCapture) {
+    let secret = control_secret();
     for (sink, text) in capture.sink_texts() {
         assert_present(sink, &text, CONTROL_MARKER, "scrubber positive control");
-        assert_absent(sink, &text, secret, "registered long secret");
+        assert_absent(sink, &text, &secret, "registered long secret");
     }
 }
