@@ -9,7 +9,7 @@
     "test": "node --test --test-timeout=120000 effective_config_assert_test.js lunardepth_task_runner_test.js lunarwing_bridge_test.js lunarwing_runtime_test.js verify_deployed_closure_test.js workspace_path_test.js"
   },
   "dependencies": {
-    "ws": "8.21.1"
+    "ws": "8.23.2"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
