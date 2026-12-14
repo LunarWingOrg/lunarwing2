@@ -15,6 +15,9 @@
 DM pairing state lives in per-channel JSON files under `lunarwing_base_dir()`:
 
 - `{channel}-pairing.json` — pending requests (code, sender id, TTL)
+- `{channel}-pairing.json.lock` — flock inode guarding the pairing snapshot
+  (never renamed over; the snapshot itself is published by temp file + rename,
+  WI#1174)
 - `{channel}-allowFrom.json` — granted senders
 - `{channel}-approve-attempts.json` — approve rate-limit counter
 
