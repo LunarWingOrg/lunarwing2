@@ -77,6 +77,32 @@ Frontmatter is translated between two different contracts:
 When a skill carries no triggers, keywords are **synthesized** from its name and
 description so it stays selectable. Every lossy step is reported.
 
+**Scalar quoting (WI#1175).** Emitted frontmatter is written for
+`ic/src/skills/parser.rs`, which parses it with `serde_norway` (libyaml, YAML
+1.1). A value is therefore emitted plain only when it provably loads back as
+the same string — a restricted charset, no leading indicator (`- `, `? `,
+`: `, `,`, `#`, ...), no YAML 1.1 boolean/null word, and a dotted version
+(`1.2.3`) when it starts with a digit. Other strings are double-quoted, with
+line breaks and controls escaped. Previously, the registry normalized a raw
+CR to LF before parsing, so a following `---` could close the frontmatter
+early and move `activation` and `metadata.openclaw.requires` into the prompt.
+With NEL (U+0085), LS (U+2028) or PS (U+2029) before `---`, the parser instead
+returned `InvalidYaml`, as it did for leading `- ` or `? ` in descriptions.
+
+The mapper combines JSON-style surrogate pairs in source strings (for example,
+`"\ud83c\udf19"` becomes `🌙`). LunarWing rejects separate surrogate escapes
+even when PyYAML accepts them. An unpaired surrogate in a mapped field skips
+that skill with a warning identifying the source. `skills_mapper_tests.py`
+checks the emitted manifest against `yaml.safe_load`, including disk-backed
+Unicode cases, and retains the old quoting rule as a negative control.
+
+**Known gap — version is read as a resolved YAML value.** `skills_extract.parse_frontmatter`
+loads the *source* frontmatter with `yaml.safe_load`, so an unquoted source
+`version: 1.10` arrives as the float `1.1` and is emitted as `1.1` (quoting on
+the write side cannot recover the lost digit). Only a quoted source
+`version: '1.10'` survives; `1.2.3` is unaffected. Fixing it means preserving
+the source scalar as text at load time — tracked separately from WI#1175.
+
 **Archived skills.** Dot-directories at the skills root (`.archive/`, ...) hold
 retired skills and are **skipped by default** — importing them would resurrect
 everything the agent ever retired. Pass `--include-archived` to take them too.
@@ -133,7 +159,7 @@ hermes_kawarimi/
 ## Testing
 
 ```bash
-# Unit tests (no root, no DB) — all seven modules
+# Unit tests (no root, no DB) — all nine modules
 python3 -m unittest hermes_kawarimi.model_tests \
   hermes_kawarimi.extract_tests hermes_kawarimi.mapper_tests \
   hermes_kawarimi.skills_extract_tests hermes_kawarimi.skills_mapper_tests \

@@ -122,8 +122,20 @@ def map_skill(skill: HermesSkill) -> MappedSkill | None:
     fm = skill.frontmatter or {}
     warnings = list(skill.warnings)
 
+    # Normalize source text before deriving, filtering or deduplicating keywords.
+    # A broken requirement must skip the skill, not silently weaken its gate.
+    try:
+        name = _scalar_text(fm.get("name") or skill.dir_name).strip()
+        version = _scalar_text(fm.get("version") or "0.0.0").strip() or "0.0.0"
+        description = _scalar_text(fm.get("description") or "").strip()
+        activation, act_warnings = _build_activation(fm, name, description)
+        requires = _build_requires(fm)
+    except UnicodeDecodeError:
+        warnings.append("unpaired Unicode surrogate in frontmatter — skill skipped")
+        _carry_skip_warnings(skill, warnings)
+        return None
+
     # --- name ---------------------------------------------------------------
-    name = _clean_name(fm.get("name") or skill.dir_name)
     if not SKILL_NAME_PATTERN.match(name):
         fallback = _slugify(skill.dir_name)
         if SKILL_NAME_PATTERN.match(fallback):
@@ -149,18 +161,9 @@ def map_skill(skill: HermesSkill) -> MappedSkill | None:
         _carry_skip_warnings(skill, warnings)
         return None
 
-    # --- activation ---------------------------------------------------------
-    activation, act_warnings = _build_activation(fm, skill)
     warnings.extend(act_warnings)
-
-    # --- version / description ---------------------------------------------
-    version = str(fm.get("version") or "0.0.0").strip() or "0.0.0"
-    description = str(fm.get("description") or "").strip()
     if not description:
         warnings.append("no description (LunarWing allows it, but selection is worse)")
-
-    # --- metadata (gating) --------------------------------------------------
-    requires = _build_requires(fm)
 
     frontmatter = _render_frontmatter(
         name=name,
@@ -196,7 +199,7 @@ def map_skill(skill: HermesSkill) -> MappedSkill | None:
 # --------------------------------------------------------------------------- #
 
 
-def _build_activation(fm: dict, skill: HermesSkill) -> tuple[dict, list[str]]:
+def _build_activation(fm: dict, name: str, description: str) -> tuple[dict, list[str]]:
     """Build a LunarWing ``activation`` block from Hermes frontmatter."""
     warnings: list[str] = []
     existing = fm.get("activation")
@@ -214,8 +217,7 @@ def _build_activation(fm: dict, skill: HermesSkill) -> tuple[dict, list[str]]:
 
     if not keywords:
         # Synthesize from the name and description so the skill is selectable.
-        synthesized = _synthesize_keywords(fm.get("name") or skill.dir_name,
-                                           fm.get("description") or "")
+        synthesized = _synthesize_keywords(name, description)
         if synthesized:
             keywords = synthesized
             warnings.append(
@@ -361,19 +363,71 @@ def _render_frontmatter(
     return "\n".join(lines) + "\n"
 
 
+# Plain (unquoted) YAML is emitted only for values that provably load back as
+# the same string. Everything else goes through JSON string syntax, which is a
+# subset of YAML's double-quoted style.
+_SAFE_PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]*")
+# A digit-leading plain scalar resolves to a number or a timestamp unless it is
+# an unambiguously dotted version (``1.2.3``) — ``1.10``, ``2024``, ``0x1f``
+# and ``2024-01-01`` all resolve to something that is not a string.
+_SAFE_PLAIN_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){2,}")
+# YAML 1.1 booleans/nulls; quoting them keeps ``yaml.safe_load`` (and any other
+# YAML 1.1 reader) from handing the manifest a non-string.
+_RESERVED_WORDS = frozenset(
+    {
+        "true", "false", "yes", "no", "on", "off", "null", "y", "n", "~",
+        ".true", ".false", ".null", ".inf", ".nan",
+    }
+)
+_ASCII_DIGITS = frozenset("0123456789")
+
+
+def _build_escapes() -> dict[int, str]:
+    """YAML double-quoted escapes for the characters JSON emits literally.
+
+    ``json.dumps`` leaves DEL, the C1 controls (including NEL U+0085), LS
+    U+2028, PS U+2029 and the U+FFFE/U+FFFF noncharacters raw. YAML 1.1 treats
+    NEL/LS/PS as line breaks, and raw controls can also fail scanning.
+    """
+    table: dict[int, str] = {}
+    code_points = [
+        *range(0x7F, 0xA0),
+        0x2028,
+        0x2029,
+        0xFFFE,
+        0xFFFF,
+    ]
+    for cp in code_points:
+        table[cp] = f"\\x{cp:02x}" if cp < 0x100 else f"\\u{cp:04x}"
+    return table
+
+
+_ESCAPES = _build_escapes()
+
+
+def _is_plain_safe(text: str) -> bool:
+    """True when ``text`` can be emitted unquoted and still load as itself."""
+    if text != text.strip():
+        return False
+    if text.lower() in _RESERVED_WORDS:
+        return False
+    if _SAFE_PLAIN.fullmatch(text) is None:
+        return False
+    # Leading indicators (``- ``, ``? ``, ``: ``, ``,``, ``#``, ...) are all
+    # excluded by the pattern above; only number-looking scalars remain.
+    if text[0] in _ASCII_DIGITS:
+        return _SAFE_PLAIN_VERSION.fullmatch(text) is not None
+    return True
+
+
 def _yaml_scalar(value: object) -> str:
-    """Render a YAML scalar, quoting only when the raw form would be unsafe."""
-    text = str(value)
+    """Render a YAML scalar that loads back as the same Unicode text."""
+    text = _scalar_text(value)
     if text == "":
         return '""'
-    # Anything with YAML-significant characters goes through JSON quoting,
-    # which is valid YAML double-quoted syntax.
-    if re.search(r"[:#\[\]{}&*!|>'\"%@`,\n\t]", text) or text.strip() != text:
-        return json.dumps(text, ensure_ascii=False)
-    lowered = text.lower()
-    if lowered in ("true", "false", "null", "yes", "no", "on", "off", "~"):
-        return json.dumps(text)
-    return text
+    if _is_plain_safe(text):
+        return text
+    return json.dumps(text, ensure_ascii=False).translate(_ESCAPES)
 
 
 # --------------------------------------------------------------------------- #
@@ -381,8 +435,17 @@ def _yaml_scalar(value: object) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def _clean_name(value: object) -> str:
-    return str(value).strip()
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _scalar_text(value: object) -> str:
+    """Combine JSON-style surrogate pairs left by PyYAML in quoted scalars."""
+    text = str(value)
+    if _SURROGATE.search(text):
+        # libyaml rejects individual surrogate escapes. Strict UTF-16 decoding
+        # combines adjacent pairs and rejects lone or misordered code units.
+        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    return text
 
 
 def _slugify(value: str) -> str:
@@ -391,23 +454,21 @@ def _slugify(value: str) -> str:
 
 
 def _as_str_list(value: object) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value.strip()] if value.strip() else []
-    if isinstance(value, (list, tuple, set)):
-        out = []
-        for item in value:
-            if item is None:
-                continue
-            text = str(item).strip()
-            if text:
-                out.append(text)
-        return out
-    return [str(value).strip()]
+    items = value if isinstance(value, (list, tuple, set)) else [value]
+    out = []
+    for item in items:
+        if item is None:
+            continue
+        text = _scalar_text(item).strip()
+        if text:
+            out.append(text)
+    return out
 
 
 def _as_int(value: object, default: int) -> int:
+    # Validate before the numeric fallback: UnicodeDecodeError is a ValueError.
+    if isinstance(value, str):
+        value = _scalar_text(value)
     try:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
