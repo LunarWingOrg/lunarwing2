@@ -160,7 +160,11 @@ impl DiagnosticCapture {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        String::from_utf8_lossy(&bytes).into_owned()
+        // The captured bytes are exactly what the daemon writes; the terminal
+        // formatter colours a field name, which would split `name=value` in
+        // a text assertion. Colour is a display concern, so it is dropped
+        // here rather than in the sink.
+        strip_ansi(&String::from_utf8_lossy(&bytes))
     }
 
     fn sandbox_log_text(&self) -> String {
@@ -190,6 +194,27 @@ impl DiagnosticCapture {
 /// secret scan does not read the source as a credential (WI#287 review S1).
 fn control_secret(serial: u64) -> String {
     format!("wi1170-ctl-{serial:04}-{}", "Cq7".repeat(4))
+}
+
+/// Drop SGR colour escapes from `text`.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('\u{1b}') {
+        out.push_str(before);
+        match after.strip_prefix('[') {
+            Some(params) => {
+                let tail = params.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';');
+                rest = tail.strip_prefix('m').unwrap_or(tail);
+            }
+            None => {
+                out.push('\u{1b}');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Assert `needle` is in `text`, naming only the sink and what was expected.

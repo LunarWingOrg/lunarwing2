@@ -2862,10 +2862,9 @@ mod tests {
                 while let Ok((mut conn, _)) = listener.accept().await {
                     let sink = Arc::clone(&sink);
                     tokio::spawn(async move {
-                        let Some(len) = read_request(&mut conn).await else {
+                        let Some(raw) = read_request_body(&mut conn).await else {
                             return;
                         };
-                        let raw = read_body(&mut conn, len).await;
                         let body = String::from_utf8_lossy(&raw).into_owned();
                         if let Ok(mut sink) = sink.lock() {
                             sink.push(body);
@@ -2887,10 +2886,13 @@ mod tests {
         }
     }
 
-    /// Read one request head; returns the announced content length.
-    async fn read_request(conn: &mut tokio::net::TcpStream) -> Option<usize> {
+    /// Read one request and return its body.
+    ///
+    /// The head and the body often arrive in the same segment, so the bytes
+    /// already read past the head are kept and the rest is appended.
+    async fn read_request_body(conn: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
         let mut buf = Vec::new();
-        loop {
+        let (start, len) = loop {
             let mut chunk = [0_u8; 2048];
             let n = conn.read(&mut chunk).await.ok()?;
             if n == 0 {
@@ -2898,26 +2900,18 @@ mod tests {
             }
             buf.extend_from_slice(&chunk[..n]);
             if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                return Some(content_length_of(&buf[..pos]));
+                break (pos + 4, content_length_of(&buf[..pos]));
             }
-        }
-    }
-
-    /// Read a request body of `len` bytes.
-    async fn read_body(conn: &mut tokio::net::TcpStream, len: usize) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(len);
-        while buf.len() < len {
+        };
+        while buf.len() < start + len {
             let mut chunk = [0_u8; 4096];
-            let Ok(n) = conn.read(&mut chunk).await else {
-                break;
-            };
+            let n = conn.read(&mut chunk).await.ok()?;
             if n == 0 {
-                break;
+                return None;
             }
             buf.extend_from_slice(&chunk[..n]);
         }
-        buf.truncate(len);
-        buf
+        Some(buf[start..start + len].to_vec())
     }
 
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
