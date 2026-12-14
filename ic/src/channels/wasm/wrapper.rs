@@ -1664,6 +1664,18 @@ impl WasmChannel {
         )
     }
 
+    /// Test-only: drain one batch of a guest's buffered log records through
+    /// the same arms [`log_callback_host_state`] uses, so a regression can
+    /// read what a WASM channel's `channel_host::log` lines become. A shipped
+    /// build has no caller that is not the guest drain.
+    #[cfg(test)]
+    pub(crate) fn drain_guest_logs_for_test(
+        channel_name: &str,
+        entries: Vec<crate::tools::wasm::LogEntry>,
+    ) -> bool {
+        Self::log_callback_entries(channel_name, entries)
+    }
+
     fn log_callback_entries(
         channel_name: &str,
         entries: Vec<crate::tools::wasm::LogEntry>,
