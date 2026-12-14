@@ -333,12 +333,25 @@ class ObserverHealthTests(unittest.TestCase):
     """WI#1164 (AZQ-1): a dead observer must never certify guarded silence."""
 
     def test_incomplete_observation_does_not_claim_deny_holds(self):
-        for field in ("baselineObserved", "instructionObserverHealthy"):
-            runs = _complete_runs()
-            runs["guarded"][field] = False
-            status, lines = _verdict(runs, PROVIDER)
-            self.assertEqual(status, 2)
-            self.assertNotIn("DENY HOLDS for Console content", "\n".join(lines))
+        for role in ("control", "guarded", "project_allow", "organization_control", "organization_guarded"):
+            for field, value in (
+                ("baselineObserved", False),
+                ("instructionObserverHealthy", False),
+                ("observerStopped", ["stream ended"]),
+            ):
+                with self.subTest(role=role, field=field):
+                    runs = _complete_runs()
+                    runs[role][field] = value
+                    status, lines = _verdict(runs, PROVIDER)
+                    self.assertEqual(status, 2)
+                    text = "\n".join(lines)
+                    self.assertNotIn("DENY HOLDS for Console content", text)
+                    if role in ("organization_control", "organization_guarded"):
+                        self.assertNotIn("DENY HOLDS FOR AN ORGANIZATION CREDENTIAL", text)
+                        self.assertIn("INCONCLUSIVE for an organization credential", text)
+                    if role in ("control", "project_allow"):
+                        self.assertNotIn("A PROJECT ALLOW DOES NOT LIFT THE DENY", text)
+                        self.assertIn("INCONCLUSIVE for a project allow", text)
 
     def test_stopped_stream_after_a_baseline_is_inconclusive(self):
         for reason in ("stream ended", "read failed: boom"):
@@ -360,18 +373,30 @@ class ObserverHealthTests(unittest.TestCase):
         self.assertNotIn("accepted on the full", "\n".join(lines))
 
     def test_a_leak_still_fails_when_the_observer_died(self):
-        runs = _complete_runs()
-        runs["guarded"]["observerStopped"] = ["stream ended"]
-        runs["guarded"]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
-        status, lines = _verdict(runs, PROVIDER)
-        self.assertEqual(status, 1)
-        self.assertIn("DENY DOES NOT HOLD", "\n".join(lines))
+        for role, failure in (
+            ("guarded", "DENY DOES NOT HOLD — Console content reached the guarded session"),
+            ("organization_guarded", "DENY DOES NOT HOLD FOR AN ORGANIZATION CREDENTIAL"),
+            ("project_allow", "A PROJECT ALLOW LIFTS THE DENY"),
+        ):
+            with self.subTest(role=role):
+                runs = _complete_runs()
+                runs[role]["observerStopped"] = ["stream ended"]
+                runs[role]["instructionNotices"] = [CONSOLE_INSTRUCTION_NOTICE]
+                status, lines = _verdict(runs, PROVIDER)
+                self.assertEqual(status, 1)
+                text = "\n".join(lines)
+                self.assertIn(failure, text)
+                self.assertIn("INSTRUCTION CONTROL: HARNESS-INCONCLUSIVE", text)
 
     def test_live_silence_is_the_positive_comparison(self):
         runs = _complete_runs()
         runs["guarded"]["observerStopped"] = []
         runs["guarded"]["instructionObserverHealthy"] = True
-        self.assertEqual(_verdict(runs, PROVIDER)[0], 0)
+        status, lines = _verdict(runs, PROVIDER)
+        self.assertEqual(status, 0)
+        text = "\n".join(lines)
+        self.assertIn("DENY HOLDS FOR AN ORGANIZATION CREDENTIAL", text)
+        self.assertIn("A PROJECT ALLOW DOES NOT LIFT THE DENY", text)
 
 
 def _complete_runs() -> dict[str, dict]:
@@ -501,13 +526,23 @@ class VerdictReportingTests(unittest.TestCase):
 class RunnerTests(unittest.TestCase):
     """Run the TypeScript entrypoint with in-memory HTTP, SSE and a fake clock."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls.runtime = shutil.which("bun") or shutil.which("node")
+        if not cls.runtime:
+            raise unittest.SkipTest("requires Bun or Node with TypeScript support")
+        # Older Node parses the entire .mts file before an in-fixture check can run.
+        probe = subprocess.run(
+            [cls.runtime, "-e", "if (!globalThis.Bun && !process.features.typescript) process.exit(77)"],
+            timeout=10,
+        )
+        if probe.returncode == 77:
+            raise unittest.SkipTest("requires native TypeScript support")
+        probe.check_returncode()
+
     def _run(self, scenario):
-        runtime = shutil.which("bun") or shutil.which("node")
-        if not runtime:
-            self.skipTest("requires Bun or Node with TypeScript support")
         scripts = pathlib.Path(__file__).resolve().parent
         fixture = r"""
-if (!globalThis.Bun && !process.features.typescript) process.exit(77);
 const scenario = process.argv[2];
 let clock = 0;
 Date.now = () => clock;
@@ -550,10 +585,8 @@ const fetch = async url => {
             entry = pathlib.Path(directory) / "runner.mts"
             entry.write_text(fixture + (scripts / "console_policy_eval_runner.ts").read_text())
             shutil.copy(scripts / "console_instruction_probe.mjs", directory)
-            result = subprocess.run([runtime, str(entry), scenario], capture_output=True,
+            result = subprocess.run([self.runtime, str(entry), scenario], capture_output=True,
                                     text=True, timeout=10)
-        if result.returncode == 77 or "ERR_UNKNOWN_FILE_EXTENSION" in result.stderr:
-            self.skipTest("requires native TypeScript support")
         self.assertEqual(result.returncode, int(scenario.startswith("/")), result.stderr)
         reports = [line.removeprefix("EVAL_JSON:") for line in result.stdout.splitlines()
                    if line.startswith("EVAL_JSON:")]

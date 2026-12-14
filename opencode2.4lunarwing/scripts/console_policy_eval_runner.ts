@@ -59,9 +59,9 @@
 // escalation (INSTRUCTION_WARM_WAIT_MS, then INSTRUCTION_WAIT_MS) and reports
 // the latency at which the notice was actually observed, and (b) issues a
 // warm-up turn first without discarding any evidence. A notice seen before
-// the timed probe is labelled separately. The extra window is observation time
-// only: a notice that is absent when the probe ends is still absent, and the
-// driver still scores a control that never saw it as INCONCLUSIVE.
+// the timed probe is labelled separately. The reader stays active through the
+// final settle and subsequent HTTP requests. Notices and reader health are
+// captured together just before shutdown.
 //
 // Printed last: one JSON object on stdout prefixed with EVAL_JSON:.
 

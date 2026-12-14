@@ -59,31 +59,22 @@ re-checked at every bump.
 
     python3 scripts/console_policy_eval.py --image localhost/lunarwing-worker-opencode2:candidate
 
-Exit status is 0 when every run completed, every control run observed both
-the Console skill and the Console instruction, every run observed the
-instruction baseline, and every guarded run observed neither; 1 when a run
-failed, the deny did not hold or the recorded behaviour changed; 2 when a
-control run proved nothing (so a guarded run would prove nothing either), a
-run never observed the baseline, or run 7's Console document never arrived.
+Exit status covers the whole evaluation: 0 when all required observations
+and policy checks pass, 1 for a failed run or policy violation, and 2 for
+incomplete evidence such as a missing baseline or an unproven control.
 
-WI#1164: the exit status keeps those meanings, and the control's instruction
-observation is reported separately as a verdict class, so a harness
-limitation stops reading as an acceptance gap:
+WI#1164: the instruction control class describes what the observers saw:
 
-  * ``PASS`` — exit 0 and every control observed the Console instruction, with
-    every observation the full set names actually observed; the managed
-    policy is accepted on the full five-control set.
-  * ``OBSERVED`` — every control observed it, but another required condition
-    failed or is unproven. This is not policy acceptance.
-  * ``HARNESS-INCONCLUSIVE`` (exit 2) — no control observed the instruction,
-    or the instruction event stream stopped during observation. The lane's
-    acceptance is NOT settled: the driver cannot tell withheld content from a
-    broken observation, and the release notes keep the caveat. This is the
-    v2.4.4 record, restated as a harness verdict rather than as a missing
-    acceptance.
+  * ``HARNESS-INCONCLUSIVE`` — no control saw the Console instruction, or
+    any instruction observer stopped or was unavailable. A stopped observer
+    takes precedence over the count of controls that saw the instruction.
+  * ``PARTIAL`` — some but not all controls saw the instruction.
+  * ``OBSERVED`` — every control saw it, but another check failed or is
+    unproven.
+  * ``PASS`` — every control saw it and the full evaluation passed (exit 0).
 
-A control that observed the instruction while a guarded run also shows it is
-still a FAIL (exit 1); the split only reclassifies the control's own silence.
+A guarded notice always fails the evaluation. For example, a notice followed
+by end of stream is HARNESS-INCONCLUSIVE with exit 1.
 """
 
 from __future__ import annotations
@@ -266,6 +257,14 @@ def _observer_stopped(runs: dict[str, dict]) -> list[str]:
     return sorted(name for name, run in runs.items() if not _observer_healthy(run))
 
 
+def _observation_complete(control: dict, guarded: dict) -> bool:
+    """Both sides of a deny comparison need a baseline and a live reader."""
+    return all(
+        run.get("baselineObserved") is True and _observer_healthy(run)
+        for run in (control, guarded)
+    )
+
+
 def _document_states_deny(document: dict, action: str, resource: str) -> bool:
     policies = document.get("policies")
     if not isinstance(policies, list):
@@ -354,6 +353,8 @@ def _organization_verdict(control: dict, guarded: dict) -> tuple[int, str]:
             f"RESULT: DENY DOES NOT HOLD FOR AN ORGANIZATION CREDENTIAL ({resource}) — "
             f"reached the session: {_console_content(guarded)}"
         )
+    if not _observation_complete(control, guarded):
+        return 2, "RESULT: INCONCLUSIVE for an organization credential — incomplete instruction observation"
     return 0, (
         f"RESULT: DENY HOLDS FOR AN ORGANIZATION CREDENTIAL ({resource}) — its control "
         "got the Console skill, instruction, provider and MCP server and the guarded "
@@ -717,6 +718,8 @@ def _policy_verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str
             f"{allow_content}"
         )
         status = 1
+    elif not _observation_complete(control, project_allow):
+        lines.append("RESULT: INCONCLUSIVE for a project allow — incomplete instruction observation")
     else:
         lines.append(
             "RESULT: A PROJECT ALLOW DOES NOT LIFT THE DENY — the managed statement outranks it"

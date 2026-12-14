@@ -6442,7 +6442,9 @@ again.
   reason its event reader stopped (`observerStopped`,
   `instructionObserverHealthy`); a stream that ended or failed after the
   baseline is INCONCLUSIVE instead of reading as a quiet one, while an
-  observed guarded leak still fails. Live silence remains the positive case.
+  observed guarded leak still fails. The organization-credential and project-allow
+  results each require a baseline and a live reader in both the control and
+  the corresponding guarded run before reporting that the deny held.
 - The full-set claim names five observations, not the five run names ending in
   `control`. It requires both Console catalog halves positively observed in the
   control, `automations=true` in every control and `automations=false` in
@@ -6450,18 +6452,21 @@ again.
   An unproven observation is
   inconclusive and an observed violation fails; neither passes silently.
 - Every verdict path emits an instruction observation class. `PASS` requires
-  overall exit 0 as well as observed controls. `OBSERVED` reports all controls
-  observing when the overall run failed or is unproven. No nonzero verdict
-  claims acceptance. A guarded notice fails even if a control or baseline is
-  missing. Partial or silent controls never assert that guarded runs withheld
-  every Console surface.
+  overall exit 0 as well as observed controls. With live readers, `OBSERVED`
+  means every control saw the instruction but another check failed or is
+  unproven; `PARTIAL` means only some controls saw it. The class is
+  `HARNESS-INCONCLUSIVE` if no control saw it or any reader stopped. A guarded
+  notice still fails (exit 1) even if the reader then stops or a baseline is
+  missing.
 - Deterministic fixtures exercise a textless initial event followed by one
   post-reload notice with no replay, on warm-up and probe turns, feeding the
   retained evidence into the real Python verdict for control and guarded runs.
   `scripts/console_instruction_probe.mjs` and `config/opencode2.json` are
   hashed into the lane's `worker-inputs.sha256` promotion evidence, because
-  the image build runs the evaluator test suite. The live evaluation is a
-  separate step against the built image.
+  the image build runs the evaluator test suite. The TypeScript runner fixtures
+  require Bun or Node with native TypeScript support. Older Node versions still
+  run the JavaScript probe fixtures. The live evaluation is a separate step
+  against the built image.
 
 This is a harness correction, not runtime evidence at v2.4.4. No pinned-image
 rerun is claimed here. WI#1164 stays open until a pinned-image control observes
