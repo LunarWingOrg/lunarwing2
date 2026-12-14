@@ -24,7 +24,7 @@ def valid_config():
         "Env": [
             "NODE_VERSION=22.23.4",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "LUNARDEPTH_IMAGE_REVISION=30dd277ec10e23ef628b43742e9607f3b44989d5",
+            "LUNARDEPTH_IMAGE_REVISION=8f89753706848b079ed39820c8e6f49ec3fe456e",
             "LUNARDEPTH_IMAGE_VERSION=0.2.1-alpha.1",
             "LUNARDEPTH_PROFILE_SCHEMA_VERSION=1",
             "LUNARDEPTH_TASK_UID=10005",

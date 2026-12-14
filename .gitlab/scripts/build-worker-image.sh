@@ -277,9 +277,9 @@ lunardepth4lunarwing/scripts/verify_deployed_closure_test.ts
 lunardepth4lunarwing/scripts/verify_exposure_out_of_band.py
 lunardepth4lunarwing/scripts/verify_exposure_out_of_band_test.py
 lunardepth4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=30dd277ec10e23ef628b43742e9607f3b44989d5
+        source_ref=8f89753706848b079ed39820c8e6f49ec3fe456e
         build_args="LUNARDEPTH_REPOSITORY=https://git.lunarwing.org/lunarwing/lunardepth.git
-LUNARDEPTH_REF=30dd277ec10e23ef628b43742e9607f3b44989d5
+LUNARDEPTH_REF=8f89753706848b079ed39820c8e6f49ec3fe456e
 LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca
 LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b
 LUNARDEPTH_PROFILE_SCHEMA_VERSION=1

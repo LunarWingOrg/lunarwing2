@@ -45,7 +45,7 @@ func TestLunardepthStructuralFailures(t *testing.T) {
 		{"final root", valid + "USER 0:0\n", "final USER"},
 		{"missing network smoke", replaceLunardepthSmoke(t, valid, "RUN true"), "network-isolated smoke"},
 		{"task port published", valid + "EXPOSE 19091\n", "task port 19091"},
-		{"missing source pin", strings.Replace(valid, "30dd277ec10e23ef628b43742e9607f3b44989d5", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1), "LUNARDEPTH_REF"},
+		{"missing source pin", strings.Replace(valid, "8f89753706848b079ed39820c8e6f49ec3fe456e", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1), "LUNARDEPTH_REF"},
 		{"post smoke copy", valid + "COPY --from=builder /opt /ignored\n", "final executable step"},
 		{"post smoke noop run", valid + "RUN set -eu; /bin/true\n", "final executable step"},
 		{"post smoke stage", valid + "FROM scratch AS unchecked\n", "must not add a stage"},
