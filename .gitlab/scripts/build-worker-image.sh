@@ -446,7 +446,8 @@ metadata_digest() {
 # That is below the roughly 10000 s cap observed on runner cccccc (YAML: 8 h),
 # not a wall-clock bound for the job: candidate and clean rebuild each get a
 # ladder, and executing the builds also takes time. Dockerfile apt calls
-# still have their own 240/600 s limits.
+# still have their own 240/1200 s limits (WI#1176 raised the install bound
+# from 600 s after a contended dpkg unpack outran it on runner 13).
 # The final attempt on any ladder is never followed by another delay.
 _bwr_max_attempts=8
 _bwr_base_delay=45
