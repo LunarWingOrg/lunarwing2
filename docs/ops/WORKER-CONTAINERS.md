@@ -2035,7 +2035,7 @@ the pin, the file and `OPENCODE_MODELS_DEV_BUILD_STEPS` unchanged.
 
 ### Provenance and image contents
 
-The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `30dd277ec10e23ef628b43742e9607f3b44989d5` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
+The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`, pinned to full commit `8f89753706848b079ed39820c8e6f49ec3fe456e` (source package `0.2.1-alpha.1`). The image build checks out and verifies that exact commit and requires these ancestry markers:
 
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
@@ -2150,7 +2150,7 @@ Local verification produced rootless candidate `sha256:5555282843d259037f5fee643
 
 These are source-review and local rootless results, not claims of protected publication or live gateway inference. The protected candidate/rebuild digest match, protected out-of-band exposure verification, CRITICAL scan, and disposable-tenant TensorZero smoke remain required on the exact head.
 
-### WI#1168 application-side ws assessment (GHSA-37g9-w4hg-h9qr) — repin pending upstream merge
+### WI#1168 application-side ws assessment (GHSA-37g9-w4hg-h9qr) — repin landed
 
 The v2.2.5.0 crate audit (WI #1156) measured `ws 8.21.0` at
 `/opt/lunardepth/node_modules/ws/package.json` in the LunarDepth worker image.
@@ -2183,7 +2183,7 @@ not an unauthenticated internet-facing DoS either. This is why the item is
 Medium for the bridges and the application copy is still a HIGH advisory with
 real reachability.
 
-**Fix (upstream, in flight).** [lunardepth !52](https://git.lunarwing.org/lunarwing/lunardepth/-/merge_requests/52)
+**Fix (upstream, merged).** [lunardepth !52](https://git.lunarwing.org/lunarwing/lunardepth/-/merge_requests/52)
 adds a `pnpm` override `ws: 8.23.2` — the same shape as the existing
 `cross-spawn: 7.1.2` pin — and regenerates the lock at `55bae6355c5da12974083495f397da4e7aa63805`.
 `ws@8.21.0` is gone from the lock entirely. Verified with pnpm `11.7.0`:
@@ -2192,27 +2192,40 @@ adds a `pnpm` override `ws: 8.23.2` — the same shape as the existing
 `node_modules/.pnpm/ws@8.23.2` only. `8.23.2` is outside the affected range
 `>=8.0.0 <8.23.0` and was published 2026-12-09, so the 24-hour rule holds.
 
-**The repin is deliberately not in this change.** `LUNARDEPTH_REF` still points
-at `30dd277ec…`; no fixed upstream commit existed to repin to when this item
-ran (upstream `master` was still `30dd277ec…`). Bumping it before !52 merges
-would pin an unreviewed branch head and break the `pnpm install --frozen-lockfile`
-byte-identity gate, and the image cannot be built here to prove the SBOM. The
-repin is a follow-up that must move **every** inventory together:
+**The repin has landed.** `LUNARDEPTH_REF` now points at
+`8f89753706848b079ed39820c8e6f49ec3fe456e` — the reviewed merge commit of
+lunardepth!52 on upstream `master` (parents `30dd277ec…` and `55bae6355…`,
+merged 2026-12-14T03:40:57Z), which is upstream `master` HEAD. All twelve
+literal occurrences in the nine non-documentation files moved together:
 `lunardepth4lunarwing/Dockerfile` (`ARG LUNARDEPTH_REF`),
 `.gitlab/scripts/build-worker-image.sh` (`source_ref` and `build_args`),
-`.gitlab/scripts/validate_config.py:2922,2932`,
-`.gitlab/go/dockerfile-parse/lunardepth.go` and its test,
-`lunardepth4lunarwing/scripts/{exposure_policy_assert.py:127,image_config_policy.py:55,image_config_policy_test.py:27,runtime_smoke_entrypoint.sh:46,55}`,
-plus `lunardepth4lunarwing/{AGENTS.md,README.md}` and this file's provenance
-section. It must then confirm both ancestry markers
-(`17aef23e05cc…`, `8c610180c84a…`) are still ancestors and that the WI#902
-patch still applies.
+`.gitlab/scripts/validate_config.py` (the `LUNARDEPTH_REF` expectation and the
+`source_ref=` check), `.gitlab/go/dockerfile-parse/lunardepth.go` and its test,
+`lunardepth4lunarwing/scripts/{exposure_policy_assert.py,image_config_policy.py,image_config_policy_test.py,runtime_smoke_entrypoint.sh}`
+(the smoke entrypoint carries it twice), plus
+`lunardepth4lunarwing/{AGENTS.md,README.md}` and this file's provenance section.
 
-**Verification still required after the repin.** Inspect the rebuilt image's
-`worker-sbom.cdx.json` by package **and path**, including
+**Checked at the new pin.** Both ancestry markers remain merge bases of
+`8f8975370…` (`17aef23e05cc…`, `8c610180c84a…`). Source package version stays
+`0.2.1-alpha.1`, `packageManager` stays `pnpm@11.7.0`, and the declared engine
+range stays `^22.19.0 || >=24.0.0`, so Node `22.23.4` is unchanged — the Node
+move belongs to #1159, not here. The merged `deepseek-harness/pnpm-lock.yaml`
+has SHA-256 `10536544972425310a35f204e92fcb8f9d2f19a6e922c473c98d3c9d85de90b3`
+(replacing `fc1ca6d29df3bd15052cb7114b875314e6299036dfa25438c9978d991beba033` at
+`30dd277ec…`) and every `ws` row resolves `8.23.2` — the package row, the
+`openai@6.40.0` optional peer, and the `@earendil-works/pi-ai@0.87.1` peer
+suffix. `8.21.0` and `8.21.1` are gone from the lock.
+
+**Verification still required on the protected build.** Inspect the rebuilt
+image's `worker-sbom.cdx.json` by package **and path**, including
 `/opt/lunardepth/node_modules/ws` and both `/app/scripts/node_modules/ws`
-copies. `.gitlab/ci/containers.yml:166` fails only on CRITICAL, so a HIGH
-advisory can coexist with a green scan.
+copies, and check the full `8f8975370…` revision in the standalone job
+artifact's `source_ref` **and** inside the exported rootfs
+`/opt/lunardepth/worker-inputs.sha256` — the two `worker-inputs.sha256` files
+differ, and the source package version is identical on both sides of the bump.
+Save the candidate inventory before the two-day artifact expiry
+(`.gitlab/ci/containers.yml:485–497`). `.gitlab/ci/containers.yml:166` fails
+only on CRITICAL, so a HIGH advisory can coexist with a green scan.
 
 ### WI#1008 bump to 30dd277ec (cross-spawn 7.1.2; npm removed from the runtime stage)
 
@@ -6421,12 +6434,10 @@ https://github.com/nanogpt-community/pebble HEAD` returns
 (`pebble4lunarwing/Dockerfile:1`) and to the repository the image fetches
 (`:41`). **The repository this record read is `nanogpt-community/pebble`**, the
 one the image builds from; the v2.3.2 entry's `pebble-dev/pebble` is not that
-repository (AJA-4). `git ls-remote https://git.lunarwing.org/lunarwing/lunardepth HEAD`
-returns `30dd277ec10e23ef628b43742e9607f3b44989d5`, equal to `LUNARDEPTH_REF`
-(`lunardepth4lunarwing/Dockerfile:2`); its
-`LUNARDEPTH_COMPATIBILITY_REF` (`17aef23e…`) and `LUNARDEPTH_MODEL_ROUTING_REF`
-(`8c610180…`) were not checked against upstream and are out of scope. Neither
-upstream moved, and a bump of either is its own item.
+repository (AJA-4). Pebble upstream did not move, and a bump of it is its own
+item. LunarDepth is recorded under WI#1168 instead: `LUNARDEPTH_REF` was
+repinned to `8f89753706848b079ed39820c8e6f49ec3fe456e` (upstream `master` HEAD,
+lunardepth!52), and both ancestry markers were checked against it.
 
 **Local images.** A Docker-format slim Kimi worker image was built with
 `podman build --format docker -f kimicode4lunarwing/Dockerfile` from
