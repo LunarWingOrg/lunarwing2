@@ -6484,13 +6484,11 @@ builds `new InstructionDiscovery.File({ path: "OpenCode Console instruction
 byte-identical, and the Console plugin diff is a `ConsoleAccess.request`
 refactor plus an added `feedbackProxy` field. The likely cause is harness
 timing at the larger v2.4.4 bundle, not a lane regression; that is a
-hypothesis, not a measurement. **This needs the maintainer's word:** accept
-the four passing controls plus the unchanged instruction path as sufficient
-for the bump (the lane's guarded behaviour — Console content withheld — is
-observed), or hold the bump until the harness observes the instruction
-again.
+hypothesis, not a measurement. The maintainer accepted the limited evidence
+for v2.4.4. The four passing controls and unchanged instruction path do not
+establish that the unguarded instruction was received.
 
-**WI#1164: harness corrections; runtime acceptance remains open.**
+**WI#1164: harness corrections; live comparison carried to WI#1159.**
 
 - The fixture withholds the instruction marker at its source until the initial
   instruction event has been observed, the baseline turn interrupted, and the
@@ -6536,10 +6534,10 @@ again.
   run the JavaScript probe fixtures. The live evaluation is a separate step
   against the built image.
 
-This is a harness correction, not runtime evidence at v2.4.4. No pinned-image
-rerun is claimed here. WI#1164 stays open until a pinned-image control observes
-the instruction and guarded runs withhold it, or the maintainer explicitly
-accepts the limited evidence. The earlier eleven runs remain INCONCLUSIVE.
+WI#1164 closed on the limited evidence. The harness correction is not a
+pinned-image rerun: the eleven v2.4.4 instruction runs remain **INCONCLUSIVE**.
+WI#1159 requires a live comparison with the new pin, including a control that
+observes the instruction and guarded runs that withhold it.
 
 ## v2.2.5.0 worker upstream re-check and bumps — WI#1159 (2026-12-14)
 
@@ -6559,8 +6557,9 @@ Pre-releases and the `cli-rs`/`process-daemon` lines were excluded.
 Both opencode tags are lightweight: `git ls-remote` returns the commit
 directly and no `^{}` line exists. Nothing was fetched, installed or built
 before its window closed: the v2.5.1 source archive was read at 06:01Z, four
-days after publication. **v2.4.5, v2.4.6, v2.5.0** were superseded inside
-their windows and were not taken; no pre-release was considered.
+days after publication. **v2.4.5** stood for 78 h 26 m before v2.4.6;
+it cleared the 24-hour window but was already superseded at the re-check.
+**v2.4.6** and **v2.5.0** were superseded inside their windows.
 
 ### kimi-code — re-checked, **not bumped** (blocked)
 
@@ -6568,20 +6567,22 @@ their windows and were not taken; no pre-release was considered.
 declares `engines.node: ">=24.15.0"`. The lane builds and runs on the pinned
 `node:22.23.4-bookworm-slim` (`kimicode4lunarwing/Dockerfile:10,85`), which
 2.10.0 refuses. 2.9.1 (published 2026-12-07 12:56:08Z) declares
-`>=22.19.0`, but it is **older than the taken 2.9.0's successor line and not
-the `latest` tag**, so it is not a forward bump either.
+`>=22.19.0`. It is a compatible forward patch from 2.9.0, but was not the
+`latest` tag at the re-check. No fallback patch was taken.
 
-Moving the lane to Node 24 is not a lane-local change. `.gitlab/scripts/
-validate_config.py` ties `CI_NODE_IMAGE` to **both** the kimi and LunarDepth
-Dockerfiles (`:4306-4313`), pins `22.23.4-bookworm-slim` in the LunarDepth
-exposure-verify job (`:562-567`) and in the LunarDepth version check
-(`:2934-2935`), and `ic/scripts/mt-admin-lib/17-lunardepth.sh:399` carries an
-independent verifier. Widening that to a shared Node change is coordinated
+Moving the lane to Node 24 is not a lane-local change. In
+`.gitlab/scripts/validate_config.py`, `validate_ci_tool_image_pins` calls
+`cross_check_image_digest` for `CI_NODE_IMAGE` against **both** the Kimi
+and LunarDepth Dockerfiles.
+`validate_lunardepth_exposure_verify` and `validate_lunardepth_versions`
+also pin `22.23.4-bookworm-slim`. The independent verifier in
+`ic/scripts/mt-admin-lib/17-lunardepth.sh:399` carries the same pin.
+Widening that to a shared Node change is coordinated
 with #1168 and needs the maintainer's decision; this item does not make it.
 The lane therefore stays at **2.9.0**, recorded as re-checked on 2026-12-14.
 Two further 2.10.0 preconditions are named for whoever takes the bump:
 `disable_kimi_feedback.ts` has no reviewed 2.10.0 bundle entry (the patch
-throws without one), and `validate_config.py:2841-2855` requires the kimi
+throws without one), and `validate_worker_versions` requires the Kimi
 `source_ref` to equal `KIMI_CODE_VERSION`, so a reviewed commit pin has to be
 carried separately.
 
@@ -6621,12 +6622,13 @@ were dropped from the review and the pin was widened by five:
 | `codemode_repl` | Code Mode declarations kept alive across execute calls, persisted to SQLite | state that survives a task |
 
 `model_promotions` (model-picker metadata), `rich_media` (TUI video display)
-and `full_codemode`'s new `codemode_repl` dependency were reviewed and left at
-their release-channel defaults. `optInOnly` is now `todo`, `env_secrets` and
-`model_speeds`; `localOnly` is `opencode_api` only — the resolver still reads
-`OPENCODE_FLAGS` before every config document, so an explicit value wins over
-the wildcard, and each of the five new negatives is what keeps the value
-explicitly off.
+and `full_codemode` retain their release-channel defaults. Upstream describes
+`codemode_repl` as requiring `full_codemode`; the wrapper explicitly disables
+`codemode_repl`. `optInOnly` is now `todo`, `env_secrets` and `model_speeds`;
+`localOnly` is `opencode_api` only. A wildcard alone cannot enable
+`env_secrets`, which requires explicit opt-in. The wrapper's thirteen explicit
+negatives in `OPENCODE_FLAGS` take precedence over config documents, including
+an explicit request for `env_secrets`.
 
 **Anchors that held unchanged.** `packages/core/src/flag.ts` and
 `packages/core/src/flag/resolve.ts` digests did not move; only
@@ -6654,18 +6656,22 @@ bridge's six SDK method paths and all eight event literals are still members
 of the pinned generated client and `V2Event` union.
 
 **Gates re-run on the new pin (source level, no image).**
-`compile_out_remote_tunnel.py` against the real v2.5.1 tree: registry,
-digests, watch gate, MCP compile-out and tunnel stub all pass (exit 0), and
-the same script still exits 0 on the v2.4.4 tree as a control.
+The v2.4.4 `compile_out_remote_tunnel.py` from the reviewed base `94e13b5b1` passed
+on v2.4.4 (exit 0). The updated guard passed on v2.5.1 (exit 0: registry,
+digests, watch gate, MCP compile-out and tunnel stub). As a negative control,
+the **updated** guard on v2.4.4 exited **1** at the reviewed digest of
+`packages/schema/src/config/flag.ts`, as intended.
 `compile_out_remote_tunnel_test.py` 35/35 and `exposure_policy_assert_test.py`
 97/97 pass. `.gitlab/scripts/check-worker-exposure-policy.sh` and
 `.gitlab/scripts/validate_config.py` pass, and `.gitlab/tests/test_goal1_ci.py`
 passes 348 tests. `bash ic/scripts/check-mt-admin.sh` is not affected: this
 change touches no mt-admin file.
 
-**Not re-run here — the image gates.** `worker_ssh_client_smoke`, the
-out-of-band exposure verification, the typed-inspect static pin and the
-protected candidate/rebuild digest match all need the built v2.5.1 image and
-the protected pipeline; they are the MR pipeline's jobs, not this branch's.
-The WI#1164 Console instruction control stays open at v2.4.4 and is unchanged
-by this bump: no pinned-image rerun is claimed here.
+**MR evidence versus protected builds.** The typed-inspect harness
+(`ic/scripts/tests/test-mt-admin-worker-startup.sh`) runs without an image
+and passed in job [256463](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/256463)
+of MR pipeline 9882. That pipeline did **not** build the v2.5.1 image.
+The candidate, clean-rebuild digest comparison, SSH checks, scan and external
+exposure verification require a protected default-branch or eligible protected
+release-tag push (`.gitlab/ci/containers.yml`). Retain that evidence separately
+and run the live Console instruction comparison against v2.4.4 for WI#1159.
