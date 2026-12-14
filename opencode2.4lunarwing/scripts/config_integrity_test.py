@@ -614,7 +614,7 @@ class FailClosedTests(ResolveTests):
 
     # WI#1072: the other merge shape. An explicit null is a *present* key, and
     # upstream's mergeRecord writes it over the inherited value
-    # (packages/core/src/aisdk-native.ts:41-44 at the pinned v2.4.4 ref); the
+    # (packages/core/src/aisdk-native.ts:41-44 at the pinned v2.5.1 ref); the
     # route is then left with no baseURL at all. It must not score as inherited.
 
     def test_present_null_settings_base_url_clears_the_inherited_endpoint(self) -> None:
