@@ -62,13 +62,26 @@ cd tui
 bun install --frozen-lockfile
 ```
 
-The dependencies are pinned exactly (`@opentui/core` and `@opentui/react` 0.8.1, `react` 19.3.1), and
-the frozen lockfile keeps them that way. To check a checkout:
+The dependencies are pinned exactly (`@opentui/core` and `@opentui/react` 0.8.1, `react` 19.3.1,
+`ws` 8.23.2), and the frozen lockfile keeps them that way. To check a checkout:
 
 ```bash
 ./node_modules/.bin/tsc --noEmit
 bun test
 ```
+
+`ws` is a direct dependency *and* a top-level `overrides` entry (both `8.23.2`) because of
+GHSA-37g9-w4hg-h9qr (memory-exhaustion DoS, fixed in 8.23.0 and 7.5.14). `@opentui/react` only
+*peer*-depends on `ws` (`^8.18.0`) and `react-devtools-core` depends on `ws@^7`, so without the root
+entry Bun resolves a vulnerable `ws@8.22.1` for the peer and keeps a second, vulnerable `ws@7.5.13`
+copy under `react-devtools-core`; the override then collapses that second copy into the single hoisted
+`ws@8.23.2`. `react-devtools-core` never imports `ws` in its shipped `dist/backend.js` (it uses a
+supplied socket or `window.WebSocket`), so collapsing its `ws@7` copy is runtime-neutral.
+
+Regenerate the lock with Bun 1.3.14 (`tui/bun.lock` is `lockfileVersion: 1`; Bun 1.4.x rewrites it to
+version 3, which 1.3.14 cannot parse). Bun 1.3.14 ignores nested overrides such as
+`"react-devtools-core>ws"` and rejects nested `resolutions` outright, so the top-level override is the
+only form that holds on the host floor and on CI's 1.4.4.
 
 ## Getting access to a tenant (`tui-access`)
 

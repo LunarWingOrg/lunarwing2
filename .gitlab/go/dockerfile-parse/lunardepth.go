@@ -50,7 +50,7 @@ func lunardepthInputPolicy(lines []parsedLine, text string) error {
 	var errs []error
 	requiredArgs := []string{
 		"ARG LUNARDEPTH_REPOSITORY=https://git.lunarwing.org/lunarwing/lunardepth.git",
-		"ARG LUNARDEPTH_REF=30dd277ec10e23ef628b43742e9607f3b44989d5",
+		"ARG LUNARDEPTH_REF=8f89753706848b079ed39820c8e6f49ec3fe456e",
 		"ARG LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca",
 		"ARG LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b",
 		"ARG LUNARDEPTH_PROFILE_SCHEMA_VERSION=1",

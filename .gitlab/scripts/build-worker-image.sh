@@ -62,12 +62,48 @@ SOURCE_REVISION=$CI_COMMIT_SHA"
         # WI#529: the mode-normalization RUN now executes the real
         # entrypoint-task-setup.sh as the task uid against the baked config,
         # so both are build-read inputs.
+        # WI#1167: this list is the complete set of local files the Dockerfile
+        # copies from its own build context (opencode4lunarwing/), in any
+        # stage — the runtime launchers, every file beneath the copied
+        # scripts/ and config/ trees, and the nine suites the build executes.
+        # validate_config.py (OPENCODE_CONTEXT_COPY_LANES) recomputes that set
+        # from the Dockerfile and fails ci-config on any omission, so a new
+        # copied file must join this list in the same commit.
         input_files='opencode4lunarwing/Dockerfile
-opencode4lunarwing/entrypoint-task-setup.sh
+opencode4lunarwing/agent_comm_protocol.json
 opencode4lunarwing/config/opencode.json
+opencode4lunarwing/entrypoint-split.sh
+opencode4lunarwing/entrypoint-task-setup.sh
+opencode4lunarwing/entrypoint.sh
+opencode4lunarwing/health_server.py
 opencode4lunarwing/models-dev/api.json
+opencode4lunarwing/scripts/bridge_auth.ts
 opencode4lunarwing/scripts/check_models_dev_snapshot.py
-opencode4lunarwing/scripts/worker-download-retry.sh'
+opencode4lunarwing/scripts/lunarwing_bridge.ts
+opencode4lunarwing/scripts/lunarwing_bridge_test.ts
+opencode4lunarwing/scripts/lunarwing_runtime.ts
+opencode4lunarwing/scripts/lunarwing_tool_plugin.ts
+opencode4lunarwing/scripts/lunarwing_tool_plugin_test.ts
+opencode4lunarwing/scripts/lunarwing_tool_proxy.ts
+opencode4lunarwing/scripts/lunarwing_tool_proxy_test.ts
+opencode4lunarwing/scripts/opencode_result.ts
+opencode4lunarwing/scripts/opencode_result_test.ts
+opencode4lunarwing/scripts/opencode_task_executor.ts
+opencode4lunarwing/scripts/opencode_task_executor_test.ts
+opencode4lunarwing/scripts/path_expand_test.ts
+opencode4lunarwing/scripts/smoke_test.ts
+opencode4lunarwing/scripts/study_notes_config.py
+opencode4lunarwing/scripts/study_notes_config_test.py
+opencode4lunarwing/scripts/task_identity.ts
+opencode4lunarwing/scripts/task_identity_test.ts
+opencode4lunarwing/scripts/task_prompt_test.ts
+opencode4lunarwing/scripts/task_runner.ts
+opencode4lunarwing/scripts/task_runner_client.ts
+opencode4lunarwing/scripts/task_runner_runtime.ts
+opencode4lunarwing/scripts/task_runner_test.ts
+opencode4lunarwing/scripts/tsconfig.json
+opencode4lunarwing/scripts/worker-download-retry.sh
+opencode4lunarwing/scripts/workspace_path.ts'
         source_ref=f4e363c8295fa90a03dddc451882fffe8fbce357
         build_args="OPENCODE_VERSION=v1.19.6
 OPENCODE_REF=f4e363c8295fa90a03dddc451882fffe8fbce357
@@ -86,11 +122,24 @@ SOURCE_REVISION=$CI_COMMIT_SHA"
         # Also covers the WI#369 SDK-surface gate files and the WI#324
         # tool-proxy relay/plugin/bridge sources plus every bun suite the
         # Dockerfile self-test chain executes (KL-13).
+        # WI#1167: the complete set of local files the Dockerfile copies from
+        # its own build context (opencode2.4lunarwing/), in any stage — the
+        # runtime launchers, every file beneath the copied scripts/ and config/
+        # trees (including the nested lunarwing_tool_plugin/index.ts) and the
+        # 18 suites the build executes. validate_config.py
+        # (OPENCODE_CONTEXT_COPY_LANES) recomputes that set from the
+        # Dockerfile and fails ci-config on any omission.
         input_files='opencode2.4lunarwing/Dockerfile
+opencode2.4lunarwing/agent_comm_protocol.json
 opencode2.4lunarwing/config/managed/opencode.json
+opencode2.4lunarwing/config/opencode2.json
+opencode2.4lunarwing/entrypoint-split.sh
 opencode2.4lunarwing/entrypoint.sh
+opencode2.4lunarwing/health_server.py
 opencode2.4lunarwing/scripts/prepare_reproducible_build.py
+opencode2.4lunarwing/scripts/prepare_reproducible_build_test.py
 opencode2.4lunarwing/scripts/path_expand_test.ts
+opencode2.4lunarwing/scripts/opencode_result.ts
 opencode2.4lunarwing/scripts/opencode_result_test.ts
 opencode2.4lunarwing/scripts/sdk_surface.ts
 opencode2.4lunarwing/scripts/sdk_surface_assert.ts
@@ -100,12 +149,22 @@ opencode2.4lunarwing/scripts/tsconfig.sdk-surface.json
 opencode2.4lunarwing/scripts/gate-env.d.ts
 opencode2.4lunarwing/scripts/opencode_task_executor.ts
 opencode2.4lunarwing/scripts/opencode_task_executor_test.ts
+opencode2.4lunarwing/scripts/bridge_auth.ts
 opencode2.4lunarwing/scripts/lunarwing_runtime.ts
 opencode2.4lunarwing/scripts/lunarwing_bridge.ts
 opencode2.4lunarwing/scripts/lunarwing_bridge_test.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_proxy.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_proxy_test.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_plugin/index.ts
+opencode2.4lunarwing/scripts/smoke_test.ts
+opencode2.4lunarwing/scripts/study_notes_config.py
+opencode2.4lunarwing/scripts/study_notes_config_test.py
+opencode2.4lunarwing/scripts/task_prompt_test.ts
+opencode2.4lunarwing/scripts/task_runner.ts
+opencode2.4lunarwing/scripts/task_runner_client.ts
+opencode2.4lunarwing/scripts/task_runner_runtime.ts
+opencode2.4lunarwing/scripts/task_runner_test.ts
+opencode2.4lunarwing/scripts/workspace_path.ts
 opencode2.4lunarwing/scripts/lunarwing_tool_plugin_test.ts
 opencode2.4lunarwing/scripts/opencode-exposure-guard.sh
 opencode2.4lunarwing/scripts/exposure_policy_assert.py
@@ -114,7 +173,6 @@ opencode2.4lunarwing/scripts/console_policy_eval.py
 opencode2.4lunarwing/scripts/console_policy_eval_runner.ts
 opencode2.4lunarwing/scripts/console_policy_eval_test.py
 opencode2.4lunarwing/scripts/console_instruction_probe.mjs
-opencode2.4lunarwing/config/opencode2.json
 opencode2.4lunarwing/scripts/image_config_policy.py
 opencode2.4lunarwing/scripts/image_config_policy_test.py
 opencode2.4lunarwing/scripts/entrypoint_config_test.py
@@ -126,7 +184,7 @@ opencode2.4lunarwing/scripts/runtime_smoke_entrypoint.sh
 opencode2.4lunarwing/scripts/config_integrity.py
 opencode2.4lunarwing/scripts/config_integrity_test.py
 opencode2.4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=5b84793faccfc258d866080ae3d9bdc3586c6ae9
+        source_ref=d98c6c183c72d0f9aa66108721b2a27c04936df2
         # WI#357 run-106 GJ-3(a): the checkout's wrapper digest, compared by
         # the in-image --image-filesystem assert against the installed wrapper.
         # Detects accidental drift; an adversarial Dockerfile can still defeat
@@ -143,8 +201,8 @@ opencode2.4lunarwing/scripts/worker-download-retry.sh'
         [ "${#wrapper_anchor}" -eq 64 ] || {
             echo "invalid wrapper sha256 for $wrapper_file" >&2; exit 1;
         }
-        build_args="OPENCODE_VERSION=v2.4.4
-OPENCODE_REF=5b84793faccfc258d866080ae3d9bdc3586c6ae9
+        build_args="OPENCODE_VERSION=v2.5.1
+OPENCODE_REF=d98c6c183c72d0f9aa66108721b2a27c04936df2
 WITH_TOOLCHAINS=false
 LUNARWING_WRAPPER_SHA256=$wrapper_anchor
 SOURCE_REVISION=$CI_COMMIT_SHA"
@@ -277,9 +335,9 @@ lunardepth4lunarwing/scripts/verify_deployed_closure_test.ts
 lunardepth4lunarwing/scripts/verify_exposure_out_of_band.py
 lunardepth4lunarwing/scripts/verify_exposure_out_of_band_test.py
 lunardepth4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=30dd277ec10e23ef628b43742e9607f3b44989d5
+        source_ref=8f89753706848b079ed39820c8e6f49ec3fe456e
         build_args="LUNARDEPTH_REPOSITORY=https://git.lunarwing.org/lunarwing/lunardepth.git
-LUNARDEPTH_REF=30dd277ec10e23ef628b43742e9607f3b44989d5
+LUNARDEPTH_REF=8f89753706848b079ed39820c8e6f49ec3fe456e
 LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca
 LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b
 LUNARDEPTH_PROFILE_SCHEMA_VERSION=1

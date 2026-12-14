@@ -6,7 +6,7 @@ tunnel (historical v2.0.24), carrying it (v2.1.2 shape), and drifted (module mov
 or a new RemoteTunnel export in use). The guard must pass the first, stub
 the second, and fail closed on every drift shape.
 
-The second half covers the v2.4.4 flag and MCP-event controls (WI#947/WI#984): the
+The second half covers the v2.5.1 flag and MCP-event controls (WI#947/WI#984): the
 reviewed registry, resolver, Console plugin and MCP connection pass, the MCP
 connection leaves with events=false, and every drift in those anchors fails
 before the tunnel is stubbed. The registry is checked by parsed key set and
@@ -77,7 +77,7 @@ CONSOLE_PLUGIN = "packages/core/src/plugin/provider/opencode.ts"
 MCP_CONNECTION = "packages/core/src/mcp/connection.ts"
 MCP_CLIENT = "packages/core/src/mcp/client.ts"
 
-# Exact v2.4.4 flag sources: the production anchor digests these bytes.
+# Exact v2.5.1 flag sources: the production anchor digests these bytes.
 REGISTRY_SOURCE = '''\
 export * as ConfigFlag from "./flag.js"
 
@@ -94,9 +94,13 @@ export const registry = {
   artifacts: "Enable experimental artifacts backed by pluggable providers.",
   console_watches:
     "Watch Slack threads, GitHub pull requests, issues, commits and Actions runs, and the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.",
+  model_promotions:
+    "Send a model's promotion from models.dev with it (free, or a share off its price until a day), for the model picker to show what's on offer.",
   model_speeds:
     "Offer a model's faster and slower service tiers (fast, flex…) as speeds of that model: one entry in the model picker with a speed selector, instead of a separate entry per tier such as gpt-5.5-fast.",
   full_codemode: "Enable the full Code Mode work in progress.",
+  codemode_repl:
+    "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode.",
   codemode_agents:
     "Let Code Mode scripts start subagents with agent() and make single model calls with llm(), each optionally returning a value checked against a schema, so one script can fan work out, verify it and combine the results.",
   machines: "Let a tool path name a machine, as in gpu:/work/train.py, and act on that machine's files and processes.",
@@ -106,28 +110,34 @@ export const registry = {
     "Load a personal config dir for each project from ~/.config/opencode/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own.",
   opencode_api:
     'Let Code Mode scripts call the OpenCode HTTP API with fetch("opencode:///api/..."), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.',
-  mcp_resilience:
-    "Keep MCP tools available through dropped connections and reconnect on demand, using saved tool listings during startup.",
   mcp_skills:
-    "Load skills from MCP servers that offer them (the io.modelcontextprotocol/skills extension), named <server>:<skill>. A server that offers skills no longer has its instructions included.",
+    "Load skills from MCP servers that offer them (the io.modelcontextprotocol/skills extension), named <server>:<skill>.",
   compaction_jobs:
     "List a session's subagents, with their session IDs, and its running background jobs in its compaction checkpoints, so the agent can still continue or account for them after compacting.",
   sqlite_fts:
     "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
-  google_ai_plan:
-    "Offer Sign in with Google (AI Ultra), which runs Gemini models on the user's Google AI plan instead of an API key.",
+  litellm:
+    "Offer LiteLLM in /connect, by signing in through the proxy or with a key, and load the models it allows with their limits, tool and image support.",
   browser_stream_tunnel:
     "Stream remote desktop browser TCP traffic over one prewarmed, ticket-authenticated binary WebSocket per live browser attachment instead of per-chunk RPC.",
+  identities:
+    "Let providers and remote MCP servers name an identity from `identities`, a company sign-in (OpenID Connect) or a token command, and send its token as a bearer token.",
+  rich_media:
+    "In the TUI, show videos inline, in a fullscreen viewer and in picture-in-picture, and attach videos to prompts.",
+  mcp_apps:
+    "Show MCP Apps (the io.modelcontextprotocol/ui extension) in the desktop app: the interactive view an MCP server attaches to a tool draws in a sandboxed frame under the call, and can call that server's tools with the session's permissions. Tools the server shows only to its app are hidden from the model.",
+  env_secrets:
+    "Store write-only environment secrets, inject them into shell commands and scrub them from tool output. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=env_secrets or experimental.env_secrets: true.",
 } as const satisfies Record<string, string>
 export type Key = keyof typeof registry
 
 /** Flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI. */
-export const ui: readonly Key[] = ["full_codemode"]
+export const ui: readonly Key[] = ["full_codemode", "mcp_apps", "env_secrets"]
 
-export const optInOnly: ReadonlySet<Key> = new Set(["todo"])
+export const optInOnly: ReadonlySet<Key> = new Set(["todo", "env_secrets", "model_speeds"])
 
 /** Flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say. */
-export const localOnly: ReadonlySet<Key> = new Set(["opencode_api", "google_ai_plan"])
+export const localOnly: ReadonlySet<Key> = new Set(["opencode_api"])
 '''
 
 FLAG_FACADE_SOURCE = '''\
@@ -333,7 +343,7 @@ def write_flag_files(root: pathlib.Path) -> None:
     )
     artifacts = root / "packages/core/src/plugin/provider/opencode-artifacts.ts"
     artifacts.write_text("export const watches = OpencodeWatches\n", encoding="utf-8")
-    # v2.4.4: the server machine handler READS the ambient override reference to
+    # v2.5.1: the server machine handler READS the ambient override reference to
     # resolve the `machines` flag; WATCH_FILE_COUNTS records the one reader.
     machine = root / "packages/server/src/handlers/machine.ts"
     machine.parent.mkdir(parents=True, exist_ok=True)
@@ -490,7 +500,7 @@ class FlagPinAnchorTests(unittest.TestCase):
     def test_pinned_shape_passes_and_the_tunnel_is_still_stubbed(self) -> None:
         result = run_guard(self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("v2.4.4 flag registry and pin anchors match", result.stdout)
+        self.assertIn("v2.5.1 flag registry and pin anchors match", result.stdout)
         self.assertIn("disabled MCP events", result.stdout)
         self.assertIn(STUB_MARK, (self.root / MODULE).read_text(encoding="utf-8"))
         connection = (self.root / MCP_CONNECTION).read_text(encoding="utf-8")
@@ -515,11 +525,11 @@ class FlagPinAnchorTests(unittest.TestCase):
             "the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.\",\n",
             "",
         )
-        self.assert_fails("differs from the reviewed v2.4.4 text", "may predate the flag")
+        self.assert_fails("differs from the reviewed v2.5.1 text", "may predate the flag")
 
     def test_new_flag_fails_until_reviewed(self) -> None:
         self.edit(FLAG_REGISTRY, "  todo:", '  remote_control: "Let a hosted service drive the session.",\n  todo:')
-        self.assert_fails("differs from the reviewed v2.4.4 text", "remote_control")
+        self.assert_fails("differs from the reviewed v2.5.1 text", "remote_control")
 
     def test_removed_other_flag_fails_until_reviewed(self) -> None:
         self.edit(
@@ -527,7 +537,7 @@ class FlagPinAnchorTests(unittest.TestCase):
             '  media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",\n',
             "",
         )
-        self.assert_fails("differs from the reviewed v2.4.4 text", "media_blob")
+        self.assert_fails("differs from the reviewed v2.5.1 text", "media_blob")
 
     def test_reshaped_registry_fails_closed(self) -> None:
         self.edit(FLAG_REGISTRY, "export const registry = {", "export const registry: Registry = {")
@@ -572,7 +582,7 @@ class FlagPinAnchorTests(unittest.TestCase):
                 (self.root / MODULE).write_text(REAL_MODULE, encoding="utf-8")
                 (self.root / FLAG_RESOLVER).write_text(RESOLVER_SOURCE, encoding="utf-8")
                 self.edit(FLAG_RESOLVER, old, new)
-                self.assert_fails("differs from the reviewed v2.4.4 text")
+                self.assert_fails("differs from the reviewed v2.5.1 text")
 
     def test_moved_flag_files_fail_closed(self) -> None:
         for relative in (FLAG_REGISTRY, FLAG_FACADE, FLAG_RESOLVER, CONSOLE_PLUGIN):
@@ -590,7 +600,7 @@ class FlagPinAnchorTests(unittest.TestCase):
             "Store new session media once in a deduplicated blob table",
             "Store media once in a table",
         )
-        self.assert_fails("differs from the reviewed v2.4.4 text")
+        self.assert_fails("differs from the reviewed v2.5.1 text")
 
     def test_watching_computed_but_unused_fails_closed(self) -> None:
         # `watching` is computed and then ignored: the flag no longer decides
@@ -682,7 +692,7 @@ class FlagPinAnchorTests(unittest.TestCase):
         )
         (self.root / MCP_CONNECTION).write_text(old_block, encoding="utf-8")
         self.assert_fails(
-            "no longer has the sole reviewed v2.4.4 event-enabled connect",
+            "no longer has the sole reviewed v2.5.1 event-enabled connect",
             "events=true calls: 1",
         )
 
@@ -724,7 +734,7 @@ class FlagPinAnchorTests(unittest.TestCase):
         )
         result = run_guard(self.root)
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("differs from the reviewed v2.4.4 text", result.stderr)
+        self.assertIn("differs from the reviewed v2.5.1 text", result.stderr)
         self.assertIn("may predate the flag", result.stderr)
         self.assertNotIn("always on", result.stderr)
 
@@ -745,7 +755,7 @@ class RegistryParityTests(unittest.TestCase):
             "exposure_policy_assert_registry", SCRIPT.parent / "exposure_policy_assert.py",
         )
         self.assertEqual(compile_out.REVIEWED_FLAGS, exposure.REVIEWED_FLAGS)
-        self.assertEqual(len(compile_out.REVIEWED_FLAGS), 17)
+        self.assertEqual(len(compile_out.REVIEWED_FLAGS), 22)
 
     def test_parsed_registry_equality_is_enforced(self) -> None:
         compile_out = load_python_module("compile_out_remote_tunnel_equality", SCRIPT)
