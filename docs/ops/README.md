@@ -94,15 +94,15 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   as history only. Check the open work items labelled for the release, their
   assignees, and their notes before opening an MR.
 - **Development cycle: v2.2.5.0** (`ic/Cargo.toml` declares daemon version
-  `2.2.5`). The most recent published release is **v2.2.4.1**; its notes are
-  in [`../releases/RELEASE-v2.2.4.1.md`](../releases/RELEASE-v2.2.4.1.md).
-  Published release evidence is distinct from the cycle in development: the
-  latest audit record on disk is
+  `2.2.5`). The 2026-12-13 crate security audit for WI#1156 is
+  [`v2.2.5.0_CARGO_DENY_AUDIT.md`](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/a7dae1e7efcd33dc72daceea461ba2cd4cb8e7d3/docs/ops/v2.2.5.0_CARGO_DENY_AUDIT.md)
+  ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263)).
+- **Published release as of 2026-12-13: v2.2.4.1**. See the
+  [release notes](../releases/RELEASE-v2.2.4.1.md),
   [`v2.2.4.0_CARGO_DENY_AUDIT.md`](v2.2.4.0_CARGO_DENY_AUDIT.md) (dependency
-  advisory audit and accepted-findings dispositions, WI#1027), with
+  advisory audit and accepted-findings dispositions, WI#1027), and
   [`v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md`](v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md)
-  as its companion decision record. No v2.2.5.0 audit exists yet — the
-  standing audit item for this cycle has not produced its evidence.
+  (companion decision record).
 - Historical release evidence, retained for provenance and **not** current
   procedure: [`v2.1.6.0_CARGO_DENY_AUDIT.md`](v2.1.6.0_CARGO_DENY_AUDIT.md)
   (dependency advisory audit and accepted-findings dispositions),
