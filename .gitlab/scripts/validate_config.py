@@ -3217,22 +3217,20 @@ def context_local_copy_sources(text: str, context: str) -> set[str]:
 def context_copy_input_files(source: str) -> list[str]:
     """Files a context-relative COPY source ships, excluding local build output.
 
-    A source containing a Go `filepath.Match` metacharacter (`*`, `?`, `[`)
-    expands the way BuildKit's COPY does, with `**` matching across
-    directories; anything else is a literal file or a directory tree. The
-    expansion stays inside the lane's build context. `target` and
-    `node_modules` subtrees are local build output or an installed dependency
-    tree and `__pycache__`/bytecode is a local artefact, never a checked-in
-    input. A git-ignored file cannot reach a clean CI checkout either, so it
-    is dropped when git can answer; the ci-config lint image ships no git
-    binary, and the named subtrees already cover what such a checkout leaves
-    behind.
+    The source is already repo-relative and confined to the lane's build
+    context, so it is expanded from the repository root the way BuildKit
+    expands it: a Go `filepath.Match` pattern (`*`, `?`, `[`, with `**`
+    crossing directories) resolves to every path it matches, anything else is
+    a literal file or a directory tree. `target` and `node_modules` subtrees
+    are local build output or an installed dependency tree and
+    `__pycache__`/bytecode is a local artefact, never a checked-in input. A
+    git-ignored file cannot reach a clean CI checkout either, so it is
+    dropped when git can answer; the ci-config lint image ships no git binary,
+    and the named subtrees already cover what such a checkout leaves behind.
     """
     depth = len(pathlib.PurePosixPath(source).parts)
-    base = ROOT / pathlib.PurePosixPath(source).parent
-    pattern = pathlib.PurePosixPath(source).name
     candidates: list[str] = []
-    for child in sorted(base.glob(pattern)):
+    for child in sorted(ROOT.glob(source)):
         candidates.extend(context_copy_tree(child, depth))
     ignored = git_ignored_paths(set(candidates))
     return [candidate for candidate in candidates if candidate not in ignored]
