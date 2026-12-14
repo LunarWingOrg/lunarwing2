@@ -5,6 +5,7 @@
 //! JSON-RPC at `/api/v1/rpc`.
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -95,11 +96,26 @@ pub struct SignalChannel {
     reply_targets: Arc<RwLock<LruCache<Uuid, String>>>,
     /// Debug mode for verbose tool output (toggled via /debug command).
     debug_mode: Arc<AtomicBool>,
+    /// Directory holding the Signal pairing store (`signal-pairing.json`,
+    /// `signal-allowFrom.json`); the daemon base dir in production.
+    pairing_base_dir: PathBuf,
 }
 
 impl SignalChannel {
     /// Create a new Signal channel with normalized config and fresh client/cache.
     pub fn new(config: SignalConfig) -> Result<Self, ChannelError> {
+        Self::new_with_pairing_base_dir(config, lunarwing_base_dir())
+    }
+
+    /// Create a channel whose pairing store lives under `pairing_base_dir`.
+    ///
+    /// Production uses [`lunarwing_base_dir`]; a test passes a temporary
+    /// directory so a pairing regression never reads or writes the
+    /// developer's own store.
+    fn new_with_pairing_base_dir(
+        config: SignalConfig,
+        pairing_base_dir: PathBuf,
+    ) -> Result<Self, ChannelError> {
         let mut config = config;
         config.http_url = config.http_url.trim_end_matches('/').to_string();
 
@@ -112,24 +128,32 @@ impl SignalChannel {
         let reply_targets = Arc::new(RwLock::new(LruCache::new(cap)));
         let debug_mode = Arc::new(AtomicBool::new(false));
 
-        Ok(Self::from_parts(config, client, reply_targets, debug_mode))
+        Ok(Self::from_parts(
+            config,
+            client,
+            reply_targets,
+            debug_mode,
+            pairing_base_dir,
+        ))
     }
 
     /// Construct a SignalChannel from pre-validated parts.
     ///
-    /// Used by [`new()`][Self::new] after normalization and by [`sse_listener`]
-    /// to ensure both code paths use the same constructor.
+    /// Used by [`new_with_pairing_base_dir`] after normalization and by
+    /// [`sse_listener`] to ensure both code paths use the same constructor.
     fn from_parts(
         config: SignalConfig,
         client: Client,
         reply_targets: Arc<RwLock<LruCache<Uuid, String>>>,
         debug_mode: Arc<AtomicBool>,
+        pairing_base_dir: PathBuf,
     ) -> Self {
         Self {
             config,
             client,
             reply_targets,
             debug_mode,
+            pairing_base_dir,
         }
     }
 
@@ -177,7 +201,7 @@ impl SignalChannel {
         if self.is_sender_allowed(sender) {
             return true;
         }
-        let store = PairingStore::new();
+        let store = PairingStore::with_base_dir(self.pairing_base_dir.clone());
         if let Ok(allowed) = store.read_allow_from("signal") {
             return allowed.iter().any(|entry| entry == "*" || entry == sender);
         }
@@ -188,7 +212,7 @@ impl SignalChannel {
     /// Returns Ok(true) if message should be allowed (was already paired),
     /// Ok(false) if message was blocked but pairing request was processed.
     fn handle_pairing_request(&self, sender: &str, source_name: Option<&str>) -> Result<bool, ()> {
-        let store = PairingStore::new();
+        let store = PairingStore::with_base_dir(self.pairing_base_dir.clone());
         let meta = serde_json::json!({
             "sender": sender,
             "name": source_name,
@@ -196,9 +220,17 @@ impl SignalChannel {
 
         match store.upsert_request("signal", sender, Some(meta)) {
             Ok(result) => {
+                // WI#1170: the code is never a field of a diagnostic event. It
+                // is eight bytes, under the log scrubber's 12-byte literal-match
+                // floor, so every sink (stderr, the sandbox-visible copy, the
+                // SSE stream and its history) carried it verbatim — and this
+                // event fires before the `created` check, so a repeat request
+                // re-emitted the stored code. The event keeps the lifecycle
+                // facts; the code reaches the sender through the pairing reply
+                // and the operator through `lunarwing pairing list signal`.
                 tracing::info!(
                     sender = %sender,
-                    code = %result.code,
+                    created = result.created,
                     "Signal: pairing request upserted"
                 );
                 if result.created {
@@ -278,12 +310,12 @@ impl SignalChannel {
         }
 
         if !is_success {
-            let bytes = resp.bytes().await.unwrap_or_default();
-            let truncated_len = bytes.len().min(MAX_ERROR_LOG_BODY);
-            let truncated_body = String::from_utf8_lossy(&bytes[..truncated_len]);
+            // Status only: an upstream failure body is not under our control
+            // and is not needed to diagnose this send. The SSE listener keeps
+            // its own truncated body for its connection-level failures.
             return Err(ChannelError::SendFailed {
                 name: "signal".to_string(),
-                reason: format!("HTTP error {}: {}", status.as_u16(), truncated_body),
+                reason: format!("HTTP error {} from the pairing reply endpoint", status.as_u16()),
             });
         }
 
@@ -1140,6 +1172,7 @@ async fn sse_listener(
         client,
         Arc::clone(&reply_targets),
         Arc::clone(&debug_mode),
+        lunarwing_base_dir(),
     );
 
     let mut url = reqwest::Url::parse(&format!("{}/api/v1/events", channel.config.http_url))
