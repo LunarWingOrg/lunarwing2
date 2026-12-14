@@ -361,19 +361,74 @@ def _render_frontmatter(
     return "\n".join(lines) + "\n"
 
 
+# Plain (unquoted) YAML is emitted only for values that provably load back as
+# the same string. Everything else goes through JSON string syntax, which is a
+# subset of YAML's double-quoted style.
+_SAFE_PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]*")
+# A digit-leading plain scalar resolves to a number or a timestamp unless it is
+# an unambiguously dotted version (``1.2.3``) — ``1.10``, ``2024``, ``0x1f``
+# and ``2024-01-01`` all resolve to something that is not a string.
+_SAFE_PLAIN_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){2,}")
+# YAML 1.1 booleans/nulls; quoting them keeps ``yaml.safe_load`` (and any other
+# YAML 1.1 reader) from handing the manifest a non-string.
+_RESERVED_WORDS = frozenset(
+    {
+        "true", "false", "yes", "no", "on", "off", "null", "y", "n", "~",
+        ".true", ".false", ".null", ".inf", ".nan",
+    }
+)
+_ASCII_DIGITS = frozenset("0123456789")
+
+
+def _build_escapes() -> dict[int, str]:
+    """YAML double-quoted escapes for the characters JSON emits literally.
+
+    ``json.dumps`` leaves DEL, the C1 controls (including NEL U+0085), LS
+    U+2028, PS U+2029 and the U+FFFE/U+FFFF noncharacters raw. YAML 1.1 treats
+    NEL/LS/PS as line breaks — so a raw one followed by ``---`` ends the
+    document and drops the rest of the frontmatter — and both PyYAML's reader
+    and libyaml reject the control range outright.
+    """
+    table: dict[int, str] = {}
+    code_points = [
+        *range(0x7F, 0xA0),
+        0x2028,
+        0x2029,
+        0xFFFE,
+        0xFFFF,
+        *range(0xD800, 0xE000),
+    ]
+    for cp in code_points:
+        table[cp] = f"\\x{cp:02x}" if cp < 0x100 else f"\\u{cp:04x}"
+    return table
+
+
+_ESCAPES = _build_escapes()
+
+
+def _is_plain_safe(text: str) -> bool:
+    """True when ``text`` can be emitted unquoted and still load as itself."""
+    if text != text.strip():
+        return False
+    if text.lower() in _RESERVED_WORDS:
+        return False
+    if _SAFE_PLAIN.fullmatch(text) is None:
+        return False
+    # Leading indicators (``- ``, ``? ``, ``: ``, ``,``, ``#``, ...) are all
+    # excluded by the pattern above; only number-looking scalars remain.
+    if text[0] in _ASCII_DIGITS:
+        return _SAFE_PLAIN_VERSION.fullmatch(text) is not None
+    return True
+
+
 def _yaml_scalar(value: object) -> str:
-    """Render a YAML scalar, quoting only when the raw form would be unsafe."""
+    """Render a YAML scalar that loads back as exactly ``str(value)``."""
     text = str(value)
     if text == "":
         return '""'
-    # Anything with YAML-significant characters goes through JSON quoting,
-    # which is valid YAML double-quoted syntax.
-    if re.search(r"[:#\[\]{}&*!|>'\"%@`,\n\t]", text) or text.strip() != text:
-        return json.dumps(text, ensure_ascii=False)
-    lowered = text.lower()
-    if lowered in ("true", "false", "null", "yes", "no", "on", "off", "~"):
-        return json.dumps(text)
-    return text
+    if _is_plain_safe(text):
+        return text
+    return json.dumps(text, ensure_ascii=False).translate(_ESCAPES)
 
 
 # --------------------------------------------------------------------------- #
