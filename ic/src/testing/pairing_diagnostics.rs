@@ -153,3 +153,15 @@ pub(crate) fn assert_present(sink: &str, text: &str, needle: &str, what: &str) {
 pub(crate) fn assert_absent(sink: &str, text: &str, needle: &str, what: &str) {
     assert!(!text.contains(needle), "{sink} sink carried the {what}");
 }
+
+/// Assert the long-secret positive control reached every sink and was redacted
+/// there. It proves each sink is live and scrubbing, so an absent pairing code
+/// cannot be a sink that silently dropped the record — the scrubber's 12-byte
+/// literal floor is unchanged, which is why the producers must not log short
+/// secrets in the first place.
+pub(crate) fn assert_positive_control(capture: &mut DiagnosticCapture, secret: &str) {
+    for (sink, text) in capture.sink_texts() {
+        assert_present(sink, &text, CONTROL_MARKER, "scrubber positive control");
+        assert_absent(sink, &text, secret, "registered long secret");
+    }
+}

@@ -3975,6 +3975,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::testing::pairing_diagnostics;
 
     #[test]
     fn test_xml_escape() {
@@ -5838,6 +5839,94 @@ mod tests {
         assert_eq!(outbound.to, "eve@example.com");
         assert!(!outbound.groupchat);
         assert!(outbound.body.contains("lunarwing pairing approve xmpp"));
+    }
+
+    /// WI#1170: the pairing code reaches the sender through the pairing reply
+    /// (the intended flow) and must not reach any diagnostic sink — on the
+    /// first request or on a repeat, which re-reads the stored code.
+    #[tokio::test]
+    async fn pairing_request_keeps_the_code_out_of_every_diagnostic_sink() {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        let mut config = test_config();
+        config.allow_from.clear();
+        config.dm_policy = "pairing".to_string();
+
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+        let capture = crate::testing::pairing_diagnostics::DiagnosticCapture::new();
+        let control_secret = format!("wi1170-ctl-{}", "Cq7".repeat(6));
+
+        let deliver = |store: &PairingStore| {
+            let mut msg = xmpp_parsers::message::Message::chat(
+                "bot@example.com".parse::<Jid>().expect("valid bot jid"),
+            )
+            .with_body(Lang::from(""), "hello bot".to_string());
+            msg.from = Some(
+                "eve@example.com/phone"
+                    .parse::<Jid>()
+                    .expect("valid sender jid"),
+            );
+            handle_message_stanza(
+                msg,
+                &tx,
+                &config,
+                &channel.reply_targets,
+                &channel.omemo,
+                &channel.muc_participants,
+                &channel.encrypted_room_states,
+                store,
+                &channel.outbound_tx,
+            )
+        };
+
+        let guard = capture.install();
+        deliver(&pairing_store).await.expect("first request");
+        let first_reply = recv_outbound(&channel).await;
+
+        // Repeat request: the store returns the same code with created=false,
+        // so no second reply is queued.
+        deliver(&pairing_store).await.expect("repeat request");
+        let repeat_reply = channel.outbound_rx.lock().await.as_mut().and_then(|rx| {
+            rx.try_recv().ok()
+        });
+        capture.emit_scrubber_control(&control_secret);
+        drop(guard);
+
+        assert!(rx.try_recv().is_err(), "pairing-gated DM should be blocked");
+        let pending = pairing_store
+            .list_pending("xmpp")
+            .expect("pending requests");
+        assert_eq!(pending.len(), 1, "repeat request must not add a record");
+
+        let code = pending[0].code.clone();
+        assert_eq!(code.len(), 8, "ordinary pairing codes are eight bytes");
+        // Presence/absence booleans only: a failure must not print the code.
+        assert!(
+            first_reply.body.contains(&code),
+            "first request must send the intended instructions with the code"
+        );
+        assert!(
+            repeat_reply.is_none(),
+            "repeat request must not resend instructions"
+        );
+
+        let mut capture = capture;
+        for (sink, text) in capture.sink_texts() {
+            pairing_diagnostics::assert_present(
+                sink,
+                &text,
+                "XMPP pairing request upserted",
+                "pairing lifecycle event",
+            );
+            pairing_diagnostics::assert_absent(sink, &text, &code, "pairing code");
+            assert!(text.contains("eve@example.com"), "{sink} lost the sender");
+        }
+        pairing_diagnostics::assert_positive_control(&mut capture, &control_secret);
     }
 
     #[tokio::test]
