@@ -30,6 +30,11 @@ ITEM_PATTERN = re.compile(
     r"(fn|mod|struct|enum|trait|union|impl)\b"
     r"(?:\s+([A-Za-z_][A-Za-z0-9_]*))?"
 )
+MODULE_DECL_PATTERN = re.compile(
+    r"^(?:(?:pub(?:\([^)]*\))?|crate)\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$"
+)
+CFG_TEST_PATTERN = re.compile(r"cfg\s*\([^]]*\btest\b[^]]*\)")
+CRATE_ROOT_NAMES = ("lib.rs", "main.rs")
 
 
 @dataclass
@@ -336,6 +341,71 @@ def is_test_only_path(path: pathlib.Path) -> bool:
     return is_fuzz_target_path(path) or path.name == "tests.rs"
 
 
+def is_cfg_test_module_path(path: pathlib.Path) -> bool:
+    """True when `path` is a module file declared under a `#[cfg(test)]` item.
+
+    A module declared as `#[cfg(test)] pub mod testing;` in its parent only
+    compiles for tests, but the declaration lives in the parent file — so a
+    changed-line scan of the child never sees the test gate and flagged every
+    `expect`/`assert!` in the test-only subtree as a production panic.
+    """
+    relative = path
+    if path.is_absolute():
+        try:
+            relative = path.relative_to(PROJECT_ROOT)
+        except ValueError:
+            return False
+
+    parts = relative.parts
+    for index in range(len(parts) - 1):
+        parent = pathlib.Path(*parts[: index + 1])
+        for candidate in parent_declaring_files(parent):
+            if candidate == relative:
+                continue
+            resolved = PROJECT_ROOT / candidate
+            if not resolved.exists():
+                continue
+            if declares_cfg_test_module(resolved, parts[index + 1]):
+                return True
+    return False
+
+
+def parent_declaring_files(parent: pathlib.Path) -> tuple[pathlib.Path, ...]:
+    """Files that may declare the child modules of the directory `parent`.
+
+    A child of `src/foo/` is declared by `src/foo/mod.rs`, or by `src/foo.rs`
+    when the module uses the 2018 file layout. A child of `src/` itself is
+    declared by the crate root (`src/lib.rs` / `src/main.rs`).
+    """
+    if parent.name == "src":
+        return tuple(parent / name for name in CRATE_ROOT_NAMES)
+    return (parent / "mod.rs", parent.with_suffix(".rs"))
+
+
+def declares_cfg_test_module(parent: pathlib.Path, module: str) -> bool:
+    """True when `parent` declares `module` behind a `#[cfg(...test...)]` gate."""
+    pending_cfg_test = False
+    for raw in parent.read_text(encoding="utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("//"):
+            continue
+        if CFG_TEST_PATTERN.search(stripped) and stripped.startswith("#"):
+            pending_cfg_test = True
+            continue
+        if stripped.startswith("#["):
+            continue
+        match = MODULE_DECL_PATTERN.match(stripped)
+        if match:
+            if pending_cfg_test and match.group(1) == module:
+                return True
+            pending_cfg_test = False
+            continue
+        pending_cfg_test = False
+    return False
+
+
 def collect_violations(base: str, head: str) -> list[tuple[str, int, str]]:
     violations: list[tuple[str, int, str]] = []
 
@@ -344,6 +414,8 @@ def collect_violations(base: str, head: str) -> list[tuple[str, int, str]]:
             continue
         source_path = PROJECT_ROOT / path
         if not source_path.exists():
+            continue
+        if is_cfg_test_module_path(source_path):
             continue
         added_lines = added_lines_for_file(base, head, path)
         if not added_lines:
