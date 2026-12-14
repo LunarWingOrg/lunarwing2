@@ -301,7 +301,7 @@ The orchestrator can grant per-job access to specific secrets from the encrypted
 
 **None.** The orchestrator API has no rate limiting. All `/worker/*` endpoints are authenticated via per-job bearer tokens, but a compromised container could spam authenticated endpoints without throttling.
 
-**Mitigation:** Tokens are scoped per-job so a compromised container can only abuse its own job's endpoints. Container execution is time-bounded (see [Docker Container Security](#docker-container-security)), which limits the window for abuse.
+**Mitigation:** Tokens are scoped per-job so a compromised container can only abuse its own job's endpoints. Container execution is time-bounded (see [Container Security](#container-security)), which limits the window for abuse.
 
 ### Routes
 
@@ -1063,8 +1063,9 @@ stripped via `without_url()`), early validator errors that quote the
 injected URL,
 response headers (redacted per field before serialization, so JSON-escaped
 secrets in **headers** are caught), and response bodies (byte-level). The
-deny path no longer logs the injected URL, and the response-body debug log
-shows only the redacted form.
+channel host logs response status and size or a fixed failure category.
+It omits request URL and header value previews, response bodies and error
+text even at debug level.
 
 One deliberate difference from the tool wrapper: the channel host injects
 query credentials with `query_pairs_mut().append_pair` — the
@@ -1272,6 +1273,20 @@ the plaintext for the process lifetime, so they are caught by shape only.
 Docker `userns-remap` is not detected (the copy is then unreadable, not
 exposed). Log lines the agent reads are still untrusted text and pass through
 the usual tool-output sanitization.
+
+Short secrets therefore cannot rely on the scrubber, and DM pairing codes are
+the case to watch: they are eight bytes from a 32-character alphabet, so no
+shape and no literal match covers them. No pairing producer logs the code, or
+any reversible form of it, on a first or a repeat request (WI#1170). The XMPP,
+Signal, darkirc and WeeChat relay pairing events log only the sender and
+whether the request was newly created; the code reaches the sender in the
+pairing reply and the operator through `lunarwing pairing list <channel>`,
+which needs the operator's own access. Guest upsert and send failures name
+the failed operation only: an upstream error may echo the reply. The host
+records a store or HTTP failure category, or the HTTP response status.
+The scrubber's 12-byte floor is
+unchanged: lowering it, or keeping pairing codes registered for the process
+lifetime, would mask ordinary words in unrelated records.
 
 ### LunarVision Service Clients
 

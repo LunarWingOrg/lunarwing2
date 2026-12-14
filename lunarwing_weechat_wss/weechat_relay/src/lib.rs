@@ -48,6 +48,9 @@ use exports::lunarwing::agent::channel::{
     StatusType, StatusUpdate,
 };
 use lunarwing::agent::channel_host::{self, EmittedMessage};
+use pairing::CHANNEL_NAME;
+
+mod pairing;
 
 // ============================================================================
 // WeeChat API Types
@@ -530,7 +533,6 @@ fn parse_proactive_target(value: &str) -> Result<WeechatProactiveTarget, String>
 // Workspace Paths
 // ============================================================================
 
-const CHANNEL_NAME: &str = "weechat";
 const RELAY_URL_PATH: &str = "state/relay_url";
 const RELAY_PASSWORD_PATH: &str = "state/relay_password";
 const CONNECTION_MODE_PATH: &str = "state/connection_mode";
@@ -1798,57 +1800,25 @@ fn check_sender_allowed(
 
 /// Handle pairing request for unknown sender.
 fn handle_pairing_request(buffer_name: &str, nick: &str, principal: &str) {
-    let meta = serde_json::json!({
-        "buffer": buffer_name,
-        "nick": nick,
-        "principal": principal,
-    })
-    .to_string();
-
-    match channel_host::pairing_upsert_request(CHANNEL_NAME, principal, &meta) {
-        Ok(result) => {
-            channel_host::log(
-                channel_host::LogLevel::Info,
-                &format!("Pairing request for '{}': code {}", nick, result.code),
-            );
-
-            if result.created {
-                let relay_url =
-                    channel_host::workspace_read(RELAY_URL_PATH).unwrap_or_else(default_relay_url);
-                let relay_password =
-                    channel_host::workspace_read(RELAY_PASSWORD_PATH).unwrap_or_default();
-
-                let reply = pairing_instructions(CHANNEL_NAME, &result.code);
-
-                // Extract network from buffer name (irc.<network>.<nick>)
-                let network = buffer_name.split('.').nth(1).unwrap_or("");
-                let send_result = if !network.is_empty() {
-                    send_dm(
-                        &relay_url,
-                        &relay_password,
-                        buffer_name,
-                        network,
-                        nick,
-                        &reply,
-                    )
-                } else {
-                    send_message(&relay_url, &relay_password, buffer_name, &reply)
-                };
-                if let Err(e) = send_result {
-                    channel_host::log(
-                        channel_host::LogLevel::Error,
-                        &format!("Failed to send pairing reply: {}", e),
-                    );
-                }
-            }
+    pairing::request(buffer_name, nick, principal, |reply| {
+        let relay_url =
+            channel_host::workspace_read(RELAY_URL_PATH).unwrap_or_else(default_relay_url);
+        let relay_password = channel_host::workspace_read(RELAY_PASSWORD_PATH).unwrap_or_default();
+        // Extract network from buffer name (irc.<network>.<nick>).
+        let network = buffer_name.split('.').nth(1).unwrap_or("");
+        if network.is_empty() {
+            send_message(&relay_url, &relay_password, buffer_name, reply)
+        } else {
+            send_dm(
+                &relay_url,
+                &relay_password,
+                buffer_name,
+                network,
+                nick,
+                reply,
+            )
         }
-        Err(e) => {
-            channel_host::log(
-                channel_host::LogLevel::Error,
-                &format!("Pairing upsert failed: {}", e),
-            );
-        }
-    }
+    });
 }
 
 // ============================================================================
@@ -2357,16 +2327,6 @@ export!(WeechatRelayChannel);
 // Tests
 // ============================================================================
 
-/// Pairing instructions shown to an unpaired user when they DM the agent.
-/// Uses the current `lunarwing` binary name — the old `ironclaw` name was a
-/// stale leftover from the binary rename that produced an incorrect command.
-fn pairing_instructions(channel: &str, code: impl std::fmt::Display) -> String {
-    format!(
-        "To pair with this agent, run: lunarwing pairing approve {} {}",
-        channel, code
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2686,7 +2646,7 @@ mod tests {
 
     #[test]
     fn test_pairing_instructions_uses_lunarwing_binary() {
-        let msg = pairing_instructions(CHANNEL_NAME, "XN1234");
+        let msg = pairing::pairing_instructions("XN1234");
         assert!(
             msg.contains("lunarwing pairing approve"),
             "expected lunarwing binary: {}",
