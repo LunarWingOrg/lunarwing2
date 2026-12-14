@@ -815,8 +815,9 @@ Three parts, all naive-use guards of the same class:
   `packages/ai/src/route/endpoint.ts:44`), so a cleared provider has no
   endpoint at all. The detector therefore scores it `unresolved` with the
   provider named in `cleared`, never as inherited. An entry that omits the key
-  still inherits. Measured against the pinned v2.4.4 source at
-  `5b84793faccfc258d866080ae3d9bdc3586c6ae9`; the AUN-1 assumption in the
+  still inherits. Measured against the v2.4.4 source at
+  `5b84793faccfc258d866080ae3d9bdc3586c6ae9` (the pin this was measured at);
+  the AUN-1 assumption in the
   `apply()` comment that an unendpointed entry always inherits was wrong for
   the present-null shape.
 - **Assertions.** `exposure_policy_assert.py` pins both boot guards, the
@@ -2309,8 +2310,8 @@ stack settles. Do not configure both lanes on the same
 tenant during the transition (agent routing confusion — plan §5).
 
 **Dockerfile:** `opencode2.4lunarwing/Dockerfile` — pinned to
-**v2.4.4** at reviewed full commit
-`5b84793faccfc258d866080ae3d9bdc3586c6ae9` (WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
+**v2.5.1** at reviewed full commit
+`d98c6c183c72d0f9aa66108721b2a27c04936df2` (WI#1159 moved v2.4.4→v2.5.1; WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
 first crossed at v2.0.32/`843a6c514e606b436a7fe713422ace0a93ad3d61`); the v2 bridge uses
 `@opencode/client` (promise API) instead of `@opencode-ai/sdk`, and the
 v2 config file is `config/opencode2.json` (`providers` map,
@@ -3780,7 +3781,7 @@ live-model daemon-dispatched job was performed.
 
 ### OpenCode Console Library (WI#665)
 
-The lane's pin is v2.4.4 (`5b84793faccfc258d866080ae3d9bdc3586c6ae9`). When
+The lane's pin is v2.5.1 (`d98c6c183c72d0f9aa66108721b2a27c04936df2`). When
 **both** a Console credential and egress to `opencode.ai` are available, the
 upstream `opencode` integration brings six things into a session: hosted
 Console instructions and skills, and the four allow-listed keys of the
