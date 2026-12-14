@@ -31,7 +31,7 @@ use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use lunarwing_safety::LogScrubber;
 use tracing_subscriber::EnvFilter;
@@ -246,6 +246,8 @@ const TERMINAL_MAX_EVENT_BYTES: usize = 500;
 pub struct TruncatingStderr {
     max_bytes: usize,
     scrubber: Option<Arc<LogScrubber>>,
+    /// Test-only: collect what the writer would put on stderr instead.
+    sink: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl Default for TruncatingStderr {
@@ -253,6 +255,7 @@ impl Default for TruncatingStderr {
         Self {
             max_bytes: TERMINAL_MAX_EVENT_BYTES,
             scrubber: None,
+            sink: None,
         }
     }
 }
@@ -268,11 +271,30 @@ impl TruncatingStderr {
         }
     }
 
+    /// Test-only: the same writer, collecting what it would write to stderr
+    /// into the returned buffer instead, so a regression can read the stderr
+    /// sink's real output (scrubbed, then truncated) without capturing the
+    /// process's stderr. Nothing in a shipped build can divert a log sink this
+    /// way: this is the only constructor that attaches a sink, and it is
+    /// `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn scrubbed_into(scrubber: Arc<LogScrubber>) -> (Self, Arc<Mutex<Vec<u8>>>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                scrubber: Some(scrubber),
+                sink: Some(Arc::clone(&sink)),
+                ..Self::default()
+            },
+            sink,
+        )
+    }
+
     #[cfg(test)]
     fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            scrubber: None,
+            ..Self::default()
         }
     }
 }
@@ -285,8 +307,7 @@ impl<'a> MakeWriter<'a> for TruncatingStderr {
             buf: Vec::with_capacity(256),
             max_bytes: self.max_bytes,
             scrubber: self.scrubber.clone(),
-            #[cfg(test)]
-            sink: None,
+            sink: self.sink.clone(),
         }
     }
 }
@@ -296,9 +317,10 @@ pub struct EventBuffer {
     buf: Vec<u8>,
     max_bytes: usize,
     scrubber: Option<Arc<LogScrubber>>,
-    /// Test-only: capture output instead of writing to stderr.
-    #[cfg(test)]
-    sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    /// Where a finished event goes when it is not the process's stderr.
+    /// Always `None` in a shipped build: the only constructor that attaches a
+    /// sink is [`TruncatingStderr::scrubbed_into`], which is `cfg(test)`.
+    sink: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl Write for EventBuffer {
@@ -327,6 +349,23 @@ fn utf8_floor(bytes: &[u8], pos: usize) -> usize {
     i
 }
 
+impl EventBuffer {
+    /// Write one finished event: to the attached sink when there is one,
+    /// otherwise to the process's stderr. A poisoned sink drops the event
+    /// rather than panicking inside `Drop`.
+    fn emit(&self, bytes: &[u8]) {
+        match &self.sink {
+            Some(sink) => {
+                let mut sink = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                sink.extend_from_slice(bytes);
+            }
+            None => {
+                let _ = io::stderr().write_all(bytes);
+            }
+        }
+    }
+}
+
 impl Drop for EventBuffer {
     fn drop(&mut self) {
         if self.buf.is_empty() {
@@ -336,42 +375,26 @@ impl Drop for EventBuffer {
             self.buf = scrub_event(scrubber, &self.buf);
         }
 
-        let output = if self.buf.len() <= self.max_bytes {
-            &self.buf[..]
-        } else {
-            // Truncate at a UTF-8 safe boundary
-            let cut = utf8_floor(&self.buf, self.max_bytes);
-            let suffix = format!("...[{}B total]\n", self.buf.len());
-            let mut truncated = Vec::with_capacity(cut + suffix.len());
-            // Strip trailing newline from the cut portion (we add our own via suffix)
-            let cut_slice = &self.buf[..cut];
-            let trimmed = if cut_slice.last() == Some(&b'\n') {
-                &cut_slice[..cut_slice.len() - 1]
-            } else {
-                cut_slice
-            };
-            truncated.extend_from_slice(trimmed);
-            truncated.extend_from_slice(suffix.as_bytes());
-
-            #[cfg(test)]
-            if let Some(ref sink) = self.sink {
-                let mut s = sink.lock().expect("test sink lock poisoned");
-                s.extend_from_slice(&truncated);
-                return;
-            }
-
-            let _ = io::stderr().write_all(&truncated);
-            return;
-        };
-
-        #[cfg(test)]
-        if let Some(ref sink) = self.sink {
-            let mut s = sink.lock().expect("test sink lock poisoned");
-            s.extend_from_slice(output);
+        if self.buf.len() <= self.max_bytes {
+            let output = std::mem::take(&mut self.buf);
+            self.emit(&output);
             return;
         }
 
-        let _ = io::stderr().write_all(output);
+        // Truncate at a UTF-8 safe boundary
+        let cut = utf8_floor(&self.buf, self.max_bytes);
+        let suffix = format!("...[{}B total]\n", self.buf.len());
+        let mut truncated = Vec::with_capacity(cut + suffix.len());
+        // Strip trailing newline from the cut portion (we add our own via suffix)
+        let cut_slice = &self.buf[..cut];
+        let trimmed = if cut_slice.last() == Some(&b'\n') {
+            &cut_slice[..cut_slice.len() - 1]
+        } else {
+            cut_slice
+        };
+        truncated.extend_from_slice(trimmed);
+        truncated.extend_from_slice(suffix.as_bytes());
+        self.emit(&truncated);
     }
 }
 
