@@ -1273,6 +1273,17 @@ Docker `userns-remap` is not detected (the copy is then unreadable, not
 exposed). Log lines the agent reads are still untrusted text and pass through
 the usual tool-output sanitization.
 
+Short secrets therefore cannot rely on the scrubber, and DM pairing codes are
+the case to watch: they are eight bytes from a 32-character alphabet, so no
+shape and no literal match covers them. The XMPP and Signal pairing events
+accordingly log only the sender, whether the request was newly created, and
+whether instructions were sent — never the code and no reversible form of it
+(WI#1170). The code reaches the sender in the pairing reply and the operator
+through `lunarwing pairing pending` / the pairing list endpoint, which need
+the operator's own access. The scrubber's 12-byte floor is unchanged: lowering
+it, or keeping pairing codes registered for the process lifetime, would mask
+ordinary words in unrelated records.
+
 ### LunarVision Service Clients
 
 `VISION_SERVICE_URL` is operator-controlled. Both the automatic XMPP enrichment
