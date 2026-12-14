@@ -59,12 +59,22 @@ re-checked at every bump.
 
     python3 scripts/console_policy_eval.py --image localhost/lunarwing-worker-opencode2:candidate
 
-Exit status is 0 when every run completed, every control run observed both
-the Console skill and the Console instruction, every run observed the
-instruction baseline, and every guarded run observed neither; 1 when a run
-failed, the deny did not hold or the recorded behaviour changed; 2 when a
-control run proved nothing (so a guarded run would prove nothing either), a
-run never observed the baseline, or run 7's Console document never arrived.
+Exit status covers the whole evaluation: 0 when all required observations
+and policy checks pass, 1 for a failed run or policy violation, and 2 for
+incomplete evidence such as a missing baseline or an unproven control.
+
+WI#1164: the instruction control class describes what the observers saw:
+
+  * ``HARNESS-INCONCLUSIVE`` — no control saw the Console instruction, or
+    any instruction observer stopped or was unavailable. A stopped observer
+    takes precedence over the count of controls that saw the instruction.
+  * ``PARTIAL`` — some but not all controls saw the instruction.
+  * ``OBSERVED`` — every control saw it, but another check failed or is
+    unproven.
+  * ``PASS`` — every control saw it and the full evaluation passed (exit 0).
+
+A guarded notice always fails the evaluation. For example, a notice followed
+by end of stream is HARNESS-INCONCLUSIVE with exit 1.
 """
 
 from __future__ import annotations
@@ -79,6 +89,7 @@ import tempfile
 
 LANE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNNER = LANE_ROOT / "scripts" / "console_policy_eval_runner.ts"
+INSTRUCTION_PROBE = RUNNER.with_name("console_instruction_probe.mjs")
 LANE_CONFIG = LANE_ROOT / "config" / "opencode2.json"
 
 # The credential, skill and instruction names the runner uses, repeated here
@@ -112,6 +123,7 @@ def _prepare(root: pathlib.Path) -> pathlib.Path:
     (root / "config-dir").mkdir()
     (root / "empty-etc").mkdir()
     shutil.copy(RUNNER, root / RUNNER.name)
+    shutil.copy(INSTRUCTION_PROBE, root / INSTRUCTION_PROBE.name)
     # The image runs as the task uid (10003); the mounted tree is read-only
     # but must be readable, and the working tree must be writable for the
     # server's own state.
@@ -226,6 +238,33 @@ def _console_arrived(run: dict) -> bool:
     return bool(_console_skills(run)) and bool(_console_instructions(run))
 
 
+def _observer_healthy(run: dict) -> bool:
+    """The instruction event stream survived the whole observation (WI#1164).
+
+    A reader that stopped early cannot distinguish withheld content from an
+    observation that ended, so such a run proves nothing about the instruction
+    half. Absent the field the run is assumed healthy: this driver only gains
+    the field from the WI#1164 runner on.
+    """
+    stopped = run.get("observerStopped")
+    if isinstance(stopped, list) and stopped:
+        return False
+    return run.get("instructionObserverHealthy") is not False
+
+
+def _observer_stopped(runs: dict[str, dict]) -> list[str]:
+    """Names of the runs whose instruction observer did not survive."""
+    return sorted(name for name, run in runs.items() if not _observer_healthy(run))
+
+
+def _observation_complete(control: dict, guarded: dict) -> bool:
+    """Both sides of a deny comparison need a baseline and a live reader."""
+    return all(
+        run.get("baselineObserved") is True and _observer_healthy(run)
+        for run in (control, guarded)
+    )
+
+
 def _document_states_deny(document: dict, action: str, resource: str) -> bool:
     policies = document.get("policies")
     if not isinstance(policies, list):
@@ -314,6 +353,8 @@ def _organization_verdict(control: dict, guarded: dict) -> tuple[int, str]:
             f"RESULT: DENY DOES NOT HOLD FOR AN ORGANIZATION CREDENTIAL ({resource}) — "
             f"reached the session: {_console_content(guarded)}"
         )
+    if not _observation_complete(control, guarded):
+        return 2, "RESULT: INCONCLUSIVE for an organization credential — incomplete instruction observation"
     return 0, (
         f"RESULT: DENY HOLDS FOR AN ORGANIZATION CREDENTIAL ({resource}) — its control "
         "got the Console skill, instruction, provider and MCP server and the guarded "
@@ -443,7 +484,9 @@ def _automations_verdict(project_run: dict) -> tuple[int, str]:
     )
     if not managed:
         return 1, "RESULT: AUTOMATIONS CONTROL MISSING — /etc/opencode/opencode.json did not supply false"
-    if project_run.get("effectiveAutomations") is not False:
+    if not isinstance(project_run.get("effectiveAutomations"), bool):
+        return 2, "RESULT: INCONCLUSIVE for automations — no effective project value"
+    if project_run["effectiveAutomations"]:
         return 1, (
             "RESULT: PROJECT CONFIG RE-ENABLED AUTOMATIONS — effective value was "
             f"{project_run.get('effectiveAutomations')!r} despite the managed false (WI#947)"
@@ -451,7 +494,121 @@ def _automations_verdict(project_run: dict) -> tuple[int, str]:
     return 0, "RESULT: AUTOMATIONS DISABLED — managed false outranks the project document's true"
 
 
+def _instruction_observed_label(run: dict) -> str:
+    """The observed instruction latency, or the fact that none was observed.
+
+    WI#1164: `instruction:<n>ms` alone read as "waited n ms" even when the
+    window had closed without a notice. A run that observed nothing says so.
+    """
+    if run.get("instructionObservedBeforeProbe") is True:
+        return "before-probe"
+    observed = run.get("instructionObservedMs")
+    if isinstance(observed, int) and not isinstance(observed, bool):
+        return f"{observed}ms"
+    return "none"
+
+
+def _instruction_verdict_class(runs: dict[str, dict]) -> str:
+    """How to read the Console instruction observation (WI#1164).
+
+    The instruction half is the one control that never observed at the
+    v2.4.4 pin. Splitting the verdict keeps the exit status unchanged while
+    naming what the silence means: the guarded lane is observed to withhold
+    the skill, provider and MCP server, but the instruction half is still
+    unproven, so the release notes keep their caveat.
+    """
+    controls = [name for name in runs if name.endswith("control")]
+    if not controls:
+        return "UNKNOWN"
+    observed = [name for name in controls if _console_instructions(runs[name])]
+    if len(observed) == len(controls):
+        return "PASS"
+    if not observed:
+        return "HARNESS-INCONCLUSIVE"
+    return f"PARTIAL ({len(observed)}/{len(controls)} controls)"
+
+
+def _automation_contrast(runs: dict[str, dict]) -> tuple[int, str]:
+    """A guarded true is a violation even if the positive control is missing."""
+    enabled = []
+    unproven = []
+    for name, run in runs.items():
+        value = run.get("effectiveAutomations")
+        if name.endswith("control"):
+            if value is not True:
+                unproven.append(name)
+        elif value is True:
+            enabled.append(name)
+        elif value is not False:
+            unproven.append(name)
+    if enabled:
+        return 1, f"RESULT: AUTOMATIONS CONTRAST NOT SHOWN — enabled in guarded runs: {', '.join(enabled)}"
+    status, line = _automations_verdict(runs["project_allow"])
+    if status == 1:
+        return status, line
+    if unproven:
+        return 2, f"RESULT: INCONCLUSIVE for automations — contrast unproven in: {', '.join(unproven)}"
+    return status, line
+
+
+def _instruction_class_line(runs: dict[str, dict], status: int) -> str:
+    """The named verdict for the instruction control (WI#1164).
+
+    The full-set claim also needs the observations it names: a catalog half the
+    control never received, or an automation contrast the guarded run does not
+    show, is missing evidence rather than a silent pass.
+    """
+    verdict_class = _instruction_verdict_class(runs)
+    if _observer_stopped(runs):
+        return (
+            "INSTRUCTION CONTROL: HARNESS-INCONCLUSIVE — the instruction event "
+            "stream stopped or was unavailable; silence cannot establish "
+            f"withholding (exit {status})"
+        )
+    if verdict_class == "PASS" and status == 0:
+        detail = (
+            "every control observed the Console instruction, so the managed policy "
+            "is accepted on the full five-control set"
+        )
+    elif verdict_class == "PASS":
+        verdict_class = "OBSERVED"
+        detail = f"every control observed the Console instruction; policy acceptance failed or is unproven (exit {status})"
+    else:
+        detail = (
+            "the instruction control is not settled at this pin; this observation "
+            f"does not establish policy acceptance (exit {status}). Runtime evidence "
+            "or an explicit maintainer decision is still required."
+        )
+    return f"INSTRUCTION CONTROL: {verdict_class} — {detail}"
+
+
 def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
+    status, lines = _policy_verdict(runs, provider)
+    # Failures outrank a missing control or baseline, including early returns.
+    leaking = [name for name, run in runs.items()
+               if not name.endswith("control") and _console_content(run)]
+    if leaking:
+        status = 1
+        lines.append(f"RESULT: DENY DOES NOT HOLD — Console content reached guarded runs: {leaking}")
+    stopped = _observer_stopped(runs)
+    if stopped and status != 1:
+        # An observer that died mid-window cannot certify that a later silence
+        # was the policy's doing, so the run proves nothing (AZQ-1).
+        status = 2
+        lines.append(
+            "RESULT: INCONCLUSIVE — the instruction event stream stopped in: "
+            f"{', '.join(stopped)}; a later silence there is not evidence of "
+            "withheld content"
+        )
+    automation_status, line = _automation_contrast(runs)
+    lines.append(line)
+    if automation_status == 1 or status == 0:
+        status = automation_status
+    lines.append(_instruction_class_line(runs, status))
+    return status, lines
+
+
+def _policy_verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
     lines = []
     control, guarded, project_allow = runs["control"], runs["guarded"], runs["project_allow"]
     control_skills = _console_skills(control)
@@ -491,7 +648,10 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f" waits=baseline:{run.get('baselineWaitMs')}ms"
             f" skill:{run.get('consoleSkillWaitMs')}ms"
             f" policy:{run.get('policyDocumentWaitMs')}ms"
-            f" instruction:{run.get('instructionWaitMs')}ms"
+            f" instruction_observed:{_instruction_observed_label(run)}"
+            f" attempts:{run.get('instructionAttempts')}"
+            f" warmup:{run.get('instructionWarmupIssued')}"
+            f" observer_healthy:{_observer_healthy(run)}"
         )
         if run.get("error"):
             lines.append(f"  error: {run['error']}")
@@ -515,6 +675,13 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f"{' or '.join(missing)}, so the guarded runs could not distinguish "
             "withheld Console content from a broken harness"
         )
+        if not control_instructions and control_skills:
+            lines.append(
+                "  instruction half: the runner warmed the session, escalated its wait "
+                f"and still saw no {INSTRUCTION_MARKER!r} notice in the control, so the "
+                "instruction control is unproven at this pin. This alone proves "
+                "neither policy acceptance nor a lane defect."
+            )
         return 2, lines
     if not control_requests:
         lines.append("RESULT: INCONCLUSIVE — the control run made no Console request")
@@ -535,12 +702,15 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f"{guarded_content}"
         )
         status = 1
+    elif unobserved_baseline or _observer_stopped(runs):
+        lines.append("RESULT: INCONCLUSIVE for Console content — incomplete instruction observation")
+        status = 2
     else:
         lines.append(
             "RESULT: DENY HOLDS for Console content — the control observed the Console skill "
             "and instruction and the guarded run observed neither"
         )
-        status = 2 if unobserved_baseline else 0
+        status = 0
     allow_content = _console_content(project_allow)
     if allow_content:
         lines.append(
@@ -548,24 +718,28 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
             f"{allow_content}"
         )
         status = 1
+    elif not _observation_complete(control, project_allow):
+        lines.append("RESULT: INCONCLUSIVE for a project allow — incomplete instruction observation")
     else:
         lines.append(
             "RESULT: A PROJECT ALLOW DOES NOT LIFT THE DENY — the managed statement outranks it"
         )
-    control_merge = bool(control.get("consoleProviders")) or bool(control.get("consoleMcpServers"))
+    control_merge = bool(control.get("consoleProviders")) and bool(control.get("consoleMcpServers"))
     guarded_merge = bool(guarded.get("consoleProviders")) or bool(guarded.get("consoleMcpServers"))
-    if not control_merge:
-        lines.append(
-            "RESULT: INCONCLUSIVE for the config merge — the control run got no Console "
-            "provider or MCP server, so the guarded run proves nothing there"
-        )
-        status = 2
-    elif guarded_merge:
+    if guarded_merge:
         lines.append(
             "RESULT: CONFIG MERGE NOT WITHHELD — a Console provider or MCP server reached "
             "the guarded session"
         )
         status = 1
+    elif not control_merge:
+        # Either half missing proves nothing: the guarded run's silence is
+        # indistinguishable from a control that never received the merge.
+        lines.append(
+            "RESULT: INCONCLUSIVE for the config merge — the control run got no Console "
+            "provider or MCP server, so the guarded run proves nothing there"
+        )
+        status = 2
     else:
         lines.append(
             "RESULT: CONFIG MERGE WITHHELD — the control got a Console provider and MCP "
@@ -582,7 +756,6 @@ def _verdict(runs: dict[str, dict], provider: str) -> tuple[int, list[str]]:
         )
     for extra_status, line in (
         _document_verdict(control, guarded),
-        _automations_verdict(project_allow),
         _organization_verdict(runs["organization_control"], runs["organization_guarded"]),
         _console_policy_verdict(runs["console_policy_control"], guarded, runs["console_policy"], provider),
         _integration_policy_verdict(runs["integration_all_control"], runs["integration_all"], guarded, provider, "*"),

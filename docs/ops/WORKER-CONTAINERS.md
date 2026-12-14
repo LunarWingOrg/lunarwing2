@@ -6485,3 +6485,54 @@ the four passing controls plus the unchanged instruction path as sufficient
 for the bump (the lane's guarded behaviour — Console content withheld — is
 observed), or hold the bump until the harness observes the instruction
 again.
+
+**WI#1164: harness corrections; runtime acceptance remains open.**
+
+- The fixture withholds the instruction marker at its source until the initial
+  instruction event has been observed, the baseline turn interrupted, and the
+  event reader is still open. The initial event may be textless; its metadata
+  alone cannot establish that the marker was absent, so a baseline that never
+  arrived leaves the marker withheld and the observation unproven. Only then
+  does the fixture enable the marker and reload the Location.
+- Warm-up and probe event history is append-only. A notice emitted once during
+  warm-up is retained in both control and guarded runs; another prompt is not
+  assumed to replay a committed delta. Notices seen before the timed probe are
+  labelled `instruction_observed:before-probe`, separately from probe latency.
+  Otherwise the probe uses bounded 10 s and 30 s attempts, and a notice that
+  arrives during the final settle or subsequent HTTP calls is timed when
+  parsed. Notices and reader health are captured together before shutdown.
+  HTTP failures still produce an `EVAL_JSON:` report with the original error.
+- A dead observer cannot certify guarded silence. The runner records every
+  reason its event reader stopped (`observerStopped`,
+  `instructionObserverHealthy`); a stream that ended or failed after the
+  baseline is INCONCLUSIVE instead of reading as a quiet one, while an
+  observed guarded leak still fails. The organization-credential and project-allow
+  results each require a baseline and a live reader in both the control and
+  the corresponding guarded run before reporting that the deny held.
+- The full-set claim names five observations, not the five run names ending in
+  `control`. It requires both Console catalog halves positively observed in the
+  control, `automations=true` in every control and `automations=false` in
+  every guarded run, including against the project document's `true`.
+  An unproven observation is
+  inconclusive and an observed violation fails; neither passes silently.
+- Every verdict path emits an instruction observation class. `PASS` requires
+  overall exit 0 as well as observed controls. With live readers, `OBSERVED`
+  means every control saw the instruction but another check failed or is
+  unproven; `PARTIAL` means only some controls saw it. The class is
+  `HARNESS-INCONCLUSIVE` if no control saw it or any reader stopped. A guarded
+  notice still fails (exit 1) even if the reader then stops or a baseline is
+  missing.
+- Deterministic fixtures exercise a textless initial event followed by one
+  post-reload notice with no replay, on warm-up and probe turns, feeding the
+  retained evidence into the real Python verdict for control and guarded runs.
+  `scripts/console_instruction_probe.mjs` and `config/opencode2.json` are
+  hashed into the lane's `worker-inputs.sha256` promotion evidence, because
+  the image build runs the evaluator test suite. The TypeScript runner fixtures
+  require Bun or Node with native TypeScript support. Older Node versions still
+  run the JavaScript probe fixtures. The live evaluation is a separate step
+  against the built image.
+
+This is a harness correction, not runtime evidence at v2.4.4. No pinned-image
+rerun is claimed here. WI#1164 stays open until a pinned-image control observes
+the instruction and guarded runs withhold it, or the maintainer explicitly
+accepts the limited evidence. The earlier eleven runs remain INCONCLUSIVE.
