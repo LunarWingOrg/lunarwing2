@@ -38,6 +38,7 @@ class ImportPlan:
     with_vision: bool = False
     tensorzero_url: str = ""
     llm_model: str = ""
+    include_archived: bool = False
 
     def validate(self) -> str | None:
         if not self.tenant.strip():
@@ -69,6 +70,7 @@ class ImportPlan:
             "with_vision": self.with_vision,
             "tensorzero_url": self.tensorzero_url,
             "llm_model": self.llm_model,
+            "include_archived": self.include_archived,
         }
 
     def to_json(self, path: str | Path) -> None:
@@ -95,6 +97,7 @@ class ImportPlan:
             with_vision=_bool(data.get("with_vision", False)),
             tensorzero_url=_str(data.get("tensorzero_url", "")),
             llm_model=_str(data.get("llm_model", "")),
+            include_archived=_bool(data.get("include_archived", False)),
         )
 
     @classmethod
