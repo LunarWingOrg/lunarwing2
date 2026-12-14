@@ -1,6 +1,14 @@
 # Keep release inputs immutable: the CLI version is cross-checked against the
 # committed npm lock, and package indexes come from one Debian snapshot.
 ARG KIMI_CODE_VERSION=2.9.0
+# WI#1159: the lane's commit pin. 2.9.0 is an npm version, not a commit, so
+# KIMI_CODE_VERSION alone could not satisfy "every lane pin is a commit SHA".
+# This is the commit the published 2.9.0 tarball was built from: the upstream
+# tag @moonshot-ai/kimi-code@2.9.0 peels to it and the npm SLSA provenance
+# statement names the same gitCommit. The installed tarball stays pinned by
+# kimi-cli/package-lock.json's integrity hash; this ARG records the source
+# commit and is validated as a full 40-hex commit by validate_config.py.
+ARG KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
 ARG DEBIAN_SNAPSHOT=20261213T145723Z
 ARG SOURCE_REVISION=unknown
 
@@ -23,9 +31,9 @@ RUN set -eu; \
       "deb https://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ bookworm-security main" \
       > /etc/apt/sources.list; \
     timeout -k 30 240 apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=0 -o Acquire::https::Timeout=60 --error-on=any update; \
-    timeout -k 30 600 apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=60 install -y --no-install-recommends apt; \
+    timeout -k 30 1200 apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=60 install -y --no-install-recommends apt; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge 2.6.2; \
-    timeout -k 30 600 apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=60 install -y --no-install-recommends \
+    timeout -k 30 1200 apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=60 install -y --no-install-recommends \
       python3 make g++ ca-certificates; \
     update-ca-certificates; \
     rm -rf /var/lib/apt/lists/* \
@@ -107,9 +115,9 @@ RUN set -eu; \
       "deb https://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/ bookworm-security main" \
       > /etc/apt/sources.list; \
     timeout -k 30 240 apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=0 -o Acquire::https::Timeout=60 --error-on=any update; \
-    timeout -k 30 600 apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=60 install -y --no-install-recommends apt; \
+    timeout -k 30 1200 apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=60 install -y --no-install-recommends apt; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge 2.6.2; \
-    timeout -k 30 600 apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=60 install -y --no-install-recommends \
+    timeout -k 30 1200 apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=60 install -y --no-install-recommends \
       tini \
       python3 \
       python3-pip \

@@ -3,7 +3,6 @@
 ## Official LunarWing2 Roadmap*:
 | Feature | Target |
 |---------|--------|
-| Lunartica improvements/polish | v2.2.7.0 |
 | Next Generation MCP Engine Part 4 Completion | v2.2.8.0 |
 | DarkIRC key manager & DarkIRC Channel Polishing | v2.2.8.0 |
 | Firstmate/herdr.dev Integration via Wingtip | v2.2.8.0 |

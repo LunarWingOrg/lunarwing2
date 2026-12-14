@@ -634,6 +634,7 @@ class WorkerVersionPinTests(unittest.TestCase):
     PEBBLE_REF = "1" * 40
     OPENCODE_REF = "2" * 40
     OPENCODE2_REF = "3" * 40
+    KIMI_SOURCE_REF = "4" * 40
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -663,7 +664,8 @@ class WorkerVersionPinTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.dockerfiles["KIMI_DOCKERFILE"].write_text(
-            "ARG KIMI_CODE_VERSION=2.1.1\n", encoding="utf-8"
+            f"ARG KIMI_CODE_VERSION=2.1.1\nARG KIMI_SOURCE_REF={self.KIMI_SOURCE_REF}\n",
+            encoding="utf-8",
         )
         kimi_lock = self.root / "kimi-cli/package-lock.json"
         kimi_lock.parent.mkdir(parents=True)
@@ -714,8 +716,9 @@ class WorkerVersionPinTests(unittest.TestCase):
             "SOURCE_REVISION=$CI_COMMIT_SHA\"\n"
             "        ;;\n"
             "    kimi)\n"
-            f"        source_ref={kimi_version}\n"
+            f"        source_ref={self.KIMI_SOURCE_REF}\n"
             f"        build_args=\"KIMI_CODE_VERSION={kimi_version}\n"
+            f"KIMI_SOURCE_REF={self.KIMI_SOURCE_REF}\n"
             "SOURCE_REVISION=$CI_COMMIT_SHA\"\n"
             "        ;;\n"
             "esac\n",
@@ -870,6 +873,24 @@ class WorkerVersionPinTests(unittest.TestCase):
         end = text.index("        ;;\n", start) + len("        ;;\n")
         self.build_script.write_text(text[:start] + text[end:], encoding="utf-8")
         self.assertTrue(any("kimi" in error for error in self.errors()))
+
+    def test_kimi_source_ref_must_be_a_commit(self):
+        # WI#1159: the kimi lane installs an npm tarball, so its pin is the
+        # commit the tarball was published from, not the npm version.
+        self.dockerfiles["KIMI_DOCKERFILE"].write_text(
+            "ARG KIMI_CODE_VERSION=2.1.1\nARG KIMI_SOURCE_REF=2.1.1\n", encoding="utf-8"
+        )
+        errors = self.errors()
+        self.assertTrue(any("KIMI_SOURCE_REF must pin a full 40-hex-char commit" in e for e in errors))
+
+    def test_kimi_source_ref_drift_is_caught(self):
+        # The provenance source_ref still points at the previous commit.
+        text = self.build_script.read_text(encoding="utf-8").replace(
+            f"        source_ref={self.KIMI_SOURCE_REF}", f"        source_ref={self.PEBBLE_REF}"
+        )
+        self.build_script.write_text(text, encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(any("source_ref" in error and "kimi" in error for error in errors))
 
     def test_kimi_block_must_not_pass_debian_snapshot(self):
         # MR !1627 review HE-7: a DEBIAN_SNAPSHOT build-arg would override

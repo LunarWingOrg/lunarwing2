@@ -220,6 +220,9 @@ SOURCE_REVISION=$CI_COMMIT_SHA"
         # agent_comm_protocol.json (IL-1).
         # The Dockerfile's `COPY scripts/*.ts` glob means a new bridge source
         # must join this list in the same commit (validate_config.py enforces it).
+        # WI#1159: source_ref is the commit 2.9.0 was published from (the
+        # upstream tag peels to it and the npm provenance statement names it),
+        # so the lane's provenance record carries a commit, not an npm version.
         input_files='kimicode4lunarwing/Dockerfile
 kimicode4lunarwing/entrypoint.sh
 kimicode4lunarwing/entrypoint-split.sh
@@ -272,8 +275,9 @@ kimicode4lunarwing/scripts/task_runner_client_test.ts
 kimicode4lunarwing/scripts/task_prompt_test.ts
 kimicode4lunarwing/scripts/workspace_path.ts
 kimicode4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=2.9.0
+        source_ref=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
         build_args="KIMI_CODE_VERSION=2.9.0
+KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
 WITH_TOOLCHAINS=false
 SOURCE_REVISION=$CI_COMMIT_SHA"
         ;;
@@ -446,7 +450,8 @@ metadata_digest() {
 # That is below the roughly 10000 s cap observed on runner cccccc (YAML: 8 h),
 # not a wall-clock bound for the job: candidate and clean rebuild each get a
 # ladder, and executing the builds also takes time. Dockerfile apt calls
-# still have their own 240/600 s limits.
+# still have their own 240/1200 s limits (WI#1176 raised the install bound
+# from 600 s after a contended dpkg unpack outran it on runner 13).
 # The final attempt on any ladder is never followed by another delay.
 _bwr_max_attempts=8
 _bwr_base_delay=45

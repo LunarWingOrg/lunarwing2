@@ -2847,6 +2847,10 @@ def validate_worker_versions(errors: list[str]) -> None:
         ("opencode2", "OPENCODE2_REF", opencode2_text, "OPENCODE_REF"),
         ("opencode2", "OPENCODE2_VERSION", opencode2_text, "OPENCODE_VERSION"),
         ("kimi", "KIMI_CODE_VERSION", kimi_text, "KIMI_CODE_VERSION"),
+        # WI#1159: the kimi lane installs an npm tarball, so KIMI_CODE_VERSION
+        # is a version and cannot be the commit pin. KIMI_SOURCE_REF carries
+        # the commit the published tarball was built from.
+        ("kimi", "KIMI_SOURCE_REF", kimi_text, "KIMI_SOURCE_REF"),
     )
     for worker, label, dockerfile_text, arg_name in canonical_pins:
         value = extract_arg_default(dockerfile_text, arg_name)
@@ -2863,8 +2867,10 @@ def validate_worker_versions(errors: list[str]) -> None:
 
     # The provenance-recording source_ref must match the reviewed pin too —
     # it lands in worker-inputs.sha256 but was historically never checked.
+    # WI#1159: kimi's source_ref is the commit, so it is checked against
+    # KIMI_SOURCE_REF rather than the npm version in KIMI_CODE_VERSION.
     for worker, label, dockerfile_text, arg_name in canonical_pins:
-        if arg_name not in ("PEBBLE_REF", "OPENCODE_REF", "KIMI_CODE_VERSION"):
+        if arg_name not in ("PEBBLE_REF", "OPENCODE_REF", "KIMI_SOURCE_REF"):
             continue
         value = extract_arg_default(dockerfile_text, arg_name) or ""
         block = blocks.get(worker) or ""
@@ -2911,7 +2917,7 @@ def validate_worker_versions(errors: list[str]) -> None:
             )
 
     for worker, label, dockerfile_text, arg_name in canonical_pins:
-        if arg_name not in ("OPENCODE_REF", "PEBBLE_REF"):
+        if arg_name not in ("OPENCODE_REF", "PEBBLE_REF", "KIMI_SOURCE_REF"):
             continue
         value = extract_arg_default(dockerfile_text, arg_name) or ""
         if not re.fullmatch(r"[0-9a-f]{40}", value):

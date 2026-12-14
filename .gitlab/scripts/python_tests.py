@@ -36,6 +36,8 @@ ROOT_SUITES = [
     "hermes_kawarimi.model_tests",
     "hermes_kawarimi.extract_tests",
     "hermes_kawarimi.mapper_tests",
+    "hermes_kawarimi.skills_extract_tests",
+    "hermes_kawarimi.skills_mapper_tests",
     "hermes_kawarimi.config_tests",
     "hermes_kawarimi.loader_tests",
     "hermes_kawarimi.loader_populate_tests",
