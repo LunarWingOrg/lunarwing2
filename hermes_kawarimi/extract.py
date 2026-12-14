@@ -14,6 +14,7 @@ Hermes layout (all under ``$HERMES_HOME``, confirmed against hermes-agent):
     config.yaml             all settings                (hermes_constants.py:1192)
     .env                    credentials                 (hermes_constants.py:1203)
     auth.json               oauth tokens / grants
+    skills/**/SKILL.md      prompt skills + sidecars   (ic/src/skills/)
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from hermes_kawarimi.model import (
     HermesMessage,
     HermesSession,
 )
+from hermes_kawarimi.skills_extract import extract_skills
 
 
 def resolve_source(source: str | None) -> Path:
@@ -43,7 +45,9 @@ def resolve_source(source: str | None) -> Path:
     return Path.home() / ".hermes"
 
 
-def extract(source: str | None = None) -> HermesAgentSnapshot:
+def extract(
+    source: str | None = None, include_archived: bool = False
+) -> HermesAgentSnapshot:
     """Read the agent at *source* into a snapshot (read-only)."""
     home = resolve_source(source)
     snap = HermesAgentSnapshot(source_path=str(home))
@@ -57,6 +61,7 @@ def extract(source: str | None = None) -> HermesAgentSnapshot:
     _read_config(home / "config.yaml", snap)
     snap.env = _parse_env_file(home / ".env", snap)
     _read_auth(home / "auth.json", snap)
+    extract_skills(home, snap, include_archived=include_archived)
     return snap
 
 

@@ -52,6 +52,38 @@ structurally cannot occur here — there is no restore and no rekey.
 | `config.yaml` (top-level scalars) | `settings` keys `hermes.<key>` (namespaced, never clobbers LunarWing's own keys) |
 | `state.db` `sessions` / `messages` | `conversations` / `conversation_messages` (deterministic `uuid5` ids) |
 | `.env` + `auth.json` (credentials) | `secrets` (AES-256-GCM via `secrets_ops.insert_secret`) |
+| `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
+
+## Skills (Phase 2 — implemented)
+
+Hermes nests skills under category directories
+(`skills/creative/volta-rp-ideas/SKILL.md`). LunarWing discovers skills with a
+**single-level `read_dir`** (`ic/src/skills/registry.rs`): a directory is a skill
+only when `SKILL.md` sits directly inside it. The importer therefore **flattens**
+to `skills/<name>/` and drops the category level.
+
+Frontmatter is translated between two different contracts:
+
+| | Hermes | LunarWing |
+|---|---|---|
+| `name` | free-form | `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$` (invalid → slugified from dir name) |
+| `version` | optional | default `0.0.0` |
+| `description` | optional | default `""` |
+| triggers | `triggers` / `trigger` | `activation.keywords` (≥3 chars, ≤20) |
+| tags | `tags` | `activation.tags` (≥3 chars, ≤10) |
+| gating | `prerequisites`, `required_credential_files`, `metadata.openclaw.requires` | `metadata.openclaw.requires.{bins,env,config}` |
+| dropped | `author`, `license`, `platforms`, `dependencies`, ... | — |
+
+When a skill carries no triggers, keywords are **synthesized** from its name and
+description so it stays selectable. Every lossy step is reported.
+
+**Archived skills.** Dot-directories at the skills root (`.archive/`, ...) hold
+retired skills and are **skipped by default** — importing them would resurrect
+everything the agent ever retired. Pass `--include-archived` to take them too.
+
+**Discovery cap.** LunarWing stops discovering after
+`MAX_DISCOVERED_SKILLS = 100` per directory. The report flags an overflow
+prominently, since the excess would otherwise vanish silently.
 
 ## Usage
 
@@ -85,11 +117,14 @@ tenant name), `--with-pebble/--with-opencode/--with-kimi`, `--with-toolchains`
 hermes_kawarimi/
 ├── model.py        # HermesAgentSnapshot IR + Mapped* row dataclasses
 ├── extract.py      # $HERMES_HOME -> snapshot (read-only)
+├── skills_extract.py  # <home>/skills -> HermesSkill IR (read-only)
+├── skills_mapper.py   # HermesSkill -> MappedSkill (flatten + translate)
 ├── mapper.py       # snapshot -> MappedAgent (pure, deterministic)
 ├── loader.py       # --apply: provision + populate live DB + secrets
 ├── config.py       # ImportPlan (JSON save/resume)
 ├── cli.py          # `inspect` + `import`
 ├── model_tests.py / extract_tests.py / mapper_tests.py
+├── skills_extract_tests.py / skills_mapper_tests.py
 ├── config_tests.py / loader_tests.py / loader_populate_tests.py
 ├── cli_tests.py
 └── requirements.txt
@@ -101,6 +136,7 @@ hermes_kawarimi/
 # Unit tests (no root, no DB) — all seven modules
 python3 -m unittest hermes_kawarimi.model_tests \
   hermes_kawarimi.extract_tests hermes_kawarimi.mapper_tests \
+  hermes_kawarimi.skills_extract_tests hermes_kawarimi.skills_mapper_tests \
   hermes_kawarimi.config_tests hermes_kawarimi.loader_tests \
   hermes_kawarimi.loader_populate_tests hermes_kawarimi.cli_tests
 ```
@@ -137,6 +173,10 @@ sudo .venv-kawarimi/bin/python3 -m hermes_kawarimi import \
 **v1 (Phase 1):** memory markdown, conversations/messages, credentials, curated
 settings; PostgreSQL only (fails closed on libsql, matching Kawarimi).
 
-**Phase 2:** `kanban.db` → `agent_jobs`; Hermes `skills/` → LunarWing wasm tools;
-`memory_chunks` embeddings (regenerated in-runtime); libsql tenants; an
-interactive wizard. See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
+**Phase 2 (skills — DONE):** Hermes `skills/` → LunarWing `skills/<name>/`
+(flattened, frontmatter translated, sidecars carried).
+
+**Phase 2 (remaining):** `kanban.db` → `agent_jobs`; `memory_chunks` embeddings
+(regenerated in-runtime); libsql tenants; state-dir/workspace file copy; an
+interactive wizard; the loader write path for skills. See
+`docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.

@@ -52,6 +52,7 @@ class MappedCountsTest(unittest.TestCase):
                 "messages": 1,
                 "secrets": 0,
                 "settings": 0,
+                "skills": 0,
             },
         )
 

@@ -54,6 +54,7 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
     out(f"  messages         : {counts['messages']}")
     out(f"  secrets          : {counts['secrets']}")
     out(f"  settings         : {counts['settings']}")
+    out(f"  skills           : {counts['skills']}")
 
     if mapped.memory_docs:
         out("")
@@ -70,6 +71,9 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
             tag = f" [{secret.provider}]" if secret.provider else ""
             out(f"  - {secret.name}{tag}")
 
+    if mapped.skills:
+        _render_skills(mapped.skills)
+
     if mapped.warnings:
         out("")
         out("[bold yellow]Warnings:[/bold yellow]")
@@ -79,8 +83,70 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
             out(f"  … and {len(mapped.warnings) - 20} more")
 
 
-def _extract_and_map(source: str | None) -> tuple[str, MappedAgent]:
-    snap = extract(source)
+# LunarWing's registry stops discovering after this many skills per directory
+# (ic/src/skills/registry.rs: MAX_DISCOVERED_SKILLS).
+LUNARWING_SKILL_CAP = 100
+
+
+def _render_skills(skills: list) -> None:
+    """Report how skills would land: flattening, caps, and per-skill risk."""
+    out("")
+    out("[bold]Skills[/bold] (Hermes skills/ -> LunarWing skills/<name>/):")
+
+    flattened = [s for s in skills if "/" in s.source_rel]
+    risky = [s for s in skills if s.warnings]
+    with_sidecars = [s for s in skills if s.sidecar_count]
+
+    out(f"  total discovered  : {len(skills)}")
+    out(f"  with sidecars     : {len(with_sidecars)}")
+    out(f"  need flattening   : {len(flattened)}  (category dir dropped)")
+    out(f"  with warnings     : {len(risky)}")
+
+    if len(skills) > LUNARWING_SKILL_CAP:
+        over = len(skills) - LUNARWING_SKILL_CAP
+        out("")
+        out(
+            f"  [bold red]CAP EXCEEDED[/bold red] — LunarWing discovers at most "
+            f"{LUNARWING_SKILL_CAP} skills; [bold]{over}[/bold] would be silently "
+            f"dropped."
+        )
+        out("  [dim]Raise MAX_DISCOVERED_SKILLS, split the skills root, or prune.[/dim]")
+
+    out("")
+    for skill in skills[:20]:
+        mark = "!" if skill.warnings else " "
+        extras = []
+        if "/" in skill.source_rel:
+            extras.append("flatten")
+        if skill.sidecar_count:
+            extras.append(f"{skill.sidecar_count} sidecar(s)")
+        if skill.keywords:
+            extras.append(f"{len(skill.keywords)} kw")
+        note = f"  [{', '.join(extras)}]" if extras else ""
+        out(f" {mark} {skill.source_rel} -> skills/{skill.name}/{note}")
+
+    if len(skills) > 20:
+        out(f"   … and {len(skills) - 20} more")
+
+    if risky:
+        out("")
+        out("[bold yellow]Skill translation notes:[/bold yellow]")
+        shown = 0
+        for skill in risky:
+            for w in skill.warnings:
+                if shown >= 25:
+                    break
+                out(f"  ! {skill.name}: {w}")
+                shown += 1
+        total = sum(len(s.warnings) for s in risky)
+        if total > shown:
+            out(f"  … and {total - shown} more")
+
+
+def _extract_and_map(
+    source: str | None, include_archived: bool = False
+) -> tuple[str, MappedAgent]:
+    snap = extract(source, include_archived=include_archived)
     mapped = map_agent(snap)
     return snap.source_path, mapped
 
@@ -91,7 +157,9 @@ def _extract_and_map(source: str | None) -> tuple[str, MappedAgent]:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    source_path, mapped = _extract_and_map(args.source)
+    source_path, mapped = _extract_and_map(
+        args.source, include_archived=getattr(args, "include_archived", False)
+    )
     _render_report(source_path, mapped)
     return 0
 
@@ -107,7 +175,9 @@ def _cmd_import(args: argparse.Namespace) -> int:
         out(f"[red]error:[/red] {err}")
         return 2
 
-    source_path, mapped = _extract_and_map(plan.source or None)
+    source_path, mapped = _extract_and_map(
+        plan.source or None, include_archived=plan.include_archived
+    )
     _render_report(source_path, mapped)
     out("")
     out(f"[bold]Target tenant:[/bold] {plan.tenant}  (owner scope = tenant)")
@@ -184,6 +254,7 @@ def _plan_from_args(args: argparse.Namespace) -> ImportPlan:
     plan.with_kimi = plan.with_kimi or bool(args.with_kimi)
     plan.with_toolchains = plan.with_toolchains or bool(args.with_toolchains)
     plan.with_vision = plan.with_vision or bool(args.with_vision)
+    plan.include_archived = plan.include_archived or bool(args.include_archived)
     if args.tensorzero_url:
         plan.tensorzero_url = args.tensorzero_url
     if args.llm_model:
@@ -206,6 +277,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     insp = sub.add_parser("inspect", help="report what would migrate (read-only)")
     insp.add_argument("--source", help="Hermes home dir (default: $HERMES_HOME or ~/.hermes)")
+    insp.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="also import retired skills from dot-dirs (.archive/, ...)",
+    )
     insp.set_defaults(func=_cmd_inspect)
 
     imp = sub.add_parser("import", help="import a Hermes agent (dry-run unless --apply)")
@@ -224,6 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
     imp.add_argument("--llm-model", default="")
     imp.add_argument("--save", help="write the resolved import plan to this JSON file")
     imp.add_argument("--resume", help="load an import plan from this JSON file")
+    imp.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="also import retired skills from dot-dirs (.archive/, ...)",
+    )
     imp.set_defaults(func=_cmd_import)
     return parser
 

@@ -1,0 +1,424 @@
+"""Translate Hermes skills into LunarWing ``MappedSkill`` rows.
+
+Pure and deterministic: same input -> byte-identical output.
+
+The two frontmatter contracts differ:
+
+Hermes (rich, permissive)::
+
+    name, description, version, platforms, author, license, metadata,
+    prerequisites, tags, dependencies, triggers/trigger, ... (15+ one-off keys)
+
+LunarWing (``ic/src/skills/mod.rs`` — strict, small)::
+
+    name: str                  # required, ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$
+    version: str = "0.0.0"
+    description: str = ""
+    activation:
+      keywords: [str]          # capped 20, each >= 3 chars
+      exclude_keywords: [str]
+      patterns: [str]          # regex
+      tags: [str]              # capped 10, each >= 3 chars
+      max_context_tokens: int = 2000
+    metadata:
+      openclaw:
+        requires: { bins: [], env: [], config: [] }
+
+Hermes-only keys are dropped (LunarWing ignores unknown fields, but dropping
+them keeps the emitted file honest about what actually took effect).
+
+**Flattening.** LunarWing discovers skills with a single-level ``read_dir``, so
+``creative/volta-rp-ideas`` must land as ``skills/volta-rp-ideas``. The category
+is recorded in ``source_rel`` for the report and is otherwise dropped.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from hermes_kawarimi.model import HermesSkill, MappedSkill
+
+# Mirrors ic/src/skills/mod.rs
+SKILL_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+MAX_KEYWORDS_PER_SKILL = 20
+MAX_TAGS_PER_SKILL = 10
+MIN_KEYWORD_TAG_LENGTH = 3
+DEFAULT_MAX_CONTEXT_TOKENS = 2000
+
+# Hermes frontmatter keys LunarWing has no home for.
+DROPPED_KEYS = (
+    "platforms",
+    "author",
+    "license",
+    "prerequisites",
+    "dependencies",
+    "source_url",
+    "ingested",
+    "compatibility",
+    "setup",
+    "required_credential_files",
+    "model",
+    "tools",
+    "stt",
+    "typography",
+    "spacing",
+    "rounded",
+    "colors",
+    "patterns",
+    "components",
+    "title",
+    "category",
+)
+
+# Keys whose values make reasonable activation keywords.
+KEYWORD_SOURCE_KEYS = ("triggers", "trigger", "keywords")
+
+
+# Skipped skills lose their MappedSkill row, so their warnings ride here until
+# ``map_skills`` drains them into the global list.
+_SKIPPED_WARNINGS: list[tuple[HermesSkill, list[str]]] = []
+
+
+def _carry_skip_warnings(skill: HermesSkill, warnings: list[str]) -> None:
+    """Park a skipped skill's warnings so ``map_skills`` can report them."""
+    _SKIPPED_WARNINGS.append((skill, list(warnings)))
+
+
+def _drain_skipped() -> list[str]:
+    out: list[str] = []
+    for skill, warnings in _SKIPPED_WARNINGS:
+        out.extend(f"{skill.source_rel}: {w}" for w in warnings)
+    _SKIPPED_WARNINGS.clear()
+    return out
+
+
+def map_skills(skills: list[HermesSkill]) -> tuple[list[MappedSkill], list[str]]:
+    """Map every Hermes skill; return (mapped, global warnings)."""
+    mapped: list[MappedSkill] = []
+    warnings: list[str] = []
+    seen: dict[str, str] = {}
+    _SKIPPED_WARNINGS.clear()
+
+    for skill in skills:
+        row = map_skill(skill)
+        if row is None:
+            continue
+        if row.name in seen:
+            # Two skills with the same dir name would collide once flattened.
+            row.warnings.append(
+                f"name collision: '{row.name}' already taken by {seen[row.name]}"
+            )
+        else:
+            seen[row.name] = skill.source_rel
+        mapped.append(row)
+
+    warnings.extend(_drain_skipped())
+    return mapped, warnings
+
+
+def map_skill(skill: HermesSkill) -> MappedSkill | None:
+    """Map one Hermes skill, or ``None`` when it cannot be a LunarWing skill."""
+    fm = skill.frontmatter or {}
+    warnings = list(skill.warnings)
+
+    # --- name ---------------------------------------------------------------
+    name = _clean_name(fm.get("name") or skill.dir_name)
+    if not SKILL_NAME_PATTERN.match(name):
+        fallback = _slugify(skill.dir_name)
+        if SKILL_NAME_PATTERN.match(fallback):
+            warnings.append(f"invalid name '{name}' -> '{fallback}'")
+            name = fallback
+        else:
+            warnings.append(f"unusable skill name '{name}' — skill skipped")
+            _carry_skip_warnings(skill, warnings)
+            return None
+    # Flattening is about the source path losing its category level, which is
+    # what LunarWing's single-level discovery requires.
+    if "/" in skill.source_rel:
+        warnings.append(
+            f"flattened '{skill.source_rel}' -> skills/{name}/ (category dropped)"
+        )
+    elif name != skill.dir_name:
+        warnings.append(f"directory '{skill.dir_name}' becomes name '{name}'")
+
+    # --- body ---------------------------------------------------------------
+    body = skill.body if skill.frontmatter is not None else skill.raw
+    if not body.strip():
+        warnings.append("empty prompt body — LunarWing rejects this skill")
+        _carry_skip_warnings(skill, warnings)
+        return None
+
+    # --- activation ---------------------------------------------------------
+    activation, act_warnings = _build_activation(fm, skill)
+    warnings.extend(act_warnings)
+
+    # --- version / description ---------------------------------------------
+    version = str(fm.get("version") or "0.0.0").strip() or "0.0.0"
+    description = str(fm.get("description") or "").strip()
+    if not description:
+        warnings.append("no description (LunarWing allows it, but selection is worse)")
+
+    # --- metadata (gating) --------------------------------------------------
+    requires = _build_requires(fm)
+
+    frontmatter = _render_frontmatter(
+        name=name,
+        version=version,
+        description=description,
+        activation=activation,
+        requires=requires,
+    )
+    skill_md = f"---\n{frontmatter}---\n\n{body.lstrip(chr(10))}"
+
+    sidecars = {
+        f.rel_path: f.content
+        for f in skill.files
+        if f.rel_path != "SKILL.md" and f.content
+    }
+
+    dropped = [k for k in fm if k in DROPPED_KEYS]
+    if dropped:
+        warnings.append(f"dropped Hermes-only keys: {', '.join(sorted(dropped))}")
+
+    return MappedSkill(
+        name=name,
+        source_rel=skill.source_rel,
+        skill_md=skill_md,
+        sidecars=sidecars,
+        keywords=list(activation["keywords"]),
+        warnings=warnings,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Activation
+# --------------------------------------------------------------------------- #
+
+
+def _build_activation(fm: dict, skill: HermesSkill) -> tuple[dict, list[str]]:
+    """Build a LunarWing ``activation`` block from Hermes frontmatter."""
+    warnings: list[str] = []
+    existing = fm.get("activation")
+    if isinstance(existing, dict):
+        # Already LunarWing-shaped: pass through, clamped.
+        return _clamp_activation(existing, warnings), warnings
+
+    keywords: list[str] = []
+    for key in KEYWORD_SOURCE_KEYS:
+        raw = fm.get(key)
+        if raw:
+            keywords.extend(_as_str_list(raw))
+
+    tags = _as_str_list(fm.get("tags"))
+
+    if not keywords:
+        # Synthesize from the name and description so the skill is selectable.
+        synthesized = _synthesize_keywords(fm.get("name") or skill.dir_name,
+                                           fm.get("description") or "")
+        if synthesized:
+            keywords = synthesized
+            warnings.append(
+                f"no triggers/keywords in source — synthesized {len(synthesized)} "
+                f"from name/description"
+            )
+        else:
+            warnings.append(
+                "no activation keywords and none could be synthesized — "
+                "skill will only load when named explicitly"
+            )
+
+    patterns = _as_str_list(fm.get("patterns"))
+    activation = {
+        "keywords": keywords,
+        "exclude_keywords": _as_str_list(fm.get("exclude_keywords")),
+        "patterns": patterns,
+        "tags": tags,
+        "max_context_tokens": _as_int(
+            fm.get("max_context_tokens"), DEFAULT_MAX_CONTEXT_TOKENS
+        ),
+    }
+    return _clamp_activation(activation, warnings), warnings
+
+
+def _clamp_activation(activation: dict, warnings: list[str]) -> dict:
+    """Apply LunarWing's own limits, reporting anything it would drop."""
+    out = {
+        "keywords": [],
+        "exclude_keywords": [],
+        "patterns": [],
+        "tags": [],
+        "max_context_tokens": _as_int(
+            activation.get("max_context_tokens"), DEFAULT_MAX_CONTEXT_TOKENS
+        ),
+    }
+
+    for field_name, cap in (
+        ("keywords", MAX_KEYWORDS_PER_SKILL),
+        ("exclude_keywords", MAX_KEYWORDS_PER_SKILL),
+    ):
+        raw = _as_str_list(activation.get(field_name))
+        kept = [k for k in raw if len(k) >= MIN_KEYWORD_TAG_LENGTH]
+        short = [k for k in raw if len(k) < MIN_KEYWORD_TAG_LENGTH]
+        if short:
+            warnings.append(
+                f"{field_name}: dropped too-short entries {short} "
+                f"(min {MIN_KEYWORD_TAG_LENGTH} chars)"
+            )
+        if len(kept) > cap:
+            warnings.append(f"{field_name}: {len(kept)} -> {cap} (LunarWing cap)")
+            kept = kept[:cap]
+        out[field_name] = _dedupe(kept)
+
+    tags = _as_str_list(activation.get("tags"))
+    kept_tags = [t for t in tags if len(t) >= MIN_KEYWORD_TAG_LENGTH]
+    if len(kept_tags) > MAX_TAGS_PER_SKILL:
+        warnings.append(f"tags: {len(kept_tags)} -> {MAX_TAGS_PER_SKILL} (LunarWing cap)")
+        kept_tags = kept_tags[:MAX_TAGS_PER_SKILL]
+    out["tags"] = _dedupe(kept_tags)
+
+    out["patterns"] = _as_str_list(activation.get("patterns"))
+    return out
+
+
+def _synthesize_keywords(name: str, description: str) -> list[str]:
+    """Derive keywords from the skill name and description."""
+    words: list[str] = []
+    for part in re.split(r"[-_\s]+", name):
+        if len(part) >= MIN_KEYWORD_TAG_LENGTH:
+            words.append(part.lower())
+
+    # Description words, longest-first, so the most specific survive the cap.
+    desc_words = [
+        w.strip(".,;:()[]\"'").lower()
+        for w in re.split(r"\s+", description)
+    ]
+    desc_words = [w for w in desc_words if len(w) >= 5 and w.isalpha()]
+    words.extend(sorted(set(desc_words), key=len, reverse=True)[:8])
+
+    return _dedupe(words)[:MAX_KEYWORDS_PER_SKILL]
+
+
+# --------------------------------------------------------------------------- #
+# Gating
+# --------------------------------------------------------------------------- #
+
+
+def _build_requires(fm: dict) -> dict:
+    """Extract ``metadata.openclaw.requires`` from Hermes' frontmatter."""
+    requires = {"bins": [], "env": [], "config": []}
+
+    meta = fm.get("metadata")
+    if isinstance(meta, dict):
+        openclaw = meta.get("openclaw")
+        if isinstance(openclaw, dict):
+            req = openclaw.get("requires")
+            if isinstance(req, dict):
+                for key in requires:
+                    requires[key] = _as_str_list(req.get(key))
+
+    # Hermes' own prerequisite-ish keys map onto the same gating slots.
+    if not requires["bins"]:
+        requires["bins"] = _as_str_list(fm.get("prerequisites"))
+    if not requires["config"]:
+        requires["config"] = _as_str_list(fm.get("required_credential_files"))
+
+    return requires
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+
+
+def _render_frontmatter(
+    name: str, version: str, description: str, activation: dict, requires: dict
+) -> str:
+    lines = [
+        f"name: {_yaml_scalar(name)}",
+        f"version: {_yaml_scalar(version)}",
+        f"description: {_yaml_scalar(description)}",
+    ]
+
+    lines.append("activation:")
+    for field_name in ("keywords", "exclude_keywords", "patterns", "tags"):
+        values = activation.get(field_name) or []
+        if values:
+            lines.append(f"  {field_name}:")
+            lines.extend(f"    - {_yaml_scalar(v)}" for v in values)
+    lines.append(f"  max_context_tokens: {activation['max_context_tokens']}")
+
+    if any(requires.get(k) for k in ("bins", "env", "config")):
+        lines.append("metadata:")
+        lines.append("  openclaw:")
+        lines.append("    requires:")
+        for key in ("bins", "env", "config"):
+            values = requires.get(key) or []
+            if values:
+                lines.append(f"      {key}:")
+                lines.extend(f"        - {_yaml_scalar(v)}" for v in values)
+
+    return "\n".join(lines) + "\n"
+
+
+def _yaml_scalar(value: object) -> str:
+    """Render a YAML scalar, quoting only when the raw form would be unsafe."""
+    text = str(value)
+    if text == "":
+        return '""'
+    # Anything with YAML-significant characters goes through JSON quoting,
+    # which is valid YAML double-quoted syntax.
+    if re.search(r"[:#\[\]{}&*!|>'\"%@`,\n\t]", text) or text.strip() != text:
+        return json.dumps(text, ensure_ascii=False)
+    lowered = text.lower()
+    if lowered in ("true", "false", "null", "yes", "no", "on", "off", "~"):
+        return json.dumps(text)
+    return text
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+
+def _clean_name(value: object) -> str:
+    return str(value).strip()
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-.")
+    return slug[:64]
+
+
+def _as_str_list(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple, set)):
+        out = []
+        for item in value:
+            if item is None:
+                continue
+            text = str(item).strip()
+            if text:
+                out.append(text)
+        return out
+    return [str(value).strip()]
+
+
+def _as_int(value: object, default: int) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _dedupe(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
