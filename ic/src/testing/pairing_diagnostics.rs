@@ -295,7 +295,7 @@ mod tests {
     /// mints. Built at runtime so the CI secret scan does not read the source
     /// as a credential; never printed by an assertion.
     fn synthetic_code() -> String {
-        format!("{}{}", "AB2", "CD3EF4G")
+        format!("{}{}", "AB2", "CD3EF")
     }
 
     fn guest_entry(message: String) -> LogEntry {
