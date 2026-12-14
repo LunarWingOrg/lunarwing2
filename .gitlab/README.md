@@ -1401,6 +1401,30 @@ the builder's `src` tree, so a new bridge module cannot ship unrecorded.
 Cross-stage `--from=` sources, globs, and sources outside the context stay
 outside this check, and a malformed COPY fails closed.
 
+`ci-config` proves the checked-in list is complete; it cannot prove what a
+candidate job actually published, and `.worker-candidate` has `needs: []` so a
+protected candidate can finish before `ci-config` runs at all. Compare the
+published artifact against the revision that built it, within the two-day
+artifact window:
+
+```bash
+curl -sS -o /tmp/worker-inputs.sha256 \
+  "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/<job>/artifacts/worker-inputs.sha256"
+curl -sS -o /tmp/candidate.trace \
+  "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/<job>/trace"
+python3 .gitlab/scripts/verify-opencode-worker-inputs.py \
+  --lane opencode2 --manifest /tmp/worker-inputs.sha256 \
+  --trace /tmp/candidate.trace --commit "$CI_COMMIT_SHA"
+```
+
+The helper is read-only and exits non-zero on any mismatch: it checks the
+`source_ref`, `source_sha` and `source_date_epoch` lines separately from the
+file rows, then every row's path and digest against that commit, the local
+files the lane's Dockerfile copies from its own context, the checked-in list
+in `build-worker-image.sh`, and every lane script the trace executes.
+Pass `--tree-dir` for an exported tree instead of a commit; that mode cannot
+verify `source_sha` or `source_date_epoch` and says so.
+
 The former `rust-compile-16gb` lock serialized heavy Rust work across pipelines:
 for example, pipeline #3812 waited while #3811 ran its backend tests. That lock
 is now removed; ready jobs can run concurrently on eligible runners within their
