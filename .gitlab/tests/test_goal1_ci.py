@@ -1361,6 +1361,7 @@ class OpenCodeContextCopyManifestTests(unittest.TestCase):
             for relative in (
                 "entrypoint.sh",
                 "entrypoint-split.sh",
+                "NOTES.md",
                 "scripts/bridge.ts",
                 "scripts/bridge_test.ts",
                 "scripts/nested/plugin.ts",
@@ -1449,6 +1450,54 @@ class OpenCodeContextCopyManifestTests(unittest.TestCase):
                 (self.root / context / "target" / "release").mkdir(parents=True)
                 (self.root / context / "target" / "release" / "app").write_text("x", encoding="utf-8")
                 self.assertEqual(self.errors(), [])
+                dockerfile.write_text(original, encoding="utf-8")
+
+    def test_dropping_the_dockerfile_row_is_caught(self):
+        # AZV-1: the Dockerfile is a build input of its own, not a copy of
+        # itself, so no COPY-derived row can stand in for it.
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                self.entries[worker] = [
+                    path for path in self.entries[worker] if path != f"{context}/Dockerfile"
+                ]
+                self.assertTrue(any(
+                    f"{worker} worker-inputs" in error and f"{context}/Dockerfile" in error
+                    for error in self.errors()
+                ))
+                self.entries[worker].append(f"{context}/Dockerfile")
+
+    def test_leading_slash_source_requires_a_manifest_entry(self):
+        # AZV-2: BuildKit resolves `/NOTES.md` against the build context root,
+        # so it is a local input even though it looks filesystem-absolute.
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                dockerfile = self.root / context / "Dockerfile"
+                original = dockerfile.read_text(encoding="utf-8")
+                dockerfile.write_text(
+                    original + "COPY /NOTES.md /app/docs/NOTES.md\n", encoding="utf-8"
+                )
+                self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
+                dockerfile.write_text(
+                    original + 'COPY ["/NOTES.md", "/app/docs/NOTES.md"]\n', encoding="utf-8"
+                )
+                self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
+                self.entries[worker].append(f"{context}/NOTES.md")
+                self.assertEqual(self.errors(), [])
+                self.entries[worker].remove(f"{context}/NOTES.md")
+                dockerfile.write_text(original, encoding="utf-8")
+
+    def test_glob_source_outside_the_copied_tree_requires_a_manifest_entry(self):
+        # AZV-2: a pattern outside scripts/ must be expanded, not dropped —
+        # `*.md` here matches NOTES.md, which no directory COPY already covers.
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                dockerfile = self.root / context / "Dockerfile"
+                original = dockerfile.read_text(encoding="utf-8")
+                dockerfile.write_text(original + "COPY *.md /app/docs/\n", encoding="utf-8")
+                self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
+                self.entries[worker].append(f"{context}/NOTES.md")
+                self.assertEqual(self.errors(), [])
+                self.entries[worker].remove(f"{context}/NOTES.md")
                 dockerfile.write_text(original, encoding="utf-8")
 
     def test_real_manifest_matches_the_real_tree(self):
