@@ -46,10 +46,10 @@ Protected candidate reproducibility and all four scan jobs must pass before
 promotion; local runtime/package checks do not replace those gates. WI#514
 stays open until that protected pipeline acceptance is recorded.
 
-## Snapshot apt time bounds (WI#559, 2026-11-05)
+## Snapshot apt time bounds (WI#559, 2026-11-05; install bound raised WI#1176, 2026-12-14)
 
-All four worker Dockerfiles bound `apt-get update` with `timeout -k 30 240`
-and `apt-get install` with `timeout -k 30 600`; the `WITH_TOOLCHAINS` install
+All worker Dockerfiles bound `apt-get update` with `timeout -k 30 240`
+and `apt-get install` with `timeout -k 30 1200`; the `WITH_TOOLCHAINS` install
 gets 1800 s because `build-essential`/`clang` are far larger than the slim
 package sets. The `worker-kimi-ts` provisioning helper uses the same 240/600
 limits with `timeout -k 30`. A stall therefore exits 124 — or is KILLed 30 s
@@ -62,6 +62,21 @@ make an unrelated compile kill transient. Package pins and snapshot contents
 are unchanged, but the Dockerfile command edits re-key their layers.
 Protected candidate-versus-clean-rebuild digests, all four scans, and the
 opencode2 exposure verifier remain the image acceptance gates.
+
+The base/runtime install bound was **600 s until WI#1176**, and it was the
+cause of the master [pipeline 9907](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/9907)
+candidate failures on `a4dccc365`. Three lanes (opencode, opencode2,
+lunardepth) each spent 563–598 s between `Fetched` and the last package
+install message and were killed with exit 124 while `dpkg` was still
+unpacking; the healthy baseline for those same apt steps is 10–60 s, and a
+*Pebble* build on the same contended runner host took 741.5 s for one
+runtime apt step against 34.4 s in a quiet pipeline. The downloads
+themselves completed in 1–4 s and the same snapshot was green in pipeline
+9861, so the label "snapshot outage" in the retry ladder does not apply —
+the bound was simply shorter than the contended unpack it had to cover. It
+is now 1200 s, which clears the observed 741.5 s worst case with headroom
+while still killing a genuinely stalled apt step. The 240 s update bound
+and the three-attempt snapshot ladder are unchanged.
 
 ## Pinned-input download retry (WI#862, 2026-11-23)
 
