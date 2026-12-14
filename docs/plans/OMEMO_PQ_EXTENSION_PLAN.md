@@ -101,9 +101,10 @@ not interoperability.
    reads version 3 from the sender's persisted session after encryption.
    libsignal-protocol-c exposes no per-session algorithm identifier, so this
    checks the version assumption, not each algorithm or cross-client interop.
-3. **Check the static profile.** `omemo::pq::tests` compares the complete
-   field set, Debug output and JSON against an independent allowlist. The
-   same checks reject synthetic base64 and hex values in algorithm fields.
+3. **Check the static profile.** `omemo::pq::tests` checks the profile and
+   its Debug rendering against allowed values and pins the JSON field names
+   and values independently of the serializer. The same checks reject
+   generated base64 and hex strings in algorithm fields.
    These tests do not inspect emitted logs; OMEMO has no algorithm telemetry.
 4. **Check fresh-session refusal.**
    `omemo::tests::tampered_signed_prekey_fails_fresh_session_bootstrap`
@@ -126,6 +127,5 @@ not interoperability.
 ## Non-goals restated
 
 The inventory's non-goals apply unchanged: no algorithm swaps, no
-WireGuard/OMEMO protocol changes, no version pinning. This plan adds the
-inventory correction and the gate list to those non-goals; it does not reopen
-#1052, #1053 or #1054.
+WireGuard/OMEMO protocol changes, no version pinning. This plan does not
+reopen #1052, #1053 or #1054.

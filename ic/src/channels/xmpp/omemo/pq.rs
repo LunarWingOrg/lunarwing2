@@ -124,6 +124,10 @@ const _: () = assert!(!PROFILE.post_quantum); // safety: compile-time only, no r
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
     use super::*;
 
     // Independent literals, no struct update: adding a field requires an
@@ -147,10 +151,22 @@ mod tests {
             should_match,
             "Debug rendering"
         );
+        // Serializing `allowed` would silently accept a serde field rename.
+        let allowed_json = serde_json::json!({
+            "namespace": allowed.namespace,
+            "key_agreement": allowed.key_agreement,
+            "curve": allowed.curve,
+            "message_cipher": allowed.message_cipher,
+            "message_mac": allowed.message_mac,
+            "key_derivation": allowed.key_derivation,
+            "bundle_signature": allowed.bundle_signature,
+            "payload_cipher": allowed.payload_cipher,
+            "post_quantum": allowed.post_quantum,
+        });
         assert_eq!(
-            serde_json::to_value(profile).unwrap() == serde_json::to_value(allowed).unwrap(),
+            serde_json::to_value(profile).unwrap() == allowed_json,
             should_match,
-            "JSON rendering"
+            "JSON fields and values"
         );
     }
 
@@ -175,12 +191,19 @@ mod tests {
 
     #[test]
     fn profile_rejects_key_material_in_algorithm_fields() {
+        // Generate both encodings of bytes 0..31 and keep them alive for the
+        // profile's &'static str fields without embedding key-shaped literals.
+        static ENCODED: LazyLock<(String, String)> = LazyLock::new(|| {
+            let bytes: Vec<u8> = (0..32).collect();
+            (STANDARD.encode(&bytes), hex::encode(bytes))
+        });
+        let (base64, hex) = &*ENCODED;
         let with_base64 = OmemoCryptoProfile {
-            key_derivation: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            key_derivation: base64,
             ..PROFILE
         };
         let with_hex = OmemoCryptoProfile {
-            bundle_signature: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            bundle_signature: hex,
             ..PROFILE
         };
 
