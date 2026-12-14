@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from hermes_kawarimi import skills_mapper
-from hermes_kawarimi.model import HermesSkill, HermesSkillFile
+from hermes_kawarimi.mapper import map_agent
+from hermes_kawarimi.model import HermesAgentSnapshot, HermesSkill, HermesSkillFile, MappedAgent
+from hermes_kawarimi.skills_extract import extract_skills
 from hermes_kawarimi.skills_mapper import (
     MAX_KEYWORDS_PER_SKILL,
     MAX_TAGS_PER_SKILL,
@@ -433,6 +437,85 @@ class RoundTripTests(unittest.TestCase):
                 block = _frontmatter_of(row.skill_md)
                 for char in ("\r", "\x85", "\u2028", "\u2029", "\x7f"):
                     self.assertNotIn(char, block)
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class SourceUnicodeTests(unittest.TestCase):
+    """Exercise YAML escapes on disk, through extraction and the import report."""
+
+    def _map_files(self, sources: dict[str, str]) -> MappedAgent:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for name, fields in sources.items():
+                path = home / "skills" / name / "SKILL.md"
+                path.parent.mkdir(parents=True)
+                path.write_text(
+                    f"---\nname: {name}\n{fields}\n---\n\nPrompt.\n", encoding="utf-8"
+                )
+            snap = HermesAgentSnapshot(source_path=tmp)
+            extract_skills(home, snap)
+            return map_agent(snap)
+
+    def test_surrogate_pair_matches_literal_and_yaml_code_point(self) -> None:
+        for moon in (r"\ud83c\udf19", r"\U0001F319", "🌙"):
+            with self.subTest(moon=moon):
+                fields = rf"""version: '1.10'
+description: "Moon {moon}"
+triggers: ["deploy {moon}", "deploy \U0001F319"]
+max_context_tokens: 800
+metadata:
+  openclaw:
+    requires:
+      bins: [git]
+      config: ["path/{moon}"]"""
+                mapped = self._map_files({"demo": fields})
+                self.assertEqual(mapped.warnings, [])
+                (row,) = mapped.skills
+                self.assertEqual(row.warnings, [])
+                self.assertEqual(row.keywords, ["deploy 🌙"])
+                self.assertEqual(
+                    yaml.safe_load(_frontmatter_of(row.skill_md)),
+                    {
+                        "name": "demo",
+                        "version": "1.10",
+                        "description": "Moon 🌙",
+                        "activation": {
+                            "keywords": ["deploy 🌙"],
+                            "max_context_tokens": 800,
+                        },
+                        "metadata": {
+                            "openclaw": {
+                                "requires": {"bins": ["git"], "config": ["path/🌙"]},
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(row.skill_md.split("\n---\n", 1)[1], "\nPrompt.\n")
+
+    def test_unpaired_surrogates_skip_only_the_affected_skills(self) -> None:
+        bad = {
+            "high": r'description: "Moon \uD800"',
+            "low": r'version: "v\uDFFF"',
+            "reversed": r'activation: {keywords: ["deploy \uDF19\uD83C"]}',
+            "separated": r'metadata: {openclaw: {requires: {bins: ["git\uD83Cx\uDF19"]}}}',
+            "short": r'tags: ["\uD800"]',
+            "limit": r'max_context_tokens: "800\uD800"',
+        }
+        mapped = self._map_files({**bad, "valid": r'description: "Literal \\uD800"'})
+        self.assertEqual([row.name for row in mapped.skills], ["valid"])
+        self.assertEqual(
+            yaml.safe_load(_frontmatter_of(mapped.skills[0].skill_md))["description"],
+            r"Literal \uD800",
+        )
+        for name in bad:
+            with self.subTest(name=name):
+                self.assertTrue(
+                    any(
+                        w.startswith(f"{name}:") and "surrogate" in w and "skipped" in w
+                        for w in mapped.warnings
+                    ),
+                    mapped.warnings,
+                )
 
 
 class YamlScalarTests(unittest.TestCase):
