@@ -54,6 +54,38 @@ internal opencode headless server.
   depth-only sort's false 200.
 - `config/managed/opencode.json` — WI#665/WI#947: installed by the Dockerfile to `/etc/opencode/opencode.json` (root:root 0444). Managed settings outrank every other config layer, so it carries only `policies` and `automations: false`: managed wildcard allows for all eight enforced actions followed, for `integration.use`, by the `opencode*` deny (WI#745). It withholds the Console Library (instructions, skills) and the Console config merge's providers, MCP servers and web-search selection, and its managed allows outrank every Console policy statement. The automation off switch outranks project and task config; no other ordinary managed key is allowed. It does not stop the plugin's requests. `/etc/opencode` must hold this one file and nothing else: upstream also loads a sibling `opencode.jsonc` from the managed directory, above `opencode.json`. Evaluation: `scripts/console_policy_eval.py`; assertions: `scripts/exposure_policy_assert.py` (`check_managed_policy`, `check_installed_managed_policy`) and the out-of-band verifier's member check. WI#996: the Console library (instructions, skills) is per-Location plugin state, not config — `packages/core/src/config/integration.ts:32-38` allow-lists only providers, mcp, policies and websearch; the plugin adds the instruction files at `packages/core/src/plugin/provider/opencode.ts:513` and the skills at `:514-517`. That path already existed at v2.4.2; the reason the session Location stays silent after the credential is created at v2.4.3 is not identified (by source the global `Credential.Event.Switched` should refresh it, `opencode.ts:585`). The evaluator therefore reloads the Locations (`POST /api/location/reload`) after creating the credential as a workaround, re-checked at every bump, then reads the Console skill from `/api/skill` and the Console instruction from the `session.instructions.updated` events on `GET /api/event`. A PASS needs every control to observe both and the instruction baseline, and every guarded run to observe neither; a control missing either, a run missing the baseline, or run 7 lacking the Console document with both deny statements is INCONCLUSIVE (exit 2), and a guarded run showing either is a FAIL.
 
+
+## Console instruction evaluation (WI#1164)
+
+The fixture serves no instruction marker until the initial instruction event
+has been observed, the baseline turn interrupted, and the event reader is
+still open; a baseline that never arrived cannot prove the marker was absent
+from the committed state, so the marker stays withheld and the observation is
+reported as unproven rather than measured from an unknown base. It then enables
+the instruction and reloads the Location. All event texts survive warm-up and
+probe turns; a single committed delta need not be replayed. Evidence already
+seen before the timed probe is reported as `instruction_observed:before-probe`,
+not as a probe latency. Remaining probes use bounded 10 s and 30 s windows. A
+notice that arrives during the final settle or subsequent HTTP calls is timed
+at receipt. Snapshot the notices and reader health together before shutdown.
+
+The runner reports why its event reader stopped (`observerStopped`,
+`instructionObserverHealthy`) and the driver refuses to read a dead observer
+as a quiet stream: a stream that ended or failed after the baseline is
+INCONCLUSIVE, and an observed guarded leak still fails. The driver also
+requires the observations the full-set claim names — both Console catalog
+halves positively observed in the control, `automations=true` in every control
+and `automations=false` in every guarded run, including against the project document's
+`true` — so an unproven observation is inconclusive and an observed violation
+fails, rather than either passing silently.
+
+The driver reports instruction observation separately from overall acceptance:
+`PASS` requires exit 0; `OBSERVED` means every control saw the instruction but
+another condition failed or is unproven. Every verdict path gets the class.
+A guarded notice fails even when a control or baseline is missing. Silence
+alone proves nothing. The v2.4.4 acceptance and WI#1164 remain open pending a
+pinned-image rerun or an explicit maintainer decision. No live rerun is claimed.
+
 ## Protocol Compatibility
 
 The `lunarwing-agent-v1` WebSocket subprotocol is shared with Pebble, Kimi
@@ -123,7 +155,7 @@ the same-layer shadow-day assertion. Shadow-utils records the epoch day in
 `/etc/shadow`; without the ARG a candidate and rebuild spanning UTC midnight
 have different file contents, which BuildKit's timestamp rewrite cannot fix
 (WI#510). All five workers, the `ic/docker/sandbox.Dockerfile` sixth pin and
-`CI_DEBIAN_SNAPSHOT` use `20261205T023315Z` (WI#1040; the earlier
+`CI_DEBIAN_SNAPSHOT` use `20261213T145723Z` (WI#1162; the earlier
 `20261105T082236Z` carried the Bookworm/Trixie Brotli security fixes); bump them
 together.
 Snapshot sources stay HTTPS and every APT call sets `Acquire::https::Timeout=60`

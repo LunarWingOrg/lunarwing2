@@ -6,10 +6,11 @@ state and tracked follow-ups determine where it belongs.
 
 ## Active plans
 
-| Plan | Status as of 2026-11-20 | Purpose and current authority |
+| Plan | Status as of 2026-12-13 | Purpose and current authority |
 |---|---|---|
 | [Engine V2 channel-parity work items](ENGINE_V2_CHANNEL_PARITY_WORK_ITEMS_2026-07-18.md) | Partial; revalidation required | Implementation, acceptance criteria and evidence for CHPAR-001–012. CHPAR-001–011 are recorded complete. **CHPAR-012 remains unfinished in this record**: its WeeChat slice passed on 2026-07-19; DarkIRC, XMPP and tenant teardown were not recorded. No later completion was found during this reorganization. See the [live-validation record](../reviews/ENGINE_V2_CHANNEL_PARITY_LIVE_VALIDATION_2026-07-19.md). |
 | [Runtime EMA estimation](WI191_PERFORMANCE_EMA_INTEGRATION.md) | Initial slice shipped; follow-ups planned | Explains the per-user tool-runtime estimates and opt-in approval hints shipped in v2.1.4.0. [#191](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/191) is closed. [#318](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/318) tracks diagnostics and tenant evaluation, then LLM, gate-wait and bounded job/mission-run estimates, with a durable cache only if justified. Current behavior is specified by [`ic/src/estimation/README.md`](../../ic/src/estimation/README.md). |
+| [OMEMO post-quantum extension](OMEMO_PQ_EXTENSION_PLAN.md) | Compatibility and test plan only; no protocol change proposed | Documents the legacy libsignal-protocol-c path, why a local ML-KEM addition would be a protocol fork, and seven interoperability gates. The [#1154](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1154) tests cover the static profile, persisted session version and refusal of a tampered signature during fresh session setup. G2 and G7 still require a second implementation. |
 
 ## Historical records
 

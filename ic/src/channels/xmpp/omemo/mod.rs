@@ -1,7 +1,22 @@
 //! OMEMO encryption manager backed by persisted Signal sessions.
+//!
+//! ## Protocol actually negotiated
+//!
+//! The session is a libsignal-protocol-c session over the **legacy**
+//! `eu.siacs.conversations.axolotl` namespace (`xmpp_parsers::legacy_omemo`,
+//! XEP-0384 experimental 0.3.0), not `urn:xmpp:omemo:2`. It uses Curve25519
+//! X3DH, the Double Ratchet and HKDF-SHA256. Curvesig authenticates the
+//! serialized signed prekey, not the whole bundle. Signal v3 messages use
+//! AES-256-CBC with PKCS#7 padding and an 8-byte HMAC-SHA256 tag. This module
+//! encrypts the body with AES-128-GCM and sends its key and tag via Signal.
+//!
+//! Every layer is classical; there is no post-quantum slot in this namespace.
+//! [`pq`] records the algorithm names that identify the profile above, for the
+//! cryptographic algorithm inventory.
 
 #![allow(dead_code)]
 
+pub mod pq;
 pub mod store;
 
 use std::path::PathBuf;
@@ -891,5 +906,114 @@ mod tests {
                 .any(|key| key.rid == valid_device_id)
         );
         assert!(encrypted.header.keys.iter().all(|key| key.rid != 999_999));
+    }
+
+    /// The profile in [`pq`] claims a message format and a key-agreement curve
+    /// for the session this path negotiates. The library exposes neither as an
+    /// algorithm identifier, so the claim is pinned to the one thing it does
+    /// expose — the session version that selects `SG_CIPHER_AES_CBC_PKCS5` over
+    /// AES-CTR in `session_cipher.c` — read back from a real established
+    /// session rather than asserted from a constant.
+    #[tokio::test]
+    async fn established_session_negotiates_the_version_the_profile_assumes() {
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+        alice
+            .encrypt(
+                "establish a session",
+                vec![remote_bundle("bob@example.com", bob_device_id, bob_bundle)],
+            )
+            .await
+            .unwrap();
+
+        let version = run_blocking(alice_dir.path().to_path_buf(), 0, move |store| {
+            let open = store.open_signal_state(0)?;
+            // `Address` wraps an `Rc`, so it is built inside the blocking
+            // closure rather than captured by it.
+            let address = Address::new("bob@example.com".as_bytes(), bob_device_id as i32);
+            let record = open
+                .store_context
+                .load_session(&address)
+                .map_err(|e| OmemoError::Signal(e.to_string()))?;
+            Ok(record.state().version())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            version,
+            pq::EXPECTED_SESSION_VERSION,
+            "profile assumes message format version {}",
+            pq::EXPECTED_SESSION_VERSION
+        );
+    }
+
+    /// With no existing session, a tampered signed prekey must fail at
+    /// bootstrap for the named device. Established sessions bypass bootstrap.
+    #[tokio::test]
+    async fn tampered_signed_prekey_fails_fresh_session_bootstrap() {
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let mut tampered = bob.bundle().await.unwrap();
+        tampered
+            .signed_pre_key_signature
+            .as_mut()
+            .expect("signed prekey signature")
+            .data[0] ^= 0xFF;
+
+        let bob_device_id = bob.device_id().await;
+        let result = alice
+            .encrypt(
+                "should not produce a key",
+                vec![remote_bundle("bob@example.com", bob_device_id, tampered)],
+            )
+            .await;
+
+        let err = result.expect_err("a tampered signature must not yield a session");
+        let expected = format!(
+            "no usable OMEMO recipients; skipped bob@example.com#{bob_device_id} (session bootstrap: "
+        );
+        assert!(
+            matches!(&err, OmemoError::Signal(details) if details.starts_with(&expected)),
+            "expected a bootstrap failure for the skipped device, got: {err}"
+        );
+
+        assert!(
+            !alice
+                .has_session("bob@example.com", bob_device_id)
+                .await
+                .unwrap(),
+            "a rejected bundle must leave no session behind for that device"
+        );
     }
 }
