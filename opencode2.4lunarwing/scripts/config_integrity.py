@@ -21,7 +21,7 @@ walked from there too (``OPENCODE_SESSION_DIR``).
 WI#1072: an explicit ``"baseURL": null`` in an entry *clears* the endpoint
 instead of inheriting the parent document's. Upstream's ``mergeOverlay``
 writes the ``null`` over the inherited value (``mergeRecord``,
-``packages/core/src/aisdk-native.ts:41-44`` in the pinned v2.4.4 source), and
+``packages/core/src/aisdk-native.ts:41-44`` in the pinned v2.5.1 source), and
 ``Endpoint.merge``'s ``patch.baseURL ?? base.baseURL`` then falls back only
 over a missing route default (``packages/ai/src/route/endpoint.ts:44``), so
 the provider is left with no endpoint at all. A present null is therefore
@@ -52,7 +52,7 @@ now rejected like any other syntax error.
 
 WI#1088: scope and merge order match upstream's. The walk is the session
 chain alone — ``fs.up`` from ``location.directory`` reads no child or sibling
-directory (``packages/core/src/config/discovery.ts`` at the pinned v2.4.4
+directory (``packages/core/src/config/discovery.ts`` at the pinned v2.5.1
 ref), and this lane never sets ``OPENCODE_SESSION_DIR``, so a workspace child
 upstream never loads is no longer read (a false 409). Documents then merge as
 ``[...explicit, ...direct, ...project]`` (``packages/core/src/config.ts``):
@@ -171,7 +171,7 @@ def _document_class(relative: str) -> int:
     """Merge class of a project document: 0 direct, 1 ``.opencode``.
 
     Upstream loads ``[...explicit, ...direct, ...projectSupplementary]``
-    (``packages/core/src/config.ts`` at the pinned v2.4.4 ref): every
+    (``packages/core/src/config.ts`` at the pinned v2.5.1 ref): every
     ``opencode.json``/``opencode.jsonc`` first, then every ``.opencode``
     directory's documents. A ``.opencode`` document therefore outranks a
     direct one regardless of depth (WI#1088), so the class is the first sort
@@ -256,7 +256,7 @@ def _strip_jsonc(text: str) -> str:
 
     WI#1080: upstream reads every config source, this lane's project documents
     included, with ``jsonc-parser``'s ``parse(text, errors, {allowTrailingComma:
-    true})`` (``packages/core/src/config.ts`` at the pinned v2.4.4 ref), so a
+    true})`` (``packages/core/src/config.ts`` at the pinned v2.5.1 ref), so a
     document with a comment or a trailing comma is valid upstream. Strict
     ``json.loads`` rejected both, and a document the detector could not parse
     was scored as if absent — the same failure the ``Unreadable`` docstring
