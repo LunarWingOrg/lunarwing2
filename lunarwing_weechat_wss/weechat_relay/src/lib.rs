@@ -1807,9 +1807,15 @@ fn handle_pairing_request(buffer_name: &str, nick: &str, principal: &str) {
 
     match channel_host::pairing_upsert_request(CHANNEL_NAME, principal, &meta) {
         Ok(result) => {
+            // The code is never part of a log line: it is eight bytes, under
+            // the daemon log scrubber's 12-byte literal-match floor, and this
+            // record is drained into a tracing INFO event that reaches the
+            // sandbox-visible log copy. A repeat request re-reads the stored
+            // code, so the lifecycle record carries only the nick and whether
+            // the request was created.
             channel_host::log(
                 channel_host::LogLevel::Info,
-                &format!("Pairing request for '{}': code {}", nick, result.code),
+                &format!("Pairing request for '{}': created={}", nick, result.created),
             );
 
             if result.created {
