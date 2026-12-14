@@ -29,7 +29,7 @@ BUILD_SCRIPT = ".gitlab/scripts/build-worker-image.sh"
 ROW = re.compile(r"^([0-9a-f]{64})  (.+)$")
 METADATA = re.compile(r"^(source_ref|source_sha|source_date_epoch)  (.*)$")
 SOURCE_REF = re.compile(r"(?m)^        source_ref=(\S+)$")
-SCRIPT_TOKEN = re.compile(r"scripts/[\w.-]+\.(?:ts|py|mjs|js|json|sh)")
+SCRIPT_TOKEN = re.compile(r"scripts/[\w./-]+\.(?:ts|py|mjs|js|json|sh)")
 METADATA_KEYS = ("source_ref", "source_sha", "source_date_epoch")
 
 
@@ -103,9 +103,12 @@ def trace_scripts(text: str, tree: pathlib.Path, context: str) -> set[str]:
     """
     scripts: set[str] = set()
     for token in SCRIPT_TOKEN.findall(text):
-        path = f"{context}/{token.rstrip('.')}"
-        if (tree / path).is_file():
-            scripts.add(path)
+        parts = token.split("/")
+        while parts and not (tree / context / "/".join(parts)).is_file():
+            parts.pop()
+        if len(parts) < 2:
+            continue
+        scripts.add(f"{context}/{'/'.join(parts)}")
     return scripts
 
 
