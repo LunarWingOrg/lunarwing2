@@ -59,7 +59,7 @@ cd /
 MKTEMP_STUB = (
     STUB_HEADER
     + """if [[ -e "$state/mktemp-$count" ]]; then
-    exit 37
+    exit "$(<"$state/mktemp-$count")"
 fi
 real=""
 for candidate in /usr/bin/mktemp /bin/mktemp; do
@@ -272,7 +272,41 @@ class ScanSecretsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(self.calls()), 1)
 
-    # --- WI#1172: cleanup must not decide the job -----------------------
+    # --- WI#1172: bounded cleanup and exit status -----------------------
+
+    def test_invalid_cleanup_settings_fail_before_allocation(self):
+        self.write_stub("mktemp", MKTEMP_STUB)
+        for option, invalid_values in (
+            ("cleanup_attempts", ("three", 0, "08", 6, "1+1", "")),
+            ("cleanup_delay", (6, -1, "1h", "")),
+        ):
+            for value in invalid_values:
+                with self.subTest(option=option, value=value):
+                    result = self.run_scan(stubs=("mktemp",), **{option: value})
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"SCAN_SECRETS_{option.upper()}", result.stderr)
+                    self.assertFalse((self.state / "mktemp-count").exists())
+                    self.assertEqual(self.calls(), [])
+                    self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_single_attempt_reports_only_the_failed_root(self):
+        self.write_stub("rm", RM_ENOTEMPTY_STUB)
+        self.inject(**{"rm-1": 1})
+        result = self.run_scan(stubs=("rm",), cleanup_attempts=1, cleanup_delay=5)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(self.calls()), 2)
+        remaining = list(self.tmpdir.iterdir())
+        self.assertEqual(len(remaining), 1)
+        reports = self.leftover_roots(result)
+        self.assertEqual(len(reports), 1)
+        self.assertIn(str(remaining[0]), reports[0])
+
+    def test_cleanup_can_recover_on_fifth_attempt(self):
+        self.write_stub("rm", RM_ENOTEMPTY_STUB)
+        self.inject(**{f"rm-{call}": 1 for call in range(1, 5)})
+        result = self.run_scan(stubs=("rm",), cleanup_attempts=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
 
     def test_clean_cleanup_removes_both_roots(self):
         self.write_stub("rm", RM_STUB)
@@ -327,21 +361,23 @@ class ScanSecretsTests(unittest.TestCase):
         self.write_stub("mktemp", MKTEMP_STUB)
         self.inject(**{"mktemp-1": 1})
         result = self.run_scan(stubs=("mktemp",))
-        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("could not allocate a temporary root", result.stderr)
         self.assertEqual(self.calls(), [])
         self.assertEqual(list(self.tmpdir.iterdir()), [])
 
     def test_failed_second_allocation_removes_the_first_root(self):
         self.write_stub("mktemp", MKTEMP_STUB)
-        self.inject(**{"mktemp-2": 1})
+        self.inject(**{"mktemp-2": 23})
         result = self.run_scan(stubs=("mktemp",))
-        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertIn("could not allocate a temporary root", result.stderr)
         self.assertEqual(self.calls(), [])
         self.assertEqual(list(self.tmpdir.iterdir()), [])
 
     def test_allocation_failure_leaves_unrelated_paths_alone(self):
         self.write_stub("mktemp", MKTEMP_STUB)
-        self.inject(**{"mktemp-2": 1})
+        self.inject(**{"mktemp-2": 37})
         bystander = self.tmpdir / "bystander"
         bystander.mkdir()
         (bystander / "keep.txt").write_text("keep\n", encoding="utf-8")

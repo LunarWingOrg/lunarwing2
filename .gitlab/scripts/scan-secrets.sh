@@ -1,28 +1,40 @@
 #!/usr/bin/env bash
-# Two-pass current-tree secret scan (WI#566) with cleanup that can never
-# replace a scanner result or leak a temporary root (WI#1172).
+# Two-pass current-tree secret scan (WI#566). Cleanup preserves scan failures
+# and reports each root it cannot remove after bounded retries (WI#1172).
 set -uo pipefail
+
+log() { printf 'scan-secrets: %s\n' "$*" >&2; }
+
+# Validate as strings before allocating anything: Bash evaluates arithmetic
+# operands as expressions, so a malformed limit could abort the EXIT trap.
+readonly cleanup_attempts="${SCAN_SECRETS_CLEANUP_ATTEMPTS-3}"
+readonly cleanup_delay="${SCAN_SECRETS_CLEANUP_DELAY-2}"
+if [[ $cleanup_attempts != [1-5] ]]; then
+    log "ERROR: SCAN_SECRETS_CLEANUP_ATTEMPTS must be a digit from 1 to 5"
+    exit 2
+fi
+if [[ $cleanup_delay != [0-5] ]]; then
+    log "ERROR: SCAN_SECRETS_CLEANUP_DELAY must be a digit from 0 to 5 (seconds)"
+    exit 2
+fi
 
 repo_root=$(git rev-parse --show-toplevel) || exit $?
 
 scan_root=""
 vendor_backup=""
 script_status=0
-readonly cleanup_attempts="${SCAN_SECRETS_CLEANUP_ATTEMPTS:-3}"
-readonly cleanup_delay="${SCAN_SECRETS_CLEANUP_DELAY:-2}"
-
-log() { printf 'scan-secrets: %s\n' "$*" >&2; }
 
 # Installed before the first allocation so a later failure still cleans up
 # whatever was already created; both roots are empty until then.
 trap cleanup EXIT
 
 allocate_root() {
-    local root
-    if ! root=$(mktemp -d); then
+    local root status
+    root=$(mktemp -d) || {
+        status=$?
         log "ERROR: could not allocate a temporary root"
-        return 37
-    fi
+        return "$status"
+    }
     printf '%s\n' "$root"
 }
 
@@ -59,10 +71,9 @@ cleanup() {
         [[ -n "$root" ]] || continue
         remove_root "$root" || failed=1
     done
-    # A clean scan cannot pass on cleanup alone, and a failing scan keeps its
-    # own status.
-    if ((failed)); then
-        ((status == 0)) && status=1
+    # Persistent cleanup failure only changes an otherwise successful exit.
+    if ((failed && status == 0)); then
+        status=1
     fi
     exit "$status"
 }

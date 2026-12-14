@@ -865,15 +865,17 @@ PEM private key, PKCS#12 bundle, or generic API token in existing vendor
 content: review refresh-vendor diffs and `LUNARWING-PATCH.md` edits for those
 shapes.
 
-`scan-secrets.sh` removes both of its temporary roots through a bounded retry
-(`SCAN_SECRETS_CLEANUP_ATTEMPTS`, default 3, with `SCAN_SECRETS_CLEANUP_DELAY`,
-default 2 s). A one-off removal failure — the `Directory not empty` seen on
-runners 10 and 12 — is retried instead of failing the job, and a failure that
-survives every attempt stays visible and failing with both roots reported. A
-failing scan keeps its own exit status and the primary pass still short
-circuits, so cleanup can neither turn two clean scans red nor mask a finding.
-`.gitlab/tests/test_scan_secrets.py` covers the clean, transient and persistent
-cleanup cases plus first and second temporary-root allocation failure.
+`scan-secrets.sh` makes up to `SCAN_SECRETS_CLEANUP_ATTEMPTS` removal attempts
+per temporary root (1–5, default 3), waiting `SCAN_SECRETS_CLEANUP_DELAY`
+seconds between attempts (0–5, default 2). Each override must be a single
+decimal digit in range. Invalid settings fail before either root is allocated.
+
+If cleanup recovers from a transient failure such as `Directory not empty` on
+runners 10 and 12, two clean scans still pass. If retries are exhausted, the
+script reports each root it could not remove and exits 1 after clean scans.
+A failed scan or allocation keeps its original exit status even if cleanup
+fails. A primary scan failure skips the vendor pass.
+`.gitlab/tests/test_scan_secrets.py` covers these outcomes and both retry limits.
 
 `secret-history` is a blocking schedule/protected-release-tag job. It sets
 `GIT_DEPTH: "0"` and refuses a shallow checkout before invoking Gitleaks. Its
