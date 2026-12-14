@@ -1338,15 +1338,49 @@ with no assignments outside the blocks (IL-3); `export`, `declare`,
 `readonly` and `+=` assignment lines also count, so a later assignment
 cannot replace the checked list before hashing.
 
-Both OpenCode lanes also require every literal local `COPY scripts/<file>`
-source in the first (builder) stage to appear in that lane's manifest. This
-includes the photon-node whitespace fixer, the models.dev guard and v2's
-build/tunnel patchers; shell/JSON COPY forms, options and continuations are
-covered. Missing entries fail `ci-config` before a protected build. This
-narrow check does not claim completeness for directory/glob COPYs or replace
-the BuildKit-parser Dockerfile policy gate; cross-stage copies are not local
-checkout inputs. See `docs/ops/WORKER-CONTAINERS.md` checklist item 7 when retiring the
-photon fixer after an upstream bump.
+Both OpenCode lanes require every literal local `COPY scripts/<file>` source
+in the first (builder) stage to appear in that lane's manifest. Examples are
+`scripts/worker-download-retry.sh` in both lanes, the v1 models.dev guard and
+v2's build and tunnel patchers. The BuildKit-parser Dockerfile policy gate is
+separate.
+
+The original WI#1167 audit found that this builder-only check missed 12
+build-executed suites (9 of 9 for v1, 3 of 18 for v2). The hash rows below
+include the Dockerfile; the distinct local files copied do not.
+
+| Revision | Lane | Hash rows | Files copied | Copies without a hash |
+| --- | --- | ---: | ---: | ---: |
+| Original audit (`b1707b5c1`) | v1 | 6 | 34 | 29 |
+| Original audit (`b1707b5c1`) | v2 | 38 | 53 | 16 |
+| Base of !3275 (`94e13b5b1`) | v1 | 6 | 34 | 29 |
+| Base of !3275 (`94e13b5b1`) | v2 | 40 | 54 | 15 |
+
+`OPENCODE_CONTEXT_COPY_LANES` binds each lane to its own build context.
+`ci-config` requires a row for the lane's `Dockerfile` and for every local
+file copied in **any** stage, including runtime launchers and all files under
+copied directories such as `scripts/` and `config/`.
+
+- Shell and JSON `COPY` forms, options and continuations are supported.
+  Paths start at the lane directory, even with a leading slash (`/README.md`).
+  `*` and `?` match within a path component, as in `COPY *.md /app/docs/`.
+- `ci-config` rejects local sources containing `..` path components, brackets,
+  `**`, `$` or backslashes. Shell-form COPY cannot use literal backslashes
+  in operands. Use literal paths or simple wildcard
+  patterns instead. A malformed `COPY` also fails validation.
+- Only a nonempty `--from` names a stage or image. An empty value (including
+  `--from=""`) selects the local context in BuildKit and fails validation here.
+  Use a stage name without whitespace. JSON filenames keep embedded
+  whitespace, and a backslash continuation
+  joins the lines without inserting a space. The directory walk excludes
+  `target`, `node_modules`, Python bytecode and its caches. Git-ignored paths
+  are excluded when Git is available.
+
+This describes what `ci-config` rejects, not when it runs relative to a
+candidate: `.worker-candidate` has `needs: []`, so a protected candidate job
+may finish before `ci-config` does. A manifest omission is a pipeline
+failure whenever `ci-config` runs; the candidate's own artifacts are what
+promotion later consumes, so compare them against the build revision rather
+than assuming a particular job order.
 
 The pebble lane (WI#806) is checked against its whole Dockerfile instead,
 because its manifest is a hand-maintained per-file list that had already

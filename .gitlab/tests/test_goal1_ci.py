@@ -1340,6 +1340,273 @@ class WorkerInputManifestTests(unittest.TestCase):
                 ))
 
 
+class OpenCodeContextCopyManifestTests(unittest.TestCase):
+    """WI#1167: the OpenCode lanes build from their own directory, so their
+    Dockerfile COPY sources are context-relative and the repository-prefixed
+    #806 reader sees none of them. Every local file a lane copies in any
+    stage — runtime launchers, directory trees and the build-executed suites —
+    must appear in that lane's worker-inputs manifest."""
+
+    LANES = (("opencode", "opencode4lunarwing"), ("opencode2", "opencode2.4lunarwing"))
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        self.entries = {}
+        for worker, context in self.LANES:
+            directory = self.root / context
+            (directory / "scripts" / "nested").mkdir(parents=True)
+            (directory / "config").mkdir()
+            for relative in (
+                "entrypoint.sh",
+                "entrypoint-split.sh",
+                "NOTES.md",
+                "scripts/bridge.ts",
+                "scripts/bridge_test.ts",
+                "scripts/nested/plugin.ts",
+                "config/settings.json",
+            ):
+                (directory / relative).write_text("# fixture\n", encoding="utf-8")
+            (directory / "Dockerfile").write_text(
+                "FROM scratch AS builder\n"
+                "COPY scripts/ /build/scripts/\n"
+                "COPY --from=builder /out/bin/opencode /usr/local/bin/opencode\n"
+                "FROM scratch AS runtime\n"
+                "COPY entrypoint.sh entrypoint-split.sh ./\n"
+                "COPY scripts/ ./scripts/\n"
+                "COPY config/ ./config/\n",
+                encoding="utf-8",
+            )
+            self.entries[worker] = [f"{context}/{path}" for path in (
+                "Dockerfile", "entrypoint.sh", "entrypoint-split.sh", "scripts/bridge.ts",
+                "scripts/bridge_test.ts", "scripts/nested/plugin.ts", "config/settings.json",
+            )]
+
+    def write_build_script(self, manifests):
+        blocks = "".join(
+            f"    {worker})\n        input_files='{chr(10).join(paths)}'\n        ;;\n"
+            for worker, paths in manifests.items()
+        )
+        (self.root / "build-worker-image.sh").write_text(
+            f"case \"$1\" in\n{blocks}esac\n", encoding="utf-8"
+        )
+
+    def errors(self):
+        self.write_build_script(self.entries)
+        errors = []
+        with mock.patch.multiple(
+            config, WORKER_BUILD_SCRIPT=self.root / "build-worker-image.sh", ROOT=self.root
+        ):
+            config.validate_worker_input_manifest(errors)
+        return errors
+
+    def test_complete_manifest_passes(self):
+        self.assertEqual(self.errors(), [])
+
+    def test_runtime_launcher_omission_is_caught(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                self.entries[worker] = [
+                    path for path in self.entries[worker]
+                    if path != f"{context}/entrypoint-split.sh"
+                ]
+                self.assertTrue(any(
+                    f"{worker} worker-inputs" in error and "entrypoint-split.sh" in error
+                    for error in self.errors()
+                ))
+                self.entries[worker].append(f"{context}/entrypoint-split.sh")
+
+    def test_nested_file_beneath_a_copied_directory_is_caught(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                self.entries[worker] = [
+                    path for path in self.entries[worker]
+                    if path != f"{context}/scripts/nested/plugin.ts"
+                ]
+                self.assertTrue(any("scripts/nested/plugin.ts" in error for error in self.errors()))
+                self.entries[worker].append(f"{context}/scripts/nested/plugin.ts")
+
+    def test_new_test_under_a_copied_directory_requires_a_manifest_entry(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                added = self.root / context / "scripts" / "new_suite_test.ts"
+                added.write_text("// fixture\n", encoding="utf-8")
+                self.assertTrue(any("new_suite_test.ts" in error for error in self.errors()))
+                self.entries[worker].append(f"{context}/scripts/new_suite_test.ts")
+                self.assertEqual(self.errors(), [])
+
+    def test_cross_stage_and_build_output_sources_are_not_inputs(self):
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                dockerfile = self.root / context / "Dockerfile"
+                original = dockerfile.read_text(encoding="utf-8")
+                dockerfile.write_text(
+                    original
+                    + "COPY --from=builder /build/out/app /usr/local/bin/app\n"
+                    + 'COPY --from=builder ["/out/[^Z]*.md", "/app/docs/"]\n'
+                    + "COPY scripts/*.ts /build/scripts/\n",
+                    encoding="utf-8",
+                )
+                (self.root / context / "target" / "release").mkdir(parents=True)
+                (self.root / context / "target" / "release" / "app").write_text("x", encoding="utf-8")
+                self.assertEqual(self.errors(), [])
+                dockerfile.write_text(original, encoding="utf-8")
+
+    def test_empty_copy_stage_is_not_a_cross_stage_exemption(self):
+        for worker, context in self.LANES:
+            dockerfile = self.root / context / "Dockerfile"
+            original = dockerfile.read_text(encoding="utf-8")
+            for options, expected in (
+                ("--from= ", "empty COPY --from"),
+                ('--from="" ', "empty COPY --from"),
+                ("--from='' ", "empty COPY --from"),
+                ("--chmod=0444  --from=\t", "empty COPY --from"),
+                ('--from=" " ', "unsupported COPY --from"),
+                ("--chmod=0444  --from=builder\t", None),
+            ):
+                with self.subTest(worker=worker, options=options):
+                    dockerfile.write_text(
+                        original + f"COPY {options}NOTES.md /app/\n",
+                        encoding="utf-8",
+                    )
+                    errors = self.errors()
+                    if expected is None:
+                        self.assertEqual(errors, [])
+                    else:
+                        prefix = f"{worker} cannot inspect Dockerfile COPY inputs: {expected}"
+                        self.assertTrue(any(error.startswith(prefix) for error in errors), errors)
+            dockerfile.write_text(original, encoding="utf-8")
+
+    def test_copy_arguments_retain_filename_whitespace_and_continuations(self):
+        for worker, context in self.LANES:
+            dockerfile = self.root / context / "Dockerfile"
+            original = dockerfile.read_text(encoding="utf-8")
+            (dockerfile.parent / "Guide  v1.md").write_text("fixture", encoding="utf-8")
+            for instruction, name in (
+                ('COPY --chmod=0444  ["Guide  v1.md", "/app/"]', "Guide  v1.md"),
+                ("COPY NOT\\\nES.md /app/", "NOTES.md"),
+                ("COPY entrypoint.sh\\\n  NOT\\\nES.md /app/", "NOTES.md"),
+            ):
+                with self.subTest(worker=worker, instruction=instruction):
+                    dockerfile.write_text(original + instruction + "\n", encoding="utf-8")
+                    path = f"{context}/{name}"
+                    self.assertIn(
+                        f"{worker} worker-inputs manifest omits Dockerfile COPY input {path!r}",
+                        self.errors(),
+                    )
+                    self.entries[worker].append(path)
+                    self.assertEqual(self.errors(), [])
+                    self.entries[worker].remove(path)
+            dockerfile.write_text(original, encoding="utf-8")
+
+    def test_dropping_the_dockerfile_row_is_caught(self):
+        # AZV-1: the Dockerfile is a build input of its own, not a copy of
+        # itself, so no COPY-derived row can stand in for it.
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                self.entries[worker] = [
+                    path for path in self.entries[worker] if path != f"{context}/Dockerfile"
+                ]
+                self.assertTrue(any(
+                    f"{worker} worker-inputs" in error and f"{context}/Dockerfile" in error
+                    for error in self.errors()
+                ))
+                self.entries[worker].append(f"{context}/Dockerfile")
+
+    def test_leading_slash_source_requires_a_manifest_entry(self):
+        # AZV-2: BuildKit resolves `/NOTES.md` against the build context root,
+        # so it is a local input even though it looks filesystem-absolute.
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                dockerfile = self.root / context / "Dockerfile"
+                original = dockerfile.read_text(encoding="utf-8")
+                dockerfile.write_text(
+                    original + "COPY /NOTES.md /app/docs/NOTES.md\n", encoding="utf-8"
+                )
+                self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
+                dockerfile.write_text(
+                    original + 'COPY ["/NOTES.md", "/app/docs/NOTES.md"]\n', encoding="utf-8"
+                )
+                self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
+                self.entries[worker].append(f"{context}/NOTES.md")
+                self.assertEqual(self.errors(), [])
+                self.entries[worker].remove(f"{context}/NOTES.md")
+                dockerfile.write_text(original, encoding="utf-8")
+
+    def test_glob_source_outside_the_copied_tree_requires_a_manifest_entry(self):
+        # AZV-2: a pattern outside scripts/ must be expanded, not dropped —
+        # `*.md` here matches NOTES.md, which no directory COPY already covers.
+        for worker, context in self.LANES:
+            with self.subTest(worker=worker):
+                dockerfile = self.root / context / "Dockerfile"
+                original = dockerfile.read_text(encoding="utf-8")
+                for source in ("*.md", "//NOT?S.md"):
+                    dockerfile.write_text(original + f"COPY {source} /app/docs/\n", encoding="utf-8")
+                    self.assertTrue(any(f"{context}/NOTES.md" in error for error in self.errors()))
+                    self.entries[worker].append(f"{context}/NOTES.md")
+                    self.assertEqual(self.errors(), [])
+                    self.entries[worker].remove(f"{context}/NOTES.md")
+                dockerfile.write_text(original, encoding="utf-8")
+
+    def test_unsupported_local_copy_sources_fail_closed(self):
+        # BAM-1: these sources must not disappear as if they were --from= copies.
+        for worker, context in self.LANES:
+            dockerfile = self.root / context / "Dockerfile"
+            original = dockerfile.read_text(encoding="utf-8")
+            for instruction in (
+                "COPY ../NOTES.md /app/docs/",
+                "COPY config/../NOTES.md /app/docs/",
+                'COPY ["[^Z]*.md", "/app/docs/"]',
+                "COPY --chmod=0444 entrypoint.sh **/*.md /app/docs/",
+                "ARG MANUAL=NOTES.md\nCOPY ${MANUAL} /app/docs/",
+                'ARG MANUAL=NOTES.md\nCOPY ["$MANUAL", "/app/docs/"]',
+                r'COPY ["NOT\\ES.md", "/app/docs/"]',
+                r"COPY -- NOT\ES.md /app/docs/",
+            ):
+                with self.subTest(worker=worker, instruction=instruction):
+                    dockerfile.write_text(original + instruction + "\n", encoding="utf-8")
+                    errors = self.errors()
+                    self.assertTrue(any(
+                        f"{worker} cannot inspect Dockerfile COPY inputs" in error
+                        and "unsupported local COPY source" in error for error in errors
+                    ), errors)
+            dockerfile.write_text(original, encoding="utf-8")
+
+    def test_real_manifest_matches_the_real_tree(self):
+        # Binds the check to the checked-in build script and both lanes, so a
+        # Dockerfile or manifest edit that drops a copied file fails here and
+        # in ci-config via main().
+        errors = []
+        config.validate_worker_input_manifest(errors)
+        self.assertEqual(errors, [])
+
+    def test_real_lanes_cover_every_build_executed_suite(self):
+        # The 12 suites the old manifests omitted; a manifest edit that drops
+        # any of them must fail ci-config.
+        build_script = config.WORKER_BUILD_SCRIPT.read_text(encoding="utf-8")
+        blocks = config.worker_case_blocks(build_script)
+        for worker, suites in (
+            ("opencode", (
+                "scripts/path_expand_test.ts", "scripts/task_identity_test.ts",
+                "scripts/opencode_result_test.ts", "scripts/opencode_task_executor_test.ts",
+                "scripts/lunarwing_bridge_test.ts", "scripts/lunarwing_tool_proxy_test.ts",
+                "scripts/lunarwing_tool_plugin_test.ts", "scripts/task_runner_test.ts",
+                "scripts/study_notes_config_test.py",
+            )),
+            ("opencode2", (
+                "scripts/prepare_reproducible_build_test.py",
+                "scripts/study_notes_config_test.py",
+                "scripts/task_runner_test.ts",
+            )),
+        ):
+            context = config.OPENCODE_CONTEXT_COPY_LANES[worker]
+            entries = {entry for entry in config.worker_input_files(blocks[worker]) if entry}
+            for suite in suites:
+                with self.subTest(worker=worker, suite=suite):
+                    self.assertIn(f"{context}/{suite}", entries)
+
+
 class BunImageTieTests(unittest.TestCase):
     """MR !1552 ER-5 ties CI_BUN_IMAGE to the worker Dockerfile's oven/bun
     FROM digest(s); MR !1566 EZ-3 makes that cross-check fail closed."""
