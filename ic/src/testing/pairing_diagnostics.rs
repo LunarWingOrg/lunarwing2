@@ -86,7 +86,7 @@ impl DiagnosticCapture {
         let scrubber = daemon_log_scrubber();
         // A value under the scrubber's 12-byte literal floor is ignored, so a
         // control that was not registered would silently prove nothing.
-        assert!(scrubber.add_secret(&control), "control must be registered");
+        assert!(scrubber.add_secret(&control), "control must be registered"); // safety: test-only harness
         let (stderr_writer, stderr) = TruncatingStderr::scrubbed_into(Arc::clone(&scrubber));
         let sandbox_writer = SandboxLogWriter::open(dir.path(), Arc::clone(&scrubber))
             .expect("open sandbox-visible log"); // safety: test-only harness
@@ -219,23 +219,21 @@ fn strip_ansi(text: &str) -> String {
 
 /// Assert `needle` is in `text`, naming only the sink and what was expected.
 pub(crate) fn assert_present(sink: &str, text: &str, needle: &str, what: &str) {
-    assert!(text.contains(needle), "{sink} sink is missing the {what}");
+    assert!(text.contains(needle), "{sink} sink is missing the {what}"); // safety: test-only harness
 }
 
 /// Assert `needle` occurs exactly `expected` times in `text`, naming only the
 /// sink, the count and what was expected — never the needle itself.
 pub(crate) fn assert_count(sink: &str, text: &str, needle: &str, expected: usize, what: &str) {
     let found = text.matches(needle).count();
-    assert!(
-        found == expected,
-        "{sink} sink carries {found} of the {what}, expected {expected}"
-    );
+    let expected_text = format!("{sink} sink carries {found} of the {what}, expected {expected}");
+    assert!(found == expected, "{expected_text}"); // safety: test-only harness
 }
 
 /// Assert `needle` is not in `text`, naming only the sink and what leaked.
 /// The value itself is never formatted into the message.
 pub(crate) fn assert_absent(sink: &str, text: &str, needle: &str, what: &str) {
-    assert!(!text.contains(needle), "{sink} sink carried the {what}");
+    assert!(!text.contains(needle), "{sink} sink carried the {what}"); // safety: test-only harness
 }
 
 /// Assert the long-secret positive control reached every sink and was redacted
