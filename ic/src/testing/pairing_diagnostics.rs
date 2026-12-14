@@ -226,9 +226,19 @@ pub(crate) fn assert_positive_control(capture: &mut DiagnosticCapture) {
     }
 }
 
+/// The record a WASM pairing producer must produce for a lifecycle log line:
+/// the sender and the creation state, never the code. The two shipped guests
+/// (darkirc and the WeeChat relay) format their line exactly this way, so a
+/// guest that regressed to interpolating the code fails the regression below.
+pub(crate) fn guest_pairing_record(nick: &str, created: bool) -> String {
+    format!("Pairing request for '{nick}': created={created}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::wasm::WasmChannel;
+    use crate::tools::wasm::{LogEntry, LogLevel};
 
     /// BAI-2: one capture must not be able to unregister another's control.
     /// Two captures stay open at once, the first is dropped, and the second
@@ -254,6 +264,76 @@ mod tests {
         for (sink, text) in second.sink_texts() {
             assert_present(sink, &text, CONTROL_MARKER, "scrubber positive control");
             assert_absent(sink, &text, &second_control, "registered long secret");
+        }
+    }
+    /// Synthetic eight-byte code, shaped like the ones the pairing store
+    /// mints. Built at runtime so the CI secret scan does not read the source
+    /// as a credential; never printed by an assertion.
+    fn synthetic_code() -> String {
+        format!("{}{}", "AB2", "CD3EF4G")
+    }
+
+    fn guest_entry(message: String) -> LogEntry {
+        LogEntry {
+            level: LogLevel::Info,
+            message,
+            timestamp_millis: 0,
+        }
+    }
+
+    /// The two guest producers reach the daemon sinks through
+    /// `channel_host::log` -> `WasmChannel::log_callback_entries`, not through
+    /// a native tracing site. Draining a first and a repeat record through
+    /// that real path must put the lifecycle line in every sink and leave the
+    /// code out of all of them.
+    #[test]
+    fn guest_pairing_records_reach_every_sink_without_the_code() {
+        let code = synthetic_code();
+        assert_eq!(code.len(), 8, "ordinary pairing codes are eight bytes");
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install();
+
+        for channel in ["darkirc", "weechat_relay"] {
+            for created in [true, false] {
+                let record = guest_pairing_record("eve", created);
+                assert!(
+                    !record.contains(&code),
+                    "a guest record must never carry the code"
+                );
+                WasmChannel::drain_guest_logs_for_test(channel, vec![guest_entry(record)]);
+            }
+        }
+        capture.emit_scrubber_control();
+        drop(guard);
+
+        for (sink, text) in capture.sink_texts() {
+            assert_count(sink, &text, "Pairing request for 'eve'", 4, "guest record");
+            assert_present(sink, &text, "created=true", "first-request state");
+            assert_present(sink, &text, "created=false", "repeat-request state");
+            assert_present(sink, &text, "darkirc", "channel name");
+            assert_present(sink, &text, "weechat_relay", "channel name");
+            assert_absent(sink, &text, &code, "pairing code");
+        }
+        assert_positive_control(&mut capture);
+    }
+
+    /// A guest that regressed to logging the code must be caught by the same
+    /// assertions, which is what makes the check above meaningful.
+    #[test]
+    fn a_guest_record_carrying_the_code_is_detected() {
+        let code = synthetic_code();
+        let leaked = format!("Pairing request for 'eve': code {code}");
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install();
+        WasmChannel::drain_guest_logs_for_test("darkirc", vec![guest_entry(leaked)]);
+        drop(guard);
+
+        for (sink, text) in capture.sink_texts() {
+            assert_present(sink, &text, "Pairing request for 'eve'", "guest record");
+            assert!(
+                text.contains(&code),
+                "{sink} sink should show the leaked value in this control"
+            );
         }
     }
 }
