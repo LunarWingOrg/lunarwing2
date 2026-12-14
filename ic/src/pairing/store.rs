@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rand::Rng;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::bootstrap::lunarwing_base_dir;
 
@@ -112,6 +113,77 @@ fn approve_attempts_path(base_dir: &Path, channel: &str) -> Result<PathBuf, Pair
     Ok(base_dir.join(format!("{}-approve-attempts.json", key)))
 }
 
+fn pairing_lock_path(base_dir: &Path, channel: &str) -> Result<PathBuf, PairingStoreError> {
+    let key = safe_channel_key(channel)?;
+    Ok(base_dir.join(format!("{}-pairing.json.lock", key)))
+}
+
+/// Read and parse the pairing snapshot.
+///
+/// `parsed` is `false` when the file exists but does not deserialize — the
+/// signature of a torn write. Callers must treat that as "rewrite
+/// unconditionally" rather than as an empty list: an unparsable snapshot
+/// otherwise looks exactly like a legitimately empty one and the corrupt file
+/// would survive every later poll.
+fn read_pairing_snapshot(
+    path: &Path,
+    channel: &str,
+) -> Result<(PairingStoreFile, bool), PairingStoreError> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                PairingStoreFile {
+                    version: 1,
+                    requests: Vec::new(),
+                },
+                true,
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    match serde_json::from_str::<PairingStoreFile>(&content) {
+        Ok(store) => Ok((store, true)),
+        Err(err) => {
+            warn!(
+                channel = %channel,
+                path = %path.display(),
+                error = %err,
+                "pairing snapshot is unreadable (torn write?); treating it as empty and healing it on the next rewrite"
+            );
+            Ok((
+                PairingStoreFile {
+                    version: 1,
+                    requests: Vec::new(),
+                },
+                false,
+            ))
+        }
+    }
+}
+
+/// Best-effort fsync of the directory so the rename that published a snapshot
+/// is itself durable. Failure here is not fatal: the snapshot is already
+/// complete on disk.
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+/// Preserve approve's "no pairing file" contract without holding an open
+/// handle on a file the atomic writer may replace underneath us.
+fn require_pairing_file(path: &Path) -> Result<(), PairingStoreError> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(PairingStoreError::InvalidChannel("no pairing file".to_string()))
+        }
+        Err(e) => Err(PairingStoreError::Io(e)),
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ApproveAttemptsFile {
     failed_at: Vec<u64>,
@@ -194,31 +266,21 @@ impl PairingStore {
     /// Reading without the lock and writing the pruned snapshot back both lost
     /// requests another writer had committed and resurrected rows a concurrent
     /// approve had removed.
+    ///
+    /// A snapshot that exists but does not parse is healed here: the rewrite
+    /// condition is "pruned something *or* the file was unreadable", because a
+    /// torn snapshot deserializes to zero rows and would otherwise compare
+    /// equal to its own empty replacement forever.
     pub fn list_pending(&self, channel: &str) -> Result<Vec<PairingRequest>, PairingStoreError> {
         let path = pairing_path(&self.base_dir, channel)?;
 
-        // Opened without `create` so polling the list never materializes an
-        // empty pairing file; the handle stays read-write because the prune
-        // rewrites through it.
-        let mut file = match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(false)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
+        // Polling the list never materializes a pairing file or a lock file.
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
 
-        file.lock()?;
-
-        let mut content = String::new();
-        file.read_to_string(&mut content)?;
-        let store: PairingStoreFile = serde_json::from_str(&content).unwrap_or(PairingStoreFile {
-            version: 1,
-            requests: Vec::new(),
-        });
+        let lock = self.lock_pairing(channel)?;
+        let (store, parsed) = read_pairing_snapshot(&path, channel)?;
 
         let now = now_secs();
         let original_len = store.requests.len();
@@ -228,10 +290,10 @@ impl PairingStore {
             .filter(|r| !is_expired(r, now))
             .collect();
 
-        if requests.len() != original_len {
-            self.write_pairing_file_locked(&mut file, channel, &requests)?;
+        if !parsed || requests.len() != original_len {
+            self.write_pairing_file_locked(&path, &requests)?;
         }
-        file.unlock()?;
+        lock.unlock()?;
 
         requests.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         Ok(requests)
@@ -250,27 +312,15 @@ impl PairingStore {
         })?;
         fs::create_dir_all(parent)?;
 
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let lock = self.lock_pairing(channel)?;
 
-        file.lock()?;
-
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        let mut store: PairingStoreFile =
-            serde_json::from_str(&content).unwrap_or(PairingStoreFile {
-                version: 1,
-                requests: Vec::new(),
-            });
+        let (mut store, _parsed) = read_pairing_snapshot(&path, channel)?;
 
         let now = now_iso();
         let now_secs = now_secs();
         let id = id.trim().to_string();
         if id.is_empty() {
-            file.unlock()?;
+            lock.unlock()?;
             return Err(PairingStoreError::InvalidChannel("empty id".to_string()));
         }
 
@@ -293,8 +343,8 @@ impl PairingStore {
             if let Some(m) = meta {
                 req.meta = Some(m);
             }
-            self.write_pairing_file_locked(&mut file, channel, &store.requests)?;
-            file.unlock()?;
+            self.write_pairing_file_locked(&path, &store.requests)?;
+            lock.unlock()?;
             return Ok(UpsertResult {
                 code,
                 created: false,
@@ -302,7 +352,7 @@ impl PairingStore {
         }
 
         if store.requests.len() >= PAIRING_PENDING_MAX {
-            file.unlock()?;
+            lock.unlock()?;
             return Ok(UpsertResult {
                 code: String::new(),
                 created: false,
@@ -318,8 +368,8 @@ impl PairingStore {
             meta,
         });
 
-        self.write_pairing_file_locked(&mut file, channel, &store.requests)?;
-        file.unlock()?;
+        self.write_pairing_file_locked(&path, &store.requests)?;
+        lock.unlock()?;
 
         Ok(UpsertResult {
             code,
@@ -390,27 +440,11 @@ impl PairingStore {
         }
 
         let path = pairing_path(&self.base_dir, channel)?;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(false)
-            .open(&path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    PairingStoreError::InvalidChannel("no pairing file".to_string())
-                } else {
-                    PairingStoreError::Io(e)
-                }
-            })?;
+        require_pairing_file(&path)?;
 
-        file.lock()?;
+        let lock = self.lock_pairing(channel)?;
 
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        let mut store: PairingStoreFile =
-            serde_json::from_str(&content).unwrap_or(PairingStoreFile {
-                version: 1,
-                requests: Vec::new(),
-            });
+        let (mut store, _parsed) = read_pairing_snapshot(&path, channel)?;
 
         let now_secs = now_secs();
         store.requests.retain(|r| !is_expired(r, now_secs));
@@ -423,14 +457,14 @@ impl PairingStore {
         let entry = match idx {
             Some(i) => store.requests.remove(i),
             None => {
-                file.unlock()?;
+                lock.unlock()?;
                 self.record_failed_approve(channel)?;
                 return Ok(None);
             }
         };
 
-        self.write_pairing_file_locked(&mut file, channel, &store.requests)?;
-        file.unlock()?;
+        self.write_pairing_file_locked(&path, &store.requests)?;
+        lock.unlock()?;
 
         self.add_allow_from(channel, &entry.id)?;
 
@@ -538,16 +572,38 @@ impl PairingStore {
         Ok(())
     }
 
-    /// Rewrite the pairing file through an already exclusively locked handle.
+    /// Take the exclusive flock guarding one channel's pairing snapshot.
     ///
-    /// The caller must hold the flock on `file` for the whole read-modify-write
-    /// it belongs to: rewriting in place through a second, truncate-on-open
-    /// handle emptied the file before the lock was taken and dropped whatever a
-    /// concurrent writer had committed.
+    /// The lock lives on a dedicated sibling file that is never renamed over,
+    /// so every reader and writer of the snapshot — including ones racing a
+    /// rename — serializes on the same inode.
+    fn lock_pairing(&self, channel: &str) -> Result<fs::File, PairingStoreError> {
+        let lock_path = pairing_lock_path(&self.base_dir, channel)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Publish a new pairing snapshot atomically.
+    ///
+    /// The caller must hold the channel's pairing flock for the whole
+    /// read-modify-write this belongs to. The payload is written to a sibling
+    /// temp file, fsynced and renamed over the target: a crash at any point
+    /// leaves either the previous complete snapshot or the new complete
+    /// snapshot, never a truncated one. Rewriting in place through
+    /// `set_len(0)` + `write_all` left exactly that torn window, which
+    /// deserializes to zero rows and permanently emptied the pending list.
     fn write_pairing_file_locked(
         &self,
-        file: &mut fs::File,
-        _channel: &str,
+        path: &Path,
         requests: &[PairingRequest],
     ) -> Result<(), PairingStoreError> {
         let store = PairingStoreFile {
@@ -555,10 +611,23 @@ impl PairingStore {
             requests: requests.to_vec(),
         };
         let json = serde_json::to_string_pretty(&store)?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
+
+        let parent = path.parent().ok_or_else(|| {
+            PairingStoreError::InvalidPath(format!("path has no parent: {}", path.display()))
+        })?;
+        fs::create_dir_all(parent)?;
+
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        temp.write_all(json.as_bytes())?;
+        temp.as_file_mut().sync_all()?;
+        temp.persist(path).map_err(|e| PairingStoreError::Io(e.error))?;
+        sync_dir_best_effort(parent);
         Ok(())
     }
 }
