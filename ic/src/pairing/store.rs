@@ -177,9 +177,9 @@ fn sync_dir_best_effort(dir: &Path) {
 fn require_pairing_file(path: &Path) -> Result<(), PairingStoreError> {
     match fs::metadata(path) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(PairingStoreError::InvalidChannel("no pairing file".to_string()))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
+            PairingStoreError::InvalidChannel("no pairing file".to_string()),
+        ),
         Err(e) => Err(PairingStoreError::Io(e)),
     }
 }
@@ -626,7 +626,8 @@ impl PairingStore {
         }
         temp.write_all(json.as_bytes())?;
         temp.as_file_mut().sync_all()?;
-        temp.persist(path).map_err(|e| PairingStoreError::Io(e.error))?;
+        temp.persist(path)
+            .map_err(|e| PairingStoreError::Io(e.error))?;
         sync_dir_best_effort(parent);
         Ok(())
     }
@@ -987,6 +988,122 @@ mod tests {
 
         assert_eq!(store.list_pending("xmpp").unwrap().len(), 1);
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    /// The four torn states a crash inside the old in-place write could leave
+    /// behind. Each one deserializes to zero rows, so before this fix the
+    /// `original_len` guard compared 0 == 0, never rewrote, and the channel
+    /// stayed permanently empty.
+    const TORN_SNAPSHOTS: [&str; 3] = [
+        "",
+        "{\"version\": 1, \"requests\": [",
+        "{\"version\":1,\"requests\":[{\"id\":\"user1\",\"code\":\"ABCD1234\",\"created_at\":",
+    ];
+
+    #[test]
+    fn test_list_pending_heals_torn_snapshot() {
+        for torn in TORN_SNAPSHOTS {
+            let (store, dir) = test_store();
+            let path = pairing_path(dir.path(), "xmpp").unwrap();
+            fs::write(&path, torn).unwrap();
+
+            assert!(
+                store.list_pending("xmpp").unwrap().is_empty(),
+                "torn snapshot must read as empty: {torn:?}"
+            );
+
+            let healed = fs::read_to_string(&path).unwrap();
+            serde_json::from_str::<PairingStoreFile>(&healed)
+                .unwrap_or_else(|e| panic!("torn snapshot {torn:?} not healed: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_upsert_over_torn_snapshot_keeps_new_request() {
+        for torn in TORN_SNAPSHOTS {
+            let (store, dir) = test_store();
+            let path = pairing_path(dir.path(), "xmpp").unwrap();
+            fs::write(&path, torn).unwrap();
+
+            let result = store.upsert_request("xmpp", "user123", None).unwrap();
+            assert!(
+                result.created,
+                "torn snapshot {torn:?} must not swallow the upsert"
+            );
+
+            let pending = store.list_pending("xmpp").unwrap();
+            assert_eq!(
+                pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                vec!["user123"],
+                "torn snapshot {torn:?} must not erase the new request"
+            );
+        }
+    }
+
+    #[test]
+    fn test_approve_over_torn_snapshot_fails_closed() {
+        let (store, dir) = test_store();
+        let path = pairing_path(dir.path(), "xmpp").unwrap();
+        fs::write(&path, TORN_SNAPSHOTS[1]).unwrap();
+
+        assert!(store.approve("xmpp", "ABCD1234").unwrap().is_none());
+        assert!(store.read_allow_from("xmpp").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_write_leaves_no_temp_files_behind() {
+        let (store, dir) = test_store();
+        store.upsert_request("xmpp", "user123", None).unwrap();
+
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| n.ends_with(".json") || n.ends_with(".json.lock")),
+            "atomic write left stray files: {names:?}"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_is_never_observed_torn_by_unlocked_reader() {
+        // The in-place set_len(0) + write_all window is observable by any
+        // reader that does not take the lock. Publishing through a rename
+        // means an unlocked reader only ever sees a complete snapshot.
+        let (store, dir) = test_store();
+        store.upsert_request("xmpp", "user-a", None).unwrap();
+        store.upsert_request("xmpp", "user-b", None).unwrap();
+        let path = pairing_path(dir.path(), "xmpp").unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = stop.clone();
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut observed = 0u32;
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(content) = fs::read_to_string(&reader_path) {
+                    if let Err(e) = serde_json::from_str::<PairingStoreFile>(&content) {
+                        return Err(format!("observed torn snapshot ({e}): {content:?}"));
+                    }
+                    observed += 1;
+                }
+            }
+            Ok(observed)
+        });
+
+        // Existing ids take the update branch, so every iteration rewrites the
+        // snapshot without ever hitting PAIRING_PENDING_MAX.
+        for i in 0..100 {
+            let id = if i % 2 == 0 { "user-a" } else { "user-b" };
+            store.upsert_request("xmpp", id, None).unwrap();
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let observed = reader.join().unwrap().expect("snapshot was observed torn");
+        assert!(observed > 0, "reader thread never read the snapshot");
+        assert_eq!(store.list_pending("xmpp").unwrap().len(), 2);
     }
 
     #[test]
