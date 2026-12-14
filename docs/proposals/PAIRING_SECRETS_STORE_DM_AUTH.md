@@ -15,8 +15,19 @@
 DM pairing state lives in per-channel JSON files under `lunarwing_base_dir()`:
 
 - `{channel}-pairing.json` — pending requests (code, sender id, TTL)
+- `{channel}-pairing.json.lock` — flock inode guarding the pairing snapshot
+  (never renamed over; the snapshot itself is published by temp file + rename,
+  WI#1174)
 - `{channel}-allowFrom.json` — granted senders
 - `{channel}-approve-attempts.json` — approve rate-limit counter
+
+Under WI#1174, an invalid pending snapshot (including a partial UTF-8
+character) supplies no requests to approve. Listing repairs the snapshot;
+a fresh request can replace it. Neither operation recovers lost codes.
+Warnings report the JSON error category and location without request values.
+Filesystem errors still propagate. Listing a missing snapshot creates nothing;
+listing an existing one can create its lock. Stop old writers before switching
+to the sidecar lock: a lock on the old data inode does not coordinate with it.
 
 The substrate is the fragility the tracker calls out: manual flock dances,
 read-through-one-fd/write-through-another asymmetry, and truncate discipline
