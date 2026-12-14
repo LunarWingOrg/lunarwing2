@@ -331,7 +331,9 @@ changing the pipeline structure documented above:
   tenant env file; disabled features ignore stale/failed/malformed state.
 
 WI#180 grew the aggregate suite list from 15 to 19. The current
-`ic-infrastructure-health-check/tests/run-all.sh --list` registers 21 suites.
+`ic-infrastructure-health-check/tests/run-all.sh --list` registers 24 suites.
+The three additions since the 21-suite audit are `extension-artifacts`,
+`notifications`, and `xmpp` (WI#1135).
 See the [historical coverage audit](SELF_HEAL_COVERAGE_AUDIT_v2.0.4.0.md) for
 the earlier counts; registration does not imply a live test run.
 

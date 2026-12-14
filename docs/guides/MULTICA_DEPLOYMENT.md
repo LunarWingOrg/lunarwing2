@@ -7,8 +7,8 @@ LunarWing ships two registry extensions for Multica/Lunartica:
 
 This integration is available on the current LunarWing source tree; it is not tied to the retired `1.1.0-new-lunartica` branch.
 
-The channel registry manifest is `0.1.25`, the bridge registry manifest is
-`0.1.16`, and the WASM channel crate is `2.2.4`.
+The channel registry manifest is `0.1.28`, the bridge registry manifest is
+`0.1.19`, and the WASM channel crate is `2.2.5`.
 
 ## Prerequisites
 
