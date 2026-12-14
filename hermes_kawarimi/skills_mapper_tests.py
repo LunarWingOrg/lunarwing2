@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import re
 import unittest
+from unittest import mock
 
+from hermes_kawarimi import skills_mapper
 from hermes_kawarimi.model import HermesSkill, HermesSkillFile
 from hermes_kawarimi.skills_mapper import (
     MAX_KEYWORDS_PER_SKILL,
@@ -11,6 +15,11 @@ from hermes_kawarimi.skills_mapper import (
     map_skill,
     map_skills,
 )
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - pyyaml ships in requirements.txt
+    yaml = None  # type: ignore[assignment]
 
 
 _UNSET = object()
@@ -221,6 +230,237 @@ class MappingListTests(unittest.TestCase):
             any("empty prompt body" in w for w in warnings),
             f"expected an empty-body warning, got {warnings}",
         )
+
+
+# --------------------------------------------------------------------------- #
+# WI#1175 — emitted frontmatter must load back as the manifest we intended
+# --------------------------------------------------------------------------- #
+
+# Descriptions that used to emit an unquoted scalar that either ended the YAML
+# document early (line break + ``---``) or failed to scan (leading indicator).
+HOSTILE_DESCRIPTIONS = (
+    "A plain description.",
+    "harmless\r---",
+    "harmless\x85---",
+    "harmless\u2028---",
+    "harmless\u2029---",
+    "harmless\rtext",
+    "- a helper for the release train",
+    "? optional extra",
+    ": colon first",
+    ", comma first",
+    "# hash first",
+)
+
+# The subset the legacy rule emitted *unquoted* — its class already covered
+# ``:``/``,``/``#``, so those never broke. The round-trip assertion below only
+# has teeth on the values the old rule let through.
+LEGACY_BREAKING_DESCRIPTIONS = (
+    "harmless\r---",
+    "harmless\x85---",
+    "harmless\u2028---",
+    "harmless\u2029---",
+    "harmless\rtext",
+    "- a helper for the release train",
+    "? optional extra",
+)
+
+# The pre-WI#1175 quoting rule, kept verbatim so the round-trip assertion below
+# can prove it still fails when the fix is reverted.
+_LEGACY_UNSAFE = re.compile(r"[:#\[\]{}&*!|>'\"%@`,\n\t]")
+
+
+def _legacy_yaml_scalar(value: object) -> str:
+    text = str(value)
+    if text == "":
+        return '""'
+    if _LEGACY_UNSAFE.search(text) or text.strip() != text:
+        return json.dumps(text, ensure_ascii=False)
+    if text.lower() in ("true", "false", "null", "yes", "no", "on", "off", "~"):
+        return json.dumps(text)
+    return text
+
+
+def _frontmatter_of(skill_md: str) -> str:
+    """The YAML block between the opening and closing ``---`` delimiters."""
+    match = re.match(r"---\n(.*?)\n---\n", skill_md, re.DOTALL)
+    if match is None:
+        raise AssertionError(f"no frontmatter block in {skill_md!r}")
+    return match.group(1) + "\n"
+
+
+def _hostile_skill(description: str) -> HermesSkill:
+    """A skill whose emitted gating block must survive ``description``."""
+    return _skill(
+        frontmatter={
+            "name": "demo",
+            "version": "1.2.3",
+            "description": description,
+            "triggers": ["deploy"],
+            "max_context_tokens": 800,
+            "prerequisites": ["git"],
+        }
+    )
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class RoundTripTests(unittest.TestCase):
+    """``yaml.safe_load`` of the emitted frontmatter == the intended manifest."""
+
+    def _load(self, skill_md: str):
+        try:
+            return yaml.safe_load(_frontmatter_of(skill_md))
+        except yaml.YAMLError:
+            return None
+
+    def _faithful(self, row, description: str) -> bool:
+        """True when the emitted file loads with the description and gating."""
+        data = self._load(row.skill_md)
+        if not isinstance(data, dict) or data.get("description") != description:
+            return False
+        activation = data.get("activation")
+        if not isinstance(activation, dict):
+            return False
+        if activation.get("keywords") != ["deploy"]:
+            return False
+        if activation.get("max_context_tokens") != 800:
+            return False
+        requires = (data.get("metadata") or {}).get("openclaw", {}).get("requires")
+        return isinstance(requires, dict) and requires.get("bins") == ["git"]
+
+    def test_hostile_descriptions_keep_activation_and_gating(self) -> None:
+        for description in HOSTILE_DESCRIPTIONS:
+            with self.subTest(description=description):
+                row = map_skill(_hostile_skill(description))
+                self.assertIsNotNone(row)
+                self.assertTrue(
+                    self._faithful(row, description),
+                    f"gating lost for {description!r}: {row.skill_md!r}",
+                )
+
+    def test_legacy_quoting_breaks_the_round_trip(self) -> None:
+        """Negative control: the assertion above has teeth."""
+        for description in LEGACY_BREAKING_DESCRIPTIONS:
+            with self.subTest(description=description):
+                with mock.patch.object(
+                    skills_mapper, "_yaml_scalar", _legacy_yaml_scalar
+                ):
+                    row = map_skill(_hostile_skill(description))
+                self.assertFalse(
+                    self._faithful(row, description),
+                    f"legacy quoting unexpectedly round-tripped {description!r}",
+                )
+
+    def test_emitted_frontmatter_equals_intended_manifest(self) -> None:
+        description = "Does: things \u2028 and \U0001F600 and \x85 breaks"
+        row = map_skill(
+            _skill(
+                frontmatter={
+                    "name": "demo",
+                    "version": "1.2.3",
+                    "description": description,
+                    "triggers": ["- fast", "? help", "deploy"],
+                    "tags": ["ops"],
+                    "max_context_tokens": 800,
+                    "metadata": {
+                        "openclaw": {
+                            "requires": {
+                                "bins": ["git"],
+                                "env": ["TOKEN"],
+                                "config": ["/etc/demo.toml"],
+                            }
+                        }
+                    },
+                }
+            )
+        )
+        self.assertIsNotNone(row)
+        self.assertEqual(
+            self._load(row.skill_md),
+            {
+                "name": "demo",
+                "version": "1.2.3",
+                "description": description,
+                "activation": {
+                    "keywords": ["- fast", "? help", "deploy"],
+                    "tags": ["ops"],
+                    "max_context_tokens": 800,
+                },
+                "metadata": {
+                    "openclaw": {
+                        "requires": {
+                            "bins": ["git"],
+                            "env": ["TOKEN"],
+                            "config": ["/etc/demo.toml"],
+                        }
+                    }
+                },
+            },
+        )
+
+    def test_numeric_versions_stay_strings(self) -> None:
+        for version in ("1.10", "1.0", "2024", "0x1f", "2024-01-01"):
+            with self.subTest(version=version):
+                row = map_skill(_skill(frontmatter={"name": "demo", "version": version}))
+                loaded = self._load(row.skill_md)
+                self.assertIsInstance(loaded["version"], str)
+                self.assertEqual(loaded["version"], version)
+
+    def test_indicator_keywords_stay_strings(self) -> None:
+        row = map_skill(
+            _skill(frontmatter={"name": "demo", "triggers": ["- fast", "? help"]})
+        )
+        keywords = self._load(row.skill_md)["activation"]["keywords"]
+        self.assertEqual(keywords, ["- fast", "? help"])
+        self.assertTrue(all(isinstance(k, str) for k in keywords))
+
+    def test_registry_line_ending_normalization_keeps_gating(self) -> None:
+        """The registry replaces CR with LF before parsing (registry.rs)."""
+        row = map_skill(_hostile_skill("harmless\r---"))
+        normalized = row.skill_md.replace("\r\n", "\n").replace("\r", "\n")
+        data = self._load(normalized)
+        self.assertIsInstance(data, dict)
+        self.assertEqual(data["description"], "harmless\r---")
+        self.assertEqual(data["activation"]["keywords"], ["deploy"])
+        self.assertEqual(
+            data["metadata"]["openclaw"]["requires"]["bins"], ["git"]
+        )
+
+    def test_no_raw_line_breaks_in_emitted_frontmatter(self) -> None:
+        for description in HOSTILE_DESCRIPTIONS:
+            with self.subTest(description=description):
+                row = map_skill(_hostile_skill(description))
+                block = _frontmatter_of(row.skill_md)
+                for char in ("\r", "\x85", "\u2028", "\u2029", "\x7f"):
+                    self.assertNotIn(char, block)
+
+
+class YamlScalarTests(unittest.TestCase):
+    def test_safe_values_stay_readable(self) -> None:
+        for text in ("1.2.3", "deploy", "A plain description.", "v1.2", "0.0.1"):
+            with self.subTest(text=text):
+                self.assertEqual(skills_mapper._yaml_scalar(text), text)
+
+    def test_unsafe_values_are_quoted(self) -> None:
+        unsafe = (
+            "- x", "? x", ": x", ", x", "# x", "1.10", "2024", "1.0", "0x1f",
+            "true", "null", "2024-01-01", " lead", "trail ", "a b\nc",
+        )
+        for text in unsafe:
+            with self.subTest(text=text):
+                rendered = skills_mapper._yaml_scalar(text)
+                self.assertTrue(
+                    rendered.startswith('"') and rendered.endswith('"'), rendered
+                )
+
+    def test_line_break_characters_are_escaped(self) -> None:
+        for char in ("\r", "\x85", "\u2028", "\u2029", "\x7f", "\x80"):
+            with self.subTest(char=char):
+                rendered = skills_mapper._yaml_scalar(f"harmless{char}---")
+                self.assertNotIn(char, rendered)
+
+    def test_empty_value_renders_as_empty_string(self) -> None:
+        self.assertEqual(skills_mapper._yaml_scalar(""), '""')
 
 
 if __name__ == "__main__":
