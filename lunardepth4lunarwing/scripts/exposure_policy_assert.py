@@ -124,7 +124,7 @@ def source_policy(root: Path) -> None:
     dockerfile = (root / "Dockerfile").read_text()
     require(dockerfile, [
         "node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da",
-        "pnpm@11.7.0", "LUNARDEPTH_REF=30dd277ec10e23ef628b43742e9607f3b44989d5",
+        "pnpm@11.7.0", "LUNARDEPTH_REF=8f89753706848b079ed39820c8e6f49ec3fe456e",
         "LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca",
         "LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b",
         "LUNARDEPTH_PROFILE_SCHEMA_VERSION=1", "DEBIAN_SNAPSHOT=20261213T145723Z",
