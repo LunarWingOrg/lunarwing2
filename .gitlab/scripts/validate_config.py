@@ -3190,9 +3190,12 @@ def context_local_copy_sources(text: str, context: str) -> set[str]:
 
     The OpenCode lanes build from their own directory (`--local
     context=$CI_PROJECT_DIR/opencode4lunarwing`), so every local source is
-    context-relative and the pebble-prefixed reader cannot see them. Sources
-    that resolve to a directory ship every file beneath it; globs and
-    repository-escaping sources carry no per-file identity and are skipped.
+    context-relative and the pebble-prefixed reader cannot see them. BuildKit
+    resolves a leading slash against the build context root, not the
+    filesystem, and expands Go `filepath.Match` patterns inside the context,
+    so both forms are local inputs; a source that resolves to a directory
+    ships every file beneath it. Only a source escaping the context (`..`)
+    carries no per-file identity here.
     """
     base = pathlib.PurePosixPath(context)
     sources: set[str] = set()
@@ -3200,44 +3203,62 @@ def context_local_copy_sources(text: str, context: str) -> set[str]:
         if not instruction.startswith("COPY "):
             continue
         for source in dockerfile_copy_paths(instruction) or []:
-            normalized = pathlib.PurePosixPath(source.removeprefix("./"))
-            if normalized.is_absolute() or ".." in normalized.parts:
+            normalized = pathlib.PurePosixPath(source)
+            if ".." in normalized.parts:
                 continue
-            if any(char in source for char in "*?["):
-                continue
-            sources.add((base / normalized).as_posix())
+            # A leading slash is context-root-relative (BuildKit), not a
+            # filesystem path: PurePosixPath("/x") / "/y" would replace the
+            # base and resolve outside the context.
+            relative = normalized.relative_to("/") if normalized.is_absolute() else normalized
+            sources.add((base / relative).as_posix())
     return sources
 
 
 def context_copy_input_files(source: str) -> list[str]:
     """Files a context-relative COPY source ships, excluding local build output.
 
-    `target` and `node_modules` subtrees are local build output or an
-    installed dependency tree and `__pycache__`/bytecode is a local artefact,
-    never a checked-in input. A git-ignored file cannot reach a clean CI
-    checkout either, so it is dropped when git can answer; the ci-config lint
-    image ships no git binary, and the named subtrees already cover what such
-    a checkout leaves behind.
+    A source containing a Go `filepath.Match` metacharacter (`*`, `?`, `[`)
+    expands the way BuildKit's COPY does, with `**` matching across
+    directories; anything else is a literal file or a directory tree. The
+    expansion stays inside the lane's build context. `target` and
+    `node_modules` subtrees are local build output or an installed dependency
+    tree and `__pycache__`/bytecode is a local artefact, never a checked-in
+    input. A git-ignored file cannot reach a clean CI checkout either, so it
+    is dropped when git can answer; the ci-config lint image ships no git
+    binary, and the named subtrees already cover what such a checkout leaves
+    behind.
     """
-    path = ROOT / source
+    depth = len(pathlib.PurePosixPath(source).parts)
+    base = ROOT / pathlib.PurePosixPath(source).parent
+    pattern = pathlib.PurePosixPath(source).name
+    candidates: list[str] = []
+    for child in sorted(base.glob(pattern)):
+        candidates.extend(context_copy_tree(child, depth))
+    ignored = git_ignored_paths(set(candidates))
+    return [candidate for candidate in candidates if candidate not in ignored]
+
+
+def context_copy_tree(path: pathlib.Path, depth: int) -> list[str]:
+    """Repo-relative inputs one resolved COPY source ships.
+
+    A file ships itself; a directory ships every file beneath it. Neither
+    local build output nor bytecode is a checked-in input.
+    """
     if path.is_file():
-        return [source]
+        return [path.relative_to(ROOT).as_posix()]
     if not path.is_dir():
         return []
-    base_depth = len(pathlib.PurePosixPath(source).parts)
     candidates: list[str] = []
     for child in sorted(path.rglob("*")):
         if not child.is_file():
             continue
         relative = child.relative_to(ROOT)
-        below = relative.parts[base_depth:]
-        if {"target", "node_modules", "__pycache__"} & set(below):
+        if {"target", "node_modules", "__pycache__"} & set(relative.parts[depth:]):
             continue
         if relative.suffix in {".pyc", ".pyo", ".pyd"}:
             continue
         candidates.append(relative.as_posix())
-    ignored = git_ignored_paths(set(candidates))
-    return [candidate for candidate in candidates if candidate not in ignored]
+    return candidates
 
 
 def git_ignored_paths(paths: set[str]) -> set[str]:
@@ -3261,7 +3282,14 @@ def git_ignored_paths(paths: set[str]) -> set[str]:
 
 
 def opencode_context_copy_errors(worker: str, context: str, entries: list[str]) -> list[str]:
-    """Every local file the lane's Dockerfile copies must be in the manifest."""
+    """Every local file the lane's Dockerfile copies, and the Dockerfile
+    itself, must be in the manifest.
+
+    The Dockerfile is a build input in its own right, not a copy of itself:
+    dropping it from `input_files` leaves the hash loop with no row for the
+    recipe that produced the image, and `promote-worker-image.py` carries the
+    remaining hashes through without noticing.
+    """
     dockerfile = ROOT / context / "Dockerfile"
     if not dockerfile.is_file():
         return []  # missing listed files are reported by the caller
@@ -3270,6 +3298,7 @@ def opencode_context_copy_errors(worker: str, context: str, entries: list[str]) 
     except ValueError as exc:
         return [f"{worker} cannot inspect Dockerfile COPY inputs: {exc}"]
     required = {path for source in sources for path in context_copy_input_files(source)}
+    required.add(f"{context}/Dockerfile")
     return [
         f"{worker} worker-inputs manifest omits Dockerfile COPY input {path!r}"
         for path in sorted(required - set(entries))
