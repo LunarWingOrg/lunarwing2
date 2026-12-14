@@ -6702,3 +6702,89 @@ The candidate, clean-rebuild digest comparison, SSH checks, scan and external
 exposure verification require a protected default-branch or eligible protected
 release-tag push (`.gitlab/ci/containers.yml`). Retain that evidence separately
 and run the live Console instruction comparison against v2.4.4 for WI#1159.
+
+### Second re-check — 2026-12-14 21:05Z, kimi commit pin (WI#1159)
+
+**No lane had a newer eligible release.** Re-read at 2026-12-14 21:05Z.
+
+| Lane | Pin now | Newest upstream stable | Published (UTC) | Found by | Window closed | Taken |
+|---|---|---|---|---|---|---|
+| kimi-code | **2.9.0** @ `914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58` | 2.10.0 | 2026-12-10 08:43:29Z | npm `dist-tags.latest` + `time` map | 2026-12-11 08:43:29Z | **no — still blocked** |
+| opencode2 | **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2` | v2.5.1 | 2026-12-09 20:39:51Z | `git ls-remote --tags` + GitHub releases API | 2026-12-10 20:39:51Z | unchanged |
+| opencode v1 | **v1.19.6** @ `f4e363c8295fa90a03dddc451882fffe8fbce357` | v1.19.6 | 2026-11-17 07:21:32Z | `git ls-remote --tags` + GitHub releases API | 2026-11-18 07:21:32Z | unchanged |
+
+`git ls-remote --tags` lists no `v2.*` tag newer than v2.5.1 and no `v1.*`
+tag newer than v1.19.6. The GitHub releases API lists nothing newer either;
+the `cli-rs` and `process-daemon` lines and every pre-release were excluded.
+npm `latest` is still 2.10.0, and the only newer entries are
+`2.11.0-canary.*` pre-releases. Nothing was fetched, installed or built
+against a newer upstream.
+
+**Kimi 2.10.0 remains blocked on the shared Node decision.** It still
+declares `engines.node: ">=24.15.0"` while the lane, CI and LunarDepth all
+build and run on the pinned `node:22.23.4-bookworm-slim`. 2.9.1
+(published 2026-12-07 12:56:08Z, `>=22.19.0`) is still not npm `latest`.
+The Node widening is the maintainer's decision under #1168, which is
+separate from this item.
+
+**Kimi lane now carries a commit pin.** The lane's only pin was
+`KIMI_CODE_VERSION=2.9.0`, an npm version, so the lane had no commit SHA
+even though this item requires every lane pin to be one. `KIMI_SOURCE_REF`
+now carries the commit the published 2.9.0 tarball was built from, resolved
+from two independent sources:
+
+- the upstream tag `@moonshot-ai/kimi-code@2.9.0` peels to
+  `914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58` (the tag object itself is
+  `f85aaa96590cb85ab027ee976154df6b95fbe9c2`);
+- the npm SLSA provenance statement for 2.9.0 names the same `gitCommit`
+  in `resolvedDependencies`, from `refs/heads/release/2026-12-03`.
+
+The installed tarball is unchanged and still pinned by the committed
+lockfile's integrity hash, which matches the registry's
+`dist.integrity` for 2.9.0. The commit pin is provenance, not an install
+path. `validate_config.py` now checks the kimi block's `source_ref`
+against `KIMI_SOURCE_REF` and requires a full 40-hex commit, the rule the
+opencode and pebble lanes already had.
+
+**Gates re-run at this head** (source level; no image was built here).
+
+- `validate_config.py` passes; negative controls exit 1 for a non-commit
+  `KIMI_SOURCE_REF` and for a `source_ref` that drifts from the Dockerfile.
+- `.gitlab/tests/test_goal1_ci.py` 363/363, including two new kimi-pin cases.
+- `.gitlab/scripts/check-worker-exposure-policy.sh` passes.
+- `opencode2.4lunarwing` python suites all pass:
+  `compile_out_remote_tunnel_test.py` 35, `config_integrity_test.py` 125,
+  `console_policy_eval_test.py` 66, `entrypoint_config_test.py` 22,
+  `exposure_policy_assert_test.py` 97, `image_config_policy_test.py` 11,
+  `prepare_reproducible_build_test.py` 3, `runtime_smoke_test.py` 70,
+  `study_notes_config_test.py` 8.
+- `kimicode4lunarwing/scripts/exposure_policy_assert_test.py` 12/12.
+- `ic/scripts/tests/test-mt-admin-worker-startup.sh` passes, typed-inspect
+  static pin included.
+- `ic/scripts/tests/test-mt-admin-kimi.sh` passes (164 assertions) after its
+  `source_ref` assertion was retargeted at the commit pin.
+
+**Not run here, and why.** `worker_ssh_client_smoke`, the out-of-band
+exposure verification, the protected candidate/clean-rebuild digest match
+and the v2.5.1-versus-v2.4.4 live Console comparison all need the built
+image on a protected pipeline. They are unchanged by this re-check: no pin
+moved, so the protected image evidence recorded on master `9907` /
+`a4dccc365` still describes these lanes.
+
+**Two harness findings, neither caused by this run.** Both were reproduced
+with no modification to the tree, at the pins above:
+
+- `opencode4lunarwing/scripts/study_notes_config_test.py` fails one case,
+  `test_entrypoint_rejects_worker_write_mode`. The test runs
+  `entrypoint.sh` from the repository, but `opencode4lunarwing/entrypoint.sh:98`
+  execs the container path `/app/entrypoint-task-setup.sh`, so outside the
+  image the test sees `env: '/app/entrypoint-task-setup.sh': No such file
+  or directory` instead of the write-mode refusal. The v2 lane's entrypoint
+  does not reference `/app` there, which is why its copy passes.
+- `kimicode4lunarwing/scripts` `npm test` reports 6 failures of 355 at
+  `node v24.21.0` on this machine. The two `entrypoint_split_test` cases
+  build an env without `PATH`, so `node` is not found (exit 127), and four
+  socket-timing cases in `lunarwing_bridge_test` and
+  `lunarwing_tool_proxy_test` fail. The lane's CI job pins
+  `CI_NODE_IMAGE` at `node:22.23.4-bookworm-slim`, so these were not
+  reproduced at the pinned runtime.

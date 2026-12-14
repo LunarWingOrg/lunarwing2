@@ -1055,8 +1055,22 @@ else
 fi
 assert_contains "$KIMI_DOCKERFILE" "ARG KIMI_CODE_VERSION=$KIMI_PKG_VERSION" \
   'Kimi image build-arg default matches the committed CLI lock'
-assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" "source_ref=$KIMI_PKG_VERSION" \
-  'Kimi worker publication source_ref matches the committed CLI lock'
+# WI#1159: the lane's source_ref is the commit the published tarball was built
+# from, not the npm version, so it is checked against KIMI_SOURCE_REF. The
+# version-to-commit tie (the Dockerfile ARG and the build script's build arg)
+# and the 40-hex shape are enforced by .gitlab/scripts/validate_config.py.
+KIMI_SOURCE_REF="$(sed -n 's/^ARG KIMI_SOURCE_REF=\([0-9a-f]\{40\}\)$/\1/p' "$KIMI_DOCKERFILE" | head -1)"
+if [[ -n "$KIMI_SOURCE_REF" ]]; then
+  pass "Kimi source commit pin is discoverable from the Dockerfile ($KIMI_SOURCE_REF)"
+else
+  fail 'Kimi Dockerfile carries no 40-hex KIMI_SOURCE_REF commit pin'
+fi
+assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" "source_ref=$KIMI_SOURCE_REF" \
+  'Kimi worker publication source_ref matches the Dockerfile commit pin'
+assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" "KIMI_CODE_VERSION=$KIMI_PKG_VERSION" \
+  'Kimi worker build args carry the committed CLI lock version'
+assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" "KIMI_SOURCE_REF=$KIMI_SOURCE_REF" \
+  'Kimi worker build args carry the Dockerfile commit pin'
 # The tenant build path passes KIMI_CODE_VERSION as a build-arg override rather
 # than carrying a default, so assert the flag plumbing, not a literal version.
 assert_contains "$BUILD_LIB" '--build-arg KIMI_CODE_VERSION="${kimi_code_version}"' \
