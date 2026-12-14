@@ -63,7 +63,7 @@ workspace work.
 
 | Area | v1 (`opencode4lunarwing`) | v2 (this worker) |
 |---|---|---|
-| Pin | v1.19.6 (proven) | v2.4.4 (beta in practice) |
+| Pin | v1.19.6 (proven) | v2.5.1 (beta in practice) |
 | Client SDK | `@opencode-ai/sdk/v2/client` | `@opencode/client/promise` |
 | Config file | `config/opencode.json` | `config/opencode2.json` |
 | Config shape | `provider.<id>.{npm,options.baseURL}` | `providers.<id>.{package,settings.baseURL}` |
@@ -75,17 +75,19 @@ workspace work.
 | Worker env overrides | `OPENCODE_MODEL` / `OPENCODE_BASE_URL` | `OPENCODE2_MODEL` / `OPENCODE2_BASE_URL` |
 
 WI#427 approved crossing the OpenTunnel boundary at
-`843a6c514e606b436a7fe713422ace0a93ad3d61` (v2.0.32); the current v2.4.4 pin
-is `5b84793faccfc258d866080ae3d9bdc3586c6ae9` (tag resolved via git
+`843a6c514e606b436a7fe713422ace0a93ad3d61` (v2.0.32); the current v2.5.1 pin
+is `d98c6c183c72d0f9aa66108721b2a27c04936df2` (tag resolved via git
 ls-remote, every gate re-verified on the fresh clone).
 The build compiles OpenTunnel out; the wrapper refuses service/pairing,
 self-upgrade (`upgrade`/`update`), and non-loopback serving, and sharing
-stays disabled. The wrapper starts the binary with eight explicit negatives:
-`OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents`.
+stays disabled. The wrapper starts the binary with thirteen explicit negatives:
+`OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-env_secrets,-identities,-litellm,-mcp_apps,-codemode_repl`.
 These keep the Console watches and artifact publisher plus the v2.4.2
-MCP-skill, machine, home-memory and project-overlay surfaces, and the
-browser-stream tunnel and Code Mode agent fan-out, off even when a workspace
-config sets `experimental.all_flags` (WI#947, WI#984, WI#1031). The builder checks
+MCP-skill, machine, home-memory and project-overlay surfaces, the
+browser-stream tunnel and Code Mode agent fan-out, and the v2.5.1
+environment-secret, identity-token, LiteLLM, MCP-Apps and Code-Mode-REPL
+surfaces off even when a workspace config sets `experimental.all_flags`
+(WI#947, WI#984, WI#1031, WI#1159). The builder checks
 that every negative names a real registry flag and fails on source drift.
 `mcp_events` is no longer a flag: the build instead rewrites the sole
 production MCP connection to `events: false` and anchors the client's event
@@ -106,7 +108,7 @@ follow-ups.
 
 The upstream `opencode` integration can fetch a hosted Console Library of
 instructions and skills when it has both a Console credential and egress to
-`opencode.ai`. At the pinned v2.4.4, its bundled catalog names
+`opencode.ai`. At the pinned v2.5.1, its bundled catalog names
 `OPENCODE_API_KEY`. The lane therefore refuses
 to start when that variable is present, even empty, unless the operator sets
 `LUNARWING_ALLOW_OPENCODE_CONSOLE_CREDENTIAL=1` (other conventional true/false
