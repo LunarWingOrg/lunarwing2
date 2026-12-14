@@ -1330,11 +1330,11 @@ Both OpenCode lanes also require every literal local `COPY scripts/<file>`
 source in the first (builder) stage to appear in that lane's manifest. This
 includes the photon-node whitespace fixer, the models.dev guard and v2's
 build/tunnel patchers; shell/JSON COPY forms, options and continuations are
-covered. Missing entries fail `ci-config` before a protected build. This
-narrow check does not claim completeness for directory/glob COPYs or replace
-the BuildKit-parser Dockerfile policy gate; cross-stage copies are not local
-checkout inputs. See `docs/ops/WORKER-CONTAINERS.md` checklist item 7 when retiring the
-photon fixer after an upstream bump.
+covered. A missing entry is a `ci-config` error. This narrow check does not
+claim completeness for directory/glob COPYs or replace the BuildKit-parser
+Dockerfile policy gate; cross-stage copies are not local checkout inputs. See
+`docs/ops/WORKER-CONTAINERS.md` checklist item 7 when retiring the photon
+fixer after an upstream bump.
 
 That builder-stage check could not see the rest of either lane, and both had
 drifted the same way pebble did (WI#1167): v1 recorded 6 paths while its
@@ -1343,16 +1343,27 @@ Dockerfile copies 34 distinct local files, v2 recorded 38 while copying 53 —
 3 of 18 for v2). `OPENCODE_CONTEXT_COPY_LANES` now binds each lane to its
 own build context, which is the lane directory itself (`--local
 context=$CI_PROJECT_DIR/opencode4lunarwing`), and `ci-config` requires every
-local COPY source in **any** stage to appear in that lane's manifest —
-runtime launchers, every file beneath a copied directory such as
-`COPY scripts/ ./scripts/` and `COPY config/ ./config/` (nested files
-included), and anything a build step executes from the copied tree. Sources
-resolve against the build context, so a new copied file or a new suite under a
-copied directory must join `input_files` in `build-worker-image.sh` in the
-same commit or `ci-config` fails before any protected build. Cross-stage
-`--from=` sources, globs, `target`/`node_modules` build output, bytecode
+local COPY source in **any** stage, plus the lane's own `Dockerfile`, to
+appear in that lane's manifest — runtime launchers, every file beneath a
+copied directory such as `COPY scripts/ ./scripts/` and `COPY config/
+./config/` (nested files included), and anything a build step executes from
+the copied tree. The Dockerfile is a build input in its own right, not a copy
+of itself, so no COPY-derived row can stand in for it. Sources resolve
+against the build context, the way BuildKit resolves them: a leading slash is
+context-root-relative (`COPY /README.md …` is `README.md` inside the lane
+directory) and a Go `filepath.Match` pattern expands inside the context
+(`COPY *.md …`), so both are recorded rather than dropped. A source that
+escapes the context (`..`) carries no per-file identity and is left out.
+Cross-stage `--from=` sources, `target`/`node_modules` build output, bytecode
 caches and git-ignored paths are not checkout inputs, and a malformed COPY
 fails closed.
+
+This describes what `ci-config` rejects, not when it runs relative to a
+candidate: `.worker-candidate` has `needs: []`, so a protected candidate job
+may finish before `ci-config` does. A manifest omission is a pipeline
+failure whenever `ci-config` runs; the candidate's own artifacts are what
+promotion later consumes, so compare them against the build revision rather
+than assuming a particular job order.
 
 The pebble lane (WI#806) is checked against its whole Dockerfile instead,
 because its manifest is a hand-maintained per-file list that had already
