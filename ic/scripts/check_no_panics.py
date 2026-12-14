@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from unittest import mock
 
 
@@ -30,6 +30,21 @@ ITEM_PATTERN = re.compile(
     r"(fn|mod|struct|enum|trait|union|impl)\b"
     r"(?:\s+([A-Za-z_][A-Za-z0-9_]*))?"
 )
+MODULE_DECL_PATTERN = re.compile(
+    r"(?P<attrs>(?:#\s*\[[^][\n]*\]\s*)*)"
+    r"(?:\bpub(?:\s*\([^)]*\))?\s+)?"
+    r"\bmod\s+(?:r#)?(?P<name>\w+)\s*(?P<end>[;{])"
+)
+POSITIVE_TEST_CFG = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\s*,[^()]*\))\s*\)\s*\]"
+)
+INDIRECT_MODULE_PATTERN = re.compile(r"\binclude\s*!|#\s*!?\s*\[\s*(?:cfg_attr\s*\([^]]*)?\bpath\s*=")
+LITERAL_PATH = re.compile(r'\s*"([^"\\]+)"')
+MANIFEST_INCLUDE = re.compile(
+    r'\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,'
+    r'\s*"([^"\\]+)"\s*,?\s*\)\s*\)'
+)
+CRATE_ROOT_NAMES = ("lib.rs", "main.rs")
 
 
 @dataclass
@@ -336,8 +351,123 @@ def is_test_only_path(path: pathlib.Path) -> bool:
     return is_fuzz_target_path(path) or path.name == "tests.rs"
 
 
+@dataclass
+class ModuleIndex:
+    declarations: dict[pathlib.Path, dict[str, set[bool]] | None] = field(default_factory=dict)
+    aliases: dict[pathlib.Path, set[str] | None] = field(default_factory=dict)
+
+
+def module_code(text: str) -> str:
+    lexer = LexerState()
+    return "\n".join(sanitize_line(line, lexer) for line in text.split("\n"))
+
+
+def indirect_module_names(src: pathlib.Path) -> set[str] | None:
+    """A sibling can re-use an otherwise gated module in production.
+
+    Over-approximate aliases by basename, including aliases of ancestors.
+    An unresolved expression disables exemptions for this source tree.
+    """
+    names: set[str] = set()
+    for source in src.rglob("*.rs"):
+        text = source.read_text(encoding="utf-8")
+        # Cheap prefilter before lexing large files. '/' can start a comment
+        # between tokens. Only accept simple literal paths, never guess escapes.
+        if not re.search(r'\binclude\s*(?:!|/)|\bpath\s*(?:/|=\s*(?:r?#*"|/))', text):
+            continue
+        for match in INDIRECT_MODULE_PATTERN.finditer(module_code(text)):
+            rest = text[match.end():]
+            if match[0].endswith("!"):
+                path = re.match(r'\s*[(\[{]\s*"([^"\\]+)"\s*,?\s*[)\]}]', rest)
+                if not path:
+                    path = MANIFEST_INCLUDE.match(rest)
+            else:
+                path = LITERAL_PATH.match(rest)
+            if not path:
+                return None
+            names.add(pathlib.PurePosixPath(path[1]).name)
+    return names
+
+
+def module_gates(parent: pathlib.Path) -> dict[str, set[bool]] | None:
+    """Direct child declarations, or None when normal file lookup is unsafe."""
+    code = module_code(parent.read_text(encoding="utf-8"))
+    if INDIRECT_MODULE_PATTERN.search(code):
+        return None
+
+    gates: dict[str, set[bool]] = {}
+    for match in MODULE_DECL_PATTERN.finditer(code):
+        # Only a positive attribute bound to this external item is
+        # evidence. Never promote a nested item, macro body or inline module.
+        name = match["name"]
+        if match["end"] == "{" or any(
+            code.count(left, 0, match.start()) != code.count(right, 0, match.start())
+            for left, right in ("{}", "()", "[]")
+        ):
+            gates[name] = {True, False}
+        else:
+            gates.setdefault(name, set()).add(bool(POSITIVE_TEST_CFG.search(match["attrs"])))
+    return gates
+
+
+def is_cfg_test_module_path(
+    path: pathlib.Path,
+    cache: ModuleIndex | None = None,
+) -> bool:
+    """Follow ordinary module files from both crate roots, requiring a
+    positive test gate and an unambiguous path all the way to the child."""
+    path = PROJECT_ROOT / path
+    if not path.is_relative_to(PROJECT_ROOT):
+        return False
+    src = next((p for p in path.parents if p.name == "src"), None)
+    if src is None or not src.is_relative_to(PROJECT_ROOT):
+        return False
+    parts = path.relative_to(src).with_suffix("").parts
+    if parts[-1] == "mod":
+        parts = parts[:-1]
+    if not parts or parts[0] in {"bin", "lib", "main"}:
+        return False
+
+    if cache is None:
+        cache = ModuleIndex()
+    parents = [src / name for name in CRATE_ROOT_NAMES if (src / name).is_file()]
+    directory = src
+    test_only = False
+    chain = []
+    for name in parts:
+        gates: set[bool] = set()
+        for parent in parents:
+            if parent not in cache.declarations:
+                cache.declarations[parent] = module_gates(parent)
+            declarations = cache.declarations[parent]
+            if declarations is None:
+                return False
+            gates.update(declarations.get(name, set()))
+        if len(gates) != 1:
+            return False
+        test_only |= True in gates
+        directory = directory / name
+        candidates = (directory.with_suffix(".rs"), directory / "mod.rs")
+        parents = [p for p in candidates if p.is_file()]
+        if len(parents) != 1:
+            return False
+        chain.append(parents[0].name)
+    if parents[0] != path:
+        return False
+    if not test_only:
+        # Only accept a leading inner gate, never one inside an inline item.
+        first = module_code(path.read_text(encoding="utf-8")).lstrip()
+        if not first.startswith("#!") or not POSITIVE_TEST_CFG.match("#" + first[2:]):
+            return False
+    if src not in cache.aliases:
+        cache.aliases[src] = indirect_module_names(src)
+    aliases = cache.aliases[src]
+    return aliases is not None and aliases.isdisjoint(chain)
+
+
 def collect_violations(base: str, head: str) -> list[tuple[str, int, str]]:
     violations: list[tuple[str, int, str]] = []
+    module_cache = ModuleIndex()
 
     for path in changed_rust_files(base, head):
         if is_test_only_path(path):
@@ -346,7 +476,7 @@ def collect_violations(base: str, head: str) -> list[tuple[str, int, str]]:
         if not source_path.exists():
             continue
         added_lines = added_lines_for_file(base, head, path)
-        if not added_lines:
+        if not added_lines or is_cfg_test_module_path(source_path, module_cache):
             continue
 
         lines = source_path.read_text(encoding="utf-8").splitlines()
@@ -752,6 +882,177 @@ class CheckNoPanicsTests(unittest.TestCase):
         )
         self.assertFalse(
             is_test_only_path(pathlib.Path("src/channels/unix_socket_repl/mod.rs"))
+        )
+
+    def _write_gated_fixture(self, project_root: pathlib.Path) -> None:
+        (project_root / "src" / "testing").mkdir(parents=True)
+        (project_root / "src" / "lib.rs").write_text(
+            "pub mod agent;\n\n#[cfg(test)]\npub mod testing;\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "testing" / "mod.rs").write_text(
+            "pub mod group_chat_memory;\npub mod pairing_diagnostics;\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "testing" / "group_chat_memory.rs").write_text(
+            "async fn seed_workspaces() {\n"
+            '    workspace.write(path).await.expect("seed document");\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "agent.rs").write_text(
+            "pub fn helper() {\n"
+            '    value.expect("production helper");\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "agent").mkdir()
+        (project_root / "src" / "agent" / "mod.rs").write_text(
+            "pub mod group_chat_memory;\n",
+            encoding="utf-8",
+        )
+        (project_root / "src" / "agent" / "group_chat_memory.rs").write_text(
+            "pub fn prod() {\n"
+            '    value.expect("production module");\n'
+            "}\n",
+            encoding="utf-8",
+        )
+
+    def test_cfg_test_module_declaration_is_inherited(self) -> None:
+        # A module gated by `#[cfg(test)]` in its *parent* never compiles into
+        # a production binary, but the declaration is not in the changed file:
+        # without resolving the declaring parent the checker reported the
+        # test-only subtree's `expect`/`assert!` as production panics. The
+        # `// safety:` explanation on the line is not a substitute — it only
+        # silences that one line.
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = pathlib.Path(directory)
+            self._write_gated_fixture(project_root)
+            gated = project_root / "src" / "testing" / "group_chat_memory.rs"
+
+            with mock.patch(f"{__name__}.PROJECT_ROOT", project_root):
+                self.assertTrue(is_cfg_test_module_path(gated))
+
+    def test_collect_violations_inherits_parent_cfg_test_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = pathlib.Path(directory)
+            self._write_gated_fixture(project_root)
+
+            with (
+                mock.patch(f"{__name__}.PROJECT_ROOT", project_root),
+                mock.patch(
+                    f"{__name__}.changed_rust_files",
+                    return_value=[pathlib.Path("src/testing/group_chat_memory.rs")],
+                ),
+                mock.patch(f"{__name__}.added_lines_for_file", return_value={2}),
+            ):
+                violations = collect_violations("base", "head")
+
+        self.assertEqual(violations, [])
+
+    def test_external_module_gate_must_prove_test_only_ownership(self) -> None:
+        bad_line = '    value.expect("check this site");'
+        for declaration, other_root, exempt in (
+            ("#[cfg(test)]\npub mod foo; // helper", "", True),
+            ("#[cfg(test)] /* note */ pub(crate) mod foo;", "", True),
+            ("#[cfg(test)]\n#[allow(dead_code)]\nmod foo;", "", True),
+            ('#[cfg(all(test, feature = "libsql"))] mod foo;', "", True),
+            ('#[cfg(all(not(test), feature = "std"))] mod foo;', "", False),
+            ("#[cfg(not(test))]\nmod foo;", "", False),
+            ('#[cfg(any(test, feature = "std"))]\nmod foo;', "", False),
+            ("#[cfg(test)] pub mod bar {}\npub mod foo;", "", False),
+            ("/* #[cfg(test)] */\nmod foo;", "", False),
+            ('const S: &str = "#[cfg(test)]";\nmod foo;', "", False),
+            ("#[cfg(test)] mod foo;", "pub mod\nfoo;", False),
+            ("#[cfg(test)] mod foo;\n#[cfg(not(test))] mod foo;", "", False),
+            ("#[cfg(test)] mod foo;", '#[path = "foo.rs"] mod other;', False),
+        ):
+            for filename in ("foo.rs", "foo/mod.rs"):
+                with self.subTest(declaration=declaration, other=other_root, file=filename):
+                    with tempfile.TemporaryDirectory() as directory:
+                        root = pathlib.Path(directory)
+                        path = pathlib.Path("src") / filename
+                        (root / path).parent.mkdir(parents=True)
+                        (root / "src/lib.rs").write_text(declaration, encoding="utf-8")
+                        (root / "src/main.rs").write_text(other_root, encoding="utf-8")
+                        (root / path).write_text(f"fn f() {{\n{bad_line}\n}}\n", encoding="utf-8")
+                        with (
+                            mock.patch(f"{__name__}.PROJECT_ROOT", root),
+                            mock.patch(f"{__name__}.changed_rust_files", return_value=[path]),
+                            mock.patch(f"{__name__}.added_lines_for_file", return_value={2}),
+                        ):
+                            violations = collect_violations("base", "head")
+                        self.assertEqual(violations, [] if exempt else [(str(path), 2, bad_line)])
+
+    def test_module_ownership_with_real_git_diff_and_sibling_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)
+        ):
+            run_git("init", "-q")
+
+            def snapshot() -> str:
+                run_git("add", "src", "crates")
+                tree = run_git("write-tree").strip()
+                return run_git(
+                    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit-tree", tree, "-m", "fixture", *parents,
+                ).strip()
+
+            parents: list[str] = []
+            src = PROJECT_ROOT / "src"
+            crate = PROJECT_ROOT / "crates/helper/src"
+            (src / "bin").mkdir(parents=True)
+            (crate / "nested/deep").mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "#[cfg(test)] mod foo;\n#[cfg(test)] mod bar;\nmod other;\nmod inner;\n"
+            )
+            (src / "other.rs").write_text('#[path = "foo.rs"] mod alias;\ninclude!("bar.rs");\n')
+            (crate / "lib.rs").write_text("#[cfg(test)] mod nested;\n")
+            (crate / "nested.rs").write_text("mod deep;\n")
+            (crate / "nested/deep/mod.rs").write_text("mod leaf;\n")
+            base = snapshot()
+            parents = ["-p", base]
+            bad = '    x.expect("missing")'
+            body = f"pub fn f(x: Option<u8>) -> u8 {{\n{bad}\n}}\n"
+            for name in ("foo.rs", "bar.rs", "bin/tool.rs"):
+                (src / name).write_text(body)
+            (src / "inner.rs").write_text("#![cfg(test)]\n" + body)
+            (crate / "nested/deep/leaf.rs").write_text(body)
+            self.assertEqual(
+                collect_violations(base, snapshot()),
+                [(f"src/{name}", 2, bad) for name in ("bar.rs", "bin/tool.rs", "foo.rs")],
+            )
+
+    def test_ungated_production_modules_are_still_checked(self) -> None:
+        # The inherited gate must not leak: an ordinary production helper and a
+        # same-named module outside the test-only subtree stay checkable.
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = pathlib.Path(directory)
+            self._write_gated_fixture(project_root)
+
+            with (
+                mock.patch(f"{__name__}.PROJECT_ROOT", project_root),
+                mock.patch(
+                    f"{__name__}.changed_rust_files",
+                    return_value=[
+                        pathlib.Path("src/agent.rs"),
+                        pathlib.Path("src/agent/group_chat_memory.rs"),
+                    ],
+                ),
+                mock.patch(f"{__name__}.added_lines_for_file", return_value={2}),
+            ):
+                violations = collect_violations("base", "head")
+
+        self.assertEqual(
+            violations,
+            [
+                ("src/agent.rs", 2, '    value.expect("production helper");'),
+                (
+                    "src/agent/group_chat_memory.rs",
+                    2,
+                    '    value.expect("production module");',
+                ),
+            ],
         )
 
 

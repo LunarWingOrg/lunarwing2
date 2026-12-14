@@ -646,6 +646,15 @@ host's concurrent builds before retrying manually.
   `ic/crates` only; test bodies are excluded via the `#[test]`-attribute and
   `mod tests` walk in `ic/scripts/check_no_panics.py`, and cargo-fuzz targets
   under `fuzz/fuzz_targets/` are skipped outright as test-only harness code.
+  For external modules, the checker follows ordinary `name.rs` and `name/mod.rs`
+  declarations from `src/lib.rs` and `src/main.rs`. A literal `#[cfg(test)]`
+  on a declaration (e.g. `pub mod testing;` in `ic/src/lib.rs`) covers its
+  unambiguous subtree. A simple `cfg(all(test, …))` also proves test-only
+  use; `not(test)` and `any(test, …)` do not. A leading inner `#![cfg(test)]`
+  covers the file itself. Conflicting declarations, unresolved chains and
+  possible `#[path]` or `include!` aliases in the same `src/` keep checking
+  active. Alias checks use basenames, so can over-report. This is a
+  conservative source check, not macro expansion or a compiler module graph.
 - `standalone-deliverables` verifies locked Cargo metadata for every unit
   selected for that job in `.gitlab/deliverables.json`. Every non-vendor
   lockfile must be classified: Cargo roots belong in `deliverables`, while
