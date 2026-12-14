@@ -121,15 +121,12 @@ fn pairing_lock_path(base_dir: &Path, channel: &str) -> Result<PathBuf, PairingS
 /// Read and parse the pairing snapshot.
 ///
 /// `parsed` is `false` when the file exists but does not deserialize — the
-/// signature of a torn write. Callers must treat that as "rewrite
-/// unconditionally" rather than as an empty list: an unparsable snapshot
-/// otherwise looks exactly like a legitimately empty one and the corrupt file
-/// would survive every later poll.
-fn read_pairing_snapshot(
-    path: &Path,
-    channel: &str,
-) -> Result<(PairingStoreFile, bool), PairingStoreError> {
-    let content = match fs::read_to_string(path) {
+/// possible result of a torn write. This lets list_pending repair the file
+/// even if there are no expired requests. Approval never grants from bad data.
+fn read_pairing_snapshot(path: &Path) -> Result<(PairingStoreFile, bool), PairingStoreError> {
+    // A legacy write could stop inside a UTF-8 code point. Let the decoder
+    // classify malformed bytes, but propagate real filesystem errors.
+    let content = match fs::read(path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((
@@ -143,14 +140,15 @@ fn read_pairing_snapshot(
         Err(e) => return Err(e.into()),
     };
 
-    match serde_json::from_str::<PairingStoreFile>(&content) {
+    match serde_json::from_slice::<PairingStoreFile>(&content) {
         Ok(store) => Ok((store, true)),
         Err(err) => {
+            // Serde's Display message can quote the offending request value.
             warn!(
-                channel = %channel,
-                path = %path.display(),
-                error = %err,
-                "pairing snapshot is unreadable (torn write?); treating it as empty and healing it on the next rewrite"
+                category = ?err.classify(),
+                line = err.line(),
+                column = err.column(),
+                "invalid pairing snapshot; treating pending requests as empty until rewritten"
             );
             Ok((
                 PairingStoreFile {
@@ -274,13 +272,14 @@ impl PairingStore {
     pub fn list_pending(&self, channel: &str) -> Result<Vec<PairingRequest>, PairingStoreError> {
         let path = pairing_path(&self.base_dir, channel)?;
 
-        // Polling the list never materializes a pairing file or a lock file.
-        if !path.exists() {
+        // Skip lock creation only for a missing snapshot. An existing snapshot
+        // may need its sidecar lock created, even when no rewrite is needed.
+        if !path.try_exists()? {
             return Ok(Vec::new());
         }
 
         let lock = self.lock_pairing(channel)?;
-        let (store, parsed) = read_pairing_snapshot(&path, channel)?;
+        let (store, parsed) = read_pairing_snapshot(&path)?;
 
         let now = now_secs();
         let original_len = store.requests.len();
@@ -314,7 +313,7 @@ impl PairingStore {
 
         let lock = self.lock_pairing(channel)?;
 
-        let (mut store, _parsed) = read_pairing_snapshot(&path, channel)?;
+        let (mut store, _parsed) = read_pairing_snapshot(&path)?;
 
         let now = now_iso();
         let now_secs = now_secs();
@@ -444,7 +443,7 @@ impl PairingStore {
 
         let lock = self.lock_pairing(channel)?;
 
-        let (mut store, _parsed) = read_pairing_snapshot(&path, channel)?;
+        let (mut store, _parsed) = read_pairing_snapshot(&path)?;
 
         let now_secs = now_secs();
         store.requests.retain(|r| !is_expired(r, now_secs));
@@ -977,27 +976,54 @@ mod tests {
         let (store, dir) = test_store();
         assert!(store.list_pending("xmpp").unwrap().is_empty());
         assert!(!pairing_path(dir.path(), "xmpp").unwrap().exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_list_pending_propagates_lookup_failure() {
+        // A non-directory parent makes metadata fail even for privileged CI.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = PairingStore::with_base_dir(file.path().to_owned());
+        assert!(matches!(
+            store.list_pending("xmpp"),
+            Err(PairingStoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotADirectory
+        ));
     }
 
     #[test]
     fn test_list_pending_does_not_rewrite_without_expired_rows() {
         let (store, dir) = test_store();
-        store.upsert_request("xmpp", "user123", None).unwrap();
+        let meta = serde_json::json!({"name": "Renée"});
+        store
+            .upsert_request("xmpp", "user123", Some(meta.clone()))
+            .unwrap();
         let path = pairing_path(dir.path(), "xmpp").unwrap();
         let before = fs::read(&path).unwrap();
+        #[cfg(unix)]
+        let original = fs::File::open(&path).unwrap();
 
-        assert_eq!(store.list_pending("xmpp").unwrap().len(), 1);
+        let pending = store.list_pending("xmpp").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].meta.as_ref(), Some(&meta));
         assert_eq!(fs::read(&path).unwrap(), before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                original.metadata().unwrap().ino(),
+                fs::metadata(path).unwrap().ino()
+            );
+        }
     }
 
-    /// The four torn states a crash inside the old in-place write could leave
-    /// behind. Each one deserializes to zero rows, so before this fix the
-    /// `original_len` guard compared 0 == 0, never rewrote, and the channel
-    /// stayed permanently empty.
-    const TORN_SNAPSHOTS: [&str; 3] = [
-        "",
-        "{\"version\": 1, \"requests\": [",
-        "{\"version\":1,\"requests\":[{\"id\":\"user1\",\"code\":\"ABCD1234\",\"created_at\":",
+    /// Legacy partial writes, including the first byte of `é` in metadata.
+    /// A failed parse and a legitimately empty list both yield zero rows.
+    const TORN_SNAPSHOTS: [&[u8]; 4] = [
+        b"",
+        br#"{"version": 1, "requests": ["#,
+        br#"{"version":1,"requests":[{"id":"user1","code":"ABCD1234","created_at":"#,
+        b"{\"version\":1,\"requests\":[{\"id\":\"user1\",\"code\":\"ABCD1234\",\"meta\":{\"name\":\"\xc3",
     ];
 
     #[test]
@@ -1042,12 +1068,33 @@ mod tests {
 
     #[test]
     fn test_approve_over_torn_snapshot_fails_closed() {
+        for torn in TORN_SNAPSHOTS {
+            let (store, dir) = test_store();
+            let path = pairing_path(dir.path(), "xmpp").unwrap();
+            fs::write(&path, torn).unwrap();
+
+            assert!(store.approve("xmpp", "ABCD1234").unwrap().is_none());
+            assert!(store.read_allow_from("xmpp").unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_invalid_snapshot_warning_omits_request_values() {
         let (store, dir) = test_store();
         let path = pairing_path(dir.path(), "xmpp").unwrap();
-        fs::write(&path, TORN_SNAPSHOTS[1]).unwrap();
-
-        assert!(store.approve("xmpp", "ABCD1234").unwrap().is_none());
-        assert!(store.read_allow_from("xmpp").unwrap().is_empty());
+        fs::write(path, r#"{"version":1,"requests":["private-marker"]}"#).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(store.list_pending("xmpp").unwrap().is_empty());
+        });
+        let warning = fs::read_to_string(log.path()).unwrap();
+        assert!(warning.contains("invalid pairing snapshot"));
+        assert!(warning.contains("category=Data"));
+        assert!(!warning.contains("private-marker"));
     }
 
     #[test]
