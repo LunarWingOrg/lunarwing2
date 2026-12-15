@@ -732,3 +732,38 @@ mod test_rig_tests {
         rig.shutdown();
     }
 }
+
+// ---------------------------------------------------------------------------
+// engine_v2_env
+// ---------------------------------------------------------------------------
+
+// WI#1182: this round-trip is the single surviving environment-restoration
+// check. It previously lived in `support/engine_v2_env.rs` under
+// `#[cfg(test)]`, which made every one of the 36 binaries declaring
+// `mod support;` compile and run its own copy. It belongs here with the other
+// run-once support unit tests.
+#[cfg(feature = "libsql")]
+mod engine_v2_env_tests {
+    use crate::support::engine_v2_env::{ENGINE_V2_ENV_LOCK, EngineV2EnvGuard};
+
+    #[tokio::test]
+    async fn save_and_restore_roundtrip() {
+        let _guard = ENGINE_V2_ENV_LOCK.lock().await;
+
+        let saved_engine_v2 = std::env::var_os("ENGINE_V2");
+        let saved_channels = std::env::var_os("ENGINE_V2_CHANNELS");
+
+        let env = EngineV2EnvGuard::enable(Some("xmpp"));
+        assert_eq!(std::env::var("ENGINE_V2").unwrap(), "true");
+        assert_eq!(std::env::var("ENGINE_V2_CHANNELS").unwrap(), "xmpp");
+        env.set_channels(Some("darkirc"));
+        assert_eq!(std::env::var("ENGINE_V2_CHANNELS").unwrap(), "darkirc");
+        env.set_channels(None);
+        assert_eq!(std::env::var_os("ENGINE_V2_CHANNELS"), None);
+
+        env.cleanup().await;
+
+        assert_eq!(std::env::var_os("ENGINE_V2"), saved_engine_v2);
+        assert_eq!(std::env::var_os("ENGINE_V2_CHANNELS"), saved_channels);
+    }
+}
