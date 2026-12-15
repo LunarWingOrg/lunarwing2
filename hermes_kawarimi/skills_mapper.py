@@ -15,10 +15,10 @@ LunarWing (``ic/src/skills/mod.rs`` — strict, small)::
     version: str = "0.0.0"
     description: str = ""
     activation:
-      keywords: [str]          # capped 20, each >= 3 chars
-      exclude_keywords: [str]
+      keywords: [str]          # capped 20, each >= 3 UTF-8 bytes
+      exclude_keywords: [str]  # capped 20, each >= 3 UTF-8 bytes
       patterns: [str]          # regex
-      tags: [str]              # capped 10, each >= 3 chars
+      tags: [str]              # capped 10, each >= 3 UTF-8 bytes
       max_context_tokens: int = 2000
     metadata:
       openclaw:
@@ -43,7 +43,7 @@ from hermes_kawarimi.model import HermesSkill, MappedSkill
 SKILL_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 MAX_KEYWORDS_PER_SKILL = 20
 MAX_TAGS_PER_SKILL = 10
-MIN_KEYWORD_TAG_LENGTH = 3
+MIN_KEYWORD_TAG_LENGTH = 3  # in UTF-8 bytes, like Rust's String::len()
 DEFAULT_MAX_CONTEXT_TOKENS = 2000
 
 # Hermes frontmatter keys LunarWing has no home for.
@@ -244,7 +244,14 @@ def _build_activation(fm: dict, name: str, description: str) -> tuple[dict, list
 
 
 def _clamp_activation(activation: dict, warnings: list[str]) -> dict:
-    """Apply LunarWing's own limits, reporting anything it would drop."""
+    """Apply LunarWing's own limits, reporting anything it would drop.
+
+    The minimum length is counted in **UTF-8 bytes**, matching the consumer:
+    ``ActivationCriteria::enforce_limits`` (``ic/src/skills/mod.rs``) compares
+    ``String::len()``, which is bytes, not ``chars().count()``. Counting Python
+    characters here used to drop short-Unicode entries LunarWing keeps — a
+    two-character exclusion keyword is a live veto there.
+    """
     out = {
         "keywords": [],
         "exclude_keywords": [],
@@ -258,26 +265,20 @@ def _clamp_activation(activation: dict, warnings: list[str]) -> dict:
     for field_name, cap in (
         ("keywords", MAX_KEYWORDS_PER_SKILL),
         ("exclude_keywords", MAX_KEYWORDS_PER_SKILL),
+        ("tags", MAX_TAGS_PER_SKILL),
     ):
         raw = _as_str_list(activation.get(field_name))
-        kept = [k for k in raw if len(k) >= MIN_KEYWORD_TAG_LENGTH]
-        short = [k for k in raw if len(k) < MIN_KEYWORD_TAG_LENGTH]
+        kept = [v for v in raw if _utf8_len(v) >= MIN_KEYWORD_TAG_LENGTH]
+        short = [v for v in raw if _utf8_len(v) < MIN_KEYWORD_TAG_LENGTH]
         if short:
             warnings.append(
                 f"{field_name}: dropped too-short entries {short} "
-                f"(min {MIN_KEYWORD_TAG_LENGTH} chars)"
+                f"(min {MIN_KEYWORD_TAG_LENGTH} UTF-8 bytes)"
             )
         if len(kept) > cap:
             warnings.append(f"{field_name}: {len(kept)} -> {cap} (LunarWing cap)")
             kept = kept[:cap]
         out[field_name] = _dedupe(kept)
-
-    tags = _as_str_list(activation.get("tags"))
-    kept_tags = [t for t in tags if len(t) >= MIN_KEYWORD_TAG_LENGTH]
-    if len(kept_tags) > MAX_TAGS_PER_SKILL:
-        warnings.append(f"tags: {len(kept_tags)} -> {MAX_TAGS_PER_SKILL} (LunarWing cap)")
-        kept_tags = kept_tags[:MAX_TAGS_PER_SKILL]
-    out["tags"] = _dedupe(kept_tags)
 
     out["patterns"] = _as_str_list(activation.get("patterns"))
     return out
@@ -287,7 +288,7 @@ def _synthesize_keywords(name: str, description: str) -> list[str]:
     """Derive keywords from the skill name and description."""
     words: list[str] = []
     for part in re.split(r"[-_\s]+", name):
-        if len(part) >= MIN_KEYWORD_TAG_LENGTH:
+        if _utf8_len(part) >= MIN_KEYWORD_TAG_LENGTH:
             words.append(part.lower())
 
     # Description words, longest-first, so the most specific survive the cap.
@@ -295,7 +296,7 @@ def _synthesize_keywords(name: str, description: str) -> list[str]:
         w.strip(".,;:()[]\"'").lower()
         for w in re.split(r"\s+", description)
     ]
-    desc_words = [w for w in desc_words if len(w) >= 5 and w.isalpha()]
+    desc_words = [w for w in desc_words if _utf8_len(w) >= 5 and w.isalpha()]
     words.extend(sorted(set(desc_words), key=len, reverse=True)[:8])
 
     return _dedupe(words)[:MAX_KEYWORDS_PER_SKILL]
@@ -446,6 +447,17 @@ def _scalar_text(value: object) -> str:
         # combines adjacent pairs and rejects lone or misordered code units.
         return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
     return text
+
+
+def _utf8_len(text: str) -> int:
+    """Length in UTF-8 bytes — the unit LunarWing's limit check measures.
+
+    ``ActivationCriteria::enforce_limits`` uses ``String::len()``, so a
+    two-character CJK keyword is six bytes there but two characters here.
+    Surrogates are combined first by :func:`_scalar_text`; an unpaired one is
+    rejected upstream, before this is reached.
+    """
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 def _slugify(value: str) -> str:
