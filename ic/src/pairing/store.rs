@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +42,11 @@ pub enum PairingStoreError {
 
     #[error("Rate limit: too many failed approve attempts; try again later")]
     ApproveRateLimited,
+
+    /// The channel's allowFrom file exists but does not deserialize. Carries no
+    /// value from the file: the operator recovers by re-approving the sender.
+    #[error("allowFrom store is damaged; re-approve pairing to recover it")]
+    AllowFromDamaged,
 }
 
 /// Result of upserting a pairing request.
@@ -118,6 +123,11 @@ fn pairing_lock_path(base_dir: &Path, channel: &str) -> Result<PathBuf, PairingS
     Ok(base_dir.join(format!("{}-pairing.json.lock", key)))
 }
 
+fn allow_from_lock_path(base_dir: &Path, channel: &str) -> Result<PathBuf, PairingStoreError> {
+    let key = safe_channel_key(channel)?;
+    Ok(base_dir.join(format!("{}-allowFrom.json.lock", key)))
+}
+
 /// Read and parse the pairing snapshot.
 ///
 /// `parsed` is `false` when the file exists but does not deserialize — the
@@ -161,6 +171,43 @@ fn read_pairing_snapshot(path: &Path) -> Result<(PairingStoreFile, bool), Pairin
     }
 }
 
+/// Read and parse the allowFrom snapshot.
+///
+/// The file is read as bytes so a legacy write that stopped inside a UTF-8 code
+/// point is classified by the parser (damaged) instead of surfacing as an
+/// `InvalidData` read error. A snapshot that exists but does not deserialize is
+/// reported as [`PairingStoreError::AllowFromDamaged`] rather than as an empty
+/// allowlist: "damaged" and "legitimately empty" must never collapse, because
+/// the writer used to overwrite the only copy of every prior grant with the
+/// empty list it parsed from a torn file.
+fn read_allow_from_snapshot(path: &Path) -> Result<AllowFromStoreFile, PairingStoreError> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AllowFromStoreFile {
+                version: 1,
+                allow_from: Vec::new(),
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    match serde_json::from_slice::<AllowFromStoreFile>(&content) {
+        Ok(store) => Ok(store),
+        Err(err) => {
+            // Serde's Display message can quote an offending entry, so only the
+            // value-free classification and position reach the log.
+            warn!(
+                category = ?err.classify(),
+                line = err.line(),
+                column = err.column(),
+                "damaged allowFrom store; approvals are withheld until an operator re-approves pairing"
+            );
+            Err(PairingStoreError::AllowFromDamaged)
+        }
+    }
+}
+
 /// Best-effort fsync of the directory so the rename that published a snapshot
 /// is itself durable. Failure here is not fatal: the snapshot is already
 /// complete on disk.
@@ -168,6 +215,33 @@ fn sync_dir_best_effort(dir: &Path) {
     if let Ok(handle) = fs::File::open(dir) {
         let _ = handle.sync_all();
     }
+}
+
+/// Publish `payload` at `path` so a crash at any point leaves either the
+/// previous complete snapshot or the new complete snapshot, never a truncated
+/// one: a sibling temp file is written, fsynced and renamed over the target.
+/// Rewriting in place through `set_len(0)` + `write_all` left exactly that torn
+/// window, which deserializes to zero rows — the pending list and the allowlist
+/// both lost their whole contents permanently.
+fn publish_snapshot_atomically(path: &Path, payload: &[u8]) -> Result<(), PairingStoreError> {
+    let parent = path.parent().ok_or_else(|| {
+        PairingStoreError::InvalidPath(format!("path has no parent: {}", path.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(payload)?;
+    temp.as_file_mut().sync_all()?;
+    temp.persist(path)
+        .map_err(|e| PairingStoreError::Io(e.error))?;
+    sync_dir_best_effort(parent);
+    Ok(())
 }
 
 /// Preserve approve's "no pairing file" contract without holding an open
@@ -462,32 +536,39 @@ impl PairingStore {
             }
         };
 
-        self.write_pairing_file_locked(&path, &store.requests)?;
-        lock.unlock()?;
+        // Publish the grant before the request is consumed. Removing the
+        // pending row first meant a crash — or a failed grant publish — left
+        // the sender approved nowhere and unapprovable without a fresh DM.
+        // `add_allow_from` takes the allowFrom flock, never the pairing flock,
+        // so this cannot deadlock against `list_pending` or `upsert_request`;
+        // the pairing flock is held throughout to keep the remove and the
+        // grant one critical section against concurrent approvers.
+        let granted = self.add_allow_from(channel, &entry.id);
 
-        self.add_allow_from(channel, &entry.id)?;
+        let removed = granted
+            .and_then(|()| self.write_pairing_file_locked(&path, &store.requests))
+            .and_then(|()| lock.unlock().map_err(PairingStoreError::Io));
+
+        if let Err(err) = removed {
+            warn!(
+                error = %err,
+                "pairing approve failed after the request was consumed; the sender must send a new pairing request"
+            );
+            return Err(err);
+        }
 
         Ok(Some(entry))
     }
 
     /// Read the allowFrom list for a channel.
+    ///
+    /// Fails closed on a damaged file: a torn allowlist reports
+    /// [`PairingStoreError::AllowFromDamaged`] instead of an empty list, so
+    /// callers that deny on error (`is_sender_allowed`, the channel gates) can
+    /// never mistake lost authorization state for "no senders approved".
     pub fn read_allow_from(&self, channel: &str) -> Result<Vec<String>, PairingStoreError> {
         let path = allow_from_path(&self.base_dir, channel)?;
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let file: AllowFromStoreFile =
-            serde_json::from_str(&content).unwrap_or(AllowFromStoreFile {
-                version: 1,
-                allow_from: Vec::new(),
-            });
-
-        Ok(file.allow_from)
+        Ok(read_allow_from_snapshot(&path)?.allow_from)
     }
 
     /// Check if a sender is allowed (by id or username).
@@ -515,6 +596,13 @@ impl PairingStore {
         Ok(false)
     }
 
+    /// Grant a sender on the channel allowlist.
+    ///
+    /// Returns `Ok(())` when the sender is already granted, so `approve` keeps
+    /// consuming the pending request in that case. A damaged allowlist is
+    /// refused instead of being overwritten: the torn bytes are the only copy
+    /// of the prior grants, and replacing them with a one-entry list silently
+    /// erased every other approved sender.
     fn add_allow_from(&self, channel: &str, entry: &str) -> Result<(), PairingStoreError> {
         let entry = entry.trim().to_string();
         if entry.is_empty() {
@@ -522,30 +610,18 @@ impl PairingStore {
         }
 
         let path = allow_from_path(&self.base_dir, channel)?;
-        let parent = path.parent().ok_or_else(|| {
-            PairingStoreError::InvalidPath(format!("path has no parent: {}", path.display()))
-        })?;
-        fs::create_dir_all(parent)?;
+        let lock = self.lock_allow_from(channel)?;
+        let result = self.publish_allow_from_locked(&path, &entry);
+        let unlocked = lock.unlock().map_err(PairingStoreError::Io);
+        result.and(unlocked)
+    }
 
-        // Keep the existing allowlist intact until it has been read under the
-        // lock. Opening with truncate here silently removed every previously
-        // approved sender before deserialization.
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-
-        file.lock()?;
-
-        let mut content = String::new();
-        file.read_to_string(&mut content)?;
-        let mut store: AllowFromStoreFile =
-            serde_json::from_str(&content).unwrap_or(AllowFromStoreFile {
-                version: 1,
-                allow_from: Vec::new(),
-            });
+    /// Read-modify-publish one allowlist grant. The caller must hold the
+    /// channel's allowFrom flock for the whole call: the lock lives on a
+    /// sibling file that is never renamed over, so writers racing the publish
+    /// still serialize on the same inode.
+    fn publish_allow_from_locked(&self, path: &Path, entry: &str) -> Result<(), PairingStoreError> {
+        let mut store = read_allow_from_snapshot(path)?;
 
         let normalized = entry.to_lowercase();
         if store
@@ -553,22 +629,28 @@ impl PairingStore {
             .iter()
             .any(|e| e.to_lowercase() == normalized)
         {
-            file.unlock()?;
             return Ok(());
         }
 
-        store.allow_from.push(entry);
+        store.allow_from.push(entry.to_string());
         let json = serde_json::to_string_pretty(&store)?;
-        // Rewrite through the same locked handle so concurrent approvers
-        // cannot bypass the lock and shorter payloads cannot leave trailing
-        // bytes behind.
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
+        publish_snapshot_atomically(path, json.as_bytes())
+    }
 
-        file.unlock()?;
-        Ok(())
+    /// Take the exclusive flock guarding one channel's allowFrom snapshot.
+    fn lock_allow_from(&self, channel: &str) -> Result<fs::File, PairingStoreError> {
+        let lock_path = allow_from_lock_path(&self.base_dir, channel)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// Take the exclusive flock guarding one channel's pairing snapshot.
@@ -594,12 +676,7 @@ impl PairingStore {
     /// Publish a new pairing snapshot atomically.
     ///
     /// The caller must hold the channel's pairing flock for the whole
-    /// read-modify-write this belongs to. The payload is written to a sibling
-    /// temp file, fsynced and renamed over the target: a crash at any point
-    /// leaves either the previous complete snapshot or the new complete
-    /// snapshot, never a truncated one. Rewriting in place through
-    /// `set_len(0)` + `write_all` left exactly that torn window, which
-    /// deserializes to zero rows and permanently emptied the pending list.
+    /// read-modify-write this belongs to.
     fn write_pairing_file_locked(
         &self,
         path: &Path,
@@ -610,25 +687,7 @@ impl PairingStore {
             requests: requests.to_vec(),
         };
         let json = serde_json::to_string_pretty(&store)?;
-
-        let parent = path.parent().ok_or_else(|| {
-            PairingStoreError::InvalidPath(format!("path has no parent: {}", path.display()))
-        })?;
-        fs::create_dir_all(parent)?;
-
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            temp.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        temp.write_all(json.as_bytes())?;
-        temp.as_file_mut().sync_all()?;
-        temp.persist(path)
-            .map_err(|e| PairingStoreError::Io(e.error))?;
-        sync_dir_best_effort(parent);
-        Ok(())
+        publish_snapshot_atomically(path, json.as_bytes())
     }
 }
 
