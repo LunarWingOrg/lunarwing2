@@ -44,7 +44,7 @@ use crate::types::message::{MessageRole, ThreadMessage};
 use crate::types::project::ProjectId;
 use crate::types::provenance::Provenance;
 use crate::types::shared_owner_id;
-use crate::types::step::{ActionCall, ActionResult, LlmResponse, StepId, TokenUsage};
+use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
 use crate::types::thread::{Thread, ThreadState, ThreadType};
 
 use super::llm_stream::{LlmStreamDelta, collect_llm_stream};
@@ -1073,7 +1073,7 @@ async fn handle_execute_code_step(
                 .action_results
                 .iter()
                 .map(|r| {
-                    serde_json::json!({
+                    let mut record = serde_json::json!({
                         "action_name": r.action_name,
                         "output": r.output,
                         "is_error": r.is_error,
@@ -1085,7 +1085,14 @@ async fn handle_execute_code_step(
                         // results in one step completed within this step, so
                         // a single now() is truthful to step granularity.
                         "completed_at": completed_at.clone(),
-                    })
+                    });
+                    // WI#1186: a CodeAct step's failed tool calls reach the
+                    // no_progress guard through this mapping, so they need the
+                    // same bounded category as the structured batch path.
+                    if r.is_error {
+                        with_failure_category(&mut record, classify_failure_output(&r.output));
+                    }
+                    record
                 })
                 .collect();
 
