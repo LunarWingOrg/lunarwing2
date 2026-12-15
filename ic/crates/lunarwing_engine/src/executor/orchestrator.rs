@@ -1922,10 +1922,7 @@ const FAILURE_RULES: &[(&[&str], &str)] = &[
         ],
         "db_lock",
     ),
-    (
-        &["timed out", "timeout", "deadline exceeded"],
-        "timeout",
-    ),
+    (&["timed out", "timeout", "deadline exceeded"], "timeout"),
     (
         &[
             "denied",
