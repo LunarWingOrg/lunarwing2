@@ -1430,6 +1430,7 @@ impl HybridStore {
                 match serde_json::from_str::<serde_json::Value>(&doc.content) {
                     Ok(raw) => match parse_mission_document(&doc.content, &raw) {
                         Ok(mission) => {
+                            self.clear_mission_quarantine_alert(ws, &mission_file).await;
                             candidates.push((mission_file, raw, mission));
                         }
                         Err(e) => {
@@ -1446,12 +1447,15 @@ impl HybridStore {
                             let quarantine = self
                                 .quarantine_unparseable_mission(ws, &mission_file, &doc.content)
                                 .await;
+                            let error_kind = parse_error_kind(&e);
+                            let field = mission_parse_field(&raw, &e).unwrap_or("unknown");
+                            let missing_field = mission_missing_field(&e).unwrap_or("unknown");
                             warn!(
                                 path = ?mission_file,
                                 mission_id = %mission_id,
-                                error_kind = %parse_error_kind(&e),
-                                field = mission_parse_field(&raw, &e).unwrap_or("unknown"),
-                                missing_field = mission_missing_field(&e).unwrap_or("unknown"),
+                                error_kind = %error_kind,
+                                field = field,
+                                missing_field = missing_field,
                                 content_bytes = doc.content.len(),
                                 quarantine = ?quarantine,
                                 line = e.line(),
@@ -1463,6 +1467,18 @@ impl HybridStore {
                                 mission_id = %mission_id,
                                 "dropping mission: parse error: {e}"
                             );
+                            self.publish_mission_quarantine_alert(
+                                ws,
+                                &mission_file,
+                                &doc.content,
+                                &mission_id,
+                                error_kind,
+                                field,
+                                missing_field,
+                                (e.line(), e.column()),
+                                quarantine.as_deref(),
+                            )
+                            .await;
                         }
                     },
                     Err(e) => {
@@ -1470,10 +1486,11 @@ impl HybridStore {
                         let quarantine = self
                             .quarantine_unparseable_mission(ws, &mission_file, &doc.content)
                             .await;
+                        let error_kind = parse_error_kind(&e);
                         warn!(
                             path = ?mission_file,
                             record_id = "unknown",
-                            error_kind = %parse_error_kind(&e),
+                            error_kind = %error_kind,
                             content_bytes = doc.content.len(),
                             quarantine = ?quarantine,
                             line = e.line(),
@@ -1484,6 +1501,18 @@ impl HybridStore {
                             path = ?mission_file,
                             "dropping mission: mission.json parse error: {e}"
                         );
+                        self.publish_mission_quarantine_alert(
+                            ws,
+                            &mission_file,
+                            &doc.content,
+                            "unknown",
+                            error_kind,
+                            "unknown",
+                            "unknown",
+                            (e.line(), e.column()),
+                            quarantine.as_deref(),
+                        )
+                        .await;
                     }
                 }
             }
@@ -1838,9 +1867,87 @@ fn record_id_hint(content: &str) -> RecordIds {
 /// (WI#576): the same bytes always map to the same path, so a record that
 /// keeps failing keeps one copy.
 fn unparseable_mission_copy_path(path: &str, content: &str) -> String {
+    format!(
+        "backups/{path}.unparseable-{}",
+        hex::encode(content_sha256_bytes(content))
+    )
+}
+
+/// SHA-256 of a stored mission document, hex-encoded (WI#1185).
+fn content_sha256(content: &str) -> String {
+    hex::encode(content_sha256_bytes(content))
+}
+
+fn content_sha256_bytes(content: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(content.as_bytes());
-    format!("backups/{path}.unparseable-{}", hex::encode(digest))
+    Sha256::digest(content.as_bytes()).into()
+}
+
+/// File name shared by a mission record's alert and its boot tally (WI#1185).
+///
+/// Derived from the record's own path, so every distinct record gets its own
+/// file, and a repair that changes the path simply leaves the old alert for
+/// the next boot's recovery check to withdraw.
+fn mission_quarantine_stem(path: &str) -> String {
+    let digest = content_sha256(path);
+    let suffix: String = digest.chars().take(16).collect();
+    format!("{suffix}.json")
+}
+
+/// Workspace path of the operator alert for a quarantined mission record.
+fn mission_quarantine_alert_path(path: &str) -> String {
+    format!(
+        "{MISSION_QUARANTINE_ALERT_DIR}/alert-{}",
+        mission_quarantine_stem(path)
+    )
+}
+
+/// Workspace path of the boot tally for a quarantined mission record.
+fn mission_quarantine_tally_path(path: &str) -> String {
+    format!(
+        "{MISSION_QUARANTINE_ALERT_DIR}/tally-{}",
+        mission_quarantine_stem(path)
+    )
+}
+
+/// How many consecutive boots the same mission bytes have been quarantined.
+///
+/// The tally is read back on the next boot, so it has to survive a rewrite;
+/// an unreadable or foreign document restarts the count rather than
+/// inheriting a number this code cannot vouch for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MissionQuarantineTally {
+    content_sha256: String,
+    boots: u64,
+    first_seen: String,
+}
+
+fn mission_quarantine_tally(content: &str) -> Option<MissionQuarantineTally> {
+    serde_json::from_str::<MissionQuarantineTally>(content).ok()
+}
+
+/// Operator-facing record of a quarantined mission (WI#1185).
+///
+/// Carries only schema names, validated identifiers, counts and positions —
+/// never stored content, so it is safe to leave readable in the workspace.
+/// `field`/`missing_field`/`error_kind` come from the same allowlisted
+/// helpers the boot WARN uses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MissionQuarantineAlert {
+    kind: &'static str,
+    mission_id: String,
+    mission_path: String,
+    quarantine_path: Option<String>,
+    error_kind: String,
+    field: String,
+    missing_field: String,
+    line: usize,
+    column: usize,
+    content_bytes: usize,
+    content_sha256: String,
+    boots_quarantined: u64,
+    first_seen: String,
+    unchanged_since_first_quarantine: bool,
 }
 
 /// Never echo an unvalidated stored identifier at `warn!` (WI#321 OF-1).
