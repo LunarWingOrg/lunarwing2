@@ -228,6 +228,38 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         parser_result.stderr = result.stderr + parser_result.stderr
         return parser_result
 
+    def run_parser(
+        self,
+        root: pathlib.Path,
+        *,
+        env_extra: dict | None = None,
+    ) -> subprocess.CompletedProcess:
+        """Run the real BuildKit parser alone, with no shell guard (WI#1183).
+
+        The Dockerfile-only cases mutate nothing but the lane Dockerfile, so the
+        guard's own lane suites cannot change their verdict — the shell guard ran
+        the whole nested corpus 26 times to reach what the prebuilt parser
+        reaches in milliseconds. This path keeps the fixture Dockerfile, the
+        working directory, the extra environment and the 30s parser timeout, and
+        it re-reads the file on every call: nothing is cached across differing
+        fixture contents.
+        """
+        if GO is None:
+            # No opt-out: these required cases cannot run at all without the
+            # prebuilt parser, so a missing toolchain is a failure, not a skip.
+            self.fail(
+                "Go toolchain unavailable; the Dockerfile policy cases require the "
+                "prebuilt parser (worker-buildkit-parser-policy-guard owns the build)"
+            )
+        return subprocess.run(
+            [str(self.parser_binary), str(root / "opencode2.4lunarwing" / "Dockerfile")],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ) | (env_extra or {}),
+            cwd=PARSER_DIR,
+            timeout=30,
+        )
+
     @staticmethod
     def guard_timeout_diagnostic(expired: subprocess.TimeoutExpired) -> str:
         """Show where a guard that ran out of time was (WI#738)."""
@@ -299,7 +331,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("no longer installs the exposure-guard wrapper", result.stderr)
 
@@ -309,7 +341,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             dockerfile.read_text().replace("compile_out_remote_tunnel.py", "nothing.py"),
             encoding="utf-8",
         )
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("compile-out", result.stderr)
 
@@ -322,7 +354,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("private netns", result.stderr)
 
@@ -336,7 +368,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("root-owned", result.stderr)
 
@@ -349,7 +381,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("root-owned", result.stderr)
 
@@ -361,7 +393,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("read-only", result.stderr)
 
@@ -372,7 +404,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             for name in ("entrypoint.sh", "health_server.py", "agent_comm_protocol.json"):
                 with self.subTest(owner=owner, name=name):
                     dockerfile.write_text(original + f"COPY --chown={owner} {name} ./\n")
-                    result = self.run_guard(self.root)
+                    result = self.run_parser(self.root)
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("boot files must be root-owned", result.stderr)
 
@@ -382,14 +414,14 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         for name in ("entrypoint.sh", "health_server.py", "agent_comm_protocol.json"):
             with self.subTest(name=name):
                 dockerfile.write_text(original.replace(f" /app/{name}", ""))
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("read-only", result.stderr)
 
     def test_dockerfile_missing_filesystem_assertion_fails(self):
         dockerfile = self.root / "opencode2.4lunarwing" / "Dockerfile"
         dockerfile.write_text(dockerfile.read_text().replace(" --image-filesystem", ""))
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("verify installed policy-file ownership", result.stderr)
 
@@ -410,7 +442,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 # The name survives, so the old anywhere-grep would have passed.
                 self.assertIn("compile_out_remote_tunnel.py", mutated)
                 dockerfile.write_text(mutated, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("lost the OpenTunnel compile-out RUN", result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
@@ -429,7 +461,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 " --binary /usr/local/lib/opencode2/opencode", "")),
             encoding="utf-8",
         )
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("binary marker scan", result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
@@ -446,7 +478,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 dockerfile.write_text(original + line, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("re-permission", result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
@@ -491,7 +523,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                     "COPY entrypoint.sh ./\nRUN chmod a+w entrypoint.sh\n"
                 )
                 dockerfile.write_text(planted_stage + original + tail, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("after --image-filesystem", result.stderr)
 
@@ -601,7 +633,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         }.items():
             with self.subTest(name=name):
                 dockerfile.write_text(mutated, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("compile-out", result.stderr)
 
@@ -612,7 +644,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         for suffix in (" || true", " ; true", " \\\n    || true"):
             with self.subTest(suffix=suffix):
                 dockerfile.write_text(original.replace(marker, marker.rstrip() + suffix + "\n"))
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("binary marker scan", result.stderr)
 
@@ -628,7 +660,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         ):
             with self.subTest(replacement=replacement):
                 dockerfile.write_text(original.replace(READONLY_RUN, replacement), encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("read-only", result.stderr)
 
@@ -654,7 +686,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         }.items():
             with self.subTest(name=name):
                 dockerfile.write_text(mutated, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("same stage", result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
@@ -671,7 +703,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         }.items():
             with self.subTest(name=name):
                 dockerfile.write_text(mutated, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("last USER", result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
@@ -697,7 +729,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         ):
             with self.subTest(directive=directive.strip()):
                 dockerfile.write_text(directive + original + tail, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("parser directive", result.stderr)
         # Run-106 GJ-1: BuildKit trims leading Unicode whitespace (Go
@@ -711,7 +743,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_text(
                     prefix + "# escape=`\n" + original + tail, encoding="utf-8"
                 )
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("printable ASCII", result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
@@ -734,7 +766,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                     original.replace(FILESYSTEM_ASSERTION, FILESYSTEM_ASSERTION + tail),
                     encoding="utf-8",
                 )
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("escaped backslash", result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
@@ -754,7 +786,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_text(original.replace(
                     FILESYSTEM_ASSERTION, prefix + FILESYSTEM_ASSERTION
                 ), encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("continuation backslash must not have trailing whitespace", result.stderr)
 
@@ -774,7 +806,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 dockerfile.write_bytes(original.replace(assertion, assertion + inserted + hidden, 1))
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(reason, result.stderr)
         dockerfile.write_bytes(original)
@@ -789,7 +821,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         dockerfile = self.root / "opencode2.4lunarwing" / "Dockerfile"
         original = dockerfile.read_bytes()
         dockerfile.unlink()
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("missing or unreadable", result.stderr)
         self.assertNotIn("NUL bytes", result.stderr)
@@ -812,7 +844,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_text(original.replace(
                     FILESYSTEM_ASSERTION, snippet + FILESYSTEM_ASSERTION
                 ), encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(
                     "continuation backslash must be preceded by whitespace", result.stderr
@@ -823,7 +855,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
             WRAPPER_ANCHOR_ARG,
             "RUN echo one \\\n && echo two \\\n && echo three\n" + WRAPPER_ANCHOR_ARG,
         ), encoding="utf-8")
-        result = self.run_guard(self.root)
+        result = self.run_parser(self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
         dockerfile.write_text(original, encoding="utf-8")
 
@@ -852,7 +884,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_bytes(original.replace(
                     assertion, payload + assertion, 1
                 ))
-                result = self.run_guard(
+                result = self.run_parser(
                     self.root,
                     # The official python CI images set LANG=C.UTF-8, so the
                     # U+3000 class gap only reproduced under that locale.
@@ -877,7 +909,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_text(original.replace(
                     FILESYSTEM_ASSERTION, prefix + FILESYSTEM_ASSERTION + terminator
                 ), encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("heredocs are not allowed", result.stderr)
 
@@ -892,7 +924,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_text(original.replace(
                     FILESYSTEM_ASSERTION, shell + FILESYSTEM_ASSERTION
                 ), encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("SHELL overrides are not allowed", result.stderr)
 
@@ -910,7 +942,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                         FILESYSTEM_ASSERTION,
                         f"{prefix} {name}={value}\n" + FILESYSTEM_ASSERTION,
                     ), encoding="utf-8")
-                    result = self.run_guard(self.root)
+                    result = self.run_parser(self.root)
                     self.assertEqual(result.returncode, 1, result.stdout)
                     self.assertIn("must not override exposure-policy variables", result.stderr)
 
@@ -930,7 +962,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_text(original.replace(
                     FILESYSTEM_ASSERTION, env + FILESYSTEM_ASSERTION
                 ), encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("ENV requires literal, unprotected key=value assignments", result.stderr)
 
@@ -956,7 +988,7 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
         }.items():
             with self.subTest(name=name):
                 dockerfile.write_text(mutated, encoding="utf-8")
-                result = self.run_guard(self.root)
+                result = self.run_parser(self.root)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("must declare ARG LUNARWING_WRAPPER_SHA256=", result.stderr)
 
