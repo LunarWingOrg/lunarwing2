@@ -83,6 +83,21 @@ const MOCK_TASK_TIMEOUT_MS: u64 = 60_000;
 /// not pay the generous [`TEST_BOUND`].
 const NO_DISPATCH_BOUND: Duration = Duration::from_secs(15);
 
+/// Compressed chain-link backoff handed to the supervisor through
+/// `LUNARWING_CRON_TEST_BACKOFF_MS` (WI#1182). The production schedule is
+/// 4+8+16+32+60s across a full busy-retry budget, so every case that drives
+/// the chain to exhaustion used to sleep ~120s of real time.
+const FAST_CHAIN_BACKOFF_MS: u64 = 50;
+
+/// Sub-second negative window used only where the chain's terminal state is
+/// *also* asserted (WI#1182). A bare negative wait cannot prove "no further
+/// dispatch", because the earliest illegal re-dispatch is one 5s watch poll
+/// plus one chain backoff away — so those waits stay at
+/// [`NO_DISPATCH_BOUND`]. When the test additionally proves the chain already
+/// ended (breaker counter, pause flag, persisted `cron_tick_end`), the window
+/// only has to cover the scheduling hop, not the backoff schedule.
+const TERMINAL_NEGATIVE_BOUND: Duration = Duration::from_millis(500);
+
 // ── Mock worker ─────────────────────────────────────────────────────
 
 /// Scripted behaviour for a mock worker connection.
@@ -4356,6 +4371,104 @@ fn spawn_cron_manager(
     (mgr, context_manager, shutdown_tx)
 }
 
+/// Scope [`FAST_CHAIN_BACKOFF_MS`] to one test (WI#1182). The supervisor reads
+/// the override per backoff, so a case that needs the production schedule
+/// simply never enters the guard. `--test-threads=1` keeps the binary
+/// single-threaded, and the guard restores the previous value on drop even if
+/// the body panics.
+struct FastChainBackoff {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl FastChainBackoff {
+    fn enter() -> Self {
+        let previous = std::env::var_os("LUNARWING_CRON_TEST_BACKOFF_MS");
+        // SAFETY: [Category 13 — Library/unsafe contract]
+        // This binary runs its tests one thread at a time, and no other code
+        // in it reads the variable concurrently.
+        unsafe {
+            std::env::set_var(
+                "LUNARWING_CRON_TEST_BACKOFF_MS",
+                FAST_CHAIN_BACKOFF_MS.to_string(),
+            );
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for FastChainBackoff {
+    fn drop(&mut self) {
+        // SAFETY: [Category 13 — Library/unsafe contract]
+        // Same single-test-thread invariant as `enter`.
+        unsafe {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("LUNARWING_CRON_TEST_BACKOFF_MS", value),
+                None => std::env::remove_var("LUNARWING_CRON_TEST_BACKOFF_MS"),
+            }
+        }
+    }
+}
+
+/// Assert that no further dispatch arrives inside `window` (WI#1182). Taking
+/// the receiver by reference keeps the call sites readable.
+async fn assert_no_dispatch(
+    request_rx: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    window: Duration,
+    message: &str,
+) {
+    assert!(
+        timeout(window, request_rx.recv()).await.is_err(),
+        "{message}"
+    );
+}
+
+/// Wait until the supervisor has finished with `job_id`: the tick link's
+/// context is evicted, which the chain only does once it has resolved the link
+/// (re-entry), abandoned the tick, or ended the chain at a pause boundary
+/// (WI#1182).
+///
+/// This is a positive terminal signal, unlike a bare "no dispatch arrived"
+/// window: it proves the chain is *over*, so an illegal re-dispatch can no
+/// longer be waiting behind a backoff. That is what lets the negative windows
+/// shrink from a full re-entry backoff to [`TERMINAL_NEGATIVE_BOUND`].
+async fn await_tick_link_evicted(cm: &ContextManager, job_id: Uuid, message: &str) {
+    let evicted = tokio::time::timeout(TEST_BOUND, async {
+        loop {
+            if cm.get_context(job_id).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(evicted.is_ok(), "{message}");
+}
+
+/// Wait until the supervisor reports the tick abandoned: `consecutive_abandoned`
+/// reaching `expected` only happens after `after_tick` recorded an
+/// `Abandoned` tick end, which the chain emits after it has stopped
+/// dispatching (WI#1182).
+async fn await_consecutive_abandoned(
+    mgr: &ExternalWorkerManager,
+    expected: u32,
+    message: &str,
+) {
+    let reached = tokio::time::timeout(TEST_BOUND, async {
+        loop {
+            let status = mgr
+                .cron_mission_status("mock", "owner-1")
+                .await
+                .expect("status");
+            if status.consecutive_abandoned == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(reached.is_ok(), "{message}");
+}
+
 /// A cron tick dispatch must put the structured `cron.tick` event on the
 /// wire (WI#325 ask 1): mission id, schedule, goal, tick/chain position —
 /// the worker surfaces as a live mission without a bespoke integration.
@@ -4607,7 +4720,7 @@ async fn cron_user_cancel_ends_tick_without_reentry() {
     })
     .await;
     // Long heartbeat so the lapse watchdog cannot fire before the cancel.
-    let (mgr, _cm, _shutdown) = spawn_cron_manager(cron_config_for(&url, 300, 3));
+    let (mgr, cm, _shutdown) = spawn_cron_manager(cron_config_for(&url, 300, 3));
 
     timeout(TEST_BOUND, mgr.fire_cron_tick_now("mock", "owner-1"))
         .await
@@ -4623,10 +4736,24 @@ async fn cron_user_cancel_ends_tick_without_reentry() {
 
     assert!(mgr.cancel_task(job_id).await, "cancel must find the job");
 
-    assert!(
-        timeout(NO_DISPATCH_BOUND, request_rx.recv()).await.is_err(),
-        "a user-cancelled tick must not be re-dispatched"
-    );
+    // Wait for the supervisor to observe the cancellation and evict the link
+    // context. Eviction only happens on the `resolve_terminal` path, so once
+    // it lands the chain is over and an illegal re-dispatch can no longer be
+    // waiting behind a backoff — which is what lets the negative window shrink
+    // from a full re-entry backoff (WI#1182).
+    await_tick_link_evicted(
+        &cm,
+        job_id,
+        "a user-cancelled tick must resolve and evict its link context",
+    )
+    .await;
+
+    assert_no_dispatch(
+        &mut request_rx,
+        TERMINAL_NEGATIVE_BOUND,
+        "a user-cancelled tick must not be re-dispatched",
+    )
+    .await;
 }
 
 /// The re-entry budget is honored: with max_reentries = 2 a deterministically
@@ -4657,10 +4784,22 @@ async fn cron_tick_abandoned_after_max_reentries() {
             expected_chain
         );
     }
-    assert!(
-        timeout(NO_DISPATCH_BOUND, request_rx.recv()).await.is_err(),
-        "a tick past its re-entry budget must not dispatch again"
-    );
+    // Wait for the abandonment to be recorded before asserting the negative:
+    // `consecutive_abandoned == 1` only happens after `after_tick` saw an
+    // `Abandoned` tick end, so the chain is provably over and no illegal
+    // fourth link can still be waiting behind a backoff (WI#1182).
+    await_consecutive_abandoned(
+        &mgr,
+        1,
+        "the tick must be abandoned, not waiting to dispatch an illegal fourth link",
+    )
+    .await;
+    assert_no_dispatch(
+        &mut request_rx,
+        TERMINAL_NEGATIVE_BOUND,
+        "a tick past its re-entry budget must not dispatch again",
+    )
+    .await;
     assert_eq!(
         mgr.cron_mission_status("mock", "owner-1")
             .await
@@ -4715,11 +4854,21 @@ async fn cron_busy_rejection_retries_without_spending_reentry_budget() {
         "exactly one dispatch should have hit the held workspace lock"
     );
     // The retry wedges too, lapses, and the tick is then abandoned at the
-    // re-entry cap: no third link is dispatched.
-    assert!(
-        timeout(NO_DISPATCH_BOUND, request_rx.recv()).await.is_err(),
-        "a tick at its re-entry cap must not dispatch again"
-    );
+    // re-entry cap: no third link is dispatched. Wait for the abandonment to be
+    // recorded first — that proves the chain ended, so no illegal third link
+    // can still be waiting behind a backoff (WI#1182).
+    await_consecutive_abandoned(
+        &mgr,
+        1,
+        "a tick at its re-entry cap must be abandoned",
+    )
+    .await;
+    assert_no_dispatch(
+        &mut request_rx,
+        TERMINAL_NEGATIVE_BOUND,
+        "a tick at its re-entry cap must not dispatch again",
+    )
+    .await;
     assert_eq!(
         mgr.cron_mission_status("mock", "owner-1")
             .await
@@ -5063,6 +5212,7 @@ async fn cron_paused_tick_end_event_persists() {
 async fn cron_skipped_busy_tick_end_event_persists() {
     use lunarwing::orchestrator::cron_worker::cron_tick_title_prefix;
 
+    let _fast_backoff = FastChainBackoff::enter();
     let (db, _guard) = cron_event_db("cron-skipped-busy.db").await;
     let (request_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let active = std::sync::Arc::new(AtomicUsize::new(0));
@@ -5072,8 +5222,11 @@ async fn cron_skipped_busy_tick_end_event_persists() {
         active: active.clone(),
         busy_rejections: busy_rejections.clone(),
         // Outlast the full busy-retry backoff chain so every re-dispatch is
-        // rejected until MAX_BUSY_RETRIES (5) is exhausted.
-        hold: Duration::from_secs(140),
+        // rejected until MAX_BUSY_RETRIES (5) is exhausted. With the chain
+        // backoff compressed (WI#1182) the chain itself finishes in seconds,
+        // so the lock only has to outlast that — not the production
+        // 4+8+16+32+60s schedule this used to wait through.
+        hold: Duration::from_secs(30),
     })
     .await;
     let context_manager = Arc::new(ContextManager::new(16));
@@ -5452,32 +5605,48 @@ async fn cron_status_and_pause_answer_during_running_tick() {
 /// boundary — a wedged link that lapses while paused is NOT re-dispatched.
 #[tokio::test]
 async fn cron_pause_stops_pending_reentries() {
+    let _fast_backoff = FastChainBackoff::enter();
     let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
     let (url, _count) = spawn_mock_worker_async(MockBehavior::CaptureHang {
         requests: request_tx,
     })
     .await;
     // Short heartbeat so the link lapses quickly; re-entries would follow.
-    let (mgr, _cm, _shutdown) = spawn_cron_manager(cron_config_for(&url, 2, 3));
+    let (mgr, cm, _shutdown) = spawn_cron_manager(cron_config_for(&url, 2, 3));
 
     timeout(TEST_BOUND, mgr.fire_cron_tick_now("mock", "owner-1"))
         .await
         .expect("tick timed out")
         .expect("tick errored");
-    request_rx.recv().await.expect("link 1 captured");
+    let first = request_rx.recv().await.expect("link 1 captured");
+    let first_job = Uuid::parse_str(
+        first["payload"]["task_id"]
+            .as_str()
+            .expect("task_id string"),
+    )
+    .expect("task_id uuid");
 
     mgr.pause_cron_mission("mock", "owner-1", CronCommandOrigin::OwnerTool)
         .await
         .expect("pause");
 
-    // Without the boundary check the chain would re-dispatch after the lapse
-    // (~2s) + terminal wait + backoff (~4s). Allow generous slack.
-    assert!(
-        timeout(NO_DISPATCH_BOUND * 2, request_rx.recv())
-            .await
-            .is_err(),
-        "a paused mission must not re-dispatch its tick chain"
-    );
+    // Wait for the wedged link to lapse and be evicted: that is the chain
+    // reaching its link boundary, the one place the pause check runs. With the
+    // compressed backoff a missing boundary check would re-dispatch within
+    // milliseconds of eviction, so the short window below still catches the
+    // regression the old 30s window was sized for (WI#1182).
+    await_tick_link_evicted(
+        &cm,
+        first_job,
+        "the wedged link must lapse and be evicted at the chain boundary",
+    )
+    .await;
+    assert_no_dispatch(
+        &mut request_rx,
+        TERMINAL_NEGATIVE_BOUND,
+        "a paused mission must not re-dispatch its tick chain",
+    )
+    .await;
     let status = mgr
         .cron_mission_status("mock", "owner-1")
         .await
@@ -5513,14 +5682,24 @@ async fn cron_non_retryable_abandons_and_breaker_trips() {
             request["payload"]["context"]["cron_tick"]["chain_index"], 0,
             "tick {tick}: a non-retryable rejection must not re-dispatch"
         );
-        // The status assertion below pins abandonment. This short negative
-        // window alone cannot exclude a 5s poll + 4s backoff re-dispatch.
-        assert!(
-            timeout(Duration::from_secs(8), request_rx.recv())
-                .await
-                .is_err(),
-            "tick {tick}: non-retryable rejection must abandon immediately"
-        );
+        // Wait for the abandonment to be recorded, then assert the negative
+        // (WI#1182). Waiting for `consecutive_abandoned == tick` is a strictly
+        // stronger negative control than the old 8s window: a misclassification
+        // that re-dispatched would have spent up to `max_reentries` links and
+        // reset the counter, so it can never reach this value — and an
+        // abandonment is only recorded once the chain has stopped dispatching.
+        await_consecutive_abandoned(
+            &mgr,
+            tick,
+            &format!("tick {tick}: non-retryable rejection must abandon immediately"),
+        )
+        .await;
+        assert_no_dispatch(
+            &mut request_rx,
+            TERMINAL_NEGATIVE_BOUND,
+            &format!("tick {tick}: non-retryable rejection must not re-dispatch"),
+        )
+        .await;
         let status = mgr
             .cron_mission_status("mock", "owner-1")
             .await
