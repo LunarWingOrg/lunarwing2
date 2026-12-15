@@ -897,6 +897,31 @@ and unparseable mission documents plus failed project/mission directory
 listings; both listing failures also emit a WARN, and the boot DEBUG line
 exposes the total as `missions_dropped` (WI#963).
 
+A drop is never repaired automatically (WI#1185): inventing a `cadence` would
+silently stop scheduled work, so the record stays dropped until an operator
+repairs the stored file or deliberately moves it. What the boot scan adds is
+the escalation half. Each quarantined record publishes an operator alert at
+`engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json`
+carrying `kind` (`mission.quarantined`), the validated mission id, the record
+path, its quarantine copy, `error_kind`, `field`, `missing_field`, `line`,
+`column`, `content_bytes`, the SHA-256 of the quarantined bytes,
+`boots_quarantined`, `first_seen`, and `unchanged_since_first_quarantine`.
+Only allowlisted schema names, validated identifiers, counts and positions are
+written — never stored content. A sibling
+`tally-<digest16 of the record path>.json` carries the boot count forward, so
+the alert is deduplicated by content: a record whose bytes change restarts at
+one boot, and unchanged bytes advance. Once unchanged bytes reach eight
+consecutive boots, one escalated WARN states that no repair has happened. The
+alert and tally live under `engine/.runtime/**`, which is engine-owned runtime
+state — excluded from search indexing and hidden from the agent-facing memory
+tree and memory tools, but readable by an authenticated operator through the
+web memory read route and the CLI, so the drop is actionable without log
+access. A record that loads again on a later boot has its alert and tally
+withdrawn (a recovery check that only runs for paths that still have a record,
+so deleting a still-broken file leaves the alert standing with its quarantine
+copy). Every step is best-effort: a failed tally write, alert publish or
+withdrawal warns and never fails the boot.
+
 Generic record hydration has the same per-file and aggregate warnings for
 projects, conversations, threads, step batches, event batches, and leases. Each
 `load_map` invocation emits at most one boot-level aggregate naming its `kind`
