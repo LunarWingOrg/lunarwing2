@@ -6627,8 +6627,34 @@ establish that the unguarded instruction was received.
 
 WI#1164 closed on the limited evidence. The harness correction is not a
 pinned-image rerun: the eleven v2.4.4 instruction runs remain **INCONCLUSIVE**.
-WI#1159 requires a live comparison with the new pin, including a control that
-observes the instruction and guarded runs that withhold it.
+WI#1159 required a live comparison with the new pin, including a control that
+observes the instruction and guarded runs that withhold it; WI#1159 closed
+2026-12-14 with that comparison still outstanding, which orphaned it until
+WI#1192.
+
+**WI#1192: the credential ordering fix and the run-746 comparison evidence.**
+Run 746 (notes 32064/32195) re-ran all eleven roles on both pinned images
+(v2.4.4 manifest `sha256:e60893b6…`, jobs 256042; release v2.5.1 `sha256:806bb63d…`
+per note 32161 — the `2a478445…` digest in WI#1192's description is the
+earlier build — job 258263) at evaluator revision `24536d101`. Both scored
+**HARNESS-INCONCLUSIVE (exit 2)** with 11 healthy observers and 11 baselines
+but **0/5** instruction controls: the Console plugin fetches
+`/api/v2/instructions` exactly once when the credential connects, that fetch
+ran while the marker was still withheld, and no later reload re-fetched it.
+The private trial moved only the credential-create block (including its
+eight-second settle) inside the existing healthy-baseline guard, between
+`instructionEnabled = true` and the reload; with that verbatim block move
+both images scored **PASS / exit 0** — 5/5 controls observed the instruction,
+6/6 guarded runs withheld it, all 11 baselines present, all 11 observers
+healthy, and 10/10 positive notices arrived before a timed probe. The driver,
+probe, lane config and both immutable images were identical; only the runner
+changed (SHA-256 `5ccb8d4e…`). That ordering is now landed in
+`scripts/console_policy_eval_runner.ts` with the ordering regression pinned
+in `scripts/console_policy_eval_test.py` (66 → 68 tests). The live rerun of
+the landed revision on both digests and the resulting protected candidate —
+all eleven per-run lines, `INSTRUCTION CONTROL` and exit status per digest —
+remains the open evidence step, carried on #1157 until it lands. The caveat
+there stays qualified until then.
 
 ## v2.2.5.0 worker upstream re-check and bumps — WI#1159 (2026-12-14)
 
