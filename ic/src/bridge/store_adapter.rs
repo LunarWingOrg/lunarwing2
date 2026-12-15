@@ -56,6 +56,25 @@ const EVENTS_PREFIX: &str = "engine/.runtime/events";
 const LEASES_PREFIX: &str = "engine/.runtime/leases";
 const CONVERSATIONS_PREFIX: &str = "engine/.runtime/conversations";
 
+/// Operator alerts for mission records that failed to deserialize (WI#1185).
+///
+/// `engine/.runtime/**` is engine-owned runtime state: excluded from search
+/// indexing, hidden from the agent-facing memory tree and rejected by the
+/// memory tools, but still readable by an authenticated operator through the
+/// web memory read route and the CLI. That is the point — the alert has to be
+/// reachable without log access, and it must not be something a steered agent
+/// can read, rewrite, or inject into its own context.
+const MISSION_QUARANTINE_ALERT_DIR: &str = "engine/.runtime/mission-quarantine";
+
+/// Boots over unchanged quarantined bytes before the drop is escalated.
+///
+/// WI#1185: a record that fails to deserialize is dropped at every boot, and
+/// the per-record WARN scrolls away with the rest of the boot log. Once the
+/// same bytes have been quarantined this many times the repair clearly has not
+/// happened, so one escalated line names the alert and says the record has not
+/// changed since quarantine.
+const MISSION_QUARANTINE_ESCALATION_BOOTS: u64 = 8;
+
 /// Owner stamped by `#[serde(default)]` onto pre-multi-tenancy thread records.
 ///
 /// Must match `lunarwing_engine::types`'s private `default_user_id`; the boot
@@ -1201,6 +1220,153 @@ impl HybridStore {
                     "could not quarantine unparseable mission.json"
                 );
                 None
+            }
+        }
+    }
+
+    /// Record one quarantined mission and publish an operator alert
+    /// (WI#1185).
+    ///
+    /// The record is never repaired here: inventing a `cadence` would silently
+    /// stop scheduled work, and the drop itself stays a drop. What this adds
+    /// is the missing escalation half — a per-boot tally of how long the same
+    /// bytes have been quarantined, plus a user-facing alert an operator can
+    /// read without log access.
+    ///
+    /// Every step is best-effort. A failed tally write or alert publish warns
+    /// and returns; the caller still drops the record and still counts it.
+    async fn publish_mission_quarantine_alert(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        content: &str,
+        mission_id: &str,
+        error_kind: &str,
+        field: &str,
+        missing_field: &str,
+        position: (usize, usize),
+        quarantine: Option<&str>,
+    ) {
+        let digest = content_sha256(content);
+        let tally_path = mission_quarantine_tally_path(path);
+        let previous = match self.read_workspace_primary(ws, &tally_path).await {
+            Ok(document) => mission_quarantine_tally(&document.content),
+            Err(error) => {
+                debug!(path = ?tally_path, %error, "no mission quarantine tally to carry forward");
+                None
+            }
+        };
+        let unchanged = previous
+            .as_ref()
+            .is_some_and(|tally| tally.content_sha256 == digest);
+        let boots = if unchanged {
+            previous
+                .as_ref()
+                .map_or(1, |tally| tally.boots.saturating_add(1))
+        } else {
+            1
+        };
+        let first_seen = if unchanged {
+            previous
+                .as_ref()
+                .map_or_else(|| chrono::Utc::now().to_rfc3339(), |tally| {
+                    tally.first_seen.clone()
+                })
+        } else {
+            chrono::Utc::now().to_rfc3339()
+        };
+        let tally = MissionQuarantineTally {
+            content_sha256: digest.clone(),
+            boots,
+            first_seen: first_seen.clone(),
+        };
+        if let Err(error) = self.persist_json_result(&tally_path, &tally).await {
+            warn!(
+                path = ?tally_path,
+                %error,
+                "could not persist mission quarantine tally; escalation will not advance"
+            );
+        }
+
+        let alert_path = mission_quarantine_alert_path(path);
+        let alert = MissionQuarantineAlert {
+            kind: "mission.quarantined",
+            mission_id: mission_id.to_owned(),
+            mission_path: path.to_owned(),
+            quarantine_path: quarantine.map(str::to_owned),
+            error_kind: error_kind.to_owned(),
+            field: field.to_owned(),
+            missing_field: missing_field.to_owned(),
+            line: position.0,
+            column: position.1,
+            content_bytes: content.len(),
+            content_sha256: digest,
+            boots_quarantined: boots,
+            first_seen,
+            unchanged_since_first_quarantine: unchanged,
+        };
+        match self.persist_json_result(&alert_path, &alert).await {
+            Ok(()) => warn!(
+                path = ?path,
+                alert = %alert_path,
+                boots_quarantined = boots,
+                unchanged_since_first_quarantine = unchanged,
+                "mission record quarantined again; its scheduled work is not running"
+            ),
+            Err(error) => warn!(
+                path = ?path,
+                %error,
+                "could not publish mission quarantine alert; the drop is log-only"
+            ),
+        }
+
+        if unchanged && boots >= MISSION_QUARANTINE_ESCALATION_BOOTS {
+            warn!(
+                path = ?path,
+                alert = %alert_path,
+                boots_quarantined = boots,
+                "mission record unchanged since quarantine; no repair has happened"
+            );
+        }
+    }
+
+    /// Withdraw the alert and tally for a mission record that now loads
+    /// (WI#1185).
+    ///
+    /// The recovery check only runs for paths that have a record at all, so
+    /// deleting a still-broken file (operator or hygiene) leaves the alert
+    /// standing with its quarantine copy rather than silently clearing it.
+    ///
+    /// A missing document is a no-op; any other failure warns and leaves the
+    /// alert in place, because a stale alert is far cheaper than a false
+    /// "repaired".
+    async fn clear_mission_quarantine_alert(&self, ws: &Workspace, path: &str) {
+        for stale in [
+            mission_quarantine_alert_path(path),
+            mission_quarantine_tally_path(path),
+        ] {
+            match ws.exists(&stale).await {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) => {
+                    warn!(
+                        path = ?stale,
+                        %error,
+                        "could not check mission quarantine alert state"
+                    );
+                    continue;
+                }
+            }
+            match ws.delete(&stale).await {
+                Ok(()) => info!(
+                    path = ?stale,
+                    "mission quarantine alert withdrawn; the record loads again"
+                ),
+                Err(error) => warn!(
+                    path = ?stale,
+                    %error,
+                    "could not withdraw mission quarantine alert; it stays as a stale alert"
+                ),
             }
         }
     }
