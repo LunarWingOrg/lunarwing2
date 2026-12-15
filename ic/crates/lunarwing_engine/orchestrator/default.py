@@ -37,6 +37,31 @@ NO_PROGRESS_FAILURE_THRESHOLD = 3
 # model, so each one is cut to a short identifier (WI#783 / AGS-2).
 FAILED_ACTION_NAMES_MAX = 4
 FAILED_ACTION_NAME_MAX_CHARS = 48
+# WI#1186: the terminal named the failing action but never the cause, so it
+# read like an iteration-limit failure. The host classifies each failed call
+# into one of these tokens; the orchestrator renders only a token from this
+# set, never the raw error, so no tool output, path, or credential can ride
+# the classification into operator text.
+FAILURE_CATEGORY_FIELD = "failure_category"
+FAILURE_CATEGORIES = (
+    "timeout",
+    "db_lock",
+    "denied",
+    "invalid_input",
+    "not_found",
+    "unavailable",
+    "internal",
+)
+FAILURE_CATEGORY_LABELS = {
+    "timeout": "timed out",
+    "db_lock": "blocked on a database lock",
+    "denied": "denied by policy or capability",
+    "invalid_input": "rejected the call arguments",
+    "not_found": "could not find the target",
+    "unavailable": "capability unavailable",
+    "internal": "failed without a recognised cause",
+}
+FAILED_CATEGORIES_MAX = 4
 MAX_RECOVERY_ITERATIONS = 3
 RECOVERY_CONTEXT_MAX_CHARS = 24000
 
@@ -804,6 +829,48 @@ def seal_step_record(message):
     return message
 
 
+def sanitize_failure_category(category):
+    """Accept only a token from the host's fixed vocabulary (WI#1186).
+
+    The host assigns the category, but this state is checkpointed and replayed,
+    so an unknown or malformed value is dropped rather than rendered.
+    """
+    if not isinstance(category, str):
+        return ""
+    return category if category in FAILURE_CATEGORIES else ""
+
+
+def failed_action_categories(results, limit=FAILED_CATEGORIES_MAX):
+    """Distinct bounded failure categories from failed results, in call order."""
+    categories = []
+    for result in results:
+        if not isinstance(result, dict) or not result.get("is_error", False):
+            continue
+        category = sanitize_failure_category(result.get(FAILURE_CATEGORY_FIELD))
+        if category and category not in categories:
+            categories.append(category)
+            if len(categories) >= limit:
+                break
+    return categories
+
+
+def last_failed_categories_text(recovery):
+    """Bounded phrase naming why the last failing step's calls failed, or ""."""
+    if not isinstance(recovery, dict):
+        return ""
+    failed = recovery.get("last_failed_categories")
+    if not isinstance(failed, list) or not failed:
+        return ""
+    labels = []
+    for category in failed[:FAILED_CATEGORIES_MAX]:
+        token = sanitize_failure_category(category)
+        if token:
+            labels.append(FAILURE_CATEGORY_LABELS[token])
+    if not labels:
+        return ""
+    return "; ".join(labels)
+
+
 def ensure_failure_recovery(state):
     """Load bounded recovery accounting, replacing malformed state safely."""
     recovery = state.get(RECOVERY_STATE_KEY)
@@ -818,6 +885,7 @@ def ensure_failure_recovery(state):
             "model_recovery_total_attempts": 0,
             "pending_model_error": None,
             "consecutive_failed_work": 0,
+            "last_failed_categories": [],
         }
         state[RECOVERY_STATE_KEY] = recovery
         return recovery
@@ -826,6 +894,10 @@ def ensure_failure_recovery(state):
         recovery["terminal_attempted"] = []
     if not isinstance(recovery.get("consecutive_failed_work"), int):
         recovery["consecutive_failed_work"] = 0
+    # WI#1186: a checkpointed list of host categories; drop it if malformed so
+    # a replayed state can never render an unvetted token.
+    if not isinstance(recovery.get("last_failed_categories"), list):
+        recovery["last_failed_categories"] = []
     # Migrate the legacy one-shot boolean to the checkpointed counter.
     legacy_attempted = recovery.pop("model_recovery_attempted", None)
     if not isinstance(recovery.get("model_recovery_attempts"), int):
@@ -1107,12 +1179,27 @@ def terminal_advice_lines(kind, config, recovery):
     WI#640 asked the terminal text to say which values to change. Only settings
     that govern the failing thread are named; a value with no setting is shown
     as a fact instead of as something to raise.
+
+    WI#1186: the failing line now carries the host's bounded cause next to the
+    action name, so a no-progress terminal no longer reads like an iteration
+    cap and no longer hides why the last step failed.
     """
     lines = []
     failed = last_failed_actions_text(recovery)
     if failed:
-        lines.append("- Failing: " + failed + ".")
+        causes = last_failed_categories_text(recovery)
+        if causes:
+            lines.append("- Failing: " + failed + " (" + causes + ").")
+        else:
+            lines.append("- Failing: " + failed + ".")
+    elif last_failed_categories_text(recovery):
+        lines.append("- Failing: " + last_failed_categories_text(recovery) + ".")
     if kind == "no_progress":
+        lines.append(
+            "- This is the repeated-failure guard, not an iteration limit: " +
+            str(NO_PROGRESS_FAILURE_THRESHOLD) +
+            " consecutive failed steps plus one more after the recovery turn."
+        )
         lines.append(
             "- Raise if work is still progressing: ENGINE_V2_TOOL_ASYNC_TIMEOUT_SECS=" +
             config_display_value(config, "tool_async_timeout_secs", 300) +
@@ -1155,25 +1242,34 @@ def terminal_recovery_result(state, kind, config):
         state,
         "failed",
         error=with_terminal_advice(
-            "Execution made no progress after a final recovery attempt. Change "
-            "approach, enable the required capability, or retry with clearer constraints.",
+            "Execution made no progress after a final recovery attempt: this is "
+            "the repeated-failure guard, not an iteration limit. Change approach, "
+            "enable the required capability, or retry with clearer constraints.",
             advice,
         ),
         extra={"failure_kind": "no_progress"},
     )
 
 
-def observe_work_progress(state, failed, failed_actions=None):
+def observe_work_progress(state, failed, failed_actions=None, failed_categories=None):
     """Track only consecutive failed work; successful work resets detection."""
     recovery = ensure_failure_recovery(state)
     if not isinstance(failed_actions, list):
         failed_actions = []
-    # Report only the names from the step under judgement: a step that failed
-    # without a named action must not let an earlier name stand in for it.
+    if not isinstance(failed_categories, list):
+        failed_categories = []
+    # Report only the names and causes from the step under judgement: a step
+    # that failed without a named action must not let an earlier name stand in
+    # for it, and a success clears both (WI#1186).
     if failed:
         recovery["last_failed_actions"] = failed_actions[:FAILED_ACTION_NAMES_MAX]
+        recovery["last_failed_categories"] = [
+            sanitize_failure_category(category)
+            for category in failed_categories[:FAILED_CATEGORIES_MAX]
+        ]
     else:
         recovery["last_failed_actions"] = []
+        recovery["last_failed_categories"] = []
     active = recovery.get("active_terminal")
     if active == "iteration_limit":
         recovery["active_terminal"] = None
@@ -1202,7 +1298,8 @@ def observe_work_progress(state, failed, failed_actions=None):
 
 
 def advance_code_step_recovery(state, step_failed, step_had_error, failed_actions,
-                               consecutive_errors, max_consecutive_errors):
+                               consecutive_errors, max_consecutive_errors,
+                               failed_categories=None):
     """Fold one code step into both failure counters (WI#783).
 
     A code step feeds the no-progress counter and the consecutive-error
@@ -1216,7 +1313,8 @@ def advance_code_step_recovery(state, step_failed, step_had_error, failed_action
     "ok", "warning_scheduled", "iteration_limit", "no_progress", or
     "consecutive_errors".
     """
-    progress = observe_work_progress(state, step_failed, failed_actions)
+    progress = observe_work_progress(
+        state, step_failed, failed_actions, failed_categories)
     if progress in ("iteration_limit", "no_progress", "consecutive_errors"):
         return {"progress": progress, "consecutive_errors": consecutive_errors}
 
@@ -1661,6 +1759,7 @@ def run_loop(context, goal, actions, state, config):
                 failed_action_names(result.get("action_results", [])),
                 consecutive_errors,
                 max_consecutive_errors,
+                failed_action_categories(result.get("action_results", [])),
             )
             consecutive_errors = code_step["consecutive_errors"]
             progress = code_step["progress"]
@@ -1738,6 +1837,7 @@ def run_loop(context, goal, actions, state, config):
                 state,
                 action_batch_failed(calls, results),
                 failed_action_names(results),
+                failed_action_categories(results),
             )
             if progress in ("iteration_limit", "no_progress", "consecutive_errors"):
                 return terminal_recovery_result(state, progress, config)
