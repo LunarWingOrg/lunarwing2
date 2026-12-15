@@ -1160,6 +1160,7 @@ mod tests {
     fn test_write_leaves_no_temp_files_behind() {
         let (store, dir) = test_store();
         store.upsert_request("xmpp", "user123", None).unwrap();
+        store.add_allow_from("xmpp", "user123").unwrap();
 
         let names: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -1171,6 +1172,219 @@ mod tests {
                 .all(|n| n.ends_with(".json") || n.ends_with(".json.lock")),
             "atomic write left stray files: {names:?}"
         );
+        // The allowlist publish must land on the published name, not on a
+        // sibling the rename never replaced.
+        assert!(names.iter().any(|n| n == "xmpp-allowFrom.json"));
+        assert!(names.iter().any(|n| n == "xmpp-allowFrom.json.lock"));
+    }
+
+    /// Damaged allowlists, including a legacy write that stopped inside the
+    /// first byte of `é`. None of these may read as a legitimately empty list.
+    const TORN_ALLOWLISTS: [&[u8]; 4] = [
+        b"",
+        br#"{"version": 1, "allowFrom": ["#,
+        br#"{"version":1,"allowFrom":["alice","bob""#,
+        b"{\"version\":1,\"allowFrom\":[\"caf\xc3",
+    ];
+
+    #[test]
+    fn test_read_allow_from_reports_damage_instead_of_empty() {
+        // WI#1177: a torn allowlist used to deserialize through
+        // `unwrap_or(empty)` and read as "no senders approved", which is
+        // indistinguishable from a legitimately empty allowlist.
+        for torn in TORN_ALLOWLISTS {
+            let (store, dir) = test_store();
+            let path = allow_from_path(dir.path(), "xmpp").unwrap();
+            fs::write(&path, torn).unwrap();
+
+            assert!(
+                matches!(
+                    store.read_allow_from("xmpp"),
+                    Err(PairingStoreError::AllowFromDamaged)
+                ),
+                "torn allowlist {torn:?} must not read as an empty allowlist"
+            );
+            // Callers that gate on `Ok(false)` (the Signal/XMPP/wasm DM gates)
+            // deny on this error, so damage must surface as an error and never
+            // as an empty list they would read as "no senders approved".
+            assert!(
+                matches!(
+                    store.is_sender_allowed("xmpp", "alice", None),
+                    Err(PairingStoreError::AllowFromDamaged)
+                ),
+                "torn allowlist {torn:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_allow_from_accepts_valid_empty_and_missing() {
+        let (store, dir) = test_store();
+        // Missing file: no allowlist has ever been written.
+        assert!(store.read_allow_from("xmpp").unwrap().is_empty());
+
+        let path = allow_from_path(dir.path(), "xmpp").unwrap();
+        fs::write(&path, br#"{"version":1,"allowFrom":[]}"#).unwrap();
+        assert!(
+            store.read_allow_from("xmpp").unwrap().is_empty(),
+            "a legitimately empty allowlist must stay distinguishable from damage"
+        );
+    }
+
+    #[test]
+    fn test_add_allow_from_refuses_to_overwrite_damaged_list() {
+        // The torn bytes are the only copy of the prior grants; overwriting
+        // them with a one-entry list erased every other approved sender.
+        for torn in TORN_ALLOWLISTS {
+            let (store, dir) = test_store();
+            let path = allow_from_path(dir.path(), "xmpp").unwrap();
+            fs::write(&path, torn).unwrap();
+
+            assert!(
+                matches!(
+                    store.add_allow_from("xmpp", "erin"),
+                    Err(PairingStoreError::AllowFromDamaged)
+                ),
+                "torn allowlist {torn:?} must not be overwritten"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                torn,
+                "damaged allowlist bytes must survive a refused grant"
+            );
+        }
+    }
+
+    #[test]
+    fn test_approve_over_damaged_allowlist_keeps_request_recoverable() {
+        // The grant is published before the pending request is consumed, so a
+        // failed publish leaves the sender re-approvable instead of approved
+        // nowhere and unapprovable without a fresh DM.
+        let (store, dir) = test_store();
+        let req = store.upsert_request("xmpp", "user-a", None).unwrap();
+        let path = allow_from_path(dir.path(), "xmpp").unwrap();
+        fs::write(&path, TORN_ALLOWLISTS[1]).unwrap();
+
+        assert!(matches!(
+            store.approve("xmpp", &req.code),
+            Err(PairingStoreError::AllowFromDamaged)
+        ));
+
+        let pending = store.list_pending("xmpp").unwrap();
+        assert_eq!(
+            pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["user-a"],
+            "the request must survive a failed grant publish"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            TORN_ALLOWLISTS[1],
+            "the damaged allowlist must survive a failed approve"
+        );
+    }
+
+    #[test]
+    fn test_allow_from_publish_survives_crash_before_rename() {
+        // Negative control for the injected crash point: the same partial write
+        // that emptied the allowlist when it went through `set_len(0)` is
+        // harmless once the publish is a rename, because the partial bytes only
+        // ever reach a sibling temp file.
+        let (store, dir) = test_store();
+        store.add_allow_from("xmpp", "alice").unwrap();
+        store.add_allow_from("xmpp", "bob").unwrap();
+        let path = allow_from_path(dir.path(), "xmpp").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        // Crash after N bytes of the new payload: the temp file is left behind
+        // and the rename never happens.
+        for crash_after in [0usize, 10, 40, 70] {
+            let payload = serde_json::to_vec_pretty(&AllowFromStoreFile {
+                version: 1,
+                allow_from: vec!["alice".to_string(), "bob".to_string(), "eve".to_string()],
+            })
+            .unwrap();
+            let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            temp.write_all(&payload[..crash_after.min(payload.len())])
+                .unwrap();
+            temp.as_file().sync_all().unwrap();
+            // No `persist`: the process dies here.
+
+            assert_eq!(
+                store.read_allow_from("xmpp").unwrap(),
+                vec!["alice", "bob"],
+                "crash after {crash_after} B must leave the previous allowlist readable"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+
+        // The next grant still builds on the intact list.
+        store.add_allow_from("xmpp", "frank").unwrap();
+        assert_eq!(
+            store.read_allow_from("xmpp").unwrap(),
+            vec!["alice", "bob", "frank"]
+        );
+    }
+
+    #[test]
+    fn test_allow_from_is_never_observed_torn_by_unlocked_reader() {
+        // The old in-place `set_len(0)` + `write_all` window was observable by
+        // any reader that takes no lock. Publishing through a rename means an
+        // unlocked reader only ever sees a complete allowlist.
+        let (store, dir) = test_store();
+        // Every distinct entry must survive the concurrent rewrites.
+        const ENTRIES: usize = 64;
+        store.add_allow_from("xmpp", "user-a").unwrap();
+        store.add_allow_from("xmpp", "user-b").unwrap();
+        let path = allow_from_path(dir.path(), "xmpp").unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = stop.clone();
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut observed = 0u32;
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(content) = fs::read(&reader_path) {
+                    if let Err(e) = serde_json::from_slice::<AllowFromStoreFile>(&content) {
+                        return Err(format!("observed torn allowlist ({e}): {content:?}"));
+                    }
+                    observed += 1;
+                }
+            }
+            Ok(observed)
+        });
+
+        for i in 0..200 {
+            let entry = format!("user-{}", i % ENTRIES);
+            store.add_allow_from("xmpp", &entry).unwrap();
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let observed = reader.join().unwrap().expect("allowlist was observed torn");
+        assert!(observed > 0, "reader thread never read the allowlist");
+        assert_eq!(store.read_allow_from("xmpp").unwrap().len(), ENTRIES + 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_allow_from_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = test_store();
+        store.add_allow_from("xmpp", "alice").unwrap();
+
+        let mode = fs::metadata(allow_from_path(dir.path(), "xmpp").unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "allowlist must stay owner-only");
+    }
+
+    #[test]
+    fn test_read_allow_from_never_creates_files() {
+        // The read path stays read-only on disk: gating a DM must not create a
+        // lock file or an allowlist for a channel nobody has paired with.
+        let (store, dir) = test_store();
+        assert!(store.read_allow_from("xmpp").unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
