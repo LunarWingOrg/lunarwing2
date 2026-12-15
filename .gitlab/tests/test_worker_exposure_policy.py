@@ -1093,6 +1093,8 @@ class GuardDirectParserCoverageTests(unittest.TestCase):
         "test_a_non_dockerfile_mutation_is_caught",
         "test_every_shell_before_parser_integration_stays_on_the_guard",
         "test_the_gate_ignores_only_its_own_methods",
+        "test_the_retained_dockerfile_corpus_still_rejects_a_broken_dockerfile",
+        "test_the_retained_source_case_still_rejects_a_broken_non_dockerfile",
     })
 
     @classmethod
@@ -1133,6 +1135,23 @@ class GuardDirectParserCoverageTests(unittest.TestCase):
             for name, body in cls.method_bodies().items()
             if "self.run_parser(" in body
         }
+
+    def test_the_retained_dockerfile_corpus_still_rejects_a_broken_dockerfile(self):
+        # Acceptance control: a run_parser case that stops rejecting a broken
+        # Dockerfile for the intended reason must go red here.
+        self.assertIn("self.run_parser(self.root)", self.method_bodies()[
+            "test_dockerfile_without_compile_out_fails"
+        ])
+        self.assertIn("self.assertIn(\"compile-out\"", self.method_bodies()[
+            "test_dockerfile_without_compile_out_fails"
+        ])
+
+    def test_the_retained_source_case_still_rejects_a_broken_non_dockerfile(self):
+        # Acceptance control: the non-Dockerfile fixture case stays on the
+        # combined guard and keeps its own refusal reason.
+        body = self.method_bodies()["test_missing_share_pin_fails"]
+        self.assertIn("self.run_guard(self.root)", body)
+        self.assertIn('must pin "share": "disabled"', body)
 
     @staticmethod
     def non_dockerfile_writes(body: str) -> list[str]:
