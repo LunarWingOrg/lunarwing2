@@ -3910,6 +3910,269 @@ mod tests {
     #[cfg(feature = "libsql")]
     #[tokio::test]
     #[traced_test]
+    async fn quarantined_mission_publishes_an_operator_alert_at_boot() {
+        // WI#1185: the per-record WARN scrolls away with the boot log, so the
+        // drop was invisible without log access. The alert must name the record
+        // and its quarantine copy, carry only allowlisted diagnostics, and
+        // never repeat the stored content (WI#321 NY-18).
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-alert", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "alert project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "private goal text",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let mut raw: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&path)
+                .await
+                .expect("read mission")
+                .content,
+        )
+        .expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+        reloaded
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+
+        let alert_path = mission_quarantine_alert_path(&path);
+        let alert: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&alert_path)
+                .await
+                .expect("read quarantine alert")
+                .content,
+        )
+        .expect("alert json");
+        assert_eq!(alert["kind"], "mission.quarantined");
+        assert_eq!(alert["mission_path"], path.as_str());
+        assert_eq!(alert["mission_id"], mission.id.0.to_string());
+        assert_eq!(alert["error_kind"], "data");
+        assert_eq!(alert["field"], "cadence");
+        assert_eq!(alert["content_bytes"], raw.to_string().len());
+        assert_eq!(alert["boots_quarantined"], 1);
+        assert_eq!(alert["unchanged_since_first_quarantine"], false);
+        assert_eq!(
+            alert["quarantine_path"],
+            unparseable_mission_copy_path(&path, &raw.to_string()).as_str()
+        );
+        assert!(
+            alert["line"].as_u64().is_some_and(|line| line > 0),
+            "the alert must carry a real source position: {alert}"
+        );
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "mission record quarantined again",
+                    &path,
+                    &alert_path,
+                    "boots_quarantined=1",
+                ],
+            )?;
+            assert_no_log_carries_at_or_above(lines, "not-a-cadence", "WARN")?;
+            assert_no_log_carries_at_or_above(lines, "private goal text", "WARN")
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn unchanged_quarantined_mission_escalates_after_repeated_boots() {
+        // WI#1185: eight boots over the same bytes must read as "nobody
+        // repaired this", not as eight identical warnings. The tally advances
+        // only while the bytes are unchanged; changed bytes restart it.
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-tally", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "tally project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "keep watching",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let mut raw: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&path)
+                .await
+                .expect("read mission")
+                .content,
+        )
+        .expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        for expected in 1..=MISSION_QUARANTINE_ESCALATION_BOOTS {
+            let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+            reloaded
+                .load_state_from_workspace()
+                .await
+                .expect("reload engine state");
+            let tally: serde_json::Value = serde_json::from_str(
+                &workspace
+                    .read_primary(&mission_quarantine_tally_path(&path))
+                    .await
+                    .expect("read tally")
+                    .content,
+            )
+            .expect("tally json");
+            assert_eq!(
+                tally["boots"], expected,
+                "boot {expected} over unchanged bytes must advance the tally"
+            );
+        }
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "mission record unchanged since quarantine",
+                    &path,
+                    &mission_quarantine_alert_path(&path),
+                ],
+            )?;
+            assert_logged_count(
+                lines,
+                "WARN",
+                "mission record unchanged since quarantine",
+                1,
+            )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn repaired_mission_withdraws_its_quarantine_alert() {
+        // WI#1185: the recovery check. A record that loads again must not
+        // leave a standing alert telling the operator it is still dead.
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-repair", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "repair project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "keep watching",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let good = workspace
+            .read_primary(&path)
+            .await
+            .expect("read mission")
+            .content;
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&good).expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        let broken = HybridStore::new(Some(Arc::clone(&workspace)));
+        broken
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+        let alert_path = mission_quarantine_alert_path(&path);
+        assert!(
+            workspace
+                .read_primary(&alert_path)
+                .await
+                .is_ok_and(|doc| !doc.content.is_empty()),
+            "the broken boot must leave an alert"
+        );
+
+        workspace
+            .write(&path, &good)
+            .await
+            .expect("repair mission");
+        let repaired = HybridStore::new(Some(Arc::clone(&workspace)));
+        repaired
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+
+        assert!(
+            repaired
+                .load_mission(mission.id)
+                .await
+                .expect("load")
+                .is_some(),
+            "the repaired record must load"
+        );
+        for stale in [
+            alert_path,
+            mission_quarantine_tally_path(&path),
+        ] {
+            assert_eq!(
+                workspace.exists(&stale).await.expect("exists"),
+                false,
+                "{stale} must be withdrawn once the record loads again"
+            );
+        }
+        // The quarantine copy is evidence and must survive the repair.
+        assert_eq!(quarantined_copies(&workspace, &path).await.len(), 1);
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "INFO",
+                &[
+                    "mission quarantine alert withdrawn",
+                    &mission_quarantine_alert_path(&path),
+                ],
+            )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
     async fn missing_mission_field_warns_with_allowlisted_name_at_boot() {
         let (db, _temp_dir) = crate::testing::test_db().await;
         let workspace = Arc::new(Workspace::new_with_db("missing-mission-field-warn", db));
