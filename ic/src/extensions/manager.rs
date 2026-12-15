@@ -9035,7 +9035,10 @@ done
             .expect("failed-rebuild runtime")
             .restart_attempts = super::MCP_RESTART_MAX_ATTEMPTS - 1;
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // The retry must be scheduled before the second pass claims it: a
+        // supervisor pass is skipped outright while the previous task is still
+        // registered, and the health field alone does not prove the task ended.
+        supervise_mcp_and_wait(&manager, "fixture-failed-rebuild").await;
         wait_for_mcp_health(
             &manager,
             "fixture-failed-rebuild",
@@ -9056,7 +9059,10 @@ done
             .get_mut("fixture-failed-rebuild")
             .expect("retry runtime")
             .retry_after = Some(Instant::now());
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // The second pass restarts the fixture, which fails to initialize and
+        // opens the circuit; that completion is what the cleanup and
+        // persistence assertions below depend on.
+        supervise_mcp_and_wait(&manager, "fixture-failed-rebuild").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
         wait_for_mcp_health(
             &manager,
@@ -9077,6 +9083,17 @@ done
                 .has("fixture-failed-rebuild_ping")
                 .await
         );
+        // Bounded read of the completed operation's persisted side effect.
+        if let Err(error) = wait_for_mcp_circuit_persisted(
+            store.as_ref(),
+            "test",
+            "fixture-failed-rebuild",
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            panic!("{error}");
+        }
         let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store.as_ref(), "test")
             .await
             .expect("reload circuit-open fixture");
