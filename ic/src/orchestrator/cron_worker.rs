@@ -1369,15 +1369,37 @@ fn describe_outcome(outcome: &TickOutcome) -> String {
 
 /// Exponential backoff between chain links; returns false when shutdown
 /// fired during the wait.
+///
+/// WI#1182: `LUNARWING_CRON_TEST_BACKOFF_MS` compresses the *test-only*
+/// backoff schedule for integration tests that drive the full retry chain.
+/// A busy-retry budget of [`MAX_BUSY_RETRIES`] links otherwise costs
+/// 4+8+16+32+60 = 120s of pure sleeping per tick, which the multi-page and
+/// breaker cases pay in full. The seam shortens the *sleep* only: attempt
+/// numbering, budget exhaustion, classification and every persisted event are
+/// untouched. Unset (the production default) leaves the schedule unchanged.
 async fn backoff_sleep(attempt: u32, shutdown_rx: &mut broadcast::Receiver<()>) -> bool {
     let shift = attempt.min(5);
-    let delay = REENTRY_BACKOFF_BASE
-        .saturating_mul(1u32 << shift)
-        .min(REENTRY_BACKOFF_MAX);
+    let delay = match test_backoff_override() {
+        Some(cap) => cap,
+        None => REENTRY_BACKOFF_BASE
+            .saturating_mul(1u32 << shift)
+            .min(REENTRY_BACKOFF_MAX),
+    };
     tokio::select! {
         _ = tokio::time::sleep(delay) => true,
         _ = shutdown_rx.recv() => false,
     }
+}
+
+/// Test-only override for the chain-link backoff schedule (WI#1182). Returns
+/// `None` — the production schedule — unless the env var holds a positive
+/// millisecond count. Read per call so a test binary can scope it to one
+/// case; `0` and unparseable values are ignored rather than collapsing the
+/// wait to nothing.
+fn test_backoff_override() -> Option<Duration> {
+    let raw = std::env::var("LUNARWING_CRON_TEST_BACKOFF_MS").ok()?;
+    let millis = raw.trim().parse::<u64>().ok().filter(|ms| *ms > 0)?;
+    Some(Duration::from_millis(millis))
 }
 
 /// Wait (bounded) for a cancelled tick job to reach a terminal state so the
