@@ -78,24 +78,22 @@ const TEST_BOUND: Duration = Duration::from_secs(90);
 /// *behavior* use their own short deadlines instead of this constant.
 const MOCK_TASK_TIMEOUT_MS: u64 = 60_000;
 
-/// Negative-wait bound for assertions that no further dispatch arrives. Kept
-/// small on purpose: these tests pass by waiting the full window, so they must
-/// not pay the generous [`TEST_BOUND`].
-const NO_DISPATCH_BOUND: Duration = Duration::from_secs(15);
-
 /// Compressed chain-link backoff handed to the supervisor through
 /// `LUNARWING_CRON_TEST_BACKOFF_MS` (WI#1182). The production schedule is
 /// 4+8+16+32+60s across a full busy-retry budget, so every case that drives
 /// the chain to exhaustion used to sleep ~120s of real time.
 const FAST_CHAIN_BACKOFF_MS: u64 = 50;
 
-/// Sub-second negative window used only where the chain's terminal state is
-/// *also* asserted (WI#1182). A bare negative wait cannot prove "no further
-/// dispatch", because the earliest illegal re-dispatch is one 5s watch poll
-/// plus one chain backoff away — so those waits stay at
-/// [`NO_DISPATCH_BOUND`]. When the test additionally proves the chain already
-/// ended (breaker counter, pause flag, persisted `cron_tick_end`), the window
-/// only has to cover the scheduling hop, not the backoff schedule.
+/// Negative-wait bound for assertions that no further dispatch arrives
+/// (WI#1182). Kept small on purpose: these tests pass by waiting the full
+/// window, so they must not pay the generous [`TEST_BOUND`].
+///
+/// Every caller first waits for a positive terminal signal (recorded
+/// abandonment or evicted link context). That proof is what makes a short
+/// window sound: a bare negative wait cannot exclude an illegal re-dispatch,
+/// because the earliest one is a 5s watch poll plus a chain backoff away —
+/// hence the 15-30s windows this replaced. Once the chain is provably over,
+/// the window only has to cover the scheduling hop.
 const TERMINAL_NEGATIVE_BOUND: Duration = Duration::from_millis(500);
 
 // ── Mock worker ─────────────────────────────────────────────────────
