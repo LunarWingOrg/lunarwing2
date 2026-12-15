@@ -1317,7 +1317,9 @@ impl HybridStore {
         // Once per escalation window rather than every boot: the alert
         // document already carries the standing count, so repeating the
         // escalation line on each boot only adds noise to the same log the
-        // per-record drop WARN already occupies.
+        // per-record drop WARN already occupies. The count itself is unbounded
+        // and saturating, so a record that never gets repaired keeps its real
+        // age in the alert.
         if unchanged && boots.is_multiple_of(MISSION_QUARANTINE_ESCALATION_BOOTS) {
             warn!(
                 path = ?path,
@@ -1910,9 +1912,10 @@ fn content_sha256(content: &str) -> String {
 
 /// File name shared by a mission record's alert and its boot tally (WI#1185).
 ///
-/// Derived from the record's own path, so every distinct record gets its own
-/// file, and a repair that changes the path simply leaves the old alert for
-/// the next boot's recovery check to withdraw.
+/// Derived from the record's own path, so two distinct records never share an
+/// alert. A record that is repaired in place keeps its path and has its alert
+/// withdrawn by the recovery check; a record whose *path* changes leaves the
+/// old alert behind, which an operator removes by hand.
 fn mission_quarantine_stem(path: &str) -> String {
     let digest = content_sha256(path);
     let suffix: String = digest.chars().take(16).collect();
@@ -4058,7 +4061,8 @@ mod tests {
     async fn unchanged_quarantined_mission_escalates_after_repeated_boots() {
         // WI#1185: eight boots over the same bytes must read as "nobody
         // repaired this", not as eight identical warnings. The tally advances
-        // only while the bytes are unchanged; changed bytes restart it.
+        // only while the bytes are unchanged, and the escalation repeats once
+        // per window rather than on every boot after the threshold.
         let (db, _temp_dir) = crate::testing::test_db().await;
         let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-tally", db));
         let store = HybridStore::new(Some(Arc::clone(&workspace)));
@@ -4092,7 +4096,8 @@ mod tests {
             .await
             .expect("corrupt mission");
 
-        for expected in 1..=MISSION_QUARANTINE_ESCALATION_BOOTS {
+        let windows = 2;
+        for expected in 1..=MISSION_QUARANTINE_ESCALATION_BOOTS * windows {
             let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
             reloaded
                 .load_state_from_workspace()
@@ -4126,9 +4131,83 @@ mod tests {
                 lines,
                 "WARN",
                 "mission record unchanged since quarantine",
-                1,
+                windows,
             )
         });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn changed_quarantined_mission_restarts_its_escalation_tally() {
+        // WI#1185: the alert is deduplicated by content. A record that is
+        // touched but still broken is a new quarantine, not the same one, so
+        // the tally restarts and must not inherit the old boot count.
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-restart", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "restart project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "keep watching",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let mut raw: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&path)
+                .await
+                .expect("read mission")
+                .content,
+        )
+        .expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        for _ in 0..MISSION_QUARANTINE_ESCALATION_BOOTS {
+            let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+            reloaded
+                .load_state_from_workspace()
+                .await
+                .expect("reload engine state");
+        }
+
+        raw["cadence"] = serde_json::json!("still-not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("change the corrupt mission");
+        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+        reloaded
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+
+        let alert: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&mission_quarantine_alert_path(&path))
+                .await
+                .expect("read alert")
+                .content,
+        )
+        .expect("alert json");
+        assert_eq!(
+            alert["boots_quarantined"], 1,
+            "changed bytes must restart the tally"
+        );
+        assert_eq!(alert["unchanged_since_first_quarantine"], false);
     }
 
     #[cfg(feature = "libsql")]
