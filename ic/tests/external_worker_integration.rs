@@ -4448,11 +4448,7 @@ async fn await_tick_link_evicted(cm: &ContextManager, job_id: Uuid, message: &st
 /// reaching `expected` only happens after `after_tick` recorded an
 /// `Abandoned` tick end, which the chain emits after it has stopped
 /// dispatching (WI#1182).
-async fn await_consecutive_abandoned(
-    mgr: &ExternalWorkerManager,
-    expected: u32,
-    message: &str,
-) {
+async fn await_consecutive_abandoned(mgr: &ExternalWorkerManager, expected: u32, message: &str) {
     let reached = tokio::time::timeout(TEST_BOUND, async {
         loop {
             let status = mgr
@@ -4857,12 +4853,7 @@ async fn cron_busy_rejection_retries_without_spending_reentry_budget() {
     // re-entry cap: no third link is dispatched. Wait for the abandonment to be
     // recorded first — that proves the chain ended, so no illegal third link
     // can still be waiting behind a backoff (WI#1182).
-    await_consecutive_abandoned(
-        &mgr,
-        1,
-        "a tick at its re-entry cap must be abandoned",
-    )
-    .await;
+    await_consecutive_abandoned(&mgr, 1, "a tick at its re-entry cap must be abandoned").await;
     assert_no_dispatch(
         &mut request_rx,
         TERMINAL_NEGATIVE_BOUND,
