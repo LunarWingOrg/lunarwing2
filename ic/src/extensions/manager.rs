@@ -7131,6 +7131,12 @@ while IFS= read -r line; do
         if [ -n "$MCP_FAIL_RESTART_DELAY" ]; then
           sleep "$MCP_FAIL_RESTART_DELAY"
         fi
+        if [ -n "$MCP_FAIL_HOLD_DIR" ]; then
+          printf '%s\n' "$$" > "$MCP_FAIL_HOLD_DIR/pid"
+          while [ ! -e "$MCP_FAIL_HOLD_DIR/release" ]; do
+            sleep 0.05
+          done
+        fi
         printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"fixture restart failure"}}'
         exit 18
       fi
@@ -9086,6 +9092,12 @@ done
                 .count(),
             1
         );
+        // Distinguishes the intended failed-restart fixture branch from any
+        // other initialization failure before the retry runs.
+        assert!(
+            !fail_path.exists(),
+            "failed-restart marker must not exist before the retry"
+        );
         manager
             .active_mcp_servers
             .write()
@@ -9098,6 +9110,10 @@ done
         // persistence assertions below depend on.
         supervise_mcp_and_wait(&manager, "fixture-failed-rebuild").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
+        assert!(
+            fail_path.exists(),
+            "second start must enter the failed-restart branch"
+        );
         wait_for_mcp_health(
             &manager,
             "fixture-failed-rebuild",
@@ -9512,6 +9528,12 @@ done
         let (store, dir) = make_test_store().await;
         let script_path = write_mcp_lifecycle_fixture(&dir);
         let starts_path = dir.path().join("mcp-delayed-rebuild-starts.log");
+        let fail_once_path = dir.path().join("mcp-delayed-rebuild-fail-once");
+        // The handshake hold directory exists before install because the
+        // child environment is captured when the transport is built. The
+        // release file appears only after the held assertions ran.
+        let hold_dir = dir.path().join("mcp-delayed-rebuild-hold");
+        std::fs::create_dir_all(&hold_dir).expect("create hold dir");
         let manager = Arc::new(make_test_manager_with_dirs(
             None,
             dir.path().join("tools"),
@@ -9534,12 +9556,13 @@ done
                         ),
                         (
                             "MCP_FAIL_RESTART_ONCE_FILE".to_string(),
-                            dir.path()
-                                .join("mcp-delayed-rebuild-fail-once")
-                                .to_string_lossy()
-                                .into_owned(),
+                            fail_once_path.to_string_lossy().into_owned(),
                         ),
                         ("MCP_FAIL_RESTART_DELAY".to_string(), "2".to_string()),
+                        (
+                            "MCP_FAIL_HOLD_DIR".to_string(),
+                            hold_dir.to_string_lossy().into_owned(),
+                        ),
                     ]),
                 ),
                 "test",
@@ -9561,6 +9584,13 @@ done
 
         supervise_mcp_and_wait(&manager, NAME).await;
         wait_for_mcp_health(&manager, NAME, McpRuntimeHealth::RetryPending).await;
+        // The failure marker precedes the reply, so it proves only that the
+        // failed-initialization branch was entered, not that cleanup or
+        // persistence ran.
+        assert!(
+            fail_once_path.exists(),
+            "first pass must enter the failed-restart branch"
+        );
         manager
             .active_mcp_servers
             .write()
@@ -9572,8 +9602,29 @@ done
         wait_for_mcp_recovery_idle(&manager, NAME, MCP_TEST_RECOVERY_IDLE_TIMEOUT)
             .await
             .expect("first pass completes");
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
-        wait_for_mcp_start_count(&starts_path, 2).await;
+
+        // Handshake: the second start holds its failing reply at the marker
+        // (release file absent) until the held assertions ran, instead of
+        // racing the fixture's two-second failure delay.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(&manager).supervise_mcp_runtimes_once(),
+        )
+        .await
+        .expect("circuit pass did not return");
+        let pid_file = hold_dir.join("pid");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match std::fs::read_to_string(&pid_file) {
+                    Ok(pid) if !pid.trim().is_empty() => break,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("failed rebuild never entered the hold arm");
+        // While the reply is held the child is genuinely in flight, so the
+        // cleanup assertion below is checked against a live transport.
         assert!(
             !manager
                 .mcp_process_manager
@@ -9582,6 +9633,20 @@ done
                 .is_empty(),
             "cleanup must not be asserted while the rebuild is still in flight"
         );
+        assert_eq!(
+            manager.mcp_process_manager.state(NAME).await,
+            Ok(crate::tools::mcp::McpProcessState::Running),
+            "held fixture child must still be a running transport"
+        );
+        let release = hold_dir.join("release");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !release.exists() {
+                std::fs::write(&release, "").expect("release hold");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("release signal never reached the child");
         wait_for_mcp_recovery_idle(&manager, NAME, MCP_TEST_RECOVERY_IDLE_TIMEOUT)
             .await
             .expect("circuit pass completes");
