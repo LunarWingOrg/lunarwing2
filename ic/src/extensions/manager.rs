@@ -9584,12 +9584,12 @@ done
 
         supervise_mcp_and_wait(&manager, NAME).await;
         wait_for_mcp_health(&manager, NAME, McpRuntimeHealth::RetryPending).await;
-        // The failure marker precedes the reply, so it proves only that the
-        // failed-initialization branch was entered, not that cleanup or
-        // persistence ran.
+        // Distinguishes the intended fixture branch from another
+        // initialization failure; the marker precedes the reply and so cannot
+        // prove cleanup or persistence.
         assert!(
-            fail_once_path.exists(),
-            "first pass must enter the failed-restart branch"
+            !fail_once_path.exists(),
+            "failed-restart marker must not exist before the retry"
         );
         manager
             .active_mcp_servers
@@ -9633,9 +9633,11 @@ done
                 .is_empty(),
             "cleanup must not be asserted while the rebuild is still in flight"
         );
-        assert_eq!(
-            manager.mcp_process_manager.state(NAME).await,
-            Ok(crate::tools::mcp::McpProcessState::Running),
+        assert!(
+            matches!(
+                manager.mcp_process_manager.state(NAME).await,
+                Ok(crate::tools::mcp::McpProcessState::Running)
+            ),
             "held fixture child must still be a running transport"
         );
         let release = hold_dir.join("release");
@@ -9685,6 +9687,158 @@ done
             .deactivate(NAME, "test")
             .await
             .expect("deactivate delayed-rebuild fixture");
+    }
+
+    /// WI#1184 negative control: the persistence wait must fail when the
+    /// completed operation's only defect is a refused settings write, not an
+    /// unfinished recovery task.
+    #[cfg(all(unix, feature = "libsql"))]
+    #[tokio::test]
+    async fn test_stdio_mcp_missing_persistence_write_fails_wait_after_cleanup() {
+        use crate::tools::mcp::McpServerConfig;
+
+        // The fault handle owns the database the manager uses, so the
+        // refusal trigger fires on the same settings rows recovery writes.
+        let fault = crate::testing::FaultInjectingTestDb::new().await;
+        let store = fault.database();
+        let fixture_dir = tempfile::tempdir().expect("temp dir for missing-write fixture");
+        let dir = &fixture_dir;
+        let script_path = write_mcp_lifecycle_fixture(dir);
+        let starts_path = dir.path().join("mcp-missing-write-starts.log");
+        let manager = Arc::new(make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(Arc::clone(&store)),
+        ));
+        manager
+            .install_mcp_config(
+                McpServerConfig::new_stdio(
+                    "fixture-missing-write",
+                    script_path.to_string_lossy(),
+                    vec![starts_path.to_string_lossy().into_owned()],
+                    HashMap::from([
+                        (
+                            "MCP_CRASH_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-missing-write-crash-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        (
+                            "MCP_FAIL_RESTART_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-missing-write-fail-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    ]),
+                ),
+                "test",
+            )
+            .await
+            .expect("install missing-write fixture");
+        manager
+            .activate("fixture-missing-write", "test")
+            .await
+            .expect("activate missing-write fixture");
+        wait_for_mcp_exit(&manager, "fixture-missing-write").await;
+        manager
+            .active_mcp_servers
+            .write()
+            .await
+            .get_mut("fixture-missing-write")
+            .expect("missing-write runtime")
+            .restart_attempts = super::MCP_RESTART_MAX_ATTEMPTS - 1;
+
+        supervise_mcp_and_wait(&manager, "fixture-missing-write").await;
+        wait_for_mcp_health(
+            &manager,
+            "fixture-missing-write",
+            McpRuntimeHealth::RetryPending,
+        )
+        .await;
+        manager
+            .active_mcp_servers
+            .write()
+            .await
+            .get_mut("fixture-missing-write")
+            .expect("missing-write retry runtime")
+            .retry_after = Some(Instant::now());
+
+        // The failed rebuild's settings row already exists (install persisted
+        // it), so the refusal trigger only has to guard UPDATE.
+        fault
+            .execute_batch(
+                "CREATE TRIGGER refuse_circuit_write BEFORE UPDATE OF value ON settings
+                 WHEN NEW.key = 'mcp_servers' AND NEW.value LIKE '%recovery_circuit_open\":true%'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'refused circuit write');
+                 END;",
+            )
+            .await;
+
+        supervise_mcp_and_wait(&manager, "fixture-missing-write").await;
+        wait_for_mcp_start_count(&starts_path, 2).await;
+        wait_for_mcp_health(
+            &manager,
+            "fixture-missing-write",
+            McpRuntimeHealth::CircuitOpen,
+        )
+        .await;
+        assert!(
+            manager
+                .mcp_process_manager
+                .managed_servers()
+                .await
+                .is_empty()
+        );
+        assert!(!manager.tool_registry.has("fixture-missing-write_ping").await);
+        // The recovery operation completed with the write refused, so a
+        // successful reload must show the flag still false and the bounded
+        // persistence wait must fail.
+        let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store.as_ref(), "test")
+            .await
+            .expect("reload after refused write");
+        assert!(
+            !stored
+                .get("fixture-missing-write")
+                .expect("stored missing-write fixture")
+                .recovery_circuit_open
+        );
+        assert!(
+            wait_for_mcp_circuit_persisted(
+                store.as_ref(),
+                "test",
+                "fixture-missing-write",
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err(),
+            "persistence wait must fail when the write is refused"
+        );
+
+        // Releasing the fault lets the flag land through the same production
+        // persistence path, proving the refusal above was the only difference.
+        fault
+            .execute_batch("DROP TRIGGER refuse_circuit_write;")
+            .await;
+        manager
+            .persist_mcp_recovery_circuit_open("test", "fixture-missing-write")
+            .await
+            .expect("persist circuit after releasing the fault");
+        wait_for_mcp_circuit_persisted(
+            store.as_ref(),
+            "test",
+            "fixture-missing-write",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("flag persists once the write succeeds");
+        manager
+            .deactivate("fixture-missing-write", "test")
+            .await
+            .expect("deactivate missing-write fixture");
     }
 
     /// WI#1184 negative control: both waits must fail when the recovery
