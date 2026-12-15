@@ -530,8 +530,7 @@ class SourceRoundTripTests(unittest.TestCase):
     Crucible's Run 738 note on WI#1180: a mapping handed straight to
     ``map_skill`` is already past the point where ``yaml.safe_load`` rewrote
     ``version: 1.10`` into the float ``1.1``, so these tests must start from
-    the file text. They also assert against LunarWing's own parser — what
-    ``serde_norway`` would hand ``SkillManifest`` (``ic/src/skills/mod.rs``).
+    the file text. These checks read the emitted manifest back with PyYAML.
     """
 
     def _map_source(self, fields: str):
@@ -553,6 +552,31 @@ class SourceRoundTripTests(unittest.TestCase):
         self.assertEqual(
             yaml.safe_load(_frontmatter_of(row.skill_md))["version"], "1.10"
         )
+
+    def test_numeric_budget_and_text_version_round_trip_together(self) -> None:
+        for literal, expected in (("0x40", 64), ("0b1000000", 64), ("0x1000", 4096)):
+            for template in ("max_context_tokens: %s", "activation: {keywords: [deploy], max_context_tokens: %s}"):
+                with self.subTest(literal=literal, template=template):
+                    def mapped(value):
+                        row = self._map_source("version: 1.10\n" + template % value)
+                        return yaml.safe_load(_frontmatter_of(row.skill_md))
+
+                    manifest = mapped(literal)
+                    self.assertEqual(manifest["version"], "1.10")
+                    self.assertEqual(manifest["activation"]["max_context_tokens"], expected)
+                    self.assertEqual(manifest, mapped(expected))
+
+    def test_merged_fields_and_explicit_siblings_keep_source_text(self) -> None:
+        row = self._map_source(
+            "<<: {version: 1.10, max_context_tokens: 0x40}\n"
+            "metadata: {openclaw: {requires: {<<: {config: [off], env: [ENV]}, bins: [ON, 0010]}}}"
+        )
+        manifest = yaml.safe_load(_frontmatter_of(row.skill_md))
+        self.assertEqual(manifest["version"], "1.10")
+        self.assertEqual(manifest["activation"]["max_context_tokens"], 64)
+        self.assertEqual(manifest["metadata"]["openclaw"]["requires"], {
+            "config": ["off"], "env": ["ENV"], "bins": ["ON", "0010"]
+        })
 
     def test_quoted_and_dotted_versions_are_unchanged(self) -> None:
         for source, expected in (

@@ -96,12 +96,11 @@ that skill with a warning identifying the source. `skills_mapper_tests.py`
 checks the emitted manifest against `yaml.safe_load`, including disk-backed
 Unicode cases, and retains the old quoting rule as a negative control.
 
-**Known gap — version is read as a resolved YAML value.** `skills_extract.parse_frontmatter`
-loads the *source* frontmatter with `yaml.safe_load`, so an unquoted source
-`version: 1.10` arrives as the float `1.1` and is emitted as `1.1` (quoting on
-the write side cannot recover the lost digit). Only a quoted source
-`version: '1.10'` survives; `1.2.3` is unaffected. Fixing it means preserving
-the source scalar as text at load time — tracked separately from WI#1175.
+**Source scalar types.** With PyYAML, the extractor preserves `version: 1.10`
+as the string `1.10` and keeps prerequisite names such as `ON` and `0010`
+as written, including in merged mappings. `max_context_tokens` uses the
+resolved numeric value both at the top level and inside `activation`, so
+`0x40` and `64` give the same 64-token budget.
 
 **Archived skills.** Dot-directories at the skills root (`.archive/`, ...) hold
 retired skills and are **skipped by default** — importing them would resurrect

@@ -221,7 +221,7 @@ class FrontmatterTests(unittest.TestCase):
             "---\nbase: &b {x: 1}\nd: {<<: *b, y: 2}\n---\nBody\n"
         )
         self.assertIsNone(warn)
-        self.assertEqual(fm["d"], {"x": 1, "y": "2"})
+        self.assertEqual(fm["d"], {"x": "1", "y": "2"})
 
     def test_structure_errors_still_reported(self) -> None:
         for text, needle in (
