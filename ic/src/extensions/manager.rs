@@ -9564,7 +9564,12 @@ done
                 .await
                 .is_empty()
         );
-        assert!(!manager.tool_registry.has("fixture-delayed-rebuild_ping").await);
+        assert!(
+            !manager
+                .tool_registry
+                .has("fixture-delayed-rebuild_ping")
+                .await
+        );
         wait_for_mcp_circuit_persisted(store.as_ref(), "test", NAME, Duration::from_secs(5))
             .await
             .expect("persisted circuit");
