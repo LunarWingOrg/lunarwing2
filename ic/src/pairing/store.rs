@@ -755,6 +755,14 @@ impl PairingStore {
         path: &Path,
         requests: &[PairingRequest],
     ) -> Result<(), PairingStoreError> {
+        // The child test process dies at the first attempt to retire the
+        // request. Reopening must show the prior snapshot AND the new grant.
+        #[cfg(test)]
+        if std::env::var_os("LUNARWING_TEST_CHILD_BASE_DIR").as_deref()
+            == Some(self.base_dir.as_os_str())
+        {
+            std::process::exit(77);
+        }
         let store = PairingStoreFile {
             version: 1,
             requests: requests.to_vec(),
@@ -1688,6 +1696,177 @@ mod tests {
         store.upsert_request("xmpp", "user123", None).unwrap();
         let approved = store.approve("xmpp", "BADCODE1").unwrap();
         assert!(approved.is_none());
+    }
+
+    #[test]
+    fn test_approve_grant_failure_keeps_request_pending_and_code_valid() {
+        // An allowlist write that fails must not consume the code: the sender
+        // stays unapproved and the request stays pending so a retry can finish.
+        let (store, dir) = test_store();
+        let dave = store.upsert_request("xmpp", "dave", None).unwrap();
+        store.upsert_request("xmpp", "erin", None).unwrap();
+
+        // A directory at the allowlist path makes the locked open fail.
+        fs::create_dir(allow_from_path(dir.path(), "xmpp").unwrap()).unwrap();
+        let err = store.approve("xmpp", &dave.code).unwrap_err();
+        assert!(matches!(err, PairingStoreError::Io(_)), "got {err:?}");
+
+        fs::remove_dir(allow_from_path(dir.path(), "xmpp").unwrap()).unwrap();
+
+        let ids: Vec<String> = store
+            .list_pending("xmpp")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["dave", "erin"],
+            "request must survive a failed grant"
+        );
+        assert!(store.read_allow_from("xmpp").unwrap().is_empty());
+        assert!(
+            !approve_attempts_path(dir.path(), "xmpp").unwrap().exists(),
+            "a failed grant must not spend a rate-limit slot"
+        );
+
+        // The same code still works once the allowlist is writable again.
+        let approved = store.approve("xmpp", &dave.code).unwrap().unwrap();
+        assert_eq!(approved.id, "dave");
+        assert_eq!(store.read_allow_from("xmpp").unwrap(), vec!["dave"]);
+        assert_eq!(store.list_pending("xmpp").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_approve_retry_after_lost_cleanup_is_idempotent_and_free() {
+        // The post-crash state: the sender already reached allowFrom but the
+        // pending request was never retired. Retrying the same code must finish
+        // the cleanup, keep exactly one grant and spend no rate-limit slot.
+        let (store, dir) = test_store();
+        store.add_allow_from("xmpp", "carol").unwrap();
+        store.add_allow_from("xmpp", "dave").unwrap();
+        let dave = store.upsert_request("xmpp", "dave", None).unwrap();
+        store.upsert_request("xmpp", "erin", None).unwrap();
+
+        let approved = store.approve("xmpp", &dave.code).unwrap().unwrap();
+        assert_eq!(approved.id, "dave");
+        assert_eq!(
+            store.read_allow_from("xmpp").unwrap(),
+            vec!["carol", "dave"]
+        );
+
+        let ids: Vec<String> = store
+            .list_pending("xmpp")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec!["erin"], "only the approved row is retired");
+        assert!(
+            !approve_attempts_path(dir.path(), "xmpp").unwrap().exists(),
+            "a consumed-and-found code must never be charged a failed attempt"
+        );
+    }
+
+    #[test]
+    fn test_approve_unknown_code_still_spends_a_slot() {
+        // Guard against over-correcting: a code that matches no pending request
+        // is still a failed attempt.
+        let (store, dir) = test_store();
+        store.upsert_request("xmpp", "dave", None).unwrap();
+        assert!(store.approve("xmpp", "WRONG01").unwrap().is_none());
+        let path = approve_attempts_path(dir.path(), "xmpp").unwrap();
+        let data: ApproveAttemptsFile =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(data.failed_at.len(), 1);
+    }
+
+    /// Child half of `test_process_exit_between_grant_and_cleanup_recovers_on_retry`.
+    ///
+    /// Inert unless the parent passes the fixture directory, so an ordinary
+    /// test run stays quiet. The parent re-executes the test binary with
+    /// `--exact` on this name, which makes the crash seam live.
+    #[test]
+    fn child_approve_exits_after_grant() {
+        let Some(dir) = std::env::var_os("LUNARWING_TEST_CHILD_BASE_DIR") else {
+            return;
+        };
+        let store = PairingStore::with_base_dir(PathBuf::from(dir));
+        let code = store
+            .list_pending("xmpp")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "dave")
+            .expect("dave must be pending")
+            .code;
+        let _ = store.approve("xmpp", &code);
+        unreachable!("approve must have exited the process at the crash seam");
+    }
+
+    #[test]
+    fn test_process_exit_between_grant_and_cleanup_recovers_on_retry() {
+        // A real process death in the window between the durable allowlist
+        // grant and the pending-request cleanup. The old consume-then-grant
+        // order lost both the code and the approval here.
+        let (store, dir) = test_store();
+        store.add_allow_from("xmpp", "carol").unwrap();
+        let dave = store.upsert_request("xmpp", "dave", None).unwrap();
+        store.upsert_request("xmpp", "erin", None).unwrap();
+        let snapshot = pairing_path(dir.path(), "xmpp").unwrap();
+        let before = fs::read(&snapshot).unwrap();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pairing::store::tests::child_approve_exits_after_grant",
+            ])
+            .env_clear()
+            .env("LUNARWING_TEST_CHILD_BASE_DIR", dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(77),
+            "child must die at the grant/cleanup boundary"
+        );
+
+        // Reopen the store the way a restarted daemon would.
+        assert_eq!(fs::read(snapshot).unwrap(), before);
+        let reopened = PairingStore::with_base_dir(dir.path().to_path_buf());
+        let allow = reopened.read_allow_from("xmpp").unwrap();
+        assert_eq!(allow, vec!["carol", "dave"], "grant must survive the crash");
+
+        let pending = reopened.list_pending("xmpp").unwrap();
+        assert_eq!(pending.len(), 2, "no request may be consumed by the crash");
+
+        let code = pending
+            .iter()
+            .find(|r| r.id == "dave")
+            .expect("dave must still be pending")
+            .code
+            .clone();
+        assert_eq!(code, dave.code);
+        let approved = reopened
+            .approve("xmpp", &code)
+            .unwrap()
+            .expect("retrying the same code must complete");
+        assert_eq!(approved.id, "dave");
+
+        assert_eq!(
+            reopened.read_allow_from("xmpp").unwrap(),
+            vec!["carol", "dave"]
+        );
+        let ids: Vec<String> = reopened
+            .list_pending("xmpp")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec!["erin"]);
+        assert!(
+            !approve_attempts_path(dir.path(), "xmpp").unwrap().exists(),
+            "the crash retry must not spend a rate-limit slot"
+        );
     }
 
     #[test]

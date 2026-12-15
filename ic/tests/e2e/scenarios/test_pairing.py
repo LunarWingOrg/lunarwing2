@@ -5,7 +5,7 @@ approving codes, and error handling.
 """
 
 import httpx
-from helpers import AUTH_TOKEN
+from helpers import AUTH_TOKEN, SEL
 
 
 def _headers():
@@ -33,6 +33,24 @@ async def test_pairing_list_returns_empty_for_unknown_channel(lunarwing_server):
     else:
         # 404 or similar is fine for non-existent channel
         assert r.status_code in (404, 400)
+
+
+async def test_approval_toast_preserves_cleanup_status(page):
+    """A successful grant can still require operator cleanup."""
+    messages = (
+        "Pairing approved.",
+        "Pairing approved; access is active. Pending request cleanup failed. "
+        "Retry the same code if still pending and unexpired.",
+    )
+    replies = iter(messages)
+
+    async def respond(route):
+        await route.fulfill(json={"success": True, "message": next(replies)})
+
+    await page.route("**/api/pairing/test-channel/approve", respond)
+    for message in messages:
+        await page.evaluate("approvePairing('test-channel', 'TESTCODE', null)")
+        await page.locator(SEL["toast"], has_text=message).wait_for(state="visible")
 
 
 async def test_approve_invalid_code_rejected(lunarwing_server):
