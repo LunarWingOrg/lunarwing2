@@ -223,6 +223,10 @@ SOURCE_REVISION=$CI_COMMIT_SHA"
         # WI#1159: source_ref is the commit 2.9.0 was published from (the
         # upstream tag peels to it and the npm provenance statement names it),
         # so the lane's provenance record carries a commit, not an npm version.
+        # WI#1190: kimi-cli/source-ref.json and kimi-cli/verify-source-ref.mjs
+        # are COPYed into both stages; the map ties that commit to
+        # KIMI_CODE_VERSION and the gate enforces it inside the image, so both
+        # are build inputs and must hash into worker-inputs.sha256.
         input_files='kimicode4lunarwing/Dockerfile
 kimicode4lunarwing/entrypoint.sh
 kimicode4lunarwing/entrypoint-split.sh
@@ -234,6 +238,8 @@ kimicode4lunarwing/config/config.toml
 kimicode4lunarwing/hooks/headless_command_guard.mjs
 kimicode4lunarwing/kimi-cli/package.json
 kimicode4lunarwing/kimi-cli/package-lock.json
+kimicode4lunarwing/kimi-cli/source-ref.json
+kimicode4lunarwing/kimi-cli/verify-source-ref.mjs
 kimicode4lunarwing/scripts/package.json
 kimicode4lunarwing/scripts/package-lock.json
 kimicode4lunarwing/scripts/tsconfig.json

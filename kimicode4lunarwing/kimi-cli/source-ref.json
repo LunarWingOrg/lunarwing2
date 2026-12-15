@@ -1,0 +1,11 @@
+{
+ "package": "@moonshot-ai/kimi-code",
+ "releases": {
+  "2.9.0": {
+   "source_ref": "914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58",
+   "tarball": "https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-2.9.0.tgz",
+   "integrity": "sha512-E4S0jzSagEeaTvPXrE7VBgiZcKxo0XkXhry2hrfZVZFZ34BX0z9MFXNjGFwk0jPsENobfPzCrKhdyyvv/4lUEw==",
+   "resolved_from": "npm SLSA provenance statement for 2.9.0 names this gitCommit in resolvedDependencies, built from refs/heads/release/2026-12-03; the upstream tag @moonshot-ai/kimi-code@2.9.0 peels to the same commit"
+  }
+ }
+}
