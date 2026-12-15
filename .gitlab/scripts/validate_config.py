@@ -3702,6 +3702,27 @@ def validate_worker_input_manifest(errors: list[str]) -> None:
                 f"kimi worker-inputs manifest omits {relative!r}; the Dockerfile's "
                 "COPY scripts/*.ts makes every bridge source a build input"
             )
+    # WI#1190: the in-image source-ref gate runs as part of the builder's
+    # in-build `npm test`, which node --test resolves by name from
+    # scripts/package.json; a suite the script names but the manifest omits
+    # would ship unhashed into worker-inputs.sha256, so bind the two lists.
+    lane_package = ROOT / "kimicode4lunarwing" / "scripts" / "package.json"
+    if lane_package.is_file():
+        try:
+            lane_scripts = json.loads(lane_package.read_text(encoding="utf-8")).get("scripts", {})
+        except (OSError, json.JSONDecodeError):
+            lane_scripts = {}  # the lane's own npm ci reports a broken package.json
+        test_command = lane_scripts.get("test", "")
+        for token in test_command.split():
+            if not token.endswith("_test.js"):
+                continue
+            relative = f"kimicode4lunarwing/scripts/{token[:-3]}.ts"
+            if relative not in kimi_inputs:
+                errors.append(
+                    f"kimi worker-inputs manifest omits {relative!r}; the in-build "
+                    "`npm test` runs its compiled suite, so every named suite is a "
+                    "build input"
+                )
 
 
 def git_tracked_lockfiles() -> set[str] | None:
