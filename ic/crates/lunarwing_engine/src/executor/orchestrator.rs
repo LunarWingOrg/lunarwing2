@@ -44,7 +44,7 @@ use crate::types::message::{MessageRole, ThreadMessage};
 use crate::types::project::ProjectId;
 use crate::types::provenance::Provenance;
 use crate::types::shared_owner_id;
-use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
+use crate::types::step::{ActionCall, ActionResult, LlmResponse, StepId, TokenUsage};
 use crate::types::thread::{Thread, ThreadState, ThreadType};
 
 use super::llm_stream::{LlmStreamDelta, collect_llm_stream};
@@ -1895,6 +1895,132 @@ async fn handle_execute_actions_parallel(
     )))
 }
 
+/// Result field carrying the bounded failure category of a failed tool call.
+///
+/// WI#1186: the `no_progress` terminal named only the failing action, so it
+/// read like an iteration-limit failure and hid the per-call cause.
+pub(crate) const FAILURE_CATEGORY_FIELD: &str = "failure_category";
+
+/// The bounded, value-free failure vocabulary (WI#1186).
+///
+/// The orchestrator only ever renders a token from this fixed set, so no tool
+/// output, path, or credential can ride the classification into operator text.
+pub(crate) const FAILURE_CATEGORIES: [&str; 7] = [
+    "timeout",
+    "db_lock",
+    "denied",
+    "invalid_input",
+    "not_found",
+    "unavailable",
+    "internal",
+];
+
+/// Ordered (needle, category) rules. First match wins.
+const FAILURE_RULES: &[(&[&str], &str)] = &[
+    (
+        &["timed out", "timeout", "deadline exceeded"],
+        "timeout",
+    ),
+    (
+        &[
+            "deadlock",
+            "database is locked",
+            "locked",
+            "lock timeout",
+            "lock wait",
+            "lock contention",
+            "advisory lock",
+            "could not obtain lock",
+            "would block",
+            "resource busy",
+        ],
+        "db_lock",
+    ),
+    (
+        &[
+            "denied",
+            "permission",
+            "forbidden",
+            "unauthorized",
+            "not permitted",
+            "not allowed",
+        ],
+        "denied",
+    ),
+    (
+        &[
+            "invalid",
+            "malformed",
+            "validation",
+            "must be",
+            "required field",
+            "missing required",
+            "schema",
+        ],
+        "invalid_input",
+    ),
+    (&["not found", "no such", "does not exist"], "not_found"),
+    (
+        &[
+            "connection",
+            "refused",
+            "unavailable",
+            "unreachable",
+            "dns",
+            "network",
+            "temporarily",
+        ],
+        "unavailable",
+    ),
+];
+
+/// How much of an error text the classifier reads.
+const FAILURE_CLASSIFY_SCAN_LIMIT: usize = 4096;
+
+/// Lowercase the first [`FAILURE_CLASSIFY_SCAN_LIMIT`] bytes on a char boundary.
+fn bounded_lowercase(text: &str) -> String {
+    let mut end = text.len().min(FAILURE_CLASSIFY_SCAN_LIMIT);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_lowercase()
+}
+
+/// Classify a failure text into one fixed token (WI#1186).
+///
+/// The text is read but never rendered: only the matched category escapes, so
+/// a tool error carrying a path, payload, or secret cannot reach the operator
+/// message through this path.
+fn classify_failure_text(text: &str) -> &'static str {
+    let lowered = bounded_lowercase(text);
+    for (needles, category) in FAILURE_RULES {
+        if needles.iter().any(|needle| lowered.contains(needle)) {
+            return category;
+        }
+    }
+    "internal"
+}
+
+/// Classify a failed tool call's output value.
+fn classify_failure_output(output: &serde_json::Value) -> &'static str {
+    classify_failure_text(&output.to_string())
+}
+
+/// Classify a host-side action error.
+fn classify_failure_error(error: &EngineError) -> &'static str {
+    classify_failure_text(&error.to_string())
+}
+
+/// Attach the bounded category to a failed tool result record.
+fn with_failure_category(record: &mut serde_json::Value, category: &'static str) {
+    if let Some(object) = record.as_object_mut() {
+        object.insert(
+            FAILURE_CATEGORY_FIELD.to_string(),
+            serde_json::Value::String(category.to_string()),
+        );
+    }
+}
+
 /// Execute a single action and return (result_json, event, output) for the
 /// batch handler to record. Shared by both single-call and parallel paths.
 async fn execute_single_action(
@@ -1916,12 +2042,17 @@ async fn execute_single_action(
                 params_summary: params_summary.clone(),
                 result_preview: crate::types::event::preview_from_output(&r.output),
             };
-            let result_json = serde_json::json!({
+            let mut result_json = serde_json::json!({
                 "action_name": r.action_name,
                 "output": r.output,
                 "is_error": r.is_error,
                 "duration_ms": r.duration.as_millis(),
             });
+            // WI#1186: a tool that answers `is_error` carries its own cause;
+            // classify it here so both result shapes agree.
+            if r.is_error {
+                with_failure_category(&mut result_json, classify_failure_output(&r.output));
+            }
             Ok((result_json, event, r.output))
         }
         Err(EngineError::GatePaused {
@@ -1971,10 +2102,15 @@ async fn execute_single_action(
                 error: e.to_string(),
                 params_summary,
             };
-            let result_json = serde_json::json!({
+            // WI#1186: this shape carried no action_name, so the orchestrator
+            // recovered the name from the call and lost the cause entirely.
+            // Carry the name and the bounded category on the result itself.
+            let mut result_json = serde_json::json!({
+                "action_name": name,
                 "output": &output,
                 "is_error": true,
             });
+            with_failure_category(&mut result_json, classify_failure_error(&e));
             Ok((result_json, event, output))
         }
     }
