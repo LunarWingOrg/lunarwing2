@@ -8,6 +8,13 @@ ARG KIMI_CODE_VERSION=2.9.0
 # statement names the same gitCommit. The installed tarball stays pinned by
 # kimi-cli/package-lock.json's integrity hash; this ARG records the source
 # commit and is validated as a full 40-hex commit by validate_config.py.
+# WI#1190: a global ARG is invisible inside a stage unless that stage
+# re-declares it, so the commit must be re-declared in the builder and runtime
+# stages before it can be recorded. The runtime stage labels the image with it
+# and the builder stage gates the installed package on it, so --build-arg
+# KIMI_SOURCE_REF=<x> is a real build input and the shipped image carries the
+# commit. validate_config.py ties this value to KIMI_CODE_VERSION through
+# kimi-cli/source-ref.json.
 ARG KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
 ARG DEBIAN_SNAPSHOT=20261213T145723Z
 ARG SOURCE_REVISION=unknown
@@ -76,13 +83,24 @@ RUN set -eu; \
 # Only this gate requires a runnable CLI; the general host suite can self-skip
 # the upstream invocations if the CLI is absent. The feedback route probe
 # binds only on loopback, with external networking disabled for the test.
+# WI#1190: re-declared here so the stage can read the commit; the install
+# below refuses a lock entry whose version does not carry the reviewed commit
+# pin, so the pin gates the build instead of riding along as metadata.
 ARG KIMI_CODE_VERSION
-COPY kimi-cli/package.json kimi-cli/package-lock.json /opt/kimi-cli/
+ARG KIMI_SOURCE_REF
+COPY kimi-cli/package.json kimi-cli/package-lock.json kimi-cli/source-ref.json kimi-cli/verify-source-ref.mjs /opt/kimi-cli/
 RUN set -eu; \
     . /build/worker-download-retry.sh; \
     wdr_retry "npm ci (kimi CLI)" "rm -rf /opt/kimi-cli/node_modules" \
       'npm ci --omit=dev --prefix /opt/kimi-cli'; \
     node /build/scripts/disable_kimi_feedback.js "$KIMI_CODE_VERSION" /opt/kimi-cli
+# WI#1190: the commit pin gates the build instead of riding along as metadata.
+# The reviewed map names the commit, tarball and integrity for the installed
+# version; a version bump that leaves KIMI_SOURCE_REF behind, a pin that names
+# another project's commit, or a lockfile tarball the map does not review all
+# fail here, and so does a pin that is not a full 40-hex commit. Network-free:
+# the gate only reads the committed files.
+RUN --network=none node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli
 RUN --network=none KIMI_WORKER_TEST_BUNDLE=/opt/kimi-cli/node_modules/@moonshot-ai/kimi-code/dist/main.mjs \
     KIMI_BIN=/opt/kimi-cli/node_modules/.bin/kimi \
     node --test --test-timeout=120000 /build/scripts/kimi_cli_contract_test.js
@@ -94,6 +112,10 @@ FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39
 
 ARG DEBIAN_SNAPSHOT
 ARG SOURCE_REVISION
+# WI#1190: re-declared in the runtime stage so the shipped image records the
+# commit the installed tarball was built from, independent of the LunarWing
+# checkout revision in org.opencontainers.image.revision.
+ARG KIMI_SOURCE_REF
 # WITH_TOOLCHAINS=false (default): slim runtime — no Rust/Go/C++ toolchains.
 # Pass --build-arg WITH_TOOLCHAINS=true for the fat image (CI, dev tenants).
 ARG WITH_TOOLCHAINS=false
@@ -102,7 +124,8 @@ LABEL org.opencontainers.image.title="LunarWing Kimi Code Worker" \
       org.opencontainers.image.description="Persistent Kimi Code CLI worker with WebSocket agent communication" \
       org.opencontainers.image.version="1.0.0" \
       org.opencontainers.image.revision="${SOURCE_REVISION}" \
-      org.opencontainers.image.toolchain-profile="${WITH_TOOLCHAINS}"
+      org.opencontainers.image.toolchain-profile="${WITH_TOOLCHAINS}" \
+      org.opencontainers.image.kimi-source-ref="${KIMI_SOURCE_REF}"
 
 COPY --from=docker.io/library/python:3.12-slim-bookworm@sha256:d50fb7611f86d04a3b0471b46d7557818d88983fc3136726336b2a4c657aa30b /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
@@ -261,7 +284,7 @@ RUN chmod +x /app/entrypoint.sh /app/entrypoint-split.sh /app/entrypoint-task-se
 # hashes. An override that disagrees with the lock fails instead of re-resolving.
 ARG KIMI_CODE_VERSION
 ENV KIMI_CODE_IMAGE_VERSION="${KIMI_CODE_VERSION}"
-COPY kimi-cli/package.json kimi-cli/package-lock.json /opt/kimi-cli/
+COPY kimi-cli/package.json kimi-cli/package-lock.json kimi-cli/source-ref.json kimi-cli/verify-source-ref.mjs /opt/kimi-cli/
 # The stock npm bundled in the node base ships node-tar < 7.5.19
 # (CVE-2026-59873); upgrade npm to a pinned release that bundles the fix.
 # The trailing touch pins the /usr/local directory mtime: this step does not
@@ -282,6 +305,10 @@ RUN --mount=type=bind,from=builder,source=/build/worker-download-retry.sh,target
     npm cache clean --force && \
     rm -rf /root/.npm/_logs /tmp/node-compile-cache && \
     touch -d "@${SOURCE_DATE_EPOCH}" /usr/local
+# WI#1190: the runtime install runs the same gate as the builder, so an
+# override of either build-arg cannot publish an image whose provenance record
+# names a commit the installed tarball was not built from.
+RUN --network=none node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli
 
 # ── XDG directories for kimi state ────────────────────────────────────────────
 RUN mkdir -p /home/kimi/.kimi-code \
