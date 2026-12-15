@@ -1267,11 +1267,10 @@ impl HybridStore {
             1
         };
         let first_seen = if unchanged {
-            previous
-                .as_ref()
-                .map_or_else(|| chrono::Utc::now().to_rfc3339(), |tally| {
-                    tally.first_seen.clone()
-                })
+            previous.as_ref().map_or_else(
+                || chrono::Utc::now().to_rfc3339(),
+                |tally| tally.first_seen.clone(),
+            )
         } else {
             chrono::Utc::now().to_rfc3339()
         };
@@ -4105,8 +4104,7 @@ mod tests {
             .await
             .expect("read mission")
             .content;
-        let mut raw: serde_json::Value =
-            serde_json::from_str(&good).expect("mission json");
+        let mut raw: serde_json::Value = serde_json::from_str(&good).expect("mission json");
         raw["cadence"] = serde_json::json!("not-a-cadence");
         workspace
             .write(&path, &raw.to_string())
@@ -4127,10 +4125,7 @@ mod tests {
             "the broken boot must leave an alert"
         );
 
-        workspace
-            .write(&path, &good)
-            .await
-            .expect("repair mission");
+        workspace.write(&path, &good).await.expect("repair mission");
         let repaired = HybridStore::new(Some(Arc::clone(&workspace)));
         repaired
             .load_state_from_workspace()
@@ -4145,10 +4140,7 @@ mod tests {
                 .is_some(),
             "the repaired record must load"
         );
-        for stale in [
-            alert_path,
-            mission_quarantine_tally_path(&path),
-        ] {
+        for stale in [alert_path, mission_quarantine_tally_path(&path)] {
             assert_eq!(
                 workspace.exists(&stale).await.expect("exists"),
                 false,
