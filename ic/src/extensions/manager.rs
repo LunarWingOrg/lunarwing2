@@ -7124,7 +7124,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       if [ "$MCP_HANG_AFTER_CRASH" = "1" ] && [ -e "$MCP_CRASH_ONCE_FILE" ]; then
-        sleep 60
+        exec sleep 60
       fi
       if [ -n "$MCP_FAIL_RESTART_ONCE_FILE" ] && [ -e "$MCP_CRASH_ONCE_FILE" ] && [ ! -e "$MCP_FAIL_RESTART_ONCE_FILE" ]; then
         : > "$MCP_FAIL_RESTART_ONCE_FILE"
@@ -7143,7 +7143,7 @@ while IFS= read -r line; do
         printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object"}}]}}'
         if [ "$MCP_CLOSE_STDOUT" = "1" ]; then
           exec 1>&-
-          sleep 60
+          exec sleep 60
         elif [ "$MCP_CRASH_ALWAYS" = "1" ]; then
           exit 17
         elif [ -n "$MCP_CRASH_ONCE_FILE" ] && [ ! -e "$MCP_CRASH_ONCE_FILE" ]; then
@@ -9304,8 +9304,17 @@ done
             super::MCP_RESTART_MAX_ATTEMPTS
         );
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A no-op pass must be observed as *completed*, not slept on, before
+        // asserting the circuit still suppressed a seventh start.
+        tokio::time::timeout(
+            MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+            Arc::clone(&manager).supervise_mcp_runtimes_once(),
+        )
+        .await
+        .expect("no-op supervisor pass did not return");
+        wait_for_mcp_recovery_idle(&manager, "fixture-crash-loop", MCP_TEST_RECOVERY_IDLE_TIMEOUT)
+            .await
+            .expect("no-op pass left no recovery task");
         let starts = std::fs::read_to_string(&starts_path).expect("read crash-loop starts");
         assert_eq!(starts.lines().count(), 6);
 
