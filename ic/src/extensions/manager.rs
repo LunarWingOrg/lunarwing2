@@ -7128,6 +7128,9 @@ while IFS= read -r line; do
       fi
       if [ -n "$MCP_FAIL_RESTART_ONCE_FILE" ] && [ -e "$MCP_CRASH_ONCE_FILE" ] && [ ! -e "$MCP_FAIL_RESTART_ONCE_FILE" ]; then
         : > "$MCP_FAIL_RESTART_ONCE_FILE"
+        if [ -n "$MCP_FAIL_RESTART_DELAY" ]; then
+          sleep "$MCP_FAIL_RESTART_DELAY"
+        fi
         printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"fixture restart failure"}}'
         exit 18
       fi
@@ -7257,25 +7260,38 @@ done
     /// them still owes persistence and process cleanup, and a second supervisor
     /// pass is skipped outright while the previous task is registered.
     #[cfg(unix)]
-    async fn wait_for_mcp_recovery_idle(manager: &ExtensionManager, name: &str) {
-        let idle = tokio::time::timeout(MCP_TEST_RECOVERY_IDLE_TIMEOUT, async {
+    async fn wait_for_mcp_recovery_idle(
+        manager: &ExtensionManager,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let idle = tokio::time::timeout(timeout, async {
             while mcp_recovery_in_flight(manager, name).await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
-        assert!(
-            idle.is_ok(),
-            "MCP recovery for {name} did not complete within {MCP_TEST_RECOVERY_IDLE_TIMEOUT:?}"
-        );
+        if idle.is_err() {
+            return Err(format!(
+                "MCP recovery for {name} did not complete within {timeout:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// Run one supervisor pass and wait for the recovery task it starts.
     #[cfg(unix)]
     async fn supervise_mcp_and_wait(manager: &Arc<ExtensionManager>, name: &str) {
-        wait_for_mcp_recovery_idle(manager, name).await;
-        Arc::clone(manager).supervise_mcp_runtimes_once().await;
-        wait_for_mcp_recovery_idle(manager, name).await;
+        for phase in [0, 1] {
+            if let Err(error) =
+                wait_for_mcp_recovery_idle(manager, name, MCP_TEST_RECOVERY_IDLE_TIMEOUT).await
+            {
+                panic!("{error}");
+            }
+            if phase == 0 {
+                Arc::clone(manager).supervise_mcp_runtimes_once().await;
+            }
+        }
     }
 
     /// Wait until the persisted circuit flag is observable, with a bounded failure.
