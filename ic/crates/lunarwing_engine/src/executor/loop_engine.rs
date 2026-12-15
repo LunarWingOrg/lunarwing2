@@ -3150,6 +3150,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_progress_second_streak_cannot_claim_another_warning_turn() {
+        let responses = (0..7)
+            .map(|i| action_response("test_tool", &format!("call_{i}")))
+            .collect();
+        let results = (0..7)
+            .map(|i| {
+                Ok(ActionResult {
+                    call_id: format!("call_{i}"),
+                    action_name: "test_tool".into(),
+                    output: if i == 3 {
+                        serde_json::json!({"status": "ok"})
+                    } else {
+                        serde_json::json!({"error": "Invalid parameters: /tmp/timeout.md"})
+                    },
+                    is_error: i != 3,
+                    duration: Duration::from_millis(1),
+                })
+            })
+            .collect();
+        let llm = Arc::new(MockLlm::new(responses));
+        let (mut exec, _tx) =
+            make_loop_with_llm(llm.clone(), results, ThreadConfig::default()).await;
+        let ThreadOutcome::Failed {
+            kind: ThreadFailureKind::NoProgress,
+            error,
+        } = exec.run().await.unwrap()
+        else {
+            panic!("expected the second failure streak to stop the thread");
+        };
+        let requests = llm.requests();
+        let warnings: Vec<_> = requests
+            .iter()
+            .enumerate()
+            .filter_map(|(index, messages)| {
+                messages
+                    .iter()
+                    .any(|m| {
+                        m.role == MessageRole::System
+                            && m.content.contains("Loop warning: no progress")
+                    })
+                    .then_some(index + 1)
+            })
+            .collect();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(warnings, [4]);
+        assert!(
+            error.contains("test_tool (rejected the call arguments)"),
+            "{error}"
+        );
+        assert!(!error.contains("plus one more") && !error.contains("TIMEOUT_SECS"));
+        assert!(!error.contains("/tmp/") && !error.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn no_progress_reports_code_preflight_without_recording_an_execution() {
+        let responses = (0..4)
+            .map(|_| code_response("r = await test_tool()\nprint(r)"))
+            .collect();
+        let (mut exec, _tx) = make_loop(responses, vec![], ThreadConfig::default()).await;
+        exec.leases = Arc::new(LeaseManager::new());
+        let ThreadOutcome::Failed {
+            kind: ThreadFailureKind::NoProgress,
+            error,
+        } = exec.run().await.unwrap()
+        else {
+            panic!("expected repeated preflight failure");
+        };
+        assert!(
+            error.contains("test_tool (capability unavailable)"),
+            "{error}"
+        );
+        assert!(!exec.thread.events.iter().any(|e| matches!(
+            e.kind,
+            crate::types::event::EventKind::ActionExecuted { .. }
+        )));
+    }
+
+    #[tokio::test]
     async fn no_progress_warning_can_recover_with_final_text() {
         let mut responses = (0..3)
             .map(|index| action_response("test_tool", &format!("call_{index}")))
