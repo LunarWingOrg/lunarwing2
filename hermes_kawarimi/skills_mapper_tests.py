@@ -517,6 +517,366 @@ metadata:
                     mapped.warnings,
                 )
 
+    def test_synthesis_uses_character_thresholds_not_activation_bytes(self) -> None:
+        description = "description: 我是 我们 你们 他们 这个 一个 就是 可以 没有"
+        for name in ("demo", "demo-非"):
+            with self.subTest(name=name):
+                (row,) = self._map_files({name: description}).skills
+                self.assertEqual(row.keywords, ["demo"])
+                activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+                self.assertEqual(activation["keywords"], ["demo"])
+
+    def test_synthesis_breaks_length_ties_in_source_order_at_the_cap(self) -> None:
+        words = "zebra tiger whale tiger raven otter horse camel eagle gecko elephant"
+        (row,) = self._map_files({"demo": f"description: {words}"}).skills
+        self.assertEqual(
+            row.keywords,
+            ["demo", "elephant", "zebra", "tiger", "whale", "raven", "otter", "horse", "camel"],
+        )
+
+
+# --------------------------------------------------------------------------- #
+# WI#1178 — minimum length is counted in UTF-8 bytes, like the consumer
+# --------------------------------------------------------------------------- #
+
+# The count the mapper used to apply: Python characters. Kept verbatim so the
+# negative control below can prove the assertions still have teeth.
+def _legacy_len(value: str) -> int:
+    return len(value)
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class ActivationLengthUnitTests(unittest.TestCase):
+    """Entries LunarWing's byte-based ``enforce_limits`` keeps must survive."""
+
+    def _activation(self, frontmatter: dict) -> dict:
+        row = map_skill(_skill(frontmatter=frontmatter))
+        self.assertIsNotNone(row)
+        return yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+
+    @staticmethod
+    def _entries(activation: dict, field: str) -> list:
+        """Empty fields are not emitted at all, so a missing key means empty."""
+        return activation.get(field) or []
+
+    def test_short_unicode_veto_survives_mapping(self) -> None:
+        """Two CJK characters are six UTF-8 bytes — LunarWing keeps the veto."""
+        activation = self._activation(
+            {
+                "name": "demo",
+                "triggers": ["deploy"],
+                "activation": {
+                    "keywords": ["deploy"],
+                    "exclude_keywords": ["禁止"],
+                    "tags": ["禁止"],
+                },
+            }
+        )
+        self.assertEqual(activation["exclude_keywords"], ["禁止"])
+        self.assertEqual(activation["tags"], ["禁止"])
+
+    def test_every_eligible_entry_survives_in_all_three_fields(self) -> None:
+        for entry in ("禁止", "非", "🌙", "A🌙", "éé"):
+            with self.subTest(entry=entry):
+                activation = self._activation(
+                    {
+                        "name": "demo",
+                        "activation": {
+                            "keywords": [entry],
+                            "exclude_keywords": [entry],
+                            "tags": [entry],
+                        },
+                    }
+                )
+                self.assertEqual(activation["keywords"], [entry])
+                self.assertEqual(activation["exclude_keywords"], [entry])
+                self.assertEqual(activation["tags"], [entry])
+
+    def test_two_byte_and_three_byte_controls_still_dropped(self) -> None:
+        """``ab`` (2 bytes) and ``ø`` (2 bytes) stay below the limit; ``abc`` is 3."""
+        row = map_skill(
+            _skill(
+                frontmatter={
+                    "name": "demo",
+                    "activation": {
+                        "keywords": ["deploy"],
+                        "exclude_keywords": ["ab", "ø", "abc"],
+                        "tags": ["ab", "ø"],
+                    },
+                }
+            )
+        )
+        activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+        self.assertEqual(activation["exclude_keywords"], ["abc"])
+        self.assertEqual(self._entries(activation, "tags"), [])
+        for field in ("exclude_keywords", "tags"):
+            self.assertTrue(
+                any(
+                    w.startswith(f"{field}:") and "too-short" in w
+                    for w in row.warnings
+                ),
+                row.warnings,
+            )
+
+    def test_dropped_tags_are_now_reported(self) -> None:
+        """The guide promises every loss is reported; tags used to vanish silently."""
+        row = map_skill(_skill(frontmatter={"name": "demo", "tags": ["ab"]}))
+        self.assertTrue(
+            any(w.startswith("tags:") and "too-short" in w for w in row.warnings),
+            row.warnings,
+        )
+
+    def test_byte_length_regression_is_the_negative_control(self) -> None:
+        """Counting characters again drops the veto — the fix is load-bearing."""
+        with mock.patch.object(skills_mapper, "_utf8_len", _legacy_len):
+            activation = self._activation(
+                {
+                    "name": "demo",
+                    "activation": {
+                        "keywords": ["deploy"],
+                        "exclude_keywords": ["禁止"],
+                        "tags": ["禁止"],
+                    },
+                }
+            )
+        self.assertEqual(self._entries(activation, "exclude_keywords"), [])
+        self.assertEqual(self._entries(activation, "tags"), [])
+
+    def test_caps_still_enforced_on_eligible_entries(self) -> None:
+        many = [f"kw{i:03d}" for i in range(40)]
+        row = map_skill(
+            _skill(
+                frontmatter={
+                    "name": "demo",
+                    "activation": {
+                        "keywords": many,
+                        "exclude_keywords": many,
+                        "tags": many,
+                    },
+                }
+            )
+        )
+        activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+        self.assertEqual(len(activation["keywords"]), MAX_KEYWORDS_PER_SKILL)
+        self.assertEqual(len(activation["exclude_keywords"]), MAX_KEYWORDS_PER_SKILL)
+        self.assertEqual(len(activation["tags"]), MAX_TAGS_PER_SKILL)
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class DiskBackedVetoTests(unittest.TestCase):
+    """End-to-end: disk -> extract_skills -> map_agent -> typed-parser shape."""
+
+    def _map(self, fields: str) -> MappedAgent:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            path = home / "skills" / "demo" / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                f"---\nname: demo\n{fields}\n---\n\nPrompt.\n", encoding="utf-8"
+            )
+            snap = HermesAgentSnapshot(source_path=tmp)
+            extract_skills(home, snap)
+            return map_agent(snap)
+
+    def _activation(self, fields: str) -> dict:
+        mapped = self._map(fields)
+        (row,) = mapped.skills
+        return yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+
+    def test_veto_survives_for_literal_and_escaped_unicode(self) -> None:
+        """``禁止`` must still veto ``deploy 禁止`` after mapping."""
+        for entry in ("禁止", r"\u7981\u6b62", r"\U00007981\U00006B62"):
+            with self.subTest(entry=entry):
+                activation = self._activation(
+                    "description: deploy\n"
+                    "activation:\n"
+                    "  keywords: [deploy]\n"
+                    f'  exclude_keywords: ["{entry}"]\n'
+                    f'  tags: ["{entry}"]'
+                )
+                self.assertEqual(activation["exclude_keywords"], ["禁止"])
+                self.assertEqual(activation["tags"], ["禁止"])
+
+    def test_surrogate_pair_veto_is_normalized_before_measuring(self) -> None:
+        activation = self._activation(
+            "description: deploy\n"
+            "activation:\n"
+            "  keywords: [deploy]\n"
+            r'  exclude_keywords: ["\ud83c\udf19"]'
+        )
+        self.assertEqual(activation["exclude_keywords"], ["🌙"])
+
+    def test_mapped_veto_matches_literal_boundaries(self) -> None:
+        for source, expected, vetoed, allowed in (
+            ("禁止", "禁止", "deploy 禁止", "deploy"),
+            ("非 ", "非 ", "deploy 非 prod", "deploy 非常"),
+            (r"\u975e\u0020", "非 ", "deploy 非 prod", "deploy 非常"),
+            (" é", " é", "deploy é", "deploy café"),
+            (r"\u3000", "\u3000", "deploy\u3000abc", "deploy abc"),
+        ):
+            for nested in (False, True):
+                with self.subTest(source=source, nested=nested):
+                    fields = f'keywords: [deploy]\nexclude_keywords: ["{source}"]'
+                    if nested:
+                        fields = "activation:\n  " + fields.replace("\n", "\n  ")
+                    activation = self._activation(fields)
+                    self.assertEqual(activation["keywords"], ["deploy"])
+                    self.assertEqual(activation["exclude_keywords"], [expected])
+                    # Both messages match the exact keyword (10); only a
+                    # literal exclusion substring should veto it (0).
+                    for message, score in ((vetoed, 0), (allowed, 10)):
+                        veto = any(
+                            word.lower() in message.lower()
+                            for word in activation["exclude_keywords"]
+                        )
+                        self.assertEqual(0 if veto else 10, score, message)
+
+    def test_activation_whitespace_is_counted_before_filtering(self) -> None:
+        for key in ("keywords", "trigger", "triggers", "activation"):
+            with self.subTest(key=key):
+                entries = r'[" é", "非 ", "\u3000", "  ", ""]'
+                if key == "activation":
+                    fields = f"activation:\n  keywords: {entries}\n  tags: {entries}"
+                else:
+                    fields = f"{key}: {entries}\ntags: {entries}"
+                (row,) = self._map(fields).skills
+                activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+                for field in ("keywords", "tags"):
+                    self.assertEqual(activation[field], [" é", "非 ", "\u3000"])
+                    self.assertTrue(
+                        any(
+                            w.startswith(f"{field}: dropped too-short entries ['  ', '']")
+                            for w in row.warnings
+                        ),
+                        row.warnings,
+                    )
+
+    def test_literal_trigger_does_not_change_pattern_or_prerequisite_trimming(self) -> None:
+        (row,) = self._map(
+            'trigger: " run "\npatterns: [" ^run ", " "]\nprerequisites: [" git ", " "]'
+        ).skills
+        manifest = yaml.safe_load(_frontmatter_of(row.skill_md))
+        self.assertEqual(manifest["activation"]["keywords"], [" run "])
+        self.assertEqual(manifest["activation"]["patterns"], ["^run"])
+        self.assertEqual(manifest["metadata"]["openclaw"]["requires"]["bins"], ["git"])
+
+
+# --------------------------------------------------------------------------- #
+# WI#1180 — the source file, not the already-parsed mapping, is the oracle
+# --------------------------------------------------------------------------- #
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class SourceRoundTripTests(unittest.TestCase):
+    """Read a real SKILL.md off disk and map it, end to end.
+
+    Crucible's Run 738 note on WI#1180: a mapping handed straight to
+    ``map_skill`` is already past the point where ``yaml.safe_load`` rewrote
+    ``version: 1.10`` into the float ``1.1``, so these tests must start from
+    the file text. These checks read the emitted manifest back with PyYAML.
+    """
+
+    def _map_source(self, fields: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "skills" / "demo" / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                f"---\nname: demo\ndescription: A demo skill\n"
+                f"triggers: [deploy]\n{fields}\n---\n\nPrompt.\n",
+                encoding="utf-8",
+            )
+            snap = HermesAgentSnapshot(source_path=tmp)
+            extract_skills(Path(tmp), snap)
+            return map_agent(snap).skills[0]
+
+    def test_unquoted_numeric_version_round_trips_from_disk(self) -> None:
+        row = self._map_source("version: 1.10")
+        self.assertEqual(row.warnings, [])
+        self.assertEqual(
+            yaml.safe_load(_frontmatter_of(row.skill_md))["version"], "1.10"
+        )
+
+    def test_numeric_budget_and_text_version_round_trip_together(self) -> None:
+        for literal, expected in (("0x40", 64), ("0b1000000", 64), ("0x1000", 4096)):
+            for template in ("max_context_tokens: %s", "activation: {keywords: [deploy], max_context_tokens: %s}"):
+                with self.subTest(literal=literal, template=template):
+                    def mapped(value):
+                        row = self._map_source("version: 1.10\n" + template % value)
+                        return yaml.safe_load(_frontmatter_of(row.skill_md))
+
+                    manifest = mapped(literal)
+                    self.assertEqual(manifest["version"], "1.10")
+                    self.assertEqual(manifest["activation"]["max_context_tokens"], expected)
+                    self.assertEqual(manifest, mapped(expected))
+
+    def test_merged_fields_and_explicit_siblings_keep_source_text(self) -> None:
+        row = self._map_source(
+            "<<: {version: 1.10, max_context_tokens: 0x40}\n"
+            "metadata: {openclaw: {requires: {<<: {config: [off], env: [ENV]}, bins: [ON, 0010]}}}"
+        )
+        manifest = yaml.safe_load(_frontmatter_of(row.skill_md))
+        self.assertEqual(manifest["version"], "1.10")
+        self.assertEqual(manifest["activation"]["max_context_tokens"], 64)
+        self.assertEqual(manifest["metadata"]["openclaw"]["requires"], {
+            "config": ["off"], "env": ["ENV"], "bins": ["ON", "0010"]
+        })
+
+    def test_quoted_and_dotted_versions_are_unchanged(self) -> None:
+        for source, expected in (
+            ("version: '1.10'", "1.10"),
+            ('version: "1.10"', "1.10"),
+            ("version: 1.2.3", "1.2.3"),
+            ("version: 2024", "2024"),
+            ("version: 0", "0"),
+        ):
+            with self.subTest(source=source):
+                row = self._map_source(source)
+                self.assertEqual(row.warnings, [])
+                self.assertEqual(
+                    yaml.safe_load(_frontmatter_of(row.skill_md))["version"], expected
+                )
+
+    def test_unquoted_version_without_the_fix(self) -> None:
+        """Negative control: the assertion above has teeth.
+
+        ``map_skill`` on the mapping ``safe_load`` produces is exactly what the
+        importer did before WI#1180 — the damage happens upstream of the
+        writer, so quoting on the write side alone cannot repair it.
+        """
+        row = map_skill(_skill(frontmatter={"name": "demo", "version": 1.10}))
+        self.assertEqual(
+            yaml.safe_load(_frontmatter_of(row.skill_md))["version"], "1.1"
+        )
+
+    def test_prerequisite_bins_keep_source_text(self) -> None:
+        """``ON``/``OFF``/``0010`` must not become ``True``/``False``/``8``."""
+        row = self._map_source("version: 1.10\nprerequisites: [ON, OFF, 0010]")
+        requires = yaml.safe_load(_frontmatter_of(row.skill_md))["metadata"][
+            "openclaw"
+        ]["requires"]
+        self.assertEqual(requires["bins"], ["ON", "OFF", "0010"])
+
+    def test_nested_requires_keep_source_text(self) -> None:
+        row = self._map_source(
+            "metadata:\n"
+            "  openclaw:\n"
+            "    requires:\n"
+            "      bins: [git, 010]\n"
+            "      config: [off]"
+        )
+        requires = yaml.safe_load(_frontmatter_of(row.skill_md))["metadata"][
+            "openclaw"
+        ]["requires"]
+        self.assertEqual(requires, {"bins": ["git", "010"], "config": ["off"]})
+
+    def test_null_prerequisite_keeps_its_source_text(self) -> None:
+        """Run 738: ``[null]`` used to drop the whole gating block."""
+        row = self._map_source("prerequisites: [null]")
+        requires = yaml.safe_load(_frontmatter_of(row.skill_md))["metadata"][
+            "openclaw"
+        ]["requires"]
+        self.assertEqual(requires["bins"], ["null"])
+
 
 class YamlScalarTests(unittest.TestCase):
     def test_safe_values_stay_readable(self) -> None:

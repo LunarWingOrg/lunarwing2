@@ -4414,7 +4414,7 @@ function approvePairing(channel, code, container) {
     body: { code },
   }).then(res => {
     if (res.success) {
-      showToast('Pairing approved', 'success');
+      showToast(res.message || 'Pairing approved', 'success');
       refreshCurrentSettingsTab();
     } else {
       showToast(res.message || 'Approve failed', 'error');

@@ -182,6 +182,13 @@ def parse_frontmatter(text: str) -> tuple[dict | None, str, str | None]:
     falls back to a flat ``key: value`` reader so the dry-run still works on a
     machine without PyYAML. Returns ``(None, whole_text, warning)`` when the
     file has no frontmatter at all.
+
+    String fields keep their **source text**. ``yaml.safe_load`` resolves an unquoted
+    ``version: 1.10`` to the float ``1.1`` and ``bins: [ON, OFF, 0010]`` to
+    ``[True, False, 8]`` before the mapper ever sees them, and every one of
+    those fields is a String in LunarWing's manifest — the migrated skill
+    would carry a value the source never had. The integer prompt budget
+    instead needs YAML's resolved value, including for non-decimal literals.
     """
     stripped = text.lstrip("\ufeff").lstrip("\r\n")
     if not stripped.startswith("---"):
@@ -207,13 +214,41 @@ def parse_frontmatter(text: str) -> tuple[dict | None, str, str | None]:
 
     try:
         import yaml
+    except ImportError:
+        return _parse_flat_yaml(yaml_str), body, None
 
-        data = yaml.safe_load(yaml_str)
+    class FrontmatterLoader(yaml.SafeLoader):
+        """Keep SafeLoader's keys, merge precedence and tag validation."""
+
+        def construct_mapping(self, node, deep=False):
+            # SafeLoader flattens << into node.value before construction.
+            # Replay in the same order so an explicit override always wins,
+            # even when a scalar was replaced by a mapping or vice versa.
+            values = super().construct_mapping(node, deep=deep)
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if key != "max_context_tokens":
+                    value = self.construct_object(value_node, deep=deep)
+                    values[key] = self._source_value(value_node, value)
+            return values
+
+        def construct_sequence(self, node, deep=False):
+            values = super().construct_sequence(node, deep=deep)
+            return [self._source_value(child, value) for child, value in zip(node.value, values)]
+
+        @staticmethod
+        def _source_value(node, value):
+            # Quoting and escapes are already decoded. Keep an empty YAML
+            # value absent, but preserve a literal `null` in a string list.
+            if isinstance(node, yaml.ScalarNode) and node.value:
+                return node.value
+            return value
+
+    try:
+        data = yaml.load(yaml_str, Loader=FrontmatterLoader)
         if not isinstance(data, dict):
             return None, body, "frontmatter is not a mapping"
         return data, body, None
-    except ImportError:
-        return _parse_flat_yaml(yaml_str), body, None
     except Exception as exc:  # yaml.YAMLError and friends
         return None, body, f"invalid YAML frontmatter: {exc}"
 

@@ -97,6 +97,8 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   `2.2.5`). The 2026-12-13 crate security audit for WI#1156 is
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/a7dae1e7efcd33dc72daceea461ba2cd4cb8e7d3/docs/ops/v2.2.5.0_CARGO_DENY_AUDIT.md)
   ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263)).
+  The maintainer-chosen codename and its release-notes text are recorded in
+  [`v2.2.5.0_CODENAME.md`](v2.2.5.0_CODENAME.md) (WI#1160).
 - **Published release as of 2026-12-13: v2.2.4.1**. See the
   [release notes](../releases/RELEASE-v2.2.4.1.md),
   [`v2.2.4.0_CARGO_DENY_AUDIT.md`](v2.2.4.0_CARGO_DENY_AUDIT.md) (dependency

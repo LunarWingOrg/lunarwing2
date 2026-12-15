@@ -1373,7 +1373,15 @@ Enforced controls (opencode2 lane unless noted):
    the Go policy tests, and the real Dockerfile check. `ci-config` installs
    the same pinned Go through `.gitlab/scripts/fetch-go-toolchain.py`, so the
    Python parser fixtures execute instead of skipping on its Python-only
-   image. OpenCode 2 promotion hard-needs both this parser job and the
+   image. WI#1183: in `.gitlab/tests/test_worker_exposure_policy.py` the
+   Dockerfile-only mutation cases now invoke that prebuilt parser directly
+   (`run_parser`) instead of paying the whole shell guard first — they mutate
+   nothing but the lane Dockerfile, so the guard's own lane suites cannot
+   change their verdict. The real-tree, fixture, no-Git, source/config,
+   executor, nested-failure/timeout and shell-before-parser cases keep the
+   combined `run_guard` path, `GuardDirectParserCoverageTests` gates that
+   boundary, and a missing Go toolchain fails those cases instead of skipping.
+   OpenCode 2 promotion hard-needs both this parser job and the
    out-of-band verifier. Out-of-band image verification remains the separate
    control-5 backstop below, not a parser substitute.
 5. **Build-time assertion.** The opencode2 Dockerfile runs
@@ -1553,6 +1561,62 @@ Enforced controls (opencode2 lane unless noted):
    adjacent remote-config path; its remaining boundary is the tenant egress
    allowlist, and an origin the worker cannot reach supplies nothing (it
    also needs a saved key credential). Re-check on each bump.
+   **kimi version-to-commit tie (WI#1190, REQUIRED on every kimi bump).**
+   The kimi lane installs an npm tarball through `npm ci` against
+   `kimi-cli/package-lock.json`, so its commit pin `KIMI_SOURCE_REF` is
+   provenance metadata rather than an install path — unlike opencode and
+   pebble, where the commit *is* the install path (`git fetch … ${OPENCODE_REF}`
+   / `${PEBBLE_REF}`) and the shape check is enough. `KIMI_CODE_VERSION`,
+   `KIMI_SOURCE_REF` and the lockfile must therefore move together with a
+   committed record that binds them:
+
+   1. Resolve the upstream commit for the new version. The npm SLSA provenance
+      statement is the authoritative source:
+      `curl -fsS 'https://registry.npmjs.org/-/npm/v1/attestations/@moonshot-ai%2fkimi-code@<version>'`
+      and select the `attestations[]` entry whose `predicateType` is
+      `https://slsa.dev/provenance/v1`. Base64-decode `bundle.dsseEnvelope.payload`
+      as JSON. For the `MoonshotAI/kimi-code` repository dependency, read
+      `predicate.buildDefinition.resolvedDependencies[].digest.gitCommit`.
+      Compare the matching tarball's `subject[].digest.sha512` (hex) with
+      the SHA-512 of the downloaded bytes and the base64-decoded digest
+      after `sha512-` in registry `dist.integrity`. Stop on disagreement.
+      Cross-check the commit against the peeled upstream tag
+      (`git ls-remote --tags` on `MoonshotAI/kimi-code`, then peel the tag
+      object). Record in the bump entry which sources agreed.
+   2. Add a `releases.<version>` entry to `kimicode4lunarwing/kimi-cli/source-ref.json`
+      carrying `source_ref` (the commit), `tarball` (the registry `dist.tarball`)
+      and `integrity` (the registry `dist.integrity`). The file is committed
+      in the canonical pretty layout (`json.dumps(indent=1, ensure_ascii=False)`,
+      key order kept, one trailing newline), so write it with
+      `python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), indent=1, ensure_ascii=False))'`
+      rather than by hand.
+   3. Move `KIMI_CODE_VERSION` and `KIMI_SOURCE_REF` together in
+      `kimicode4lunarwing/Dockerfile` (the global ARG default) and in the kimi
+      block of `.gitlab/scripts/build-worker-image.sh` (`source_ref` and
+      `build_args`), and update `kimi-cli/package.json` and
+      `kimi-cli/package-lock.json` in the same commit. Add the two
+      `kimi-cli/source-ref.json` and `kimi-cli/verify-source-ref.mjs` rows to
+      the worker-inputs manifest only if they are missing — they are build
+      inputs and must hash into `worker-inputs.sha256`.
+   4. Do **not** edit the stage re-declarations (`ARG KIMI_SOURCE_REF` in the
+      builder and runtime stages) or the image label
+      `org.opencontainers.image.kimi-source-ref="${KIMI_SOURCE_REF}"` to make a
+      check pass: a stage default would override the reviewed global pin, and
+      dropping the re-declaration makes the pin inert again (a global ARG is
+      invisible to a stage that does not re-declare it).
+
+   Three gates now fail a mismatched pair, all of them offline:
+   `.gitlab/scripts/validate_config.py` (`kimi_source_ref_map_errors`,
+   `kimi_source_ref_stage_errors`, `kimi_source_ref_label_errors`,
+   `kimi_source_ref_gate_errors`) refuses a version with no reviewed entry, a
+   pin that disagrees with the reviewed commit, a lockfile installed entry
+   whose version, tarball or integrity differs from the reviewed one, an ARG
+   that is not re-declared and read in both stages, a missing label and a
+   missing gate; the in-image `kimi-cli/verify-source-ref.mjs` enforces the
+   same pair during both installs of the image build; and
+   `ic/scripts/tests/test-mt-admin-kimi.sh` asserts the contract at the shell
+   level. A clean-rebuild digest match does **not** detect a consistently wrong
+   pin — re-resolve the commit against the published tarball on every bump.
    **kimi task-settable `KIMI_CODE_*` and new listeners (WI#833):** the
    executor drops every task-supplied `KIMI_CODE_*` value that is not on
    `TASK_SETTABLE_KIMI_CODE_ENV` (`scripts/kimi_task_executor.ts`), and the
@@ -6746,7 +6810,54 @@ path. `validate_config.py` now checks the kimi block's `source_ref`
 against `KIMI_SOURCE_REF` and requires a full 40-hex commit, the rule the
 opencode and pebble lanes already had.
 
-**Gates re-run at this head** (source level; no image was built here).
+### Correction — WI#1190: the pin was not verifiable (2026-12-15)
+
+WI#1159's commit pin was unverifiable in two independent ways, and both are
+fixed here. Nothing about the 2.9.0 pair moved: the reviewed version, the
+tarball digest and the source commit are still `2.9.0` /
+`sha512-E4S0jzSagEeaTvPXrE7VBgiZcKxo0XkXhry2hrfZVZFZ34BX0z9MFXNjGFwk0jPsENobfPzCrKhdyyvv/4lUEw==`
+/ `914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58`.
+
+1. **The ARG never reached a build stage.** `KIMI_SOURCE_REF` was declared
+   once, in the global scope before the first `FROM`, and re-declared in no
+   stage. Docker only exposes a global ARG inside a stage that re-declares
+   it, so no `RUN` could read the pin, `--build-arg KIMI_SOURCE_REF=<x>`
+   changed nothing in the image, and the built image carried no trace of the
+   commit — `org.opencontainers.image.revision` is the LunarWing checkout
+   revision, not the upstream one. The pin survived only in the CI-side
+   `worker-inputs.sha256` text file. It is now re-declared in the builder and
+   runtime stages, read by the in-image gate in both, and recorded as
+   `org.opencontainers.image.kimi-source-ref` so it is recoverable from the
+   image config independently of the LunarWing revision.
+2. **The validator could not tell a right commit from a wrong one.** The three
+   checks WI#1159 added — Dockerfile default equals the build script's
+   build-arg, `source_ref` equals the Dockerfile default, and 40-hex shape —
+   are shape checks. A version bump that forgot the pin, and a pin naming
+   another project's commit, both passed every gate; the claim in the
+   `ic/scripts/tests/test-mt-admin-kimi.sh` comment that the version-to-commit
+   tie was enforced by `validate_config.py` was false. The tie is now real:
+   `kimicode4lunarwing/kimi-cli/source-ref.json` is the committed record of
+   which commit, tarball and integrity each version was published from, and
+   `validate_config.py` refuses a version with no reviewed entry, a pin that
+   disagrees with the reviewed commit, and a lockfile **installed** entry whose
+   version, tarball or integrity differs from the reviewed one (WI#1190's
+   reviewer noted the root-dependency check alone is not enough). The same pair
+   is enforced inside the image by `kimi-cli/verify-source-ref.mjs` at both
+   installs. The opencode and pebble lanes keep the shape check, which is
+   meaningful there because the commit is the install path.
+
+Re-resolving the commit is part of the bump checklist (item 7, "kimi
+version-to-commit tie"). A clean-rebuild digest match does not detect a
+consistently wrong pin. **Protected image evidence pending for WI#1190:**
+verify both in-image checks, the new label, the 54-input manifest, the
+scan and the candidate/clean-rebuild digests on a build carrying this change.
+
+### WI#1159 — historical verification of the second re-check (2026-12-14)
+
+These results predate the WI#1190 image changes. Jobs 257503 and 258272
+had 52 manifest inputs and no `kimi-source-ref` label.
+
+**Gates re-run at the WI#1159 head** (source level; no image was built here).
 
 - `validate_config.py` passes; negative controls exit 1 for a non-commit
   `KIMI_SOURCE_REF` and for a `source_ref` that drifts from the Dockerfile.

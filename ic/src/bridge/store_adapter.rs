@@ -56,6 +56,25 @@ const EVENTS_PREFIX: &str = "engine/.runtime/events";
 const LEASES_PREFIX: &str = "engine/.runtime/leases";
 const CONVERSATIONS_PREFIX: &str = "engine/.runtime/conversations";
 
+/// Operator alerts for mission records that failed to deserialize (WI#1185).
+///
+/// `engine/.runtime/**` is engine-owned runtime state: excluded from search
+/// indexing, hidden from the agent-facing memory tree and rejected by the
+/// memory tools, but still readable by an authenticated operator through the
+/// web memory read route and the CLI. That is the point — the alert has to be
+/// reachable without log access, and it must not be something a steered agent
+/// can read, rewrite, or inject into its own context.
+const MISSION_QUARANTINE_ALERT_DIR: &str = "engine/.runtime/mission-quarantine";
+
+/// Boots over unchanged quarantined bytes before the drop is escalated.
+///
+/// WI#1185: a record that fails to deserialize is dropped at every boot, and
+/// the per-record WARN scrolls away with the rest of the boot log. Once the
+/// same bytes have been quarantined this many times the repair clearly has not
+/// happened, so one escalated line names the alert and says the record has not
+/// changed since quarantine.
+const MISSION_QUARANTINE_ESCALATION_BOOTS: u64 = 8;
+
 /// Owner stamped by `#[serde(default)]` onto pre-multi-tenancy thread records.
 ///
 /// Must match `lunarwing_engine::types`'s private `default_user_id`; the boot
@@ -1205,13 +1224,219 @@ impl HybridStore {
         }
     }
 
+    /// Record one quarantined mission and publish an operator alert
+    /// (WI#1185).
+    ///
+    /// The record is never repaired here: inventing a `cadence` would silently
+    /// stop scheduled work, and the drop itself stays a drop. What this adds
+    /// is the missing escalation half — a per-boot tally of how long the same
+    /// bytes have been quarantined, plus a user-facing alert an operator can
+    /// read without log access.
+    ///
+    /// Every step is best-effort. A failed tally write or alert publish warns
+    /// and returns; the caller still drops the record and still counts it.
+    async fn publish_mission_quarantine_alert(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        content: &str,
+        diagnosis: &MissionQuarantineDiagnosis,
+    ) {
+        let digest = content_sha256(content);
+        let tally_path = mission_quarantine_tally_path(path);
+        let previous = match self.read_workspace_primary(ws, &tally_path).await {
+            Ok(document) => mission_quarantine_tally(&document.content),
+            Err(crate::error::WorkspaceError::DocumentNotFound { .. }) => None,
+            Err(_) => {
+                warn!(
+                    path = ?tally_path,
+                    "could not read mission quarantine tally; preserving prior evidence"
+                );
+                return;
+            }
+        };
+        let unchanged = previous
+            .as_ref()
+            .is_some_and(|tally| tally.content_sha256 == digest);
+        let boots = if unchanged {
+            previous
+                .as_ref()
+                .map_or(1, |tally| tally.boots.saturating_add(1))
+        } else {
+            1
+        };
+        let first_seen = if unchanged {
+            previous.as_ref().map_or_else(
+                || chrono::Utc::now().to_rfc3339(),
+                |tally| tally.first_seen.clone(),
+            )
+        } else {
+            chrono::Utc::now().to_rfc3339()
+        };
+        let tally = MissionQuarantineTally {
+            content_sha256: digest.clone(),
+            boots,
+            first_seen: first_seen.clone(),
+        };
+        if let Err(error) = self.persist_json_result(&tally_path, &tally).await {
+            warn!(
+                path = ?tally_path,
+                %error,
+                "could not persist mission quarantine tally; escalation will not advance"
+            );
+        }
+
+        let alert_path = mission_quarantine_alert_path(path);
+        let alert = MissionQuarantineAlert {
+            kind: "mission.quarantined".to_owned(),
+            mission_id: diagnosis.mission_id.clone(),
+            mission_path: path.to_owned(),
+            quarantine_path: diagnosis.quarantine_path.clone(),
+            error_kind: diagnosis.error_kind.to_owned(),
+            field: diagnosis.field.to_owned(),
+            missing_field: diagnosis.missing_field.to_owned(),
+            line: diagnosis.position.0,
+            column: diagnosis.position.1,
+            content_bytes: content.len(),
+            content_sha256: digest,
+            boots_quarantined: boots,
+            first_seen,
+            unchanged_since_first_quarantine: unchanged,
+        };
+        match self.persist_json_result(&alert_path, &alert).await {
+            Ok(()) => warn!(
+                path = ?path,
+                alert = %alert_path,
+                boots_quarantined = boots,
+                unchanged_since_first_quarantine = unchanged,
+                "mission record quarantined again; its scheduled work is not running"
+            ),
+            Err(error) => warn!(
+                path = ?path,
+                %error,
+                "could not publish mission quarantine alert; the drop is log-only"
+            ),
+        }
+
+        // Once per escalation window rather than every boot: the alert
+        // document already carries the standing count, so repeating the
+        // escalation line on each boot only adds noise to the same log the
+        // per-record drop WARN already occupies. The count itself is unbounded
+        // and saturating, so a record that never gets repaired keeps its real
+        // age in the alert.
+        if unchanged && boots.is_multiple_of(MISSION_QUARANTINE_ESCALATION_BOOTS) {
+            warn!(
+                path = ?path,
+                alert = %alert_path,
+                boots_quarantined = boots,
+                "mission record unchanged since quarantine; no repair has happened"
+            );
+        }
+    }
+
+    /// File names of the alert and tally documents currently in the
+    /// quarantine namespace (WI#1185).
+    ///
+    /// One listing per boot, taken before the project scan, so the recovery
+    /// check below costs nothing for a tenant that has never quarantined a
+    /// mission instead of two existence probes per loaded mission.
+    async fn mission_quarantine_documents(&self, ws: &Workspace) -> HashSet<String> {
+        match self
+            .list_workspace_primary(ws, MISSION_QUARANTINE_ALERT_DIR)
+            .await
+        {
+            Ok(entries) => entries
+                .into_iter()
+                .filter(|entry| !entry.is_directory)
+                .map(|entry| entry.name().to_owned())
+                .collect(),
+            Err(error) => {
+                debug!(
+                    directory = ?MISSION_QUARANTINE_ALERT_DIR,
+                    %error,
+                    "could not list mission quarantine alerts; recovery checks are skipped"
+                );
+                HashSet::new()
+            }
+        }
+    }
+
+    /// A parseable replacement can still fail selection or secret hydration.
+    /// Keep the original tally and backup, but don't report the old parse
+    /// diagnosis as current. Never copy a secret reference or an error string.
+    async fn mark_mission_recovery_pending(
+        &self,
+        path: &str,
+        published: &HashSet<String>,
+        reason: &'static str,
+    ) {
+        if !published.contains(&mission_quarantine_alert_name(path))
+            && !published.contains(&mission_quarantine_tally_name(path))
+        {
+            return;
+        }
+        let alert = serde_json::json!({
+            "kind": "mission.recovery_pending",
+            "mission_path": path,
+            "reason": reason,
+        });
+        if self
+            .persist_json_result(&mission_quarantine_alert_path(path), &alert)
+            .await
+            .is_err()
+        {
+            warn!(?path, "could not update outstanding mission recovery alert");
+        }
+    }
+
+    /// Withdraw the alert and tally for a mission record that now loads
+    /// (WI#1185).
+    ///
+    /// The recovery check only runs for paths that have a record at all, so
+    /// deleting a still-broken file (operator or hygiene) leaves the alert
+    /// standing with its quarantine copy rather than silently clearing it.
+    ///
+    /// A document that is not in `published` is a no-op; a delete failure
+    /// warns and leaves the alert in place, because a stale alert is far
+    /// cheaper than a false "repaired".
+    async fn clear_mission_quarantine_alert(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        published: &HashSet<String>,
+    ) {
+        for name in [
+            mission_quarantine_alert_name(path),
+            mission_quarantine_tally_name(path),
+        ] {
+            if !published.contains(&name) {
+                continue;
+            }
+            let stale = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
+            match ws.delete(&stale).await {
+                Ok(()) => info!(
+                    path = ?stale,
+                    "mission quarantine alert withdrawn; the record loads again"
+                ),
+                Err(error) => warn!(
+                    path = ?stale,
+                    %error,
+                    "could not withdraw mission quarantine alert; it stays as a stale alert"
+                ),
+            }
+        }
+    }
+
     /// Load missions from within each project directory.
     ///
     /// Scans `engine/projects/*/missions/*/mission.json`. Returns the number
-    /// of mission records or listings dropped for a read or parse failure so
+    /// of mission records or listings dropped for a read, parse or hydration failure so
     /// the caller can surface a boot-level alert (WI#930, WI#963).
     async fn load_missions_from_projects(&self, ws: &Workspace) -> Result<usize, EngineError> {
         let mut dropped = 0usize;
+        // Taken before the scan so a record that loads can be told apart from
+        // one that never had an alert, without probing per mission (WI#1185).
+        let published_alerts = self.mission_quarantine_documents(ws).await;
         let project_dirs = match self.list_workspace_primary(ws, PROJECTS_PREFIX).await {
             Ok(entries) => entries,
             Err(e) => {
@@ -1263,9 +1488,7 @@ impl HybridStore {
                 };
                 match serde_json::from_str::<serde_json::Value>(&doc.content) {
                     Ok(raw) => match parse_mission_document(&doc.content, &raw) {
-                        Ok(mission) => {
-                            candidates.push((mission_file, raw, mission));
-                        }
+                        Ok(mission) => candidates.push((mission_file, raw, mission)),
                         Err(e) => {
                             // No explicit mission-name field is logged on this
                             // failure path; the raw serde error stays at `debug!`
@@ -1280,23 +1503,38 @@ impl HybridStore {
                             let quarantine = self
                                 .quarantine_unparseable_mission(ws, &mission_file, &doc.content)
                                 .await;
+                            let diagnosis = MissionQuarantineDiagnosis {
+                                mission_id,
+                                error_kind: parse_error_kind(&e),
+                                field: mission_parse_field(&raw, &e).unwrap_or("unknown"),
+                                missing_field: mission_missing_field(&e).unwrap_or("unknown"),
+                                position: (e.line(), e.column()),
+                                quarantine_path: quarantine,
+                            };
                             warn!(
                                 path = ?mission_file,
-                                mission_id = %mission_id,
-                                error_kind = %parse_error_kind(&e),
-                                field = mission_parse_field(&raw, &e).unwrap_or("unknown"),
-                                missing_field = mission_missing_field(&e).unwrap_or("unknown"),
+                                mission_id = %diagnosis.mission_id,
+                                error_kind = %diagnosis.error_kind,
+                                field = diagnosis.field,
+                                missing_field = diagnosis.missing_field,
                                 content_bytes = doc.content.len(),
-                                quarantine = ?quarantine,
+                                quarantine = ?diagnosis.quarantine_path,
                                 line = e.line(),
                                 column = e.column(),
                                 "dropping mission: failed to parse"
                             );
                             debug!(
                                 path = ?mission_file,
-                                mission_id = %mission_id,
+                                mission_id = %diagnosis.mission_id,
                                 "dropping mission: parse error: {e}"
                             );
+                            self.publish_mission_quarantine_alert(
+                                ws,
+                                &mission_file,
+                                &doc.content,
+                                &diagnosis,
+                            )
+                            .await;
                         }
                     },
                     Err(e) => {
@@ -1304,12 +1542,20 @@ impl HybridStore {
                         let quarantine = self
                             .quarantine_unparseable_mission(ws, &mission_file, &doc.content)
                             .await;
+                        let diagnosis = MissionQuarantineDiagnosis {
+                            mission_id: "unknown".to_owned(),
+                            error_kind: parse_error_kind(&e),
+                            field: "unknown",
+                            missing_field: "unknown",
+                            position: (e.line(), e.column()),
+                            quarantine_path: quarantine,
+                        };
                         warn!(
                             path = ?mission_file,
                             record_id = "unknown",
-                            error_kind = %parse_error_kind(&e),
+                            error_kind = %diagnosis.error_kind,
                             content_bytes = doc.content.len(),
-                            quarantine = ?quarantine,
+                            quarantine = ?diagnosis.quarantine_path,
                             line = e.line(),
                             column = e.column(),
                             "dropping mission: failed to parse mission.json"
@@ -1318,6 +1564,13 @@ impl HybridStore {
                             path = ?mission_file,
                             "dropping mission: mission.json parse error: {e}"
                         );
+                        self.publish_mission_quarantine_alert(
+                            ws,
+                            &mission_file,
+                            &doc.content,
+                            &diagnosis,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1348,6 +1601,8 @@ impl HybridStore {
 
         for (path, _, mission) in stale_candidates {
             let mission_id = mission.id;
+            self.mark_mission_recovery_pending(&path, &published_alerts, "superseded")
+                .await;
             if self.cleanup_stale_mission(ws, &path, mission).await?
                 && let Some(paths) = discovered_paths.get_mut(&mission_id)
             {
@@ -1358,28 +1613,44 @@ impl HybridStore {
         let mut loaded = Vec::new();
         for (path, raw, mission) in selected.into_values() {
             match self.hydrate_mission_secret(&path, &raw, mission).await {
-                Ok((mission, secret_ref)) => loaded.push((mission, secret_ref)),
-                Err(error) => warn!(
-                    %path,
-                    %error,
-                    "skipping mission whose webhook secret could not be loaded"
-                ),
+                Ok((mission, secret_ref)) => loaded.push((path, mission, secret_ref)),
+                Err(_) => {
+                    dropped += 1;
+                    warn!(%path, "skipping mission whose webhook secret could not be loaded");
+                    self.mark_mission_recovery_pending(
+                        &path,
+                        &published_alerts,
+                        "hydration_failed",
+                    )
+                    .await;
+                }
             }
         }
 
-        let mut missions = self.missions.write().await;
-        let mut paths = self.mission_paths.write().await;
-        let mut secret_refs = self.mission_secret_refs.write().await;
-        for (mission, secret_ref) in loaded {
-            if let Some(mission_paths) = discovered_paths.remove(&mission.id) {
-                paths.insert(mission.id, mission_paths);
+        let mut recovered = Vec::new();
+        {
+            let mut missions = self.missions.write().await;
+            let mut paths = self.mission_paths.write().await;
+            let mut secret_refs = self.mission_secret_refs.write().await;
+            for (path, mission, secret_ref) in loaded {
+                if let Some(mission_paths) = discovered_paths.remove(&mission.id) {
+                    paths.insert(mission.id, mission_paths);
+                }
+                if let Some(secret_ref) = secret_ref {
+                    secret_refs.insert(mission.id, secret_ref);
+                } else {
+                    secret_refs.remove(&mission.id);
+                }
+                missions.insert(mission.id, mission);
+                if !published_alerts.is_empty() {
+                    recovered.push(path);
+                }
             }
-            if let Some(secret_ref) = secret_ref {
-                secret_refs.insert(mission.id, secret_ref);
-            } else {
-                secret_refs.remove(&mission.id);
-            }
-            missions.insert(mission.id, mission);
+        }
+        // Workspace I/O must not run under the in-memory mission locks.
+        for path in recovered {
+            self.clear_mission_quarantine_alert(ws, &path, &published_alerts)
+                .await;
         }
         if dropped > 0 {
             // WI#930/WI#963: a dropped mission keeps no schedule, so its work
@@ -1672,9 +1943,108 @@ fn record_id_hint(content: &str) -> RecordIds {
 /// (WI#576): the same bytes always map to the same path, so a record that
 /// keeps failing keeps one copy.
 fn unparseable_mission_copy_path(path: &str, content: &str) -> String {
+    format!("backups/{path}.unparseable-{}", content_sha256(content))
+}
+
+/// SHA-256 of a stored mission document, hex-encoded (WI#1185).
+fn content_sha256(content: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(content.as_bytes());
-    format!("backups/{path}.unparseable-{}", hex::encode(digest))
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
+/// File name shared by a mission record's alert and its boot tally (WI#1185).
+///
+/// Derived from the record's own path, so two distinct records never share an
+/// alert. A record that is repaired in place keeps its path and has its alert
+/// withdrawn by the recovery check; a record whose *path* changes leaves the
+/// old alert behind, which an operator removes by hand.
+fn mission_quarantine_stem(path: &str) -> String {
+    let digest = content_sha256(path);
+    let suffix: String = digest.chars().take(16).collect();
+    format!("{suffix}.json")
+}
+
+/// File name of the operator alert for a quarantined mission record.
+fn mission_quarantine_alert_name(path: &str) -> String {
+    format!("alert-{}", mission_quarantine_stem(path))
+}
+
+/// File name of the boot tally for a quarantined mission record.
+fn mission_quarantine_tally_name(path: &str) -> String {
+    format!("tally-{}", mission_quarantine_stem(path))
+}
+
+/// Workspace path of the operator alert for a quarantined mission record.
+fn mission_quarantine_alert_path(path: &str) -> String {
+    format!(
+        "{MISSION_QUARANTINE_ALERT_DIR}/{}",
+        mission_quarantine_alert_name(path)
+    )
+}
+
+/// Workspace path of the boot tally for a quarantined mission record.
+fn mission_quarantine_tally_path(path: &str) -> String {
+    format!(
+        "{MISSION_QUARANTINE_ALERT_DIR}/{}",
+        mission_quarantine_tally_name(path)
+    )
+}
+
+/// Allowlisted diagnostics for one quarantined mission record (WI#1185).
+///
+/// Carries only schema names, a validated identifier, a position and the
+/// quarantine path — never stored content — so it is safe to hand to the
+/// alert document and to `warn!` alike.
+struct MissionQuarantineDiagnosis {
+    mission_id: String,
+    error_kind: &'static str,
+    field: &'static str,
+    missing_field: &'static str,
+    position: (usize, usize),
+    quarantine_path: Option<String>,
+}
+
+/// How many consecutive boots the same mission bytes have been quarantined.
+///
+/// The tally is read back on the next boot, so it has to survive a rewrite;
+/// malformed contents restart the count. A read failure leaves it untouched.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MissionQuarantineTally {
+    content_sha256: String,
+    boots: u64,
+    first_seen: String,
+}
+
+fn mission_quarantine_tally(content: &str) -> Option<MissionQuarantineTally> {
+    let mut tally = serde_json::from_str::<MissionQuarantineTally>(content).ok()?;
+    tally.first_seen = chrono::DateTime::parse_from_rfc3339(&tally.first_seen)
+        .ok()?
+        .to_rfc3339();
+    Some(tally)
+}
+
+/// Operator-facing record of a quarantined mission (WI#1185).
+///
+/// Carries only schema names, validated identifiers, counts and positions —
+/// never stored content, so it is safe to leave readable in the workspace.
+/// `field`/`missing_field`/`error_kind` come from the same allowlisted
+/// helpers the boot WARN uses.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MissionQuarantineAlert {
+    kind: String,
+    mission_id: String,
+    mission_path: String,
+    quarantine_path: Option<String>,
+    error_kind: String,
+    field: String,
+    missing_field: String,
+    line: usize,
+    column: usize,
+    content_bytes: usize,
+    content_sha256: String,
+    boots_quarantined: u64,
+    first_seen: String,
+    unchanged_since_first_quarantine: bool,
 }
 
 /// Never echo an unvalidated stored identifier at `warn!` (WI#321 OF-1).
@@ -3636,6 +4006,389 @@ mod tests {
                     "dropping mission: failed to parse mission.json",
                     &path,
                     &quarantine,
+                ],
+            )
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn quarantined_mission_publishes_an_operator_alert_at_boot() {
+        // WI#1185: the per-record WARN scrolls away with the boot log, so the
+        // drop was invisible without log access. The alert must name the record
+        // and its quarantine copy, carry only allowlisted diagnostics, and
+        // never repeat the stored content (WI#321 NY-18).
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-alert", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "alert project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "private goal text",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let mut raw: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&path)
+                .await
+                .expect("read mission")
+                .content,
+        )
+        .expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+        reloaded
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+
+        let alert_path = mission_quarantine_alert_path(&path);
+        let alert: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&alert_path)
+                .await
+                .expect("read quarantine alert")
+                .content,
+        )
+        .expect("alert json");
+        assert_eq!(alert["kind"], "mission.quarantined");
+        assert_eq!(alert["mission_path"], path.as_str());
+        assert_eq!(alert["mission_id"], mission.id.0.to_string());
+        assert_eq!(alert["error_kind"], "data");
+        assert_eq!(alert["field"], "cadence");
+        assert_eq!(alert["content_bytes"], raw.to_string().len());
+        assert_eq!(alert["boots_quarantined"], 1);
+        assert_eq!(alert["unchanged_since_first_quarantine"], false);
+        assert_eq!(
+            alert["quarantine_path"],
+            unparseable_mission_copy_path(&path, &raw.to_string()).as_str()
+        );
+        assert!(
+            alert["line"].as_u64().is_some_and(|line| line > 0),
+            "the alert must carry a real source position: {alert}"
+        );
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "mission record quarantined again",
+                    &path,
+                    &alert_path,
+                    "boots_quarantined=1",
+                ],
+            )?;
+            assert_no_log_carries_at_or_above(lines, "not-a-cadence", "WARN")?;
+            assert_no_log_carries_at_or_above(lines, "private goal text", "WARN")
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn unchanged_quarantined_mission_escalates_after_repeated_boots() {
+        // WI#1185: eight boots over the same bytes must read as "nobody
+        // repaired this", not as eight identical warnings. The tally advances
+        // only while the bytes are unchanged, and the escalation repeats once
+        // per window rather than on every boot after the threshold.
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-tally", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "tally project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "keep watching",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let mut raw: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&path)
+                .await
+                .expect("read mission")
+                .content,
+        )
+        .expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        let windows: usize = 2;
+        for expected in 1..=MISSION_QUARANTINE_ESCALATION_BOOTS * windows as u64 {
+            if expected == MISSION_QUARANTINE_ESCALATION_BOOTS {
+                let path = mission_quarantine_tally_path(&path);
+                let before = workspace.read_primary(&path).await.unwrap().content;
+                let failed = HybridStore::new(Some(Arc::clone(&workspace)));
+                failed
+                    .fail_workspace_reads
+                    .lock()
+                    .await
+                    .insert(path.clone());
+                failed.load_state_from_workspace().await.unwrap();
+                assert_eq!(workspace.read_primary(&path).await.unwrap().content, before);
+            }
+            let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+            reloaded
+                .load_state_from_workspace()
+                .await
+                .expect("reload engine state");
+            let tally: serde_json::Value = serde_json::from_str(
+                &workspace
+                    .read_primary(&mission_quarantine_tally_path(&path))
+                    .await
+                    .expect("read tally")
+                    .content,
+            )
+            .expect("tally json");
+            assert_eq!(
+                tally["boots"], expected,
+                "boot {expected} over unchanged bytes must advance the tally"
+            );
+        }
+
+        logs_assert(|lines: &[&str]| {
+            // One escalation per completed window, and every one of them names
+            // the record and the alert an operator has to act on.
+            assert_logged_count(
+                lines,
+                "WARN",
+                "mission record unchanged since quarantine",
+                windows,
+            )?;
+            let escalations: Vec<&&str> = lines
+                .iter()
+                .filter(|line| {
+                    line_has_level(line, "WARN")
+                        && line.contains("mission record unchanged since quarantine")
+                })
+                .collect();
+            for line in escalations {
+                if !line.contains(&path) || !line.contains(&mission_quarantine_alert_path(&path)) {
+                    return Err(format!("escalation must name record and alert: {line}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn changed_quarantined_mission_restarts_its_escalation_tally() {
+        // WI#1185: the alert is deduplicated by content. A record that is
+        // touched but still broken is a new quarantine, not the same one, so
+        // the tally restarts and must not inherit the old boot count.
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-restart", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "restart project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "keep watching",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let mut raw: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&path)
+                .await
+                .expect("read mission")
+                .content,
+        )
+        .expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        for _ in 0..MISSION_QUARANTINE_ESCALATION_BOOTS {
+            let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+            reloaded
+                .load_state_from_workspace()
+                .await
+                .expect("reload engine state");
+        }
+
+        raw["cadence"] = serde_json::json!("still-not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("change the corrupt mission");
+        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+        reloaded
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+
+        let alert: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&mission_quarantine_alert_path(&path))
+                .await
+                .expect("read alert")
+                .content,
+        )
+        .expect("alert json");
+        assert_eq!(
+            alert["boots_quarantined"], 1,
+            "changed bytes must restart the tally"
+        );
+        assert_eq!(alert["unchanged_since_first_quarantine"], false);
+    }
+
+    #[test]
+    fn quarantine_tally_rejects_untrusted_timestamp_text() {
+        let tally = serde_json::json!({
+            "content_sha256": "a".repeat(64), "boots": 7, "first_seen": "invalid date"
+        });
+        assert!(mission_quarantine_tally(&tally.to_string()).is_none());
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn repaired_mission_withdraws_its_quarantine_alert() {
+        // WI#1185: the recovery check. A record that loads again must not
+        // leave a standing alert telling the operator it is still dead.
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-repair", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "repair project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "keep watching",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let good = workspace
+            .read_primary(&path)
+            .await
+            .expect("read mission")
+            .content;
+        let mut raw: serde_json::Value = serde_json::from_str(&good).expect("mission json");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        let broken = HybridStore::new(Some(Arc::clone(&workspace)));
+        broken
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+        let alert_path = mission_quarantine_alert_path(&path);
+        assert!(
+            workspace
+                .read_primary(&alert_path)
+                .await
+                .is_ok_and(|doc| !doc.content.is_empty()),
+            "the broken boot must leave an alert"
+        );
+
+        let tally_path = mission_quarantine_tally_path(&path);
+        let tally = workspace.read_primary(&tally_path).await.unwrap().content;
+        let unavailable = format!(
+            "{}{}",
+            HybridStore::mission_secret_prefix(mission.id),
+            Uuid::new_v4().simple()
+        );
+        raw["cadence"] = serde_json::json!({
+            "Webhook": {"path": "hook", "secret": null, "secret_ref": unavailable}
+        });
+        workspace.write(&path, &raw.to_string()).await.unwrap();
+        let partial = HybridStore::new(Some(Arc::clone(&workspace)));
+        partial.load_state_from_workspace().await.unwrap();
+        assert!(partial.load_mission(mission.id).await.unwrap().is_none());
+        let pending = workspace.read_primary(&alert_path).await.unwrap().content;
+        let alert: serde_json::Value = serde_json::from_str(&pending).unwrap();
+        assert_eq!(alert["kind"], "mission.recovery_pending");
+        assert_eq!(alert["reason"], "hydration_failed");
+        assert!(!pending.contains(&unavailable));
+        assert!(alert.get("field").is_none());
+        assert_eq!(
+            workspace.read_primary(&tally_path).await.unwrap().content,
+            tally
+        );
+        assert_eq!(quarantined_copies(&workspace, &path).await.len(), 1);
+
+        workspace.write(&path, &good).await.expect("repair mission");
+        let repaired = HybridStore::new(Some(Arc::clone(&workspace)));
+        repaired
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+
+        assert!(
+            repaired
+                .load_mission(mission.id)
+                .await
+                .expect("load")
+                .is_some(),
+            "the repaired record must load"
+        );
+        for stale in [alert_path, mission_quarantine_tally_path(&path)] {
+            assert!(
+                !workspace.exists(&stale).await.expect("exists"),
+                "{stale} must be withdrawn once the record loads again"
+            );
+        }
+        // The quarantine copy is evidence and must survive the repair.
+        assert_eq!(quarantined_copies(&workspace, &path).await.len(), 1);
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "INFO",
+                &[
+                    "mission quarantine alert withdrawn",
+                    &mission_quarantine_alert_path(&path),
                 ],
             )
         });

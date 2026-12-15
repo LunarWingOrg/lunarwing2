@@ -635,6 +635,9 @@ class WorkerVersionPinTests(unittest.TestCase):
     OPENCODE_REF = "2" * 40
     OPENCODE2_REF = "3" * 40
     KIMI_SOURCE_REF = "4" * 40
+    KIMI_VERSION = "2.1.1"
+    KIMI_TARBALL = "https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-2.1.1.tgz"
+    KIMI_INTEGRITY = "sha512-" + "A" * 86 + "=="
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -663,17 +666,16 @@ class WorkerVersionPinTests(unittest.TestCase):
             f"ARG OPENCODE_VERSION=v2.1.2\nARG OPENCODE_REF={self.OPENCODE2_REF}\n",
             encoding="utf-8",
         )
-        self.dockerfiles["KIMI_DOCKERFILE"].write_text(
-            f"ARG KIMI_CODE_VERSION=2.1.1\nARG KIMI_SOURCE_REF={self.KIMI_SOURCE_REF}\n",
-            encoding="utf-8",
-        )
+        self.write_kimi_dockerfile()
         kimi_lock = self.root / "kimi-cli/package-lock.json"
         kimi_lock.parent.mkdir(parents=True)
-        kimi_lock.write_text(
-            json.dumps({"packages": {"": {"dependencies": {"@moonshot-ai/kimi-code": "2.1.1"}}}}),
-            encoding="utf-8",
-        )
+        self.write_kimi_lock()
         self.kimi_lock = kimi_lock
+        # WI#1190: the reviewed version -> commit map and the in-image gate.
+        self.kimi_map = self.root / "kimi-cli/source-ref.json"
+        self.write_kimi_map()
+        self.kimi_gate = self.root / "kimi-cli/verify-source-ref.mjs"
+        self.kimi_gate.write_text("// fixture gate\n", encoding="utf-8")
         # HN-7 fixtures: the DEBIAN_SNAPSHOT build-override guard also reads
         # the mt-admin tenant build script and the harness compose file.
         mt_admin_build = self.root / "ic/scripts/mt-admin-lib/05-tenant-build.sh"
@@ -692,7 +694,64 @@ class WorkerVersionPinTests(unittest.TestCase):
             opencode_ref=self.OPENCODE_REF,
             opencode2_ref=self.OPENCODE2_REF,
             opencode2_version="v2.1.2",
-            kimi_version="2.1.1",
+            kimi_version=self.KIMI_VERSION,
+        )
+
+    def write_kimi_dockerfile(self, version=None, source_ref=None, stages=None):
+        """WI#1190: the kimi pin must be a real build input, so the fixture
+        mirrors the shipped layout — a global ARG plus a re-declaration, a
+        read, the gate and the label in each stage."""
+        version = version or self.KIMI_VERSION
+        source_ref = source_ref or self.KIMI_SOURCE_REF
+        if stages is None:
+            stages = (
+                ("builder", f"ARG KIMI_CODE_VERSION\nARG KIMI_SOURCE_REF\n"
+                 "RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+                 "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"),
+                ("runtime", "ARG KIMI_SOURCE_REF\n"
+                 "LABEL org.opencontainers.image.kimi-source-ref=\"${KIMI_SOURCE_REF}\"\n"
+                 "RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+                 "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"),
+            )
+        body = "".join(f"FROM base AS {name}\n{steps}" for name, steps in stages)
+        self.dockerfiles["KIMI_DOCKERFILE"].write_text(
+            f"ARG KIMI_CODE_VERSION={version}\nARG KIMI_SOURCE_REF={source_ref}\n{body}",
+            encoding="utf-8",
+        )
+
+    def write_kimi_lock(self, version=None, tarball=None, integrity=None):
+        version = version or self.KIMI_VERSION
+        (self.root / "kimi-cli/package-lock.json").write_text(
+            json.dumps({
+                "packages": {
+                    "": {"dependencies": {"@moonshot-ai/kimi-code": version}},
+                    "node_modules/@moonshot-ai/kimi-code": {
+                        "version": version,
+                        "resolved": tarball or self.KIMI_TARBALL,
+                        "integrity": integrity or self.KIMI_INTEGRITY,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    def write_kimi_map(self, version=None, source_ref=None, tarball=None, integrity=None, text=None):
+        if text is not None:
+            self.kimi_map.write_text(text, encoding="utf-8")
+            return
+        version = version or self.KIMI_VERSION
+        self.kimi_map.write_text(
+            json.dumps({
+                "package": "@moonshot-ai/kimi-code",
+                "releases": {
+                    version: {
+                        "source_ref": source_ref or self.KIMI_SOURCE_REF,
+                        "tarball": tarball or self.KIMI_TARBALL,
+                        "integrity": integrity or self.KIMI_INTEGRITY,
+                    },
+                },
+            }, indent=1) + "\n",
+            encoding="utf-8",
         )
 
     def write_build_script(self, *, pebble_ref, opencode_ref, opencode2_ref, opencode2_version, kimi_version):
@@ -731,6 +790,8 @@ class WorkerVersionPinTests(unittest.TestCase):
             config,
             WORKER_BUILD_SCRIPT=self.build_script,
             KIMI_CLI_LOCK=self.kimi_lock,
+            KIMI_SOURCE_REF_MAP=self.kimi_map,
+            KIMI_SOURCE_REF_GATE=self.kimi_gate,
             ROOT=self.root,
             **self.dockerfiles,
         ):
@@ -877,9 +938,7 @@ class WorkerVersionPinTests(unittest.TestCase):
     def test_kimi_source_ref_must_be_a_commit(self):
         # WI#1159: the kimi lane installs an npm tarball, so its pin is the
         # commit the tarball was published from, not the npm version.
-        self.dockerfiles["KIMI_DOCKERFILE"].write_text(
-            "ARG KIMI_CODE_VERSION=2.1.1\nARG KIMI_SOURCE_REF=2.1.1\n", encoding="utf-8"
-        )
+        self.write_kimi_dockerfile(source_ref="2.1.1")
         errors = self.errors()
         self.assertTrue(any("KIMI_SOURCE_REF must pin a full 40-hex-char commit" in e for e in errors))
 
@@ -891,6 +950,272 @@ class WorkerVersionPinTests(unittest.TestCase):
         self.build_script.write_text(text, encoding="utf-8")
         errors = self.errors()
         self.assertTrue(any("source_ref" in error and "kimi" in error for error in errors))
+
+    # WI#1190: the version-to-commit tie the three shape checks above cannot
+    # see. Case A is a version bump that forgot the pin, case B a pin naming
+    # another project's commit; both passed every gate before the map.
+
+    def bump_kimi_version(self, version):
+        """The documented bump: Dockerfile ARG, build script and lockfile move
+        together, KIMI_SOURCE_REF stays where it was."""
+        self.write_kimi_dockerfile(version=version)
+        self.write_kimi_lock(version=version, tarball=self.KIMI_TARBALL.replace("2.1.1", version))
+        self.write_build_script(
+            pebble_ref=self.PEBBLE_REF,
+            opencode_ref=self.OPENCODE_REF,
+            opencode2_ref=self.OPENCODE2_REF,
+            opencode2_version="v2.1.2",
+            kimi_version=version,
+        )
+
+    def test_kimi_version_bump_without_moving_the_pin_is_caught(self):
+        # Case A: every surface agrees on 2.9.1 and the pin is still the
+        # 2.1.1 commit, so no shape check can see the stale pair.
+        self.bump_kimi_version("2.9.1")
+        errors = self.errors()
+        self.assertTrue(
+            any("source-ref.json has no reviewed entry" in error for error in errors), errors
+        )
+
+    def test_kimi_version_bump_with_a_reviewed_entry_must_move_the_pin(self):
+        # Case A with the map updated: the reviewer recorded the commit 2.9.1
+        # was published from, but the Dockerfile pin still names the previous
+        # one, so the pin and the reviewed record disagree.
+        self.bump_kimi_version("2.9.1")
+        self.write_kimi_map(
+            version="2.9.1",
+            source_ref="5" * 40,
+            tarball=self.KIMI_TARBALL.replace("2.1.1", "2.9.1"),
+        )
+        errors = self.errors()
+        self.assertEqual(
+            [error for error in errors if "records 2.9.1 at" in error],
+            [
+                "kimicode4lunarwing/kimi-cli/source-ref.json records 2.9.1 at "
+                f"{'5' * 40!r}, but the Dockerfile pins KIMI_SOURCE_REF {self.KIMI_SOURCE_REF!r}"
+            ],
+        )
+
+    def test_kimi_unrelated_commit_is_caught(self):
+        # Case B: the pin is a well-formed commit belonging to another lane,
+        # substituted in the Dockerfile and the build script, so every shape
+        # check passes. The reviewed map still names the real commit.
+        unrelated = self.OPENCODE2_REF
+        self.write_kimi_dockerfile(source_ref=unrelated)
+        text = self.build_script.read_text(encoding="utf-8").replace(
+            self.KIMI_SOURCE_REF, unrelated
+        )
+        self.build_script.write_text(text, encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any("records 2.1.1 at" in error and unrelated in error for error in errors), errors
+        )
+
+    def test_kimi_map_must_cover_the_installed_tarball_and_integrity(self):
+        # A map entry that matches the version and commit but reviews a
+        # different tarball or digest leaves the installed package unchecked.
+        for field, value in (
+            ("tarball", "https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-2.1.1-evil.tgz"),
+            ("integrity", "sha512-" + "B" * 86 + "=="),
+        ):
+            with self.subTest(field=field):
+                self.write_kimi_map(**{field: value})
+                errors = self.errors()
+                self.assertTrue(
+                    any("differs from the reviewed" in error for error in errors), errors
+                )
+
+    def test_kimi_lockfile_installed_entry_must_match_the_version(self):
+        # The root dependency and the installed entry disagree: npm installs
+        # the installed entry, so it is the one that must be reviewed.
+        lock = json.loads(self.kimi_lock.read_text(encoding="utf-8"))
+        lock["packages"]["node_modules/@moonshot-ai/kimi-code"]["version"] = "2.9.9"
+        self.kimi_lock.write_text(json.dumps(lock), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(any("installs @moonshot-ai/kimi-code" in error for error in errors), errors)
+
+    def test_kimi_map_must_be_strict_pretty_json(self):
+        # Same canonical layout as the models.dev snapshot, so every refresh
+        # diffs line by line.
+        release = {"source_ref": self.KIMI_SOURCE_REF, "tarball": self.KIMI_TARBALL,
+                   "integrity": self.KIMI_INTEGRITY}
+        cases = (
+            (
+                '{"package": "@moonshot-ai/kimi-code", "package": "x", '
+                f'"releases": {{"2.1.1": {json.dumps(release)}}}}}\n',
+                "is not strict JSON: duplicate key 'package'",
+            ),
+            (
+                '{"package": "@moonshot-ai/kimi-code", '
+                f'"releases": {{"2.1.1": {json.dumps(release)}}}}}\n',
+                "must be committed pretty-printed",
+            ),
+            (
+                json.dumps({"package": "@moonshot-ai/kimi-code", "releases": {}}, indent=1) + "\n",
+                "must carry a non-empty releases object",
+            ),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.write_kimi_map(text=text)
+                errors = self.errors()
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(expected, errors[0])
+
+    def test_kimi_map_must_name_the_reviewed_package(self):
+        self.write_kimi_map(text=json.dumps({"package": "evil", "releases": {}}, indent=1) + "\n")
+        errors = self.errors()
+        self.assertTrue(any("must map '@moonshot-ai/kimi-code'" in error for error in errors), errors)
+
+    def test_kimi_map_reviewed_fields_must_be_well_formed(self):
+        # The map's own fields must have the shapes npm actually publishes:
+        # a registry tarball and a sha512 subresource-integrity digest.
+        for field, value in (
+            ("tarball", "http://evil.example/kimi-code-2.1.1.tgz"),
+            ("integrity", "sha512-notbase64"),
+        ):
+            with self.subTest(field=field):
+                self.write_kimi_map(**{field: value})
+                self.write_kimi_lock(**{field: value})
+                errors = self.errors()
+                self.assertTrue(
+                    any(f"has a malformed {field}" in error for error in errors), errors
+                )
+
+    def test_kimi_map_release_must_pin_a_commit(self):
+        self.write_kimi_map(text=json.dumps({
+            "package": "@moonshot-ai/kimi-code",
+            "releases": {"2.1.1": {"source_ref": "2.1.1"}},
+        }, indent=1) + "\n")
+        errors = self.errors()
+        self.assertTrue(any("must pin a full 40-hex commit" in error for error in errors), errors)
+
+    def test_kimi_map_missing_fails_closed(self):
+        self.kimi_map.unlink()
+        errors = self.errors()
+        self.assertTrue(any("source-ref.json missing" in error for error in errors), errors)
+
+    # WI#1190: the ARG must reach a build stage. A global ARG declared before
+    # the first FROM is invisible to every stage that does not re-declare it.
+
+    def test_kimi_global_only_arg_is_caught(self):
+        # The original defect: declared once, before the first FROM.
+        self.write_kimi_dockerfile(stages=(
+            ("builder", "RUN npm ci\n"),
+            ("runtime", "RUN npm ci\n"),
+        ))
+        errors = self.errors()
+        self.assertEqual(
+            [error for error in errors if "must re-declare" in error], [
+                "kimicode4lunarwing/Dockerfile builder stage must re-declare ARG KIMI_SOURCE_REF; "
+                "a global ARG is invisible to a stage",
+                "kimicode4lunarwing/Dockerfile runtime stage must re-declare ARG KIMI_SOURCE_REF; "
+                "a global ARG is invisible to a stage",
+            ],
+        )
+
+    def test_kimi_redeclared_but_unread_arg_is_caught(self):
+        # Re-declaring without reading it leaves --build-arg inert.
+        self.write_kimi_dockerfile(stages=(
+            ("builder", "ARG KIMI_SOURCE_REF\nRUN npm ci\n"),
+            ("runtime", "ARG KIMI_SOURCE_REF\n"
+             "LABEL org.opencontainers.image.kimi-source-ref=\"${KIMI_SOURCE_REF}\"\n"
+             "RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+             "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"),
+        ))
+        errors = self.errors()
+        self.assertTrue(
+            any("builder stage declares ARG KIMI_SOURCE_REF but never reads it" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_kimi_stage_must_not_override_the_reviewed_pin(self):
+        # A stage default would be the value that stage actually builds with,
+        # detaching it from the reviewed global declaration.
+        self.write_kimi_dockerfile(stages=(
+            ("builder", f"ARG KIMI_SOURCE_REF={self.PEBBLE_REF}\n"
+             "RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+             "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"),
+            ("runtime", "ARG KIMI_SOURCE_REF\n"
+             "LABEL org.opencontainers.image.kimi-source-ref=\"${KIMI_SOURCE_REF}\"\n"
+             "RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+             "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"),
+        ))
+        errors = self.errors()
+        self.assertTrue(any("overrides the reviewed KIMI_SOURCE_REF" in error for error in errors), errors)
+
+    def test_kimi_arg_must_precede_both_the_label_and_the_gate(self):
+        gate = "RUN --network=none node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"
+        label = 'LABEL org.opencontainers.image.kimi-source-ref="${KIMI_SOURCE_REF}"\n'
+        arg = "ARG KIMI_SOURCE_REF\n"
+        for stage, builder, runtime in (
+            ("runtime", arg + gate, label + arg + gate),
+            ("builder", gate + arg, arg + label + gate),
+        ):
+            with self.subTest(stage=stage):
+                self.write_kimi_dockerfile(stages=(("builder", builder), ("runtime", runtime)))
+                errors = self.errors()
+                self.assertTrue(any(f"{stage} stage" in e and "before its first use" in e
+                                    for e in errors), errors)
+
+    def test_kimi_runtime_label_is_required(self):
+        self.write_kimi_dockerfile(stages=(
+            ("builder", "ARG KIMI_SOURCE_REF\n"
+             "RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+             "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"),
+            ("runtime", "ARG KIMI_SOURCE_REF\n"
+             "RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+             "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"),
+        ))
+        errors = self.errors()
+        self.assertTrue(
+            any("must label the image org.opencontainers.image.kimi-source-ref" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_kimi_gate_is_required_in_both_stages(self):
+        for stage in ("builder", "runtime"):
+            with self.subTest(stage=stage):
+                stages = []
+                for name in ("builder", "runtime"):
+                    steps = "ARG KIMI_SOURCE_REF\n"
+                    if name == "runtime":
+                        steps += "LABEL org.opencontainers.image.kimi-source-ref=\"${KIMI_SOURCE_REF}\"\n"
+                    if name != stage:
+                        steps += ("RUN --network=none KIMI_SOURCE_REF=\"${KIMI_SOURCE_REF}\" "
+                                  "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n")
+                    stages.append((name, steps))
+                self.write_kimi_dockerfile(stages=tuple(stages))
+                errors = self.errors()
+                self.assertTrue(
+                    any(f"{stage} stage must run" in error and "--network=none" in error
+                        for error in errors),
+                    errors,
+                )
+
+    def test_kimi_gate_missing_fails_closed(self):
+        self.kimi_gate.unlink()
+        errors = self.errors()
+        self.assertTrue(any("verify-source-ref.mjs is missing" in error for error in errors), errors)
+
+    def test_shipped_kimi_dockerfile_satisfies_the_pin_checks(self):
+        # The fixtures above are synthetic; this binds them to the real file
+        # so the shipped Dockerfile cannot drift away from them.
+        real = config.KIMI_DOCKERFILE.read_text(encoding="utf-8")
+        self.assertEqual(config.kimi_source_ref_stage_errors(real), [])
+        self.assertEqual(config.kimi_source_ref_label_errors(real), [])
+        self.assertEqual(config.kimi_source_ref_gate_errors(real), [])
+
+    def test_shipped_kimi_map_satisfies_the_tie_check(self):
+        version = config.extract_arg_default(
+            config.KIMI_DOCKERFILE.read_text(encoding="utf-8"), "KIMI_CODE_VERSION"
+        )
+        source_ref = config.extract_arg_default(
+            config.KIMI_DOCKERFILE.read_text(encoding="utf-8"), "KIMI_SOURCE_REF"
+        )
+        self.assertEqual(config.kimi_source_ref_map_errors(version, source_ref), [])
 
     def test_kimi_block_must_not_pass_debian_snapshot(self):
         # MR !1627 review HE-7: a DEBIAN_SNAPSHOT build-arg would override
