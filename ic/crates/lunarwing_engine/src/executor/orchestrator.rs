@@ -1929,12 +1929,7 @@ const FAILURE_RULES: &[(&[&str], &str)] = &[
     // matches that word order, so without this rule the wrapped error
     // classified as `internal` and the terminal pointed at the wrong cause.
     (
-        &[
-            "timed out",
-            "timeout",
-            "timeout after",
-            "deadline exceeded",
-        ],
+        &["timed out", "timeout", "timeout after", "deadline exceeded"],
         "timeout",
     ),
     (
