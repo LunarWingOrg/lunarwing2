@@ -93,8 +93,9 @@ const FAST_CHAIN_BACKOFF_MS: u64 = 50;
 /// window sound: a bare negative wait cannot exclude an illegal re-dispatch,
 /// because the earliest one is a 5s watch poll plus a chain backoff away —
 /// hence the 15-30s windows this replaced. Once the chain is provably over,
-/// the window only has to cover the scheduling hop.
-const TERMINAL_NEGATIVE_BOUND: Duration = Duration::from_millis(500);
+/// the window only has to cover the scheduling hop; 1s is 20x the compressed
+/// backoff, so a loaded runner's stalls cannot hide an illegal dispatch.
+const TERMINAL_NEGATIVE_BOUND: Duration = Duration::from_secs(1);
 
 // ── Mock worker ─────────────────────────────────────────────────────
 
@@ -4708,6 +4709,10 @@ async fn cron_reentry_on_failed_link() {
 /// cancel is a deliberate stop, not a wedge.
 #[tokio::test]
 async fn cron_user_cancel_ends_tick_without_reentry() {
+    // Compress the chain backoff so an illegal re-dispatch after the
+    // cancellation lands inside the short negative window below instead of
+    // hiding behind the production 4s wait (WI#1182).
+    let _fast_backoff = FastChainBackoff::enter();
     let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
     let (url, _count) = spawn_mock_worker_async(MockBehavior::CaptureHang {
         requests: request_tx,
@@ -4755,6 +4760,11 @@ async fn cron_user_cancel_ends_tick_without_reentry() {
 /// the tick is abandoned.
 #[tokio::test]
 async fn cron_tick_abandoned_after_max_reentries() {
+    // Compress the chain backoff so an illegal fourth link lands inside the
+    // short negative window below rather than behind the production 4s wait
+    // (WI#1182). The three legal links are unaffected: they are captured with
+    // their own generous bounds.
+    let _fast_backoff = FastChainBackoff::enter();
     let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
     let (url, _count) = spawn_mock_worker_async(MockBehavior::CaptureFail {
         requests: request_tx,
