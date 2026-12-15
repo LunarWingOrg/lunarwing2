@@ -1,10 +1,17 @@
 //! Serialized Engine V2 test environment guard.
 //!
 //! Provides a shared RAII guard that enables Engine V2 for the current
-//! process and restores the original env_drop. The accompanying
-//! `#[cfg(test)]` module verifies save/restore round-trip behavior via
-//! a process-local mutex so concurrent test threads cannot alias the
-//! environment.
+//! process and restores the original env_drop. Callers hold
+//! [`ENGINE_V2_ENV_LOCK`] — a process-local mutex — so concurrent test
+//! threads cannot alias the environment. The save/restore round-trip is
+//! verified once, in `tests/support_unit_tests.rs`.
+
+// WI#1182: the in-module round-trip test used to be this module's only
+// consumer in most of the 36 binaries that declare `mod support;`, so moving
+// it to `support_unit_tests.rs` leaves the guard unused there. Shared test
+// support is deliberately not all used by every consumer; this matches the
+// other modules in this directory.
+#![allow(dead_code)]
 
 use std::ffi::OsString;
 
@@ -100,28 +107,9 @@ unsafe fn restore_env(key: &str, value: Option<OsString>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ENGINE_V2_ENV_LOCK, EngineV2EnvGuard};
-
-    #[tokio::test]
-    async fn save_and_restore_roundtrip() {
-        let _guard = ENGINE_V2_ENV_LOCK.lock().await;
-
-        let saved_engine_v2 = std::env::var_os("ENGINE_V2");
-        let saved_channels = std::env::var_os("ENGINE_V2_CHANNELS");
-
-        let env = EngineV2EnvGuard::enable(Some("xmpp"));
-        assert_eq!(std::env::var("ENGINE_V2").unwrap(), "true");
-        assert_eq!(std::env::var("ENGINE_V2_CHANNELS").unwrap(), "xmpp");
-        env.set_channels(Some("darkirc"));
-        assert_eq!(std::env::var("ENGINE_V2_CHANNELS").unwrap(), "darkirc");
-        env.set_channels(None);
-        assert_eq!(std::env::var_os("ENGINE_V2_CHANNELS"), None);
-
-        env.cleanup().await;
-
-        assert_eq!(std::env::var_os("ENGINE_V2"), saved_engine_v2);
-        assert_eq!(std::env::var_os("ENGINE_V2_CHANNELS"), saved_channels);
-    }
-}
+// WI#1182: `save_and_restore_roundtrip` used to live in a `#[cfg(test)] mod
+// tests` here, so every binary that declares `mod support;` compiled and ran
+// its own copy (36 binaries per pipeline). It now lives in
+// `tests/support_unit_tests.rs` alongside the other run-once support unit
+// tests; keep it out of this module so a new consumer cannot reintroduce the
+// fan-out.

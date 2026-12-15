@@ -2239,6 +2239,24 @@ mod tests {
         assert!(prompt.contains("missions/custom"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn chain_backoff_keeps_its_schedule_and_is_interruptible() {
+        let (tx, mut rx) = broadcast::channel(1);
+        for (attempt, seconds) in (1..).zip([4, 8, 16, 32, 60, 60]) {
+            let start = tokio::time::Instant::now();
+            assert!(backoff_sleep(attempt, &mut rx).await);
+            let expected = Duration::from_secs(seconds);
+            assert!((expected..=expected + Duration::from_millis(1)).contains(&start.elapsed()));
+        }
+        let wait = backoff_sleep(5, &mut rx);
+        tokio::pin!(wait);
+        tokio::select! {
+            _ = &mut wait => panic!("backoff returned before shutdown"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => { tx.send(()).unwrap(); }
+        }
+        assert!(!wait.await);
+    }
+
     #[test]
     fn tick_outcome_retry_rules() {
         assert!(TickOutcome::Failed("x".to_string()).is_retryable());
