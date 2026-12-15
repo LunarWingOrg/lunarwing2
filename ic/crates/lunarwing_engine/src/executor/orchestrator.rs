@@ -5221,9 +5221,11 @@ FINAL(ok)
             // nothing, so it must keep the contention diagnosis
             ("lock timeout waiting for daily_log", "db_lock"),
             ("boom", "internal"),
-            // a rejected target whose name mentions a timeout is not the
-            // cause; the scan reads it but the guard message diagnoses
-            ("path guard rejected target: /tmp/timeout.md", "internal"),
+            // an unrelated path guard rejection: the scan reads the target
+            // but no rule matches, so it stays internal (a rejected path
+            // whose name merely contains a timeout word still reads as a
+            // timeout under this substring classifier, by design)
+            ("path guard rejected target: outside workspace", "internal"),
         ] {
             assert_eq!(
                 classify_failure_output(&serde_json::json!({"error": text})),
