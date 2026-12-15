@@ -1056,9 +1056,15 @@ fi
 assert_contains "$KIMI_DOCKERFILE" "ARG KIMI_CODE_VERSION=$KIMI_PKG_VERSION" \
   'Kimi image build-arg default matches the committed CLI lock'
 # WI#1159: the lane's source_ref is the commit the published tarball was built
-# from, not the npm version, so it is checked against KIMI_SOURCE_REF. The
-# version-to-commit tie (the Dockerfile ARG and the build script's build arg)
-# and the 40-hex shape are enforced by .gitlab/scripts/validate_config.py.
+# from, not the npm version, so it is checked against KIMI_SOURCE_REF.
+# WI#1190 corrected this comment: it used to claim that the version-to-commit
+# tie was enforced by .gitlab/scripts/validate_config.py. It was not — that
+# script only checked the Dockerfile default against the build script's build
+# arg and the 40-hex shape, so a version bump that forgot the pin, or a pin
+# naming another project's commit, passed every gate. The tie is now real:
+# validate_config.py binds KIMI_SOURCE_REF to KIMI_CODE_VERSION through the
+# committed kimi-cli/source-ref.json map, and the in-image gate
+# kimi-cli/verify-source-ref.mjs enforces the same pair during the build.
 KIMI_SOURCE_REF="$(sed -n 's/^ARG KIMI_SOURCE_REF=\([0-9a-f]\{40\}\)$/\1/p' "$KIMI_DOCKERFILE" | head -1)"
 if [[ -n "$KIMI_SOURCE_REF" ]]; then
   pass "Kimi source commit pin is discoverable from the Dockerfile ($KIMI_SOURCE_REF)"
@@ -1071,11 +1077,42 @@ assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" "KIMI_CO
   'Kimi worker build args carry the committed CLI lock version'
 assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" "KIMI_SOURCE_REF=$KIMI_SOURCE_REF" \
   'Kimi worker build args carry the Dockerfile commit pin'
+# WI#1190: the pin must be tied to the version, not merely well-shaped. The
+# reviewed map records which commit each version was published from.
+KIMI_MAP="$LUNARWING_ROOT/kimicode4lunarwing/kimi-cli/source-ref.json"
+KIMI_MAP_REF="$(python3 -c "import json,sys; print(json.load(open('$KIMI_MAP'))['releases'].get('$KIMI_PKG_VERSION',{}).get('source_ref',''))" 2>/dev/null)"
+if [[ -n "$KIMI_MAP_REF" ]]; then
+  pass "Kimi source-ref map records a commit for $KIMI_PKG_VERSION ($KIMI_MAP_REF)"
+else
+  fail "Kimi source-ref map has no reviewed entry for $KIMI_PKG_VERSION"
+fi
+if [[ "$KIMI_MAP_REF" == "$KIMI_SOURCE_REF" ]]; then
+  pass 'Kimi Dockerfile commit pin matches the reviewed source-ref map entry'
+else
+  fail "Kimi commit pin $KIMI_SOURCE_REF differs from the reviewed map entry $KIMI_MAP_REF"
+fi
+# WI#1190: a global ARG declared before the first FROM is invisible to a stage
+# that does not re-declare it, so the pin reached no RUN and the built image
+# carried no trace of it.
+KIMI_STAGE_DECLS="$(grep -c '^ARG KIMI_SOURCE_REF$' "$KIMI_DOCKERFILE" || true)"
+if [[ "$KIMI_STAGE_DECLS" -ge 2 ]]; then
+  pass "Kimi image re-declares ARG KIMI_SOURCE_REF in both stages ($KIMI_STAGE_DECLS)"
+else
+  fail "Kimi image re-declares ARG KIMI_SOURCE_REF in $KIMI_STAGE_DECLS stages, expected 2"
+fi
+assert_contains "$KIMI_DOCKERFILE" 'org.opencontainers.image.kimi-source-ref="${KIMI_SOURCE_REF}"' \
+  'Kimi image records the upstream commit in its labels'
+assert_contains "$KIMI_DOCKERFILE" 'node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli' \
+  'Kimi image gates the build on the reviewed source-ref map'
+assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" 'kimicode4lunarwing/kimi-cli/source-ref.json' \
+  'Kimi worker-inputs manifest hashes the reviewed source-ref map'
+assert_contains "$LUNARWING_ROOT/.gitlab/scripts/build-worker-image.sh" 'kimicode4lunarwing/kimi-cli/verify-source-ref.mjs' \
+  'Kimi worker-inputs manifest hashes the source-ref gate'
 # The tenant build path passes KIMI_CODE_VERSION as a build-arg override rather
 # than carrying a default, so assert the flag plumbing, not a literal version.
 assert_contains "$BUILD_LIB" '--build-arg KIMI_CODE_VERSION="${kimi_code_version}"' \
   'Kimi tenant builder forwards the version build-arg'
-assert_contains "$KIMI_DOCKERFILE" 'COPY kimi-cli/package.json kimi-cli/package-lock.json /opt/kimi-cli/' 'Kimi image copies the reviewed CLI lock'
+assert_contains "$KIMI_DOCKERFILE" 'COPY kimi-cli/package.json kimi-cli/package-lock.json kimi-cli/source-ref.json kimi-cli/verify-source-ref.mjs /opt/kimi-cli/' 'Kimi image copies the reviewed CLI lock, source-ref map and gate'
 assert_contains "$KIMI_DOCKERFILE" 'npm ci --omit=dev --prefix /opt/kimi-cli' 'Kimi image installs selected package from its lock'
 assert_contains "$KIMI_DOCKERFILE" 'org.opencontainers.image.toolchain-profile="${WITH_TOOLCHAINS}"' 'Kimi image records toolchain profile'
 assert_contains "$KIMI_DOCKERFILE" 'libz-dev' 'Kimi toolchain packages match OpenCode zlib development support'
