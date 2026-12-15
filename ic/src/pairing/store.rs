@@ -668,7 +668,7 @@ impl PairingStore {
 
         let path = allow_from_path(&self.base_dir, channel)?;
         let lock = self.lock_allow_from(channel)?;
-        self.publish_allow_from_locked(&path, entry)?;
+        self.publish_allow_from_locked(&path, channel, entry)?;
         Ok(lock)
     }
 
@@ -676,15 +676,32 @@ impl PairingStore {
     /// channel's allowFrom flock for the whole call: the lock lives on a
     /// sibling file that is never renamed over, so writers racing the publish
     /// still serialize on the same inode.
-    fn publish_allow_from_locked(&self, path: &Path, entry: &str) -> Result<(), PairingStoreError> {
+    fn publish_allow_from_locked(
+        &self,
+        path: &Path,
+        channel: &str,
+        entry: &str,
+    ) -> Result<(), PairingStoreError> {
         let mut store = read_allow_from_snapshot(path)?;
 
-        let normalized = entry.to_lowercase();
-        if store
-            .allow_from
-            .iter()
-            .any(|e| e.to_lowercase() == normalized)
-        {
+        // IRC already applied its own case mapping. Unicode lowercasing
+        // would collapse distinct principals that the channel compares
+        // exactly, leaving the second sender denied after a "successful" grant.
+        let canonical_irc = match safe_channel_key(channel)?.as_str() {
+            "darkirc" => entry.starts_with("darkirc:nick:"),
+            "weechat" => entry.starts_with("nick:") || entry.starts_with("account:"),
+            _ => false,
+        };
+        let present = if canonical_irc {
+            store.allow_from.iter().any(|e| e == entry)
+        } else {
+            let normalized = entry.to_lowercase();
+            store
+                .allow_from
+                .iter()
+                .any(|e| e.to_lowercase() == normalized)
+        };
+        if present {
             return Ok(());
         }
 
@@ -845,6 +862,31 @@ mod tests {
             store.read_allow_from("xmpp").unwrap(),
             vec!["user-a", "user-b"]
         );
+    }
+
+    #[test]
+    fn canonical_irc_grants_require_the_exact_principal() {
+        for (channel, prior, sender) in [
+            ("darkirc", "darkirc:nick:Äda", "darkirc:nick:äda"),
+            ("weechat", "nick:example:Äda", "nick:example:äda"),
+            ("weechat", "account:example:Äda", "account:example:äda"),
+            ("WeeChat", "NICK:EXAMPLE:ADA", "nick:example:ada"),
+        ] {
+            let (store, _dir) = test_store();
+            store.add_allow_from(channel, prior).unwrap();
+            assert!(!store.is_sender_allowed(channel, sender, None).unwrap());
+            for _ in 0..2 {
+                let req = store.upsert_request(channel, sender, None).unwrap();
+                let (_, status) = store
+                    .approve_with_status(channel, &req.code)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(status, ApprovalStatus::Complete);
+                assert!(store.is_sender_allowed(channel, sender, None).unwrap());
+                assert_eq!(store.read_allow_from(channel).unwrap(), [prior, sender]);
+                assert!(store.list_pending(channel).unwrap().is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1405,21 +1447,30 @@ mod tests {
         // RLIMIT_FSIZE is process-wide. Confine it to one child and block
         // SIGXFSZ there so write_all returns EFBIG on the real publish path.
         const LIMIT: &str = "WI1177_CHILD_FILE_LIMIT";
+        const IRC: &str = "WI1177_CHILD_IRC";
+        let principals = |irc| {
+            if irc {
+                ("weechat", "nick:example:Äda", "nick:example:äda")
+            } else {
+                ("xmpp", "previous-sender", "approved-sender")
+            }
+        };
         if let Ok(limit) = std::env::var(LIMIT) {
+            let (channel, _, sender) = principals(std::env::var_os(IRC).is_some());
             let limit = limit.parse().unwrap();
             let store = PairingStore::with_base_dir(std::env::current_dir().unwrap());
             let req = store
-                .list_pending("xmpp")
+                .list_pending(channel)
                 .unwrap()
                 .into_iter()
-                .find(|r| r.id == "approved-sender")
+                .find(|r| r.id == sender)
                 .unwrap();
             let mut signals = SigSet::empty();
             signals.add(Signal::SIGXFSZ);
             signals.thread_block().unwrap();
             setrlimit(Resource::RLIMIT_FSIZE, limit, limit).unwrap();
 
-            let result = store.approve_with_status("xmpp", &req.code);
+            let result = store.approve_with_status(channel, &req.code);
             if limit == 512 {
                 assert!(matches!(
                     result,
@@ -1437,17 +1488,23 @@ mod tests {
 
         // The first four limits interrupt the grant; at 512 bytes the grant
         // fits but the remaining pending row forces the second write to fail.
-        for limit in [0, 10, 40, 70, 512] {
+        for (limit, irc) in [
+            (0, false),
+            (10, false),
+            (40, false),
+            (70, false),
+            (512, false),
+            (512, true),
+        ] {
+            let (channel, prior, sender) = principals(irc);
             let (store, dir) = test_store();
-            store.add_allow_from("xmpp", "previous-sender").unwrap();
-            let req = store
-                .upsert_request("xmpp", "approved-sender", None)
-                .unwrap();
+            store.add_allow_from(channel, prior).unwrap();
+            let req = store.upsert_request(channel, sender, None).unwrap();
             let meta = serde_json::json!({"padding": "x".repeat(4096)});
-            let other = store.upsert_request("xmpp", "other", Some(meta)).unwrap();
-            let allow = allow_from_path(dir.path(), "xmpp").unwrap();
-            let pending = pairing_path(dir.path(), "xmpp").unwrap();
-            let attempts = approve_attempts_path(dir.path(), "xmpp").unwrap();
+            let other = store.upsert_request(channel, "other", Some(meta)).unwrap();
+            let allow = allow_from_path(dir.path(), channel).unwrap();
+            let pending = pairing_path(dir.path(), channel).unwrap();
+            let attempts = approve_attempts_path(dir.path(), channel).unwrap();
             let old_allow = fs::read(&allow).unwrap();
             let old_pending = fs::read(&pending).unwrap();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1457,6 +1514,7 @@ mod tests {
                 ])
                 .env_clear()
                 .current_dir(dir.path())
+                .envs(irc.then_some((IRC, "1")))
                 .env(LIMIT, limit.to_string())
                 .output()
                 .unwrap();
@@ -1467,9 +1525,7 @@ mod tests {
             assert!(!attempts.exists());
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
             assert_eq!(
-                reopened
-                    .is_sender_allowed("xmpp", "approved-sender", None)
-                    .unwrap(),
+                reopened.is_sender_allowed(channel, sender, None).unwrap(),
                 limit == 512
             );
             if limit != 512 {
@@ -1477,15 +1533,12 @@ mod tests {
             }
 
             let (_, status) = reopened
-                .approve_with_status("xmpp", &req.code)
+                .approve_with_status(channel, &req.code)
                 .unwrap()
                 .unwrap();
             assert_eq!(status, ApprovalStatus::Complete);
-            assert_eq!(
-                reopened.read_allow_from("xmpp").unwrap(),
-                ["previous-sender", "approved-sender"]
-            );
-            let remaining = reopened.list_pending("xmpp").unwrap();
+            assert_eq!(reopened.read_allow_from(channel).unwrap(), [prior, sender]);
+            let remaining = reopened.list_pending(channel).unwrap();
             assert_eq!(remaining.len(), 1);
             assert!(remaining[0].code == other.code);
             assert!(!attempts.exists());

@@ -98,7 +98,7 @@ re-read in source; production line numbers, test additions excluded):
 | Web gateway | `ic/src/channels/web/server.rs:528-531` (routes), `:2869-2915` (handlers), `src/channels/web/handlers/extensions.rs:29,43` | `/api/pairing/{channel}` list + approve; channel activation status reads allowFrom |
 | CLI | `ic/src/cli/pairing.rs:36-37`, dispatch `ic/src/main.rs:184-186` | `lunarwing pairing list|approve` approval UX |
 | Daemon wiring | `ic/src/main.rs:450`, `ic/src/channels/wasm/loader.rs:27,38` | `Arc<PairingStore>` into `WasmChannelLoader` |
-| DarkIRC | `ic/channels-src/darkirc/src/lib.rs:183-188` | **Nominal only** — keeps its own workspace files (`state/{tenant}/allow_from`, `state/{tenant}/dm_policy`); never consumes the daemon `PairingStore` |
+| DarkIRC | `darkirc_channel_for_lunarwing/darkirc/src/lib.rs` and `src/pairing.rs` | Merges daemon grants with workspace `allow_from` and requests pairing for the canonical nick principal. Workspace `dm_policy` remains channel-owned. |
 
 **Hot-path note (adopts the review's correction):** allowFrom reads are on
 the per-message DM gate, not operator-only. Signal calls `read_allow_from`
@@ -345,10 +345,11 @@ execution, never a handle to the runtime the channel itself runs on. The
   pre-cutover file during the window before migration ran. No grant written
   by the new code is visible to old code, so no split-brain.
 - Per-channel-kind cutover policy is unnecessary: all consuming channel
-  kinds go through the same `PairingStore` API surface. DarkIRC is
-  explicitly out of scope — it never consumed the daemon store; its
-  workspace-file `allow_from` continues unchanged (optional follow-up item
-  if it should adopt grants).
+  kinds go through the same `PairingStore` API surface. Include DarkIRC's
+  daemon grants in migration and recovery; leave its separate workspace
+  `allow_from` in place. Preserve [canonical IRC principals](../architecture/IRC-SENDER-IDENTITY.md)
+  exactly: their channel-specific folding has already happened. The file
+  store also uses exact duplicate checks for these IDs before retiring a code.
 - WeeChat tenants in the wild need **no action**: migration runs
   daemon-side on first start after upgrade, and the channel-side matcher is
   untouched.
