@@ -6,6 +6,13 @@
 //! threads cannot alias the environment. The save/restore round-trip is
 //! verified once, in `tests/support_unit_tests.rs`.
 
+// WI#1182: the in-module round-trip test used to be this module's only
+// consumer in most of the 36 binaries that declare `mod support;`, so moving
+// it to `support_unit_tests.rs` leaves the guard unused there. Shared test
+// support is deliberately not all used by every consumer; this matches the
+// other modules in this directory.
+#![allow(dead_code)]
+
 use std::ffi::OsString;
 
 use lunarwing::bridge::reset_engine_state;
