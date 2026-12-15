@@ -1922,7 +1922,21 @@ const FAILURE_RULES: &[(&[&str], &str)] = &[
         ],
         "db_lock",
     ),
-    (&["timed out", "timeout", "deadline exceeded"], "timeout"),
+    // "timeout after" is the tool-side spelling: a shell or HTTP call that
+    // aborts on its own deadline reports `Timeout after <n>s`
+    // (`ic/src/tools/tool.rs`), which the execution boundary flattens to
+    // `execution failed: Timeout after <n>s`. None of the needles above
+    // matches that word order, so without this rule the wrapped error
+    // classified as `internal` and the terminal pointed at the wrong cause.
+    (
+        &[
+            "timed out",
+            "timeout",
+            "timeout after",
+            "deadline exceeded",
+        ],
+        "timeout",
+    ),
     (
         &[
             "denied",
@@ -5183,6 +5197,40 @@ FINAL(ok)
             })),
             "internal"
         );
+        // The tool-side timeout spelling (run 746): http and shell abort on
+        // their own per-tool deadline with `Timeout after <n>s`, which the
+        // execution boundary flattens to `execution failed: Timeout after
+        // <n>s` before it reaches the classifier.
+        assert_eq!(
+            classify_failure_output(&serde_json::json!({
+                "error": "execution failed: Timeout after 10s"
+            })),
+            "timeout"
+        );
+        assert_eq!(
+            classify_failure_output(&serde_json::json!({
+                "error": "execution failed: Timeout after 1.25s"
+            })),
+            "timeout"
+        );
+        // Boundaries that must NOT classify as a slow-call timeout.
+        for (text, category) in [
+            // outer deadline, still a timeout: different timer, same advice
+            ("timed out after 60s", "timeout"),
+            // a lock wait naming its own deadline: raising the setting does
+            // nothing, so it must keep the contention diagnosis
+            ("lock timeout waiting for daily_log", "db_lock"),
+            ("boom", "internal"),
+            // a rejected target whose name mentions a timeout is not the
+            // cause; the scan reads it but the guard message diagnoses
+            ("path guard rejected target: /tmp/timeout.md", "internal"),
+        ] {
+            assert_eq!(
+                classify_failure_output(&serde_json::json!({"error": text})),
+                category,
+                "wrapped fixture {text:?}"
+            );
+        }
     }
 
     #[test]
