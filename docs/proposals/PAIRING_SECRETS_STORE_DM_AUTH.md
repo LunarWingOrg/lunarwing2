@@ -19,6 +19,9 @@ DM pairing state lives in per-channel JSON files under `lunarwing_base_dir()`:
   (never renamed over; the snapshot itself is published by temp file + rename,
   WI#1174)
 - `{channel}-allowFrom.json` — granted senders
+- `{channel}-allowFrom.json.lock` — flock inode guarding the allowlist, same
+  contract as the pairing sidecar (never renamed over; the allowlist itself is
+  published by temp file + rename, WI#1177)
 - `{channel}-approve-attempts.json` — approve rate-limit counter
 
 Under WI#1174, an invalid pending snapshot (including a partial UTF-8
@@ -29,6 +32,21 @@ Filesystem errors still propagate. Listing a missing snapshot creates nothing;
 listing an existing one can create its lock. Stop old writers before switching
 to the sidecar lock: a lock on the old data inode does not coordinate with it.
 
+Under WI#1177 the allowlist follows the same publish contract, with one
+deliberate difference from the pending snapshot: there is **no heal-on-read
+and no heal-on-write**. A pending snapshot is disposable state (a code can be
+re-issued by a fresh DM), so replacing a torn one is safe; an allowlist is the
+only durable record of DM authorization, so its torn bytes are the only copy of
+the prior grants. Reading a damaged allowlist therefore fails closed with
+`PairingStoreError::AllowFromDamaged` (value-free warning, JSON category and
+position only) and `add_allow_from` refuses to overwrite it — the operator
+recovers by re-approving pairing. Missing and validly-empty allowlists stay
+distinguishable from damage, and every DM gate that denies on error
+(Signal, XMPP, the wasm host fns) withholds approval in the damaged state
+rather than reading it as "no senders approved". `approve` publishes the grant
+before consuming the pending request, so a failed publish leaves the request
+re-approvable instead of silently unapprovable.
+
 The substrate is the fragility the tracker calls out: manual flock dances,
 read-through-one-fd/write-through-another asymmetry, and truncate discipline
 that two sibling writers got right and `add_allow_from` got wrong (every
@@ -36,7 +54,10 @@ approval wiped all prior grants — fixed as the #200 stopgap in !1283, with
 regressions `test_approving_second_sender_preserves_first_allow_from_entry`,
 `test_duplicate_allow_from_entry_does_not_rewrite_file`, and
 `test_concurrent_add_allow_from_preserves_all_grants`, the last landed with
-this design revision). Patching the wipe fixes the worst symptom; the file
+this design revision). WI#1177 removed the last in-place rewrite — the
+`set_len(0)` + `write_all` window whose crash erased every prior grant and
+whose torn result the next approval overwrote — so both snapshots now publish
+by rename; the file
 design remains the problem. Plaintext JSON under `base_dir` also enumerates
 who may DM the agent, and pairing codes sit unencrypted on disk.
 
