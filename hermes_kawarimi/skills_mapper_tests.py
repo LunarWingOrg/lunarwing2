@@ -761,6 +761,123 @@ class DiskBackedVetoTests(unittest.TestCase):
         self.assertEqual(manifest["metadata"]["openclaw"]["requires"]["bins"], ["git"])
 
 
+# --------------------------------------------------------------------------- #
+# WI#1180 — the source file, not the already-parsed mapping, is the oracle
+# --------------------------------------------------------------------------- #
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class SourceRoundTripTests(unittest.TestCase):
+    """Read a real SKILL.md off disk and map it, end to end.
+
+    Crucible's Run 738 note on WI#1180: a mapping handed straight to
+    ``map_skill`` is already past the point where ``yaml.safe_load`` rewrote
+    ``version: 1.10`` into the float ``1.1``, so these tests must start from
+    the file text. These checks read the emitted manifest back with PyYAML.
+    """
+
+    def _map_source(self, fields: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "skills" / "demo" / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                f"---\nname: demo\ndescription: A demo skill\n"
+                f"triggers: [deploy]\n{fields}\n---\n\nPrompt.\n",
+                encoding="utf-8",
+            )
+            snap = HermesAgentSnapshot(source_path=tmp)
+            extract_skills(Path(tmp), snap)
+            return map_agent(snap).skills[0]
+
+    def test_unquoted_numeric_version_round_trips_from_disk(self) -> None:
+        row = self._map_source("version: 1.10")
+        self.assertEqual(row.warnings, [])
+        self.assertEqual(
+            yaml.safe_load(_frontmatter_of(row.skill_md))["version"], "1.10"
+        )
+
+    def test_numeric_budget_and_text_version_round_trip_together(self) -> None:
+        for literal, expected in (("0x40", 64), ("0b1000000", 64), ("0x1000", 4096)):
+            for template in ("max_context_tokens: %s", "activation: {keywords: [deploy], max_context_tokens: %s}"):
+                with self.subTest(literal=literal, template=template):
+                    def mapped(value):
+                        row = self._map_source("version: 1.10\n" + template % value)
+                        return yaml.safe_load(_frontmatter_of(row.skill_md))
+
+                    manifest = mapped(literal)
+                    self.assertEqual(manifest["version"], "1.10")
+                    self.assertEqual(manifest["activation"]["max_context_tokens"], expected)
+                    self.assertEqual(manifest, mapped(expected))
+
+    def test_merged_fields_and_explicit_siblings_keep_source_text(self) -> None:
+        row = self._map_source(
+            "<<: {version: 1.10, max_context_tokens: 0x40}\n"
+            "metadata: {openclaw: {requires: {<<: {config: [off], env: [ENV]}, bins: [ON, 0010]}}}"
+        )
+        manifest = yaml.safe_load(_frontmatter_of(row.skill_md))
+        self.assertEqual(manifest["version"], "1.10")
+        self.assertEqual(manifest["activation"]["max_context_tokens"], 64)
+        self.assertEqual(manifest["metadata"]["openclaw"]["requires"], {
+            "config": ["off"], "env": ["ENV"], "bins": ["ON", "0010"]
+        })
+
+    def test_quoted_and_dotted_versions_are_unchanged(self) -> None:
+        for source, expected in (
+            ("version: '1.10'", "1.10"),
+            ('version: "1.10"', "1.10"),
+            ("version: 1.2.3", "1.2.3"),
+            ("version: 2024", "2024"),
+            ("version: 0", "0"),
+        ):
+            with self.subTest(source=source):
+                row = self._map_source(source)
+                self.assertEqual(row.warnings, [])
+                self.assertEqual(
+                    yaml.safe_load(_frontmatter_of(row.skill_md))["version"], expected
+                )
+
+    def test_unquoted_version_without_the_fix(self) -> None:
+        """Negative control: the assertion above has teeth.
+
+        ``map_skill`` on the mapping ``safe_load`` produces is exactly what the
+        importer did before WI#1180 — the damage happens upstream of the
+        writer, so quoting on the write side alone cannot repair it.
+        """
+        row = map_skill(_skill(frontmatter={"name": "demo", "version": 1.10}))
+        self.assertEqual(
+            yaml.safe_load(_frontmatter_of(row.skill_md))["version"], "1.1"
+        )
+
+    def test_prerequisite_bins_keep_source_text(self) -> None:
+        """``ON``/``OFF``/``0010`` must not become ``True``/``False``/``8``."""
+        row = self._map_source("version: 1.10\nprerequisites: [ON, OFF, 0010]")
+        requires = yaml.safe_load(_frontmatter_of(row.skill_md))["metadata"][
+            "openclaw"
+        ]["requires"]
+        self.assertEqual(requires["bins"], ["ON", "OFF", "0010"])
+
+    def test_nested_requires_keep_source_text(self) -> None:
+        row = self._map_source(
+            "metadata:\n"
+            "  openclaw:\n"
+            "    requires:\n"
+            "      bins: [git, 010]\n"
+            "      config: [off]"
+        )
+        requires = yaml.safe_load(_frontmatter_of(row.skill_md))["metadata"][
+            "openclaw"
+        ]["requires"]
+        self.assertEqual(requires, {"bins": ["git", "010"], "config": ["off"]})
+
+    def test_null_prerequisite_keeps_its_source_text(self) -> None:
+        """Run 738: ``[null]`` used to drop the whole gating block."""
+        row = self._map_source("prerequisites: [null]")
+        requires = yaml.safe_load(_frontmatter_of(row.skill_md))["metadata"][
+            "openclaw"
+        ]["requires"]
+        self.assertEqual(requires["bins"], ["null"])
+
+
 class YamlScalarTests(unittest.TestCase):
     def test_safe_values_stay_readable(self) -> None:
         for text in ("1.2.3", "deploy", "A plain description.", "v1.2", "0.0.1"):
