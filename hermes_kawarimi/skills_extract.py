@@ -251,15 +251,12 @@ def _restore_source_text(data: dict, raw_data: object) -> dict:
         # ``data`` untouched is the safe direction.
         return data
 
-    if len(raw_data) != len(data):
-        # A merge key (``<<: *anchor``) is expanded by safe_load but kept as a
-        # literal key by BaseLoader. Restoring text there would replace the
-        # merged mapping with a string, so skip the whole document.
-        return data
-
     for key, safe_value in data.items():
         raw_value = raw_data.get(key, _MISSING)
         if raw_value is _MISSING:
+            # A key a merge (``<<: *anchor``) contributed: BaseLoader keeps it
+            # as a literal ``<<`` entry, so there is no source text to pair it
+            # with. Leave the merged value exactly as safe_load built it.
             continue
         data[key] = _restore_node(safe_value, raw_value)
     return data
