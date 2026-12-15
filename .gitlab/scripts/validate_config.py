@@ -42,6 +42,13 @@ OPENCODE_DOCKERFILE = ROOT / "opencode4lunarwing" / "Dockerfile"
 OPENCODE2_DOCKERFILE = ROOT / "opencode2.4lunarwing" / "Dockerfile"
 KIMI_DOCKERFILE = ROOT / "kimicode4lunarwing" / "Dockerfile"
 KIMI_CLI_LOCK = ROOT / "kimicode4lunarwing" / "kimi-cli" / "package-lock.json"
+# WI#1190: the reviewed version -> source-commit map and the in-image gate
+# that enforces it. The kimi lane installs an npm tarball, so its commit pin
+# is provenance metadata rather than an install path; the map is what ties the
+# commit to the version.
+KIMI_SOURCE_REF_MAP = ROOT / "kimicode4lunarwing" / "kimi-cli" / "source-ref.json"
+KIMI_SOURCE_REF_GATE = ROOT / "kimicode4lunarwing" / "kimi-cli" / "verify-source-ref.mjs"
+KIMI_PACKAGE = "@moonshot-ai/kimi-code"
 PEBBLE_DOCKERFILE = ROOT / "pebble4lunarwing" / "Dockerfile"
 LUNARDEPTH_DOCKERFILE = ROOT / "lunardepth4lunarwing" / "Dockerfile"
 SANDBOX_DOCKERFILE = ROOT / "ic" / "docker" / "sandbox.Dockerfile"
@@ -2654,6 +2661,200 @@ def extract_arg_default(text: str, arg: str) -> str | None:
     return match.group(1) if match else None
 
 
+def dockerfile_stages(text: str) -> list[tuple[str, list[str]]]:
+    """Split a Dockerfile into (stage name, instructions) pairs.
+
+    Instructions before the first FROM form the global scope, whose ARGs are
+    only visible to a stage that re-declares them. The stage name is the
+    `AS` alias, or the image for an unnamed stage."""
+    stages: list[tuple[str, list[str]]] = []
+    name = ""
+    current: list[str] = []
+    for instruction in dockerfile_instructions(text):
+        if instruction.startswith("FROM "):
+            if current:
+                stages.append((name, current))
+            words = instruction.split()
+            name = words[-1] if len(words) >= 4 and words[-2].upper() == "AS" else words[1]
+            current = []
+            continue
+        current.append(instruction)
+    stages.append((name, current))
+    return stages
+
+
+def stage_arg_defaults(instructions: list[str], arg: str) -> list[str]:
+    """Every `ARG <arg>[=default]` declaration inside one stage's
+    instructions, in file order."""
+    defaults: list[str] = []
+    for instruction in instructions:
+        match = re.fullmatch(rf"ARG {arg}(?:=(\S*))?", instruction)
+        if match:
+            defaults.append(match.group(1) or "")
+    return defaults
+
+
+def stage_references_arg(instructions: list[str], arg: str) -> bool:
+    """Whether any instruction in the stage reads the build argument."""
+    pattern = re.compile(rf"\$\{{{arg}\}}|\${arg}\b")
+    return any(pattern.search(instruction) for instruction in instructions)
+
+
+def kimi_source_ref_stage_errors(kimi_text: str) -> list[str]:
+    """WI#1190: the kimi commit pin must be a real build input.
+
+    A global ARG declared before the first FROM is invisible to every stage
+    unless that stage re-declares it, so the pin used to reach no RUN, could
+    not be overridden by --build-arg and left no trace in the image. Both
+    stages must re-declare it, must not override the global default (the
+    reviewed pin lives in exactly one place) and must record it."""
+    global_defaults = stage_arg_defaults(dockerfile_stages(kimi_text)[0][1], "KIMI_SOURCE_REF")
+    reviewed = global_defaults[0] if global_defaults else ""
+    if not reviewed:
+        return ["kimicode4lunarwing/Dockerfile must declare a global ARG KIMI_SOURCE_REF default"]
+    errors: list[str] = []
+    for stage, instructions in dockerfile_stages(kimi_text)[1:]:
+        defaults = stage_arg_defaults(instructions, "KIMI_SOURCE_REF")
+        if not defaults:
+            errors.append(
+                f"kimicode4lunarwing/Dockerfile {stage} stage must re-declare "
+                "ARG KIMI_SOURCE_REF; a global ARG is invisible to a stage"
+            )
+            continue
+        for value in defaults:
+            if value and value != reviewed:
+                errors.append(
+                    f"kimicode4lunarwing/Dockerfile {stage} stage overrides the reviewed "
+                    f"KIMI_SOURCE_REF {reviewed!r} with {value!r}"
+                )
+        if not stage_references_arg(instructions, "KIMI_SOURCE_REF"):
+            errors.append(
+                f"kimicode4lunarwing/Dockerfile {stage} stage declares ARG KIMI_SOURCE_REF "
+                "but never reads it, so the pin is still not a build input"
+            )
+    return errors
+
+
+def kimi_source_ref_label_errors(kimi_text: str) -> list[str]:
+    """The shipped image must record the pin in its config, so the commit is
+    recoverable from the image independently of the LunarWing revision."""
+    for stage, instructions in dockerfile_stages(kimi_text)[1:]:
+        if stage.lower() != "runtime":
+            continue
+        for instruction in instructions:
+            if instruction.startswith("LABEL ") and (
+                'org.opencontainers.image.kimi-source-ref="${KIMI_SOURCE_REF}"' in instruction
+            ):
+                return []
+        return [
+            "kimicode4lunarwing/Dockerfile runtime stage must label the image "
+            'org.opencontainers.image.kimi-source-ref="${KIMI_SOURCE_REF}"'
+        ]
+    return ["kimicode4lunarwing/Dockerfile has no runtime stage to label with KIMI_SOURCE_REF"]
+
+
+def kimi_source_ref_gate_errors(kimi_text: str) -> list[str]:
+    """Both installs must run the committed gate, so an override of either
+    build-arg cannot publish an image whose provenance record names a commit
+    the installed tarball was not built from."""
+    label = "kimicode4lunarwing/Dockerfile"
+    gate = "node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli"
+    if not KIMI_SOURCE_REF_GATE.is_file():
+        return [f"{label} runs {gate} but kimi-cli/verify-source-ref.mjs is missing"]
+    errors: list[str] = []
+    for stage, instructions in dockerfile_stages(kimi_text)[1:]:
+        runs = [instruction for instruction in instructions if instruction.startswith("RUN ")]
+        if not any(gate in instruction and "--network=none" in instruction for instruction in runs):
+            errors.append(
+                f"{label} {stage} stage must run `{gate}` with --network=none so the "
+                "commit pin gates the build"
+            )
+    return errors
+
+
+def kimi_source_ref_map_errors(kimi_version: str, kimi_source_ref: str) -> list[str]:
+    """WI#1190: bind the kimi commit pin to the version it was built from.
+
+    The three checks KIMI_SOURCE_REF already had — Dockerfile default equals
+    the build script's build-arg, source_ref equals the Dockerfile default,
+    and the value is 40 hex characters — are shape checks. None of them
+    compares the commit to the version the lane installs, so a version bump
+    that forgot the pin, or a pin naming an unrelated project's commit,
+    passed every gate. The committed map is the reviewed record of which
+    commit, tarball and integrity each version was published from; the
+    installed lockfile entry is checked against it as well as the root
+    dependency, so a consistently wrong pin cannot hide behind a matching
+    pair."""
+    label = "kimicode4lunarwing/kimi-cli/source-ref.json"
+    if not KIMI_SOURCE_REF_MAP.is_file():
+        return [f"{label} missing; the kimi commit pin cannot be tied to KIMI_CODE_VERSION"]
+    try:
+        raw = KIMI_SOURCE_REF_MAP.read_bytes()
+        data = json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, ValueError) as error:
+        return [f"{label} is not strict JSON: {error}"]
+    errors: list[str] = []
+    if raw != (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8"):
+        errors.append(
+            f"{label} must be committed pretty-printed (json.dumps indent=1, "
+            "ensure_ascii=False, key order kept, one trailing newline) so refreshes stay reviewable"
+        )
+    if data.get("package") != KIMI_PACKAGE:
+        errors.append(f"{label} must map {KIMI_PACKAGE!r}, got {data.get('package')!r}")
+    releases = data.get("releases")
+    if not isinstance(releases, dict) or not releases:
+        errors.append(f"{label} must carry a non-empty releases object")
+        return errors
+    for version, release in releases.items():
+        source_ref = release.get("source_ref") if isinstance(release, dict) else None
+        if not isinstance(source_ref, str) or not re.fullmatch(r"[0-9a-f]{40}", source_ref):
+            errors.append(f"{label} release {version!r} must pin a full 40-hex commit")
+    if errors:
+        return errors
+    if kimi_version not in releases:
+        errors.append(
+            f"{label} has no reviewed entry for KIMI_CODE_VERSION {kimi_version!r}; a "
+            "version bump must add the commit, tarball and integrity it was published from"
+        )
+        return errors
+    release = releases[kimi_version]
+    if release["source_ref"] != kimi_source_ref:
+        errors.append(
+            f"{label} records {kimi_version} at {release['source_ref']!r}, but the "
+            f"Dockerfile pins KIMI_SOURCE_REF {kimi_source_ref!r}"
+        )
+    try:
+        lock = json.loads(KIMI_CLI_LOCK.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return errors  # the lockfile itself is already reported by the caller
+    installed = lock.get("packages", {}).get(f"node_modules/{KIMI_PACKAGE}")
+    if not isinstance(installed, dict):
+        errors.append(
+            "kimicode4lunarwing/kimi-cli/package-lock.json has no installed "
+            f"node_modules/{KIMI_PACKAGE} entry"
+        )
+        return errors
+    if installed.get("version") != kimi_version:
+        errors.append(
+            f"kimicode4lunarwing/kimi-cli/package-lock.json installs {KIMI_PACKAGE} "
+            f"{installed.get('version')!r} != Dockerfile KIMI_CODE_VERSION {kimi_version!r}"
+        )
+    for field, key in (("tarball", "resolved"), ("integrity", "integrity")):
+        expected = release.get(field)
+        if not isinstance(expected, str) or not expected:
+            errors.append(f"{label} release {kimi_version!r} must record the reviewed {field}")
+        elif installed.get(key) != expected:
+            errors.append(
+                f"kimicode4lunarwing/kimi-cli/package-lock.json installed entry {key} "
+                f"{installed.get(key)!r} differs from the reviewed {field} {expected!r}"
+            )
+    return errors
+
+
 # WI#467 (run-200 review NK-2): the opencode builder stage from the package
 # WORKDIR up to the next FROM, as logical instructions (see
 # dockerfile_instructions). Pinned exactly: dropping the MODELS_DEV_API_JSON
@@ -2930,7 +3131,7 @@ def validate_worker_versions(errors: list[str]) -> None:
         try:
             lock = json.loads(KIMI_CLI_LOCK.read_text(encoding="utf-8"))
             pinned = lock.get("packages", {}).get("", {}).get("dependencies", {}).get(
-                "@moonshot-ai/kimi-code"
+                KIMI_PACKAGE
             )
         except json.JSONDecodeError:
             pinned = None
@@ -2940,6 +3141,16 @@ def validate_worker_versions(errors: list[str]) -> None:
                 "kimi-cli/package-lock.json pins @moonshot-ai/kimi-code "
                 f"{pinned!r} != Dockerfile KIMI_CODE_VERSION {kimi_version!r}"
             )
+
+    errors.extend(kimi_source_ref_stage_errors(kimi_text))
+    errors.extend(kimi_source_ref_label_errors(kimi_text))
+    errors.extend(kimi_source_ref_gate_errors(kimi_text))
+    errors.extend(
+        kimi_source_ref_map_errors(
+            kimi_version,
+            extract_arg_default(kimi_text, "KIMI_SOURCE_REF") or "",
+        )
+    )
 
 
 def validate_lunardepth_versions(errors: list[str]) -> None:

@@ -100,7 +100,8 @@ RUN set -eu; \
 # another project's commit, or a lockfile tarball the map does not review all
 # fail here, and so does a pin that is not a full 40-hex commit. Network-free:
 # the gate only reads the committed files.
-RUN --network=none node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli
+RUN --network=none KIMI_SOURCE_REF="${KIMI_SOURCE_REF}" \
+    node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli
 RUN --network=none KIMI_WORKER_TEST_BUNDLE=/opt/kimi-cli/node_modules/@moonshot-ai/kimi-code/dist/main.mjs \
     KIMI_BIN=/opt/kimi-cli/node_modules/.bin/kimi \
     node --test --test-timeout=120000 /build/scripts/kimi_cli_contract_test.js
@@ -308,7 +309,8 @@ RUN --mount=type=bind,from=builder,source=/build/worker-download-retry.sh,target
 # WI#1190: the runtime install runs the same gate as the builder, so an
 # override of either build-arg cannot publish an image whose provenance record
 # names a commit the installed tarball was not built from.
-RUN --network=none node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli
+RUN --network=none KIMI_SOURCE_REF="${KIMI_SOURCE_REF}" \
+    node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli
 
 # ── XDG directories for kimi state ────────────────────────────────────────────
 RUN mkdir -p /home/kimi/.kimi-code \
