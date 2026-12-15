@@ -8960,7 +8960,7 @@ done
             .expect("activate retry fixture");
         wait_for_mcp_exit(&manager, "fixture-retry").await;
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        supervise_mcp_and_wait(&manager, "fixture-retry").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
         wait_for_mcp_health(&manager, "fixture-retry", McpRuntimeHealth::RetryPending).await;
         assert!(!manager.tool_registry.has("fixture-retry_ping").await);
@@ -8972,7 +8972,7 @@ done
             runtime.retry_after = Some(Instant::now());
         }
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        supervise_mcp_and_wait(&manager, "fixture-retry").await;
         wait_for_mcp_start_count(&starts_path, 3).await;
         wait_for_mcp_tool(&manager, "fixture-retry_ping").await;
         assert!(manager.tool_registry.has("fixture-retry_ping").await);
@@ -9220,13 +9220,16 @@ done
             .expect("activate crash-loop fixture");
         wait_for_mcp_exit(&manager, "fixture-crash-loop").await;
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // Same assumption as the failed-rebuild test: the retrying pass must be
+        // finished before the next supervisor pass can claim the retry, and the
+        // circuit pass must be finished before its cleanup is asserted.
+        supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
         wait_for_mcp_health(&manager, "fixture-crash-loop", McpRuntimeHealth::Healthy).await;
         wait_for_mcp_exit(&manager, "fixture-crash-loop").await;
 
         for attempts in 2..=super::MCP_RESTART_MAX_ATTEMPTS {
-            Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+            supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
             wait_for_mcp_health(
                 &manager,
                 "fixture-crash-loop",
@@ -9241,13 +9244,13 @@ done
                 assert_eq!(runtime.restart_attempts, attempts - 1);
                 runtime.retry_after = Some(Instant::now());
             }
-            Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+            supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
             wait_for_mcp_start_count(&starts_path, attempts as usize + 1).await;
             wait_for_mcp_health(&manager, "fixture-crash-loop", McpRuntimeHealth::Healthy).await;
             wait_for_mcp_exit(&manager, "fixture-crash-loop").await;
         }
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
         wait_for_mcp_health(
             &manager,
             "fixture-crash-loop",
