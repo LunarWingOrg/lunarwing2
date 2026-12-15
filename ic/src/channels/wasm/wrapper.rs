@@ -146,6 +146,13 @@ fn matches_bridge_origin(raw_url: &str, allowed_origins: &[String]) -> bool {
     })
 }
 
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn is_weechat_wait_endpoint(channel_name: &str, method: &str, raw_url: &str) -> bool {
     channel_name == "weechat"
         && method.eq_ignore_ascii_case("GET")
@@ -924,11 +931,41 @@ enum WasmChannelHealthState {
     PollFailed,
     PollDispatchFailed,
     PollAuthFailed,
+    SendAuthFailed,
 }
 
 const CALLBACK_HEALTH_PREFIX: &str = "[health]";
+/// Guest log prefix announcing that the relay rejected the credential used by
+/// a send callback. Kept in sync with `CREDENTIAL_REJECTED_HEALTH_PREFIX` in
+/// `lunarwing_weechat_wss/weechat_relay/src/lib.rs`.
+const SEND_AUTH_HEALTH_PREFIX: &str = "[health] credential-rejected:";
 const POLL_FAILURE_HEALTH_THRESHOLD: u32 = 3;
 const POLL_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+/// Consecutive credential-rejected sends before a broadcast is escalated to the
+/// operator and the channel is marked unhealthy.
+const SEND_AUTH_ESCALATION_THRESHOLD: u32 = 2;
+/// A parked broadcast re-probes at most this often, so a credential that was
+/// rotated out-of-band recovers without an operator touching the daemon.
+const SEND_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(900);
+
+/// What one batch of a guest's own log records asked the host to act on.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GuestLogSignals {
+    /// A `[health]` record: the callback reported a degraded condition.
+    degraded: bool,
+    /// A `[health] credential-rejected:` record: the relay refused the
+    /// credential used to send.
+    credential_rejected: bool,
+}
+
+/// Send-side credential park: how many consecutive sends the relay rejected,
+/// and when a parked broadcast may re-probe.
+#[derive(Clone, Copy, Debug, Default)]
+struct SendAuthPark {
+    consecutive_rejections: u32,
+    /// Epoch millis of the last rejection; `0` when not parked.
+    last_rejection_epoch_ms: u64,
+}
 
 impl WasmChannelHealthState {
     fn from_raw(value: u8) -> Self {
@@ -939,6 +976,7 @@ impl WasmChannelHealthState {
             value if value == Self::PollFailed as u8 => Self::PollFailed,
             value if value == Self::PollDispatchFailed as u8 => Self::PollDispatchFailed,
             value if value == Self::PollAuthFailed as u8 => Self::PollAuthFailed,
+            value if value == Self::SendAuthFailed as u8 => Self::SendAuthFailed,
             _ => Self::StartupFailed,
         }
     }
@@ -952,6 +990,9 @@ impl WasmChannelHealthState {
             Self::PollDispatchFailed => Some("polling callback output could not be delivered"),
             Self::PollAuthFailed => {
                 Some("polling authentication rejected; credentials need refresh")
+            }
+            Self::SendAuthFailed => {
+                Some("sending rejected by the relay; the configured credential does not match and needs rotation")
             }
         }
     }
@@ -1064,6 +1105,19 @@ pub struct WasmChannel {
     /// ToolResult) to the guest. Off by default: tool events are dropped
     /// host-side unless the global `tool_activity` flag opts in.
     tool_activity: bool,
+
+    /// Send-side credential park (WI#1187). Tracks consecutive relay
+    /// credential rejections so a broadcast stops retrying at the routine
+    /// cadence instead of 401-ing every hour forever.
+    send_auth_park: RwLock<SendAuthPark>,
+
+    /// Credential revision observed when the send park was entered; a later
+    /// revision clears the park because the credential has been rotated.
+    send_auth_credential_revision: RwLock<u64>,
+
+    /// Suppresses repeated send-credential escalation logs until a send
+    /// succeeds or the credential changes.
+    send_auth_escalated: std::sync::atomic::AtomicBool,
 }
 
 /// Update broadcast metadata in memory and persist to the settings store when
@@ -1274,6 +1328,9 @@ impl WasmChannel {
             )),
             consecutive_poll_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             auth_failure_logged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            send_auth_park: RwLock::new(SendAuthPark::default()),
+            send_auth_credential_revision: RwLock::new(0),
+            send_auth_escalated: std::sync::atomic::AtomicBool::new(false),
             endpoints: RwLock::new(Vec::new()),
             credentials: Arc::new(RwLock::new(HashMap::new())),
             credential_updates,
@@ -1391,6 +1448,10 @@ impl WasmChannel {
         if changed {
             self.credential_updates
                 .send_modify(|revision| *revision = revision.wrapping_add(1));
+            // A rotated credential is the only thing that can clear a send-side
+            // credential park, so wake it immediately instead of waiting for
+            // the periodic re-probe (WI#1187).
+            self.clear_send_auth_park("credential updated").await;
         }
     }
 
@@ -1718,17 +1779,19 @@ impl WasmChannel {
         channel_name: &str,
         entries: Vec<crate::tools::wasm::LogEntry>,
     ) -> bool {
-        Self::log_callback_entries(channel_name, entries)
+        Self::log_callback_entries(channel_name, entries).degraded
     }
 
     fn log_callback_entries(
         channel_name: &str,
         entries: Vec<crate::tools::wasm::LogEntry>,
-    ) -> bool {
-        let mut degraded = false;
+    ) -> GuestLogSignals {
+        let mut signals = GuestLogSignals::default();
         for entry in entries {
-            degraded |= matches!(entry.level, LogLevel::Warn | LogLevel::Error)
-                && entry.message.starts_with(CALLBACK_HEALTH_PREFIX);
+            if matches!(entry.level, LogLevel::Warn | LogLevel::Error) {
+                signals.degraded |= entry.message.starts_with(CALLBACK_HEALTH_PREFIX);
+                signals.credential_rejected |= entry.message.starts_with(SEND_AUTH_HEALTH_PREFIX);
+            }
             match entry.level {
                 LogLevel::Error => tracing::error!(channel = %channel_name, "{}", entry.message),
                 LogLevel::Warn => tracing::warn!(channel = %channel_name, "{}", entry.message),
@@ -1737,10 +1800,142 @@ impl WasmChannel {
                 LogLevel::Debug => tracing::debug!(channel = %channel_name, "{}", entry.message),
             }
         }
-        degraded
+        signals
     }
 
-    fn log_callback_host_state(&self, host_state: &mut ChannelHostState) -> bool {
+    /// Fold a finished send callback's signals into the park state.
+    ///
+    /// A credential rejection is a permanent failure for the current
+    /// credential: it is counted, and once it repeats it is escalated once and
+    /// surfaced through `health_check` instead of being retried at the routine
+    /// cadence forever. Any other outcome clears the park.
+    async fn record_send_auth_signal(&self, signals: GuestLogSignals, delivered: bool) {
+        if !signals.credential_rejected {
+            if delivered {
+                self.clear_send_auth_park("a send completed without a credential rejection")
+                    .await;
+            }
+            return;
+        }
+
+        // Copy the revision out before any await: a `watch::Ref` guard is not
+        // `Send`, so holding one across a suspension point breaks the trait
+        // future's `Send` bound.
+        let revision = *self.credential_updates.borrow();
+        let now_ms = epoch_millis();
+        let consecutive = {
+            let mut park = self.send_auth_park.write().await;
+            park.consecutive_rejections = park.consecutive_rejections.saturating_add(1);
+            park.last_rejection_epoch_ms = now_ms;
+            park.consecutive_rejections
+        };
+        *self.send_auth_credential_revision.write().await = revision;
+
+        if consecutive >= SEND_AUTH_ESCALATION_THRESHOLD
+            && !self
+                .send_auth_escalated
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::error!(
+                channel = %self.name,
+                consecutive_rejections = consecutive,
+                "WeeChat relay rejected the channel credential on {} consecutive sends; outgoing delivery is parked until the credential is rotated (verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>)",
+                consecutive
+            );
+        }
+
+        if self.callback_health() != WasmChannelHealthState::PollAuthFailed {
+            self.set_callback_health(WasmChannelHealthState::SendAuthFailed);
+        }
+    }
+
+    /// Clear the send-side credential park and its health/escalation state.
+    async fn clear_send_auth_park(&self, reason: &str) {
+        let mut park = self.send_auth_park.write().await;
+        if park.consecutive_rejections == 0 && park.last_rejection_epoch_ms == 0 {
+            return;
+        }
+        let previous = park.consecutive_rejections;
+        *park = SendAuthPark::default();
+        drop(park);
+
+        self.send_auth_escalated
+            .store(false, std::sync::atomic::Ordering::Release);
+        if self.callback_health() == WasmChannelHealthState::SendAuthFailed {
+            self.set_callback_health(WasmChannelHealthState::Healthy);
+        }
+        tracing::info!(
+            channel = %self.name,
+            previous_consecutive_rejections = previous,
+            reason,
+            "Cleared the send-side credential park"
+        );
+    }
+
+    /// Decide whether a broadcast may still attempt the relay.
+    ///
+    /// Returns `None` when it may. When the channel is parked on a rejected
+    /// credential this returns a `ChannelError` without invoking the guest, so
+    /// the routine ticker cannot re-enter a permanently failing send every
+    /// hour. The park clears on a credential update, on the periodic re-probe,
+    /// or after a successful send.
+    async fn send_auth_park_error(&self) -> Option<ChannelError> {
+        let park = *self.send_auth_park.read().await;
+        if park.consecutive_rejections == 0 {
+            return None;
+        }
+
+        let current_revision = *self.credential_updates.borrow();
+        let parked_revision = *self.send_auth_credential_revision.read().await;
+        let now_ms = epoch_millis();
+        let elapsed_ms = now_ms.saturating_sub(park.last_rejection_epoch_ms);
+        let credential_changed = parked_revision != current_revision;
+        if credential_changed || elapsed_ms >= SEND_AUTH_RETRY_INTERVAL.as_millis() as u64 {
+            tracing::info!(
+                channel = %self.name,
+                elapsed_secs = elapsed_ms / 1000,
+                credential_changed,
+                "Re-probing a parked send after a rejected credential"
+            );
+            return None;
+        }
+
+        Some(ChannelError::SendFailed {
+            name: self.name.clone(),
+            reason: format!(
+                "credential rejected by the relay on {} consecutive send(s); delivery is parked and will re-probe in {}s or after the credential changes",
+                park.consecutive_rejections,
+                SEND_AUTH_RETRY_INTERVAL.saturating_sub(Duration::from_millis(elapsed_ms)).as_secs()
+            ),
+        })
+    }
+
+    /// Drain everything a finished send-side callback (`on_respond`,
+    /// `on_broadcast`, `on_status`) buffered: the guest's own log records, its
+    /// pending workspace writes, and any credential-rejection signal.
+    ///
+    /// These three paths used to bind the host state to `_host_state` and drop
+    /// it, so a guest Warn naming a failed chunk never reached the daemon log
+    /// and a workspace write made from one of them was silently lost (WI#1191).
+    fn finish_send_callback(
+        &self,
+        host_state: &mut ChannelHostState,
+        callback: &str,
+    ) -> GuestLogSignals {
+        let pending_writes = host_state.take_pending_writes();
+        self.workspace_store.commit_writes(&pending_writes);
+        let signals = self.log_callback_host_state(host_state);
+        if signals.credential_rejected {
+            tracing::warn!(
+                channel = %self.name,
+                callback,
+                "WASM channel send callback reported a rejected credential; see the guest log lines above for the failed chunk positions"
+            );
+        }
+        signals
+    }
+
+    fn log_callback_host_state(&self, host_state: &mut ChannelHostState) -> GuestLogSignals {
         Self::log_callback_entries(&self.name, host_state.take_logs())
     }
 
@@ -1840,7 +2035,8 @@ impl WasmChannel {
                 return Err(error);
             }
         };
-        let degraded = self.log_callback_host_state(&mut host_state);
+        let signals = self.log_callback_host_state(&mut host_state);
+        let degraded = signals.degraded;
 
         let config = match config_result {
             Ok(config) => config,
@@ -2045,7 +2241,7 @@ impl WasmChannel {
         mut host_state: ChannelHostState,
         auth_failed: bool,
     ) -> PollExecution {
-        let degraded = Self::log_callback_entries(channel_name, host_state.take_logs());
+        let degraded = Self::log_callback_entries(channel_name, host_state.take_logs()).degraded;
         let emits_dropped = host_state.emits_dropped();
         Self::log_emit_overflow(channel_name, "on_poll", emits_dropped);
 
@@ -2313,19 +2509,25 @@ impl WasmChannel {
 
                 tracing::info!(wasm_result = ?wasm_result, "WASM on_respond returned");
 
+                // Extract before branching so a guest error still hands back
+                // the log records and pending writes its send loop produced.
+                let host_state =
+                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+
                 // Check for WASM-level errors
                 if let Err(ref err_msg) = wasm_result {
                     tracing::error!(error = %err_msg, "WASM on_respond returned error");
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: prepared.name.clone(),
-                        reason: err_msg.clone(),
-                    });
+                    return Ok((
+                        host_state,
+                        Err(WasmChannelError::CallbackFailed {
+                            name: prepared.name.clone(),
+                            reason: err_msg.clone(),
+                        }),
+                    ));
                 }
 
-                let host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
                 tracing::info!("on_respond WASM execution completed successfully");
-                Ok(((), host_state))
+                Ok((host_state, Ok(())))
             })
             .await
             .map_err(|e| {
@@ -2340,13 +2542,17 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), _host_state))) => {
-                tracing::debug!(
-                    channel = %channel_name,
-                    message_id = %message_id,
-                    "WASM channel on_respond completed"
-                );
-                Ok(())
+            Ok(Ok((mut host_state, outcome))) => {
+                let signals = self.finish_send_callback(&mut host_state, "on_respond");
+                if outcome.is_ok() {
+                    tracing::debug!(
+                        channel = %channel_name,
+                        message_id = %message_id,
+                        "WASM channel on_respond completed"
+                    );
+                }
+                self.record_send_auth_signal(signals, outcome.is_ok()).await;
+                outcome
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
@@ -2442,18 +2648,24 @@ impl WasmChannel {
                         Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
                     })?;
 
-                if let Err(ref err_msg) = wasm_result {
-                    tracing::error!(error = %err_msg, "WASM on_broadcast returned error");
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: prepared.name.clone(),
-                        reason: err_msg.clone(),
-                    });
-                }
-
+                // Extract before branching so a failed send still hands back
+                // the log records naming the failed chunk positions.
                 let host_state =
                     Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+
+                if let Err(ref err_msg) = wasm_result {
+                    tracing::error!(error = %err_msg, "WASM on_broadcast returned error");
+                    return Ok((
+                        host_state,
+                        Err(WasmChannelError::CallbackFailed {
+                            name: prepared.name.clone(),
+                            reason: err_msg.clone(),
+                        }),
+                    ));
+                }
+
                 tracing::info!("on_broadcast WASM execution completed successfully");
-                Ok(((), host_state))
+                Ok((host_state, Ok(())))
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
@@ -2465,12 +2677,16 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), _host_state))) => {
-                tracing::debug!(
-                    channel = %channel_name,
-                    "WASM channel on_broadcast completed"
-                );
-                Ok(())
+            Ok(Ok((mut host_state, outcome))) => {
+                let signals = self.finish_send_callback(&mut host_state, "on_broadcast");
+                if outcome.is_ok() {
+                    tracing::debug!(
+                        channel = %channel_name,
+                        "WASM channel on_broadcast completed"
+                    );
+                }
+                self.record_send_auth_signal(signals, outcome.is_ok()).await;
+                outcome
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
@@ -2531,7 +2747,14 @@ impl WasmChannel {
                     .call_on_status(&mut store, &wit_update)
                     .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
 
-                Ok(())
+                // This path never extracted the host state, so every guest log
+                // record, workspace write and emit made from on_status was
+                // discarded with the store (WI#1191).
+                Ok(Self::extract_host_state(
+                    &mut store,
+                    &prepared.name,
+                    &capabilities,
+                ))
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
@@ -2542,7 +2765,10 @@ impl WasmChannel {
         .await;
 
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok(mut host_state)) => {
+                let signals = self.finish_send_callback(&mut host_state, "on_status");
+                // A status send is best-effort; it never clears a park.
+                self.record_send_auth_signal(signals, false).await;
                 tracing::debug!(
                     channel = %self.name,
                     "WASM channel on_status completed"
@@ -3550,6 +3776,16 @@ impl Channel for WasmChannel {
         } else {
             user_id.to_string()
         };
+
+        if let Some(error) = self.send_auth_park_error().await {
+            tracing::warn!(
+                channel = %self.name,
+                user_id = %resolved_target,
+                reason = %error,
+                "Skipping broadcast: the relay rejected this channel's credential"
+            );
+            return Err(error);
+        }
 
         self.call_on_broadcast(
             &resolved_target,
