@@ -49,6 +49,13 @@ KIMI_CLI_LOCK = ROOT / "kimicode4lunarwing" / "kimi-cli" / "package-lock.json"
 KIMI_SOURCE_REF_MAP = ROOT / "kimicode4lunarwing" / "kimi-cli" / "source-ref.json"
 KIMI_SOURCE_REF_GATE = ROOT / "kimicode4lunarwing" / "kimi-cli" / "verify-source-ref.mjs"
 KIMI_PACKAGE = "@moonshot-ai/kimi-code"
+# Shapes a reviewed tarball and digest must have. The digest is npm's
+# subresource-integrity form for sha512: 64 raw bytes in base64, so 86
+# characters plus the two padding characters.
+KIMI_REVIEWED_FIELD_SHAPES = {
+    "tarball": re.compile(r"https://registry\.npmjs\.org/[^\s]+\.tgz"),
+    "integrity": re.compile(r"sha512-[A-Za-z0-9+/]{86}=="),
+}
 PEBBLE_DOCKERFILE = ROOT / "pebble4lunarwing" / "Dockerfile"
 LUNARDEPTH_DOCKERFILE = ROOT / "lunardepth4lunarwing" / "Dockerfile"
 SANDBOX_DOCKERFILE = ROOT / "ic" / "docker" / "sandbox.Dockerfile"
@@ -2700,9 +2707,21 @@ def stage_arg_defaults(instructions: list[str], arg: str) -> list[str]:
 
 
 def stage_references_arg(instructions: list[str], arg: str) -> bool:
-    """Whether any instruction in the stage reads the build argument."""
+    """Whether a stage puts the build argument in scope for a RUN.
+
+    A re-declared ARG is a real build input when a RUN can read it, and that
+    includes the implicit environment a committed gate script inherits: a gate
+    that runs inside a `RUN` with no reference to the ARG in the instruction
+    text still reads it, which is how the kimi gate consumes both pins. A
+    re-declaration that only declares the ARG leaves it inert.
+    """
     pattern = re.compile(rf"\$\{{{arg}\}}|\${arg}\b")
-    return any(pattern.search(instruction) for instruction in instructions)
+    if any(pattern.search(instruction) for instruction in instructions):
+        return True
+    return any(
+        instruction.startswith("RUN ") and "verify-source-ref.mjs" in instruction
+        for instruction in instructions
+    )
 
 
 def kimi_source_ref_stage_errors(kimi_text: str) -> list[str]:
@@ -2843,20 +2862,36 @@ def kimi_source_ref_map_errors(kimi_version: str, kimi_source_ref: str) -> list[
             f"node_modules/{KIMI_PACKAGE} entry"
         )
         return errors
+    errors.extend(kimi_installed_entry_errors(label, kimi_version, release, installed))
+    return errors
+
+
+def kimi_installed_entry_errors(
+    label: str, kimi_version: str, release: dict, installed: dict
+) -> list[str]:
+    """The reviewed record and the lockfile's installed package entry must
+    agree on the version, the tarball and the digest, and each must be
+    well-formed. npm installs the installed entry, not the root dependency,
+    so this is the entry that has to be reviewed."""
+    errors: list[str] = []
+    lock = "kimicode4lunarwing/kimi-cli/package-lock.json"
     if installed.get("version") != kimi_version:
         errors.append(
-            f"kimicode4lunarwing/kimi-cli/package-lock.json installs {KIMI_PACKAGE} "
-            f"{installed.get('version')!r} != Dockerfile KIMI_CODE_VERSION {kimi_version!r}"
+            f"{lock} installs {KIMI_PACKAGE} {installed.get('version')!r} != "
+            f"Dockerfile KIMI_CODE_VERSION {kimi_version!r}"
         )
     for field, key in (("tarball", "resolved"), ("integrity", "integrity")):
         expected = release.get(field)
+        actual = installed.get(key)
         if not isinstance(expected, str) or not expected:
             errors.append(f"{label} release {kimi_version!r} must record the reviewed {field}")
-        elif installed.get(key) != expected:
+        elif actual != expected:
             errors.append(
-                f"kimicode4lunarwing/kimi-cli/package-lock.json installed entry {key} "
-                f"{installed.get(key)!r} differs from the reviewed {field} {expected!r}"
+                f"{lock} installed entry {key} {actual!r} differs from the reviewed "
+                f"{field} {expected!r}"
             )
+        elif not KIMI_REVIEWED_FIELD_SHAPES[field].fullmatch(expected):
+            errors.append(f"{label} release {kimi_version!r} has a malformed {field} {expected!r}")
     return errors
 
 

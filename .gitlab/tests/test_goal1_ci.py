@@ -1067,6 +1067,21 @@ class WorkerVersionPinTests(unittest.TestCase):
         errors = self.errors()
         self.assertTrue(any("must map '@moonshot-ai/kimi-code'" in error for error in errors), errors)
 
+    def test_kimi_map_reviewed_fields_must_be_well_formed(self):
+        # The map's own fields must have the shapes npm actually publishes:
+        # a registry tarball and a sha512 subresource-integrity digest.
+        for field, value in (
+            ("tarball", "http://evil.example/kimi-code-2.1.1.tgz"),
+            ("integrity", "sha512-notbase64"),
+        ):
+            with self.subTest(field=field):
+                self.write_kimi_map(**{field: value})
+                self.write_kimi_lock(**{field: value})
+                errors = self.errors()
+                self.assertTrue(
+                    any(f"has a malformed {field}" in error for error in errors), errors
+                )
+
     def test_kimi_map_release_must_pin_a_commit(self):
         self.write_kimi_map(text=json.dumps({
             "package": "@moonshot-ai/kimi-code",
