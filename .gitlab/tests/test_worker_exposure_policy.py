@@ -1072,5 +1072,142 @@ class GuardFixtureCoverageTests(unittest.TestCase):
         )
 
 
+class GuardDirectParserCoverageTests(unittest.TestCase):
+    """WI#1183: the direct parser path must stay a Dockerfile-only fast path.
+
+    ``run_guard`` keeps the shell-then-parser integration and every
+    non-Dockerfile surface; ``run_parser`` may only be used where the shell
+    guard would run the same nested lane suites against an unchanged lane and
+    reach the same parser verdict. These checks are that gate, and they need no
+    fixture tree, so they run in the author's own unittest pass.
+    """
+
+    PATH = pathlib.Path(__file__)
+    # This class's own methods name run_parser as data; they are not cases.
+    OWN_GATE_METHODS = frozenset({
+        "method_bodies",
+        "direct_parser_methods",
+        "non_dockerfile_writes",
+        "test_direct_parser_cases_only_mutate_the_dockerfile",
+        "test_direct_parser_cases_use_no_no_git_path",
+        "test_a_non_dockerfile_mutation_is_caught",
+        "test_every_shell_before_parser_integration_stays_on_the_guard",
+        "test_the_gate_ignores_only_its_own_methods",
+    })
+
+    @classmethod
+    def method_bodies(cls) -> dict[str, str]:
+        text = cls.PATH.read_text(encoding="utf-8")
+        bodies: dict[str, str] = {}
+        current = None
+        for line in text.splitlines(keepends=True):
+            match = re.match(r"^    def (\w+)\(", line)
+            if match:
+                # Skip this class's own gate methods: they mention run_parser
+                # as data, not as a case under test.
+                current = match.group(1)
+                bodies[current] = ""
+            elif re.match(r"^\S", line):
+                current = None
+            if current is not None:
+                bodies[current] += line
+        for name in cls.OWN_GATE_METHODS:
+            bodies.pop(name, None)
+        return bodies
+
+    def test_the_gate_ignores_only_its_own_methods(self):
+        # A typo in OWN_GATE_METHODS would silently stop the boundary gate from
+        # seeing the cases it is meant to police.
+        defined = {
+            match.group(1)
+            for match in re.finditer(
+                r"^    def (\w+)\(", self.PATH.read_text(encoding="utf-8"), re.M
+            )
+        }
+        self.assertEqual(self.OWN_GATE_METHODS - defined, set())
+
+    @classmethod
+    def direct_parser_methods(cls) -> set[str]:
+        return {
+            name
+            for name, body in cls.method_bodies().items()
+            if "self.run_parser(" in body
+        }
+
+    @staticmethod
+    def non_dockerfile_writes(body: str) -> list[str]:
+        return sorted(
+            target
+            for target in re.findall(
+                r"^        (\w+)\.(?:write_text|write_bytes|unlink)\(", body, re.M
+            )
+            if target != "dockerfile"
+        )
+
+    def test_direct_parser_cases_only_mutate_the_dockerfile(self):
+        offenders = {
+            name: self.non_dockerfile_writes(body)
+            for name, body in self.method_bodies().items()
+            if "self.run_parser(" in body and self.non_dockerfile_writes(body)
+        }
+        self.assertEqual(
+            offenders,
+            {},
+            "a run_parser case mutates something other than the lane Dockerfile, "
+            "so the shell guard's own checks could change its verdict: "
+            + repr(sorted(offenders)),
+        )
+
+    def test_direct_parser_cases_use_no_no_git_path(self):
+        offenders = sorted(
+            name
+            for name, body in self.method_bodies().items()
+            if "self.run_parser(" in body and "without_git" in body
+        )
+        self.assertEqual(
+            offenders,
+            [],
+            "the no-Git lane needs the guard's own repo-root resolution: "
+            + repr(offenders),
+        )
+
+    def test_a_non_dockerfile_mutation_is_caught(self):
+        # Negative control: the gate must go red on a case that breaks a
+        # non-Dockerfile surface, not only stay green on the current tree.
+        planted = (
+            "    def test_dockerfile_planted_offender(self):\n"
+            "        config = self.root / \"opencode2.4lunarwing\" / \"config\"\n"
+            "        config.write_text(\"{}\")\n"
+            "        result = self.run_parser(self.root)\n"
+        )
+        self.assertEqual(self.non_dockerfile_writes(planted), ["config"])
+
+    def test_every_shell_before_parser_integration_stays_on_the_guard(self):
+        # The two no-Git positives, the compile-out ordering case that asserts
+        # shell success, the fixture controls, the real tree and the source and
+        # executor mutations must keep paying for the whole guard.
+        required = {
+            "test_real_tree_passes",
+            "test_real_tree_passes_without_git",
+            "test_fixture_passes",
+            "test_fixture_passes_without_git",
+            "test_missing_share_pin_fails",
+            "test_dockerfile_metadata_after_filesystem_assertion_passes",
+            "test_dockerfile_literal_env_keys_allow_expanded_and_quoted_values",
+            "test_dockerfile_compile_out_must_precede_builder_build",
+            "test_failing_lane_suite_is_named_before_the_dockerfile_checks",
+            "test_guard_timeout_names_the_nested_test_it_was_in",
+            "test_executor_missing_deny_fails",
+            "test_executor_deny_before_allow_fails",
+        }
+        bodies = self.method_bodies()
+        self.assertEqual(required - set(bodies), set())
+        self.assertEqual(
+            sorted(required & self.direct_parser_methods()),
+            [],
+            "an integration case was moved onto the direct parser path",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
