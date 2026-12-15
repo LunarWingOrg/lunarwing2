@@ -1369,37 +1369,15 @@ fn describe_outcome(outcome: &TickOutcome) -> String {
 
 /// Exponential backoff between chain links; returns false when shutdown
 /// fired during the wait.
-///
-/// WI#1182: `LUNARWING_CRON_TEST_BACKOFF_MS` compresses the *test-only*
-/// backoff schedule for integration tests that drive the full retry chain.
-/// A busy-retry budget of [`MAX_BUSY_RETRIES`] links otherwise costs
-/// 4+8+16+32+60 = 120s of pure sleeping per tick, which the multi-page and
-/// breaker cases pay in full. The seam shortens the *sleep* only: attempt
-/// numbering, budget exhaustion, classification and every persisted event are
-/// untouched. Unset (the production default) leaves the schedule unchanged.
 async fn backoff_sleep(attempt: u32, shutdown_rx: &mut broadcast::Receiver<()>) -> bool {
     let shift = attempt.min(5);
-    let delay = match test_backoff_override() {
-        Some(cap) => cap,
-        None => REENTRY_BACKOFF_BASE
-            .saturating_mul(1u32 << shift)
-            .min(REENTRY_BACKOFF_MAX),
-    };
+    let delay = REENTRY_BACKOFF_BASE
+        .saturating_mul(1u32 << shift)
+        .min(REENTRY_BACKOFF_MAX);
     tokio::select! {
         _ = tokio::time::sleep(delay) => true,
         _ = shutdown_rx.recv() => false,
     }
-}
-
-/// Test-only override for the chain-link backoff schedule (WI#1182). Returns
-/// `None` — the production schedule — unless the env var holds a positive
-/// millisecond count. Read per call so a test binary can scope it to one
-/// case; `0` and unparseable values are ignored rather than collapsing the
-/// wait to nothing.
-fn test_backoff_override() -> Option<Duration> {
-    let raw = std::env::var("LUNARWING_CRON_TEST_BACKOFF_MS").ok()?;
-    let millis = raw.trim().parse::<u64>().ok().filter(|ms| *ms > 0)?;
-    Some(Duration::from_millis(millis))
 }
 
 /// Wait (bounded) for a cancelled tick job to reach a terminal state so the
@@ -2259,6 +2237,24 @@ mod tests {
         let project_dir = cron.resolved_project_dir("kimi");
         let prompt = build_tick_prompt(&cron, "pr-digest", 1, 0, &project_dir);
         assert!(prompt.contains("missions/custom"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chain_backoff_keeps_its_schedule_and_is_interruptible() {
+        let (tx, mut rx) = broadcast::channel(1);
+        for (attempt, seconds) in (1..).zip([4, 8, 16, 32, 60, 60]) {
+            let start = tokio::time::Instant::now();
+            assert!(backoff_sleep(attempt, &mut rx).await);
+            let expected = Duration::from_secs(seconds);
+            assert!((expected..=expected + Duration::from_millis(1)).contains(&start.elapsed()));
+        }
+        let wait = backoff_sleep(5, &mut rx);
+        tokio::pin!(wait);
+        tokio::select! {
+            _ = &mut wait => panic!("backoff returned before shutdown"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => { tx.send(()).unwrap(); }
+        }
+        assert!(!wait.await);
     }
 
     #[test]
@@ -3151,56 +3147,5 @@ mod tests {
             serde_json::json!({"paused": true, "consecutive_abandoned": 0}),
             "a resolved tick must durably reset the counter"
         );
-    }
-
-    /// WI#1182: the chain-backoff override is inert unless a test sets it, and
-    /// a malformed or zero value must never collapse the production schedule
-    /// to nothing. `backoff_sleep` itself is covered end-to-end by the
-    /// integration tests that enter the guard.
-    #[test]
-    fn test_backoff_override_is_opt_in_and_rejects_junk() {
-        let key = "LUNARWING_CRON_TEST_BACKOFF_MS";
-        let saved = std::env::var_os(key);
-
-        // SAFETY: [Category 13 — Library/unsafe contract]
-        // Test-only env mutation inside this single-threaded unit test; the
-        // saved value is restored before the test returns.
-        unsafe {
-            std::env::remove_var(key);
-        }
-        assert_eq!(
-            test_backoff_override(),
-            None,
-            "an unset override must leave the production schedule in place"
-        );
-
-        for junk in ["0", "", "  ", "fast", "-5", "12ms"] {
-            // SAFETY: [Category 13 — Library/unsafe contract]
-            // Same single-threaded test invariant as above.
-            unsafe { std::env::set_var(key, junk) };
-            assert_eq!(
-                test_backoff_override(),
-                None,
-                "value {junk:?} must not produce an override"
-            );
-        }
-
-        // SAFETY: [Category 13 — Library/unsafe contract]
-        // Same single-threaded test invariant as above.
-        unsafe { std::env::set_var(key, " 50 ") };
-        assert_eq!(
-            test_backoff_override(),
-            Some(Duration::from_millis(50)),
-            "a trimmed positive millisecond count must be honored"
-        );
-
-        // SAFETY: [Category 13 — Library/unsafe contract]
-        // Restores whatever the surrounding test process had.
-        unsafe {
-            match saved {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
     }
 }
