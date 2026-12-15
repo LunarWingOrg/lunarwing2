@@ -518,6 +518,196 @@ metadata:
                 )
 
 
+# --------------------------------------------------------------------------- #
+# WI#1178 — minimum length is counted in UTF-8 bytes, like the consumer
+# --------------------------------------------------------------------------- #
+
+# The count the mapper used to apply: Python characters. Kept verbatim so the
+# negative control below can prove the assertions still have teeth.
+def _legacy_len(value: str) -> int:
+    return len(value)
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class ActivationLengthUnitTests(unittest.TestCase):
+    """Entries LunarWing's byte-based ``enforce_limits`` keeps must survive."""
+
+    def _activation(self, frontmatter: dict) -> dict:
+        row = map_skill(_skill(frontmatter=frontmatter))
+        self.assertIsNotNone(row)
+        return yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+
+    @staticmethod
+    def _entries(activation: dict, field: str) -> list:
+        """Empty fields are not emitted at all, so a missing key means empty."""
+        return activation.get(field) or []
+
+    def test_short_unicode_veto_survives_mapping(self) -> None:
+        """Two CJK characters are six UTF-8 bytes — LunarWing keeps the veto."""
+        activation = self._activation(
+            {
+                "name": "demo",
+                "triggers": ["deploy"],
+                "activation": {
+                    "keywords": ["deploy"],
+                    "exclude_keywords": ["禁止"],
+                    "tags": ["禁止"],
+                },
+            }
+        )
+        self.assertEqual(activation["exclude_keywords"], ["禁止"])
+        self.assertEqual(activation["tags"], ["禁止"])
+
+    def test_every_eligible_entry_survives_in_all_three_fields(self) -> None:
+        for entry in ("禁止", "非", "🌙", "A🌙", "éé"):
+            with self.subTest(entry=entry):
+                activation = self._activation(
+                    {
+                        "name": "demo",
+                        "activation": {
+                            "keywords": [entry],
+                            "exclude_keywords": [entry],
+                            "tags": [entry],
+                        },
+                    }
+                )
+                self.assertEqual(activation["keywords"], [entry])
+                self.assertEqual(activation["exclude_keywords"], [entry])
+                self.assertEqual(activation["tags"], [entry])
+
+    def test_two_byte_and_three_byte_controls_still_dropped(self) -> None:
+        """``ab`` (2 bytes) and ``ø`` (2 bytes) stay below the limit; ``abc`` is 3."""
+        row = map_skill(
+            _skill(
+                frontmatter={
+                    "name": "demo",
+                    "activation": {
+                        "keywords": ["deploy"],
+                        "exclude_keywords": ["ab", "ø", "abc"],
+                        "tags": ["ab", "ø"],
+                    },
+                }
+            )
+        )
+        activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+        self.assertEqual(activation["exclude_keywords"], ["abc"])
+        self.assertEqual(self._entries(activation, "tags"), [])
+        for field in ("exclude_keywords", "tags"):
+            self.assertTrue(
+                any(
+                    w.startswith(f"{field}:") and "too-short" in w
+                    for w in row.warnings
+                ),
+                row.warnings,
+            )
+
+    def test_dropped_tags_are_now_reported(self) -> None:
+        """The guide promises every loss is reported; tags used to vanish silently."""
+        row = map_skill(_skill(frontmatter={"name": "demo", "tags": ["ab"]}))
+        self.assertTrue(
+            any(w.startswith("tags:") and "too-short" in w for w in row.warnings),
+            row.warnings,
+        )
+
+    def test_byte_length_regression_is_the_negative_control(self) -> None:
+        """Counting characters again drops the veto — the fix is load-bearing."""
+        with mock.patch.object(skills_mapper, "_utf8_len", _legacy_len):
+            activation = self._activation(
+                {
+                    "name": "demo",
+                    "activation": {
+                        "keywords": ["deploy"],
+                        "exclude_keywords": ["禁止"],
+                        "tags": ["禁止"],
+                    },
+                }
+            )
+        self.assertEqual(self._entries(activation, "exclude_keywords"), [])
+        self.assertEqual(self._entries(activation, "tags"), [])
+
+    def test_caps_still_enforced_on_eligible_entries(self) -> None:
+        many = [f"kw{i:03d}" for i in range(40)]
+        row = map_skill(
+            _skill(
+                frontmatter={
+                    "name": "demo",
+                    "activation": {
+                        "keywords": many,
+                        "exclude_keywords": many,
+                        "tags": many,
+                    },
+                }
+            )
+        )
+        activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+        self.assertEqual(len(activation["keywords"]), MAX_KEYWORDS_PER_SKILL)
+        self.assertEqual(len(activation["exclude_keywords"]), MAX_KEYWORDS_PER_SKILL)
+        self.assertEqual(len(activation["tags"]), MAX_TAGS_PER_SKILL)
+
+
+@unittest.skipIf(yaml is None, "pyyaml not installed")
+class DiskBackedVetoTests(unittest.TestCase):
+    """End-to-end: disk -> extract_skills -> map_agent -> typed-parser shape."""
+
+    def _map(self, fields: str) -> MappedAgent:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            path = home / "skills" / "demo" / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                f"---\nname: demo\n{fields}\n---\n\nPrompt.\n", encoding="utf-8"
+            )
+            snap = HermesAgentSnapshot(source_path=tmp)
+            extract_skills(home, snap)
+            return map_agent(snap)
+
+    def _activation(self, fields: str) -> dict:
+        mapped = self._map(fields)
+        (row,) = mapped.skills
+        return yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+
+    def test_veto_survives_for_literal_and_escaped_unicode(self) -> None:
+        """``禁止`` must still veto ``deploy 禁止`` after mapping."""
+        for entry in ("禁止", r"\u7981\u6b62", r"\U00007981\U00006B62"):
+            with self.subTest(entry=entry):
+                activation = self._activation(
+                    "description: deploy\n"
+                    "activation:\n"
+                    "  keywords: [deploy]\n"
+                    f'  exclude_keywords: ["{entry}"]\n'
+                    f'  tags: ["{entry}"]'
+                )
+                self.assertEqual(activation["exclude_keywords"], ["禁止"])
+                self.assertEqual(activation["tags"], ["禁止"])
+
+    def test_surrogate_pair_veto_is_normalized_before_measuring(self) -> None:
+        activation = self._activation(
+            "description: deploy\n"
+            "activation:\n"
+            "  keywords: [deploy]\n"
+            r'  exclude_keywords: ["\ud83c\udf19"]'
+        )
+        self.assertEqual(activation["exclude_keywords"], ["🌙"])
+
+    def test_mapped_veto_matches_consumer_byte_semantics(self) -> None:
+        """A local stand-in for ``enforce_limits``/``score_skill`` on the output."""
+        activation = self._activation(
+            "description: deploy\n"
+            "activation:\n"
+            "  keywords: [deploy]\n"
+            '  exclude_keywords: ["禁止"]'
+        )
+        retained = [
+            k
+            for k in activation["exclude_keywords"]
+            if len(k.encode("utf-8")) >= 3
+        ]
+        message = "deploy 禁止".lower()
+        self.assertTrue(any(excl in message for excl in retained))
+        # Mirrors selector.rs: an exclusion match vetoes before scoring.
+        self.assertEqual(0 if retained else 10, 0)
+
+
 class YamlScalarTests(unittest.TestCase):
     def test_safe_values_stay_readable(self) -> None:
         for text in ("1.2.3", "deploy", "A plain description.", "v1.2", "0.0.1"):
