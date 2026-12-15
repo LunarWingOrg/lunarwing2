@@ -1246,9 +1246,13 @@ impl HybridStore {
         let tally_path = mission_quarantine_tally_path(path);
         let previous = match self.read_workspace_primary(ws, &tally_path).await {
             Ok(document) => mission_quarantine_tally(&document.content),
-            Err(error) => {
-                debug!(path = ?tally_path, %error, "no mission quarantine tally to carry forward");
-                None
+            Err(crate::error::WorkspaceError::DocumentNotFound { .. }) => None,
+            Err(_) => {
+                warn!(
+                    path = ?tally_path,
+                    "could not read mission quarantine tally; preserving prior evidence"
+                );
+                return;
             }
         };
         let unchanged = previous
@@ -1357,6 +1361,34 @@ impl HybridStore {
         }
     }
 
+    /// A parseable replacement can still fail selection or secret hydration.
+    /// Keep the original tally and backup, but don't report the old parse
+    /// diagnosis as current. Never copy a secret reference or an error string.
+    async fn mark_mission_recovery_pending(
+        &self,
+        path: &str,
+        published: &HashSet<String>,
+        reason: &'static str,
+    ) {
+        if !published.contains(&mission_quarantine_alert_name(path))
+            && !published.contains(&mission_quarantine_tally_name(path))
+        {
+            return;
+        }
+        let alert = serde_json::json!({
+            "kind": "mission.recovery_pending",
+            "mission_path": path,
+            "reason": reason,
+        });
+        if self
+            .persist_json_result(&mission_quarantine_alert_path(path), &alert)
+            .await
+            .is_err()
+        {
+            warn!(?path, "could not update outstanding mission recovery alert");
+        }
+    }
+
     /// Withdraw the alert and tally for a mission record that now loads
     /// (WI#1185).
     ///
@@ -1398,7 +1430,7 @@ impl HybridStore {
     /// Load missions from within each project directory.
     ///
     /// Scans `engine/projects/*/missions/*/mission.json`. Returns the number
-    /// of mission records or listings dropped for a read or parse failure so
+    /// of mission records or listings dropped for a read, parse or hydration failure so
     /// the caller can surface a boot-level alert (WI#930, WI#963).
     async fn load_missions_from_projects(&self, ws: &Workspace) -> Result<usize, EngineError> {
         let mut dropped = 0usize;
@@ -1456,15 +1488,7 @@ impl HybridStore {
                 };
                 match serde_json::from_str::<serde_json::Value>(&doc.content) {
                     Ok(raw) => match parse_mission_document(&doc.content, &raw) {
-                        Ok(mission) => {
-                            self.clear_mission_quarantine_alert(
-                                ws,
-                                &mission_file,
-                                &published_alerts,
-                            )
-                            .await;
-                            candidates.push((mission_file, raw, mission));
-                        }
+                        Ok(mission) => candidates.push((mission_file, raw, mission)),
                         Err(e) => {
                             // No explicit mission-name field is logged on this
                             // failure path; the raw serde error stays at `debug!`
@@ -1577,6 +1601,8 @@ impl HybridStore {
 
         for (path, _, mission) in stale_candidates {
             let mission_id = mission.id;
+            self.mark_mission_recovery_pending(&path, &published_alerts, "superseded")
+                .await;
             if self.cleanup_stale_mission(ws, &path, mission).await?
                 && let Some(paths) = discovered_paths.get_mut(&mission_id)
             {
@@ -1587,28 +1613,44 @@ impl HybridStore {
         let mut loaded = Vec::new();
         for (path, raw, mission) in selected.into_values() {
             match self.hydrate_mission_secret(&path, &raw, mission).await {
-                Ok((mission, secret_ref)) => loaded.push((mission, secret_ref)),
-                Err(error) => warn!(
-                    %path,
-                    %error,
-                    "skipping mission whose webhook secret could not be loaded"
-                ),
+                Ok((mission, secret_ref)) => loaded.push((path, mission, secret_ref)),
+                Err(_) => {
+                    dropped += 1;
+                    warn!(%path, "skipping mission whose webhook secret could not be loaded");
+                    self.mark_mission_recovery_pending(
+                        &path,
+                        &published_alerts,
+                        "hydration_failed",
+                    )
+                    .await;
+                }
             }
         }
 
-        let mut missions = self.missions.write().await;
-        let mut paths = self.mission_paths.write().await;
-        let mut secret_refs = self.mission_secret_refs.write().await;
-        for (mission, secret_ref) in loaded {
-            if let Some(mission_paths) = discovered_paths.remove(&mission.id) {
-                paths.insert(mission.id, mission_paths);
+        let mut recovered = Vec::new();
+        {
+            let mut missions = self.missions.write().await;
+            let mut paths = self.mission_paths.write().await;
+            let mut secret_refs = self.mission_secret_refs.write().await;
+            for (path, mission, secret_ref) in loaded {
+                if let Some(mission_paths) = discovered_paths.remove(&mission.id) {
+                    paths.insert(mission.id, mission_paths);
+                }
+                if let Some(secret_ref) = secret_ref {
+                    secret_refs.insert(mission.id, secret_ref);
+                } else {
+                    secret_refs.remove(&mission.id);
+                }
+                missions.insert(mission.id, mission);
+                if !published_alerts.is_empty() {
+                    recovered.push(path);
+                }
             }
-            if let Some(secret_ref) = secret_ref {
-                secret_refs.insert(mission.id, secret_ref);
-            } else {
-                secret_refs.remove(&mission.id);
-            }
-            missions.insert(mission.id, mission);
+        }
+        // Workspace I/O must not run under the in-memory mission locks.
+        for path in recovered {
+            self.clear_mission_quarantine_alert(ws, &path, &published_alerts)
+                .await;
         }
         if dropped > 0 {
             // WI#930/WI#963: a dropped mission keeps no schedule, so its work
@@ -1965,8 +2007,7 @@ struct MissionQuarantineDiagnosis {
 /// How many consecutive boots the same mission bytes have been quarantined.
 ///
 /// The tally is read back on the next boot, so it has to survive a rewrite;
-/// an unreadable or foreign document restarts the count rather than
-/// inheriting a number this code cannot vouch for.
+/// malformed contents restart the count. A read failure leaves it untouched.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct MissionQuarantineTally {
     content_sha256: String,
@@ -1975,7 +2016,11 @@ struct MissionQuarantineTally {
 }
 
 fn mission_quarantine_tally(content: &str) -> Option<MissionQuarantineTally> {
-    serde_json::from_str::<MissionQuarantineTally>(content).ok()
+    let mut tally = serde_json::from_str::<MissionQuarantineTally>(content).ok()?;
+    tally.first_seen = chrono::DateTime::parse_from_rfc3339(&tally.first_seen)
+        .ok()?
+        .to_rfc3339();
+    Some(tally)
 }
 
 /// Operator-facing record of a quarantined mission (WI#1185).
@@ -4098,6 +4143,18 @@ mod tests {
 
         let windows: usize = 2;
         for expected in 1..=MISSION_QUARANTINE_ESCALATION_BOOTS * windows as u64 {
+            if expected == MISSION_QUARANTINE_ESCALATION_BOOTS {
+                let path = mission_quarantine_tally_path(&path);
+                let before = workspace.read_primary(&path).await.unwrap().content;
+                let failed = HybridStore::new(Some(Arc::clone(&workspace)));
+                failed
+                    .fail_workspace_reads
+                    .lock()
+                    .await
+                    .insert(path.clone());
+                failed.load_state_from_workspace().await.unwrap();
+                assert_eq!(workspace.read_primary(&path).await.unwrap().content, before);
+            }
             let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
             reloaded
                 .load_state_from_workspace()
@@ -4216,6 +4273,14 @@ mod tests {
         assert_eq!(alert["unchanged_since_first_quarantine"], false);
     }
 
+    #[test]
+    fn quarantine_tally_rejects_untrusted_timestamp_text() {
+        let tally = serde_json::json!({
+            "content_sha256": "a".repeat(64), "boots": 7, "first_seen": "invalid date"
+        });
+        assert!(mission_quarantine_tally(&tally.to_string()).is_none());
+    }
+
     #[cfg(feature = "libsql")]
     #[tokio::test]
     #[traced_test]
@@ -4266,6 +4331,32 @@ mod tests {
                 .is_ok_and(|doc| !doc.content.is_empty()),
             "the broken boot must leave an alert"
         );
+
+        let tally_path = mission_quarantine_tally_path(&path);
+        let tally = workspace.read_primary(&tally_path).await.unwrap().content;
+        let unavailable = format!(
+            "{}{}",
+            HybridStore::mission_secret_prefix(mission.id),
+            Uuid::new_v4().simple()
+        );
+        raw["cadence"] = serde_json::json!({
+            "Webhook": {"path": "hook", "secret": null, "secret_ref": unavailable}
+        });
+        workspace.write(&path, &raw.to_string()).await.unwrap();
+        let partial = HybridStore::new(Some(Arc::clone(&workspace)));
+        partial.load_state_from_workspace().await.unwrap();
+        assert!(partial.load_mission(mission.id).await.unwrap().is_none());
+        let pending = workspace.read_primary(&alert_path).await.unwrap().content;
+        let alert: serde_json::Value = serde_json::from_str(&pending).unwrap();
+        assert_eq!(alert["kind"], "mission.recovery_pending");
+        assert_eq!(alert["reason"], "hydration_failed");
+        assert!(!pending.contains(&unavailable));
+        assert!(alert.get("field").is_none());
+        assert_eq!(
+            workspace.read_primary(&tally_path).await.unwrap().content,
+            tally
+        );
+        assert_eq!(quarantined_copies(&workspace, &path).await.len(), 1);
 
         workspace.write(&path, &good).await.expect("repair mission");
         let repaired = HybridStore::new(Some(Arc::clone(&workspace)));

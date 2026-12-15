@@ -893,7 +893,7 @@ to DEBUG so user-authored goal text cannot leak into ordinary logs (WI#576).
 When at least one record or listing is dropped, one boot-level WARN reports the
 count (`mission_records`) and states that the dropped missions' scheduled work
 will not run until the files are repaired (WI#930). The count covers unreadable
-and unparseable mission documents plus failed project/mission directory
+and unparseable mission documents, failed webhook hydration and failed project/mission directory
 listings; both listing failures also emit a WARN, and the boot DEBUG line
 exposes the total as `missions_dropped` (WI#963).
 
@@ -916,10 +916,14 @@ alert and tally live under `engine/.runtime/**`, which is engine-owned runtime
 state — excluded from search indexing and hidden from the agent-facing memory
 tree and memory tools, but readable by an authenticated operator through the
 web memory read route and the CLI, so the drop is actionable without log
-access. A record that loads again on a later boot has its alert and tally
-withdrawn (a recovery check that only runs for paths that still have a record,
-so deleting a still-broken file leaves the alert standing with its quarantine
-copy). Every step is best-effort: a failed tally write, alert publish or
+access. An unexpected tally read error preserves prior evidence; malformed
+timestamps cannot be copied into the next alert. A parseable replacement
+that loses duplicate selection or fails webhook hydration leaves a
+`mission.recovery_pending` alert with the record path and a fixed reason
+(`superseded` or `hydration_failed`). Only the selected path that actually
+enters the loaded set has its alert and tally withdrawn. Deleting a broken
+file leaves its alert standing. Recovery preserves the quarantine copy.
+Every step is best-effort: a failed tally read or write, alert publish or
 withdrawal warns and never fails the boot.
 
 Generic record hydration has the same per-file and aggregate warnings for
