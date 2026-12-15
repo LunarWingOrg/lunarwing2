@@ -1213,7 +1213,7 @@ async fn handle_execute_action(
             event_tx,
             EventKind::ActionFailed {
                 step_id: exec_ctx.step_id,
-                action_name: name,
+                action_name: name.clone(),
                 call_id,
                 error,
                 params_summary,
@@ -1223,7 +1223,7 @@ async fn handle_execute_action(
             &output,
         );
         return Ok(ExtFunctionResult::Return(json_to_monty(
-            &serde_json::json!({"output": output, "is_error": true}),
+            &failed_result_record(&name, &output, "invalid_input"),
         )));
     }
 
@@ -1249,10 +1249,7 @@ async fn handle_execute_action(
                 &name,
                 &output,
             );
-            let result = serde_json::json!({
-                "output": output,
-                "is_error": true,
-            });
+            let result = failed_result_record(&name, &output, "unavailable");
             return Ok(ExtFunctionResult::Return(json_to_monty(&result)));
         }
     };
@@ -1284,10 +1281,7 @@ async fn handle_execute_action(
                     &name,
                     &output,
                 );
-                let result = serde_json::json!({
-                    "output": output,
-                    "is_error": true,
-                });
+                let result = failed_result_record(&name, &output, "denied");
                 return Ok(ExtFunctionResult::Return(json_to_monty(&result)));
             }
             crate::capability::policy::PolicyDecision::RequireApproval { .. } => {
@@ -1345,10 +1339,7 @@ async fn handle_execute_action(
             &name,
             &output,
         );
-        let result = serde_json::json!({
-            "output": output,
-            "is_error": true,
-        });
+        let result = failed_result_record(&name, &output, "unavailable");
         return Ok(ExtFunctionResult::Return(json_to_monty(&result)));
     }
 
@@ -1374,12 +1365,17 @@ async fn handle_execute_action(
                 &name,
                 &r.output,
             );
-            let result = serde_json::json!({
+            let mut result = serde_json::json!({
                 "action_name": r.action_name,
                 "output": r.output,
                 "is_error": r.is_error,
                 "duration_ms": r.duration.as_millis(),
             });
+            // WI#1186: classify a tool-reported failure here too, so both
+            // host-function shapes agree on the cause.
+            if r.is_error {
+                with_failure_category(&mut result, classify_failure_output(&r.output));
+            }
             Ok(ExtFunctionResult::Return(json_to_monty(&result)))
         }
         Err(EngineError::GatePaused {
@@ -1447,10 +1443,9 @@ async fn handle_execute_action(
                 &name,
                 &output,
             );
-            let result = serde_json::json!({
-                "output": output,
-                "is_error": true,
-            });
+            // WI#1186: same defect as the batch path — carry the name and the
+            // bounded cause so a single-call step is no less diagnosable.
+            let result = failed_result_record(&name, &output, classify_failure_error(&e));
             Ok(ExtFunctionResult::Return(json_to_monty(&result)))
         }
     }
