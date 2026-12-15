@@ -1552,10 +1552,7 @@ async fn handle_execute_actions_parallel(
             );
             let output = serde_json::json!({"error": &error});
             preflight.push(Some(PfOutcome::Error {
-                result_json: serde_json::json!({
-                    "output": &output,
-                    "is_error": true,
-                }),
+                result_json: failed_result_record(&pc.name, &output, "invalid_input"),
                 event: EventKind::ActionFailed {
                     step_id,
                     action_name: pc.name.clone(),
@@ -1576,10 +1573,7 @@ async fn handle_execute_actions_parallel(
                 let output = serde_json::json!({
                     "error": super::capability_unavailable_message(&pc.name)
                 });
-                let result_json = serde_json::json!({
-                    "output": &output,
-                    "is_error": true,
-                });
+                let result_json = failed_result_record(&pc.name, &output, "unavailable");
                 let event = EventKind::ActionFailed {
                     step_id,
                     action_name: pc.name.clone(),
@@ -1609,10 +1603,7 @@ async fn handle_execute_actions_parallel(
                     let output = serde_json::json!({
                         "error": super::policy_denied_message(&reason)
                     });
-                    let result_json = serde_json::json!({
-                        "output": &output,
-                        "is_error": true,
-                    });
+                    let result_json = failed_result_record(&pc.name, &output, "denied");
                     let event = EventKind::ActionFailed {
                         step_id,
                         action_name: pc.name.clone(),
@@ -1700,10 +1691,7 @@ async fn handle_execute_actions_parallel(
                 "error": super::capability_lease_unavailable_message(&pc.name)
             });
             preflight.push(Some(PfOutcome::Error {
-                result_json: serde_json::json!({
-                    "output": &output,
-                    "is_error": true,
-                }),
+                result_json: failed_result_record(&pc.name, &output, "unavailable"),
                 event: EventKind::ActionFailed {
                     step_id,
                     action_name: pc.name.clone(),
@@ -1878,9 +1866,13 @@ async fn handle_execute_actions_parallel(
 
     let mut results_json = Vec::with_capacity(parsed.len());
     for idx in 0..parsed.len() {
-        let result_json = slot_results[idx].take().unwrap_or(
-            serde_json::json!({"is_error": true, "output": {"error": "execution slot empty"}}),
-        );
+        let result_json = slot_results[idx].take().unwrap_or_else(|| {
+            failed_result_record(
+                &parsed[idx].name,
+                &serde_json::json!({"error": "execution slot empty"}),
+                "internal",
+            )
+        });
         let _output = slot_outputs[idx]
             .take()
             .unwrap_or(serde_json::json!({"error": "no output"}));
@@ -2026,6 +2018,23 @@ fn with_failure_category(record: &mut serde_json::Value, category: &'static str)
             serde_json::Value::String(category.to_string()),
         );
     }
+}
+
+/// Build a failed result record that names the action and its category.
+///
+/// WI#1186: the preflight shapes omitted both, so a denied or unavailable
+/// call reached the no_progress terminal as a bare failure with no cause.
+fn failed_result_record(
+    action_name: &str,
+    output: &serde_json::Value,
+    category: &'static str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action_name": action_name,
+        "output": output,
+        "is_error": true,
+        FAILURE_CATEGORY_FIELD: category,
+    })
 }
 
 /// Execute a single action and return (result_json, event, output) for the
