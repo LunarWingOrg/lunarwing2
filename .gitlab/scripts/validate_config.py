@@ -276,6 +276,11 @@ KIMI_BUILD_INPUT_CORE = (
     "kimicode4lunarwing/hooks/headless_command_guard.mjs",
     "kimicode4lunarwing/kimi-cli/package.json",
     "kimicode4lunarwing/kimi-cli/package-lock.json",
+    # WI#1190: the reviewed version -> commit map and the in-image gate are
+    # COPYed into both stages, so they are build inputs and must hash into the
+    # promotion evidence alongside the lock they are checked against.
+    "kimicode4lunarwing/kimi-cli/source-ref.json",
+    "kimicode4lunarwing/kimi-cli/verify-source-ref.mjs",
     "kimicode4lunarwing/scripts/package.json",
     "kimicode4lunarwing/scripts/package-lock.json",
     "kimicode4lunarwing/scripts/tsconfig.json",
