@@ -43,10 +43,66 @@ pub enum PairingStoreError {
     #[error("Rate limit: too many failed approve attempts; try again later")]
     ApproveRateLimited,
 
-    /// The channel's allowFrom file exists but does not deserialize. Carries no
-    /// value from the file: the operator recovers by re-approving the sender.
-    #[error("allowFrom store is damaged; re-approve pairing to recover it")]
+    /// Neither reads nor approvals may replace a damaged grant history.
+    #[error(
+        "allowFrom store is damaged; pairing access is withheld. Stop writers, \
+         preserve the damaged file and restore a verified snapshot. Without a backup, \
+         explicitly decide whether to rebuild grants. Only after recovery, retry an unexpired code."
+    )]
     AllowFromDamaged,
+}
+
+/// Once a grant is published, cleanup failures cannot revoke it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStatus {
+    Complete,
+    PendingCleanupFailed,
+    UnlockFailed,
+}
+
+impl ApprovalStatus {
+    /// Operator-facing messages must not include sender IDs, codes or file contents.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Complete => "Pairing approved.",
+            Self::PendingCleanupFailed => {
+                "Pairing approved; access is active. Pending request cleanup failed. \
+                 Retry the same code if still pending and unexpired."
+            }
+            Self::UnlockFailed => {
+                "Pairing approved; access is active. Lock release failed, \
+                 but the request was removed. Do not retry."
+            }
+        }
+    }
+
+    fn after_grant(
+        allow_from_unlock: std::io::Result<()>,
+        cleanup: Result<(), PairingStoreError>,
+        pairing_unlock: std::io::Result<()>,
+    ) -> Self {
+        // Whether the code is still pending determines the safe retry advice,
+        // even when a lock release also failed.
+        let status = if cleanup.is_err() {
+            Self::PendingCleanupFailed
+        } else if allow_from_unlock.is_err() || pairing_unlock.is_err() {
+            Self::UnlockFailed
+        } else {
+            return Self::Complete;
+        };
+        let cleanup_io = match cleanup {
+            Err(PairingStoreError::Io(e)) => Some(e.kind()),
+            _ => None,
+        };
+        warn!(
+            ?cleanup_io,
+            allow_from_unlock = ?allow_from_unlock.err().map(|e| e.kind()),
+            pairing_unlock = ?pairing_unlock.err().map(|e| e.kind()),
+            "{}",
+            status.message()
+        );
+        status
+    }
 }
 
 /// Result of upserting a pairing request.
@@ -201,7 +257,8 @@ fn read_allow_from_snapshot(path: &Path) -> Result<AllowFromStoreFile, PairingSt
                 category = ?err.classify(),
                 line = err.line(),
                 column = err.column(),
-                "damaged allowFrom store; approvals are withheld until an operator re-approves pairing"
+                "{}",
+                PairingStoreError::AllowFromDamaged
             );
             Err(PairingStoreError::AllowFromDamaged)
         }
@@ -497,12 +554,25 @@ impl PairingStore {
         Ok(())
     }
 
-    /// Approve a pairing code and add the sender to allowFrom.
+    /// Return the approved request once access is active. Operator interfaces
+    /// should use [`Self::approve_with_status`] to also report cleanup warnings.
     pub fn approve(
         &self,
         channel: &str,
         code: &str,
     ) -> Result<Option<PairingRequest>, PairingStoreError> {
+        Ok(self
+            .approve_with_status(channel, code)?
+            .map(|(request, _)| request))
+    }
+
+    /// An error occurs before grant publication. Once committed, access is
+    /// reported as a success even if the pending row could not be retired.
+    pub fn approve_with_status(
+        &self,
+        channel: &str,
+        code: &str,
+    ) -> Result<Option<(PairingRequest, ApprovalStatus)>, PairingStoreError> {
         let code = code.trim().to_uppercase();
         if code.is_empty() {
             return Ok(None);
@@ -543,21 +613,10 @@ impl PairingStore {
         // so this cannot deadlock against `list_pending` or `upsert_request`;
         // the pairing flock is held throughout to keep the remove and the
         // grant one critical section against concurrent approvers.
-        let granted = self.add_allow_from(channel, &entry.id);
-
-        let removed = granted
-            .and_then(|()| self.write_pairing_file_locked(&path, &store.requests))
-            .and_then(|()| lock.unlock().map_err(PairingStoreError::Io));
-
-        if let Err(err) = removed {
-            warn!(
-                error = %err,
-                "pairing approve failed after the request was consumed; the sender must send a new pairing request"
-            );
-            return Err(err);
-        }
-
-        Ok(Some(entry))
+        let allow_from_unlock = self.add_allow_from(channel, &entry.id)?.unlock();
+        let cleanup = self.write_pairing_file_locked(&path, &store.requests);
+        let status = ApprovalStatus::after_grant(allow_from_unlock, cleanup, lock.unlock());
+        Ok(Some((entry, status)))
     }
 
     /// Read the allowFrom list for a channel.
@@ -598,22 +657,19 @@ impl PairingStore {
 
     /// Grant a sender on the channel allowlist.
     ///
-    /// Returns `Ok(())` when the sender is already granted, so `approve` keeps
-    /// consuming the pending request in that case. A damaged allowlist is
-    /// refused instead of being overwritten: the torn bytes are the only copy
-    /// of the prior grants, and replacing them with a one-entry list silently
-    /// erased every other approved sender.
-    fn add_allow_from(&self, channel: &str, entry: &str) -> Result<(), PairingStoreError> {
-        let entry = entry.trim().to_string();
+    /// Return the held lock once the grant is published (or already present)
+    /// so the caller can distinguish a failed unlock from a failed grant.
+    /// A damaged allowlist must never be overwritten.
+    fn add_allow_from(&self, channel: &str, entry: &str) -> Result<fs::File, PairingStoreError> {
+        let entry = entry.trim();
         if entry.is_empty() {
-            return Ok(());
+            return Err(PairingStoreError::InvalidChannel("empty id".to_string()));
         }
 
         let path = allow_from_path(&self.base_dir, channel)?;
         let lock = self.lock_allow_from(channel)?;
-        let result = self.publish_allow_from_locked(&path, &entry);
-        let unlocked = lock.unlock().map_err(PairingStoreError::Io);
-        result.and(unlocked)
+        self.publish_allow_from_locked(&path, entry)?;
+        Ok(lock)
     }
 
     /// Read-modify-publish one allowlist grant. The caller must hold the
@@ -1180,11 +1236,12 @@ mod tests {
 
     /// Damaged allowlists, including a legacy write that stopped inside the
     /// first byte of `é`. None of these may read as a legitimately empty list.
-    const TORN_ALLOWLISTS: [&[u8]; 4] = [
+    const TORN_ALLOWLISTS: [&[u8]; 5] = [
         b"",
         br#"{"version": 1, "allowFrom": ["#,
         br#"{"version":1,"allowFrom":["alice","bob""#,
         b"{\"version\":1,\"allowFrom\":[\"caf\xc3",
+        br#"{"version":1,"allowFrom":"private-marker"}"#,
     ];
 
     #[test]
@@ -1257,72 +1314,182 @@ mod tests {
 
     #[test]
     fn test_approve_over_damaged_allowlist_keeps_request_recoverable() {
-        // The grant is published before the pending request is consumed, so a
-        // failed publish leaves the sender re-approvable instead of approved
-        // nowhere and unapprovable without a fresh DM.
-        let (store, dir) = test_store();
-        let req = store.upsert_request("xmpp", "user-a", None).unwrap();
-        let path = allow_from_path(dir.path(), "xmpp").unwrap();
-        fs::write(&path, TORN_ALLOWLISTS[1]).unwrap();
+        for damaged in TORN_ALLOWLISTS {
+            let (store, dir) = test_store();
+            store.add_allow_from("xmpp", "prior").unwrap();
+            let path = allow_from_path(dir.path(), "xmpp").unwrap();
+            let backup = fs::read(&path).unwrap();
+            let req = store.upsert_request("xmpp", "new-sender", None).unwrap();
+            fs::write(&path, damaged).unwrap();
 
-        assert!(matches!(
-            store.approve("xmpp", &req.code),
-            Err(PairingStoreError::AllowFromDamaged)
-        ));
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.reopen().unwrap())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        store.approve("xmpp", &req.code),
+                        Err(PairingStoreError::AllowFromDamaged)
+                    ));
+                }
+            });
+            let warning = fs::read_to_string(log.path()).unwrap();
+            let recovery = PairingStoreError::AllowFromDamaged.to_string();
+            assert!(warning.contains(&recovery));
+            assert!(recovery.contains("preserve the damaged file"));
+            assert!(recovery.contains("restore a verified snapshot"));
+            assert!(recovery.contains("retry an unexpired code"));
+            assert!(!warning.contains("consumed"));
+            assert!(!warning.contains("private-marker"));
+            assert!(!warning.contains("new-sender"));
+            assert!(!warning.contains(&req.code));
+            assert!(fs::read(&path).unwrap() == damaged);
 
-        let pending = store.list_pending("xmpp").unwrap();
-        assert_eq!(
-            pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["user-a"],
-            "the request must survive a failed grant publish"
-        );
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            TORN_ALLOWLISTS[1],
-            "the damaged allowlist must survive a failed approve"
-        );
+            let reopened = PairingStore::with_base_dir(dir.path().to_owned());
+            assert!(reopened.list_pending("xmpp").unwrap()[0].code == req.code);
+            fs::write(&path, backup).unwrap();
+            reopened.approve("xmpp", &req.code).unwrap().unwrap();
+            assert_eq!(
+                reopened.read_allow_from("xmpp").unwrap(),
+                ["prior", "new-sender"]
+            );
+            assert!(reopened.list_pending("xmpp").unwrap().is_empty());
+            assert!(!approve_attempts_path(dir.path(), "xmpp").unwrap().exists());
+        }
     }
 
     #[test]
-    fn test_allow_from_publish_survives_crash_before_rename() {
-        // Negative control for the injected crash point: the same partial write
-        // that emptied the allowlist when it went through `set_len(0)` is
-        // harmless once the publish is a rename, because the partial bytes only
-        // ever reach a sibling temp file.
+    fn test_unlock_failures_cannot_undo_a_grant_or_mask_pending_cleanup() {
+        let failure = || std::io::Error::other("unlock failed");
+        for status in [
+            ApprovalStatus::after_grant(Err(failure()), Ok(()), Ok(())),
+            ApprovalStatus::after_grant(Ok(()), Ok(()), Err(failure())),
+        ] {
+            assert_eq!(status, ApprovalStatus::UnlockFailed);
+            assert!(status.message().contains("access is active"));
+            assert!(status.message().contains("Do not retry"));
+        }
+        let status = ApprovalStatus::after_grant(Err(failure()), Err(failure().into()), Ok(()));
+        assert_eq!(status, ApprovalStatus::PendingCleanupFailed);
+        assert!(status.message().contains("Retry the same code"));
+    }
+
+    #[test]
+    fn test_allow_from_publish_preserves_open_reader() {
+        use std::io::Read;
+
         let (store, dir) = test_store();
-        store.add_allow_from("xmpp", "alice").unwrap();
-        store.add_allow_from("xmpp", "bob").unwrap();
+        store.add_allow_from("xmpp", "prior").unwrap();
         let path = allow_from_path(dir.path(), "xmpp").unwrap();
         let before = fs::read(&path).unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        let req = store.upsert_request("xmpp", "next", None).unwrap();
+        store.approve("xmpp", &req.code).unwrap().unwrap();
 
-        // Crash after N bytes of the new payload: the temp file is left behind
-        // and the rename never happens.
-        for crash_after in [0usize, 10, 40, 70] {
-            let payload = serde_json::to_vec_pretty(&AllowFromStoreFile {
-                version: 1,
-                allow_from: vec!["alice".to_string(), "bob".to_string(), "eve".to_string()],
-            })
-            .unwrap();
-            let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-            temp.write_all(&payload[..crash_after.min(payload.len())])
+        // An in-place rewrite changes the bytes even on a previously opened
+        // descriptor. A new open alone cannot distinguish it from a rename.
+        let mut retained = Vec::new();
+        reader.read_to_end(&mut retained).unwrap();
+        assert_eq!(retained, before);
+        assert_eq!(store.read_allow_from("xmpp").unwrap(), ["prior", "next"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_approve_interrupted_snapshot_writes() {
+        use nix::sys::resource::{Resource, setrlimit};
+        use nix::sys::signal::{SigSet, Signal};
+
+        // RLIMIT_FSIZE is process-wide. Confine it to one child and block
+        // SIGXFSZ there so write_all returns EFBIG on the real publish path.
+        const LIMIT: &str = "WI1177_CHILD_FILE_LIMIT";
+        if let Ok(limit) = std::env::var(LIMIT) {
+            let limit = limit.parse().unwrap();
+            let store = PairingStore::with_base_dir(std::env::current_dir().unwrap());
+            let req = store
+                .list_pending("xmpp")
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "approved-sender")
                 .unwrap();
-            temp.as_file().sync_all().unwrap();
-            // No `persist`: the process dies here.
+            let mut signals = SigSet::empty();
+            signals.add(Signal::SIGXFSZ);
+            signals.thread_block().unwrap();
+            setrlimit(Resource::RLIMIT_FSIZE, limit, limit).unwrap();
 
-            assert_eq!(
-                store.read_allow_from("xmpp").unwrap(),
-                vec!["alice", "bob"],
-                "crash after {crash_after} B must leave the previous allowlist readable"
-            );
-            assert_eq!(fs::read(&path).unwrap(), before);
+            let result = store.approve_with_status("xmpp", &req.code);
+            if limit == 512 {
+                assert!(matches!(
+                    result,
+                    Ok(Some((_, ApprovalStatus::PendingCleanupFailed)))
+                ));
+            } else {
+                // NamedTempFile wraps the OS error with its path.
+                assert!(matches!(
+                    result,
+                    Err(PairingStoreError::Io(e)) if e.kind() == std::io::ErrorKind::FileTooLarge
+                ));
+            }
+            return;
         }
 
-        // The next grant still builds on the intact list.
-        store.add_allow_from("xmpp", "frank").unwrap();
-        assert_eq!(
-            store.read_allow_from("xmpp").unwrap(),
-            vec!["alice", "bob", "frank"]
-        );
+        // The first four limits interrupt the grant; at 512 bytes the grant
+        // fits but the remaining pending row forces the second write to fail.
+        for limit in [0, 10, 40, 70, 512] {
+            let (store, dir) = test_store();
+            store.add_allow_from("xmpp", "previous-sender").unwrap();
+            let req = store
+                .upsert_request("xmpp", "approved-sender", None)
+                .unwrap();
+            let meta = serde_json::json!({"padding": "x".repeat(4096)});
+            let other = store.upsert_request("xmpp", "other", Some(meta)).unwrap();
+            let allow = allow_from_path(dir.path(), "xmpp").unwrap();
+            let pending = pairing_path(dir.path(), "xmpp").unwrap();
+            let attempts = approve_attempts_path(dir.path(), "xmpp").unwrap();
+            let old_allow = fs::read(&allow).unwrap();
+            let old_pending = fs::read(&pending).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pairing::store::tests::test_approve_interrupted_snapshot_writes",
+                ])
+                .env_clear()
+                .current_dir(dir.path())
+                .env(LIMIT, limit.to_string())
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "child failed at {limit} bytes");
+
+            let reopened = PairingStore::with_base_dir(dir.path().to_owned());
+            assert!(fs::read(&pending).unwrap() == old_pending);
+            assert!(!attempts.exists());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+            assert_eq!(
+                reopened
+                    .is_sender_allowed("xmpp", "approved-sender", None)
+                    .unwrap(),
+                limit == 512
+            );
+            if limit != 512 {
+                assert_eq!(fs::read(&allow).unwrap(), old_allow);
+            }
+
+            let (_, status) = reopened
+                .approve_with_status("xmpp", &req.code)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status, ApprovalStatus::Complete);
+            assert_eq!(
+                reopened.read_allow_from("xmpp").unwrap(),
+                ["previous-sender", "approved-sender"]
+            );
+            let remaining = reopened.list_pending("xmpp").unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert!(remaining[0].code == other.code);
+            assert!(!attempts.exists());
+        }
     }
 
     #[test]

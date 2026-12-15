@@ -3167,11 +3167,8 @@ async fn pairing_approve_handler(
     Json(req): Json<PairingApproveRequest>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
     let store = crate::pairing::PairingStore::new();
-    match store.approve(&channel, &req.code) {
-        Ok(Some(approved)) => Ok(Json(ActionResponse::ok(format!(
-            "Pairing approved for sender '{}'",
-            approved.id
-        )))),
+    match store.approve_with_status(&channel, &req.code) {
+        Ok(Some((_, status))) => Ok(Json(ActionResponse::ok(status.message()))),
         Ok(None) => Ok(Json(ActionResponse::fail(
             "Invalid or expired pairing code".to_string(),
         ))),

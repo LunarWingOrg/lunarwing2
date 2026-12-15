@@ -38,14 +38,32 @@ and no heal-on-write**. A pending snapshot is disposable state (a code can be
 re-issued by a fresh DM), so replacing a torn one is safe; an allowlist is the
 only durable record of DM authorization, so its torn bytes are the only copy of
 the prior grants. Reading a damaged allowlist therefore fails closed with
-`PairingStoreError::AllowFromDamaged` (value-free warning, JSON category and
-position only) and `add_allow_from` refuses to overwrite it — the operator
-recovers by re-approving pairing. Missing and validly-empty allowlists stay
-distinguishable from damage, and every DM gate that denies on error
-(Signal, XMPP, the wasm host fns) withholds approval in the damaged state
-rather than reading it as "no senders approved". `approve` publishes the grant
-before consuming the pending request, so a failed publish leaves the request
-re-approvable instead of silently unapprovable.
+`PairingStoreError::AllowFromDamaged`. The warning includes the JSON category,
+position and recovery steps, never file contents, sender IDs or codes.
+`add_allow_from` refuses to overwrite the file. Missing and validly empty
+allowlists are distinct from damage. Signal and XMPP withhold pairing-based
+access on error; the WASM host functions propagate the error.
+
+**Recovering a damaged allowlist:** Repeating approval cannot repair it.
+
+1. Stop all writers, including the daemon and CLI approvals. Preserve a private
+   copy of the damaged `{channel}-allowFrom.json` before replacing anything.
+2. Restore a verified snapshot for this channel and tenant, checking that the
+   grants are still authorized. Keep the file owner-only (`0600` on Unix).
+   Without a trusted backup, keep access withheld unless the operator explicitly
+   chooses to rebuild grants. That means starting with a valid empty snapshot
+   (`{"version":1,"allowFrom":[]}`) and independently verifying and approving
+   each intended sender again. Prior grants are not recovered automatically.
+3. Resume writers after recovery. Retry the original code if it is still
+   pending and unexpired. An expired code requires a fresh request.
+
+**File-store approval outcomes (WI#1177, related to #1179):** `approve` holds
+the pairing lock and publishes the grant before retiring the pending request.
+A failed grant publish leaves the request intact. After publication the CLI and
+web report **access is active** even if pending cleanup or lock release fails.
+If cleanup failed, retrying the same unexpired pending code retires that row
+without duplicating the grant or charging a failed attempt. If only unlocking
+failed, the row was already removed; do not retry the code.
 
 The substrate is the fragility the tracker calls out: manual flock dances,
 read-through-one-fd/write-through-another asymmetry, and truncate discipline
@@ -393,21 +411,18 @@ critical section is one row read-modify-write inside a locked transaction:
 
 ### Failure semantics (approve consumption vs grant write)
 
-`approve(channel, code)` is a two-step operation — consume the pending code,
-then write the grant. The contract defines each failure mode:
+The proposed secrets-store design consumes the pending code before writing
+the grant. This differs from the current grant-first file store described
+above. The proposed contract defines each failure mode:
 
 1. **Consume (pending-record write) commits first, inside the locked
    transaction.** The code is removed and the failed-attempt counter (on a
-   bad code) is updated in the same transaction as the read, so the
-   single-use property and rate limit hold exactly as today.
-2. **Grant write failure after consumption**: the approve call returns an
-   error naming the code; the pending request stays consumed. The operator
-   retries by having the sender re-request (new code) or by adding the
-   grant manually via the web UI. This is the same behavior as today's file
-   store (where `approve` writes the pairing file before `add_allow_from`
-   (`store.rs:414-417`) and a failed second write loses the code) — the
-   redesign does not make it worse, and now the failure surfaces as an
-   error instead of a silent partial state.
+   bad code) is updated in the same transaction as the read to enforce
+   single use and the rate limit.
+2. **Grant write failure after consumption**: the approve call returns a
+   value-free error; the pending request stays consumed. The operator retries
+   by having the sender re-request (new code) or by adding the grant manually
+   via the web UI.
 3. **Lock-acquisition timeout**: bounded retry (3 attempts, jittered
    backoff), then a distinct `PairingStoreError::Concurrency` variant so
    callers and the web handler can surface "try again" rather than
