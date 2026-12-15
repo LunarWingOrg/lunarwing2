@@ -1290,7 +1290,7 @@ impl HybridStore {
 
         let alert_path = mission_quarantine_alert_path(path);
         let alert = MissionQuarantineAlert {
-            kind: "mission.quarantined",
+            kind: "mission.quarantined".to_owned(),
             mission_id: mission_id.to_owned(),
             mission_path: path.to_owned(),
             quarantine_path: quarantine.map(str::to_owned),
@@ -1867,20 +1867,13 @@ fn record_id_hint(content: &str) -> RecordIds {
 /// (WI#576): the same bytes always map to the same path, so a record that
 /// keeps failing keeps one copy.
 fn unparseable_mission_copy_path(path: &str, content: &str) -> String {
-    format!(
-        "backups/{path}.unparseable-{}",
-        hex::encode(content_sha256_bytes(content))
-    )
+    format!("backups/{path}.unparseable-{}", content_sha256(content))
 }
 
 /// SHA-256 of a stored mission document, hex-encoded (WI#1185).
 fn content_sha256(content: &str) -> String {
-    hex::encode(content_sha256_bytes(content))
-}
-
-fn content_sha256_bytes(content: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    Sha256::digest(content.as_bytes()).into()
+    hex::encode(Sha256::digest(content.as_bytes()))
 }
 
 /// File name shared by a mission record's alert and its boot tally (WI#1185).
@@ -1915,7 +1908,7 @@ fn mission_quarantine_tally_path(path: &str) -> String {
 /// The tally is read back on the next boot, so it has to survive a rewrite;
 /// an unreadable or foreign document restarts the count rather than
 /// inheriting a number this code cannot vouch for.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct MissionQuarantineTally {
     content_sha256: String,
     boots: u64,
@@ -1932,9 +1925,9 @@ fn mission_quarantine_tally(content: &str) -> Option<MissionQuarantineTally> {
 /// never stored content, so it is safe to leave readable in the workspace.
 /// `field`/`missing_field`/`error_kind` come from the same allowlisted
 /// helpers the boot WARN uses.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct MissionQuarantineAlert {
-    kind: &'static str,
+    kind: String,
     mission_id: String,
     mission_path: String,
     quarantine_path: Option<String>,
