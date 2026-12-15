@@ -1,10 +1,10 @@
 //! Serialized Engine V2 test environment guard.
 //!
 //! Provides a shared RAII guard that enables Engine V2 for the current
-//! process and restores the original env_drop. The accompanying
-//! `#[cfg(test)]` module verifies save/restore round-trip behavior via
-//! a process-local mutex so concurrent test threads cannot alias the
-//! environment.
+//! process and restores the original env_drop. Callers hold
+//! [`ENGINE_V2_ENV_LOCK`] — a process-local mutex — so concurrent test
+//! threads cannot alias the environment. The save/restore round-trip is
+//! verified once, in `tests/support_unit_tests.rs`.
 
 use std::ffi::OsString;
 
