@@ -152,6 +152,87 @@ class FrontmatterTests(unittest.TestCase):
         self.assertIsNone(warn)
         self.assertEqual(fm, {"name": "x"})
 
+    def test_unquoted_numeric_scalar_keeps_its_source_text(self) -> None:
+        """``safe_load`` resolves ``1.10`` to the float ``1.1`` (WI#1180)."""
+        fm, _, warn = parse_frontmatter("---\nversion: 1.10\n---\nBody\n")
+        self.assertIsNone(warn)
+        self.assertEqual(fm, {"version": "1.10"})
+
+    def test_every_yaml_1_1_resolution_keeps_its_source_text(self) -> None:
+        scalars = {
+            "1.10": "1.10",  # float, trailing zero
+            "1.0": "1.0",  # float
+            "2024": "2024",  # int
+            "0x1f": "0x1f",  # hex int
+            "0010": "0010",  # octal int
+            "2024-01-01": "2024-01-01",  # timestamp
+            "ON": "ON",  # bool
+            "off": "off",  # bool
+            "null": "null",  # null
+            "~": "~",  # null
+        }
+        for scalar, expected in scalars.items():
+            with self.subTest(scalar=scalar):
+                fm, _, warn = parse_frontmatter(f"---\nv: {scalar}\n---\nBody\n")
+                self.assertIsNone(warn)
+                self.assertEqual(fm, {"v": expected})
+
+    def test_quoted_and_dotted_scalars_are_unchanged(self) -> None:
+        for scalar, expected in (
+            ("'1.10'", "1.10"),
+            ('"1.10"', "1.10"),
+            ("1.2.3", "1.2.3"),
+            ("!!str 1.10", "1.10"),
+            ("plain", "plain"),
+        ):
+            with self.subTest(scalar=scalar):
+                fm, _, warn = parse_frontmatter(f"---\nv: {scalar}\n---\nBody\n")
+                self.assertIsNone(warn)
+                self.assertEqual(fm, {"v": expected})
+
+    def test_sequence_and_nested_mapping_keep_source_text(self) -> None:
+        fm, _, warn = parse_frontmatter(
+            "---\n"
+            "prerequisites: [ON, OFF, 0010]\n"
+            "metadata:\n"
+            "  openclaw:\n"
+            "    requires:\n"
+            "      bins: [git, 010]\n"
+            "---\nBody\n"
+        )
+        self.assertIsNone(warn)
+        self.assertEqual(fm["prerequisites"], ["ON", "OFF", "0010"])
+        self.assertEqual(
+            fm["metadata"]["openclaw"]["requires"], {"bins": ["git", "010"]}
+        )
+
+    def test_empty_value_stays_absent(self) -> None:
+        fm, _, warn = parse_frontmatter("---\nv:\n---\nBody\n")
+        self.assertIsNone(warn)
+        self.assertEqual(fm, {"v": None})
+
+    def test_escapes_are_not_decoded_twice(self) -> None:
+        fm, _, warn = parse_frontmatter('---\nv: "Moon \\ud83c\\udf19"\n---\nBody\n')
+        self.assertIsNone(warn)
+        self.assertEqual(fm, {"v": "Moon \ud83c\udf19"})
+
+    def test_merge_keys_keep_safe_load_structure(self) -> None:
+        fm, _, warn = parse_frontmatter(
+            "---\nbase: &b {x: 1}\nd: {<<: *b, y: 2}\n---\nBody\n"
+        )
+        self.assertIsNone(warn)
+        self.assertEqual(fm["d"], {"x": 1, "y": "2"})
+
+    def test_structure_errors_still_reported(self) -> None:
+        for text, needle in (
+            ("---\n- a\n- b\n---\nBody\n", "not a mapping"),
+            ("---\nv: [1, 2\n---\nBody\n", "invalid YAML"),
+        ):
+            with self.subTest(needle=needle):
+                fm, _, warn = parse_frontmatter(text)
+                self.assertIsNone(fm)
+                self.assertIn(needle, warn or "")
+
 
 if __name__ == "__main__":
     unittest.main()
