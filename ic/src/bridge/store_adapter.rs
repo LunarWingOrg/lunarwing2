@@ -1240,12 +1240,7 @@ impl HybridStore {
         ws: &Workspace,
         path: &str,
         content: &str,
-        mission_id: &str,
-        error_kind: &str,
-        field: &str,
-        missing_field: &str,
-        position: (usize, usize),
-        quarantine: Option<&str>,
+        diagnosis: &MissionQuarantineDiagnosis,
     ) {
         let digest = content_sha256(content);
         let tally_path = mission_quarantine_tally_path(path);
@@ -1290,14 +1285,14 @@ impl HybridStore {
         let alert_path = mission_quarantine_alert_path(path);
         let alert = MissionQuarantineAlert {
             kind: "mission.quarantined".to_owned(),
-            mission_id: mission_id.to_owned(),
+            mission_id: diagnosis.mission_id.clone(),
             mission_path: path.to_owned(),
-            quarantine_path: quarantine.map(str::to_owned),
-            error_kind: error_kind.to_owned(),
-            field: field.to_owned(),
-            missing_field: missing_field.to_owned(),
-            line: position.0,
-            column: position.1,
+            quarantine_path: diagnosis.quarantine_path.clone(),
+            error_kind: diagnosis.error_kind.to_owned(),
+            field: diagnosis.field.to_owned(),
+            missing_field: diagnosis.missing_field.to_owned(),
+            line: diagnosis.position.0,
+            column: diagnosis.position.1,
             content_bytes: content.len(),
             content_sha256: digest,
             boots_quarantined: boots,
@@ -1319,13 +1314,44 @@ impl HybridStore {
             ),
         }
 
-        if unchanged && boots >= MISSION_QUARANTINE_ESCALATION_BOOTS {
+        // Once per escalation window rather than every boot: the alert
+        // document already carries the standing count, so repeating the
+        // escalation line on each boot only adds noise to the same log the
+        // per-record drop WARN already occupies.
+        if unchanged && boots.is_multiple_of(MISSION_QUARANTINE_ESCALATION_BOOTS) {
             warn!(
                 path = ?path,
                 alert = %alert_path,
                 boots_quarantined = boots,
                 "mission record unchanged since quarantine; no repair has happened"
             );
+        }
+    }
+
+    /// File names of the alert and tally documents currently in the
+    /// quarantine namespace (WI#1185).
+    ///
+    /// One listing per boot, taken before the project scan, so the recovery
+    /// check below costs nothing for a tenant that has never quarantined a
+    /// mission instead of two existence probes per loaded mission.
+    async fn mission_quarantine_documents(&self, ws: &Workspace) -> HashSet<String> {
+        match self
+            .list_workspace_primary(ws, MISSION_QUARANTINE_ALERT_DIR)
+            .await
+        {
+            Ok(entries) => entries
+                .into_iter()
+                .filter(|entry| !entry.is_directory)
+                .map(|entry| entry.name().to_owned())
+                .collect(),
+            Err(error) => {
+                debug!(
+                    directory = ?MISSION_QUARANTINE_ALERT_DIR,
+                    %error,
+                    "could not list mission quarantine alerts; recovery checks are skipped"
+                );
+                HashSet::new()
+            }
         }
     }
 
@@ -1336,26 +1362,23 @@ impl HybridStore {
     /// deleting a still-broken file (operator or hygiene) leaves the alert
     /// standing with its quarantine copy rather than silently clearing it.
     ///
-    /// A missing document is a no-op; any other failure warns and leaves the
-    /// alert in place, because a stale alert is far cheaper than a false
-    /// "repaired".
-    async fn clear_mission_quarantine_alert(&self, ws: &Workspace, path: &str) {
-        for stale in [
-            mission_quarantine_alert_path(path),
-            mission_quarantine_tally_path(path),
+    /// A document that is not in `published` is a no-op; a delete failure
+    /// warns and leaves the alert in place, because a stale alert is far
+    /// cheaper than a false "repaired".
+    async fn clear_mission_quarantine_alert(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        published: &HashSet<String>,
+    ) {
+        for name in [
+            mission_quarantine_alert_name(path),
+            mission_quarantine_tally_name(path),
         ] {
-            match ws.exists(&stale).await {
-                Ok(false) => continue,
-                Ok(true) => {}
-                Err(error) => {
-                    warn!(
-                        path = ?stale,
-                        %error,
-                        "could not check mission quarantine alert state"
-                    );
-                    continue;
-                }
+            if !published.contains(&name) {
+                continue;
             }
+            let stale = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
             match ws.delete(&stale).await {
                 Ok(()) => info!(
                     path = ?stale,
@@ -1377,6 +1400,9 @@ impl HybridStore {
     /// the caller can surface a boot-level alert (WI#930, WI#963).
     async fn load_missions_from_projects(&self, ws: &Workspace) -> Result<usize, EngineError> {
         let mut dropped = 0usize;
+        // Taken before the scan so a record that loads can be told apart from
+        // one that never had an alert, without probing per mission (WI#1185).
+        let published_alerts = self.mission_quarantine_documents(ws).await;
         let project_dirs = match self.list_workspace_primary(ws, PROJECTS_PREFIX).await {
             Ok(entries) => entries,
             Err(e) => {
@@ -1429,7 +1455,12 @@ impl HybridStore {
                 match serde_json::from_str::<serde_json::Value>(&doc.content) {
                     Ok(raw) => match parse_mission_document(&doc.content, &raw) {
                         Ok(mission) => {
-                            self.clear_mission_quarantine_alert(ws, &mission_file).await;
+                            self.clear_mission_quarantine_alert(
+                                ws,
+                                &mission_file,
+                                &published_alerts,
+                            )
+                            .await;
                             candidates.push((mission_file, raw, mission));
                         }
                         Err(e) => {
@@ -1446,36 +1477,36 @@ impl HybridStore {
                             let quarantine = self
                                 .quarantine_unparseable_mission(ws, &mission_file, &doc.content)
                                 .await;
-                            let error_kind = parse_error_kind(&e);
-                            let field = mission_parse_field(&raw, &e).unwrap_or("unknown");
-                            let missing_field = mission_missing_field(&e).unwrap_or("unknown");
+                            let diagnosis = MissionQuarantineDiagnosis {
+                                mission_id,
+                                error_kind: parse_error_kind(&e),
+                                field: mission_parse_field(&raw, &e).unwrap_or("unknown"),
+                                missing_field: mission_missing_field(&e).unwrap_or("unknown"),
+                                position: (e.line(), e.column()),
+                                quarantine_path: quarantine,
+                            };
                             warn!(
                                 path = ?mission_file,
-                                mission_id = %mission_id,
-                                error_kind = %error_kind,
-                                field = field,
-                                missing_field = missing_field,
+                                mission_id = %diagnosis.mission_id,
+                                error_kind = %diagnosis.error_kind,
+                                field = diagnosis.field,
+                                missing_field = diagnosis.missing_field,
                                 content_bytes = doc.content.len(),
-                                quarantine = ?quarantine,
+                                quarantine = ?diagnosis.quarantine_path,
                                 line = e.line(),
                                 column = e.column(),
                                 "dropping mission: failed to parse"
                             );
                             debug!(
                                 path = ?mission_file,
-                                mission_id = %mission_id,
+                                mission_id = %diagnosis.mission_id,
                                 "dropping mission: parse error: {e}"
                             );
                             self.publish_mission_quarantine_alert(
                                 ws,
                                 &mission_file,
                                 &doc.content,
-                                &mission_id,
-                                error_kind,
-                                field,
-                                missing_field,
-                                (e.line(), e.column()),
-                                quarantine.as_deref(),
+                                &diagnosis,
                             )
                             .await;
                         }
@@ -1485,13 +1516,20 @@ impl HybridStore {
                         let quarantine = self
                             .quarantine_unparseable_mission(ws, &mission_file, &doc.content)
                             .await;
-                        let error_kind = parse_error_kind(&e);
+                        let diagnosis = MissionQuarantineDiagnosis {
+                            mission_id: "unknown".to_owned(),
+                            error_kind: parse_error_kind(&e),
+                            field: "unknown",
+                            missing_field: "unknown",
+                            position: (e.line(), e.column()),
+                            quarantine_path: quarantine,
+                        };
                         warn!(
                             path = ?mission_file,
                             record_id = "unknown",
-                            error_kind = %error_kind,
+                            error_kind = %diagnosis.error_kind,
                             content_bytes = doc.content.len(),
-                            quarantine = ?quarantine,
+                            quarantine = ?diagnosis.quarantine_path,
                             line = e.line(),
                             column = e.column(),
                             "dropping mission: failed to parse mission.json"
@@ -1504,12 +1542,7 @@ impl HybridStore {
                             ws,
                             &mission_file,
                             &doc.content,
-                            "unknown",
-                            error_kind,
-                            "unknown",
-                            "unknown",
-                            (e.line(), e.column()),
-                            quarantine.as_deref(),
+                            &diagnosis,
                         )
                         .await;
                     }
@@ -1886,20 +1919,44 @@ fn mission_quarantine_stem(path: &str) -> String {
     format!("{suffix}.json")
 }
 
+/// File name of the operator alert for a quarantined mission record.
+fn mission_quarantine_alert_name(path: &str) -> String {
+    format!("alert-{}", mission_quarantine_stem(path))
+}
+
+/// File name of the boot tally for a quarantined mission record.
+fn mission_quarantine_tally_name(path: &str) -> String {
+    format!("tally-{}", mission_quarantine_stem(path))
+}
+
 /// Workspace path of the operator alert for a quarantined mission record.
 fn mission_quarantine_alert_path(path: &str) -> String {
     format!(
-        "{MISSION_QUARANTINE_ALERT_DIR}/alert-{}",
-        mission_quarantine_stem(path)
+        "{MISSION_QUARANTINE_ALERT_DIR}/{}",
+        mission_quarantine_alert_name(path)
     )
 }
 
 /// Workspace path of the boot tally for a quarantined mission record.
 fn mission_quarantine_tally_path(path: &str) -> String {
     format!(
-        "{MISSION_QUARANTINE_ALERT_DIR}/tally-{}",
-        mission_quarantine_stem(path)
+        "{MISSION_QUARANTINE_ALERT_DIR}/{}",
+        mission_quarantine_tally_name(path)
     )
+}
+
+/// Allowlisted diagnostics for one quarantined mission record (WI#1185).
+///
+/// Carries only schema names, a validated identifier, a position and the
+/// quarantine path — never stored content — so it is safe to hand to the
+/// alert document and to `warn!` alike.
+struct MissionQuarantineDiagnosis {
+    mission_id: String,
+    error_kind: &'static str,
+    field: &'static str,
+    missing_field: &'static str,
+    position: (usize, usize),
+    quarantine_path: Option<String>,
 }
 
 /// How many consecutive boots the same mission bytes have been quarantined.
