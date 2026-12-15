@@ -5216,8 +5216,9 @@ async fn cron_skipped_busy_tick_end_event_persists() {
         // rejected until MAX_BUSY_RETRIES (5) is exhausted. With the chain
         // backoff compressed (WI#1182) the chain itself finishes in seconds,
         // so the lock only has to outlast that — not the production
-        // 4+8+16+32+60s schedule this used to wait through.
-        hold: Duration::from_secs(30),
+        // 4+8+16+32+60s schedule this used to wait through. The release timer
+        // is detached, so a generous hold costs no wall time.
+        hold: Duration::from_secs(60),
     })
     .await;
     let context_manager = Arc::new(ContextManager::new(16));

@@ -3152,4 +3152,55 @@ mod tests {
             "a resolved tick must durably reset the counter"
         );
     }
+
+    /// WI#1182: the chain-backoff override is inert unless a test sets it, and
+    /// a malformed or zero value must never collapse the production schedule
+    /// to nothing. `backoff_sleep` itself is covered end-to-end by the
+    /// integration tests that enter the guard.
+    #[test]
+    fn test_backoff_override_is_opt_in_and_rejects_junk() {
+        let key = "LUNARWING_CRON_TEST_BACKOFF_MS";
+        let saved = std::env::var_os(key);
+
+        // SAFETY: [Category 13 — Library/unsafe contract]
+        // Test-only env mutation inside this single-threaded unit test; the
+        // saved value is restored before the test returns.
+        unsafe {
+            std::env::remove_var(key);
+        }
+        assert_eq!(
+            test_backoff_override(),
+            None,
+            "an unset override must leave the production schedule in place"
+        );
+
+        for junk in ["0", "", "  ", "fast", "-5", "12ms"] {
+            // SAFETY: [Category 13 — Library/unsafe contract]
+            // Same single-threaded test invariant as above.
+            unsafe { std::env::set_var(key, junk) };
+            assert_eq!(
+                test_backoff_override(),
+                None,
+                "value {junk:?} must not produce an override"
+            );
+        }
+
+        // SAFETY: [Category 13 — Library/unsafe contract]
+        // Same single-threaded test invariant as above.
+        unsafe { std::env::set_var(key, " 50 ") };
+        assert_eq!(
+            test_backoff_override(),
+            Some(Duration::from_millis(50)),
+            "a trimmed positive millisecond count must be honored"
+        );
+
+        // SAFETY: [Category 13 — Library/unsafe contract]
+        // Restores whatever the surrounding test process had.
+        unsafe {
+            match saved {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }
