@@ -4283,9 +4283,8 @@ mod tests {
             "the repaired record must load"
         );
         for stale in [alert_path, mission_quarantine_tally_path(&path)] {
-            assert_eq!(
-                workspace.exists(&stale).await.expect("exists"),
-                false,
+            assert!(
+                !workspace.exists(&stale).await.expect("exists"),
                 "{stale} must be withdrawn once the record loads again"
             );
         }
