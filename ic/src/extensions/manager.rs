@@ -7289,7 +7289,14 @@ done
                 panic!("{error}");
             }
             if phase == 0 {
-                Arc::clone(manager).supervise_mcp_runtimes_once().await;
+                // The pass can block on per-server locks; bound it so the
+                // helper reports a deadline instead of hanging.
+                tokio::time::timeout(
+                    MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+                    Arc::clone(manager).supervise_mcp_runtimes_once(),
+                )
+                .await
+                .expect("supervisor pass did not return");
             }
         }
     }
@@ -7304,19 +7311,33 @@ done
     ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
-            let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store, user_id)
-                .await
-                .map_err(|error| format!("reload {name}: {error}"))?;
+            // Bound each reload individually so a contended or wedged read
+            // cannot outlive the budget, then check the deadline *before*
+            // accepting the flag so a late `true` cannot win.
+            let stored = match tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                crate::tools::mcp::config::load_mcp_servers_from_db(store, user_id),
+            )
+            .await
+            {
+                Ok(Ok(stored)) => stored,
+                Ok(Err(error)) => return Err(format!("reload {name}: {error}")),
+                Err(_) => {
+                    return Err(format!(
+                        "reload {name} did not answer within {timeout:?}"
+                    ));
+                }
+            };
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{name} recovery_circuit_open was not persisted within {timeout:?}"
+                ));
+            }
             if stored
                 .get(name)
                 .is_some_and(|server| server.recovery_circuit_open)
             {
                 return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "{name} recovery_circuit_open was not persisted within {timeout:?}"
-                ));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -7328,6 +7349,7 @@ done
         name: &str,
         expected: McpRuntimeHealth,
     ) {
+        let mut last_observed = None;
         let reached = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let health = manager
@@ -7336,6 +7358,7 @@ done
                     .await
                     .get(name)
                     .map(|runtime| runtime.health);
+                last_observed = health;
                 if health == Some(expected) {
                     return;
                 }
@@ -7344,15 +7367,10 @@ done
         })
         .await;
         if reached.is_err() {
-            let last = manager
-                .active_mcp_servers
-                .read()
-                .await
-                .get(name)
-                .map(|runtime| runtime.health);
-            let in_flight = mcp_recovery_in_flight(manager, name).await;
+            // Report from inside the timed block: the failure path itself must
+            // not queue behind a contended lock past its own deadline.
             panic!(
-                "MCP runtime {name} did not reach expected health {expected:?}: last observed {last:?}, recovery in flight: {in_flight}"
+                "MCP runtime {name} did not reach expected health {expected:?}: last observed {last_observed:?}"
             );
         }
     }
