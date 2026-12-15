@@ -7231,13 +7231,88 @@ done
         .expect("MCP fixture tool was not registered");
     }
 
+    /// Bound for one test to observe a *completed* MCP recovery operation.
+    ///
+    /// Production bounds every recovery step at `MCP_RECOVERY_STEP_TIMEOUT`, so a
+    /// fixture that legitimately runs several steps can outlast the old
+    /// five-second health poll. This bound only has to fail instead of hang.
+    #[cfg(unix)]
+    const MCP_TEST_RECOVERY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Whether a recovery task for `name` is still registered and unfinished.
+    #[cfg(unix)]
+    async fn mcp_recovery_in_flight(manager: &ExtensionManager, name: &str) -> bool {
+        manager
+            .mcp_recovery_tasks
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|task| !task.handle.is_finished())
+    }
+
+    /// Wait for the recovery operation itself to finish, not just for a health
+    /// field it publishes on the way.
+    ///
+    /// `RetryPending`/`CircuitOpen` become visible while the task that published
+    /// them still owes persistence and process cleanup, and a second supervisor
+    /// pass is skipped outright while the previous task is registered.
+    #[cfg(unix)]
+    async fn wait_for_mcp_recovery_idle(manager: &ExtensionManager, name: &str) {
+        let idle = tokio::time::timeout(MCP_TEST_RECOVERY_IDLE_TIMEOUT, async {
+            while mcp_recovery_in_flight(manager, name).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            idle.is_ok(),
+            "MCP recovery for {name} did not complete within {MCP_TEST_RECOVERY_IDLE_TIMEOUT:?}"
+        );
+    }
+
+    /// Run one supervisor pass and wait for the recovery task it starts.
+    #[cfg(unix)]
+    async fn supervise_mcp_and_wait(manager: &Arc<ExtensionManager>, name: &str) {
+        wait_for_mcp_recovery_idle(manager, name).await;
+        Arc::clone(manager).supervise_mcp_runtimes_once().await;
+        wait_for_mcp_recovery_idle(manager, name).await;
+    }
+
+    /// Wait until the persisted circuit flag is observable, with a bounded failure.
+    #[cfg(unix)]
+    async fn wait_for_mcp_circuit_persisted(
+        store: &dyn crate::db::Database,
+        user_id: &str,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store, user_id)
+                .await
+                .map_err(|error| format!("reload {name}: {error}"))?;
+            if stored
+                .get(name)
+                .is_some_and(|server| server.recovery_circuit_open)
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{name} recovery_circuit_open was not persisted within {timeout:?}"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[cfg(unix)]
     async fn wait_for_mcp_health(
         manager: &ExtensionManager,
         name: &str,
         expected: McpRuntimeHealth,
     ) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let reached = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let health = manager
                     .active_mcp_servers
@@ -7251,8 +7326,19 @@ done
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .expect("MCP runtime did not reach expected health");
+        .await;
+        if reached.is_err() {
+            let last = manager
+                .active_mcp_servers
+                .read()
+                .await
+                .get(name)
+                .map(|runtime| runtime.health);
+            let in_flight = mcp_recovery_in_flight(manager, name).await;
+            panic!(
+                "MCP runtime {name} did not reach expected health {expected:?}: last observed {last:?}, recovery in flight: {in_flight}"
+            );
+        }
     }
 
     fn require_eq<T>(actual: T, expected: T, label: &str) -> Result<(), String>
