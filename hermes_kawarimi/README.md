@@ -69,16 +69,23 @@ Frontmatter is translated between two different contracts:
 | `name` | free-form | `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$` (invalid → slugified from dir name) |
 | `version` | optional | default `0.0.0` |
 | `description` | optional | default `""` |
-| triggers | `triggers` / `trigger` | `activation.keywords` (≥3 bytes, ≤20) |
+| triggers | `triggers` / `trigger` / `keywords` | `activation.keywords` (≥3 bytes, ≤20) |
+| vetoes | `exclude_keywords` | `activation.exclude_keywords` (≥3 bytes, ≤20) |
 | tags | `tags` | `activation.tags` (≥3 bytes, ≤10) |
 | gating | `prerequisites`, `required_credential_files`, `metadata.openclaw.requires` | `metadata.openclaw.requires.{bins,env,config}` |
 | dropped | `author`, `license`, `platforms`, `dependencies`, ... | — |
 
-When a skill carries no triggers, keywords are **synthesized** from its name and
-description so it stays selectable. Every lossy step is reported.
+Without an `activation` block or explicit triggers, the mapper **synthesizes**
+keywords from name parts of at least three characters and up to eight distinct
+alphabetic description words of at least five characters. Longer words come
+first; ties keep their first occurrence in the description. Every lossy step
+is reported.
 
 **Activation length unit (WI#1178).** The minimum length for `keywords`,
 `exclude_keywords` and `tags` is counted in **UTF-8 bytes**, not characters.
+Both top-level fields and nested `activation` lists preserve quoted whitespace.
+For example, `" é"` is three bytes, and `"非 "` vetoes `deploy 非 prod` but
+allows `deploy 非常` because the trailing space is part of the match.
 LunarWing's `ActivationCriteria::enforce_limits` (`ic/src/skills/mod.rs`)
 compares Rust's `String::len()`, which is bytes, and the retained exclusions
 feed the veto in `ic/src/skills/selector.rs`. Counting characters in the mapper

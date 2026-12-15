@@ -517,6 +517,23 @@ metadata:
                     mapped.warnings,
                 )
 
+    def test_synthesis_uses_character_thresholds_not_activation_bytes(self) -> None:
+        description = "description: 我是 我们 你们 他们 这个 一个 就是 可以 没有"
+        for name in ("demo", "demo-非"):
+            with self.subTest(name=name):
+                (row,) = self._map_files({name: description}).skills
+                self.assertEqual(row.keywords, ["demo"])
+                activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+                self.assertEqual(activation["keywords"], ["demo"])
+
+    def test_synthesis_breaks_length_ties_in_source_order_at_the_cap(self) -> None:
+        words = "zebra tiger whale tiger raven otter horse camel eagle gecko elephant"
+        (row,) = self._map_files({"demo": f"description: {words}"}).skills
+        self.assertEqual(
+            row.keywords,
+            ["demo", "elephant", "zebra", "tiger", "whale", "raven", "otter", "horse", "camel"],
+        )
+
 
 # --------------------------------------------------------------------------- #
 # WI#1178 — minimum length is counted in UTF-8 bytes, like the consumer
@@ -689,23 +706,59 @@ class DiskBackedVetoTests(unittest.TestCase):
         )
         self.assertEqual(activation["exclude_keywords"], ["🌙"])
 
-    def test_mapped_veto_matches_consumer_byte_semantics(self) -> None:
-        """A local stand-in for ``enforce_limits``/``score_skill`` on the output."""
-        activation = self._activation(
-            "description: deploy\n"
-            "activation:\n"
-            "  keywords: [deploy]\n"
-            '  exclude_keywords: ["禁止"]'
-        )
-        retained = [
-            k
-            for k in activation["exclude_keywords"]
-            if len(k.encode("utf-8")) >= 3
-        ]
-        message = "deploy 禁止".lower()
-        self.assertTrue(any(excl in message for excl in retained))
-        # Mirrors selector.rs: an exclusion match vetoes before scoring.
-        self.assertEqual(0 if retained else 10, 0)
+    def test_mapped_veto_matches_literal_boundaries(self) -> None:
+        for source, expected, vetoed, allowed in (
+            ("禁止", "禁止", "deploy 禁止", "deploy"),
+            ("非 ", "非 ", "deploy 非 prod", "deploy 非常"),
+            (r"\u975e\u0020", "非 ", "deploy 非 prod", "deploy 非常"),
+            (" é", " é", "deploy é", "deploy café"),
+            (r"\u3000", "\u3000", "deploy\u3000abc", "deploy abc"),
+        ):
+            for nested in (False, True):
+                with self.subTest(source=source, nested=nested):
+                    fields = f'keywords: [deploy]\nexclude_keywords: ["{source}"]'
+                    if nested:
+                        fields = "activation:\n  " + fields.replace("\n", "\n  ")
+                    activation = self._activation(fields)
+                    self.assertEqual(activation["keywords"], ["deploy"])
+                    self.assertEqual(activation["exclude_keywords"], [expected])
+                    # Both messages match the exact keyword (10); only a
+                    # literal exclusion substring should veto it (0).
+                    for message, score in ((vetoed, 0), (allowed, 10)):
+                        veto = any(
+                            word.lower() in message.lower()
+                            for word in activation["exclude_keywords"]
+                        )
+                        self.assertEqual(0 if veto else 10, score, message)
+
+    def test_activation_whitespace_is_counted_before_filtering(self) -> None:
+        for key in ("keywords", "trigger", "triggers", "activation"):
+            with self.subTest(key=key):
+                entries = r'[" é", "非 ", "\u3000", "  ", ""]'
+                if key == "activation":
+                    fields = f"activation:\n  keywords: {entries}\n  tags: {entries}"
+                else:
+                    fields = f"{key}: {entries}\ntags: {entries}"
+                (row,) = self._map(fields).skills
+                activation = yaml.safe_load(_frontmatter_of(row.skill_md))["activation"]
+                for field in ("keywords", "tags"):
+                    self.assertEqual(activation[field], [" é", "非 ", "\u3000"])
+                    self.assertTrue(
+                        any(
+                            w.startswith(f"{field}: dropped too-short entries ['  ', '']")
+                            for w in row.warnings
+                        ),
+                        row.warnings,
+                    )
+
+    def test_literal_trigger_does_not_change_pattern_or_prerequisite_trimming(self) -> None:
+        (row,) = self._map(
+            'trigger: " run "\npatterns: [" ^run ", " "]\nprerequisites: [" git ", " "]'
+        ).skills
+        manifest = yaml.safe_load(_frontmatter_of(row.skill_md))
+        self.assertEqual(manifest["activation"]["keywords"], [" run "])
+        self.assertEqual(manifest["activation"]["patterns"], ["^run"])
+        self.assertEqual(manifest["metadata"]["openclaw"]["requires"]["bins"], ["git"])
 
 
 class YamlScalarTests(unittest.TestCase):

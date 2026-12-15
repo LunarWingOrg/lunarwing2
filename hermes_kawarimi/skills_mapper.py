@@ -211,9 +211,7 @@ def _build_activation(fm: dict, name: str, description: str) -> tuple[dict, list
     for key in KEYWORD_SOURCE_KEYS:
         raw = fm.get(key)
         if raw:
-            keywords.extend(_as_str_list(raw))
-
-    tags = _as_str_list(fm.get("tags"))
+            keywords.extend(_literal_strings(raw))
 
     if not keywords:
         # Synthesize from the name and description so the skill is selectable.
@@ -230,17 +228,8 @@ def _build_activation(fm: dict, name: str, description: str) -> tuple[dict, list
                 "skill will only load when named explicitly"
             )
 
-    patterns = _as_str_list(fm.get("patterns"))
-    activation = {
-        "keywords": keywords,
-        "exclude_keywords": _as_str_list(fm.get("exclude_keywords")),
-        "patterns": patterns,
-        "tags": tags,
-        "max_context_tokens": _as_int(
-            fm.get("max_context_tokens"), DEFAULT_MAX_CONTEXT_TOKENS
-        ),
-    }
-    return _clamp_activation(activation, warnings), warnings
+    # Apply the same field-specific normalization to flat and nested inputs.
+    return _clamp_activation({**fm, "keywords": keywords}, warnings), warnings
 
 
 def _clamp_activation(activation: dict, warnings: list[str]) -> dict:
@@ -267,7 +256,8 @@ def _clamp_activation(activation: dict, warnings: list[str]) -> dict:
         ("exclude_keywords", MAX_KEYWORDS_PER_SKILL),
         ("tags", MAX_TAGS_PER_SKILL),
     ):
-        raw = _as_str_list(activation.get(field_name))
+        # The selector matches literal substrings: "非 " must not veto "非常".
+        raw = _literal_strings(activation.get(field_name))
         kept = [v for v in raw if _utf8_len(v) >= MIN_KEYWORD_TAG_LENGTH]
         short = [v for v in raw if _utf8_len(v) < MIN_KEYWORD_TAG_LENGTH]
         if short:
@@ -285,19 +275,19 @@ def _clamp_activation(activation: dict, warnings: list[str]) -> dict:
 
 
 def _synthesize_keywords(name: str, description: str) -> list[str]:
-    """Derive keywords from the skill name and description."""
+    """Choose candidates by character count, independent of the byte limit."""
     words: list[str] = []
     for part in re.split(r"[-_\s]+", name):
-        if _utf8_len(part) >= MIN_KEYWORD_TAG_LENGTH:
+        if len(part) >= 3:
             words.append(part.lower())
 
-    # Description words, longest-first, so the most specific survive the cap.
+    # Stable longest-first sort: ties at the cap keep their first source order.
     desc_words = [
         w.strip(".,;:()[]\"'").lower()
         for w in re.split(r"\s+", description)
     ]
-    desc_words = [w for w in desc_words if _utf8_len(w) >= 5 and w.isalpha()]
-    words.extend(sorted(set(desc_words), key=len, reverse=True)[:8])
+    desc_words = [w for w in desc_words if len(w) >= 5 and w.isalpha()]
+    words.extend(sorted(_dedupe(desc_words), key=len, reverse=True)[:8])
 
     return _dedupe(words)[:MAX_KEYWORDS_PER_SKILL]
 
@@ -465,16 +455,15 @@ def _slugify(value: str) -> str:
     return slug[:64]
 
 
-def _as_str_list(value: object) -> list[str]:
+def _literal_strings(value: object) -> list[str]:
+    """Normalize Unicode without stripping boundaries or hiding short entries."""
     items = value if isinstance(value, (list, tuple, set)) else [value]
-    out = []
-    for item in items:
-        if item is None:
-            continue
-        text = _scalar_text(item).strip()
-        if text:
-            out.append(text)
-    return out
+    return [_scalar_text(item) for item in items if item is not None]
+
+
+def _as_str_list(value: object) -> list[str]:
+    """Trim patterns and prerequisites and ignore blank entries."""
+    return [text for item in _literal_strings(value) if (text := item.strip())]
 
 
 def _as_int(value: object, default: int) -> int:
