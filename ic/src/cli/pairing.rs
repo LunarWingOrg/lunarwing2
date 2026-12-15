@@ -4,7 +4,7 @@
 
 use clap::Subcommand;
 
-use crate::pairing::PairingStore;
+use crate::pairing::{ApprovalStatus, PairingStore};
 
 /// Pairing subcommands.
 #[derive(Subcommand, Debug, Clone)]
@@ -84,15 +84,16 @@ fn run_list(store: &PairingStore, channel: &str, json: bool) -> Result<(), Strin
 }
 
 fn run_approve(store: &PairingStore, channel: &str, code: &str) -> Result<(), String> {
-    match store.approve(channel, code) {
-        Ok(Some(entry)) => {
-            println!("Approved {} sender {}.", channel, entry.id);
+    match store.approve_with_status(channel, code) {
+        Ok(Some((_, status))) => {
+            if status == ApprovalStatus::Complete {
+                println!("{}", status.message());
+            } else {
+                eprintln!("Warning: {}", status.message());
+            }
             Ok(())
         }
-        Ok(None) => Err(format!(
-            "No pending pairing request found for code: {}",
-            code
-        )),
+        Ok(None) => Err("No pending pairing request found for this code.".to_string()),
         Err(crate::pairing::PairingStoreError::ApproveRateLimited) => Err(
             "Too many failed approve attempts. Wait a few minutes before trying again.".to_string(),
         ),
@@ -150,8 +151,9 @@ mod tests {
                 code: "BADCODE1".to_string(),
             },
         );
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("No pending pairing request"));
+        let error = result.unwrap_err();
+        assert!(error.contains("No pending pairing request"));
+        assert!(!error.contains("BADCODE1"));
     }
 
     #[test]

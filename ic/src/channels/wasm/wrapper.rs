@@ -889,6 +889,7 @@ impl lunarwing::agent::channel_host::Host for ChannelStoreData {
                     PairingStoreError::Io(_) => "io",
                     PairingStoreError::Json(_) => "json",
                     PairingStoreError::ApproveRateLimited => "rate_limit",
+                    PairingStoreError::AllowFromDamaged => "allow_from_damaged",
                 };
                 tracing::error!(category, "WASM pairing upsert failed");
                 Err(e.to_string())
