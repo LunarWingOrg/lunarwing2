@@ -96,6 +96,14 @@ fn run_approve(store: &PairingStore, channel: &str, code: &str) -> Result<(), St
         Err(crate::pairing::PairingStoreError::ApproveRateLimited) => Err(
             "Too many failed approve attempts. Wait a few minutes before trying again.".to_string(),
         ),
+        Err(crate::pairing::PairingStoreError::ApprovePendingCleanup { id, source }) => {
+            // The grant is already durable, so this is not a failed attempt.
+            eprintln!(
+                "Approved {} sender {id}, but the pending request could not be retired ({source}). Retry the same code.",
+                channel
+            );
+            Ok(())
+        }
         Err(e) => Err(e.to_string()),
     }
 }
