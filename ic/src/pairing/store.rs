@@ -1275,7 +1275,11 @@ mod tests {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        assert_eq!(ids, vec!["dave", "erin"], "request must survive a failed grant");
+        assert_eq!(
+            ids,
+            vec!["dave", "erin"],
+            "request must survive a failed grant"
+        );
         assert!(store.read_allow_from("xmpp").unwrap().is_empty());
         assert!(
             !approve_attempts_path(dir.path(), "xmpp").unwrap().exists(),
@@ -1301,7 +1305,10 @@ mod tests {
 
         let approved = store.approve("xmpp", &dave.code).unwrap().unwrap();
         assert_eq!(approved.id, "dave");
-        assert_eq!(store.read_allow_from("xmpp").unwrap(), vec!["carol", "dave"]);
+        assert_eq!(
+            store.read_allow_from("xmpp").unwrap(),
+            vec!["carol", "dave"]
+        );
 
         let ids: Vec<String> = store
             .list_pending("xmpp")
@@ -1396,7 +1403,10 @@ mod tests {
             .expect("retrying the same code must complete");
         assert_eq!(approved.id, "dave");
 
-        assert_eq!(reopened.read_allow_from("xmpp").unwrap(), vec!["carol", "dave"]);
+        assert_eq!(
+            reopened.read_allow_from("xmpp").unwrap(),
+            vec!["carol", "dave"]
+        );
         let ids: Vec<String> = reopened
             .list_pending("xmpp")
             .unwrap()
