@@ -375,18 +375,23 @@ critical section is one row read-modify-write inside a locked transaction:
 `approve(channel, code)` is a two-step operation — consume the pending code,
 then write the grant. The contract defines each failure mode:
 
-1. **Consume (pending-record write) commits first, inside the locked
-   transaction.** The code is removed and the failed-attempt counter (on a
-   bad code) is updated in the same transaction as the read, so the
-   single-use property and rate limit hold exactly as today.
-2. **Grant write failure after consumption**: the approve call returns an
-   error naming the code; the pending request stays consumed. The operator
-   retries by having the sender re-request (new code) or by adding the
-   grant manually via the web UI. This is the same behavior as today's file
-   store (where `approve` writes the pairing file before `add_allow_from`
-   (`store.rs:414-417`) and a failed second write loses the code) — the
-   redesign does not make it worse, and now the failure surfaces as an
-   error instead of a silent partial state.
+1. **Grant write commits first, inside the locked transaction.** The
+   sender reaches `allowFrom` before the pending code is consumed, so a
+   crash or an I/O error at any point re-runs to the same end state. The
+   grant is idempotent (an entry already present is a no-op), so a retry
+   that re-reads an unconsumed request never duplicates it. Only a code
+   that matches no pending request is charged a failed attempt, so
+   retrying a code that was found and consumed never spends a rate-limit
+   slot.
+2. **Grant write failure before consumption**: the approve call returns an
+   error; nothing is consumed, the pending request stays pending and the
+   code stays valid, so the operator simply retries the same code.
+3. **Consume failure after a durable grant**: the sender is approved and
+   the request is still pending. The call returns the distinct
+   `PairingStoreError::ApprovePendingCleanup` variant naming the sender,
+   so the web handler and the CLI stop reporting an ordinary invalid code
+   for an approval that already landed. Retrying the same code finishes
+   the cleanup without spending a rate-limit slot.
 3. **Lock-acquisition timeout**: bounded retry (3 attempts, jittered
    backoff), then a distinct `PairingStoreError::Concurrency` variant so
    callers and the web handler can surface "try again" rather than
