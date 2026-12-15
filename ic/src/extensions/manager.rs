@@ -9348,9 +9348,12 @@ done
             runtime.healthy_since = Instant::now() - super::MCP_RESTART_STABILITY_WINDOW;
         }
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // Tool registration happens before the runtime is marked healthy, so
+        // the reset attempt count belongs to the completed recovery.
+        supervise_mcp_and_wait(&manager, "fixture-stable-window").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
         wait_for_mcp_tool(&manager, "fixture-stable-window_ping").await;
+        wait_for_mcp_health(&manager, "fixture-stable-window", McpRuntimeHealth::Healthy).await;
         let runtimes = manager.active_mcp_servers.read().await;
         let runtime = runtimes
             .get("fixture-stable-window")
