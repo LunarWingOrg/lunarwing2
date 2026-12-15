@@ -7329,9 +7329,7 @@ done
                 Ok(Ok(stored)) => stored,
                 Ok(Err(error)) => return Err(format!("reload {name}: {error}")),
                 Err(_) => {
-                    return Err(format!(
-                        "reload {name} did not answer within {timeout:?}"
-                    ));
+                    return Err(format!("reload {name} did not answer within {timeout:?}"));
                 }
             };
             if Instant::now() >= deadline {
@@ -9328,9 +9326,13 @@ done
         )
         .await
         .expect("no-op supervisor pass did not return");
-        wait_for_mcp_recovery_idle(&manager, "fixture-crash-loop", MCP_TEST_RECOVERY_IDLE_TIMEOUT)
-            .await
-            .expect("no-op pass left no recovery task");
+        wait_for_mcp_recovery_idle(
+            &manager,
+            "fixture-crash-loop",
+            MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+        )
+        .await
+        .expect("no-op pass left no recovery task");
         let starts = std::fs::read_to_string(&starts_path).expect("read crash-loop starts");
         assert_eq!(starts.lines().count(), 6);
 
@@ -9793,7 +9795,12 @@ done
                 .await
                 .is_empty()
         );
-        assert!(!manager.tool_registry.has("fixture-missing-write_ping").await);
+        assert!(
+            !manager
+                .tool_registry
+                .has("fixture-missing-write_ping")
+                .await
+        );
         // The recovery operation completed with the write refused, so a
         // successful reload must show the flag still false and the bounded
         // persistence wait must fail.
