@@ -943,9 +943,11 @@ const POLL_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 /// Consecutive credential-rejected sends before a broadcast is escalated to the
 /// operator and the channel is marked unhealthy.
 const SEND_AUTH_ESCALATION_THRESHOLD: u32 = 2;
-/// A parked broadcast re-probes at most this often, so a credential that was
-/// rotated out-of-band recovers without an operator touching the daemon.
-const SEND_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(900);
+/// A parked broadcast re-probes at most this often. It must be comfortably
+/// longer than the hourly routine cadence, otherwise the park would re-enter
+/// the same rejected send on every tick; six hours still recovers a credential
+/// that was fixed on the relay side without an operator touching the daemon.
+const SEND_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// What one batch of a guest's own log records asked the host to act on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -990,9 +992,9 @@ impl WasmChannelHealthState {
             Self::PollAuthFailed => {
                 Some("polling authentication rejected; credentials need refresh")
             }
-            Self::SendAuthFailed => {
-                Some("sending rejected by the relay; the configured credential does not match and needs rotation")
-            }
+            Self::SendAuthFailed => Some(
+                "sending rejected by the relay; the configured credential does not match and needs rotation",
+            ),
         }
     }
 }
@@ -1843,7 +1845,9 @@ impl WasmChannel {
             );
         }
 
-        if self.callback_health() != WasmChannelHealthState::PollAuthFailed {
+        if consecutive >= SEND_AUTH_ESCALATION_THRESHOLD
+            && self.callback_health() != WasmChannelHealthState::PollAuthFailed
+        {
             self.set_callback_health(WasmChannelHealthState::SendAuthFailed);
         }
     }
@@ -1899,12 +1903,17 @@ impl WasmChannel {
             return None;
         }
 
-        Some(ChannelError::SendFailed {
+        // AuthFailed, not SendFailed: this is a permanent failure for the
+        // current credential, and callers must be able to tell it apart from a
+        // transient relay outage.
+        Some(ChannelError::AuthFailed {
             name: self.name.clone(),
             reason: format!(
                 "credential rejected by the relay on {} consecutive send(s); delivery is parked and will re-probe in {}s or after the credential changes",
                 park.consecutive_rejections,
-                SEND_AUTH_RETRY_INTERVAL.saturating_sub(Duration::from_millis(elapsed_ms)).as_secs()
+                SEND_AUTH_RETRY_INTERVAL
+                    .saturating_sub(Duration::from_millis(elapsed_ms))
+                    .as_secs()
             ),
         })
     }
@@ -4576,9 +4585,10 @@ mod tests {
     };
     use crate::channels::wasm::schema::ChannelCapabilitiesFile;
     use crate::channels::wasm::wrapper::{
-        ChannelStoreData, EmitDispatchContext, HttpResponse, POLL_FAILURE_HEALTH_THRESHOLD,
-        WasmChannel, WasmChannelHealthState, is_weechat_wait_endpoint,
-        resolve_owner_broadcast_target, status_to_wit, uses_owner_broadcast_target,
+        ChannelStoreData, EmitDispatchContext, GuestLogSignals, HttpResponse,
+        POLL_FAILURE_HEALTH_THRESHOLD, SEND_AUTH_ESCALATION_THRESHOLD, WasmChannel,
+        WasmChannelHealthState, is_weechat_wait_endpoint, resolve_owner_broadcast_target,
+        status_to_wit, uses_owner_broadcast_target,
     };
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
@@ -7326,21 +7336,150 @@ mod tests {
             timestamp_millis: 0,
         };
 
-        assert!(!WasmChannel::log_callback_entries(
+        let plain = WasmChannel::log_callback_entries(
             "test",
             vec![
                 entry(LogLevel::Info, "callback status"),
                 entry(LogLevel::Warn, "non-health retry warning"),
             ],
-        ));
-        assert!(WasmChannel::log_callback_entries(
+        );
+        assert!(!plain.degraded);
+        assert!(!plain.credential_rejected);
+
+        let degraded = WasmChannel::log_callback_entries(
             "test",
             vec![entry(LogLevel::Warn, "[health] upstream unavailable")],
-        ));
-        assert!(WasmChannel::log_callback_entries(
+        );
+        assert!(degraded.degraded);
+        assert!(!degraded.credential_rejected);
+
+        let failed = WasmChannel::log_callback_entries(
             "test",
             vec![entry(LogLevel::Error, "[health] invalid upstream response")],
-        ));
+        );
+        assert!(failed.degraded);
+        assert!(!failed.credential_rejected);
+    }
+
+    #[test]
+    fn credential_rejection_signal_is_explicit_and_body_free() {
+        use crate::tools::wasm::{LogEntry, LogLevel};
+
+        let entry = |level, message: &str| LogEntry {
+            level,
+            message: message.to_string(),
+            timestamp_millis: 0,
+        };
+
+        let rejected = WasmChannel::log_callback_entries(
+            "weechat",
+            vec![entry(
+                LogLevel::Warn,
+                "[health] credential-rejected: weechat relay rejected the configured credential; 1 of 3 chunk(s) to 'irc.libera.#chan' failed at positions [2]; categories: credential_rejected=1; credential rotation required",
+            )],
+        );
+        assert!(rejected.credential_rejected);
+        assert!(rejected.degraded);
+
+        // A transient relay failure must never read as a credential problem.
+        let transient = WasmChannel::log_callback_entries(
+            "weechat",
+            vec![entry(
+                LogLevel::Warn,
+                "Failed to send chunk 2 of 3 to 'irc.libera.#chan': relay_unavailable (HTTP 503)",
+            )],
+        );
+        assert!(!transient.credential_rejected);
+        assert!(!transient.degraded);
+    }
+
+    #[tokio::test]
+    async fn rejected_send_credential_parks_broadcast_and_is_actionable() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        let rejected = GuestLogSignals {
+            degraded: true,
+            credential_rejected: true,
+        };
+
+        for _ in 0..SEND_AUTH_ESCALATION_THRESHOLD {
+            channel.record_send_auth_signal(rejected, false).await;
+        }
+
+        // Health names the rotation requirement instead of staying silent.
+        let error = channel
+            .health_check()
+            .await
+            .expect_err("a rejected send credential must fail health");
+        assert!(error.to_string().contains("needs rotation"), "{error}");
+
+        // A parked broadcast must not reach the guest at all.
+        let parked = channel
+            .send_auth_park_error()
+            .await
+            .expect("parked broadcast must report an error");
+        assert!(
+            parked.to_string().contains("credential rejected"),
+            "{parked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_send_clears_the_park_and_restores_health() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        let rejected = GuestLogSignals {
+            degraded: true,
+            credential_rejected: true,
+        };
+        channel.record_send_auth_signal(rejected, false).await;
+        assert!(channel.send_auth_park_error().await.is_some());
+
+        channel
+            .record_send_auth_signal(GuestLogSignals::default(), true)
+            .await;
+
+        assert!(channel.send_auth_park_error().await.is_none());
+        assert!(channel.health_check().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_rotated_credential_wakes_a_parked_send_immediately() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        let rejected = GuestLogSignals {
+            degraded: true,
+            credential_rejected: true,
+        };
+        channel.record_send_auth_signal(rejected, false).await;
+        assert!(channel.send_auth_park_error().await.is_some());
+
+        channel
+            .set_credential("RELAY_PASSWORD", "rotated".to_string())
+            .await;
+
+        assert!(channel.send_auth_park_error().await.is_none());
+        assert!(channel.health_check().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_single_rejection_is_counted_but_not_yet_unhealthy() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        channel
+            .record_send_auth_signal(
+                GuestLogSignals {
+                    degraded: true,
+                    credential_rejected: true,
+                },
+                false,
+            )
+            .await;
+
+        // One rejection is recorded (so the next broadcast is parked) but a
+        // single transient 401 does not flip externally reported health.
+        assert!(channel.send_auth_park_error().await.is_some());
+        assert!(channel.health_check().await.is_ok());
     }
 
     #[tokio::test]

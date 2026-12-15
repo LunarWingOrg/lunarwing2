@@ -715,6 +715,41 @@ Attach to WeeChat to verify the expression:
 
 Never paste the secret into the session or a command-line argument.
 
+### Relay rejects the credential on every send (WI#1187)
+
+**Symptom**: the daemon log repeats `WASM on_broadcast returned error` /
+`Failed to broadcast routine notification to weechat` on every routine
+broadcast, with the relay answering `HTTP 401: {"error":"Invalid password"}`.
+
+This is a *permanent* failure for the current credential, not a transient
+outage, so the daemon no longer retries it at the routine cadence:
+
+- Each chunk's status is classified **before** aggregation, so a mixed batch
+  (for example one `204` among two `401`s) logs the failed chunk positions and
+  categories instead of being reported as a success. The relay body is never
+  copied into a diagnostic.
+- After two consecutive credential-rejected sends the daemon escalates once at
+  `error` severity, marks the channel unhealthy (`sending rejected by the
+  relay; the configured credential does not match and needs rotation`, visible
+  through `health_check` and the gateway channel-health endpoint), and parks
+  outgoing broadcasts.
+- A parked broadcast does not call the guest. It re-probes after six hours, or
+  immediately when the credential is updated, or as soon as a send completes
+  without a rejection.
+
+Operator recovery — verify the credential privately, without printing it:
+
+```bash
+sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>
+```
+
+Preflight proves *local configuration* drift (the `weechat.env` and
+`lunarwing.env` values disagree); a pass does not establish that the running
+relay accepts the active credential. If the files agree, confirm the relay
+side privately in WeeChat and rotate with `rotate-relay-password`, then send
+one controlled message to confirm recovery — a parked channel resumes on its
+own once the credential changes.
+
 ### CLI pairing approve fails with "no pairing file"
 
 **Symptom**: `lunarwing pairing approve weechat <CODE>` returns `Invalid channel: no pairing file`, even though the pairing request is visible via IRC and the gateway API works.
