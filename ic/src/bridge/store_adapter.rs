@@ -4096,8 +4096,8 @@ mod tests {
             .await
             .expect("corrupt mission");
 
-        let windows = 2;
-        for expected in 1..=MISSION_QUARANTINE_ESCALATION_BOOTS * windows {
+        let windows: usize = 2;
+        for expected in 1..=MISSION_QUARANTINE_ESCALATION_BOOTS * windows as u64 {
             let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
             reloaded
                 .load_state_from_workspace()
@@ -4118,21 +4118,27 @@ mod tests {
         }
 
         logs_assert(|lines: &[&str]| {
-            assert_logged_at(
-                lines,
-                "WARN",
-                &[
-                    "mission record unchanged since quarantine",
-                    &path,
-                    &mission_quarantine_alert_path(&path),
-                ],
-            )?;
+            // One escalation per completed window, and every one of them names
+            // the record and the alert an operator has to act on.
             assert_logged_count(
                 lines,
                 "WARN",
                 "mission record unchanged since quarantine",
                 windows,
-            )
+            )?;
+            let escalations: Vec<&&str> = lines
+                .iter()
+                .filter(|line| {
+                    line_has_level(line, "WARN")
+                        && line.contains("mission record unchanged since quarantine")
+                })
+                .collect();
+            for line in escalations {
+                if !line.contains(&path) || !line.contains(&mission_quarantine_alert_path(&path)) {
+                    return Err(format!("escalation must name record and alert: {line}"));
+                }
+            }
+            Ok(())
         });
     }
 
