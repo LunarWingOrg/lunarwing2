@@ -1187,6 +1187,9 @@ class GuardDirectParserCoverageTests(unittest.TestCase):
         # shell success, the fixture controls, the real tree and the source and
         # executor mutations must keep paying for the whole guard.
         required = {
+            # Shell-before-parser, nested-failure and timeout diagnostics.
+            "test_nested_guard_failure_has_a_concise_diagnostic",
+            "test_nested_failure_diagnostic_is_silent_when_no_suite_failed",
             "test_real_tree_passes",
             "test_real_tree_passes_without_git",
             "test_fixture_passes",
