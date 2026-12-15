@@ -182,6 +182,13 @@ def parse_frontmatter(text: str) -> tuple[dict | None, str, str | None]:
     falls back to a flat ``key: value`` reader so the dry-run still works on a
     machine without PyYAML. Returns ``(None, whole_text, warning)`` when the
     file has no frontmatter at all.
+
+    Scalars keep their **source text**. ``yaml.safe_load`` resolves an unquoted
+    ``version: 1.10`` to the float ``1.1`` and ``bins: [ON, OFF, 0010]`` to
+    ``[True, False, 8]`` before the mapper ever sees them, and every one of
+    those fields is a String in LunarWing's manifest — the migrated skill
+    would carry a value the source never had, silently and unrecoverably. See
+    ``_restore_source_text``.
     """
     stripped = text.lstrip("\ufeff").lstrip("\r\n")
     if not stripped.startswith("---"):
@@ -207,15 +214,84 @@ def parse_frontmatter(text: str) -> tuple[dict | None, str, str | None]:
 
     try:
         import yaml
+    except ImportError:
+        return _parse_flat_yaml(yaml_str), body, None
 
+    try:
         data = yaml.safe_load(yaml_str)
         if not isinstance(data, dict):
             return None, body, "frontmatter is not a mapping"
-        return data, body, None
-    except ImportError:
-        return _parse_flat_yaml(yaml_str), body, None
+        loader = getattr(yaml, "BaseLoader", None)
+        if loader is None:  # pragma: no cover - BaseLoader predates PyYAML 3
+            return data, body, None
+        raw_data = yaml.load(yaml_str, Loader=loader)
+        return _restore_source_text(data, raw_data), body, None
     except Exception as exc:  # yaml.YAMLError and friends
         return None, body, f"invalid YAML frontmatter: {exc}"
+
+
+def _restore_source_text(data: dict, raw_data: object) -> dict:
+    """Put the source text back on every scalar ``safe_load`` reinterpreted.
+
+    ``raw_data`` is the same document loaded with ``yaml.BaseLoader``, which
+    resolves nothing: every scalar comes back as the exact text the author
+    wrote. ``safe_load`` stays authoritative for *structure* — mapping keys,
+    sequence shape, anchors/aliases and merge keys — so this only rewrites
+    leaves in place, and only where BaseLoader's view differs from what
+    ``safe_load`` produced.
+
+    Every BaseLoader scalar is a string, so a leaf is rewritten exactly when
+    the safe value is not one (and is not a container). Explicitly quoted
+    scalars already load as strings and are left alone; ``!!str``-tagged ones
+    load as strings and match their own source text, so they also survive.
+    An empty value (``key:``) has no source text to restore and stays ``None``.
+    """
+    if not isinstance(raw_data, dict):
+        # Should not happen: both loaders compose the same document. Leaving
+        # ``data`` untouched is the safe direction.
+        return data
+
+    if len(raw_data) != len(data):
+        # A merge key (``<<: *anchor``) is expanded by safe_load but kept as a
+        # literal key by BaseLoader. Restoring text there would replace the
+        # merged mapping with a string, so skip the whole document.
+        return data
+
+    for key, safe_value in data.items():
+        raw_value = raw_data.get(key, _MISSING)
+        if raw_value is _MISSING:
+            continue
+        data[key] = _restore_node(safe_value, raw_value)
+    return data
+
+
+def _restore_node(safe_value: object, raw_value: object) -> object:
+    """Return ``safe_value`` with its leaves replaced by their source text."""
+    if isinstance(safe_value, dict):
+        if not isinstance(raw_value, dict) or len(raw_value) != len(safe_value):
+            return safe_value  # merge keys / tag-resolved shapes
+        for key, child in safe_value.items():
+            raw_child = raw_value.get(key, _MISSING)
+            if raw_child is not _MISSING:
+                safe_value[key] = _restore_node(child, raw_child)
+        return safe_value
+    if isinstance(safe_value, list):
+        if not isinstance(raw_value, list) or len(raw_value) != len(safe_value):
+            return safe_value
+        return [
+            _restore_node(child, raw_child)
+            for child, raw_child in zip(safe_value, raw_value)
+        ]
+    if isinstance(safe_value, str) or not isinstance(raw_value, str):
+        return safe_value
+    # An empty value (``key:``) has no source text; ``None`` is what the
+    # mapper already means by "absent".
+    if raw_value == "":
+        return safe_value
+    return raw_value
+
+
+_MISSING = object()
 
 
 def _find_closing_delimiter(content: str) -> int | None:
