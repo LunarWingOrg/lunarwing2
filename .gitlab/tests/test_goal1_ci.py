@@ -1522,6 +1522,43 @@ class WorkerInputManifestTests(unittest.TestCase):
         new_source.write_text("// placeholder\n", encoding="utf-8")
         self.assertTrue(any("new_bridge.ts" in error for error in self.errors()))
 
+    def test_unlisted_npm_test_suite_is_caught(self):
+        # WI#1190: the in-build `npm test` names its suites in
+        # scripts/package.json; a named suite the manifest omits ships
+        # unhashed into worker-inputs.sha256, so the two lists are bound.
+        lane_scripts = self.root / "kimicode4lunarwing/scripts/package.json"
+        lane_scripts.parent.mkdir(parents=True, exist_ok=True)
+        lane_scripts.write_text(
+            json.dumps({"scripts": {"test": "node --test --test-timeout=600000 "
+                                       "named_suite_test.js other_test.js"}}),
+            encoding="utf-8",
+        )
+        # other_test.ts is listed, so only the unlisted named suite errors.
+        listed_other = self.root / "kimicode4lunarwing/scripts/other_test.ts"
+        listed_other.parent.mkdir(parents=True, exist_ok=True)
+        listed_other.write_text("// placeholder\n", encoding="utf-8")
+        self.write_build_script(
+            kimi_files=self.kimi_files + ["kimicode4lunarwing/scripts/other_test.ts"]
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("named_suite_test.ts" in error and "in-build" in error for error in errors),
+            errors,
+        )
+        self.assertFalse(
+            any("other_test.ts" in error and "in-build" in error for error in errors),
+            errors,
+        )
+
+    def test_broken_lane_package_json_defers_to_npm_ci(self):
+        lane_scripts = self.root / "kimicode4lunarwing/scripts/package.json"
+        lane_scripts.parent.mkdir(parents=True, exist_ok=True)
+        lane_scripts.write_text("{not json", encoding="utf-8")
+        errors = self.errors()
+        self.assertFalse(
+            any("in-build" in error for error in errors), errors
+        )
+
     def test_missing_kimi_block_defers_to_the_version_check(self):
         self.build_script.write_text(
             "case \"$1\" in\n"
