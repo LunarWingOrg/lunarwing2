@@ -1373,7 +1373,15 @@ Enforced controls (opencode2 lane unless noted):
    the Go policy tests, and the real Dockerfile check. `ci-config` installs
    the same pinned Go through `.gitlab/scripts/fetch-go-toolchain.py`, so the
    Python parser fixtures execute instead of skipping on its Python-only
-   image. OpenCode 2 promotion hard-needs both this parser job and the
+   image. WI#1183: in `.gitlab/tests/test_worker_exposure_policy.py` the
+   Dockerfile-only mutation cases now invoke that prebuilt parser directly
+   (`run_parser`) instead of paying the whole shell guard first — they mutate
+   nothing but the lane Dockerfile, so the guard's own lane suites cannot
+   change their verdict. The real-tree, fixture, no-Git, source/config,
+   executor, nested-failure/timeout and shell-before-parser cases keep the
+   combined `run_guard` path, `GuardDirectParserCoverageTests` gates that
+   boundary, and a missing Go toolchain fails those cases instead of skipping.
+   OpenCode 2 promotion hard-needs both this parser job and the
    out-of-band verifier. Out-of-band image verification remains the separate
    control-5 backstop below, not a parser substitute.
 5. **Build-time assertion.** The opencode2 Dockerfile runs
