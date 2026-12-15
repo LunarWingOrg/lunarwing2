@@ -1565,9 +1565,14 @@ Enforced controls (opencode2 lane unless noted):
    1. Resolve the upstream commit for the new version. The npm SLSA provenance
       statement is the authoritative source:
       `curl -fsS 'https://registry.npmjs.org/-/npm/v1/attestations/@moonshot-ai%2fkimi-code@<version>'`
-      and decode the `dsseEnvelope.payload` of the `https://slsa.dev/provenance/v1`
-      attestation; `predicate.resolvedDependencies[].digest.gitCommit` names the
-      commit. Cross-check it against the peeled upstream tag
+      and select the `attestations[]` entry whose `predicateType` is
+      `https://slsa.dev/provenance/v1`. Base64-decode `bundle.dsseEnvelope.payload`
+      as JSON. For the `MoonshotAI/kimi-code` repository dependency, read
+      `predicate.buildDefinition.resolvedDependencies[].digest.gitCommit`.
+      Compare the matching tarball's `subject[].digest.sha512` (hex) with
+      the SHA-512 of the downloaded bytes and the base64-decoded digest
+      after `sha512-` in registry `dist.integrity`. Stop on disagreement.
+      Cross-check the commit against the peeled upstream tag
       (`git ls-remote --tags` on `MoonshotAI/kimi-code`, then peel the tag
       object). Record in the bump entry which sources agreed.
    2. Add a `releases.<version>` entry to `kimicode4lunarwing/kimi-cli/source-ref.json`
@@ -6835,9 +6840,16 @@ tarball digest and the source commit are still `2.9.0` /
 
 Re-resolving the commit is part of the bump checklist (item 7, "kimi
 version-to-commit tie"). A clean-rebuild digest match does not detect a
-consistently wrong pin.
+consistently wrong pin. **Protected image evidence pending for WI#1190:**
+verify both in-image checks, the new label, the 54-input manifest, the
+scan and the candidate/clean-rebuild digests on a build carrying this change.
 
-**Gates re-run at this head** (source level; no image was built here).
+### WI#1159 — historical verification of the second re-check (2026-12-14)
+
+These results predate the WI#1190 image changes. Jobs 257503 and 258272
+had 52 manifest inputs and no `kimi-source-ref` label.
+
+**Gates re-run at the WI#1159 head** (source level; no image was built here).
 
 - `validate_config.py` passes; negative controls exit 1 for a non-commit
   `KIMI_SOURCE_REF` and for a `source_ref` that drifts from the Dockerfile.

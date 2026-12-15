@@ -1145,6 +1145,20 @@ class WorkerVersionPinTests(unittest.TestCase):
         errors = self.errors()
         self.assertTrue(any("overrides the reviewed KIMI_SOURCE_REF" in error for error in errors), errors)
 
+    def test_kimi_arg_must_precede_both_the_label_and_the_gate(self):
+        gate = "RUN --network=none node /opt/kimi-cli/verify-source-ref.mjs /opt/kimi-cli\n"
+        label = 'LABEL org.opencontainers.image.kimi-source-ref="${KIMI_SOURCE_REF}"\n'
+        arg = "ARG KIMI_SOURCE_REF\n"
+        for stage, builder, runtime in (
+            ("runtime", arg + gate, label + arg + gate),
+            ("builder", gate + arg, arg + label + gate),
+        ):
+            with self.subTest(stage=stage):
+                self.write_kimi_dockerfile(stages=(("builder", builder), ("runtime", runtime)))
+                errors = self.errors()
+                self.assertTrue(any(f"{stage} stage" in e and "before its first use" in e
+                                    for e in errors), errors)
+
     def test_kimi_runtime_label_is_required(self):
         self.write_kimi_dockerfile(stages=(
             ("builder", "ARG KIMI_SOURCE_REF\n"

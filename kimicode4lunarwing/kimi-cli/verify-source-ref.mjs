@@ -38,6 +38,9 @@ const lock = readJson("package-lock.json");
 const releases = (map && map.releases) || {};
 const packageName = (map && map.package) || "";
 
+if (packageName !== "@moonshot-ai/kimi-code" || !version) {
+  fail("expected @moonshot-ai/kimi-code and a non-empty KIMI_CODE_VERSION");
+}
 if (!/^[0-9a-f]{40}$/.test(sourceRef)) {
   fail(`KIMI_SOURCE_REF must pin a full 40-hex commit, got ${JSON.stringify(sourceRef)}`);
 }
@@ -55,10 +58,10 @@ const installed = ((lock && lock.packages) || {})[`node_modules/${packageName}`]
 if (!installed || installed.version !== version) {
   fail(`package-lock.json does not install ${packageName}@${version}`);
 }
-if (installed.resolved !== release.tarball) {
+if (typeof release.tarball !== "string" || !release.tarball.trim() || installed.resolved !== release.tarball) {
   fail(`package-lock.json tarball ${installed.resolved} differs from the reviewed ${release.tarball}`);
 }
-if (installed.integrity !== release.integrity) {
+if (typeof release.integrity !== "string" || !release.integrity.trim() || installed.integrity !== release.integrity) {
   fail("package-lock.json integrity differs from the reviewed integrity");
 }
 console.log(`kimi source-ref: ${packageName}@${version} verified at ${sourceRef}`);

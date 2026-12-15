@@ -1954,6 +1954,7 @@ WORKER_TS_LANE_SCRIPTS = {
             "rm -f /etc/apt/sources.list.d/debian.sources",
             "printf '%s\\n' \"deb https://snapshot.debian.org/archive/debian/${CI_DEBIAN_SNAPSHOT}/ bookworm main\" \"deb https://snapshot.debian.org/archive/debian/${CI_DEBIAN_SNAPSHOT}/ bookworm-updates main\" \"deb https://snapshot.debian.org/archive/debian-security/${CI_DEBIAN_SNAPSHOT}/ bookworm-security main\" > /etc/apt/sources.list",
             "sh .gitlab/scripts/ci-apt-with-retry.sh ca-certificates python3",
+            "node --test .gitlab/tests/kimi-source-ref.test.mjs",
             "cd kimicode4lunarwing/scripts",
             "npm ci --ignore-scripts",
             "npx tsc -p tsconfig.json",
@@ -2751,7 +2752,14 @@ def kimi_source_ref_stage_errors(kimi_text: str) -> list[str]:
                     f"kimicode4lunarwing/Dockerfile {stage} stage overrides the reviewed "
                     f"KIMI_SOURCE_REF {reviewed!r} with {value!r}"
                 )
-        if not stage_references_arg(instructions, "KIMI_SOURCE_REF"):
+        declaration = next(i for i, line in enumerate(instructions)
+                           if re.fullmatch(r"ARG KIMI_SOURCE_REF(?:=\S*)?", line))
+        if stage_references_arg(instructions[:declaration], "KIMI_SOURCE_REF"):
+            errors.append(
+                f"kimicode4lunarwing/Dockerfile {stage} stage must re-declare "
+                "ARG KIMI_SOURCE_REF before its first use"
+            )
+        if not stage_references_arg(instructions[declaration + 1:], "KIMI_SOURCE_REF"):
             errors.append(
                 f"kimicode4lunarwing/Dockerfile {stage} stage declares ARG KIMI_SOURCE_REF "
                 "but never reads it, so the pin is still not a build input"
@@ -2827,6 +2835,8 @@ def kimi_source_ref_map_errors(kimi_version: str, kimi_source_ref: str) -> list[
             f"{label} must be committed pretty-printed (json.dumps indent=1, "
             "ensure_ascii=False, key order kept, one trailing newline) so refreshes stay reviewable"
         )
+    if not isinstance(data, dict):
+        return [f"{label} must be a JSON object"]
     if data.get("package") != KIMI_PACKAGE:
         errors.append(f"{label} must map {KIMI_PACKAGE!r}, got {data.get('package')!r}")
     releases = data.get("releases")
