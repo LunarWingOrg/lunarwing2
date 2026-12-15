@@ -19,6 +19,9 @@ DM pairing state lives in per-channel JSON files under `lunarwing_base_dir()`:
   (never renamed over; the snapshot itself is published by temp file + rename,
   WI#1174)
 - `{channel}-allowFrom.json` — granted senders
+- `{channel}-allowFrom.json.lock` — flock inode guarding the allowlist, same
+  contract as the pairing sidecar (never renamed over; the allowlist itself is
+  published by temp file + rename, WI#1177)
 - `{channel}-approve-attempts.json` — approve rate-limit counter
 
 Under WI#1174, an invalid pending snapshot (including a partial UTF-8
@@ -29,6 +32,39 @@ Filesystem errors still propagate. Listing a missing snapshot creates nothing;
 listing an existing one can create its lock. Stop old writers before switching
 to the sidecar lock: a lock on the old data inode does not coordinate with it.
 
+Under WI#1177 the allowlist follows the same publish contract, with one
+deliberate difference from the pending snapshot: there is **no heal-on-read
+and no heal-on-write**. A pending snapshot is disposable state (a code can be
+re-issued by a fresh DM), so replacing a torn one is safe; an allowlist is the
+only durable record of DM authorization, so its torn bytes are the only copy of
+the prior grants. Reading a damaged allowlist therefore fails closed with
+`PairingStoreError::AllowFromDamaged`. The warning includes the JSON category,
+position and recovery steps, never file contents, sender IDs or codes.
+`add_allow_from` refuses to overwrite the file. Missing and validly empty
+allowlists are distinct from damage. Signal and XMPP withhold pairing-based
+access on error; the WASM host functions propagate the error.
+
+**Recovering a damaged allowlist:** Repeating approval cannot repair it.
+
+1. Stop all writers, including the daemon and CLI approvals. Preserve a private
+   copy of the damaged `{channel}-allowFrom.json` before replacing anything.
+2. Restore a verified snapshot for this channel and tenant, checking that the
+   grants are still authorized. Keep the file owner-only (`0600` on Unix).
+   Without a trusted backup, keep access withheld unless the operator explicitly
+   chooses to rebuild grants. That means starting with a valid empty snapshot
+   (`{"version":1,"allowFrom":[]}`) and independently verifying and approving
+   each intended sender again. Prior grants are not recovered automatically.
+3. Resume writers after recovery. Retry the original code if it is still
+   pending and unexpired. An expired code requires a fresh request.
+
+**File-store approval outcomes (WI#1177, related to #1179):** `approve` holds
+the pairing lock and publishes the grant before retiring the pending request.
+A failed grant publish leaves the request intact. After publication the CLI and
+web report **access is active** even if pending cleanup or lock release fails.
+If cleanup failed, retrying the same unexpired pending code retires that row
+without duplicating the grant or charging a failed attempt. If only unlocking
+failed, the row was already removed; do not retry the code.
+
 The substrate is the fragility the tracker calls out: manual flock dances,
 read-through-one-fd/write-through-another asymmetry, and truncate discipline
 that two sibling writers got right and `add_allow_from` got wrong (every
@@ -36,7 +72,10 @@ approval wiped all prior grants — fixed as the #200 stopgap in !1283, with
 regressions `test_approving_second_sender_preserves_first_allow_from_entry`,
 `test_duplicate_allow_from_entry_does_not_rewrite_file`, and
 `test_concurrent_add_allow_from_preserves_all_grants`, the last landed with
-this design revision). Patching the wipe fixes the worst symptom; the file
+this design revision). WI#1177 removed the last in-place rewrite — the
+`set_len(0)` + `write_all` window whose crash erased every prior grant and
+whose torn result the next approval overwrote — so both snapshots now publish
+by rename; the file
 design remains the problem. Plaintext JSON under `base_dir` also enumerates
 who may DM the agent, and pairing codes sit unencrypted on disk.
 
@@ -59,7 +98,7 @@ re-read in source; production line numbers, test additions excluded):
 | Web gateway | `ic/src/channels/web/server.rs:528-531` (routes), `:2869-2915` (handlers), `src/channels/web/handlers/extensions.rs:29,43` | `/api/pairing/{channel}` list + approve; channel activation status reads allowFrom |
 | CLI | `ic/src/cli/pairing.rs:36-37`, dispatch `ic/src/main.rs:184-186` | `lunarwing pairing list|approve` approval UX |
 | Daemon wiring | `ic/src/main.rs:450`, `ic/src/channels/wasm/loader.rs:27,38` | `Arc<PairingStore>` into `WasmChannelLoader` |
-| DarkIRC | `ic/channels-src/darkirc/src/lib.rs:183-188` | **Nominal only** — keeps its own workspace files (`state/{tenant}/allow_from`, `state/{tenant}/dm_policy`); never consumes the daemon `PairingStore` |
+| DarkIRC | `darkirc_channel_for_lunarwing/darkirc/src/lib.rs` and `src/pairing.rs` | Merges daemon grants with workspace `allow_from` and requests pairing for the canonical nick principal. Workspace `dm_policy` remains channel-owned. |
 
 **Hot-path note (adopts the review's correction):** allowFrom reads are on
 the per-message DM gate, not operator-only. Signal calls `read_allow_from`
@@ -306,10 +345,11 @@ execution, never a handle to the runtime the channel itself runs on. The
   pre-cutover file during the window before migration ran. No grant written
   by the new code is visible to old code, so no split-brain.
 - Per-channel-kind cutover policy is unnecessary: all consuming channel
-  kinds go through the same `PairingStore` API surface. DarkIRC is
-  explicitly out of scope — it never consumed the daemon store; its
-  workspace-file `allow_from` continues unchanged (optional follow-up item
-  if it should adopt grants).
+  kinds go through the same `PairingStore` API surface. Include DarkIRC's
+  daemon grants in migration and recovery; leave its separate workspace
+  `allow_from` in place. Preserve [canonical IRC principals](../architecture/IRC-SENDER-IDENTITY.md)
+  exactly: their channel-specific folding has already happened. The file
+  store also uses exact duplicate checks for these IDs before retiring a code.
 - WeeChat tenants in the wild need **no action**: migration runs
   daemon-side on first start after upgrade, and the channel-side matcher is
   untouched.
@@ -372,26 +412,18 @@ critical section is one row read-modify-write inside a locked transaction:
 
 ### Failure semantics (approve consumption vs grant write)
 
-`approve(channel, code)` is a two-step operation — consume the pending code,
-then write the grant. The contract defines each failure mode:
+The proposed secrets-store design consumes the pending code before writing
+the grant. This differs from the current grant-first file store described
+above. The proposed contract defines each failure mode:
 
-1. **Grant write commits first, inside the locked transaction.** The
-   sender reaches `allowFrom` before the pending code is consumed, so a
-   crash or an I/O error at any point re-runs to the same end state. The
-   grant is idempotent (an entry already present is a no-op), so a retry
-   that re-reads an unconsumed request never duplicates it. Only a code
-   that matches no pending request is charged a failed attempt, so
-   retrying a code that was found and consumed never spends a rate-limit
-   slot.
-2. **Grant write failure before consumption**: the approve call returns an
-   error; nothing is consumed, the pending request stays pending and the
-   code stays valid, so the operator simply retries the same code.
-3. **Consume failure after a durable grant**: the sender is approved and
-   the request is still pending. The call returns the distinct
-   `PairingStoreError::ApprovePendingCleanup` variant naming the sender,
-   so the web handler and the CLI stop reporting an ordinary invalid code
-   for an approval that already landed. Retrying the same code finishes
-   the cleanup without spending a rate-limit slot.
+1. **Consume (pending-record write) commits first, inside the locked
+   transaction.** The code is removed and the failed-attempt counter (on a
+   bad code) is updated in the same transaction as the read to enforce
+   single use and the rate limit.
+2. **Grant write failure after consumption**: the approve call returns a
+   value-free error; the pending request stays consumed. The operator retries
+   by having the sender re-request (new code) or by adding the grant manually
+   via the web UI.
 3. **Lock-acquisition timeout**: bounded retry (3 attempts, jittered
    backoff), then a distinct `PairingStoreError::Concurrency` variant so
    callers and the web handler can surface "try again" rather than

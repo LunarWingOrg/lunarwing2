@@ -889,9 +889,7 @@ impl lunarwing::agent::channel_host::Host for ChannelStoreData {
                     PairingStoreError::Io(_) => "io",
                     PairingStoreError::Json(_) => "json",
                     PairingStoreError::ApproveRateLimited => "rate_limit",
-                    // Unreachable from upsert_request; categorized so the
-                    // match stays exhaustive as the enum grows.
-                    PairingStoreError::ApprovePendingCleanup { .. } => "pending_cleanup",
+                    PairingStoreError::AllowFromDamaged => "allow_from_damaged",
                 };
                 tracing::error!(category, "WASM pairing upsert failed");
                 Err(e.to_string())

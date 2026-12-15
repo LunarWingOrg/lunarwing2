@@ -3167,11 +3167,8 @@ async fn pairing_approve_handler(
     Json(req): Json<PairingApproveRequest>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
     let store = crate::pairing::PairingStore::new();
-    match store.approve(&channel, &req.code) {
-        Ok(Some(approved)) => Ok(Json(ActionResponse::ok(format!(
-            "Pairing approved for sender '{}'",
-            approved.id
-        )))),
+    match store.approve_with_status(&channel, &req.code) {
+        Ok(Some((_, status))) => Ok(Json(ActionResponse::ok(status.message()))),
         Ok(None) => Ok(Json(ActionResponse::fail(
             "Invalid or expired pairing code".to_string(),
         ))),
@@ -3179,19 +3176,6 @@ async fn pairing_approve_handler(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many failed approve attempts; try again later".to_string(),
         )),
-        Err(crate::pairing::PairingStoreError::ApprovePendingCleanup { id, source }) => {
-            // The grant is already durable; a retry of the same code only
-            // finishes retiring the pending request.
-            tracing::warn!(
-                channel = %channel,
-                sender = %id,
-                error = %source,
-                "pairing approve granted the sender but could not retire the pending request"
-            );
-            Ok(Json(ActionResponse::ok(format!(
-                "Pairing approved for sender '{id}'; the pending request could not be retired — retry the same code"
-            ))))
-        }
         Err(e) => Ok(Json(ActionResponse::fail(e.to_string()))),
     }
 }
