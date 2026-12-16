@@ -1238,24 +1238,7 @@ def terminal_recovery_result(state, kind, config):
     )
 
 
-def recovery_step_produced_work(failed, results):
-    """Whether a post-warning step did anything usable at all (WI#1197).
-
-    The code-error terminal fires on `had_error` steps that still performed
-    one successful action, so the step's own failure flag cannot judge
-    whether the recovery attempt worked. A step that tripped the
-    no-progress guard, or produced no successful action result, produced
-    no work; anything else did.
-    """
-    if failed:
-        return False
-    for result in results if isinstance(results, list) else []:
-        if isinstance(result, dict) and not result.get("is_error", False):
-            return True
-    return False
-
-
-def observe_work_progress(state, failed, results=None):
+def observe_work_progress(state, failed, results=None, step_had_error=None):
     """Track only consecutive failed work; successful work resets detection."""
     recovery = ensure_failure_recovery(state)
     record_failed_actions(recovery, results if failed and isinstance(results, list) else [])
@@ -1267,11 +1250,15 @@ def observe_work_progress(state, failed, results=None):
         recovery["active_terminal"] = None
         recovery["consecutive_failed_work"] = 0
         # WI#1197: the active terminal's warning turn was consumed and this
-        # step ran under it. A step that produced no work at all means that
-        # recovery attempt failed; any productive step means it succeeded.
-        # The class stays one-shot, but a later streak must be able to tell
-        # the operator which of the two happened.
-        if not recovery_step_produced_work(failed, results):
+        # step ran under it. A step that still errored means that recovery
+        # attempt failed; a clean step means it succeeded. The class stays
+        # one-shot, but a later streak must be able to tell the operator
+        # which of the two happened. Callers that know the step's error
+        # flag pass it; otherwise the failed-work flag is the best proxy.
+        recovery_succeeded = (
+            not step_had_error if step_had_error is not None else not failed
+        )
+        if recovery_succeeded and isinstance(active, str):
             recovered = recovery.setdefault("recovered_terminals", [])
             if active not in recovered:
                 recovered.append(active)
@@ -1310,7 +1297,9 @@ def advance_code_step_recovery(state, step_failed, step_had_error, results,
     "ok", "warning_scheduled", "iteration_limit", "no_progress", or
     "consecutive_errors".
     """
-    progress = observe_work_progress(state, step_failed, results)
+    progress = observe_work_progress(
+        state, step_failed, results, step_had_error=step_had_error
+    )
     if progress in ("iteration_limit", "no_progress", "consecutive_errors"):
         return {"progress": progress, "consecutive_errors": consecutive_errors}
 
