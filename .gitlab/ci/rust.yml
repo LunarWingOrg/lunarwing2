@@ -93,6 +93,7 @@ wasm-channel-test-artifacts:
     - cp ic/channels-src/xmpp/target/wasm32-wasip2/release/xmpp_channel.wasm ic/channels-src/xmpp/xmpp.wasm
     - bash .gitlab/scripts/cargo-ci.sh build -j2 --locked --release --target wasm32-wasip2 --manifest-path ../lunarwing_weechat_wss/weechat_relay/Cargo.toml
     - bash .gitlab/scripts/cargo-ci.sh build -j2 --locked --release --target wasm32-wasip2 --manifest-path ../darkirc_channel_for_lunarwing/darkirc/Cargo.toml
+    - bash .gitlab/scripts/cargo-ci.sh build -j2 --locked --release --target wasm32-wasip2 --manifest-path channels-src/multica/Cargo.toml
     - bash .gitlab/scripts/cargo-ci.sh build -j2 --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/test-echo-tool/Cargo.toml
   artifacts:
     expire_in: 1 day
@@ -100,6 +101,7 @@ wasm-channel-test-artifacts:
       - ic/channels-src/xmpp/xmpp.wasm
       - lunarwing_weechat_wss/weechat_relay/target/wasm32-wasip2/release/weechat_relay_channel.wasm
       - darkirc_channel_for_lunarwing/darkirc/target/wasm32-wasip2/release/darkirc_channel.wasm
+      - ic/channels-src/multica/target/wasm32-wasip2/release/multica_channel.wasm
       - ic/tests/fixtures/test-echo-tool/target/wasm32-wasip2/release/test_echo_tool.wasm
 
 rust-test-wasm-channels:
