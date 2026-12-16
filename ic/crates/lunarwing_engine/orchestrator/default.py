@@ -854,6 +854,7 @@ def ensure_failure_recovery(state):
             "pending_model_error": None,
             "consecutive_failed_work": 0,
             "last_failed_actions": [],
+            "final_text_used": False,
         }
         state[RECOVERY_STATE_KEY] = recovery
         return recovery
@@ -871,6 +872,10 @@ def ensure_failure_recovery(state):
         recovery["model_recovery_attempts"] = 1 if legacy_attempted else 0
     if not isinstance(recovery.get("model_recovery_total_attempts"), int):
         recovery["model_recovery_total_attempts"] = 0
+    # WI#1196: the final-text flag rides the checkpoint like the rest of
+    # this blob, so a resume cannot hand out a second recovery text reply.
+    if not isinstance(recovery.get("final_text_used"), bool):
+        recovery["final_text_used"] = False
     return recovery
 
 
@@ -965,6 +970,29 @@ def activate_delivered_recovery(state):
         recovery["pending_terminal"] = None
         changed = True
     return changed
+
+
+def consume_final_text_reply(state, kind):
+    """Retire a just-delivered warning turn (WI#1196).
+
+    The warning turn is consumed by the text reply itself, not by the next
+    loop iteration, so the reply is not discarded behind the active flag.
+    """
+    recovery = ensure_failure_recovery(state)
+    if recovery.get("active_terminal") == kind:
+        recovery["active_terminal"] = None
+
+
+def append_final_text_request(working_messages):
+    """Ask a warned recovery turn for an honest final answer, not a tool call."""
+    append_message(
+        working_messages,
+        "User",
+        "This is the final recovery iteration: one plain-text answer, no more "
+        "tool calls. Give your best final answer now — summarize what you "
+        "found, what failed, and what remains. Do not describe an action you "
+        "intend to take; state the answer itself.",
+    )
 
 
 def provider_stream_observation(response):
@@ -1378,6 +1406,31 @@ def run_loop(context, goal, actions, state, config):
                     "compaction_count": state.get("compaction_count", 0),
                 })
             else:
+                # WI#1196: the limit warning already ran and a later failure
+                # tripped it again. Give exactly one bounded final-text
+                # request — actions withheld via force_text, an honest text
+                # summary asked for instead of another tool nudge — then
+                # terminalise whatever comes back. The flag is checkpointed
+                # so a resume cannot mint a second final-text turn.
+                if recovery.get("final_text_used"):
+                    return terminal_recovery_result(state, "iteration_limit", config)
+                recovery["final_text_used"] = True
+                recovery["active_terminal"] = "iteration_limit"
+                final_messages = list(working_messages)
+                append_final_text_request(final_messages)
+                response = __llm_complete__(
+                    final_messages, [], {"force_text": True})
+                final_kind = (
+                    response.get("type") == "text"
+                    and not signals_tool_intent(response.get("content", ""))
+                    and not signals_leaked_roleplay_or_meta(response.get("content", ""))
+                    and not signals_claimed_tool_success(response.get("content", ""))
+                )
+                if final_kind:
+                    consume_final_text_reply(state, "iteration_limit")
+                    __transition_to__("completed", "text response")
+                    return complete_result(
+                        state, "completed", response.get("content", ""))
                 return terminal_recovery_result(state, "iteration_limit", config)
 
         # 2. Check budget
@@ -1522,6 +1575,15 @@ def run_loop(context, goal, actions, state, config):
                     "obligation_nudge_count": state.get("_obligation_nudge_count", 0),
                 })
 
+            # WI#1196: a text reply delivered *after* a terminal warning is
+            # that warning's recovery turn. A plain answer ends the thread
+            # right here instead of being discarded by the next iteration's
+            # active-terminal check. With the warning still active the text
+            # nudges below would otherwise throw the recovery turn away and
+            # terminalise the thread as "no progress after a final recovery
+            # attempt" even though the reply completed the task.
+            warned_kind = recovery.get("active_terminal")
+
             # Check for FINAL()
             final_answer = extract_final(text)
             if final_answer is not None:
@@ -1542,7 +1604,9 @@ def run_loop(context, goal, actions, state, config):
                         "(structured tool calls or a ```repl code block), then report "
                         "their real outputs. If you cannot perform them, say so plainly.",
                     )
+                    consume_final_text_reply(state, warned_kind)
                     continue
+                consume_final_text_reply(state, warned_kind)
                 __transition_to__("completed", "FINAL() in text")
                 return complete_result(state, "completed", final_answer)
 
@@ -1557,6 +1621,7 @@ def run_loop(context, goal, actions, state, config):
                     "Do NOT describe what you intend to do — actually call the tool now.\n"
                     "Use the tool_calls mechanism to invoke the appropriate tool.",
                 )
+                consume_final_text_reply(state, warned_kind)
                 continue
 
             # Strong roleplay or retry/meta leakage means the model slipped out
@@ -1573,6 +1638,7 @@ def run_loop(context, goal, actions, state, config):
                     "Respond with a ```repl code block containing tool calls or FINAL().\n"
                     "Do not respond with plain text only.",
                 )
+                consume_final_text_reply(state, warned_kind)
                 continue
 
             available_actions = __get_actions__()
@@ -1589,6 +1655,7 @@ def run_loop(context, goal, actions, state, config):
                     "Do NOT describe or explain — call the appropriate tool now.\n"
                     "Use the tool_calls mechanism to invoke the tool.",
                 )
+                consume_final_text_reply(state, warned_kind)
                 continue
 
             # Fabricated-success guard: a reply claiming completed memory/tool
@@ -1611,6 +1678,7 @@ def run_loop(context, goal, actions, state, config):
                     "(structured tool calls or a ```repl code block), then report "
                     "their real outputs. If you cannot perform them, say so plainly.",
                 )
+                consume_final_text_reply(state, warned_kind)
                 continue
 
             # Non-intent text response — reset nudge counter and finish
@@ -1618,6 +1686,7 @@ def run_loop(context, goal, actions, state, config):
                 consecutive_nudges = 0
 
             # Plain text response - done
+            consume_final_text_reply(state, warned_kind)
             __transition_to__("completed", "text response")
             return complete_result(state, "completed", text)
 
