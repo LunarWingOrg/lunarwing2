@@ -969,13 +969,6 @@ def activate_delivered_recovery(state):
         recovery["active_terminal"] = terminal.get("kind")
         recovery["pending_terminal"] = None
         changed = True
-    # WI#1197: a terminal warning whose recovery turn produced this response
-    # counts as recovered for that class. The class stays one-shot, but a
-    # later streak may no longer claim the final recovery attempt failed when
-    # no recovery turn was ever granted to it.
-    active = recovery.get("active_terminal")
-    if isinstance(active, str) and active not in recovery["recovered_terminals"]:
-        recovery["recovered_terminals"].append(active)
     return changed
 
 
@@ -1256,6 +1249,15 @@ def observe_work_progress(state, failed, results=None):
     if active in ("no_progress", "consecutive_errors"):
         recovery["active_terminal"] = None
         recovery["consecutive_failed_work"] = 0
+        # WI#1197: the active terminal's warning turn was consumed and this
+        # step ran cleanly under it. A successful step means that recovery
+        # attempt succeeded; a failed one means it did not. The class stays
+        # one-shot, but a later streak must be able to tell the operator
+        # which of the two happened.
+        if not failed and isinstance(active, str):
+            recovered = recovery.setdefault("recovered_terminals", [])
+            if active not in recovered:
+                recovered.append(active)
         return active if failed else None
 
     if not failed:

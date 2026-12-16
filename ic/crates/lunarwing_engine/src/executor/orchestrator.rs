@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use monty::{
     ExtFunctionResult, FunctionCall, LimitedTracker, MontyObject, MontyRun, NameLookupResult,
@@ -5062,8 +5063,15 @@ FINAL(ok)
         thread.transition_to(ThreadState::Running, None).unwrap();
 
         let llm: Arc<dyn LlmBackend> = Arc::new(ScriptedReplyLlm { deltas });
-        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
+        let effects: Arc<dyn EffectExecutor> = Arc::new(CountingEffects {
+            actions: vec![test_action_def("echo")],
+            executions: AtomicUsize::new(0),
+        });
         let leases = Arc::new(LeaseManager::new());
+        leases
+            .grant(thread.id, "tools", GrantedActions::All, None, None)
+            .await
+            .unwrap();
         let policy = Arc::new(PolicyEngine::new());
         let (_signal_tx, mut signal_rx) = signal_channel(16);
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<ThreadEvent>(32);
@@ -6283,8 +6291,15 @@ FINAL(ok)
         thread.transition_to(ThreadState::Running, None).unwrap();
 
         let llm: Arc<dyn LlmBackend> = Arc::new(PendingStreamLlm);
-        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
+        let effects: Arc<dyn EffectExecutor> = Arc::new(CountingEffects {
+            actions: vec![test_action_def("echo")],
+            executions: AtomicUsize::new(0),
+        });
         let leases = Arc::new(LeaseManager::new());
+        leases
+            .grant(thread.id, "tools", GrantedActions::All, None, None)
+            .await
+            .unwrap();
         let policy = Arc::new(PolicyEngine::new());
         let (_signal_tx, mut signal_rx) = signal_channel(16);
         let token = CancellationToken::new();
@@ -6828,6 +6843,282 @@ FINAL("unreached")
             panic!("expected completed outcome");
         };
         assert_eq!(response.as_deref(), Some(FABRICATED_CLAIM));
+    }
+
+    // ── Second-streak consecutive-error truthfulness (WI#1197) ─────
+
+    /// One code step that errors without producing failed work, mirroring
+    /// the WI#1197 reproduction: `had_error=true` plus one successful
+    /// action, so `code_step_failed` stays false and only the
+    /// consecutive-error counter moves.
+    fn error_without_failed_work_step() -> LlmResponse {
+        LlmResponse::Code {
+            code: "result = await echo()\nraise ValueError('boom')".into(),
+            content: None,
+        }
+    }
+
+    /// One scripted CodeAct reply per model request, with the loop warning
+    /// positions and request count the default orchestrator produced.
+    struct ScriptedLoopTrace {
+        requests: AtomicUsize,
+        warning_requests: Mutex<Vec<usize>>,
+    }
+
+    struct ScriptedErrorStreakLlm {
+        script: Vec<LlmResponse>,
+        trace: ScriptedLoopTrace,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmBackend for ScriptedErrorStreakLlm {
+        async fn complete(
+            &self,
+            _: &[ThreadMessage],
+            _: &[crate::types::capability::ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmOutput, EngineError> {
+            Err(EngineError::Llm {
+                kind: ModelFailureKind::Internal,
+                reason: "blocking completion must not be called".into(),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            messages: &[ThreadMessage],
+            _: &[crate::types::capability::ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmStream<'a>, EngineError> {
+            let index = self.trace.requests.fetch_add(1, Ordering::SeqCst);
+            let warned = messages
+                .iter()
+                .any(|m| m.content.contains("Loop warning:"));
+            if warned {
+                self.trace.warning_requests.lock().expect("trace lock").push(index);
+            }
+            let response = self
+                .script
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| LlmResponse::Text("FINAL(streak over)".into()));
+            let mut chunks: Vec<Result<LlmStreamChunk, EngineError>> = match &response {
+                LlmResponse::Text(text) => vec![Ok(LlmStreamChunk::TextDelta(text.clone()))],
+                LlmResponse::Code { code, .. } => vec![Ok(LlmStreamChunk::TextDelta(
+                    format!("```repl\n{code}\n```"),
+                ))],
+                LlmResponse::ActionCalls { .. } => Vec::new(),
+            };
+            chunks.push(Ok(LlmStreamChunk::Done {
+                usage: None,
+                finish_reason: "stop".into(),
+            }));
+            Ok(futures::stream::iter(chunks).boxed())
+        }
+
+        fn model_name(&self) -> &str {
+            "scripted-error-streak"
+        }
+    }
+
+    /// Drives the real default `run_loop` through a scripted error/streak
+    /// sequence and reports the request count, warning positions, and the
+    /// operator-facing terminal text (WI#1197 reproduction).
+    struct ErrorStreakOutcome {
+        requests: usize,
+        warning_requests: Vec<usize>,
+        outcome: ThreadOutcome,
+    }
+
+    async fn run_error_streak_case(
+        script: Vec<LlmResponse>,
+        max_consecutive_errors: Option<u32>,
+    ) -> ErrorStreakOutcome {
+        let llm = Arc::new(ScriptedErrorStreakLlm {
+            script,
+            trace: ScriptedLoopTrace {
+                requests: AtomicUsize::new(0),
+                warning_requests: Mutex::new(Vec::new()),
+            },
+        });
+        let llm_dyn: Arc<dyn LlmBackend> = llm.clone();
+        let mut thread = Thread::new(
+            "drive the code-error streak to its terminal",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "user",
+            ThreadConfig {
+                max_consecutive_errors,
+                ..ThreadConfig::default()
+            },
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+
+        let effects: Arc<dyn EffectExecutor> = Arc::new(CountingEffects {
+            actions: vec![test_action_def("echo")],
+            executions: AtomicUsize::new(0),
+        });
+        let leases = Arc::new(LeaseManager::new());
+        leases
+            .grant(thread.id, "tools", GrantedActions::All, None, None)
+            .await
+            .unwrap();
+        let policy = Arc::new(PolicyEngine::new());
+        let (_signal_tx, mut signal_rx) = signal_channel(16);
+
+        let result = execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut thread,
+            &llm_dyn,
+            &effects,
+            &leases,
+            &policy,
+            &mut signal_rx,
+            &CancellationToken::new(),
+            None,
+            None,
+            None,
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("orchestrator should complete");
+
+        let trace = &llm.trace;
+        ErrorStreakOutcome {
+            requests: trace.requests.load(Ordering::SeqCst),
+            warning_requests: trace
+                .warning_requests
+                .lock()
+                .expect("trace lock")
+                .clone(),
+            outcome: result.outcome,
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_error_terminal_after_recovered_streak_reports_truthfully() {
+        // WI#1197: the only warning was consumed by the first streak's
+        // recovery, which succeeded. The second streak stops at the same
+        // limit with no recovery turn of its own, so the headline must not
+        // claim a failed final recovery attempt.
+        let failed_step = error_without_failed_work_step();
+        let recovered_step = LlmResponse::Code {
+            code: "result = 'ok'".into(),
+            content: None,
+        };
+        let result = run_error_streak_case(
+            vec![
+                failed_step.clone(),
+                failed_step.clone(),
+                recovered_step.clone(),
+                failed_step.clone(),
+                failed_step.clone(),
+                LlmResponse::Text("streak finished".into()),
+            ],
+            Some(2),
+        )
+        .await;
+
+        assert_eq!(result.requests, 5, "second streak must stop at the limit");
+        assert_eq!(
+            result.warning_requests,
+            vec![2],
+            "the one-shot warning belongs to the first streak's recovery turn"
+        );
+        let ThreadOutcome::Failed { kind, error } = result.outcome else {
+            panic!("expected consecutive_errors failure, got {:?}", result.outcome);
+        };
+        assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
+        assert!(
+            error.contains("Code execution kept failing and the earlier recovery did not prevent a new failure streak."),
+            "second-streak headline must describe the streak, not a failed recovery: {error}"
+        );
+        assert!(
+            !error.contains("after a final recovery attempt"),
+            "the final recovery attempt succeeded and belongs to the earlier streak: {error}"
+        );
+        assert!(error.contains("max_consecutive_errors=2"));
+    }
+
+    #[tokio::test]
+    async fn consecutive_error_terminal_after_failed_recovery_still_reports_failed_attempt() {
+        // Control: error x2 trips the warning, the recovery step errors
+        // again, and the terminal fires with no second model request. The
+        // original headline stays truthful here.
+        let failed_step = error_without_failed_work_step();
+        let result =
+            run_error_streak_case(vec![failed_step.clone(); 3], Some(2)).await;
+
+        assert_eq!(result.requests, 3);
+        assert_eq!(
+            result.warning_requests,
+            vec![2],
+            "the warning rides the third request, the final recovery turn"
+        );
+        let ThreadOutcome::Failed { kind, error } = result.outcome else {
+            panic!("expected consecutive_errors failure, got {:?}", result.outcome);
+        };
+        assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
+        assert!(error.contains("Code execution kept failing after a final recovery attempt."));
+        assert!(error.contains("max_consecutive_errors=2"));
+    }
+
+    #[tokio::test]
+    async fn recovered_streak_then_clean_recovery_completes() {
+        // Successful control: a second streak stops at the limit, its one
+        // delivered warning is consumed by a clean recovery, and the thread
+        // completes with the model's final text.
+        let failed_step = error_without_failed_work_step();
+        let recovered_step = LlmResponse::Code {
+            code: "result = 'ok'".into(),
+            content: None,
+        };
+        let result = run_error_streak_case(
+            vec![
+                failed_step.clone(),
+                failed_step.clone(),
+                recovered_step.clone(),
+                failed_step.clone(),
+                failed_step.clone(),
+                recovered_step,
+                LlmResponse::Text("FINAL(task complete)".into()),
+            ],
+            Some(2),
+        )
+        .await;
+
+        assert_eq!(result.requests, 7);
+        assert_eq!(result.warning_requests, vec![2]);
+        let ThreadOutcome::Completed { response } = result.outcome else {
+            panic!("expected completed outcome, got {:?}", result.outcome);
+        };
+        assert_eq!(response.as_deref(), Some("task complete"));
+    }
+
+    #[tokio::test]
+    async fn default_limit_second_streak_after_recovered_first_streak_reports_truthfully() {
+        // The reproduction table's default-limit row (error x5, success,
+        // error x5): 11 requests, the warning only on request 6, and the
+        // same truthful second-streak headline.
+        let failed_step = error_without_failed_work_step();
+        let recovered_step = LlmResponse::Code {
+            code: "result = 'ok'".into(),
+            content: None,
+        };
+        let mut script = Vec::new();
+        script.extend(std::iter::repeat_n(failed_step.clone(), 5));
+        script.push(recovered_step.clone());
+        script.extend(std::iter::repeat_n(failed_step.clone(), 5));
+        let result = run_error_streak_case(script, None).await;
+
+        assert_eq!(result.requests, 11);
+        assert_eq!(result.warning_requests, vec![5]);
+        let ThreadOutcome::Failed { kind, error } = result.outcome else {
+            panic!("expected consecutive_errors failure, got {:?}", result.outcome);
+        };
+        assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
+        assert!(error.contains("Code execution kept failing and the earlier recovery did not prevent a new failure streak."));
+        assert!(error.contains("max_consecutive_errors=unset (engine default 5, no setting)"));
     }
 
     // ── __record_skill_usage__ scoped visibility tests ────────────
