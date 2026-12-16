@@ -7064,10 +7064,11 @@ FINAL("unreached")
     }
 
     #[tokio::test]
-    async fn recovered_streak_then_clean_recovery_completes() {
-        // Successful control: a second streak stops at the limit, its one
-        // delivered warning is consumed by a clean recovery, and the thread
-        // completes with the model's final text.
+    async fn recovered_streak_then_sublimit_still_completes() {
+        // Successful control from the WI#1197 table: error x2, success,
+        // error, success, then final text (6 requests, one warning). The
+        // second streak never reaches the limit again, so the recovered
+        // first streak must not distort normal completion.
         let failed_step = error_without_failed_work_step();
         let recovered_step = LlmResponse::Code {
             code: "result = 'ok'".into(),
@@ -7079,7 +7080,6 @@ FINAL("unreached")
                 failed_step.clone(),
                 recovered_step.clone(),
                 failed_step.clone(),
-                failed_step.clone(),
                 recovered_step,
                 LlmResponse::Text("FINAL(task complete)".into()),
             ],
@@ -7087,7 +7087,7 @@ FINAL("unreached")
         )
         .await;
 
-        assert_eq!(result.requests, 7);
+        assert_eq!(result.requests, 6);
         assert_eq!(result.warning_requests, vec![2]);
         let ThreadOutcome::Completed { response } = result.outcome else {
             panic!("expected completed outcome, got {:?}", result.outcome);
