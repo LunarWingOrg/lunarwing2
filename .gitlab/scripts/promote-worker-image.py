@@ -204,7 +204,9 @@ def verify_scan(expected_target: str) -> dict:
     }
 
 
-def verify_image_config(config: dict, source_sha: str) -> dict:
+def verify_image_config(
+    config: dict, source_sha: str, worker: str = "", input_lines: list[str] | None = None
+) -> dict:
     runtime = config.get("config") or {}
     healthcheck = runtime.get("Healthcheck") or {}
     if not healthcheck.get("Test"):
@@ -214,6 +216,29 @@ def verify_image_config(config: dict, source_sha: str) -> dict:
     labels = runtime.get("Labels") or {}
     if labels.get("org.opencontainers.image.revision") != source_sha:
         raise RuntimeError("candidate image revision label does not match CI_COMMIT_SHA")
+    # WI#1200: the pebble lane's image config now carries the verified
+    # upstream commit in its own metadata, so the protected-candidate check
+    # can compare both provenance values using only the image for the
+    # observed side. The recorded side is the source_ref build input.
+    if worker == "pebble":
+        recorded = next(
+            (line.split(None, 1)[1] for line in (input_lines or [])
+             if line.startswith("source_ref  ")),
+            None,
+        )
+        observed = labels.get("org.lunarwing.pebble.revision")
+        if observed is None:
+            raise RuntimeError(
+                "candidate image has no org.lunarwing.pebble.revision label; "
+                "the upstream commit is not recoverable from the image"
+            )
+        if recorded is None:
+            raise RuntimeError("candidate input manifest records no source_ref")
+        if observed != recorded:
+            raise RuntimeError(
+                f"candidate pebble upstream revision does not match the recorded "
+                f"build input: {observed} != {recorded}"
+            )
     return {
         "rootfs_diff_ids": config.get("rootfs", {}).get("diff_ids", []),
         "entrypoint": runtime["Entrypoint"],
@@ -265,8 +290,10 @@ def promote() -> None:
     if config_result is None:
         raise RuntimeError("candidate config blob was not found")
     config_body, _ = config_result
-    config_summary = verify_image_config(json.loads(config_body), source_sha)
     input_lines = verify_inputs(source_sha)
+    config_summary = verify_image_config(
+        json.loads(config_body), source_sha, worker, input_lines
+    )
     scan_summary = verify_scan(f"{candidate_ref}@{expected_digest}")
 
     existing = client.manifest(promotion_tag, missing_ok=True)
@@ -320,6 +347,39 @@ def self_test() -> None:
         assert RELEASE_TAG_RE.fullmatch(valid)
     for invalid in ("v2.1.0", "v2.1.0.0-rc0", "latest", "v2.1.0.0-beta1"):
         assert not RELEASE_TAG_RE.fullmatch(invalid)
+
+    # WI#1200: the pebble promotion gate compares the image's own
+    # org.lunarwing.pebble.revision label with the recorded source_ref build
+    # input — observed side from the image config only. Absent, stale or
+    # missing-label candidates must fail closed.
+    sha = "c" * 40
+    reviewed_ref = "2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b"
+
+    def pebble_config(ref: str | None) -> dict:
+        labels: dict[str, str] = {
+            "org.opencontainers.image.revision": sha,
+            "org.opencontainers.image.toolchain-profile": "false",
+        }
+        if ref is not None:
+            labels["org.lunarwing.pebble.revision"] = ref
+        return {"config": {
+            "Healthcheck": {"Test": ["CMD", "curl", "-f"]},
+            "Entrypoint": ["/usr/local/bin/entrypoint.sh"],
+            "Labels": labels,
+        }}
+
+    pebble_inputs = [f"source_sha  {sha}", f"source_ref  {reviewed_ref}"]
+    verify_image_config(pebble_config(reviewed_ref), sha, "pebble", pebble_inputs)
+    for bad_lines, bad_ref in (
+        (pebble_inputs, None),
+        (pebble_inputs, "f" * 40),
+        ([f"source_sha  {sha}"], reviewed_ref),
+    ):
+        try:
+            verify_image_config(pebble_config(bad_ref), sha, "pebble", bad_lines)
+            raise AssertionError(f"pebble {bad_ref!r} unexpectedly accepted")
+        except RuntimeError:
+            pass
 
     challenge = 'Bearer realm="{0}",service="container_registry"'.format(
         "https://git.example/jwt/auth"
