@@ -1705,6 +1705,18 @@ async fn preflight_action(
 
     if let Err(e) = leases.consume_use(lease.id).await {
         debug!(action = action_name, error = %e, "capability lease unavailable");
+        // The lease was valid at lookup but gone (revoked or exhausted) at
+        // consume time. Emit the denial event here — the missing-lease and
+        // policy branches above do the same — so event consumers can attribute
+        // the failure to this call. Keep it bounded: no arguments, credentials,
+        // or raw backend error text (WI#1198).
+        events.push(EventKind::ActionFailed {
+            step_id: context.step_id,
+            action_name: action_name.into(),
+            call_id: call_id.into(),
+            error: format!("lease unavailable at consume for action '{action_name}'"),
+            params_summary: None,
+        });
         return PreflightResult::Denied(ExtFunctionResult::Error(MontyException::new(
             ExcType::RuntimeError,
             Some(super::capability_lease_unavailable_message(action_name)),
