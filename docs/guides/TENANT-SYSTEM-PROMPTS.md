@@ -59,9 +59,11 @@ can fall back to authorized read scopes. Identity/configuration files never do.
 The gateway carries the initialized owner's bootstrap-completed flag into its
 pooled preview workspace for the same scope.
 
-Group context excludes `MEMORY.md` and profile/onboarding personalization, but
-still includes other identity sources and daily notes. This control previews
-workspace composition; it does not change channel routing or the live engine.
+Group context excludes `MEMORY.md`, both daily-note sections, and
+profile/onboarding personalization, but still includes the other identity
+sources (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`, and hand-written `USER.md`
+sections). This control previews workspace composition; it does not change
+channel routing or the live engine.
 Engine V2 loads both variants at manager initialization — direct context for DMs
 and group context for threads whose `shared_conversation` is set — and selects
 per thread; both use UTC dates. The legacy dispatcher selects group context and
