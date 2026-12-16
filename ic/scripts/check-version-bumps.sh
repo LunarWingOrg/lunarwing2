@@ -114,8 +114,41 @@ fi
 # (WI#1195). Re-scan the unscoped diff for those targets and inject the
 # logical source paths so the bump checks below select the linked extensions
 # exactly like the in-tree ones.
+#
+# Repointed links (WI#1195): the symlink blob at the registered source path
+# changed, so the extension must stay selected even when the delta carries
+# no file under its new target yet — the old target's files vanish while the
+# new side carries files never scanned before.
+REPOINTED_SOURCES=""
+LINKED_ALL=""
 if [[ -n "$PROJECT_PREFIX" ]]; then
     LINKED_ALL=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
+fi
+is_repointed() {
+    local linked_source="$1"
+    if [[ -n "$PROJECT_PREFIX" ]]; then
+        # The merge-base diff can drop the symlink blob change itself (the
+        # link is a tree entry the scoped path filter excludes), so compare
+        # the registered path directly against the base tree instead.
+        local base_blob head_blob
+        base_blob=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$BASE_REF:$(repo_file_path "$linked_source")" 2>/dev/null || true)
+        head_blob=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "HEAD:$(repo_file_path "$linked_source")" 2>/dev/null || true)
+        [[ -n "$base_blob" && -n "$head_blob" && "$base_blob" != "$head_blob" ]]
+    else
+        echo "$CHANGED_FILES" | grep -Fxq "$linked_source"
+    fi
+}
+for linked_registry in registry/tools/*.json registry/channels/*.json; do
+    [[ -f "$linked_registry" ]] || continue
+    linked_source=$(jq -r '.source.dir // empty' "$linked_registry")
+    [[ -n "$linked_source" ]] || continue
+    [[ -L "$linked_source" ]] || continue
+    if is_repointed "$linked_source"; then
+        REPOINTED_SOURCES+="${linked_source}"$'\n'
+    fi
+done
+
+if [[ -n "$PROJECT_PREFIX" ]]; then
     LINKED_CHANGES=""
     for linked_registry in registry/tools/*.json registry/channels/*.json; do
         [[ -f "$linked_registry" ]] || continue
@@ -128,9 +161,23 @@ if [[ -n "$PROJECT_PREFIX" ]]; then
         # ../outside-lane/outside) is still covered by the scoped diff, so
         # mapping it again would double-count its changes.
         [[ -L "$linked_source" ]] || continue
-        # Scan the base-side paths too: a link repointed at a new target
-        # changes the symlink blob itself, and the old target's files vanish
-        # from the new side without ever appearing as additions (WI#1195).
+        if printf '%s\n' "$REPOINTED_SOURCES" | grep -Fxq "$linked_source"; then
+            # The link moved to a new target: files the diff now attributes
+            # to it are part of this delta even though the merge-base diff
+            # can hide them behind the symlink blob change (WI#1195). Map
+            # both directions of the move: deletions from the old target and
+            # additions under the new one.
+            while IFS= read -r linked_path; do
+                [[ "$linked_path" == "$linked_repo_dir"/* ]] || continue
+                LINKED_CHANGES+="${linked_source}/${linked_path#"$linked_repo_dir"/}"$'\n'
+            done <<< "$LINKED_ALL"
+            if [[ -d "$linked_repo_dir" ]]; then
+                while IFS= read -r linked_path; do
+                    LINKED_CHANGES+="${linked_source}/${linked_path}"$'\n'
+                done < <(git -C "$REPO_ROOT" ls-files -- "$linked_repo_dir")
+            fi
+            continue
+        fi
         while IFS= read -r linked_path; do
             [[ "$linked_path" == "$linked_repo_dir"/* ]] || continue
             LINKED_CHANGES+="${linked_source}/${linked_path#"$linked_repo_dir"/}"$'\n'
@@ -250,6 +297,15 @@ version_was_bumped() {
     local highest
     highest=$(printf '%s\n%s\n' "$new" "$old" | sort -V | tail -n1)
     [[ "$highest" == "$new" ]]
+}
+
+# Return 0 when the diff repointed the given linked source at a new target:
+# the symlink blob changed and the new side carries files never scanned
+# before, so the extension must be selected even without file-level deltas
+# under the old target (WI#1195).
+linked_source_repointed() {
+    local source_dir="$1"
+    printf '%s\n' "$REPOINTED_SOURCES" | grep -Fxq "$source_dir"
 }
 
 # Return 0 if every changed file under $1/ is a capabilities sidecar whose
@@ -433,6 +489,15 @@ fi
 
 TOOL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^tools-src/\([^/]*\)/.*|\1|p' | sort -u)
 
+# A repointed linked tool must stay selected even when the delta carries no
+# file under its new target yet (WI#1195).
+if [[ -n "$REPOINTED_SOURCES" ]]; then
+    while IFS= read -r repointed_dir; do
+        [[ "$repointed_dir" == tools-src/* ]] || continue
+        TOOL_NAMES=$(printf '%s\n%s\n' "$TOOL_NAMES" "${repointed_dir#tools-src/}" | grep -v '^$' | sort -u)
+    done <<< "$REPOINTED_SOURCES"
+fi
+
 if [[ -n "$TOOL_NAMES" ]]; then
     echo ""
     echo "=== Tool source changes ==="
@@ -470,6 +535,14 @@ done
 # --- 3. Channel source changes ------------------------------------------------
 
 CHANNEL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^channels-src/\([^/]*\)/.*|\1|p' | sort -u)
+
+# A repointed linked channel must stay selected the same way (WI#1195).
+if [[ -n "$REPOINTED_SOURCES" ]]; then
+    while IFS= read -r repointed_dir; do
+        [[ "$repointed_dir" == channels-src/* ]] || continue
+        CHANNEL_NAMES=$(printf '%s\n%s\n' "$CHANNEL_NAMES" "${repointed_dir#channels-src/}" | grep -v '^$' | sort -u)
+    done <<< "$REPOINTED_SOURCES"
+fi
 
 if [[ -n "$CHANNEL_NAMES" ]]; then
     echo ""
