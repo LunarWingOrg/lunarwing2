@@ -726,16 +726,31 @@ outage, so the daemon no longer retries it at the routine cadence:
 
 - Each chunk's status is classified **before** aggregation, so a mixed batch
   (for example one `204` among two `401`s) logs the failed chunk positions and
-  categories instead of being reported as a success. The relay body is never
-  copied into a diagnostic.
-- After two consecutive credential-rejected sends the daemon escalates once at
-  `error` severity, marks the channel unhealthy (`sending rejected by the
-  relay; the configured credential does not match and needs rotation`, visible
-  through `health_check` and the gateway channel-health endpoint), and parks
-  outgoing broadcasts.
-- A parked broadcast does not call the guest. It re-probes after six hours, or
+  categories instead of being reported as a success. A fully delivered batch
+  stays quiet. The relay body is never copied into a diagnostic; a numeric 5xx
+  status rides along with its failed chunk position so an all-failed aggregate
+  keeps telling 500 from 503.
+- A 401 is only diagnosed as a password mismatch when the relay body carries
+  the documented `{"error":"Invalid password"}` condition. Other 401 causes
+  and 403 (insufficient permissions) get their own `auth_rejected` category —
+  actionable, but not automatically a password problem.
+- The first credential rejection parks outgoing broadcasts; the timed re-probe
+  and any rotation confirm the failure. After three consecutive
+  credential-rejected sends the daemon escalates once at `error` severity and
+  marks the channel unhealthy (`sending rejected by the relay; the configured
+  credential does not match and needs rotation`, visible through `health_check`
+  and the gateway channel-health endpoint). Send health is tracked as its own
+  dimension, so a clean poll can never erase it and a clean send never erases
+  a poll failure.
+- A parked broadcast does not call the guest and is logged at debug, not
+  error: the routine ticker cannot re-enter the rejected send every hour, and
+  the hourly routine log does not fill up with the same line. The one-shot
+  operator alert owns the escalation. The park re-probes after six hours, or
   immediately when the credential is updated, or as soon as a send completes
   without a rejection.
+- A send result that lands after a credential rotation is checked against the
+  revision it was dispatched with: a delayed rejection cannot re-park the new
+  credential and a delayed success cannot clear a newer failure.
 
 Operator recovery — verify the credential privately, without printing it:
 

@@ -941,8 +941,13 @@ const SEND_AUTH_HEALTH_PREFIX: &str = "[health] credential-rejected:";
 const POLL_FAILURE_HEALTH_THRESHOLD: u32 = 3;
 const POLL_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 /// Consecutive credential-rejected sends before a broadcast is escalated to the
-/// operator and the channel is marked unhealthy.
-const SEND_AUTH_ESCALATION_THRESHOLD: u32 = 2;
+/// operator and the channel is marked unhealthy. The threshold is three so a
+/// single transient 401 never flaps health: the first two rejections are
+/// actual sends that record and park (the second still reaches the relay),
+/// the third consecutive rejection — by then a timed or rotated re-probe —
+/// confirms the credential is permanently wrong and fires the one-shot
+/// escalation (WI#1187 BBO-1).
+const SEND_AUTH_ESCALATION_THRESHOLD: u32 = 3;
 /// A parked broadcast re-probes at most this often. It must be comfortably
 /// longer than the hourly routine cadence, otherwise the park would re-enter
 /// the same rejected send on every tick; six hours still recovers a credential
@@ -1112,6 +1117,11 @@ pub struct WasmChannel {
     /// credential rejections so a broadcast stops retrying at the routine
     /// cadence instead of 401-ing every hour forever.
     send_auth_park: RwLock<SendAuthPark>,
+
+    /// Overrides `SEND_AUTH_RETRY_INTERVAL` in tests so the timed re-probe can
+    /// be exercised without a six-hour wait. Production keeps `None` and the
+    /// constant interval.
+    send_auth_retry_interval_override: Option<Duration>,
 
     /// Actual credential-rejected send outcomes (rejections, not skipped
     /// broadcasts), composed into `health_check` independently of the poll
@@ -1344,6 +1354,7 @@ impl WasmChannel {
             consecutive_poll_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             auth_failure_logged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             send_auth_park: RwLock::new(SendAuthPark::default()),
+            send_auth_retry_interval_override: None,
             send_auth_credential_revision: RwLock::new(0),
             send_auth_escalated: std::sync::atomic::AtomicBool::new(false),
             send_auth_rejections: std::sync::atomic::AtomicU32::new(0),
@@ -1803,7 +1814,8 @@ impl WasmChannel {
     /// in-flight request: a delayed rejection must not re-park the new
     /// credential and a delayed success must not clear a newer failure.
     fn send_dispatch_is_current(&self, dispatch_revision: u64) -> bool {
-        self.send_dispatch_revision.load(std::sync::atomic::Ordering::Acquire)
+        self.send_dispatch_revision
+            .load(std::sync::atomic::Ordering::Acquire)
             == dispatch_revision
     }
 
@@ -1942,16 +1954,24 @@ impl WasmChannel {
 
         let current_revision = *self.credential_updates.borrow();
         let parked_revision = *self.send_auth_credential_revision.read().await;
+        let retry_interval = self
+            .send_auth_retry_interval_override
+            .unwrap_or(SEND_AUTH_RETRY_INTERVAL);
         let now_ms = epoch_millis();
         let elapsed_ms = now_ms.saturating_sub(park.last_rejection_epoch_ms);
         let credential_changed = parked_revision != current_revision;
-        if credential_changed || elapsed_ms >= SEND_AUTH_RETRY_INTERVAL.as_millis() as u64 {
+        if credential_changed || elapsed_ms >= retry_interval.as_millis() as u64 {
             tracing::info!(
                 channel = %self.name,
                 elapsed_secs = elapsed_ms / 1000,
                 credential_changed,
                 "Re-probing a parked send after a rejected credential"
             );
+            // The re-probe is a fresh dispatch: stamp the current revision so
+            // its result is not dropped as stale by the BBO-5 guard (WI#1187).
+            let revision = *self.credential_updates.borrow();
+            self.send_dispatch_revision
+                .store(revision, std::sync::atomic::Ordering::Release);
             return None;
         }
 
@@ -1963,7 +1983,7 @@ impl WasmChannel {
             reason: format!(
                 "credential rejected by the relay on {} consecutive send(s); delivery is parked and will re-probe in {}s or after the credential changes",
                 park.consecutive_rejections,
-                SEND_AUTH_RETRY_INTERVAL
+                retry_interval
                     .saturating_sub(Duration::from_millis(elapsed_ms))
                     .as_secs()
             ),
@@ -3891,8 +3911,13 @@ impl Channel for WasmChannel {
 
         // Send health is an independent dimension (WI#1187 BBO-2): a clean
         // poll must never erase a rejected send credential, and a clean send
-        // must never erase a poll failure.
-        if self.send_auth_rejections.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        // must never erase a poll failure. Only the escalation threshold
+        // flips externally reported health — a single transient rejection is
+        // counted (so the next broadcast parks) without flapping the report.
+        let rejections = self
+            .send_auth_rejections
+            .load(std::sync::atomic::Ordering::Acquire);
+        if rejections >= SEND_AUTH_ESCALATION_THRESHOLD {
             return Err(ChannelError::HealthCheckFailed {
                 name: self.name.clone(),
                 reason: SEND_AUTH_HEALTH_REASON.to_string(),
@@ -4660,13 +4685,26 @@ mod tests {
     use crate::channels::wasm::schema::ChannelCapabilitiesFile;
     use crate::channels::wasm::wrapper::{
         ChannelStoreData, EmitDispatchContext, GuestLogSignals, HttpResponse,
-        POLL_FAILURE_HEALTH_THRESHOLD, SEND_AUTH_ESCALATION_THRESHOLD, WasmChannel,
-        WasmChannelHealthState, is_weechat_wait_endpoint, resolve_owner_broadcast_target,
-        status_to_wit, uses_owner_broadcast_target,
+        POLL_FAILURE_HEALTH_THRESHOLD, SEND_AUTH_ESCALATION_THRESHOLD, SEND_AUTH_RETRY_INTERVAL,
+        WasmChannel, WasmChannelHealthState, is_weechat_wait_endpoint,
+        resolve_owner_broadcast_target, status_to_wit, uses_owner_broadcast_target,
     };
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
     use crate::tools::wasm::ResourceLimits;
+
+    /// Age the send park past its re-probe interval so the next broadcast
+    /// attempts the relay again (WI#1187 test-only; production waits the real
+    /// `SEND_AUTH_RETRY_INTERVAL`).
+    async fn expire_send_auth_reprobe(channel: &WasmChannel) {
+        let mut park = channel.send_auth_park.write().await;
+        park.last_rejection_epoch_ms = park.last_rejection_epoch_ms.saturating_sub(
+            channel
+                .send_auth_retry_interval_override
+                .unwrap_or(SEND_AUTH_RETRY_INTERVAL)
+                .as_millis() as u64,
+        );
+    }
 
     /// Drive `record_send_auth_signal` the way a completed dispatch does:
     /// stamp the callback's dispatch revision as current first, then record.
@@ -4956,6 +4994,104 @@ mod tests {
     struct RecordedWeechatInput {
         authorization: Option<String>,
         payload: serde_json::Value,
+    }
+
+    /// How the controllable mock relay answers `/api/input` (WI#1187).
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    enum MockRelayScript {
+        /// Answer every send with the relay's documented invalid-password 401.
+        RejectInvalidPassword,
+        /// Accept every send with 204.
+        #[default]
+        Accept,
+    }
+
+    /// Recorded sends plus the current script, so a test can flip the relay's
+    /// behavior mid-run (credential rotation) and assert exact request counts.
+    #[derive(Debug, Default)]
+    struct ControllableMockRelay {
+        inputs: Vec<RecordedWeechatInput>,
+        script: MockRelayScript,
+    }
+
+    impl ControllableMockRelay {
+        fn request_count(&self) -> usize {
+            self.inputs.len()
+        }
+    }
+
+    /// A mock WeeChat relay whose `/api/input` behavior the test controls
+    /// through `Arc<Mutex<ControllableMockRelay>>`. Unlike
+    /// [`start_mock_weechat_relay`] (always accepts except the missing DM
+    /// buffer), this relay can answer the documented invalid-password 401 so
+    /// the real guest classifies a genuine credential rejection (WI#1187).
+    async fn start_controllable_mock_relay() -> (
+        String,
+        Arc<Mutex<ControllableMockRelay>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let state = Arc::new(Mutex::new(ControllableMockRelay::default()));
+        let app = Router::new()
+            .route(
+                "/api/version",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "weechat_version": "test",
+                        "relay_api_version": "2"
+                    }))
+                }),
+            )
+            .route(
+                "/api/buffers",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/input",
+                post(
+                    |State(state): State<Arc<Mutex<ControllableMockRelay>>>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let payload: serde_json::Value = serde_json::from_slice(&body)
+                            .expect("WeeChat input payload should be valid JSON");
+                        let authorization = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let script = {
+                            let mut state = state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            state.inputs.push(RecordedWeechatInput {
+                                authorization,
+                                payload,
+                            });
+                            state.script
+                        };
+                        match script {
+                            MockRelayScript::RejectInvalidPassword => (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                serde_json::json!({"error": "Invalid password"}).to_string(),
+                            ),
+                            MockRelayScript::Accept => {
+                                (axum::http::StatusCode::NO_CONTENT, String::new())
+                            }
+                        }
+                        .into_response()
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Failed to bind controllable mock WeeChat relay");
+        let address = listener.local_addr().expect("Missing mock relay address");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("Controllable mock WeeChat relay failed");
+        });
+        (format!("http://{address}"), state, task)
     }
 
     async fn start_mock_weechat_relay() -> (
@@ -5339,6 +5475,116 @@ mod tests {
             assert!(!authorization.contains("not-a-real-secret"));
         }
 
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_credential_broadcasts_park_and_recover_through_the_relay() {
+        // WI#1187 BBO-3/1 through the real guest: the relay answers /api/input
+        // with the documented invalid-password 401, then the operator rotates
+        // the credential. Request counts must show exactly the attempted sends
+        // (never a guest call while parked), and the channel must recover once
+        // the relay accepts the new credential.
+        require_weechat_wasm!();
+
+        let (relay_url, requests, relay_task) = start_controllable_mock_relay().await;
+        let channel = create_real_weechat_channel(
+            &serde_json::json!({
+                "display_name": "WeeChat",
+                "relay_url": relay_url,
+                "relay_password": "wrong-password",
+                "connection_mode": "http",
+                "ws_adapter_url": "",
+                "dm_policy": "pairing",
+                "group_policy": "allowlist",
+                "max_chunk_length": 420,
+                "poll_interval_seconds": 3
+            })
+            .to_string(),
+        )
+        .await;
+        let _stream = channel
+            .start()
+            .await
+            .expect("WeeChat channel should start against mock relay");
+        channel
+            .call_on_start()
+            .await
+            .expect("WeeChat channel should initialize against mock relay");
+
+        // The relay rejects with the documented invalid-password condition.
+        requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .script = MockRelayScript::RejectInvalidPassword;
+
+        // First actual send: the relay rejects and the channel parks.
+        let rejection = channel
+            .broadcast("irc.libera.#lunarwing", OutgoingResponse::text("first"))
+            .await
+            .expect_err("the relay must reject the wrong password");
+        assert!(
+            rejection.to_string().contains("credential_rejected"),
+            "{rejection}"
+        );
+
+        // A parked broadcast does not reach the relay at all.
+        let skipped = channel
+            .broadcast("irc.libera.#lunarwing", OutgoingResponse::text("skipped"))
+            .await
+            .expect_err("a parked broadcast must not reach the relay");
+        assert!(skipped.to_string().contains("parked"), "{skipped}");
+
+        let attempted = requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .request_count();
+        assert_eq!(attempted, 1, "only actual sends reach the relay, not skips");
+
+        // The timed re-probe attempts the send again: two more actual
+        // rejections, then the escalation threshold fires.
+        expire_send_auth_reprobe(&channel).await;
+        let second = channel
+            .broadcast("irc.libera.#lunarwing", OutgoingResponse::text("second"))
+            .await
+            .expect_err("the re-probe must reject again");
+        assert!(second.to_string().contains("credential_rejected"));
+        expire_send_auth_reprobe(&channel).await;
+        let third = channel
+            .broadcast("irc.libera.#lunarwing", OutgoingResponse::text("third"))
+            .await
+            .expect_err("the third actual send must reject");
+        assert!(third.to_string().contains("credential_rejected"));
+
+        // Escalation fired: health names the rotation.
+        let health = channel
+            .health_check()
+            .await
+            .expect_err("three rejected sends must fail health");
+        assert!(health.to_string().contains("needs rotation"));
+
+        // The operator rotates the credential (which wakes the park
+        // immediately) and the relay starts accepting.
+        requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .script = MockRelayScript::Accept;
+        channel
+            .set_credential("RELAY_PASSWORD", "rotated-password".to_string())
+            .await;
+        channel
+            .broadcast("irc.libera.#lunarwing", OutgoingResponse::text("recovered"))
+            .await
+            .expect("the rotated credential must be accepted");
+        assert!(
+            channel.health_check().await.is_ok(),
+            "a clean send must clear the send-side health"
+        );
+
+        channel
+            .shutdown()
+            .await
+            .expect("WeeChat channel should stop");
         relay_task.abort();
     }
 
@@ -7497,7 +7743,7 @@ mod tests {
         let error = channel
             .health_check()
             .await
-            .expect_err("a rejected send credential must fail health");
+            .expect_err("three rejected sends must fail health");
         assert!(error.to_string().contains("needs rotation"), "{error}");
 
         // A parked broadcast must not reach the guest at all.
@@ -7565,6 +7811,147 @@ mod tests {
         // single transient 401 does not flip externally reported health.
         assert!(channel.send_auth_park_error().await.is_some());
         assert!(channel.health_check().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_clean_poll_cannot_erase_a_rejected_send_credential() {
+        // WI#1187 BBO-2, reviewer ordering: three poll failures → two send
+        // rejections → one clean reply must still report the send problem,
+        // with the poll failure count still at three and no intervening poll.
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+
+        for _ in 0..3 {
+            channel.record_poll_failure(WasmChannelHealthState::PollFailed);
+        }
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            POLL_FAILURE_HEALTH_THRESHOLD
+        );
+        for _ in 0..2 {
+            record_as_current_dispatch(
+                &channel,
+                GuestLogSignals {
+                    degraded: true,
+                    credential_rejected: true,
+                },
+                false,
+            )
+            .await;
+        }
+        // A clean reply (one successful send) clears only the send side.
+        record_as_current_dispatch(&channel, GuestLogSignals::default(), true).await;
+
+        // The send-side dimension is cleared, but the poll dimension survived
+        // untouched: a subsequent clean poll must not have been required, and
+        // the poll failure count is still at threshold.
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            POLL_FAILURE_HEALTH_THRESHOLD,
+            "a clean send must not touch the poll failure count"
+        );
+        assert!(
+            channel.health_check().await.is_err(),
+            "the surviving poll failures must still report"
+        );
+
+        // Conversely a clean poll must never clear a send-side failure.
+        for _ in 0..SEND_AUTH_ESCALATION_THRESHOLD {
+            record_as_current_dispatch(
+                &channel,
+                GuestLogSignals {
+                    degraded: true,
+                    credential_rejected: true,
+                },
+                false,
+            )
+            .await;
+        }
+        channel.reset_poll_health();
+        let error = channel
+            .health_check()
+            .await
+            .expect_err("a rejected send must survive a clean poll")
+            .to_string();
+        assert!(error.contains("needs rotation"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_stale_rejection_after_rotation_does_not_repark_the_new_credential() {
+        // WI#1187 BBO-5: the credential rotates while a send is in flight. The
+        // delayed rejection completed the old request last and must be dropped:
+        // it may neither block the replacement nor flip health.
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        let in_flight_revision = channel.begin_send_dispatch();
+
+        // Rotation completes while the request is still in flight.
+        channel
+            .set_credential("RELAY_PASSWORD", "rotated".to_string())
+            .await;
+        let rejected = GuestLogSignals {
+            degraded: true,
+            credential_rejected: true,
+        };
+        channel
+            .record_send_auth_signal(rejected, false, in_flight_revision)
+            .await;
+
+        assert!(
+            channel.send_auth_park_error().await.is_none(),
+            "a stale rejection must not re-park the rotated credential"
+        );
+        assert!(
+            channel.health_check().await.is_ok(),
+            "a stale rejection must not flip health"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_success_after_rotation_does_not_clear_a_newer_failure() {
+        // WI#1187 BBO-5, second ordering: a rejection lands on the new
+        // credential, then the delayed success of the old request completes.
+        // It must not clear the newer failure.
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        let stale_revision = channel.begin_send_dispatch();
+
+        channel
+            .set_credential("RELAY_PASSWORD", "rotated".to_string())
+            .await;
+        let newer_rejection = channel.begin_send_dispatch();
+        channel
+            .record_send_auth_signal(
+                GuestLogSignals {
+                    degraded: true,
+                    credential_rejected: true,
+                },
+                false,
+                newer_rejection,
+            )
+            .await;
+        assert!(channel.send_auth_park_error().await.is_some());
+
+        // The old request finishes last with success — stale, so dropped.
+        channel
+            .record_send_auth_signal(GuestLogSignals::default(), true, stale_revision)
+            .await;
+
+        assert!(
+            channel.send_auth_park_error().await.is_some(),
+            "a stale success must not clear a newer failure"
+        );
+        assert_eq!(
+            channel
+                .send_auth_rejections
+                .load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "a stale success must not clear the newer send failure count"
+        );
     }
 
     #[tokio::test]
