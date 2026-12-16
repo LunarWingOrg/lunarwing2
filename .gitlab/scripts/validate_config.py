@@ -3621,6 +3621,28 @@ def dockerfile_copy_errors(worker: str, context: str, entries: list[str]) -> lis
     return errors
 
 
+def kimi_test_sources(package: pathlib.Path) -> set[str]:
+    """Map literal node --test suite arguments back to bridge sources."""
+    try:
+        metadata = json.loads(package.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()  # npm owns malformed package metadata
+    scripts = metadata.get("scripts") if isinstance(metadata, dict) else None
+    test = scripts.get("test") if isinstance(scripts, dict) else None
+    if not isinstance(test, str):
+        return set()
+
+    sources = set()
+    for segment in _shell_segments(_shell_tokens(test)):
+        command = _command_word(segment)
+        if not command or posixpath.basename(command[0]) != "node" or "--test" not in command:
+            continue
+        for arg in command[command.index("--test") + 1:]:
+            if arg.endswith("_test.js") and not arg.startswith("--"):
+                sources.add(f"kimicode4lunarwing/scripts/{posixpath.normpath(arg)[:-3]}.ts")
+    return sources
+
+
 def validate_worker_input_manifest(errors: list[str]) -> None:
     """The worker-inputs manifest is the promotion evidence of what went
     into a candidate image (CY-4: build-executed scripts must hash into it).
@@ -3630,8 +3652,8 @@ def validate_worker_input_manifest(errors: list[str]) -> None:
     protected candidate build (sha256sum under `set -eu`). Each worker must
     assign input_files exactly once, with no assignments outside the worker
     blocks (IL-3): the shell must hash the same list this check inspects.
-    For kimi, whose Dockerfile builder stage compiles and runs every
-    `scripts/*.ts` via its in-build test gate, the manifest must additionally
+    For kimi, whose Dockerfile builder stage compiles `scripts/*.ts` and
+    runs the named bridge tests, the manifest must additionally
     cover the fixed build-read set and every on-disk scripts/*.ts, so the Dockerfile's
     `COPY scripts/*.ts` glob cannot silently outgrow the recorded inputs.
     Both OpenCode lanes require the Dockerfile and the local COPY inputs of
@@ -3702,6 +3724,14 @@ def validate_worker_input_manifest(errors: list[str]) -> None:
                 f"kimi worker-inputs manifest omits {relative!r}; the Dockerfile's "
                 "COPY scripts/*.ts makes every bridge source a build input"
             )
+    # Also diagnose stale suite names that have no corresponding .ts file
+    # for the glob above to find. The source-ref verifier runs separately.
+    lane_package = ROOT / "kimicode4lunarwing" / "scripts" / "package.json"
+    for relative in sorted(kimi_test_sources(lane_package) - kimi_inputs):
+        errors.append(
+            f"kimi worker-inputs manifest omits {relative!r}; the in-build "
+            "`npm test` names its compiled suite"
+        )
 
 
 def git_tracked_lockfiles() -> set[str] | None:
