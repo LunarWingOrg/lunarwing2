@@ -260,8 +260,15 @@ fn should_fallback_routine_notification(error: &ChannelError) -> bool {
 }
 
 /// Limit the relay-specific recovery advice to WeeChat authentication errors.
+///
+/// Two shapes reach the routine forwarder: a live rejection, which the
+/// wrapper reports as a typed `AuthFailed` carrying the send-health reason,
+/// and a skip of an already-parked broadcast, which reuses the same reason
+/// text with the park suffix (WI#1187).
 fn is_credential_rejection(error: &ChannelError) -> bool {
-    matches!(error, ChannelError::AuthFailed { name, .. } if name == "weechat")
+    matches!(error, ChannelError::AuthFailed { name, reason, .. }
+        if name == "weechat"
+            && reason.contains("sending rejected by the relay"))
 }
 
 /// Log one routine-notification delivery failure at the right severity.
@@ -3053,14 +3060,23 @@ mod tests {
 
     #[test]
     fn only_a_rejected_credential_is_reported_as_a_credential_failure() {
+        // The live rejection path: the wrapper maps a guest-confirmed
+        // credential rejection to AuthFailed carrying the send-health reason
+        // (WI#1187 review note 1).
         let rejected = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "credential rejected by the relay".to_string(),
+            reason: "sending rejected by the relay; the configured credential does not match and needs rotation".to_string(),
         };
         assert!(is_credential_rejection(&rejected)); // safety: test-only assertion
         assert!(!is_credential_rejection(&ChannelError::AuthFailed {
             name: "xmpp".to_string(),
-            reason: "credentials rejected".to_string(),
+            reason: "sending rejected by the relay".to_string(),
+        }));
+        // A weechat AuthFailed without the credential marker (for example a
+        // poll-authentication failure) is not a relay send rejection.
+        assert!(!is_credential_rejection(&ChannelError::AuthFailed {
+            name: "weechat".to_string(),
+            reason: "/api/wait auth rejected".to_string(),
         }));
 
         // A transient relay outage must stay a plain send failure.
@@ -3075,14 +3091,15 @@ mod tests {
     fn parked_skip_routine_failures_are_quiet_but_rejections_escalate() {
         // WI#1187 BBO-1: an actual rejection logs at error severity; a skip of
         // an already-parked channel (no request was made) must not raise
-        // another error on every hourly tick.
+        // another error on every hourly tick. Both shapes carry the shared
+        // send-health reason; the parked variant appends the park suffix.
         let rejection = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "credential rejected by the relay on 2 consecutive send(s)".to_string(),
+            reason: "sending rejected by the relay; the configured credential does not match and needs rotation".to_string(),
         };
         let parked_skip = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "credential rejected by the relay on 2 consecutive send(s); delivery is parked and will re-probe in 21600s or after the credential changes".to_string(),
+            reason: "sending rejected by the relay; the configured credential does not match and needs rotation; delivery is parked for 21600s or until the credential changes".to_string(),
         };
 
         let mut escalation_logs = 0;

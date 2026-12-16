@@ -733,6 +733,11 @@ outage, so the daemon no longer retries it at the routine cadence:
   the documented `{"error":"Invalid password"}` condition. Other 401 causes
   and 403 (insufficient permissions) get their own `auth_rejected` category —
   actionable, but not automatically a password problem.
+- The routine forwarder distinguishes the two failure shapes from the
+  wrapper: a **live** credential rejection and a **skip of an already-parked**
+  channel are reported with different error types, so the first logs the
+  rotation command at error severity while every hourly skip of the park stays
+  quiet at debug.
 - The first credential rejection parks outgoing broadcasts. After three consecutive
   credential-rejected sends the daemon escalates once at `error` severity and
   marks the channel unhealthy (`sending rejected by the relay; the configured
@@ -746,14 +751,23 @@ outage, so the daemon no longer retries it at the routine cadence:
   operator alert owns the escalation. The park re-probes after six hours, or
   immediately when the credential is updated. A successful reply without a
   credential rejection also clears the park.
-- Only one broadcast can reserve the six-hour probe. A failed probe without
-  a confirmed password mismatch (for example, HTTP 503 or a timeout) breaks
-  the rejection streak and defers the next probe. It does not prove recovery:
-  a previously escalated alert remains active until a clean delivery or
-  rotation. Skipped attempts and typing updates do not count as probes.
+- Only one broadcast can reserve the six-hour probe. Any *inconclusive*
+  probe result — not only the reserved-probe case: an HTTP 503, a transport
+  failure, a guest trap or a reply timeout — breaks the rejection streak and
+  defers the next probe, because none of them is another confirmed password
+  mismatch nor evidence that an escalated problem is fixed. An inconclusive
+  probe does not prove recovery: a previously escalated alert remains active
+  until a clean delivery or rotation. Skipped attempts and typing updates do
+  not count as probes.
 - A send result that lands after a credential rotation is checked against the
   revision it was dispatched with: a delayed rejection cannot re-park the new
-  credential and a delayed success cannot clear a newer failure.
+  credential and a delayed success cannot clear a newer failure. Within one
+  credential revision the gate is latest-dispatch-wins: only the most recent
+  in-flight result may change the park, streak or escalation. The tradeoff is
+  deliberate — two rejections finishing in reverse dispatch order count once,
+  and a late older rejection cannot undo a newer delivery — because the
+  alternative (applying every out-of-order result) lets a stale callback
+  re-park a credential that already recovered.
 
 Operator recovery — verify the credential privately, without printing it:
 

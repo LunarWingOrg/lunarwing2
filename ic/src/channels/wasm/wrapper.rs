@@ -984,6 +984,11 @@ struct SendAuthPark {
     consecutive_rejections: u32,
     retry_at: Option<tokio::time::Instant>,
     escalated: bool,
+    /// Set when the most recently applied dispatch was a credential
+    /// rejection. Lets the broadcast path report a live rejection (which the
+    /// guest surfaces as a callback error) distinctly from a transient send
+    /// failure, so the routine forwarder can classify it (WI#1187 review).
+    last_rejection: bool,
 }
 
 /// A WASM-based channel implementing the Channel trait.
@@ -1456,6 +1461,7 @@ impl WasmChannel {
             SendOutcome::CredentialRejected => {
                 park.retry_at = Some(tokio::time::Instant::now() + SEND_AUTH_RETRY_INTERVAL);
                 park.consecutive_rejections = park.consecutive_rejections.saturating_add(1);
+                park.last_rejection = true;
                 if park.consecutive_rejections >= SEND_AUTH_ESCALATION_THRESHOLD && !park.escalated
                 {
                     park.escalated = true;
@@ -1470,6 +1476,7 @@ impl WasmChannel {
                 park.consecutive_rejections = 0;
                 park.retry_at = None;
                 park.escalated = false;
+                park.last_rejection = false;
             }
             SendOutcome::Inconclusive => {
                 // A 503, guest trap or timeout is neither another confirmed
@@ -1495,10 +1502,29 @@ impl WasmChannel {
         Some(ChannelError::AuthFailed {
             name: self.name.clone(),
             reason: format!(
-                "credential rejected by the relay; delivery is parked for {}s or until the credential changes",
+                "{}; delivery is parked for {}s or until the credential changes",
+                SEND_AUTH_HEALTH_REASON,
                 (deadline - now).as_secs(),
             ),
         })
+    }
+
+    /// Map a broadcast/respond callback failure to the typed channel error.
+    ///
+    /// A guest-confirmed credential rejection keeps its own variant (the
+    /// routine forwarder logs the rotation advice); every other send failure
+    /// stays the generic transient-shaped [`ChannelError::SendFailed`].
+    fn map_send_error(&self, error: WasmChannelError) -> ChannelError {
+        match error {
+            WasmChannelError::CredentialRejected { .. } => ChannelError::AuthFailed {
+                name: self.name.clone(),
+                reason: SEND_AUTH_HEALTH_REASON.to_string(),
+            },
+            other => ChannelError::SendFailed {
+                name: self.name.clone(),
+                reason: other.to_string(),
+            },
+        }
     }
 
     /// Get a snapshot of credentials for use in callbacks.
@@ -2407,12 +2433,21 @@ impl WasmChannel {
             _ => SendOutcome::Inconclusive,
         };
         self.record_send_result(dispatch, delivery).await;
+        let rejected = matches!(delivery, SendOutcome::CredentialRejected);
         let channel_name = self.name.clone();
         match result {
             Ok(Ok((state, outcome))) => {
-                self.callback_delivery()
+                let finished = self
+                    .callback_delivery()
                     .finish("on_respond", state, outcome)
-                    .await
+                    .await;
+                match finished {
+                    // Same typed rejection signal as on_broadcast above.
+                    Ok(()) if rejected => {
+                        Err(WasmChannelError::CredentialRejected { name: channel_name })
+                    }
+                    other => other,
+                }
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
@@ -2526,12 +2561,24 @@ impl WasmChannel {
             _ => SendOutcome::Inconclusive,
         };
         self.record_send_result(dispatch, delivery).await;
+        let rejected = matches!(delivery, SendOutcome::CredentialRejected);
         let channel_name = self.name.clone();
         match result {
             Ok(Ok((state, outcome))) => {
-                self.callback_delivery()
+                let finished = self
+                    .callback_delivery()
                     .finish("on_broadcast", state, outcome)
-                    .await
+                    .await;
+                match finished {
+                    // The guest rejected the relay credential. Report it with
+                    // the same typed error as a parked skip so the routine
+                    // forwarder logs the rotation advice instead of a plain
+                    // transient send failure (WI#1187 review note 1).
+                    Ok(()) if rejected => {
+                        Err(WasmChannelError::CredentialRejected { name: channel_name })
+                    }
+                    other => other,
+                }
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
@@ -3578,10 +3625,7 @@ impl Channel for WasmChannel {
             &response.attachments,
         )
         .await
-        .map_err(|e| ChannelError::SendFailed {
-            name: self.name.clone(),
-            reason: e.to_string(),
-        })?;
+        .map_err(|e| self.map_send_error(e))?;
 
         Ok(())
     }
@@ -3620,10 +3664,7 @@ impl Channel for WasmChannel {
             &response.attachments,
         )
         .await
-        .map_err(|e| ChannelError::SendFailed {
-            name: self.name.clone(),
-            reason: e.to_string(),
-        })
+        .map_err(|e| self.map_send_error(e))
     }
 
     async fn send_status(
@@ -7518,8 +7559,11 @@ mod tests {
             .send_auth_park_error()
             .await
             .expect("parked broadcast must report an error");
+        // The parked skip carries the shared send-health reason plus the
+        // park suffix, so the routine forwarder can classify it (WI#1187).
         assert!(
-            parked.to_string().contains("credential rejected"),
+            parked.to_string().contains("needs rotation")
+                && parked.to_string().contains("delivery is parked"),
             "{parked}"
         );
     }
@@ -7658,6 +7702,38 @@ mod tests {
         let park = channel.send_auth_park.read().await;
         assert_eq!(park.consecutive_rejections, 1);
         assert!(park.retry_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn reverse_order_rejections_count_once_and_later_success_wins() {
+        // WI#1187 review note 2, pinned counter semantics: within one
+        // credential revision only the latest dispatch is applied. Two
+        // rejections finishing in reverse dispatch order count once, and a
+        // late older result cannot undo a newer delivery — a deliberate
+        // tradeoff of the latest-dispatch-wins gate.
+        let channel = create_test_channel();
+        let (_, first) = channel.send_snapshot().await;
+        let (_, second) = channel.send_snapshot().await;
+
+        // The later dispatch completes first, then the older one lands.
+        channel
+            .record_send_result(second, SendOutcome::CredentialRejected)
+            .await;
+        channel
+            .record_send_result(first, SendOutcome::CredentialRejected)
+            .await;
+        {
+            let park = channel.send_auth_park.read().await;
+            assert_eq!(
+                park.consecutive_rejections, 1,
+                "an older rejection arriving after a newer one must not count"
+            );
+        }
+
+        // Reverse the order: a newer delivery landing after an older
+        // rejection clears the state; the older rejection cannot re-park.
+        record_as_current_dispatch(&channel, SendOutcome::Delivered).await;
+        assert!(channel.send_auth_park_error().await.is_none());
     }
 
     #[tokio::test]
