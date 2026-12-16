@@ -164,6 +164,10 @@ pub struct ChannelHostState {
     /// Channel name (for error messages).
     channel_name: String,
 
+    /// The WeeChat guest explicitly reported an invalid relay password
+    /// during this callback. Keep the signal even if the log buffer fills.
+    credential_rejected: bool,
+
     /// Channel capabilities.
     capabilities: ChannelCapabilities,
 
@@ -211,6 +215,7 @@ impl ChannelHostState {
         Self {
             base,
             channel_name: channel_name.into(),
+            credential_rejected: false,
             capabilities,
             emitted_messages: Vec::new(),
             pending_writes: Vec::new(),
@@ -471,7 +476,14 @@ impl ChannelHostState {
         level: LogLevel,
         message: String,
     ) -> Result<(), crate::tools::wasm::WasmError> {
+        self.credential_rejected |= self.channel_name == "weechat"
+            && matches!(level, LogLevel::Warn | LogLevel::Error)
+            && message.starts_with("[health] credential-rejected:");
         self.base.log(level, message)
+    }
+
+    pub(super) fn credential_rejected(&self) -> bool {
+        self.credential_rejected
     }
 
     /// Get current timestamp in milliseconds (delegates to base).

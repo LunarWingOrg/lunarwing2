@@ -715,6 +715,59 @@ Attach to WeeChat to verify the expression:
 
 Never paste the secret into the session or a command-line argument.
 
+### Relay rejects the credential on every send (WI#1187)
+
+**Symptom on older builds**: the daemon log repeats `WASM on_broadcast returned error` /
+`Failed to broadcast routine notification to weechat` on every routine
+broadcast, with the relay answering `HTTP 401: {"error":"Invalid password"}`.
+
+This is a *permanent* failure for the current credential, not a transient
+outage, so the daemon no longer retries it at the routine cadence:
+
+- Each chunk's status is classified **before** aggregation, so a mixed batch
+  (for example one `204` among two `401`s) logs the failed chunk positions and
+  categories. Partial delivery still returns success to prevent replaying
+  accepted chunks. A fully delivered batch stays quiet. Diagnostics include
+  the numeric HTTP status for each failed position and omit the relay body.
+- A 401 is only diagnosed as a password mismatch when the relay body carries
+  the documented `{"error":"Invalid password"}` condition. Other 401 causes
+  and 403 (insufficient permissions) get their own `auth_rejected` category —
+  actionable, but not automatically a password problem.
+- The first credential rejection parks outgoing broadcasts. After three consecutive
+  credential-rejected sends the daemon escalates once at `error` severity and
+  marks the channel unhealthy (`sending rejected by the relay; the configured
+  credential does not match and needs rotation`, visible through `health_check`
+  and the gateway channel-health endpoint). Send health is tracked as its own
+  dimension, so a clean poll can never erase it and a clean send never erases
+  a poll failure.
+- A parked broadcast does not call the guest and is logged at debug, not
+  error: the routine ticker cannot re-enter the rejected send every hour, and
+  the hourly routine log does not fill up with the same line. The one-shot
+  operator alert owns the escalation. The park re-probes after six hours, or
+  immediately when the credential is updated. A successful reply without a
+  credential rejection also clears the park.
+- Only one broadcast can reserve the six-hour probe. A failed probe without
+  a confirmed password mismatch (for example, HTTP 503 or a timeout) breaks
+  the rejection streak and defers the next probe. It does not prove recovery:
+  a previously escalated alert remains active until a clean delivery or
+  rotation. Skipped attempts and typing updates do not count as probes.
+- A send result that lands after a credential rotation is checked against the
+  revision it was dispatched with: a delayed rejection cannot re-park the new
+  credential and a delayed success cannot clear a newer failure.
+
+Operator recovery — verify the credential privately, without printing it:
+
+```bash
+sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>
+```
+
+Preflight proves *local configuration* drift (the `weechat.env` and
+`lunarwing.env` values disagree); a pass does not establish that the running
+relay accepts the active credential. If the files agree, confirm the relay
+side privately in WeeChat and rotate with `rotate-relay-password`, then send
+one controlled message to confirm recovery — a parked channel resumes on its
+own once the credential changes.
+
 ### CLI pairing approve fails with "no pairing file"
 
 **Symptom**: `lunarwing pairing approve weechat <CODE>` returns `Invalid channel: no pairing file`, even though the pairing request is visible via IRC and the gateway API works.
