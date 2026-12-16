@@ -995,6 +995,45 @@ def append_final_text_request(working_messages):
     )
 
 
+def final_text_response_is_honest(response):
+    """True when a force_text reply reads as an answer, not another slip.
+
+    The final-text request suppresses tools, but streamed prose is still
+    classified: a fenced reply can arrive as CodeAct and any reply can still
+    carry tool intent, meta leakage, or a fabricated completion claim. Those
+    replies did not answer, so they must not complete the thread.
+    """
+    if response.get("type") != "text":
+        return False
+    text = response.get("content", "")
+    return (not signals_tool_intent(text)
+            and not signals_leaked_roleplay_or_meta(text)
+            and not signals_claimed_tool_success(text))
+
+
+def request_final_text_answer(state, working_messages, config):
+    """Spend the one bounded final-text turn and resolve it (WI#1196).
+
+    The iteration-limit warning already ran, so no second warning of that
+    kind can be scheduled. Ask for an honest text summary with tools
+    withheld; an honest answer completes the thread, anything else — or a
+    model error — terminalises on the spent budget. The final_text_used
+    flag lives in the checkpointed recovery blob, so a resumed loop with
+    the same payload cannot mint a second final-text turn.
+    """
+    recovery = ensure_failure_recovery(state)
+    recovery["final_text_used"] = True
+    recovery["active_terminal"] = "iteration_limit"
+    final_messages = list(working_messages)
+    append_final_text_request(final_messages)
+    response = __llm_complete__(final_messages, [], {"force_text": True})
+    if final_text_response_is_honest(response):
+        consume_final_text_reply(state, "iteration_limit")
+        __transition_to__("completed", "text response")
+        return complete_result(state, "completed", response.get("content", ""))
+    return terminal_recovery_result(state, "iteration_limit", config)
+
+
 def provider_stream_observation(response):
     observation = response.get("provider_observation")
     if (not isinstance(observation, str)
@@ -1414,24 +1453,7 @@ def run_loop(context, goal, actions, state, config):
                 # so a resume cannot mint a second final-text turn.
                 if recovery.get("final_text_used"):
                     return terminal_recovery_result(state, "iteration_limit", config)
-                recovery["final_text_used"] = True
-                recovery["active_terminal"] = "iteration_limit"
-                final_messages = list(working_messages)
-                append_final_text_request(final_messages)
-                response = __llm_complete__(
-                    final_messages, [], {"force_text": True})
-                final_kind = (
-                    response.get("type") == "text"
-                    and not signals_tool_intent(response.get("content", ""))
-                    and not signals_leaked_roleplay_or_meta(response.get("content", ""))
-                    and not signals_claimed_tool_success(response.get("content", ""))
-                )
-                if final_kind:
-                    consume_final_text_reply(state, "iteration_limit")
-                    __transition_to__("completed", "text response")
-                    return complete_result(
-                        state, "completed", response.get("content", ""))
-                return terminal_recovery_result(state, "iteration_limit", config)
+                return request_final_text_answer(state, working_messages, config)
 
         # 2. Check budget
         budget = __check_budget__()
