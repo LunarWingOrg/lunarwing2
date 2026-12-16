@@ -268,6 +268,34 @@ fn is_credential_rejection(error: &ChannelError) -> bool {
     matches!(error, ChannelError::AuthFailed { .. })
 }
 
+/// Log one routine-notification delivery failure at the right severity.
+///
+/// A credential rejection gets the operator's recovery command at error
+/// severity. A rejection whose reason says the channel is already parked is a
+/// skipped attempt rather than a new rejection — the one-shot escalation lives
+/// in the channel wrapper — so it stays at debug and the hourly routine log
+/// does not fill up with the same line (WI#1187 BBO-1).
+fn log_routine_notification_failure(
+    transient_log: impl FnOnce(),
+    rejection_log: impl FnOnce(),
+    error: &ChannelError,
+) {
+    if is_credential_rejection(error) {
+        let parked_skip = matches!(error, ChannelError::AuthFailed { reason, .. }
+            if reason.contains("delivery is parked"));
+        if parked_skip {
+            tracing::debug!(
+                error = %error,
+                "Routine notification skipped: the channel credential is parked; the operator alert already fired"
+            );
+        } else {
+            rejection_log();
+        }
+    } else {
+        transient_log();
+    }
+}
+
 /// Core dependencies for the agent.
 ///
 /// Bundles the shared components to reduce argument count.
@@ -1119,23 +1147,23 @@ impl Agent {
                                     Err(e) => {
                                         let should_fallback =
                                             should_fallback_routine_notification(&e);
-                                        if is_credential_rejection(&e) {
-                                            tracing::error!(
-                                                channel = %channel,
-                                                user = %user,
-                                                error = %e,
-                                                should_fallback,
-                                                "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
-                                            );
-                                        } else {
-                                            tracing::warn!(
+                                        log_routine_notification_failure(
+                                            || tracing::warn!(
                                                 channel = %channel,
                                                 user = %user,
                                                 error = %e,
                                                 should_fallback,
                                                 "Failed to send routine notification to configured channel"
-                                            );
-                                        }
+                                            ),
+                                            || tracing::error!(
+                                                channel = %channel,
+                                                user = %user,
+                                                error = %e,
+                                                should_fallback,
+                                                "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
+                                            ),
+                                            &e,
+                                        );
                                         if !should_fallback {
                                             continue;
                                         }
@@ -1150,19 +1178,20 @@ impl Agent {
                                 let results = channels.broadcast_all(&user, response).await;
                                 for (ch, result) in results {
                                     if let Err(e) = result {
-                                        if is_credential_rejection(&e) {
-                                            tracing::error!(
-                                                channel = %ch,
-                                                error = %e,
-                                                "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
-                                            );
-                                        } else {
-                                            tracing::warn!(
+                                        let ch = ch.clone();
+                                        log_routine_notification_failure(
+                                            || tracing::warn!(
                                                 "Failed to broadcast routine notification to {}: {}",
                                                 ch,
                                                 e
-                                            );
-                                        }
+                                            ),
+                                            || tracing::error!(
+                                                channel = %ch,
+                                                error = %e,
+                                                "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
+                                            ),
+                                            &e,
+                                        );
                                     }
                                 }
                             }
