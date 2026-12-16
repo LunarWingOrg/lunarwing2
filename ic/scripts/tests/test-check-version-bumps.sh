@@ -479,7 +479,7 @@ output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps
 grep -Fq "Registry version: 0.2.3 -> 0.2.4" <<< "$output"
 grep -Fq "All version checks passed." <<< "$output"
 
-# Restore the original target with the sidecar aligned, ending green.
+# A switch back plus alignment is still a switch to different code.
 sed -i 's/"version": "0.2.3"/"version": "0.2.4"/' \
     "$fixture_root/linked-tool/linked-tool.capabilities.json"
 rm "$fixture_root/ic/tools-src/linked"
@@ -487,7 +487,50 @@ ln -s ../../linked-tool "$fixture_root/ic/tools-src/linked"
 git -C "$fixture_root" add -- ic/tools-src/linked linked-tool
 git -C "$fixture_root" commit -qm "restore the linked tool target"
 base_sha=$(git -C "$fixture_root" rev-parse HEAD~1)
-output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+expect_rejection() {
+    if output=$(run_mr_policy 2>&1); then
+        echo "expected version-policy to reject: $1" >&2
+        exit 1
+    fi
+    grep -Fq "$1" <<< "$output"
+}
+expect_rejection "registry/tools/linked-tool.json version was not bumped"
+sed -i 's/"version": "0.2.4"/"version": "0.2.5"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json" \
+    "$fixture_root/linked-tool/linked-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "bump for switch back"
+output=$(run_mr_policy)
 grep -Fq "All version checks passed." <<< "$output"
+
+# Git usually reports this as one rename. Both packages changed.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+git -C "$fixture_root" mv linked-tool/linked-tool.txt linked-channel/moved.txt
+git -C "$fixture_root" commit -qm "move between registered trees"
+expect_rejection "registry/tools/linked-tool.json version was not bumped"
+grep -Fq "registry/channels/linked-channel.json version was not bumped" <<< "$output"
+
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+printf 'unicode\n' > "$fixture_root/linked-tool/src/café.rs"
+printf 'newline\n' > "$fixture_root/linked-channel/src/"$'two\nlines.rs'
+git -C "$fixture_root" add linked-tool linked-channel
+git -C "$fixture_root" commit -qm "add paths Git quotes"
+expect_rejection "registry/tools/linked-tool.json version was not bumped"
+grep -Fq "registry/channels/linked-channel.json version was not bumped" <<< "$output"
+
+# Neither indirection nor an untracked or external source may supply a pin.
+ln -s linked-tool "$fixture_root/redirect"
+ln -sfn ../../redirect "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" add redirect ic/tools-src/linked
+git -C "$fixture_root" commit -qm "add intermediate link"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+expect_rejection "requires a direct, tracked source"
+mkdir "$fixture_root/untracked"
+cp "$fixture_root/linked-tool/linked-tool.capabilities.json" "$fixture_root/untracked/"
+ln -sfn ../../untracked "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" commit -qam "redirect outside tracked tree"
+expect_rejection "requires a direct, tracked source"
+ln -sfn ../../.. "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" commit -qam "escape repository"
+expect_rejection "requires a direct, tracked source"
 
 echo "check-version-bumps tests passed"

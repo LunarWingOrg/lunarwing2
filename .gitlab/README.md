@@ -645,6 +645,9 @@ host's concurrent builds before retrying manually.
   checker maps changes to their repository targets (and repointed links)
   back to the registered extension, so a source-only edit in the linked
   tree demands the newer pin exactly like an in-tree directory (WI#1195).
+  Use direct relative links to tracked directories in this repository.
+  Both ends of moves count. Repointing a link requires a bump even when
+  the only changed file at the destination aligns its capabilities metadata.
 - Blocking ratchets: `rust-clippy-all` (all-features, `-D warnings`) and
   `architecture-boundaries` (changed-line hard violations only; printed
   full-tree debt counts stay informational). Both run in the full-validation

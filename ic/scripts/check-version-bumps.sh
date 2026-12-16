@@ -28,32 +28,6 @@ repo_file_path() {
     fi
 }
 
-# Repository path of a registry source directory: the project-relative path,
-# with directory symlinks (the linked WeeChat, DarkIRC and Gotify extensions,
-# WI#1195) resolved to their real location outside the project prefix.
-source_repo_path() {
-    local source_dir="$1"
-    local resolved
-    resolved=$(cd "$source_dir" 2>/dev/null && pwd -P) || resolved=""
-    if [[ -z "$resolved" ]]; then
-        # Deleted or dangling link: keep the literal project-relative path.
-        printf '%s' "$source_dir"
-        return
-    fi
-    printf '%s' "${resolved#"$REPO_ROOT"/}"
-}
-
-# Repository path of any project-relative file, prefix-aware, without
-# touching the filesystem.
-repo_file_path() {
-    local file="$1"
-    if [[ -n "$PROJECT_PREFIX" ]]; then
-        printf '%s/%s' "$PROJECT_PREFIX" "$file"
-    else
-        printf '%s' "$file"
-    fi
-}
-
 # --- Determine base branch and changed files ----------------------------------
 
 BASE_BRANCH="${BASE_BRANCH:-}"
@@ -102,91 +76,47 @@ if [[ ",${CHANGE_LABELS}," == *",skip-version-check,"* ]]; then
     exit 0
 fi
 
-if [[ -n "$PROJECT_PREFIX" ]]; then
-    CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only --relative="$PROJECT_PREFIX" "$BASE_REF...HEAD" -- "$PROJECT_PREFIX")
-else
-    CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
-fi
-
-# Registry `source.dir` entries for linked extensions (WeeChat, DarkIRC,
-# Gotify) live behind directory symlinks under `ic/`, and the prefix-scoped
-# diff above cannot see changes to their repository targets outside `ic/`
-# (WI#1195). Re-scan the unscoped diff for those targets and inject the
-# logical source paths so the bump checks below select the linked extensions
-# exactly like the in-tree ones.
-#
-# Repointed links (WI#1195): the symlink blob at the registered source path
-# changed, so the extension must stay selected even when the delta carries
-# no file under its new target yet — the old target's files vanish while the
-# new side carries files never scanned before.
-REPOINTED_SOURCES=""
-LINKED_ALL=""
-if [[ -n "$PROJECT_PREFIX" ]]; then
-    LINKED_ALL=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
-fi
-is_repointed() {
-    local linked_source="$1"
-    if [[ -n "$PROJECT_PREFIX" ]]; then
-        # The merge-base diff can drop the symlink blob change itself (the
-        # link is a tree entry the scoped path filter excludes), so compare
-        # the registered path directly against the base tree instead.
-        local base_blob head_blob
-        base_blob=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$BASE_REF:$(repo_file_path "$linked_source")" 2>/dev/null || true)
-        head_blob=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "HEAD:$(repo_file_path "$linked_source")" 2>/dev/null || true)
-        [[ -n "$base_blob" && -n "$head_blob" && "$base_blob" != "$head_blob" ]]
-    else
-        echo "$CHANGED_FILES" | grep -Fxq "$linked_source"
-    fi
-}
-for linked_registry in registry/tools/*.json registry/channels/*.json; do
-    [[ -f "$linked_registry" ]] || continue
-    linked_source=$(jq -r '.source.dir // empty' "$linked_registry")
-    [[ -n "$linked_source" ]] || continue
-    [[ -L "$linked_source" ]] || continue
-    if is_repointed "$linked_source"; then
-        REPOINTED_SOURCES+="${linked_source}"$'\n'
+# Keep both sides of moves and literal filenames, including embedded newlines.
+# Don't hide a failed Git command behind a process substitution.
+changes=$(mktemp)
+trap 'rm -f "$changes"' EXIT
+git -C "$REPO_ROOT" diff --no-renames --name-only -z "$BASE_REF...HEAD" -- > "$changes"
+mapfile -d '' -t repo_changes < "$changes"
+project_paths=()
+prefix=${PROJECT_PREFIX:+$PROJECT_PREFIX/}
+for path in "${repo_changes[@]}"; do
+    if [[ "$path" == "$prefix"* ]]; then
+        project_paths+=("${path#"$prefix"}")
     fi
 done
 
-if [[ -n "$PROJECT_PREFIX" ]]; then
-    LINKED_CHANGES=""
-    for linked_registry in registry/tools/*.json registry/channels/*.json; do
-        [[ -f "$linked_registry" ]] || continue
-        linked_source=$(jq -r '.source.dir // empty' "$linked_registry")
-        [[ -n "$linked_source" ]] || continue
-        linked_repo_dir=$(source_repo_path "$linked_source")
-        # Only sources behind a real filesystem redirect need mapping: the
-        # prefix-scoped diff cannot see through symlinks. A source that
-        # merely uses `..` while staying a real directory (e.g.
-        # ../outside-lane/outside) is still covered by the scoped diff, so
-        # mapping it again would double-count its changes.
-        [[ -L "$linked_source" ]] || continue
-        if printf '%s\n' "$REPOINTED_SOURCES" | grep -Fxq "$linked_source"; then
-            # The link moved to a new target: files the diff now attributes
-            # to it are part of this delta even though the merge-base diff
-            # can hide them behind the symlink blob change (WI#1195). Map
-            # both directions of the move: deletions from the old target and
-            # additions under the new one.
-            while IFS= read -r linked_path; do
-                [[ "$linked_path" == "$linked_repo_dir"/* ]] || continue
-                LINKED_CHANGES+="${linked_source}/${linked_path#"$linked_repo_dir"/}"$'\n'
-            done <<< "$LINKED_ALL"
-            if [[ -d "$linked_repo_dir" ]]; then
-                while IFS= read -r linked_path; do
-                    LINKED_CHANGES+="${linked_source}/${linked_path}"$'\n'
-                done < <(git -C "$REPO_ROOT" ls-files -- "$linked_repo_dir")
+# A registered link may point directly to a tracked directory elsewhere in
+# this checkout. Reject indirect links rather than silently overlooking a
+# change to an intermediate link. Validate before opening any sidecar.
+declare -A source_roots=()
+map_source() {
+    local source=$1 capabilities=$2 target resolved relative path
+    resolved=$(realpath -e -- "$source") || return 1
+    [[ "$resolved" == "$REPO_ROOT/"* && -d "$resolved" ]] || return 1
+    relative=${resolved#"$REPO_ROOT/"}
+    if [[ -L "$source" ]]; then
+        target=$(readlink -- "$source") || return 1
+        [[ "$target" != /* && "$source" == */* ]] || return 1
+        [[ "$(realpath -ms -- "${source%/*}/$target")" == "$resolved" ]] || return 1
+        [[ "$(git show "HEAD:$(repo_file_path "$source")")" == "$target" ]] || return 1
+        for path in "${repo_changes[@]}"; do
+            if [[ "$path" == "$relative/"* ]]; then
+                project_paths+=("$source/${path#"$relative/"}")
             fi
-            continue
-        fi
-        while IFS= read -r linked_path; do
-            [[ "$linked_path" == "$linked_repo_dir"/* ]] || continue
-            LINKED_CHANGES+="${linked_source}/${linked_path#"$linked_repo_dir"/}"$'\n'
-        done <<< "$LINKED_ALL"
-    done
-    if [[ -n "$LINKED_CHANGES" ]]; then
-        CHANGED_FILES=$(printf '%s\n%s\n' "$CHANGED_FILES" "$LINKED_CHANGES" | grep -v '^$' | sort -u)
+        done
+    else
+        # Literal ../ lanes still participate in unconditional agreement.
+        [[ "$(realpath -ms -- "$source")" == "$resolved" ]] || return 1
     fi
-fi
+    [[ "$capabilities" != */* && ! -L "$resolved/$capabilities" ]] || return 1
+    git -C "$REPO_ROOT" cat-file -e "HEAD:$relative/$capabilities" || return 1
+    source_roots["$source"]=$relative
+}
 
 # --- Helper functions ---------------------------------------------------------
 
@@ -299,15 +229,6 @@ version_was_bumped() {
     [[ "$highest" == "$new" ]]
 }
 
-# Return 0 when the diff repointed the given linked source at a new target:
-# the symlink blob changed and the new side carries files never scanned
-# before, so the extension must be selected even without file-level deltas
-# under the old target (WI#1195).
-linked_source_repointed() {
-    local source_dir="$1"
-    printf '%s\n' "$REPOINTED_SOURCES" | grep -Fxq "$source_dir"
-}
-
 # Return 0 if every changed file under $1/ is a capabilities sidecar whose
 # declared version and WIT pin were brought in line with the unchanged
 # registry entry. Aligning a sidecar with an existing pin — including adding
@@ -316,22 +237,22 @@ linked_source_repointed() {
 capabilities_alignment_only() {
     local source_dir="$1"
     local registry_file="$2"
-    local directory_changes capabilities_file sidecar old_sidecar old_registry
-    directory_changes=$(printf '%s\n' "$CHANGED_FILES" | grep -F "${source_dir}/" || true)
+    local path capabilities_file sidecar old_sidecar old_registry
     capabilities_file=$(jq -r '.source.capabilities // empty' "$registry_file")
     [[ -n "$capabilities_file" ]] || return 1
     sidecar="${source_dir}/${capabilities_file}"
-    [[ "$directory_changes" == "$sidecar" ]] || return 1
+    for path in "${project_paths[@]}"; do
+        # A changed link itself is a release change, even if the only file
+        # changed under its new target is a legitimate alignment (WI#1195).
+        [[ "$path" != "$source_dir" ]] || return 1
+        [[ "$path" != "$source_dir/"* || "$path" == "$sidecar" ]] || return 1
+    done
 
-    # Git cannot resolve a blob through a directory symlink in a commit tree,
-    # so for linked sources read the base sidecar through its resolved
-    # repository path and fall back to the literal project-relative path
-    # (WI#1195 / run 751).
-    old_sidecar=$(git show "$BASE_REF:$(source_repo_path "$source_dir")/${capabilities_file}") \
-        || old_sidecar=$(git show "$BASE_REF:$(repo_file_path "$sidecar")") \
-        || return 1
+    old_sidecar=$(git show "$BASE_REF:${source_roots[$source_dir]}/$capabilities_file") || return 1
     old_registry=$(git show "$BASE_REF:$(repo_file_path "$registry_file")") || return 1
-    jq -e --argjson old "$old_registry"         '.version == $old.version and .wit_version == $old.wit_version' "$registry_file" >/dev/null || return 1
+    jq -e --argjson old "$old_registry" \
+        '.version == $old.version and .wit_version == $old.wit_version and .source == $old.source' \
+        "$registry_file" >/dev/null || return 1
     jq -e --argjson old "$old_sidecar" --slurpfile pin "$registry_file" '
         .version == $pin[0].version and .wit_version == $pin[0].wit_version
         and (.version != $old.version or .wit_version != $old.wit_version)
@@ -365,6 +286,10 @@ for registry_file in registry/tools/*.json registry/channels/*.json; do
     source_dir=$(jq -r '.source.dir // empty' "$registry_file")
     capabilities=$(jq -r '.source.capabilities // empty' "$registry_file")
     [[ -n "$source_dir" && -n "$capabilities" ]] || continue
+    if ! map_source "$source_dir" "$capabilities"; then
+        echo "  ERROR: ${registry_file} requires a direct, tracked source and sidecar inside the repository: ${source_dir}/${capabilities}." >&2
+        exit 1
+    fi
 
     registry_version=$(extract_json_version "$registry_file")
     capabilities_path="${source_dir}/${capabilities}"
@@ -404,7 +329,7 @@ if [[ $ERRORS -eq 0 ]]; then
     echo "  OK: every registry pin matches its source capabilities version."
 fi
 
-if [[ -z "$CHANGED_FILES" ]]; then
+if [[ ${#project_paths[@]} -eq 0 ]]; then
     echo "No changed files detected. Nothing else to check."
     # The agreement loop above runs unconditionally, so it can have recorded
     # errors even though nothing under this project prefix changed. Honour them
@@ -421,12 +346,21 @@ fi
 WIT_TOOL_CHANGED=false
 WIT_CHANNEL_CHANGED=false
 
-if echo "$CHANGED_FILES" | grep -qx 'wit/tool\.wit'; then
-    WIT_TOOL_CHANGED=true
-fi
-if echo "$CHANGED_FILES" | grep -qx 'wit/channel\.wit'; then
-    WIT_CHANNEL_CHANGED=true
-fi
+declare -A changed_sources=()
+for path in "${project_paths[@]}"; do
+    case "$path" in
+        wit/tool.wit) WIT_TOOL_CHANGED=true ;;
+        wit/channel.wit) WIT_CHANNEL_CHANGED=true ;;
+        tools-src/*|channels-src/*)
+            # A source link is a file in Git, with no trailing slash.
+            name=${path#*/}
+            source_dir="${path%%/*}/${name%%/*}"
+            if [[ "$path" == "$source_dir/"* || -L "$source_dir" || -n "${source_roots[$source_dir]+x}" ]]; then
+                changed_sources["$source_dir"]=1
+            fi
+            ;;
+    esac
+done
 
 if $WIT_TOOL_CHANGED; then
     echo ""
@@ -485,77 +419,14 @@ if $WIT_TOOL_CHANGED || $WIT_CHANNEL_CHANGED; then
     echo "  WARNING: WIT interface changed. All published registry extensions should bump their versions for compatibility."
 fi
 
-# --- 2. Tool source changes ---------------------------------------------------
-
-TOOL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^tools-src/\([^/]*\)/.*|\1|p' | sort -u)
-
-# A repointed linked tool must stay selected even when the delta carries no
-# file under its new target yet (WI#1195).
-if [[ -n "$REPOINTED_SOURCES" ]]; then
-    while IFS= read -r repointed_dir; do
-        [[ "$repointed_dir" == tools-src/* ]] || continue
-        TOOL_NAMES=$(printf '%s\n%s\n' "$TOOL_NAMES" "${repointed_dir#tools-src/}" | grep -v '^$' | sort -u)
-    done <<< "$REPOINTED_SOURCES"
-fi
-
-if [[ -n "$TOOL_NAMES" ]]; then
-    echo ""
-    echo "=== Tool source changes ==="
-fi
-
-for tool in $TOOL_NAMES; do
-    SOURCE_DIR="tools-src/${tool}"
+# --- 2. Tool and channel source changes ---------------------------------------
+for SOURCE_DIR in "${!changed_sources[@]}"; do
+    registry_dir="registry/${SOURCE_DIR%%-src/*}"
     echo ""
     echo "  --- ${SOURCE_DIR}/ changed ---"
 
-    if ! REGISTRY_FILE=$(find_registry_file "registry/tools" "$SOURCE_DIR"); then
-        echo "  ERROR: registry/tools entry with source.dir '${SOURCE_DIR}' is required."
-        ERRORS=$((ERRORS + 1))
-        continue
-    fi
-
-    NEW_VER=$(extract_json_version "$REGISTRY_FILE")
-    OLD_VER=$(extract_json_version_base "$REGISTRY_FILE")
-
-    echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
-
-    if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
-        echo "  OK: registry pin unchanged; only the capabilities metadata was aligned to it."
-        continue
-    fi
-
-    if ! version_was_bumped "${NEW_VER}" "${OLD_VER}"; then
-        echo "  ERROR: ${REGISTRY_FILE} version was not bumped (${OLD_VER} -> ${NEW_VER:-<missing>}). Bump the version when changing ${SOURCE_DIR}/."
-        ERRORS=$((ERRORS + 1))
-    else
-        echo "  OK: version bumped."
-    fi
-done
-
-# --- 3. Channel source changes ------------------------------------------------
-
-CHANNEL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^channels-src/\([^/]*\)/.*|\1|p' | sort -u)
-
-# A repointed linked channel must stay selected the same way (WI#1195).
-if [[ -n "$REPOINTED_SOURCES" ]]; then
-    while IFS= read -r repointed_dir; do
-        [[ "$repointed_dir" == channels-src/* ]] || continue
-        CHANNEL_NAMES=$(printf '%s\n%s\n' "$CHANNEL_NAMES" "${repointed_dir#channels-src/}" | grep -v '^$' | sort -u)
-    done <<< "$REPOINTED_SOURCES"
-fi
-
-if [[ -n "$CHANNEL_NAMES" ]]; then
-    echo ""
-    echo "=== Channel source changes ==="
-fi
-
-for channel in $CHANNEL_NAMES; do
-    SOURCE_DIR="channels-src/${channel}"
-    echo ""
-    echo "  --- ${SOURCE_DIR}/ changed ---"
-
-    if ! REGISTRY_FILE=$(find_registry_file "registry/channels" "$SOURCE_DIR"); then
-        echo "  ERROR: registry/channels entry with source.dir '${SOURCE_DIR}' is required."
+    if ! REGISTRY_FILE=$(find_registry_file "$registry_dir" "$SOURCE_DIR"); then
+        echo "  ERROR: ${registry_dir} entry with source.dir '${SOURCE_DIR}' is required."
         ERRORS=$((ERRORS + 1))
         continue
     fi
