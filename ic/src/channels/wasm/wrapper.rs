@@ -41,7 +41,9 @@ use wasmtime::component::{Linker, ResourceTable};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::channels::wasm::capabilities::ChannelCapabilities;
-use crate::channels::wasm::error::{WasmChannelError, WasmSendFailure};
+use crate::channels::wasm::error::{
+    WasmChannelError, WasmExecutionError as ExecutionError, WasmSendFailure,
+};
 use crate::channels::wasm::host::{
     ChannelEmitRateLimiter, ChannelHostState, ChannelWorkspaceStore, EmittedMessage,
     PendingWorkspaceWrite,
@@ -2326,7 +2328,7 @@ impl WasmChannel {
         tracing::info!(channel = %channel_name, "Starting on_respond WASM execution");
 
         let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Result<_, ExecutionError> {
                 // Read attachment files from disk before entering WASM
                 let wit_attachments = read_attachments(&attachments).map_err(|e| {
                     WasmChannelError::CallbackFailed {
@@ -2387,11 +2389,13 @@ impl WasmChannel {
                 // buffer (WI#1191).
                 if let Err(ref err_msg) = wasm_result {
                     tracing::error!(error = %err_msg, "WASM on_respond returned error");
-                    return Err(WasmSendFailure::new(
-                        prepared.name.clone(),
-                        err_msg.clone(),
+                    return Err(ExecutionError::Guest(WasmSendFailure::new(
+                        WasmChannelError::CallbackFailed {
+                            name: prepared.name.clone(),
+                            reason: err_msg.clone(),
+                        },
                         host_state,
-                    ));
+                    )));
                 }
 
                 tracing::info!("on_respond WASM execution completed successfully");
@@ -2410,7 +2414,7 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), mut host_state))) => {
+            Ok(Ok(((), host_state))) => {
                 self.finish_send_callback(&channel_name, "on_respond", host_state)
                     .await?;
                 tracing::debug!(
@@ -2420,17 +2424,20 @@ impl WasmChannel {
                 );
                 Ok(())
             }
-            Ok(Err(failure)) => {
-                if let Some(mut host_state) = failure.host_state {
+            Ok(Err(ExecutionError::Guest(WasmSendFailure {
+                error,
+                host_state,
+            }))) => {
+                if let Some(mut host_state) = host_state {
                     // The guest failed after producing its log buffer; drain
                     // it so the per-part evidence survives (WI#1191).
                     self.log_callback_host_state(&mut host_state);
                     let pending_writes = host_state.take_pending_writes();
                     self.workspace_store.commit_writes(&pending_writes);
                 }
-                Err(failure.into_error())
+                Err(error)
             }
-            Ok(Err(e)) => Err(e),
+            Ok(Err(ExecutionError::Plain(e))) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
                 name: channel_name,
                 callback: "on_respond".to_string(),
@@ -2487,7 +2494,7 @@ impl WasmChannel {
         let attachments = attachments.to_vec();
 
         let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Result<_, ExecutionError> {
                 // Read attachment files from disk
                 let wit_attachments = read_attachments(&attachments).map_err(|e| {
                     WasmChannelError::CallbackFailed {
@@ -2532,13 +2539,13 @@ impl WasmChannel {
 
                 if let Err(ref err_msg) = wasm_result {
                     tracing::error!(error = %err_msg, "WASM on_broadcast returned error");
-                    return Err(WasmSendFailure::new(
+                    return Err(ExecutionError::Guest(WasmSendFailure::new(
                         WasmChannelError::CallbackFailed {
                             name: prepared.name.clone(),
                             reason: err_msg.clone(),
                         },
                         host_state,
-                    ));
+                    )));
                 }
 
                 tracing::info!("on_broadcast WASM execution completed successfully");
@@ -2563,17 +2570,20 @@ impl WasmChannel {
                 );
                 Ok(())
             }
-            Ok(Err(failure)) => {
-                if let Some(mut host_state) = failure.host_state {
+            Ok(Err(ExecutionError::Guest(WasmSendFailure {
+                error,
+                host_state,
+            }))) => {
+                if let Some(mut host_state) = host_state {
                     // The guest failed after producing its log buffer; drain
                     // it so the per-part evidence survives (WI#1191).
                     self.log_callback_host_state(&mut host_state);
                     let pending_writes = host_state.take_pending_writes();
                     self.workspace_store.commit_writes(&pending_writes);
                 }
-                Err(failure.into_error())
+                Err(error)
             }
-            Ok(Err(e)) => Err(e),
+            Ok(Err(ExecutionError::Plain(e))) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
                 name: channel_name,
                 callback: "on_broadcast".to_string(),
@@ -2637,7 +2647,7 @@ impl WasmChannel {
                 // on_status previously never extracted host state, so the
                 // guest's log records, pending writes and any emits were
                 // discarded wholesale (WI#1191).
-                let mut host_state =
+                let host_state =
                     Self::extract_host_state(&mut store, &prepared.name, &capabilities);
                 Ok((host_state, workspace_store))
             })
@@ -2686,7 +2696,7 @@ impl WasmChannel {
         allowed_bridge_origins: SharedBridgeOrigins,
         timeout: Duration,
         wit_update: wit_channel::StatusUpdate,
-        workspace_store: &ChannelWorkspaceStore,
+        workspace_store: &Arc<ChannelWorkspaceStore>,
     ) -> Result<(), WasmChannelError> {
         if prepared.component().is_none() {
             return Ok(());
@@ -2697,6 +2707,7 @@ impl WasmChannel {
         let capabilities = capabilities.clone();
         let credentials_snapshot = credentials.read().await.clone();
         let channel_name_owned = channel_name.to_string();
+        let panic_name = channel_name_owned.clone();
         let workspace_store = Arc::clone(workspace_store);
 
         let result = tokio::time::timeout(timeout, async move {
@@ -2728,7 +2739,7 @@ impl WasmChannel {
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
-                name: channel_name_owned.clone(),
+                name: panic_name,
                 reason: e.to_string(),
             })?
         })
@@ -7230,6 +7241,100 @@ mod tests {
             "test",
             vec![entry(LogLevel::Error, "[health] invalid upstream response")],
         ));
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn send_callback_drains_guest_logs_and_writes() {
+        // WI#1191: the guest's buffered log records and pending workspace
+        // writes must survive a send callback instead of being dropped with
+        // the host state.
+        use crate::tools::wasm::WorkspaceReader;
+
+        let channel = create_test_channel();
+        let mut host_state = ChannelHostState::new("test", channel.capabilities.clone());
+        host_state
+            .log(
+                crate::tools::wasm::LogLevel::Warn,
+                "Failed to send chunk 2 to '#channel': HTTP 401".to_string(),
+            )
+            .expect("logging must be enabled in tests");
+        host_state
+            .workspace_write("wi1191/respond-marker".to_string(), "committed".to_string())
+            .expect("test workspace path must validate");
+
+        channel
+            .finish_send_callback("test", "on_respond", host_state)
+            .await
+            .expect("clean host state must not fail the drain");
+
+        assert!(logs_contain("Failed to send chunk 2"));
+        assert_eq!(
+            channel
+                .workspace_store
+                .read("channels/test/wi1191/respond-marker")
+                .as_deref(),
+            Some("committed"),
+            "pending write must be committed under the channel namespace"
+        );
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn guest_failure_with_host_state_still_drains_logs() {
+        // WI#1191: a total guest failure (WasmSendFailure) carries its host
+        // state out of the blocking task so the per-part evidence is drained
+        // on the error path too.
+        let channel = create_test_channel();
+        let mut host_state = ChannelHostState::new("test", channel.capabilities.clone());
+        host_state
+            .log(
+                crate::tools::wasm::LogLevel::Error,
+                "Failed to queue part 1/1 for 'bob': IRC not connected".to_string(),
+            )
+            .expect("logging must be enabled in tests");
+
+        let failure = crate::channels::wasm::error::WasmSendFailure::new(
+            WasmChannelError::CallbackFailed {
+                name: "test".to_string(),
+                reason: "queued 0 of 1 part(s) to 'bob', then failed".to_string(),
+            },
+            host_state,
+        );
+        let crate::channels::wasm::error::WasmSendFailure { error, host_state } = failure;
+        let error = match host_state {
+            Some(mut host_state) => {
+                channel.log_callback_host_state(&mut host_state);
+                error
+            }
+            None => panic!("WasmSendFailure must carry the host state"),
+        };
+
+        assert!(logs_contain("Failed to queue part 1/1"));
+        assert!(matches!(error, WasmChannelError::CallbackFailed { .. }));
+    }
+
+    #[test]
+    #[traced_test]
+    fn status_drain_forwards_logs_and_returns_writes() {
+        // WI#1191: the typing-repeater status path drains the guest log
+        // buffer and hands pending writes back for committing.
+        let mut host_state =
+            ChannelHostState::new("test", ChannelCapabilities::for_channel("test"));
+        host_state
+            .log(
+                crate::tools::wasm::LogLevel::Debug,
+                "WI1191_STATUS_MARKER".to_string(),
+            )
+            .expect("logging must be enabled in tests");
+        host_state
+            .workspace_write("wi1191/status-marker".to_string(), "committed".to_string())
+            .expect("test workspace path must validate");
+
+        let writes = WasmChannel::drain_status_host_state("test", &mut host_state);
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].path.ends_with("wi1191/status-marker"));
+        assert!(logs_contain("WI1191_STATUS_MARKER"));
     }
 
     #[tokio::test]

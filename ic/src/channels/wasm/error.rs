@@ -111,8 +111,26 @@ impl WasmSendFailure {
             host_state: Some(host_state),
         }
     }
+}
 
-    pub(crate) fn into_error(self) -> WasmChannelError {
-        self.error
+/// Execution error for the send callbacks (on_respond / on_broadcast) whose
+/// guest-result errors need to carry a [`WasmSendFailure`] (WI#1191) while
+/// the surrounding `?` operators still convert plain [`WasmChannelError`]s.
+pub enum WasmExecutionError {
+    /// A plain channel error (trap, panic, workspace read failure, ...).
+    Plain(WasmChannelError),
+    /// A guest-returned error with the extracted host state attached.
+    Guest(WasmSendFailure),
+}
+
+impl From<WasmChannelError> for WasmExecutionError {
+    fn from(error: WasmChannelError) -> Self {
+        WasmExecutionError::Plain(error)
+    }
+}
+
+impl From<WasmSendFailure> for WasmExecutionError {
+    fn from(failure: WasmSendFailure) -> Self {
+        WasmExecutionError::Guest(failure)
     }
 }
