@@ -640,6 +640,11 @@ host's concurrent builds before retrying manually.
   tool's source directory, including metadata or lockfile corrections, also
   needs a registry version newer than `CI_MERGE_REQUEST_DIFF_BASE_SHA`.
   Run `.gitlab/scripts/version-policy.sh` with the actual MR base before push.
+  This also covers the linked extension lanes (WeeChat, DarkIRC, Gotify):
+  their registry `source.dir` entries are symlinks out of `ic/`, and the
+  checker maps changes to their repository targets (and repointed links)
+  back to the registered extension, so a source-only edit in the linked
+  tree demands the newer pin exactly like an in-tree directory (WI#1195).
 - Blocking ratchets: `rust-clippy-all` (all-features, `-D warnings`) and
   `architecture-boundaries` (changed-line hard violations only; printed
   full-tree debt counts stay informational). Both run in the full-validation
