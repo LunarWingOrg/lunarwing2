@@ -90,3 +90,29 @@ impl From<crate::tools::wasm::WasmError> for WasmChannelError {
         WasmChannelError::Compilation(err.to_string())
     }
 }
+
+/// A guest send callback that failed *after* producing host state (WI#1191).
+///
+/// The guest-returned error rides out wrapped with the extracted
+/// [`ChannelHostState`] so the caller can still drain the guest's log buffer
+/// (partial- and total-delivery evidence) before reporting the error.
+pub struct WasmSendFailure {
+    pub(crate) error: WasmChannelError,
+    pub(crate) host_state: Option<crate::channels::wasm::host::ChannelHostState>,
+}
+
+impl WasmSendFailure {
+    pub(crate) fn new(
+        error: WasmChannelError,
+        host_state: crate::channels::wasm::host::ChannelHostState,
+    ) -> Self {
+        Self {
+            error,
+            host_state: Some(host_state),
+        }
+    }
+
+    pub(crate) fn into_error(self) -> WasmChannelError {
+        self.error
+    }
+}

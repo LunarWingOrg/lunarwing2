@@ -41,7 +41,7 @@ use wasmtime::component::{Linker, ResourceTable};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::channels::wasm::capabilities::ChannelCapabilities;
-use crate::channels::wasm::error::WasmChannelError;
+use crate::channels::wasm::error::{WasmChannelError, WasmSendFailure};
 use crate::channels::wasm::host::{
     ChannelEmitRateLimiter, ChannelHostState, ChannelWorkspaceStore, EmittedMessage,
     PendingWorkspaceWrite,
@@ -1810,6 +1810,64 @@ impl WasmChannel {
         })?
     }
 
+    /// Drain a send callback's host state (on_respond / on_broadcast).
+    ///
+    /// The guest records partial-delivery evidence (failed chunk Warn lines,
+    /// per-part Error lines) only in its own log buffer; dropping the state
+    /// discarded it before it reached the daemon log (WI#1191). Pending
+    /// workspace writes and any accepted emits are committed alongside the
+    /// drain. Emits are logged and dispatched before an emit-overflow error
+    /// is reported so an accepted page is never lost with the error
+    /// (same shape as the on_poll WI#850 fix).
+    async fn finish_send_callback(
+        &self,
+        channel_name: &str,
+        callback: &str,
+        mut host_state: ChannelHostState,
+    ) -> Result<(), WasmChannelError> {
+        self.log_callback_host_state(&mut host_state);
+
+        let emitted = host_state.take_emitted_messages();
+        let emits_dropped = host_state.emits_dropped();
+        Self::log_emit_overflow(channel_name, callback, emits_dropped);
+        if !emitted.is_empty() {
+            tracing::debug!(
+                channel = %channel_name,
+                count = emitted.len(),
+                "WASM send callback emitted {} message(s)",
+                emitted.len(),
+            );
+        }
+        if let Err(error) = self.process_emitted_messages(emitted).await {
+            return Err(error);
+        }
+        let pending_writes = host_state.take_pending_writes();
+        self.workspace_store.commit_writes(&pending_writes);
+
+        if emits_dropped > 0 {
+            return Err(WasmChannelError::CallbackFailed {
+                name: channel_name.to_string(),
+                reason: "send callback exceeded the per-callback emit limit".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Drain a status callback's host state on the static (typing-repeater)
+    /// path, which has no name-scoped helpers. Returns the pending workspace
+    /// writes so the caller can commit them; emits are logged and dropped
+    /// (the repeater never has a dispatch channel, and no shipped guest emits
+    /// from on_status today).
+    fn drain_status_host_state(
+        channel_name: &str,
+        host_state: &mut ChannelHostState,
+    ) -> Vec<crate::channels::wasm::host::PendingWorkspaceWrite> {
+        Self::log_callback_entries(channel_name, host_state.take_logs());
+        let pending_writes = host_state.take_pending_writes();
+        Self::log_emit_overflow(channel_name, "on_status", host_state.emits_dropped());
+        pending_writes
+    }
+
     /// Execute the on_start callback.
     ///
     /// Returns the channel configuration for HTTP endpoint registration.
@@ -2313,17 +2371,24 @@ impl WasmChannel {
 
                 tracing::info!(wasm_result = ?wasm_result, "WASM on_respond returned");
 
-                // Check for WASM-level errors
-                if let Err(ref err_msg) = wasm_result {
-                    tracing::error!(error = %err_msg, "WASM on_respond returned error");
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: prepared.name.clone(),
-                        reason: err_msg.clone(),
-                    });
-                }
-
+                // Extract host state before branching on the guest result:
+                // total failures also carry per-part evidence in the guest's
+                // log buffer (WI#1191).
                 let host_state =
                     Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+
+                // Check for WASM-level errors. The error carries the host
+                // state out so the caller can still drain the guest's log
+                // buffer (WI#1191).
+                if let Err(ref err_msg) = wasm_result {
+                    tracing::error!(error = %err_msg, "WASM on_respond returned error");
+                    return Err(WasmSendFailure::new(
+                        prepared.name.clone(),
+                        err_msg.clone(),
+                        host_state,
+                    ));
+                }
+
                 tracing::info!("on_respond WASM execution completed successfully");
                 Ok(((), host_state))
             })
@@ -2340,13 +2405,25 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), _host_state))) => {
+            Ok(Ok(((), mut host_state))) => {
+                self.finish_send_callback(&channel_name, "on_respond", host_state)
+                    .await?;
                 tracing::debug!(
                     channel = %channel_name,
                     message_id = %message_id,
                     "WASM channel on_respond completed"
                 );
                 Ok(())
+            }
+            Ok(Err(failure)) => {
+                if let Some(mut host_state) = failure.host_state {
+                    // The guest failed after producing its log buffer; drain
+                    // it so the per-part evidence survives (WI#1191).
+                    self.log_callback_host_state(&mut host_state);
+                    let pending_writes = host_state.take_pending_writes();
+                    self.workspace_store.commit_writes(&pending_writes);
+                }
+                Err(failure.into_error())
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
@@ -2442,16 +2519,23 @@ impl WasmChannel {
                         Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
                     })?;
 
-                if let Err(ref err_msg) = wasm_result {
-                    tracing::error!(error = %err_msg, "WASM on_broadcast returned error");
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: prepared.name.clone(),
-                        reason: err_msg.clone(),
-                    });
-                }
-
+                // Extract host state before branching on the guest result:
+                // total failures also carry per-part evidence in the guest's
+                // log buffer (WI#1191).
                 let host_state =
                     Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+
+                if let Err(ref err_msg) = wasm_result {
+                    tracing::error!(error = %err_msg, "WASM on_broadcast returned error");
+                    return Err(WasmSendFailure::new(
+                        WasmChannelError::CallbackFailed {
+                            name: prepared.name.clone(),
+                            reason: err_msg.clone(),
+                        },
+                        host_state,
+                    ));
+                }
+
                 tracing::info!("on_broadcast WASM execution completed successfully");
                 Ok(((), host_state))
             })
@@ -2465,12 +2549,24 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), _host_state))) => {
+            Ok(Ok(((), host_state))) => {
+                self.finish_send_callback(&channel_name, "on_broadcast", host_state)
+                    .await?;
                 tracing::debug!(
                     channel = %channel_name,
                     "WASM channel on_broadcast completed"
                 );
                 Ok(())
+            }
+            Ok(Err(failure)) => {
+                if let Some(mut host_state) = failure.host_state {
+                    // The guest failed after producing its log buffer; drain
+                    // it so the per-part evidence survives (WI#1191).
+                    self.log_callback_host_state(&mut host_state);
+                    let pending_writes = host_state.take_pending_writes();
+                    self.workspace_store.commit_writes(&pending_writes);
+                }
+                Err(failure.into_error())
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
