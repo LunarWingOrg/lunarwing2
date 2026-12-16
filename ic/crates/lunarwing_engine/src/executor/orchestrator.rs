@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Mutex;
 
 use monty::{
@@ -5063,15 +5064,8 @@ FINAL(ok)
         thread.transition_to(ThreadState::Running, None).unwrap();
 
         let llm: Arc<dyn LlmBackend> = Arc::new(ScriptedReplyLlm { deltas });
-        let effects: Arc<dyn EffectExecutor> = Arc::new(CountingEffects {
-            actions: vec![test_action_def("echo")],
-            executions: AtomicUsize::new(0),
-        });
+        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
         let leases = Arc::new(LeaseManager::new());
-        leases
-            .grant(thread.id, "tools", GrantedActions::All, None, None)
-            .await
-            .unwrap();
         let policy = Arc::new(PolicyEngine::new());
         let (_signal_tx, mut signal_rx) = signal_channel(16);
         let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<ThreadEvent>(32);
@@ -6291,15 +6285,8 @@ FINAL(ok)
         thread.transition_to(ThreadState::Running, None).unwrap();
 
         let llm: Arc<dyn LlmBackend> = Arc::new(PendingStreamLlm);
-        let effects: Arc<dyn EffectExecutor> = Arc::new(CountingEffects {
-            actions: vec![test_action_def("echo")],
-            executions: AtomicUsize::new(0),
-        });
+        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
         let leases = Arc::new(LeaseManager::new());
-        leases
-            .grant(thread.id, "tools", GrantedActions::All, None, None)
-            .await
-            .unwrap();
         let policy = Arc::new(PolicyEngine::new());
         let (_signal_tx, mut signal_rx) = signal_channel(16);
         let token = CancellationToken::new();
