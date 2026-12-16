@@ -3254,6 +3254,192 @@ mod tests {
         ));
     }
 
+    // WI#1196: a tool-intent slip as the warning's recovery reply must not
+    // swallow the turn. The nudge reaches the model and the next plain
+    // answer completes the thread instead of terminalising as no-progress.
+    #[tokio::test]
+    async fn no_progress_warning_recovers_when_reply_trips_tool_intent_nudge() {
+        let mut responses = (0..3)
+            .map(|index| action_response("test_tool", &format!("call_{index}")))
+            .collect::<Vec<_>>();
+        responses.push(text_response("Let me check the workspace path first."));
+        responses.push(text_response("The workspace path is /tmp/demo and every probe failed."));
+        let results = (0..3)
+            .map(|index| {
+                Ok(ActionResult {
+                    call_id: format!("call_{index}"),
+                    action_name: "test_tool".into(),
+                    output: serde_json::json!({"error": "failed"}),
+                    is_error: true,
+                    duration: Duration::from_millis(1),
+                })
+            })
+            .collect();
+        let llm = Arc::new(MockLlm::new(responses));
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), results, ThreadConfig::default()).await;
+
+        let outcome = exec.run().await.unwrap();
+
+        assert!(matches!(
+            outcome,
+            ThreadOutcome::Completed { response: Some(response) }
+                if response == "The workspace path is /tmp/demo and every probe failed."
+        ));
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests[3]
+                .iter()
+                .any(|m| m.role == MessageRole::System
+                    && m.content.contains("Loop warning: no progress")),
+            "the warning must reach the model before the recovery reply"
+        );
+        assert!(
+            requests[4]
+                .iter()
+                .any(|m| m.role == MessageRole::User
+                    && m.content.contains("did not include any tool calls")),
+            "the tool-intent nudge must reach the model after the warning"
+        );
+    }
+
+    // WI#1196: retry/meta commentary as the recovery reply must also survive
+    // the nudge instead of terminalising the thread as a swallowed turn.
+    #[tokio::test]
+    async fn no_progress_warning_recovers_when_reply_trips_meta_nudge() {
+        let mut responses = (0..3)
+            .map(|index| action_response("test_tool", &format!("call_{index}")))
+            .collect::<Vec<_>>();
+        responses.push(text_response("Oops, that failed. Let me fix it."));
+        responses.push(text_response("Root cause: the tool lease expired. Task blocked."));
+        let results = (0..3)
+            .map(|index| {
+                Ok(ActionResult {
+                    call_id: format!("call_{index}"),
+                    action_name: "test_tool".into(),
+                    output: serde_json::json!({"error": "failed"}),
+                    is_error: true,
+                    duration: Duration::from_millis(1),
+                })
+            })
+            .collect();
+        let llm = Arc::new(MockLlm::new(responses));
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), results, ThreadConfig::default()).await;
+
+        let outcome = exec.run().await.unwrap();
+
+        assert!(matches!(
+            outcome,
+            ThreadOutcome::Completed { response: Some(response) }
+                if response == "Root cause: the tool lease expired. Task blocked."
+        ));
+        assert_eq!(llm.requests().len(), 5);
+    }
+
+    // WI#1196: at the spent iteration limit a nudged recovery reply must
+    // still earn one bounded final-text request before terminalising, and a
+    // fenced/action reply there must not execute or extend the budget.
+    #[tokio::test]
+    async fn iteration_limit_spent_gives_one_bounded_final_text_request() {
+        // Two successful action steps burn max_iterations=2. Step 2 trips
+        // the limit branch and schedules the warning; the intent reply at
+        // the warning turn is nudged instead of swallowed, and step 3's
+        // honest answer completes because the nudged turn consumed the
+        // warning rather than terminalising behind it.
+        let mut responses = (0..2)
+            .map(|index| action_response("test_tool", &format!("call_{index}")))
+            .collect::<Vec<_>>();
+        responses.push(text_response("Let me check the workspace path first."));
+        responses.push(text_response("Checked: every probe failed, best answer follows."));
+        let results = (0..2)
+            .map(|index| {
+                Ok(ActionResult {
+                    call_id: format!("call_{index}"),
+                    action_name: "test_tool".into(),
+                    output: serde_json::json!({"i": index}),
+                    is_error: false,
+                    duration: Duration::from_millis(1),
+                })
+            })
+            .collect();
+        let llm = Arc::new(MockLlm::new(responses));
+        let config = ThreadConfig {
+            max_iterations: 2,
+            ..ThreadConfig::default()
+        };
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), results, config).await;
+
+        let outcome = exec.run().await.unwrap();
+
+        assert!(matches!(
+            outcome,
+            ThreadOutcome::Completed { response: Some(response) }
+                if response == "Checked: every probe failed, best answer follows."
+        ));
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].iter().any(|m| {
+            m.role == MessageRole::System
+                && m.content.contains("final recovery iteration")
+        }));
+        assert!(requests[3].iter().any(|m| {
+            m.role == MessageRole::User
+                && m.content.contains("did not include any tool calls")
+        }));
+    }
+
+    // WI#1196 control: with the final-text reply already spent (the flag
+    // rides the checkpointed recovery blob), the loop must terminalise on
+    // the spent budget instead of minting another final-text turn.
+    #[tokio::test]
+    async fn iteration_limit_spent_with_flag_already_set_terminalises() {
+        // Resumed at step 2 with max_iterations=2: the loop schedules the
+        // limit warning, the reply is a tool-intent slip that trips the
+        // text nudge, and the next iteration hits the limit branch with
+        // final_text_used already true — it must terminalise with no extra
+        // final-text model call.
+        let mut responses = vec![text_response("Let me check the workspace path first.")];
+        let llm = Arc::new(MockLlm::new(responses));
+        let config = ThreadConfig {
+            max_iterations: 2,
+            ..ThreadConfig::default()
+        };
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+        exec.thread.metadata = serde_json::json!({
+            RUNTIME_CHECKPOINT_METADATA_KEY: {
+                "persisted_state": {
+                    "working_messages": [
+                        {"role": "System", "content": "test goal"},
+                        {"role": "Assistant", "content": "Let me check the workspace path first."},
+                        {"role": "User", "content": "You said you would perform an action, but you did not include any tool calls.\nDo NOT describe what you intend to do — actually call the tool now.\nUse the tool_calls mechanism to invoke the appropriate tool."}
+                    ],
+                    "_failure_recovery": {
+                        "schema_version": 1,
+                        "terminal_attempted": ["iteration_limit"],
+                        "pending_terminal": null,
+                        "active_terminal": null,
+                        "final_text_used": true,
+                        "consecutive_failed_work": 0,
+                        "last_failed_actions": []
+                    }
+                },
+                "nudge_count": 1,
+                "consecutive_errors": 0,
+                "compaction_count": 0
+            }
+        });
+        exec.thread.step_count = 2;
+
+        let outcome = exec.run().await.unwrap();
+
+        // The resumed loop re-enters at step 2 with the limit already
+        // reached and the warning spent, so the limit branch terminalises
+        // immediately: no final-text model call, no warning replay.
+        assert_eq!(llm.requests().len(), 0);
+        assert!(matches!(outcome, ThreadOutcome::MaxIterations));
+        assert!(exec.thread.state.is_terminal());
+    }
+
     #[tokio::test]
     async fn stop_signal_exits() {
         // LLM would loop forever, but we send a stop signal
