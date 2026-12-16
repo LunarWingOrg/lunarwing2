@@ -654,10 +654,7 @@ class WorkerVersionPinTests(unittest.TestCase):
         lock.parent.mkdir(parents=True)
         lock.write_text('version = 4\n[[package]]\nname = "worker"\n', encoding="utf-8")
         lock_digest = hashlib.sha256(lock.read_bytes()).hexdigest()
-        self.dockerfiles["PEBBLE_DOCKERFILE"].write_text(
-            f"ARG PEBBLE_REF={self.PEBBLE_REF}\nARG PEBBLE_LOCK_SHA256={lock_digest}\n",
-            encoding="utf-8",
-        )
+        self.write_pebble_dockerfile(lock_digest=lock_digest)
         models = self.root / "opencode4lunarwing/models-dev/api.json"
         models.parent.mkdir(parents=True)
         self.write_models_snapshot('{\n "fixture": true\n}\n')
@@ -695,6 +692,30 @@ class WorkerVersionPinTests(unittest.TestCase):
             opencode2_ref=self.OPENCODE2_REF,
             opencode2_version="v2.1.2",
             kimi_version=self.KIMI_VERSION,
+        )
+
+    def write_pebble_dockerfile(self, lock_digest, ref=None, runtime_steps=None):
+        """WI#1200: pebble's runtime stage must re-declare PEBBLE_REF and
+        stamp it into the image, mirroring the shipped layout — a global ARG
+        plus a builder stage, and a runtime stage with the re-declaration,
+        the label and the ENV read."""
+        ref = ref or self.PEBBLE_REF
+        if runtime_steps is None:
+            runtime_steps = (
+                "ARG PEBBLE_REF\n"
+                'LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" '
+                'org.lunarwing.pebble.revision="${PEBBLE_REF}"\n'
+                'ENV PEBBLE_IMAGE_REF="${PEBBLE_REF}"\n'
+            )
+        body = (
+            f"FROM base AS builder\n"
+            "ARG PEBBLE_REF\n"
+            'RUN test "$(git rev-parse HEAD)" = "${PEBBLE_REF}"\n'
+            f"FROM base AS runtime\n{runtime_steps}"
+        )
+        self.dockerfiles["PEBBLE_DOCKERFILE"].write_text(
+            f"ARG PEBBLE_REF={ref}\nARG PEBBLE_LOCK_SHA256={lock_digest}\n{body}",
+            encoding="utf-8",
         )
 
     def write_kimi_dockerfile(self, version=None, source_ref=None, stages=None):
@@ -1216,6 +1237,76 @@ class WorkerVersionPinTests(unittest.TestCase):
             config.KIMI_DOCKERFILE.read_text(encoding="utf-8"), "KIMI_SOURCE_REF"
         )
         self.assertEqual(config.kimi_source_ref_map_errors(version, source_ref), [])
+
+    # WI#1200: pebble was the only lane whose runtime stage never re-declared
+    # its upstream pin, so the shipped image carried no recoverable commit.
+
+    def test_pebble_runtime_label_is_required(self):
+        # The label is the in-image provenance record; without it the pin
+        # exists only in CI-side artifacts that expire.
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(
+            lock_digest=digest,
+            runtime_steps=(
+                "ARG PEBBLE_REF\n"
+                'ENV PEBBLE_IMAGE_REF="${PEBBLE_REF}"\n'
+            ),
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("must label the image org.lunarwing.pebble.revision" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_pebble_global_only_arg_is_caught(self):
+        # The original defect shape: the runtime stage never re-declares the
+        # global ARG, so a stage-level reader sees an empty value.
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(lock_digest=digest, runtime_steps="RUN true\n")
+        errors = self.errors()
+        self.assertTrue(
+            any("pebble4lunarwing/Dockerfile runtime stage must re-declare "
+                "ARG PEBBLE_REF" in error for error in errors),
+            errors,
+        )
+
+    def test_pebble_redeclared_but_unread_arg_is_caught(self):
+        # Re-declaring without reading it stamps nothing into the image.
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(lock_digest=digest, runtime_steps="ARG PEBBLE_REF\nRUN true\n")
+        errors = self.errors()
+        self.assertTrue(
+            any("runtime stage declares ARG PEBBLE_REF but never reads it" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_pebble_runtime_stage_must_not_override_the_reviewed_pin(self):
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(
+            lock_digest=digest,
+            runtime_steps=(
+                f"ARG PEBBLE_REF={'2' * 40}\n"
+                'LABEL org.lunarwing.pebble.revision="${PEBBLE_REF}"\n'
+            ),
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("overrides the reviewed PEBBLE_REF" in error for error in errors),
+            errors,
+        )
+
+    def test_shipped_pebble_dockerfile_satisfies_the_provenance_checks(self):
+        # The fixtures above are synthetic; this binds them to the real file
+        # so the shipped Dockerfile cannot drift away from them.
+        real = config.PEBBLE_DOCKERFILE.read_text(encoding="utf-8")
+        self.assertEqual(config.pebble_source_ref_stage_errors(real), [])
+        self.assertEqual(config.pebble_source_ref_label_errors(real), [])
 
     def test_kimi_block_must_not_pass_debian_snapshot(self):
         # MR !1627 review HE-7: a DEBIAN_SNAPSHOT build-arg would override
