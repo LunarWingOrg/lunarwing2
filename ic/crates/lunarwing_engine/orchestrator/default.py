@@ -1238,6 +1238,23 @@ def terminal_recovery_result(state, kind, config):
     )
 
 
+def recovery_step_produced_work(failed, results):
+    """Whether a post-warning step did anything usable at all (WI#1197).
+
+    The code-error terminal fires on `had_error` steps that still performed
+    one successful action, so the step's own failure flag cannot judge
+    whether the recovery attempt worked. A step that tripped the
+    no-progress guard, or produced no successful action result, produced
+    no work; anything else did.
+    """
+    if failed:
+        return False
+    for result in results if isinstance(results, list) else []:
+        if isinstance(result, dict) and not result.get("is_error", False):
+            return True
+    return False
+
+
 def observe_work_progress(state, failed, results=None):
     """Track only consecutive failed work; successful work resets detection."""
     recovery = ensure_failure_recovery(state)
@@ -1250,11 +1267,11 @@ def observe_work_progress(state, failed, results=None):
         recovery["active_terminal"] = None
         recovery["consecutive_failed_work"] = 0
         # WI#1197: the active terminal's warning turn was consumed and this
-        # step ran cleanly under it. A successful step means that recovery
-        # attempt succeeded; a failed one means it did not. The class stays
-        # one-shot, but a later streak must be able to tell the operator
-        # which of the two happened.
-        if not failed and isinstance(active, str):
+        # step ran under it. A step that produced no work at all means that
+        # recovery attempt failed; any productive step means it succeeded.
+        # The class stays one-shot, but a later streak must be able to tell
+        # the operator which of the two happened.
+        if not recovery_step_produced_work(failed, results):
             recovered = recovery.setdefault("recovered_terminals", [])
             if active not in recovered:
                 recovered.append(active)
