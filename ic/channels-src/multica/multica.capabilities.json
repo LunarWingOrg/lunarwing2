@@ -16,12 +16,14 @@
             {
                 "name": "multica_url",
                 "prompt": "Multica/Lunartica server URL (e.g. http://localhost:8080)",
-                "optional": false
+                "optional": false,
+                "env": "MULTICA_URL"
             },
             {
                 "name": "workspace_id",
                 "prompt": "Workspace UUID from Multica/Lunartica",
-                "optional": false
+                "optional": false,
+                "env": "MULTICA_WORKSPACE_ID"
             },
             {
                 "name": "daemon_id",
