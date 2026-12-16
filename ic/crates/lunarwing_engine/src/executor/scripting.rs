@@ -4188,10 +4188,14 @@ except Exception as e:
     /// Effects host whose `available_actions` runs a one-shot hook after
     /// reporting the action — the point where the lease can be revoked or
     /// drained, between the lookup and the consume in `preflight_action`.
+    /// One-shot mutation run inside the preflight `available_actions` lookup,
+    /// after the lease was found but before it is consumed.
+    type LookupMutation = Arc<dyn Fn(Arc<LeaseManager>) -> BoxFuture<'static, ()> + Send + Sync>;
+
     struct RevokeDuringLookupEffects {
         leases: Arc<LeaseManager>,
         watch_lease_id: crate::types::capability::LeaseId,
-        hook: Mutex<Option<Arc<dyn Fn(Arc<LeaseManager>) -> BoxFuture<'static, ()> + Send + Sync>>>,
+        hook: Mutex<Option<LookupMutation>>,
         preflight_lookups: std::sync::atomic::AtomicUsize,
     }
 
