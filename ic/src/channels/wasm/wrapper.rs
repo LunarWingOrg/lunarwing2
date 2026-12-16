@@ -957,6 +957,35 @@ impl WasmChannelHealthState {
     }
 }
 
+const SEND_AUTH_ESCALATION_THRESHOLD: u32 = 3;
+const SEND_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const SEND_AUTH_HEALTH_REASON: &str =
+    "sending rejected by the relay; the configured credential does not match and needs rotation";
+
+/// Ordered within one credential revision. A late result must not undo a
+/// more recent decision, even before the next dispatch after rotation.
+#[derive(Clone, Copy)]
+struct SendDispatch {
+    revision: u64,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+enum SendOutcome {
+    CredentialRejected,
+    Delivered,
+    Inconclusive,
+}
+
+#[derive(Default)]
+struct SendAuthPark {
+    next_sequence: u64,
+    last_applied: u64,
+    consecutive_rejections: u32,
+    retry_at: Option<tokio::time::Instant>,
+    escalated: bool,
+}
+
 /// A WASM-based channel implementing the Channel trait.
 #[allow(dead_code)]
 pub struct WasmChannel {
@@ -1020,6 +1049,10 @@ pub struct WasmChannel {
 
     /// Suppresses repeated authentication failure logs until polling recovers.
     auth_failure_logged: Arc<std::sync::atomic::AtomicBool>,
+
+    /// Independent from poll health. Rotation and result application both
+    /// hold this guard while accessing the live credential revision.
+    send_auth_park: RwLock<SendAuthPark>,
 
     /// Registered HTTP endpoints.
     endpoints: RwLock<Vec<RegisteredEndpoint>>,
@@ -1274,6 +1307,7 @@ impl WasmChannel {
             )),
             consecutive_poll_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             auth_failure_logged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            send_auth_park: RwLock::new(SendAuthPark::default()),
             endpoints: RwLock::new(Vec::new()),
             credentials: Arc::new(RwLock::new(HashMap::new())),
             credential_updates,
@@ -1376,22 +1410,95 @@ impl WasmChannel {
 
     /// Set a credential for URL injection and wake authentication-paused polling.
     pub async fn set_credential(&self, name: &str, value: String) {
-        let changed = {
-            let mut credentials = self.credentials.write().await;
-            if credentials
-                .get(name)
-                .is_some_and(|current| current == &value)
-            {
-                false
-            } else {
-                credentials.insert(name.to_string(), value);
-                true
-            }
-        };
-        if changed {
-            self.credential_updates
-                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        let mut credentials = self.credentials.write().await;
+        if credentials.get(name) == Some(&value) {
+            return;
         }
+        // Lock order for both rotation and dispatch: credentials, then park.
+        // No await between publishing the credential, revision and cleared state.
+        let mut park = self.send_auth_park.write().await;
+        credentials.insert(name.to_string(), value);
+        self.credential_updates
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        *park = SendAuthPark::default();
+    }
+
+    async fn send_snapshot(&self) -> (HashMap<String, String>, SendDispatch) {
+        let credentials = self.credentials.read().await;
+        let mut park = self.send_auth_park.write().await;
+        park.next_sequence += 1;
+        let stamp = SendDispatch {
+            revision: *self.credential_updates.borrow(),
+            sequence: park.next_sequence,
+        };
+        (credentials.clone(), stamp)
+    }
+
+    fn validate_send_snapshot(&self, stamp: SendDispatch) -> Result<(), WasmChannelError> {
+        if stamp.revision != *self.credential_updates.borrow() {
+            return Err(WasmChannelError::CallbackFailed {
+                name: self.name.clone(),
+                reason: "credential changed during send preparation".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn record_send_result(&self, stamp: SendDispatch, result: SendOutcome) {
+        let mut park = self.send_auth_park.write().await;
+        if stamp.revision != *self.credential_updates.borrow()
+            || stamp.sequence <= park.last_applied
+        {
+            return;
+        }
+        park.last_applied = stamp.sequence;
+        match result {
+            SendOutcome::CredentialRejected => {
+                park.retry_at = Some(tokio::time::Instant::now() + SEND_AUTH_RETRY_INTERVAL);
+                park.consecutive_rejections = park.consecutive_rejections.saturating_add(1);
+                if park.consecutive_rejections >= SEND_AUTH_ESCALATION_THRESHOLD && !park.escalated
+                {
+                    park.escalated = true;
+                    tracing::error!(
+                        channel = %self.name,
+                        consecutive_rejections = park.consecutive_rejections,
+                        "WeeChat relay rejected the channel credential repeatedly; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
+                    );
+                }
+            }
+            SendOutcome::Delivered => {
+                park.consecutive_rejections = 0;
+                park.retry_at = None;
+                park.escalated = false;
+            }
+            SendOutcome::Inconclusive => {
+                // A 503, guest trap or timeout is neither another confirmed
+                // rejection nor evidence that an escalated problem is fixed.
+                park.consecutive_rejections = 0;
+                if park.retry_at.is_some() {
+                    park.retry_at = Some(tokio::time::Instant::now() + SEND_AUTH_RETRY_INTERVAL);
+                }
+            }
+        }
+    }
+
+    async fn send_auth_park_error(&self) -> Option<ChannelError> {
+        let mut park = self.send_auth_park.write().await;
+        let deadline = park.retry_at?;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            // Reserve the interval before yielding, even if the caller is
+            // cancelled before the probe returns.
+            park.retry_at = Some(now + SEND_AUTH_RETRY_INTERVAL);
+            return None;
+        }
+        Some(ChannelError::AuthFailed {
+            name: self.name.clone(),
+            reason: format!(
+                "credential rejected by the relay; delivery is parked for {}s or until the credential changes",
+                (deadline - now).as_secs(),
+            ),
+        })
     }
 
     /// Get a snapshot of credentials for use in callbacks.
@@ -1886,16 +1993,6 @@ impl WasmChannel {
             "call_on_http_request invoked (webhook received)"
         );
 
-        // Log the body for debugging (truncated at char boundary)
-        if let Ok(body_str) = std::str::from_utf8(body) {
-            let truncated = if body_str.chars().count() > 1000 {
-                format!("{}...", body_str.chars().take(1000).collect::<String>())
-            } else {
-                body_str.to_string()
-            };
-            tracing::debug!(body = %truncated, "Webhook request body");
-        }
-
         // Log credentials state (without values)
         let creds = self.get_credentials().await;
         tracing::info!(
@@ -1969,11 +2066,8 @@ impl WasmChannel {
                     .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
 
                 let response = convert_http_response(wit_response);
-                let mut host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-
-                let pending_writes = host_state.take_pending_writes();
-                Ok((response, host_state, pending_writes))
+                let state = Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                Ok((response, state))
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
@@ -1985,22 +2079,10 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok((response, mut host_state, pending_writes))) => {
-                // Process emitted messages before checking the overflow so an
-                // over-limit webhook callback still delivers what it accepted
-                // and persists its pending writes instead of losing the whole
-                // batch (WI#850).
-                let emitted = host_state.take_emitted_messages();
-                let emits_dropped = host_state.emits_dropped();
-                Self::log_emit_overflow(&channel_name, "on_http_request", emits_dropped);
-                self.process_emitted_messages(emitted).await?;
-                self.workspace_store.commit_writes(&pending_writes);
-                if emits_dropped > 0 {
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: channel_name,
-                        reason: "on_http_request exceeded the per-callback emit limit".to_string(),
-                    });
-                }
+            Ok(Ok((response, state))) => {
+                self.callback_delivery()
+                    .finish("on_http_request", state, Ok(()))
+                    .await?;
 
                 tracing::debug!(
                     channel = %channel_name,
@@ -2241,7 +2323,7 @@ impl WasmChannel {
         let capabilities = Self::inject_workspace_reader(&self.capabilities, &self.workspace_store);
         let timeout = self.runtime.config().callback_timeout;
         let channel_name = self.name.clone();
-        let credentials = self.get_credentials().await;
+        let (credentials, dispatch) = self.send_snapshot().await;
         let host_credentials = resolve_channel_host_credentials(
             &self.name,
             &self.capabilities,
@@ -2249,6 +2331,7 @@ impl WasmChannel {
             &self.owner_scope_id,
         )
         .await;
+        self.validate_send_snapshot(dispatch)?;
         let pairing_store = self.pairing_store.clone();
         let allowed_bridge_origins = self.allowed_bridge_origins.clone();
 
@@ -2295,13 +2378,6 @@ impl WasmChannel {
                     attachments: wit_attachments,
                 };
 
-                // Truncate at char boundary for logging (avoid panic on multi-byte UTF-8)
-                let content_preview: String = content.chars().take(50).collect();
-                tracing::info!(
-                    content_preview = %content_preview,
-                    "Calling WASM on_respond"
-                );
-
                 // Call on_respond using the generated typed interface
                 let channel_iface = instance.lunarwing_agent_channel();
                 let wasm_result = channel_iface
@@ -2311,21 +2387,8 @@ impl WasmChannel {
                         Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
                     })?;
 
-                tracing::info!(wasm_result = ?wasm_result, "WASM on_respond returned");
-
-                // Check for WASM-level errors
-                if let Err(ref err_msg) = wasm_result {
-                    tracing::error!(error = %err_msg, "WASM on_respond returned error");
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: prepared.name.clone(),
-                        reason: err_msg.clone(),
-                    });
-                }
-
-                let host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-                tracing::info!("on_respond WASM execution completed successfully");
-                Ok(((), host_state))
+                let state = Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                Ok((state, wasm_result))
             })
             .await
             .map_err(|e| {
@@ -2338,15 +2401,18 @@ impl WasmChannel {
         })
         .await;
 
+        let delivery = match &result {
+            Ok(Ok((state, _))) if state.credential_rejected() => SendOutcome::CredentialRejected,
+            Ok(Ok((_, Ok(())))) => SendOutcome::Delivered,
+            _ => SendOutcome::Inconclusive,
+        };
+        self.record_send_result(dispatch, delivery).await;
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), _host_state))) => {
-                tracing::debug!(
-                    channel = %channel_name,
-                    message_id = %message_id,
-                    "WASM channel on_respond completed"
-                );
-                Ok(())
+            Ok(Ok((state, outcome))) => {
+                self.callback_delivery()
+                    .finish("on_respond", state, outcome)
+                    .await
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
@@ -2388,7 +2454,7 @@ impl WasmChannel {
         let capabilities = Self::inject_workspace_reader(&self.capabilities, &self.workspace_store);
         let timeout = self.runtime.config().callback_timeout;
         let channel_name = self.name.clone();
-        let credentials = self.get_credentials().await;
+        let (credentials, dispatch) = self.send_snapshot().await;
         let host_credentials = resolve_channel_host_credentials(
             &self.name,
             &self.capabilities,
@@ -2396,6 +2462,7 @@ impl WasmChannel {
             &self.owner_scope_id,
         )
         .await;
+        self.validate_send_snapshot(dispatch)?;
         let pairing_store = self.pairing_store.clone();
         let allowed_bridge_origins = self.allowed_bridge_origins.clone();
 
@@ -2442,18 +2509,8 @@ impl WasmChannel {
                         Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
                     })?;
 
-                if let Err(ref err_msg) = wasm_result {
-                    tracing::error!(error = %err_msg, "WASM on_broadcast returned error");
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: prepared.name.clone(),
-                        reason: err_msg.clone(),
-                    });
-                }
-
-                let host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-                tracing::info!("on_broadcast WASM execution completed successfully");
-                Ok(((), host_state))
+                let state = Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                Ok((state, wasm_result))
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
@@ -2463,14 +2520,18 @@ impl WasmChannel {
         })
         .await;
 
+        let delivery = match &result {
+            Ok(Ok((state, _))) if state.credential_rejected() => SendOutcome::CredentialRejected,
+            Ok(Ok((_, Ok(())))) => SendOutcome::Delivered,
+            _ => SendOutcome::Inconclusive,
+        };
+        self.record_send_result(dispatch, delivery).await;
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), _host_state))) => {
-                tracing::debug!(
-                    channel = %channel_name,
-                    "WASM channel on_broadcast completed"
-                );
-                Ok(())
+            Ok(Ok((state, outcome))) => {
+                self.callback_delivery()
+                    .finish("on_broadcast", state, outcome)
+                    .await
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
@@ -2488,144 +2549,33 @@ impl WasmChannel {
         status: &StatusUpdate,
         metadata: &serde_json::Value,
     ) -> Result<(), WasmChannelError> {
-        // If no WASM bytes, do nothing (for testing)
-        if self.prepared.component().is_none() {
-            return Ok(());
-        }
-
-        let runtime = Arc::clone(&self.runtime);
-        let prepared = Arc::clone(&self.prepared);
-        let capabilities = Self::inject_workspace_reader(&self.capabilities, &self.workspace_store);
-        let timeout = self.runtime.config().callback_timeout;
-        let channel_name = self.name.clone();
-        let credentials = self.get_credentials().await;
-        let host_credentials = resolve_channel_host_credentials(
-            &self.name,
-            &self.capabilities,
-            self.secrets_store.as_deref(),
-            &self.owner_scope_id,
-        )
-        .await;
-        let pairing_store = self.pairing_store.clone();
-        let allowed_bridge_origins = self.allowed_bridge_origins.clone();
-
-        let Some(wit_update) = status_to_wit(status, metadata) else {
+        let Some(update) = status_to_wit(status, metadata) else {
             return Ok(());
         };
+        self.status_context().execute_status(update).await
+    }
 
-        let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut store = Self::create_store(
-                    &runtime,
-                    &prepared,
-                    &capabilities,
-                    credentials,
-                    host_credentials,
-                    pairing_store,
-                    allowed_bridge_origins,
-                )?;
-                let instance = Self::instantiate_component(&runtime, &prepared, &mut store)?;
-
-                let channel_iface = instance.lunarwing_agent_channel();
-                channel_iface
-                    .call_on_status(&mut store, &wit_update)
-                    .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
-
-                Ok(())
-            })
-            .await
-            .map_err(|e| WasmChannelError::ExecutionPanicked {
-                name: channel_name.clone(),
-                reason: e.to_string(),
-            })?
-        })
-        .await;
-
-        match result {
-            Ok(Ok(())) => {
-                tracing::debug!(
-                    channel = %self.name,
-                    "WASM channel on_status completed"
-                );
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(WasmChannelError::Timeout {
-                name: self.name.clone(),
-                callback: "on_status".to_string(),
-            }),
+    fn status_context(&self) -> StatusContext {
+        StatusContext {
+            runtime: self.runtime.clone(),
+            prepared: self.prepared.clone(),
+            capabilities: Self::inject_workspace_reader(&self.capabilities, &self.workspace_store),
+            credentials: self.credentials.clone(),
+            secrets_store: self.secrets_store.clone(),
+            pairing_store: self.pairing_store.clone(),
+            allowed_bridge_origins: self.allowed_bridge_origins.clone(),
+            delivery: self.callback_delivery(),
         }
     }
 
-    /// Execute a single on_status callback with a fresh WASM instance.
-    ///
-    /// Static method for use by the background typing repeat task (which
-    /// doesn't have access to `&self`).
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_status(
-        channel_name: &str,
-        runtime: &Arc<WasmChannelRuntime>,
-        prepared: &Arc<PreparedChannelModule>,
-        capabilities: &ChannelCapabilities,
-        credentials: &RwLock<HashMap<String, String>>,
-        host_credentials: Vec<ResolvedHostCredential>,
-        pairing_store: Arc<PairingStore>,
-        allowed_bridge_origins: SharedBridgeOrigins,
-        timeout: Duration,
-        wit_update: wit_channel::StatusUpdate,
-    ) -> Result<(), WasmChannelError> {
-        if prepared.component().is_none() {
-            return Ok(());
-        }
-
-        let runtime = Arc::clone(runtime);
-        let prepared = Arc::clone(prepared);
-        let capabilities = capabilities.clone();
-        let credentials_snapshot = credentials.read().await.clone();
-        let channel_name_owned = channel_name.to_string();
-
-        let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut store = Self::create_store(
-                    &runtime,
-                    &prepared,
-                    &capabilities,
-                    credentials_snapshot,
-                    host_credentials,
-                    pairing_store,
-                    allowed_bridge_origins,
-                )?;
-                let instance = Self::instantiate_component(&runtime, &prepared, &mut store)?;
-
-                let channel_iface = instance.lunarwing_agent_channel();
-                channel_iface
-                    .call_on_status(&mut store, &wit_update)
-                    .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
-
-                Ok(())
-            })
-            .await
-            .map_err(|e| WasmChannelError::ExecutionPanicked {
-                name: channel_name_owned.clone(),
-                reason: e.to_string(),
-            })?
-        })
-        .await;
-
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(WasmChannelError::Timeout {
-                name: channel_name.to_string(),
-                callback: "on_status".to_string(),
-            }),
-        }
-    }
-
-    /// Cancel the background typing indicator task if running.
+    /// Stop repeating the previous typing indicator.
     async fn cancel_typing_task(&self) {
-        if let Some(handle) = self.typing_task.write().await.take() {
+        let handle = self.typing_task.write().await.take();
+        if let Some(handle) = handle {
             handle.abort();
+            // A repeat may already be finishing on another executor thread.
+            // Let its async side exit before publishing a newer status.
+            let _ = handle.await;
         }
     }
 
@@ -2679,25 +2629,7 @@ impl WasmChannel {
                     );
                 }
 
-                // Spawn background repeater
-                let channel_name = self.name.clone();
-                let runtime = Arc::clone(&self.runtime);
-                let prepared = Arc::clone(&self.prepared);
-                let capabilities =
-                    Self::inject_workspace_reader(&self.capabilities, &self.workspace_store);
-                let credentials = self.credentials.clone();
-                // Pre-resolve host credentials once for the lifetime of the repeater.
-                // Channels tokens rarely change, so a snapshot per-repeater is correct.
-                let repeater_host_credentials = resolve_channel_host_credentials(
-                    &self.name,
-                    &self.capabilities,
-                    self.secrets_store.as_deref(),
-                    &self.owner_scope_id,
-                )
-                .await;
-                let pairing_store = self.pairing_store.clone();
-                let allowed_bridge_origins = self.allowed_bridge_origins.clone();
-                let callback_timeout = self.runtime.config().callback_timeout;
+                let context = self.status_context();
                 let Some(wit_update) = status_to_wit(&status, metadata) else {
                     return Ok(());
                 };
@@ -2710,25 +2642,12 @@ impl WasmChannel {
                     loop {
                         interval.tick().await;
 
-                        let wit_update_clone = clone_wit_status_update(&wit_update);
-                        let hc = repeater_host_credentials.clone();
-
-                        if let Err(e) = Self::execute_status(
-                            &channel_name,
-                            &runtime,
-                            &prepared,
-                            &capabilities,
-                            &credentials,
-                            hc,
-                            pairing_store.clone(),
-                            allowed_bridge_origins.clone(),
-                            callback_timeout,
-                            wit_update_clone,
-                        )
-                        .await
+                        if let Err(e) = context
+                            .execute_status(clone_wit_status_update(&wit_update))
+                            .await
                         {
                             tracing::debug!(
-                                channel = %channel_name,
+                                channel = %context.delivery.channel_name,
                                 error = %e,
                                 "Typing repeat on_status failed (best-effort)"
                             );
@@ -2852,28 +2771,25 @@ impl WasmChannel {
         Ok(())
     }
 
-    /// Process emitted messages from a callback.
+    /// Clone just the delivery handles needed after guest execution.
+    fn callback_delivery(&self) -> CallbackDelivery {
+        CallbackDelivery {
+            channel_name: self.name.clone(),
+            owner_scope_id: self.owner_scope_id.clone(),
+            owner_actor_id: self.owner_actor_id.clone(),
+            message_tx: self.message_tx.clone(),
+            rate_limiter: self.rate_limiter.clone(),
+            last_broadcast_metadata: self.last_broadcast_metadata.clone(),
+            settings_store: self.settings_store.clone(),
+            workspace_store: self.workspace_store.clone(),
+        }
+    }
+
     async fn process_emitted_messages(
         &self,
         messages: Vec<EmittedMessage>,
     ) -> Result<(), WasmChannelError> {
-        if messages.is_empty() {
-            tracing::debug!(channel = %self.name, "No messages emitted");
-            return Ok(());
-        }
-        Self::dispatch_emitted_messages(
-            EmitDispatchContext {
-                channel_name: &self.name,
-                owner_scope_id: &self.owner_scope_id,
-                owner_actor_id: self.owner_actor_id.as_deref(),
-                message_tx: &self.message_tx,
-                rate_limiter: &self.rate_limiter,
-                last_broadcast_metadata: &self.last_broadcast_metadata,
-                settings_store: self.settings_store.as_ref(),
-            },
-            messages,
-        )
-        .await
+        self.callback_delivery().dispatch(messages).await
     }
 
     /// Start the supervised polling loop.
@@ -3003,7 +2919,7 @@ impl WasmChannel {
         tracing::info!(
             channel = %dispatch.channel_name,
             message_count = messages.len(),
-            "Processing emitted messages from polling callback"
+            "Processing emitted messages from channel callback"
         );
 
         // Clone sender to avoid holding RwLock read guard across send().await in the loop
@@ -3138,9 +3054,150 @@ impl WasmChannel {
             user_id = %emitted.user_id,
             content_len = emitted.content.len(),
             attachment_count = msg.attachments.len(),
-            "Prepared polled message for agent queue"
+            "Prepared channel message for agent queue"
         );
         msg
+    }
+}
+
+/// The repeater owns these handles, never the channel or its task handle.
+struct StatusContext {
+    runtime: Arc<WasmChannelRuntime>,
+    prepared: Arc<PreparedChannelModule>,
+    capabilities: ChannelCapabilities,
+    credentials: Arc<RwLock<HashMap<String, String>>>,
+    secrets_store: Option<Arc<dyn SecretsStore + Send + Sync>>,
+    pairing_store: Arc<PairingStore>,
+    allowed_bridge_origins: SharedBridgeOrigins,
+    delivery: CallbackDelivery,
+}
+
+impl StatusContext {
+    /// Both direct status and typing repeats use this completion boundary.
+    /// A blocking guest can outlive cancellation. Only its live async caller
+    /// may publish messages or commit the returned workspace state.
+    async fn execute_status(
+        &self,
+        update: wit_channel::StatusUpdate,
+    ) -> Result<(), WasmChannelError> {
+        if self.prepared.component().is_none() {
+            return Ok(());
+        }
+        let runtime = self.runtime.clone();
+        let prepared = self.prepared.clone();
+        let capabilities = self.capabilities.clone();
+        let credentials = self.credentials.read().await.clone();
+        let host_credentials = resolve_channel_host_credentials(
+            &self.delivery.channel_name,
+            &capabilities,
+            self.secrets_store.as_deref(),
+            &self.delivery.owner_scope_id,
+        )
+        .await;
+        let pairing_store = self.pairing_store.clone();
+        let origins = self.allowed_bridge_origins.clone();
+        self.run_status(self.runtime.config().callback_timeout, move || {
+            let mut store = WasmChannel::create_store(
+                &runtime,
+                &prepared,
+                &capabilities,
+                credentials,
+                host_credentials,
+                pairing_store,
+                origins,
+            )?;
+            let instance = WasmChannel::instantiate_component(&runtime, &prepared, &mut store)?;
+            instance
+                .lunarwing_agent_channel()
+                .call_on_status(&mut store, &update)
+                .map_err(|e| {
+                    WasmChannel::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
+                })?;
+            Ok(WasmChannel::extract_host_state(
+                &mut store,
+                &prepared.name,
+                &capabilities,
+            ))
+        })
+        .await
+    }
+
+    async fn run_status(
+        &self,
+        timeout: Duration,
+        guest: impl FnOnce() -> Result<ChannelHostState, WasmChannelError> + Send + 'static,
+    ) -> Result<(), WasmChannelError> {
+        let state = tokio::time::timeout(timeout, tokio::task::spawn_blocking(guest))
+            .await
+            .map_err(|_| WasmChannelError::Timeout {
+                name: self.delivery.channel_name.clone(),
+                callback: "on_status".to_string(),
+            })?
+            .map_err(|e| WasmChannelError::ExecutionPanicked {
+                name: self.delivery.channel_name.clone(),
+                reason: e.to_string(),
+            })??;
+        self.delivery.finish("on_status", state, Ok(())).await
+    }
+}
+
+/// Delivery handles shared by completed HTTP, send and status callbacks.
+struct CallbackDelivery {
+    channel_name: String,
+    owner_scope_id: String,
+    owner_actor_id: Option<String>,
+    message_tx: Arc<RwLock<Option<mpsc::Sender<IncomingMessage>>>>,
+    rate_limiter: Arc<RwLock<ChannelEmitRateLimiter>>,
+    last_broadcast_metadata: Arc<RwLock<Option<String>>>,
+    settings_store: Option<Arc<dyn crate::db::SettingsStore>>,
+    workspace_store: Arc<ChannelWorkspaceStore>,
+}
+
+impl CallbackDelivery {
+    async fn finish(
+        &self,
+        callback: &str,
+        mut state: ChannelHostState,
+        outcome: Result<(), String>,
+    ) -> Result<(), WasmChannelError> {
+        // A completed guest error still carries diagnostics, but its side
+        // effects depend on a successful callback (channel.wit).
+        WasmChannel::log_callback_entries(&self.channel_name, state.take_logs());
+        outcome.map_err(|reason| WasmChannelError::CallbackFailed {
+            name: self.channel_name.clone(),
+            reason,
+        })?;
+        let dropped = state.emits_dropped();
+        WasmChannel::log_emit_overflow(&self.channel_name, callback, dropped);
+        self.dispatch(state.take_emitted_messages()).await?;
+        self.workspace_store
+            .commit_writes(&state.take_pending_writes());
+        if dropped > 0 {
+            return Err(WasmChannelError::CallbackFailed {
+                name: self.channel_name.clone(),
+                reason: format!("{callback} exceeded the per-callback emit limit"),
+            });
+        }
+        Ok(())
+    }
+
+    async fn dispatch(&self, messages: Vec<EmittedMessage>) -> Result<(), WasmChannelError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        WasmChannel::dispatch_emitted_messages(
+            EmitDispatchContext {
+                channel_name: &self.channel_name,
+                owner_scope_id: &self.owner_scope_id,
+                owner_actor_id: self.owner_actor_id.as_deref(),
+                message_tx: &self.message_tx,
+                rate_limiter: &self.rate_limiter,
+                last_broadcast_metadata: &self.last_broadcast_metadata,
+                settings_store: self.settings_store.as_ref(),
+            },
+            messages,
+        )
+        .await
     }
 }
 
@@ -3551,6 +3608,11 @@ impl Channel for WasmChannel {
             user_id.to_string()
         };
 
+        if let Some(error) = self.send_auth_park_error().await {
+            tracing::debug!(channel = %self.name, "Skipping broadcast: the relay credential is parked");
+            return Err(error);
+        }
+
         self.call_on_broadcast(
             &resolved_target,
             &response.content,
@@ -3578,6 +3640,13 @@ impl Channel for WasmChannel {
             return Err(ChannelError::HealthCheckFailed {
                 name: self.name.clone(),
                 reason: reason.to_string(),
+            });
+        }
+
+        if self.send_auth_park.read().await.escalated {
+            return Err(ChannelError::HealthCheckFailed {
+                name: self.name.clone(),
+                reason: SEND_AUTH_HEALTH_REASON.to_string(),
             });
         }
 
@@ -4349,6 +4418,19 @@ mod tests {
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
     use crate::tools::wasm::ResourceLimits;
 
+    use super::{SEND_AUTH_ESCALATION_THRESHOLD, SEND_AUTH_RETRY_INTERVAL, SendOutcome};
+
+    async fn expire_send_auth_reprobe(channel: &WasmChannel) {
+        let mut park = channel.send_auth_park.write().await;
+        assert!(park.retry_at.is_some());
+        park.retry_at = Some(tokio::time::Instant::now());
+    }
+
+    async fn record_as_current_dispatch(channel: &WasmChannel, outcome: SendOutcome) {
+        let (_, dispatch) = channel.send_snapshot().await;
+        channel.record_send_result(dispatch, outcome).await;
+    }
+
     fn create_test_channel() -> WasmChannel {
         create_test_channel_with_owner_scope("default")
     }
@@ -4626,6 +4708,51 @@ mod tests {
         payload: serde_json::Value,
     }
 
+    // The guest always has its startup password. Only a fresh host-side
+    // resolution of the rotated store secret can satisfy this relay.
+    async fn start_credential_relay() -> (String, Arc<Mutex<Vec<bool>>>, tokio::task::JoinHandle<()>)
+    {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/api/version",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "weechat_version": "test", "relay_api_version": "2"
+                    }))
+                }),
+            )
+            .route(
+                "/api/buffers",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/input",
+                post(
+                    |State(requests): State<Arc<Mutex<Vec<bool>>>>, headers: HeaderMap| async move {
+                        let header = headers.get(axum::http::header::AUTHORIZATION);
+                        let accepted = header.is_some_and(|value| value == "Basic cGxhaW46bmV3");
+                        requests.lock().unwrap().push(accepted);
+                        if accepted {
+                            (StatusCode::NO_CONTENT, "")
+                        } else if header.is_some_and(|value| value == "Basic cGxhaW46b2xk") {
+                            (StatusCode::UNAUTHORIZED, r#"{"error":"Invalid password"}"#)
+                        } else {
+                            // A missing host override must fail the first assertion too.
+                            (StatusCode::FORBIDDEN, "")
+                        }
+                    },
+                ),
+            )
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), requests, task)
+    }
+
     async fn start_mock_weechat_relay() -> (
         String,
         Arc<Mutex<Vec<RecordedWeechatInput>>>,
@@ -4658,6 +4785,7 @@ mod tests {
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|value| value.to_str().ok())
                             .map(ToOwned::to_owned);
+                        let scripted_failure = payload["command"].as_str() == Some("fail");
                         let missing_dm_buffer =
                             payload["buffer_name"].as_str() == Some("irc.libera.alice");
                         requests
@@ -4667,10 +4795,12 @@ mod tests {
                                 authorization,
                                 payload,
                             });
-                        if missing_dm_buffer {
-                            StatusCode::NOT_FOUND
+                        if scripted_failure {
+                            (StatusCode::BAD_GATEWAY, "relay-body-marker 404")
+                        } else if missing_dm_buffer {
+                            (StatusCode::NOT_FOUND, "")
                         } else {
-                            StatusCode::NO_CONTENT
+                            (StatusCode::NO_CONTENT, "")
                         }
                     },
                 ),
@@ -4687,6 +4817,184 @@ mod tests {
                 .expect("Mock WeeChat relay failed");
         });
         (format!("http://{address}"), requests, task)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn real_guest_logs_cross_each_completed_callback_once() {
+        use crate::channels::StatusUpdate;
+
+        require_weechat_wasm!();
+        let _env_lock = crate::channels::wasm::WEECHAT_MANAGED_ENV_LOCK.lock().await;
+        let _guard = RelayPasswordEnvGuard::without_managed_password();
+        let (url, requests, server) = start_mock_weechat_relay().await;
+        let channel = create_real_weechat_channel(
+            &serde_json::json!({
+                "relay_url": url, "connection_mode": "http", "debug_logging": true,
+                "relay_password": "fixture", "ws_adapter_url": "",
+            })
+            .to_string(),
+        )
+        .await;
+        channel.call_on_start().await.unwrap();
+        let metadata = serde_json::json!({
+            "buffer": "irc.libera.bob", "network": "libera",
+            "target": "bob", "nick": "bob", "is_dm": true,
+        });
+        let http = channel
+            .call_on_http_request("POST", "/", &HashMap::new(), &HashMap::new(), &[], true)
+            .await
+            .unwrap();
+        assert_eq!(http.status, 404);
+        // Exercise both the immediate callback and the actual detached repeater.
+        let typing_count = || {
+            let count = std::cell::Cell::new(0);
+            logs_assert(|lines| {
+                count.set(
+                    lines
+                        .iter()
+                        .filter(|l| l.contains("WeeChat received a typing indicator"))
+                        .count(),
+                );
+                Ok(())
+            });
+            count.get()
+        };
+        channel
+            .send_status(StatusUpdate::Thinking("typing".into()), &metadata)
+            .await
+            .unwrap();
+        assert_eq!(typing_count(), 1);
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(4100)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while typing_count() == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("typing repeat never reached the log sink");
+        channel.cancel_typing_task().await;
+        for (text, success) in [("ok\nfail\nfail", true), ("fail", false)] {
+            let reply = channel
+                .call_on_respond(uuid::Uuid::new_v4(), text, None, &metadata.to_string(), &[])
+                .await;
+            let broadcast = channel
+                .call_on_broadcast("irc.libera.#room", text, None, &[])
+                .await;
+            for result in [reply, broadcast] {
+                if success {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("HTTP 502") && !error.contains("relay-body-marker"));
+                }
+            }
+        }
+        server.abort();
+        // A 404 in the body of a 502 must not trigger a DM fallback.
+        assert_eq!(requests.lock().unwrap().len(), 8);
+        logs_assert(|lines| {
+            for (needle, expected) in [
+                ("WeeChat ignored an unsupported webhook", 1),
+                ("WeeChat received a typing indicator", 2),
+                ("WeeChat received a reply", 2),
+                ("Failed to send chunk 2 of 3", 2),
+                ("Failed to send chunk 3 of 3", 2),
+                ("Failed to send chunk 1 of 1", 2),
+                ("relay_unavailable (HTTP 502)", 6),
+                ("relay-body-marker", 0),
+            ] {
+                let count = lines.iter().filter(|line| line.contains(needle)).count();
+                if count != expected {
+                    return Err(format!("{needle}: expected {expected}, saw {count}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    fn status_page(count: usize) -> ChannelHostState {
+        let mut state = ChannelHostState::new("test", ChannelCapabilities::for_channel("test"));
+        state.workspace_write("cursor", "advanced".into()).unwrap();
+        for i in 0..count {
+            state
+                .emit_message(EmittedMessage::new("user", format!("item {i}")))
+                .unwrap();
+        }
+        state
+    }
+
+    #[tokio::test]
+    async fn status_dispatch_precedes_cursor_commit_even_on_overflow() {
+        use crate::tools::wasm::WorkspaceReader;
+        let channel = create_test_channel();
+        let context = channel.status_context();
+        let cursor = || channel.workspace_store.read("channels/test/cursor");
+        let execute = || {
+            context.run_status(Duration::from_secs(5), || {
+                Ok(status_page(MAX_EMITS_PER_EXECUTION + 1))
+            })
+        };
+        assert!(execute().await.unwrap_err().to_string().contains("queue"));
+        assert_eq!(cursor(), None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(MAX_EMITS_PER_EXECUTION);
+        *channel.message_tx.write().await = Some(tx);
+        assert!(
+            execute()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("emit limit")
+        );
+        for i in 0..MAX_EMITS_PER_EXECUTION {
+            assert_eq!(rx.try_recv().unwrap().content, format!("item {i}"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(cursor().as_deref(), Some("advanced"));
+    }
+
+    #[tokio::test]
+    async fn late_status_completion_cannot_commit_after_timeout_or_cancellation() {
+        use crate::tools::wasm::WorkspaceReader;
+        for cancel in [false, true] {
+            let channel = create_test_channel();
+            let context = channel.status_context();
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let timeout = if cancel {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(50)
+                };
+                context
+                    .run_status(timeout, move || {
+                        entered.send(()).unwrap();
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                        let state = status_page(0);
+                        done.send(()).unwrap();
+                        Ok(state)
+                    })
+                    .await
+            });
+            running.await.unwrap();
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(matches!(
+                    task.await.unwrap(),
+                    Err(WasmChannelError::Timeout { .. })
+                ));
+            }
+            release.send(()).unwrap();
+            finished.await.unwrap();
+            assert_eq!(channel.workspace_store.read("channels/test/cursor"), None);
+        }
     }
 
     struct RelayPasswordEnvGuard(Option<std::ffi::OsString>);
@@ -5007,6 +5315,87 @@ mod tests {
             assert!(!authorization.contains("not-a-real-secret"));
         }
 
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn rejected_credential_broadcasts_park_and_recover_through_the_relay() {
+        use crate::secrets::{CreateSecretParams, SecretsStore};
+
+        require_weechat_wasm!();
+        let _env_lock = crate::channels::wasm::WEECHAT_MANAGED_ENV_LOCK.lock().await;
+        let _guard = RelayPasswordEnvGuard::without_managed_password();
+        let (relay_url, requests, relay_task) = start_credential_relay().await;
+        let secrets = Arc::new(crate::testing::credentials::test_secrets_store());
+        secrets
+            .create(
+                "default",
+                CreateSecretParams::new("weechat_relay_password", "old"),
+            )
+            .await
+            .unwrap();
+        let channel = create_real_weechat_channel_with_secrets(
+            &serde_json::json!({
+                "relay_url": relay_url, "relay_password": "fixture",
+                "connection_mode": "http", "ws_adapter_url": "",
+            })
+            .to_string(),
+            Some(secrets.clone()),
+        )
+        .await;
+        let _stream = channel.start().await.unwrap();
+        let send = || channel.broadcast("irc.libera.#lunarwing", OutgoingResponse::text("test"));
+        for i in 0..3 {
+            if i > 0 {
+                expire_send_auth_reprobe(&channel).await;
+            }
+            let rejection = send().await.unwrap_err();
+            assert!(rejection.to_string().contains("credential_rejected"));
+            // Both the configured route and a fallback revisit stay quiet.
+            for _ in 0..2 {
+                assert!(matches!(
+                    send().await,
+                    Err(crate::error::ChannelError::AuthFailed { .. })
+                ));
+            }
+            assert_eq!(requests.lock().unwrap().len(), i + 1);
+            assert_eq!(channel.health_check().await.is_err(), i == 2);
+        }
+        secrets
+            .create(
+                "default",
+                CreateSecretParams::new("weechat_relay_password", "new"),
+            )
+            .await
+            .unwrap();
+        channel
+            .set_credential("WEECHAT_RELAY_PASSWORD", "new".into())
+            .await;
+        send().await.unwrap();
+        assert_eq!(*requests.lock().unwrap(), [false, false, false, true]);
+        channel.health_check().await.unwrap();
+        logs_assert(|lines| {
+            let escalations = lines
+                .iter()
+                .filter(|line| line.contains("rejected the channel credential repeatedly"))
+                .count();
+            let skips: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("Skipping broadcast:"))
+                .collect();
+            if escalations != 1
+                || skips.len() != 6
+                || skips.iter().any(|line| !line.contains("DEBUG"))
+            {
+                return Err(format!(
+                    "expected one escalation and six debug skips, got {escalations} and {}",
+                    skips.len()
+                ));
+            }
+            Ok(())
+        });
+        channel.shutdown().await.unwrap();
         relay_task.abort();
     }
 
@@ -7106,6 +7495,198 @@ mod tests {
             "test",
             vec![entry(LogLevel::Error, "[health] invalid upstream response")],
         ));
+    }
+
+    #[tokio::test]
+    async fn rejected_send_credential_parks_broadcast_and_is_actionable() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+
+        for _ in 0..SEND_AUTH_ESCALATION_THRESHOLD {
+            record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+        }
+
+        // Health names the rotation requirement instead of staying silent.
+        let error = channel
+            .health_check()
+            .await
+            .expect_err("three rejected sends must fail health");
+        assert!(error.to_string().contains("needs rotation"), "{error}");
+
+        // A parked broadcast must not reach the guest at all.
+        let parked = channel
+            .send_auth_park_error()
+            .await
+            .expect("parked broadcast must report an error");
+        assert!(
+            parked.to_string().contains("credential rejected"),
+            "{parked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_send_clears_the_park_and_restores_health() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+        assert!(channel.send_auth_park_error().await.is_some());
+
+        record_as_current_dispatch(&channel, SendOutcome::Delivered).await;
+
+        assert!(channel.send_auth_park_error().await.is_none());
+        assert!(channel.health_check().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_rotated_credential_wakes_a_parked_send_immediately() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+        assert!(channel.send_auth_park_error().await.is_some());
+
+        channel
+            .set_credential("RELAY_PASSWORD", "rotated".to_string())
+            .await;
+
+        assert!(channel.send_auth_park_error().await.is_none());
+        assert!(channel.health_check().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_single_rejection_is_counted_but_not_yet_unhealthy() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+        record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+
+        // One rejection is recorded (so the next broadcast is parked) but a
+        // single transient 401 does not flip externally reported health.
+        assert!(channel.send_auth_park_error().await.is_some());
+        assert!(channel.health_check().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_clean_poll_cannot_erase_a_rejected_send_credential() {
+        // WI#1187 BBO-2, reviewer ordering: three poll failures → two send
+        // rejections → one clean reply must still report the poll problem,
+        // with the poll failure count still at three and no intervening poll.
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+
+        for _ in 0..3 {
+            channel.record_poll_failure(WasmChannelHealthState::PollFailed);
+        }
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            POLL_FAILURE_HEALTH_THRESHOLD
+        );
+        for _ in 0..2 {
+            record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+        }
+        // A clean reply (one successful send) clears only the send side.
+        record_as_current_dispatch(&channel, SendOutcome::Delivered).await;
+
+        // The send-side dimension is cleared, but the poll dimension survived
+        // untouched: a subsequent clean poll must not have been required, and
+        // the poll failure count is still at threshold.
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            POLL_FAILURE_HEALTH_THRESHOLD,
+            "a clean send must not touch the poll failure count"
+        );
+        assert!(
+            channel.health_check().await.is_err(),
+            "the surviving poll failures must still report"
+        );
+
+        // Conversely a clean poll must never clear a send-side failure.
+        for _ in 0..SEND_AUTH_ESCALATION_THRESHOLD {
+            record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+        }
+        channel.reset_poll_health();
+        let error = channel
+            .health_check()
+            .await
+            .expect_err("a rejected send must survive a clean poll")
+            .to_string();
+        assert!(error.contains("needs rotation"), "{error}");
+    }
+
+    #[test]
+    fn credential_rejection_requires_a_weechat_warning() {
+        use crate::tools::wasm::LogLevel;
+        for (name, level, expected) in [
+            ("weechat", LogLevel::Warn, true),
+            ("weechat", LogLevel::Info, false),
+            ("xmpp", LogLevel::Warn, false),
+        ] {
+            let mut state = ChannelHostState::new(name, ChannelCapabilities::for_channel(name));
+            state
+                .log(level, "[health] credential-rejected: fixture".into())
+                .unwrap();
+            assert_eq!(state.credential_rejected(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_invalidates_snapshots_and_late_send_results() {
+        let channel = create_test_channel();
+        let (_, stale) = channel.send_snapshot().await;
+        channel
+            .set_credential("RELAY_PASSWORD", "rotated".into())
+            .await;
+        assert!(channel.validate_send_snapshot(stale).is_err());
+        channel
+            .record_send_result(stale, SendOutcome::CredentialRejected)
+            .await;
+        {
+            let park = channel.send_auth_park.read().await;
+            assert_eq!(park.consecutive_rejections, 0);
+            assert!(!park.escalated && park.retry_at.is_none());
+        }
+        let (_, older) = channel.send_snapshot().await;
+        record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+        channel
+            .record_send_result(stale, SendOutcome::Delivered)
+            .await;
+        channel
+            .record_send_result(older, SendOutcome::Delivered)
+            .await;
+        let park = channel.send_auth_park.read().await;
+        assert_eq!(park.consecutive_rejections, 1);
+        assert!(park.retry_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn only_one_probe_is_admitted_and_inconclusive_breaks_the_streak() {
+        let channel = create_test_channel();
+        for _ in 0..3 {
+            record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+            expire_send_auth_reprobe(&channel).await;
+            let (left, right) = tokio::join!(
+                channel.send_auth_park_error(),
+                channel.send_auth_park_error()
+            );
+            assert_ne!(left.is_none(), right.is_none());
+            record_as_current_dispatch(&channel, SendOutcome::Inconclusive).await;
+            assert!(channel.send_auth_park_error().await.is_some());
+            let park = channel.send_auth_park.read().await;
+            assert_eq!(park.consecutive_rejections, 0);
+            assert!(!park.escalated);
+            assert!(
+                park.retry_at.unwrap() > tokio::time::Instant::now() + SEND_AUTH_RETRY_INTERVAL / 2
+            );
+        }
+        for _ in 0..SEND_AUTH_ESCALATION_THRESHOLD {
+            record_as_current_dispatch(&channel, SendOutcome::CredentialRejected).await;
+        }
+        record_as_current_dispatch(&channel, SendOutcome::Inconclusive).await;
+        assert!(channel.send_auth_park.read().await.escalated);
+        record_as_current_dispatch(&channel, SendOutcome::Delivered).await;
+        assert!(!channel.send_auth_park.read().await.escalated);
     }
 
     #[tokio::test]

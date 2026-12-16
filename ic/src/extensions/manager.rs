@@ -7124,10 +7124,25 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       if [ "$MCP_HANG_AFTER_CRASH" = "1" ] && [ -e "$MCP_CRASH_ONCE_FILE" ]; then
-        sleep 60
+        exec sleep 60
       fi
       if [ -n "$MCP_FAIL_RESTART_ONCE_FILE" ] && [ -e "$MCP_CRASH_ONCE_FILE" ] && [ ! -e "$MCP_FAIL_RESTART_ONCE_FILE" ]; then
         : > "$MCP_FAIL_RESTART_ONCE_FILE"
+        if [ -n "$MCP_FAIL_HOLD_DIR" ]; then
+          printf '%s\n' "$$" > "$MCP_FAIL_HOLD_DIR/pid"
+          remaining=200
+          while [ ! -e "$MCP_FAIL_HOLD_DIR/release" ]; do
+            [ "$remaining" -gt 0 ] || exit 19
+            remaining=$((remaining - 1))
+            sleep 0.05
+          done
+        fi
+        if [ -n "$MCP_FAIL_RESTART_DELAY" ]; then
+          sleep "$MCP_FAIL_RESTART_DELAY"
+        fi
+        if [ -n "$MCP_FAIL_HOLD_DIR" ]; then
+          printf '%s\n' "$$" > "$MCP_FAIL_HOLD_DIR/ack"
+        fi
         printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"fixture restart failure"}}'
         exit 18
       fi
@@ -7140,7 +7155,7 @@ while IFS= read -r line; do
         printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object"}}]}}'
         if [ "$MCP_CLOSE_STDOUT" = "1" ]; then
           exec 1>&-
-          sleep 60
+          exec sleep 60
         elif [ "$MCP_CRASH_ALWAYS" = "1" ]; then
           exit 17
         elif [ -n "$MCP_CRASH_ONCE_FILE" ] && [ ! -e "$MCP_CRASH_ONCE_FILE" ]; then
@@ -7231,13 +7246,121 @@ done
         .expect("MCP fixture tool was not registered");
     }
 
+    /// Bound for one test to observe a *completed* MCP recovery operation.
+    ///
+    /// Production bounds every recovery step at `MCP_RECOVERY_STEP_TIMEOUT`, so a
+    /// fixture that legitimately runs several steps can outlast the old
+    /// five-second health poll. This bound only has to fail instead of hang.
+    #[cfg(unix)]
+    const MCP_TEST_RECOVERY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Whether a recovery task for `name` is still registered and unfinished.
+    #[cfg(unix)]
+    async fn mcp_recovery_in_flight(manager: &ExtensionManager, name: &str) -> bool {
+        manager
+            .mcp_recovery_tasks
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|task| !task.handle.is_finished())
+    }
+
+    /// Wait for the recovery operation itself to finish, not just for a health
+    /// field it publishes on the way.
+    ///
+    /// `RetryPending`/`CircuitOpen` become visible while the task that published
+    /// them still owes persistence and process cleanup, and a second supervisor
+    /// pass is skipped outright while the previous task is registered.
+    #[cfg(unix)]
+    async fn wait_for_mcp_recovery_idle(
+        manager: &ExtensionManager,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let idle = tokio::time::timeout(timeout, async {
+            while mcp_recovery_in_flight(manager, name).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if idle.is_err() {
+            return Err(format!(
+                "MCP recovery for {name} did not complete within {timeout:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run one supervisor pass and wait for the recovery task it starts.
+    #[cfg(unix)]
+    async fn supervise_mcp_and_wait(manager: &Arc<ExtensionManager>, name: &str) {
+        for phase in [0, 1] {
+            if let Err(error) =
+                wait_for_mcp_recovery_idle(manager, name, MCP_TEST_RECOVERY_IDLE_TIMEOUT).await
+            {
+                panic!("{error}");
+            }
+            if phase == 0 {
+                // The pass can block on per-server locks; bound it so the
+                // helper reports a deadline instead of hanging.
+                tokio::time::timeout(
+                    MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+                    Arc::clone(manager).supervise_mcp_runtimes_once(),
+                )
+                .await
+                .expect("supervisor pass did not return");
+            }
+        }
+    }
+
+    /// Wait until the persisted circuit flag is observable, with a bounded failure.
+    #[cfg(unix)]
+    async fn wait_for_mcp_circuit_persisted(
+        store: &dyn crate::db::Database,
+        user_id: &str,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            // Bound each reload individually so a contended or wedged read
+            // cannot outlive the budget, then check the deadline *before*
+            // accepting the flag so a late `true` cannot win.
+            let stored = match tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                crate::tools::mcp::config::load_mcp_servers_from_db(store, user_id),
+            )
+            .await
+            {
+                Ok(Ok(stored)) => stored,
+                Ok(Err(error)) => return Err(format!("reload {name}: {error}")),
+                Err(_) => {
+                    return Err(format!("reload {name} did not answer within {timeout:?}"));
+                }
+            };
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{name} recovery_circuit_open was not persisted within {timeout:?}"
+                ));
+            }
+            if stored
+                .get(name)
+                .is_some_and(|server| server.recovery_circuit_open)
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[cfg(unix)]
     async fn wait_for_mcp_health(
         manager: &ExtensionManager,
         name: &str,
         expected: McpRuntimeHealth,
     ) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let mut last_observed = None;
+        let reached = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let health = manager
                     .active_mcp_servers
@@ -7245,14 +7368,21 @@ done
                     .await
                     .get(name)
                     .map(|runtime| runtime.health);
+                last_observed = health;
                 if health == Some(expected) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .expect("MCP runtime did not reach expected health");
+        .await;
+        if reached.is_err() {
+            // Report from inside the timed block: the failure path itself must
+            // not queue behind a contended lock past its own deadline.
+            panic!(
+                "MCP runtime {name} did not reach expected health {expected:?}: last observed {last_observed:?}"
+            );
+        }
     }
 
     fn require_eq<T>(actual: T, expected: T, label: &str) -> Result<(), String>
@@ -8874,7 +9004,7 @@ done
             .expect("activate retry fixture");
         wait_for_mcp_exit(&manager, "fixture-retry").await;
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        supervise_mcp_and_wait(&manager, "fixture-retry").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
         wait_for_mcp_health(&manager, "fixture-retry", McpRuntimeHealth::RetryPending).await;
         assert!(!manager.tool_registry.has("fixture-retry_ping").await);
@@ -8886,7 +9016,7 @@ done
             runtime.retry_after = Some(Instant::now());
         }
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        supervise_mcp_and_wait(&manager, "fixture-retry").await;
         wait_for_mcp_start_count(&starts_path, 3).await;
         wait_for_mcp_tool(&manager, "fixture-retry_ping").await;
         assert!(manager.tool_registry.has("fixture-retry_ping").await);
@@ -8949,7 +9079,10 @@ done
             .expect("failed-rebuild runtime")
             .restart_attempts = super::MCP_RESTART_MAX_ATTEMPTS - 1;
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // The retry must be scheduled before the second pass claims it: a
+        // supervisor pass is skipped outright while the previous task is still
+        // registered, and the health field alone does not prove the task ended.
+        supervise_mcp_and_wait(&manager, "fixture-failed-rebuild").await;
         wait_for_mcp_health(
             &manager,
             "fixture-failed-rebuild",
@@ -8963,6 +9096,12 @@ done
                 .count(),
             1
         );
+        // Distinguishes the intended failed-restart fixture branch from any
+        // other initialization failure before the retry runs.
+        assert!(
+            !fail_path.exists(),
+            "failed-restart marker must not exist before the retry"
+        );
         manager
             .active_mcp_servers
             .write()
@@ -8970,8 +9109,15 @@ done
             .get_mut("fixture-failed-rebuild")
             .expect("retry runtime")
             .retry_after = Some(Instant::now());
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // The second pass restarts the fixture, which fails to initialize and
+        // opens the circuit; that completion is what the cleanup and
+        // persistence assertions below depend on.
+        supervise_mcp_and_wait(&manager, "fixture-failed-rebuild").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
+        assert!(
+            fail_path.exists(),
+            "second start must enter the failed-restart branch"
+        );
         wait_for_mcp_health(
             &manager,
             "fixture-failed-rebuild",
@@ -8991,6 +9137,17 @@ done
                 .has("fixture-failed-rebuild_ping")
                 .await
         );
+        // Bounded read of the completed operation's persisted side effect.
+        if let Err(error) = wait_for_mcp_circuit_persisted(
+            store.as_ref(),
+            "test",
+            "fixture-failed-rebuild",
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            panic!("{error}");
+        }
         let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store.as_ref(), "test")
             .await
             .expect("reload circuit-open fixture");
@@ -9117,13 +9274,16 @@ done
             .expect("activate crash-loop fixture");
         wait_for_mcp_exit(&manager, "fixture-crash-loop").await;
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // Same assumption as the failed-rebuild test: the retrying pass must be
+        // finished before the next supervisor pass can claim the retry, and the
+        // circuit pass must be finished before its cleanup is asserted.
+        supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
         wait_for_mcp_health(&manager, "fixture-crash-loop", McpRuntimeHealth::Healthy).await;
         wait_for_mcp_exit(&manager, "fixture-crash-loop").await;
 
         for attempts in 2..=super::MCP_RESTART_MAX_ATTEMPTS {
-            Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+            supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
             wait_for_mcp_health(
                 &manager,
                 "fixture-crash-loop",
@@ -9138,13 +9298,13 @@ done
                 assert_eq!(runtime.restart_attempts, attempts - 1);
                 runtime.retry_after = Some(Instant::now());
             }
-            Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+            supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
             wait_for_mcp_start_count(&starts_path, attempts as usize + 1).await;
             wait_for_mcp_health(&manager, "fixture-crash-loop", McpRuntimeHealth::Healthy).await;
             wait_for_mcp_exit(&manager, "fixture-crash-loop").await;
         }
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        supervise_mcp_and_wait(&manager, "fixture-crash-loop").await;
         wait_for_mcp_health(
             &manager,
             "fixture-crash-loop",
@@ -9164,8 +9324,21 @@ done
             super::MCP_RESTART_MAX_ATTEMPTS
         );
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A no-op pass must be observed as *completed*, not slept on, before
+        // asserting the circuit still suppressed a seventh start.
+        tokio::time::timeout(
+            MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+            Arc::clone(&manager).supervise_mcp_runtimes_once(),
+        )
+        .await
+        .expect("no-op supervisor pass did not return");
+        wait_for_mcp_recovery_idle(
+            &manager,
+            "fixture-crash-loop",
+            MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+        )
+        .await
+        .expect("no-op pass left no recovery task");
         let starts = std::fs::read_to_string(&starts_path).expect("read crash-loop starts");
         assert_eq!(starts.lines().count(), 6);
 
@@ -9226,9 +9399,12 @@ done
             runtime.healthy_since = Instant::now() - super::MCP_RESTART_STABILITY_WINDOW;
         }
 
-        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        // Tool registration happens before the runtime is marked healthy, so
+        // the reset attempt count belongs to the completed recovery.
+        supervise_mcp_and_wait(&manager, "fixture-stable-window").await;
         wait_for_mcp_start_count(&starts_path, 2).await;
         wait_for_mcp_tool(&manager, "fixture-stable-window_ping").await;
+        wait_for_mcp_health(&manager, "fixture-stable-window", McpRuntimeHealth::Healthy).await;
         let runtimes = manager.active_mcp_servers.read().await;
         let runtime = runtimes
             .get("fixture-stable-window")
@@ -9241,6 +9417,532 @@ done
             .deactivate("fixture-stable-window", "test")
             .await
             .expect("deactivate stable-window fixture");
+    }
+
+    /// Build a disabled stdio fixture configuration for the lifecycle tests.
+    #[cfg(unix)]
+    fn mcp_fixture_config(
+        name: &str,
+        script: &std::path::Path,
+        starts: &std::path::Path,
+        env: HashMap<String, String>,
+    ) -> crate::tools::mcp::McpServerConfig {
+        let mut config = crate::tools::mcp::McpServerConfig::new_stdio(
+            name,
+            script.to_string_lossy(),
+            vec![starts.to_string_lossy().into_owned()],
+            env,
+        );
+        config.enabled = false;
+        config
+    }
+
+    /// WI#1184: a delayed first claim must still schedule the retry, and only
+    /// the completed recovery task — not a health poll — proves it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_stdio_mcp_delayed_first_claim_still_schedules_retry() {
+        const NAME: &str = "fixture-delayed-claim";
+
+        let (store, dir) = make_test_store().await;
+        let script_path = write_mcp_lifecycle_fixture(&dir);
+        let starts_path = dir.path().join("mcp-delayed-claim-starts.log");
+        let manager = Arc::new(make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(Arc::clone(&store)),
+        ));
+        manager
+            .install_mcp_config(
+                mcp_fixture_config(
+                    NAME,
+                    &script_path,
+                    &starts_path,
+                    HashMap::from([
+                        (
+                            "MCP_CRASH_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-delayed-claim-crash-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        (
+                            "MCP_FAIL_RESTART_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-delayed-claim-fail-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    ]),
+                ),
+                "test",
+            )
+            .await
+            .expect("install delayed-claim fixture");
+        manager
+            .activate(NAME, "test")
+            .await
+            .expect("activate delayed-claim fixture");
+        wait_for_mcp_exit(&manager, NAME).await;
+        manager
+            .active_mcp_servers
+            .write()
+            .await
+            .get_mut(NAME)
+            .expect("delayed-claim runtime")
+            .restart_attempts = super::MCP_RESTART_MAX_ATTEMPTS - 1;
+
+        // Hold the per-server lifecycle lock so the claim is delayed past the
+        // point where a health poll would already look settled.
+        let held = manager.lock_mcp_lifecycle(NAME).await;
+        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        assert!(
+            wait_for_mcp_recovery_idle(&manager, NAME, Duration::from_millis(200))
+                .await
+                .is_err(),
+            "recovery must not look complete while its claim is still blocked"
+        );
+        drop(held);
+
+        wait_for_mcp_recovery_idle(&manager, NAME, MCP_TEST_RECOVERY_IDLE_TIMEOUT)
+            .await
+            .expect("delayed claim completes");
+        wait_for_mcp_health(&manager, NAME, McpRuntimeHealth::RetryPending).await;
+        assert_eq!(
+            std::fs::read_to_string(&starts_path)
+                .expect("read delayed-claim starts")
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            manager.active_mcp_servers.read().await[NAME].restart_attempts,
+            super::MCP_RESTART_MAX_ATTEMPTS - 1
+        );
+        manager
+            .deactivate(NAME, "test")
+            .await
+            .expect("deactivate delayed-claim fixture");
+    }
+
+    /// WI#1184: a delayed failed initialization must still open the circuit, and
+    /// its cleanup/persistence assertions belong to the completed operation.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_stdio_mcp_delayed_failed_rebuild_opens_circuit() {
+        const NAME: &str = "fixture-delayed-rebuild";
+
+        let (store, dir) = make_test_store().await;
+        let script_path = write_mcp_lifecycle_fixture(&dir);
+        let starts_path = dir.path().join("mcp-delayed-rebuild-starts.log");
+        let fail_once_path = dir.path().join("mcp-delayed-rebuild-fail-once");
+        // The handshake hold directory exists before install because the
+        // child environment is captured when the transport is built. The
+        // release file appears only after the held assertions ran.
+        let hold_dir = dir.path().join("mcp-delayed-rebuild-hold");
+        std::fs::create_dir_all(&hold_dir).expect("create hold dir");
+        let manager = Arc::new(make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(Arc::clone(&store)),
+        ));
+        manager
+            .install_mcp_config(
+                mcp_fixture_config(
+                    NAME,
+                    &script_path,
+                    &starts_path,
+                    HashMap::from([
+                        (
+                            "MCP_CRASH_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-delayed-rebuild-crash-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        (
+                            "MCP_FAIL_RESTART_ONCE_FILE".to_string(),
+                            fail_once_path.to_string_lossy().into_owned(),
+                        ),
+                        ("MCP_FAIL_RESTART_DELAY".to_string(), "2".to_string()),
+                        (
+                            "MCP_FAIL_HOLD_DIR".to_string(),
+                            hold_dir.to_string_lossy().into_owned(),
+                        ),
+                    ]),
+                ),
+                "test",
+            )
+            .await
+            .expect("install delayed-rebuild fixture");
+        manager
+            .activate(NAME, "test")
+            .await
+            .expect("activate delayed-rebuild fixture");
+        wait_for_mcp_exit(&manager, NAME).await;
+        manager
+            .active_mcp_servers
+            .write()
+            .await
+            .get_mut(NAME)
+            .expect("delayed-rebuild runtime")
+            .restart_attempts = super::MCP_RESTART_MAX_ATTEMPTS - 1;
+
+        supervise_mcp_and_wait(&manager, NAME).await;
+        wait_for_mcp_health(&manager, NAME, McpRuntimeHealth::RetryPending).await;
+        // Distinguishes the intended fixture branch from another
+        // initialization failure; the marker precedes the reply and so cannot
+        // prove cleanup or persistence.
+        assert!(
+            !fail_once_path.exists(),
+            "failed-restart marker must not exist before the retry"
+        );
+        manager
+            .active_mcp_servers
+            .write()
+            .await
+            .get_mut(NAME)
+            .expect("delayed-rebuild retry runtime")
+            .retry_after = Some(Instant::now());
+
+        wait_for_mcp_recovery_idle(&manager, NAME, MCP_TEST_RECOVERY_IDLE_TIMEOUT)
+            .await
+            .expect("first pass completes");
+
+        // Give the retry its recovery budget. The child announces entry
+        // before the artificial delay and cannot reply until released.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(&manager).supervise_mcp_runtimes_once(),
+        )
+        .await
+        .expect("circuit pass did not return");
+        let pid = tokio::time::timeout(
+            MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+            read_fixture_pid(hold_dir.join("pid")),
+        )
+        .await
+        .expect("failed rebuild never entered the hold arm");
+        let ack = hold_dir.join("ack");
+        assert!(!ack.exists(), "fixture replied before release");
+        // While the reply is held the child is genuinely in flight, so the
+        // cleanup assertion below is checked against a live transport.
+        assert!(
+            !manager
+                .mcp_process_manager
+                .managed_servers()
+                .await
+                .is_empty(),
+            "cleanup must not be asserted while the rebuild is still in flight"
+        );
+        assert!(
+            matches!(
+                manager.mcp_process_manager.state(NAME).await,
+                Ok(crate::tools::mcp::McpProcessState::Running)
+            ),
+            "held fixture child must still be a running transport"
+        );
+        // A transport timeout also opens the circuit. Only the held child
+        // can acknowledge release on the path to the intended error reply.
+        std::fs::write(hold_dir.join("release"), "").expect("release hold");
+        let acknowledged = tokio::time::timeout(Duration::from_secs(10), read_fixture_pid(ack))
+            .await
+            .expect("failed rebuild did not acknowledge release");
+        assert_eq!(acknowledged, pid, "a different child acknowledged release");
+        wait_for_mcp_recovery_idle(&manager, NAME, MCP_TEST_RECOVERY_IDLE_TIMEOUT)
+            .await
+            .expect("circuit pass completes");
+
+        wait_for_mcp_health(&manager, NAME, McpRuntimeHealth::CircuitOpen).await;
+        assert!(
+            manager
+                .mcp_process_manager
+                .managed_servers()
+                .await
+                .is_empty()
+        );
+        assert!(
+            !manager
+                .tool_registry
+                .has("fixture-delayed-rebuild_ping")
+                .await
+        );
+        wait_for_mcp_circuit_persisted(store.as_ref(), "test", NAME, Duration::from_secs(5))
+            .await
+            .expect("persisted circuit");
+        manager
+            .activate(NAME, "test")
+            .await
+            .expect("explicit activation clears circuit");
+        let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store.as_ref(), "test")
+            .await
+            .expect("reload explicitly activated delayed fixture");
+        assert!(
+            !stored
+                .get(NAME)
+                .expect("stored delayed fixture")
+                .recovery_circuit_open
+        );
+        manager
+            .deactivate(NAME, "test")
+            .await
+            .expect("deactivate delayed-rebuild fixture");
+    }
+
+    #[cfg(unix)]
+    async fn read_fixture_pid(path: std::path::PathBuf) -> u32 {
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(&path)
+                && let Ok(pid) = contents.trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// WI#1184 negative control: the persistence wait must fail when the
+    /// completed operation's only defect is a refused settings write, not an
+    /// unfinished recovery task.
+    #[cfg(all(unix, feature = "libsql"))]
+    #[tokio::test]
+    async fn test_stdio_mcp_missing_persistence_write_fails_wait_after_cleanup() {
+        use crate::tools::mcp::McpServerConfig;
+
+        // The fault handle owns the database the manager uses, so the
+        // refusal trigger fires on the same settings rows recovery writes.
+        let fault = crate::testing::FaultInjectingTestDb::new().await;
+        let store = fault.database();
+        let fixture_dir = tempfile::tempdir().expect("temp dir for missing-write fixture");
+        let dir = &fixture_dir;
+        let script_path = write_mcp_lifecycle_fixture(dir);
+        let starts_path = dir.path().join("mcp-missing-write-starts.log");
+        let manager = Arc::new(make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(Arc::clone(&store)),
+        ));
+        manager
+            .install_mcp_config(
+                McpServerConfig::new_stdio(
+                    "fixture-missing-write",
+                    script_path.to_string_lossy(),
+                    vec![starts_path.to_string_lossy().into_owned()],
+                    HashMap::from([
+                        (
+                            "MCP_CRASH_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-missing-write-crash-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        (
+                            "MCP_FAIL_RESTART_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-missing-write-fail-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    ]),
+                ),
+                "test",
+            )
+            .await
+            .expect("install missing-write fixture");
+        manager
+            .activate("fixture-missing-write", "test")
+            .await
+            .expect("activate missing-write fixture");
+        wait_for_mcp_exit(&manager, "fixture-missing-write").await;
+        manager
+            .active_mcp_servers
+            .write()
+            .await
+            .get_mut("fixture-missing-write")
+            .expect("missing-write runtime")
+            .restart_attempts = super::MCP_RESTART_MAX_ATTEMPTS - 1;
+
+        supervise_mcp_and_wait(&manager, "fixture-missing-write").await;
+        wait_for_mcp_health(
+            &manager,
+            "fixture-missing-write",
+            McpRuntimeHealth::RetryPending,
+        )
+        .await;
+        manager
+            .active_mcp_servers
+            .write()
+            .await
+            .get_mut("fixture-missing-write")
+            .expect("missing-write retry runtime")
+            .retry_after = Some(Instant::now());
+
+        // The failed rebuild's settings row already exists (install persisted
+        // it), so the refusal trigger only has to guard UPDATE.
+        fault
+            .execute_batch(
+                "CREATE TRIGGER refuse_circuit_write BEFORE UPDATE OF value ON settings
+                 WHEN NEW.key = 'mcp_servers' AND NEW.value LIKE '%recovery_circuit_open\":true%'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'refused circuit write');
+                 END;",
+            )
+            .await;
+
+        supervise_mcp_and_wait(&manager, "fixture-missing-write").await;
+        wait_for_mcp_start_count(&starts_path, 2).await;
+        wait_for_mcp_health(
+            &manager,
+            "fixture-missing-write",
+            McpRuntimeHealth::CircuitOpen,
+        )
+        .await;
+        assert!(
+            manager
+                .mcp_process_manager
+                .managed_servers()
+                .await
+                .is_empty()
+        );
+        assert!(
+            !manager
+                .tool_registry
+                .has("fixture-missing-write_ping")
+                .await
+        );
+        // The recovery operation completed with the write refused, so a
+        // successful reload must show the flag still false and the bounded
+        // persistence wait must fail.
+        let stored = crate::tools::mcp::config::load_mcp_servers_from_db(store.as_ref(), "test")
+            .await
+            .expect("reload after refused write");
+        assert!(
+            !stored
+                .get("fixture-missing-write")
+                .expect("stored missing-write fixture")
+                .recovery_circuit_open
+        );
+        assert!(
+            wait_for_mcp_circuit_persisted(
+                store.as_ref(),
+                "test",
+                "fixture-missing-write",
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err(),
+            "persistence wait must fail when the write is refused"
+        );
+
+        // Releasing the fault lets the flag land through the same production
+        // persistence path, proving the refusal above was the only difference.
+        fault
+            .execute_batch("DROP TRIGGER refuse_circuit_write;")
+            .await;
+        manager
+            .persist_mcp_recovery_circuit_open("test", "fixture-missing-write")
+            .await
+            .expect("persist circuit after releasing the fault");
+        wait_for_mcp_circuit_persisted(
+            store.as_ref(),
+            "test",
+            "fixture-missing-write",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("flag persists once the write succeeds");
+        manager
+            .deactivate("fixture-missing-write", "test")
+            .await
+            .expect("deactivate missing-write fixture");
+    }
+
+    /// WI#1184 negative control: both waits must fail when the recovery
+    /// operation genuinely never completes and never persists.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_stdio_mcp_recovery_waits_fail_without_completed_operation() {
+        const NAME: &str = "fixture-negative-control";
+
+        let (store, dir) = make_test_store().await;
+        let script_path = write_mcp_lifecycle_fixture(&dir);
+        let starts_path = dir.path().join("mcp-negative-control-starts.log");
+        let manager = Arc::new(make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(Arc::clone(&store)),
+        ));
+        manager
+            .install_mcp_config(
+                mcp_fixture_config(
+                    NAME,
+                    &script_path,
+                    &starts_path,
+                    HashMap::from([
+                        (
+                            "MCP_CRASH_ONCE_FILE".to_string(),
+                            dir.path()
+                                .join("mcp-negative-control-crash-once")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        ("MCP_HANG_AFTER_CRASH".to_string(), "1".to_string()),
+                    ]),
+                ),
+                "test",
+            )
+            .await
+            .expect("install negative-control fixture");
+        manager
+            .activate(NAME, "test")
+            .await
+            .expect("activate negative-control fixture");
+        wait_for_mcp_exit(&manager, NAME).await;
+
+        Arc::clone(&manager).supervise_mcp_runtimes_once().await;
+        wait_for_mcp_start_count(&starts_path, 2).await;
+        // The rebuild hangs on initialize, so neither wait may report success.
+        assert!(
+            wait_for_mcp_recovery_idle(&manager, NAME, Duration::from_millis(300))
+                .await
+                .is_err(),
+            "idle wait must fail while the recovery task is still in flight"
+        );
+        assert!(
+            wait_for_mcp_circuit_persisted(
+                store.as_ref(),
+                "test",
+                NAME,
+                Duration::from_millis(300)
+            )
+            .await
+            .is_err(),
+            "persistence wait must fail when the circuit was never persisted"
+        );
+        assert!(
+            !manager
+                .mcp_process_manager
+                .managed_servers()
+                .await
+                .is_empty(),
+            "an unfinished rebuild still owns its child process"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), manager.deactivate(NAME, "test"))
+            .await
+            .expect("hung recovery cancellation timed out")
+            .expect("deactivate negative-control fixture");
+        assert!(
+            manager
+                .mcp_process_manager
+                .managed_servers()
+                .await
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]

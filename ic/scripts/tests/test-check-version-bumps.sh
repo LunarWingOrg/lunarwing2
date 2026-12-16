@@ -9,9 +9,14 @@ mkdir -p \
     "$fixture_root/.gitlab/scripts" \
     "$fixture_root/ic/scripts" \
     "$fixture_root/ic/tools-src/demo" \
+    "$fixture_root/ic/channels-src" \
     "$fixture_root/ic/registry/tools" \
+    "$fixture_root/ic/registry/channels" \
     "$fixture_root/ic/wit" \
-    "$fixture_root/ic/src/tools/wasm"
+    "$fixture_root/ic/src/tools/wasm" \
+    "$fixture_root/linked-tool/src" \
+    "$fixture_root/linked-channel/src" \
+    "$fixture_root/linked-sibling/src"
 cp "$repo_root/ic/scripts/check-version-bumps.sh" "$fixture_root/ic/scripts/"
 cp "$repo_root/.gitlab/scripts/version-policy.sh" "$fixture_root/.gitlab/scripts/"
 
@@ -44,7 +49,8 @@ cat > "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json" <<'JSON'
 }
 JSON
 printf 'package lunarwing:agent@0.3.0;\n' > "$fixture_root/ic/wit/tool.wit"
-printf 'pub const WIT_TOOL_VERSION: &str = "0.3.0";\n' \
+printf 'package lunarwing:channel@0.3.0;\n' > "$fixture_root/ic/wit/channel.wit"
+printf 'pub const WIT_TOOL_VERSION: &str = "0.3.0";\npub const WIT_CHANNEL_VERSION: &str = "0.3.0";\n' \
     > "$fixture_root/ic/src/tools/wasm/mod.rs"
 git -C "$fixture_root" add .
 git -C "$fixture_root" commit -qm "base"
@@ -294,5 +300,237 @@ if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bu
     exit 1
 fi
 grep -Fq "declares WIT '0.5.0' but the host supports '0.4.1'" <<< "$output"
+
+# --- WI#1195: linked (symlinked) source trees --------------------------------
+#
+# The registry's weechat/darkirc/gotify entries point at `ic/` paths that are
+# directory symlinks out of the project prefix. Git reports their changes
+# under the repository target, which the prefix-scoped diff never sees. The
+# fixture mirrors that shape: `ic/tools-src/linked` and `ic/channels-src/linked`
+# are symlinks to sibling directories outside `ic/`, plus a same-named
+# sibling that must NOT be selected.
+
+# The agreement loop above is state-sensitive; start the linked section from
+# a green baseline (the WIT-incompatible pin from the previous case included).
+sed -i 's/"wit_version": "0.5.0"/"wit_version": "0.4.1"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "restore demo WIT agreement"
+
+ln -s ../../linked-tool "$fixture_root/ic/tools-src/linked"
+ln -s ../../linked-channel "$fixture_root/ic/channels-src/linked"
+
+printf 'linked tool source\n' > "$fixture_root/linked-tool/linked-tool.txt"
+printf 'linked channel source\n' > "$fixture_root/linked-channel/linked-channel.txt"
+printf 'sibling source\n' > "$fixture_root/linked-sibling/linked-sibling.txt"
+printf '{ "name": "linked-tool", "version": "0.2.0", "wit_version": "0.4.1",\n  "source": { "dir": "tools-src/linked", "capabilities": "linked-tool.capabilities.json" } }\n' \
+    > "$fixture_root/ic/registry/tools/linked-tool.json"
+printf '{ "name": "linked-tool", "version": "0.2.0", "wit_version": "0.4.1" }\n' \
+    > "$fixture_root/linked-tool/linked-tool.capabilities.json"
+printf '{ "name": "linked-channel", "version": "0.1.5", "wit_version": "0.4.1",\n  "source": { "dir": "channels-src/linked", "capabilities": "linked-channel.capabilities.json" } }\n' \
+    > "$fixture_root/ic/registry/channels/linked-channel.json"
+printf '{ "name": "linked-channel", "version": "0.1.5", "wit_version": "0.4.1" }\n' \
+    > "$fixture_root/linked-channel/linked-channel.capabilities.json"
+
+git -C "$fixture_root" add -- ic/tools-src/linked ic/channels-src/linked \
+    linked-tool linked-channel linked-sibling \
+    ic/registry/tools/linked-tool.json ic/registry/channels/linked-channel.json
+git -C "$fixture_root" commit -qm "add linked tool and channel lanes"
+
+# Green: no changed files at all.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "No changed files detected" <<< "$output"
+
+# Red: a source-only change in the linked TOOL tree demands a newer pin.
+printf 'linked tool change\n' >> "$fixture_root/linked-tool/linked-tool.txt"
+git -C "$fixture_root" commit -qam "change linked tool source"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a linked-tool source change without a bump to fail" >&2
+    exit 1
+fi
+grep -Fq "tools-src/linked/ changed" <<< "$output"
+grep -Fq "registry/tools/linked-tool.json version was not bumped" <<< "$output"
+if grep -Fq "channels-src/linked/ changed" <<< "$output"; then
+    echo "unrelated linked channel must not be selected by a tool-only delta" >&2
+    exit 1
+fi
+
+# Green: the matching, strictly newer pin pair passes through the real CI
+# wrapper against the failing delta's base.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD~1)
+sed -i 's/"version": "0.2.0"/"version": "0.2.1"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json" \
+    "$fixture_root/linked-tool/linked-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "bump linked tool release"
+before_sha=$(git -C "$fixture_root" rev-parse HEAD)
+output=$(
+    cd "$fixture_root"
+    CI_MERGE_REQUEST_TARGET_BRANCH_NAME=master \
+    CI_MERGE_REQUEST_DIFF_BASE_SHA="$base_sha" \
+    CI_COMMIT_BEFORE_SHA="$before_sha" \
+    CI_MERGE_REQUEST_LABELS="" \
+        bash .gitlab/scripts/version-policy.sh
+)
+grep -Fq "Registry version: 0.2.0 -> 0.2.1" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "Registry version: 0.2.0 -> 0.2.1" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+
+# Red: the linked CHANNEL tree needs its own selection.
+printf 'linked channel change\n' >> "$fixture_root/linked-channel/linked-channel.txt"
+git -C "$fixture_root" commit -qam "change linked channel source"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a linked-channel source change without a bump to fail" >&2
+    exit 1
+fi
+grep -Fq "channels-src/linked/ changed" <<< "$output"
+grep -Fq "registry/channels/linked-channel.json version was not bumped" <<< "$output"
+
+# Red: a mixed diff reports EVERY affected linked extension, and an ordinary
+# in-tree directory must be selected in the same report.
+printf 'mixed change\n' >> "$fixture_root/linked-tool/linked-tool.txt"
+printf 'mixed change\n' >> "$fixture_root/linked-channel/linked-channel.txt"
+printf 'mixed in-tree change\n' >> "$fixture_root/ic/tools-src/demo/source.txt"
+git -C "$fixture_root" commit -qam "change both linked trees and an in-tree dir"
+mixed_base=$(git -C "$fixture_root" rev-parse HEAD~1)
+if output=$(BASE_SHA="$mixed_base" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a mixed linked diff without bumps to fail" >&2
+    exit 1
+fi
+grep -Fq "tools-src/linked/ changed" <<< "$output"
+grep -Fq "channels-src/linked/ changed" <<< "$output"
+grep -Fq "tools-src/demo/ changed" <<< "$output"
+
+# Green: bumping every affected pin closes the mixed diff.
+sed -i 's/"version": "0.1.5"/"version": "0.1.6"/' \
+    "$fixture_root/ic/registry/channels/linked-channel.json" \
+    "$fixture_root/linked-channel/linked-channel.capabilities.json"
+sed -i 's/"version": "0.2.1"/"version": "0.2.2"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json" \
+    "$fixture_root/linked-tool/linked-tool.capabilities.json"
+sed -i 's/"version": "1.0.4"/"version": "1.0.5"/' \
+    "$fixture_root/ic/registry/tools/demo-tool.json" \
+    "$fixture_root/ic/tools-src/demo/demo-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "bump every affected release"
+output=$(BASE_SHA="$mixed_base" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "Registry version: 0.2.1 -> 0.2.2" <<< "$output"
+grep -Fq "Registry version: 0.1.5 -> 0.1.6" <<< "$output"
+grep -Fq "Registry version: 1.0.4 -> 1.0.5" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+
+# Red: changing only the registry pin still fails for a linked tree — the
+# selection comes from the changed source, not the manifest.
+printf 'pin-only edit\n' >> "$fixture_root/linked-tool/linked-tool.txt"
+git -C "$fixture_root" commit -qam "touch linked tool source"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "0.2.2"/"version": "0.2.3"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json"
+git -C "$fixture_root" commit -qam "registry pin without sidecar alignment"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a pin-only bump with a lagging sidecar to fail" >&2
+    exit 1
+fi
+grep -Fq "declares '0.2.2'" <<< "$output"
+
+# Aligning the sidecar now IS metadata alignment and must pass for the
+# linked tree, reading the base sidecar through the repository path.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+sed -i 's/"version": "0.2.2"/"version": "0.2.3"/' \
+    "$fixture_root/linked-tool/linked-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "align linked sidecar to pin"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "only the capabilities metadata was aligned to it" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+
+# A similarly named sibling outside the registered tree must not trigger a
+# bump, and repointing the link must not silently lose coverage.
+printf 'sibling change\n' >> "$fixture_root/linked-sibling/linked-sibling.txt"
+git -C "$fixture_root" commit -qam "change an unregistered sibling"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD~1)
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "No changed files detected" <<< "$output"
+
+# Repoint the link at the sibling tree: the symlink blob itself changes and
+# the old target's tracked files leave the diff, so the change must still
+# select the registered extension and demand its bump instead of passing
+# silently.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+printf '{ "name": "linked-tool", "version": "0.2.3", "wit_version": "0.4.1" }\n' \
+    > "$fixture_root/linked-sibling/linked-tool.capabilities.json"
+rm "$fixture_root/ic/tools-src/linked"
+ln -s ../../linked-sibling "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" add -- ic/tools-src/linked linked-sibling
+git -C "$fixture_root" commit -qm "repoint the linked tool at another tree"
+if output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh" 2>&1); then
+    echo "expected a repointed linked lane without a bump to fail" >&2
+    exit 1
+fi
+grep -Fq "tools-src/linked/ changed" <<< "$output"
+grep -Fq "registry/tools/linked-tool.json version was not bumped" <<< "$output"
+
+# Bumping the pair closes the repointed lane.
+sed -i 's/"version": "0.2.3"/"version": "0.2.4"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json" \
+    "$fixture_root/linked-sibling/linked-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "bump for the repointed lane"
+output=$(BASE_SHA="$base_sha" bash "$fixture_root/ic/scripts/check-version-bumps.sh")
+grep -Fq "Registry version: 0.2.3 -> 0.2.4" <<< "$output"
+grep -Fq "All version checks passed." <<< "$output"
+
+# A switch back plus alignment is still a switch to different code.
+sed -i 's/"version": "0.2.3"/"version": "0.2.4"/' \
+    "$fixture_root/linked-tool/linked-tool.capabilities.json"
+rm "$fixture_root/ic/tools-src/linked"
+ln -s ../../linked-tool "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" add -- ic/tools-src/linked linked-tool
+git -C "$fixture_root" commit -qm "restore the linked tool target"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD~1)
+expect_rejection() {
+    if output=$(run_mr_policy 2>&1); then
+        echo "expected version-policy to reject: $1" >&2
+        exit 1
+    fi
+    grep -Fq "$1" <<< "$output"
+}
+expect_rejection "registry/tools/linked-tool.json version was not bumped"
+sed -i 's/"version": "0.2.4"/"version": "0.2.5"/' \
+    "$fixture_root/ic/registry/tools/linked-tool.json" \
+    "$fixture_root/linked-tool/linked-tool.capabilities.json"
+git -C "$fixture_root" commit -qam "bump for switch back"
+output=$(run_mr_policy)
+grep -Fq "All version checks passed." <<< "$output"
+
+# Git usually reports this as one rename. Both packages changed.
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+git -C "$fixture_root" mv linked-tool/linked-tool.txt linked-channel/moved.txt
+git -C "$fixture_root" commit -qm "move between registered trees"
+expect_rejection "registry/tools/linked-tool.json version was not bumped"
+grep -Fq "registry/channels/linked-channel.json version was not bumped" <<< "$output"
+
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+printf 'unicode\n' > "$fixture_root/linked-tool/src/café.rs"
+printf 'newline\n' > "$fixture_root/linked-channel/src/"$'two\nlines.rs'
+git -C "$fixture_root" add linked-tool linked-channel
+git -C "$fixture_root" commit -qm "add paths Git quotes"
+expect_rejection "registry/tools/linked-tool.json version was not bumped"
+grep -Fq "registry/channels/linked-channel.json version was not bumped" <<< "$output"
+
+# Neither indirection nor an untracked or external source may supply a pin.
+ln -s linked-tool "$fixture_root/redirect"
+ln -sfn ../../redirect "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" add redirect ic/tools-src/linked
+git -C "$fixture_root" commit -qm "add intermediate link"
+base_sha=$(git -C "$fixture_root" rev-parse HEAD)
+expect_rejection "requires a direct, tracked source"
+mkdir "$fixture_root/untracked"
+cp "$fixture_root/linked-tool/linked-tool.capabilities.json" "$fixture_root/untracked/"
+ln -sfn ../../untracked "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" commit -qam "redirect outside tracked tree"
+expect_rejection "requires a direct, tracked source"
+ln -sfn ../../.. "$fixture_root/ic/tools-src/linked"
+git -C "$fixture_root" commit -qam "escape repository"
+expect_rejection "requires a direct, tracked source"
 
 echo "check-version-bumps tests passed"

@@ -2431,6 +2431,119 @@ mod memory_write_route {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+// Memory read route visibility (WI#1185)
+// ═══════════════════════════════════════════════════════════════════════
+
+#[cfg(feature = "libsql")]
+mod memory_read_route {
+    use super::*;
+    use crate::channels::web::handlers::memory::{memory_list_handler, memory_read_handler};
+    use crate::workspace::Workspace;
+
+    fn memory_router(state: Arc<GatewayState>, auth: MultiAuthState) -> Router {
+        Router::new()
+            .route("/api/memory/read", get(memory_read_handler))
+            .route("/api/memory/list", get(memory_list_handler))
+            .layer(middleware::from_fn_with_state(auth.into(), auth_middleware))
+            .with_state(state)
+    }
+
+    /// The router paired with alice's workspace, so a test can seed the
+    /// quarantine documents the routes must then serve.
+    async fn setup() -> (Router, Arc<Workspace>, tempfile::TempDir) {
+        let (db, dir) = test_db().await;
+        let mut state = build_state(Some(db.clone()), None);
+        let pool = Arc::new(WorkspacePool::new(
+            db,
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        ));
+        Arc::get_mut(&mut state).unwrap().workspace_pool = Some(Arc::clone(&pool)); // safety: test-only
+        let workspace = pool
+            .get_or_create(&UserIdentity {
+                user_id: "alice".to_string(),
+                workspace_read_scopes: vec![],
+            })
+            .await;
+        (memory_router(state, two_user_auth()), workspace, dir)
+    }
+
+    fn get_request(token: &str, uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap() // safety: test-only request builder
+    }
+
+    const ALERT_PATH: &str = "engine/.runtime/mission-quarantine/alert-abcd.json";
+
+    /// WI#1185 recovery contract: the mission quarantine alert lives under
+    /// `engine/.runtime/**`. Reads stay open so an authenticated operator can
+    /// fetch the standing alert without log access.
+    #[tokio::test]
+    async fn memory_read_route_serves_engine_runtime_state() {
+        let (app, workspace, _dir) = setup().await;
+        workspace
+            .write(ALERT_PATH, "{\"kind\":\"mission.quarantined\"}")
+            .await
+            .expect("write alert");
+
+        let resp = app
+            .oneshot(get_request(
+                "tok-alice",
+                "/api/memory/read?path=engine/.runtime/mission-quarantine/alert-abcd.json",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["content"], "{\"kind\":\"mission.quarantined\"}");
+    }
+
+    /// The operator discovers the standing alert by listing the quarantine
+    /// directory, so the listing must not silently filter `engine/.runtime/**`.
+    #[tokio::test]
+    async fn memory_list_route_serves_mission_quarantine_directory() {
+        let (app, workspace, _dir) = setup().await;
+        workspace
+            .write(ALERT_PATH, "{\"kind\":\"mission.quarantined\"}")
+            .await
+            .expect("write alert");
+
+        let resp = app
+            .oneshot(get_request(
+                "tok-alice",
+                "/api/memory/list?path=engine/.runtime/mission-quarantine",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .map(|entries| entries.iter().filter_map(|e| e["name"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            names.contains(&"alert-abcd.json"),
+            "the quarantine alert must be listable: {names:?}"
+        );
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 // Approval routing without thread_id (WI#472)
 // ═══════════════════════════════════════════════════════════════════════
 

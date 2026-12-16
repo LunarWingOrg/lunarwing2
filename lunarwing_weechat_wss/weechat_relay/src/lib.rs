@@ -170,7 +170,7 @@ struct WeechatConfig {
     verbose_drops: bool,
 
     /// Emit verbose per-poll diagnostic logging (buffer dumps, config reloads,
-    /// per-poll line counts, response metadata). Off by default; this is the
+    /// per-poll line counts, callback activity). Off by default; this is the
     /// master switch for the chatty diagnostics used while debugging the
     /// adapter/port issues. When enabled it also implies `verbose_drops`.
     #[serde(default)]
@@ -586,10 +586,8 @@ impl Guest for WeechatRelayChannel {
             .flat_map(|line| split_message(line, max_chunk))
             .collect();
 
-        let mut successful_chunks = 0;
-        let mut last_error = None;
-        for chunk in &chunks {
-            let result = if route.is_dm {
+        let report = deliver_chunk_batch(&route.buffer, &chunks, |chunk| {
+            if route.is_dm {
                 send_dm(
                     &relay_url,
                     &relay_password,
@@ -600,29 +598,30 @@ impl Guest for WeechatRelayChannel {
                 )
             } else {
                 send_message(&relay_url, &relay_password, &route.buffer, chunk)
-            };
-
-            match result {
-                Ok(()) => successful_chunks += 1,
-                Err(error) => {
-                    channel_host::log(
-                        channel_host::LogLevel::Warn,
-                        &format!(
-                            "Failed to proactively send chunk {} to '{}': {}",
-                            successful_chunks + 1,
-                            route.buffer,
-                            error
-                        ),
-                    );
-                    last_error = Some(error);
-                }
             }
-        }
+        });
 
-        if successful_chunks > 0 {
+        // Partial delivery is reported, never replayed: re-sending the accepted
+        // chunks would duplicate them in the buffer. A fully delivered batch
+        // stays quiet — only actual failures produce a warning.
+        if report.delivered > 0 {
+            if !report.failures.is_empty() {
+                channel_host::log(
+                    channel_host::LogLevel::Warn,
+                    &format!(
+                        "Partially delivered proactive message to '{}': {} of {} chunk(s) sent; {} failed at positions [{}]; categories: {}",
+                        route.buffer,
+                        report.delivered,
+                        report.total,
+                        report.failures.len(),
+                        report.failure_positions(),
+                        report.category_counts(),
+                    ),
+                );
+            }
             Ok(())
         } else {
-            Err(last_error.unwrap_or_else(|| "Failed to send any proactive chunks".to_string()))
+            Err(report.error_message(&route.buffer))
         }
     }
     /// Initialize the channel. Persist config to workspace and verify connectivity.
@@ -771,6 +770,7 @@ impl Guest for WeechatRelayChannel {
 
     /// No-op: WeeChat doesn't receive inbound webhooks.
     fn on_http_request(_req: IncomingHttpRequest) -> OutgoingHttpResponse {
+        debug_log("WeeChat ignored an unsupported webhook");
         json_response(
             404,
             serde_json::json!({"error": "WeeChat channel does not accept webhooks"}),
@@ -805,10 +805,7 @@ impl Guest for WeechatRelayChannel {
 
     /// Deliver the agent's response back to IRC via WeeChat relay.
     fn on_respond(response: AgentResponse) -> Result<(), String> {
-        debug_log(&format!(
-            "on_respond metadata_json={}",
-            response.metadata_json
-        ));
+        debug_log("WeeChat received a reply");
         let metadata: WeechatMessageMetadata = serde_json::from_str(&response.metadata_json)
             .map_err(|e| format!("Failed to parse metadata: {}", e))?;
 
@@ -828,11 +825,8 @@ impl Guest for WeechatRelayChannel {
             .flat_map(|line| split_message(line, max_chunk))
             .collect();
 
-        let mut successful_chunks = 0;
-        let mut last_error = None;
-
-        for chunk in &chunks {
-            let result = if metadata.is_dm {
+        let report = deliver_chunk_batch(&metadata.buffer, &chunks, |chunk| {
+            if metadata.is_dm {
                 send_dm(
                     &relay_url,
                     &relay_password,
@@ -843,53 +837,47 @@ impl Guest for WeechatRelayChannel {
                 )
             } else {
                 send_message(&relay_url, &relay_password, &metadata.buffer, chunk)
-            };
-
-            match result {
-                Ok(()) => {
-                    successful_chunks += 1;
-                }
-                Err(e) => {
-                    channel_host::log(
-                        channel_host::LogLevel::Warn,
-                        &format!(
-                            "Failed to send chunk {} to '{}': {}",
-                            successful_chunks + 1,
-                            metadata.buffer,
-                            e
-                        ),
-                    );
-                    last_error = Some(e);
-                }
             }
-
-            // Small delay between chunks to avoid flooding
-            if chunks.len() > 1 {
-                // Note: WASM can't sleep, but WeeChat handles flood protection
-            }
-        }
+        });
 
         channel_host::log(
             channel_host::LogLevel::Debug,
             &format!(
                 "Sent {} of {} chunk(s) to '{}' ({} chars total)",
-                successful_chunks,
-                chunks.len(),
+                report.delivered,
+                report.total,
                 metadata.buffer,
                 response.content.len(),
             ),
         );
 
-        if successful_chunks > 0 {
+        // Partial delivery is reported, never replayed: re-sending the accepted
+        // chunks would duplicate them in the buffer.
+        if report.delivered > 0 {
+            if !report.failures.is_empty() {
+                channel_host::log(
+                    channel_host::LogLevel::Warn,
+                    &format!(
+                        "Partially delivered response to '{}': {} of {} chunk(s) sent; {} failed at positions [{}]; categories: {}",
+                        metadata.buffer,
+                        report.delivered,
+                        report.total,
+                        report.failures.len(),
+                        report.failure_positions(),
+                        report.category_counts(),
+                    ),
+                );
+            }
             Ok(())
         } else {
-            Err(last_error.unwrap_or_else(|| "Failed to send any chunks".to_string()))
+            Err(report.error_message(&metadata.buffer))
         }
     }
 
     /// Forward actionable status updates to IRC.
     fn on_status(update: StatusUpdate) {
         match update.status {
+            StatusType::Thinking => debug_log("WeeChat received a typing indicator"),
             status if is_actionable_irc_status(status) => {
                 let message = update.message.trim();
                 if message.is_empty() {
@@ -1806,7 +1794,7 @@ fn handle_pairing_request(buffer_name: &str, nick: &str, principal: &str) {
         let relay_password = channel_host::workspace_read(RELAY_PASSWORD_PATH).unwrap_or_default();
         // Extract network from buffer name (irc.<network>.<nick>).
         let network = buffer_name.split('.').nth(1).unwrap_or("");
-        if network.is_empty() {
+        let result = if network.is_empty() {
             send_message(&relay_url, &relay_password, buffer_name, reply)
         } else {
             send_dm(
@@ -1817,7 +1805,19 @@ fn handle_pairing_request(buffer_name: &str, nick: &str, principal: &str) {
                 nick,
                 reply,
             )
+        };
+        if let Err(error) = &result {
+            if error.failure == SendFailure::CredentialRejected {
+                channel_host::log(
+                    channel_host::LogLevel::Warn,
+                    &format!(
+                        "{} weechat relay rejected the configured credential while sending the pairing reply to '{}'; credential rotation required",
+                        CREDENTIAL_REJECTED_HEALTH_PREFIX, buffer_name,
+                    ),
+                );
+            }
         }
+        result.map_err(|error| error.to_string())
     });
 }
 
@@ -1878,6 +1878,281 @@ fn fetch_buffer_list(relay_url: &str, relay_password: &str) -> Result<Vec<Buffer
     Ok(buffers)
 }
 
+/// Stable Warn/Error health marker for a relay password mismatch.
+const CREDENTIAL_REJECTED_HEALTH_PREFIX: &str = "[health] credential-rejected:";
+
+/// Why a single relay send failed.
+///
+/// Classified per chunk, before aggregation, so a mixed batch reports the
+/// positions that actually failed and a permanently-wrong credential is never
+/// reported as a transient relay outage (WI#1187).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendFailure {
+    /// The relay answered 401 with an invalid-password indication. Re-sending
+    /// the same password cannot succeed; the credential has to be rotated.
+    CredentialRejected,
+    /// The relay answered 401 without a password indication (or 403, its
+    /// documented insufficient-permissions code). Actionable, but not
+    /// necessarily a password problem.
+    AuthRejected,
+    /// The target buffer does not exist; the DM fallback may still deliver.
+    BufferNotFound,
+    /// The relay answered with a server-side status (5xx) — transient.
+    RelayUnavailable,
+    /// Any other non-success status.
+    Rejected,
+    /// No HTTP answer at all (transport, timeout, serialization).
+    Transport,
+}
+
+impl SendFailure {
+    /// Stable, secret-free category name for diagnostics.
+    fn category(self) -> &'static str {
+        match self {
+            Self::CredentialRejected => "credential_rejected",
+            Self::AuthRejected => "auth_rejected",
+            Self::BufferNotFound => "buffer_not_found",
+            Self::RelayUnavailable => "relay_unavailable",
+            Self::Rejected => "relay_rejected",
+            Self::Transport => "transport",
+        }
+    }
+}
+
+/// Classify a relay response status. The response body is deliberately not
+/// logged: it is relay-controlled and must stay out of diagnostics. A 401 is
+/// only recognized as a password mismatch when the body carries the relay's
+/// documented invalid-password condition (WI#1187 BBO-3); every other
+/// authorization failure stays its own category so it is not diagnosed as a
+/// password problem.
+fn classify_status(status: u16, body: Option<&str>) -> SendFailure {
+    match status {
+        401 if body.is_some_and(indicates_invalid_password) => SendFailure::CredentialRejected,
+        401 | 403 => SendFailure::AuthRejected,
+        404 => SendFailure::BufferNotFound,
+        500..=599 => SendFailure::RelayUnavailable,
+        _ => SendFailure::Rejected,
+    }
+}
+
+/// Whether a relay response body reports the documented invalid-password
+/// condition. Only the condition is recognized here — the body itself is never
+/// copied into a diagnostic.
+fn indicates_invalid_password(body: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    parsed
+        .get("error")
+        .and_then(|value| value.as_str())
+        .is_some_and(|error| error.eq_ignore_ascii_case("invalid password"))
+}
+
+/// A classified send failure with a safe, body-free description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SendError {
+    failure: SendFailure,
+    /// Never retain response bodies or transport error strings.
+    status: Option<u16>,
+}
+
+impl SendError {
+    #[cfg(test)]
+    fn from_status(status: u16) -> Self {
+        Self::from_status_with_body(status, None)
+    }
+
+    fn from_status_with_body(status: u16, body: Option<&str>) -> Self {
+        Self {
+            failure: classify_status(status, body),
+            status: Some(status),
+        }
+    }
+
+    fn transport() -> Self {
+        Self {
+            failure: SendFailure::Transport,
+            status: None,
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.failure.category())?;
+        if let Some(status) = self.status {
+            write!(f, " (HTTP {status})")?;
+        }
+        Ok(())
+    }
+}
+
+/// One failed chunk with its real 1-based position in the batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChunkFailure {
+    position: usize,
+    failure: SendFailure,
+    /// The actual HTTP status, absent on transport failure.
+    status: Option<u16>,
+}
+
+/// Aggregate outcome of one outbound batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChunkReport {
+    total: usize,
+    delivered: usize,
+    failures: Vec<ChunkFailure>,
+}
+
+/// Fold per-chunk results into a report. Positions come from the chunk index,
+/// not from a running success count, so a failure that follows another failure
+/// is not reported at the wrong position.
+fn aggregate_chunk_results(results: Vec<Result<(), SendError>>) -> ChunkReport {
+    let total = results.len();
+    let mut delivered = 0;
+    let mut failures = Vec::new();
+    for (index, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(()) => delivered += 1,
+            Err(error) => failures.push(ChunkFailure {
+                position: index + 1,
+                failure: error.failure,
+                status: error.status,
+            }),
+        }
+    }
+    ChunkReport {
+        total,
+        delivered,
+        failures,
+    }
+}
+
+impl ChunkReport {
+    fn credential_rejected(&self) -> bool {
+        self.failures
+            .iter()
+            .any(|failure| failure.failure == SendFailure::CredentialRejected)
+    }
+
+    fn failure_positions(&self) -> String {
+        self.failures
+            .iter()
+            .map(|failure| failure.position.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Preserve numeric status per failed position without upstream text.
+    fn failure_statuses(&self) -> String {
+        self.failures
+            .iter()
+            .filter_map(|failure| {
+                failure
+                    .status
+                    .map(|status| format!("chunk {}: HTTP {}", failure.position, status))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn category_counts(&self) -> String {
+        let mut counts: Vec<(&'static str, usize)> = Vec::new();
+        for failure in &self.failures {
+            match counts
+                .iter_mut()
+                .find(|(name, _)| *name == failure.failure.category())
+            {
+                Some((_, count)) => *count += 1,
+                None => counts.push((failure.failure.category(), 1)),
+            }
+        }
+        counts
+            .into_iter()
+            .map(|(name, count)| format!("{}={}", name, count))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Host-visible health marker naming the failed positions without the
+    /// relay body.
+    fn health_line(&self, buffer: &str) -> String {
+        format!(
+            "{} weechat relay rejected the configured credential; {} of {} chunk(s) to '{}' failed at positions [{}]; categories: {}; credential rotation required",
+            CREDENTIAL_REJECTED_HEALTH_PREFIX,
+            self.failures.len(),
+            self.total,
+            buffer,
+            self.failure_positions(),
+            self.category_counts(),
+        )
+    }
+
+    /// Error returned to the host when nothing was delivered.
+    fn error_message(&self, buffer: &str) -> String {
+        if self.failures.is_empty() {
+            return format!("Failed to send any chunks to '{}'", buffer);
+        }
+        let statuses = self.failure_statuses();
+        if statuses.is_empty() {
+            format!(
+                "Failed to send any chunks to '{}': {} of {} chunk(s) failed at positions [{}]; categories: {}",
+                buffer,
+                self.failures.len(),
+                self.total,
+                self.failure_positions(),
+                self.category_counts(),
+            )
+        } else {
+            // The numeric status rides along with its chunk position so a
+            // failed broadcast keeps naming the real relay status without
+            // copying any response body (WI#1187 BBO-6).
+            format!(
+                "Failed to send any chunks to '{}': {} of {} chunk(s) failed at positions [{}]; categories: {}; {}",
+                buffer,
+                self.failures.len(),
+                self.total,
+                self.failure_positions(),
+                self.category_counts(),
+                statuses,
+            )
+        }
+    }
+}
+
+/// Send every chunk of one outbound batch, logging each failure at its real
+/// position and marking the channel unhealthy when the relay rejects the
+/// credential. Returns the aggregate report; the caller decides whether a
+/// partially delivered batch is an error (it must not be replayed).
+fn deliver_chunk_batch<F>(buffer: &str, chunks: &[String], mut send: F) -> ChunkReport
+where
+    F: FnMut(&str) -> Result<(), SendError>,
+{
+    let mut results = Vec::with_capacity(chunks.len());
+    for (index, chunk) in chunks.iter().enumerate() {
+        let result = send(chunk);
+        if let Err(error) = &result {
+            channel_host::log(
+                channel_host::LogLevel::Warn,
+                &format!(
+                    "Failed to send chunk {} of {} to '{}': {}",
+                    index + 1,
+                    chunks.len(),
+                    buffer,
+                    error,
+                ),
+            );
+        }
+        results.push(result);
+    }
+
+    let report = aggregate_chunk_results(results);
+    if report.credential_rejected() {
+        channel_host::log(channel_host::LogLevel::Warn, &report.health_line(buffer));
+    }
+    report
+}
+
 /// Send a message to a DM nick, falling back to core.weechat + /msg -server if the DM buffer is missing.
 fn send_dm(
     relay_url: &str,
@@ -1886,9 +2161,9 @@ fn send_dm(
     network: &str,
     nick: &str,
     text: &str,
-) -> Result<(), String> {
+) -> Result<(), SendError> {
     match send_message(relay_url, relay_password, buffer_name, text) {
-        Err(ref e) if e.contains("404") || e.contains("not found") || e.contains("Not Found") => {
+        Err(ref error) if error.failure == SendFailure::BufferNotFound => {
             // Use the server buffer with /msg <nick> <text> — IRC commands must run
             // in the context of a connected server buffer, not core.weechat.
             // `text` goes verbatim as the /msg argument, so it must NOT be
@@ -1911,24 +2186,39 @@ fn send_input(
     relay_password: &str,
     buffer_name: &str,
     text: &str,
-) -> Result<(), String> {
+) -> Result<(), SendError> {
     let url = format!("{}/api/input", relay_url);
 
     let payload = serde_json::to_vec(&InputRequest {
         buffer_name: buffer_name.to_string(),
         command: text.to_string(),
     })
-    .map_err(|e| format!("serialize error: {}", e))?;
+    .map_err(|_| SendError::transport())?;
 
-    let response = http_post(&url, relay_password, &payload, 5_000)?;
+    let response =
+        http_post(&url, relay_password, &payload, 5_000).map_err(|_| SendError::transport())?;
 
     // WeeChat returns 204 No Content on success; also accept 200
     if response.status != 200 && response.status != 204 {
-        let body_str = String::from_utf8_lossy(&response.body);
-        return Err(format!("HTTP {}: {}", response.status, body_str));
+        return Err(SendError::from_status_with_body(
+            response.status,
+            invalid_password_body(&response),
+        ));
     }
 
     Ok(())
+}
+
+/// Extract the response body as text only when the relay answered 401, the one
+/// status whose password-mismatch indication must be recognized to tell a
+/// rotated password apart from another authorization failure. The body itself
+/// is never logged or carried into a diagnostic (WI#1187 BBO-3).
+fn invalid_password_body(response: &channel_host::HttpResponse) -> Option<&str> {
+    if response.status == 401 {
+        std::str::from_utf8(&response.body).ok()
+    } else {
+        None
+    }
 }
 
 /// Send a single-line message to a WeeChat buffer.
@@ -1944,7 +2234,7 @@ fn send_message(
     relay_password: &str,
     buffer_name: &str,
     text: &str,
-) -> Result<(), String> {
+) -> Result<(), SendError> {
     send_input(
         relay_url,
         relay_password,
@@ -3296,6 +3586,183 @@ mod tests {
             irc_casefold("Nick[One]^", IrcCaseMapping::Ascii),
             "nick[one]^"
         );
+    }
+
+    #[test]
+    fn relay_status_classification_separates_credential_from_transient() {
+        // A 401 is a password mismatch only with the documented invalid-password
+        // indication; any other 401/403 stays its own authorization category.
+        assert_eq!(
+            classify_status(401, Some(r#"{"error":"Invalid password"}"#)),
+            SendFailure::CredentialRejected
+        );
+        assert_eq!(classify_status(401, None), SendFailure::AuthRejected);
+        assert_eq!(classify_status(403, None), SendFailure::AuthRejected);
+        assert_eq!(classify_status(404, None), SendFailure::BufferNotFound);
+        assert_eq!(classify_status(503, None), SendFailure::RelayUnavailable);
+        assert_eq!(classify_status(500, None), SendFailure::RelayUnavailable);
+        assert_eq!(classify_status(429, None), SendFailure::Rejected);
+        assert_eq!(classify_status(204, None), SendFailure::Rejected);
+    }
+
+    #[test]
+    fn invalid_password_body_recognizes_only_the_documented_condition() {
+        assert!(indicates_invalid_password(
+            r#"{"error":"Invalid password"}"#
+        ));
+        // Case-insensitive on the documented condition string.
+        assert!(indicates_invalid_password(
+            r#"{"error":"invalid password"}"#
+        ));
+        // Any other body never reads as a password mismatch.
+        assert!(!indicates_invalid_password(
+            r#"{"error":"Permission denied"}"#
+        ));
+        assert!(!indicates_invalid_password("not json"));
+        assert!(!indicates_invalid_password(""));
+    }
+
+    #[test]
+    fn credentials_are_rejected_only_on_the_password_mismatch_body() {
+        // Password mismatch: the credential itself is wrong.
+        let mismatch =
+            SendError::from_status_with_body(401, Some(r#"{"error":"Invalid password"}"#));
+        assert_eq!(mismatch.failure, SendFailure::CredentialRejected);
+        // A different 401 cause is actionable but not a password problem.
+        let other_401 =
+            SendError::from_status_with_body(401, Some(r#"{"error":"Insufficient access"}"#));
+        assert_eq!(other_401.failure, SendFailure::AuthRejected);
+        // 403 is the relay's documented insufficient-permissions code.
+        let forbidden = SendError::from_status(403);
+        assert_eq!(forbidden.failure, SendFailure::AuthRejected);
+        assert!(!forbidden.to_string().contains("password"));
+    }
+
+    #[test]
+    fn aggregate_keeps_numeric_5xx_status_per_failed_position() {
+        // An all-failed batch must keep telling 500 from 503 at each position
+        // without copying any response body (WI#1187 BBO-6).
+        let report = aggregate_chunk_results(vec![
+            Err(SendError::from_status(500)),
+            Ok(()),
+            Err(SendError::from_status(503)),
+        ]);
+        let error = report.error_message("irc.libera.#lunarwing");
+        assert!(error.contains("chunk 1: HTTP 500"), "{error}");
+        assert!(error.contains("chunk 3: HTTP 503"), "{error}");
+        assert!(error.contains("positions [1, 3]"), "{error}");
+        assert!(error.contains("relay_unavailable=2"), "{error}");
+
+        // Auth failures keep the actual status too, but never the body.
+        let auth_only = aggregate_chunk_results(vec![
+            Err(SendError::from_status(401)),
+            Err(SendError::from_status(403)),
+        ]);
+        assert_eq!(
+            auth_only.failure_statuses(),
+            "chunk 1: HTTP 401, chunk 2: HTTP 403"
+        );
+        assert!(auth_only
+            .error_message("irc.libera.#lunarwing")
+            .contains("categories: auth_rejected=2"));
+    }
+
+    #[test]
+    fn mixed_status_batch_reports_real_failed_positions() {
+        // Two failed chunks in one batch: positions must come from the chunk
+        // index, so the second failure is reported as position 3, not 2.
+        let report = aggregate_chunk_results(vec![
+            Ok(()),
+            Err(SendError::from_status_with_body(
+                401,
+                Some(r#"{"error":"Invalid password"}"#),
+            )),
+            Err(SendError::from_status_with_body(
+                401,
+                Some(r#"{"error":"Invalid password"}"#),
+            )),
+        ]);
+
+        assert_eq!(report.total, 3);
+        assert_eq!(report.delivered, 1);
+        assert_eq!(
+            report.failures,
+            vec![
+                ChunkFailure {
+                    position: 2,
+                    failure: SendFailure::CredentialRejected,
+                    status: Some(401),
+                },
+                ChunkFailure {
+                    position: 3,
+                    failure: SendFailure::CredentialRejected,
+                    status: Some(401),
+                },
+            ]
+        );
+        assert_eq!(report.failure_positions(), "2, 3");
+        assert!(report.credential_rejected());
+    }
+
+    #[test]
+    fn transient_failures_never_report_a_credential_problem() {
+        let report = aggregate_chunk_results(vec![
+            Err(SendError::from_status(503)),
+            Ok(()),
+            Err(SendError::transport()),
+        ]);
+
+        assert_eq!(report.delivered, 1);
+        assert!(!report.credential_rejected());
+        assert_eq!(report.failure_positions(), "1, 3");
+        assert_eq!(report.category_counts(), "relay_unavailable=1, transport=1");
+    }
+
+    #[test]
+    fn fully_delivered_batch_has_no_failures() {
+        let report = aggregate_chunk_results(vec![Ok(()), Ok(()), Ok(())]);
+        assert_eq!(report.total, 3);
+        assert_eq!(report.delivered, 3);
+        assert!(report.failures.is_empty());
+        assert!(!report.credential_rejected());
+    }
+
+    #[test]
+    fn diagnostics_name_positions_and_categories_but_never_the_relay_body() {
+        let report = aggregate_chunk_results(vec![
+            Ok(()),
+            Err(SendError::from_status_with_body(
+                401,
+                Some(r#"{"error":"Invalid password"}"#),
+            )),
+            Err(SendError::from_status(503)),
+        ]);
+
+        let health = report.health_line("irc.libera.#lunarwing");
+        assert!(health.starts_with(CREDENTIAL_REJECTED_HEALTH_PREFIX));
+        assert!(health.contains("positions [2, 3]"));
+        assert!(health.contains("credential_rejected=1"));
+        assert!(health.contains("relay_unavailable=1"));
+        assert!(health.contains("credential rotation required"));
+
+        let error = report.error_message("irc.libera.#lunarwing");
+        assert!(error.contains("positions [2, 3]"));
+        assert!(error.contains("credential_rejected=1"));
+
+        // The relay body is never carried into a diagnostic: SendError only
+        // ever holds a category and an optional status code.
+        assert!(!health.contains("Invalid password"));
+        assert!(!error.contains("Invalid password"));
+        assert!(error.contains("HTTP 401"));
+    }
+
+    #[test]
+    fn credential_rejection_is_reported_without_a_body_or_password() {
+        let error = SendError::from_status_with_body(401, Some(r#"{"error":"Invalid password"}"#));
+        assert_eq!(error.failure, SendFailure::CredentialRejected);
+        assert_eq!(error.to_string(), "credential_rejected (HTTP 401)");
+        assert!(!error.to_string().contains("password"));
+        assert!(!error.to_string().contains("Invalid"));
     }
 
     #[test]

@@ -76,11 +76,47 @@ if [[ ",${CHANGE_LABELS}," == *",skip-version-check,"* ]]; then
     exit 0
 fi
 
-if [[ -n "$PROJECT_PREFIX" ]]; then
-    CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only --relative="$PROJECT_PREFIX" "$BASE_REF...HEAD" -- "$PROJECT_PREFIX")
-else
-    CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
-fi
+# Keep both sides of moves and literal filenames, including embedded newlines.
+# Don't hide a failed Git command behind a process substitution.
+changes=$(mktemp)
+trap 'rm -f "$changes"' EXIT
+git -C "$REPO_ROOT" diff --no-renames --name-only -z "$BASE_REF...HEAD" -- > "$changes"
+mapfile -d '' -t repo_changes < "$changes"
+project_paths=()
+prefix=${PROJECT_PREFIX:+$PROJECT_PREFIX/}
+for path in "${repo_changes[@]}"; do
+    if [[ "$path" == "$prefix"* ]]; then
+        project_paths+=("${path#"$prefix"}")
+    fi
+done
+
+# A registered link may point directly to a tracked directory elsewhere in
+# this checkout. Reject indirect links rather than silently overlooking a
+# change to an intermediate link. Validate before opening any sidecar.
+declare -A source_roots=()
+map_source() {
+    local source=$1 capabilities=$2 target resolved relative path
+    resolved=$(realpath -e -- "$source") || return 1
+    [[ "$resolved" == "$REPO_ROOT/"* && -d "$resolved" ]] || return 1
+    relative=${resolved#"$REPO_ROOT/"}
+    if [[ -L "$source" ]]; then
+        target=$(readlink -- "$source") || return 1
+        [[ "$target" != /* && "$source" == */* ]] || return 1
+        [[ "$(realpath -ms -- "${source%/*}/$target")" == "$resolved" ]] || return 1
+        [[ "$(git show "HEAD:$(repo_file_path "$source")")" == "$target" ]] || return 1
+        for path in "${repo_changes[@]}"; do
+            if [[ "$path" == "$relative/"* ]]; then
+                project_paths+=("$source/${path#"$relative/"}")
+            fi
+        done
+    else
+        # Literal ../ lanes still participate in unconditional agreement.
+        [[ "$(realpath -ms -- "$source")" == "$resolved" ]] || return 1
+    fi
+    [[ "$capabilities" != */* && ! -L "$resolved/$capabilities" ]] || return 1
+    git -C "$REPO_ROOT" cat-file -e "HEAD:$relative/$capabilities" || return 1
+    source_roots["$source"]=$relative
+}
 
 # --- Helper functions ---------------------------------------------------------
 
@@ -201,16 +237,22 @@ version_was_bumped() {
 capabilities_alignment_only() {
     local source_dir="$1"
     local registry_file="$2"
-    local directory_changes capabilities_file sidecar old_sidecar old_registry
-    directory_changes=$(printf '%s\n' "$CHANGED_FILES" | grep -F "${source_dir}/" || true)
+    local path capabilities_file sidecar old_sidecar old_registry
     capabilities_file=$(jq -r '.source.capabilities // empty' "$registry_file")
     [[ -n "$capabilities_file" ]] || return 1
     sidecar="${source_dir}/${capabilities_file}"
-    [[ "$directory_changes" == "$sidecar" ]] || return 1
+    for path in "${project_paths[@]}"; do
+        # A changed link itself is a release change, even if the only file
+        # changed under its new target is a legitimate alignment (WI#1195).
+        [[ "$path" != "$source_dir" ]] || return 1
+        [[ "$path" != "$source_dir/"* || "$path" == "$sidecar" ]] || return 1
+    done
 
-    old_sidecar=$(git show "$BASE_REF:$(repo_file_path "$sidecar")") || return 1
+    old_sidecar=$(git show "$BASE_REF:${source_roots[$source_dir]}/$capabilities_file") || return 1
     old_registry=$(git show "$BASE_REF:$(repo_file_path "$registry_file")") || return 1
-    jq -e --argjson old "$old_registry"         '.version == $old.version and .wit_version == $old.wit_version' "$registry_file" >/dev/null || return 1
+    jq -e --argjson old "$old_registry" \
+        '.version == $old.version and .wit_version == $old.wit_version and .source == $old.source' \
+        "$registry_file" >/dev/null || return 1
     jq -e --argjson old "$old_sidecar" --slurpfile pin "$registry_file" '
         .version == $pin[0].version and .wit_version == $pin[0].wit_version
         and (.version != $old.version or .wit_version != $old.wit_version)
@@ -244,6 +286,10 @@ for registry_file in registry/tools/*.json registry/channels/*.json; do
     source_dir=$(jq -r '.source.dir // empty' "$registry_file")
     capabilities=$(jq -r '.source.capabilities // empty' "$registry_file")
     [[ -n "$source_dir" && -n "$capabilities" ]] || continue
+    if ! map_source "$source_dir" "$capabilities"; then
+        echo "  ERROR: ${registry_file} requires a direct, tracked source and sidecar inside the repository: ${source_dir}/${capabilities}." >&2
+        exit 1
+    fi
 
     registry_version=$(extract_json_version "$registry_file")
     capabilities_path="${source_dir}/${capabilities}"
@@ -283,7 +329,7 @@ if [[ $ERRORS -eq 0 ]]; then
     echo "  OK: every registry pin matches its source capabilities version."
 fi
 
-if [[ -z "$CHANGED_FILES" ]]; then
+if [[ ${#project_paths[@]} -eq 0 ]]; then
     echo "No changed files detected. Nothing else to check."
     # The agreement loop above runs unconditionally, so it can have recorded
     # errors even though nothing under this project prefix changed. Honour them
@@ -300,12 +346,21 @@ fi
 WIT_TOOL_CHANGED=false
 WIT_CHANNEL_CHANGED=false
 
-if echo "$CHANGED_FILES" | grep -qx 'wit/tool\.wit'; then
-    WIT_TOOL_CHANGED=true
-fi
-if echo "$CHANGED_FILES" | grep -qx 'wit/channel\.wit'; then
-    WIT_CHANNEL_CHANGED=true
-fi
+declare -A changed_sources=()
+for path in "${project_paths[@]}"; do
+    case "$path" in
+        wit/tool.wit) WIT_TOOL_CHANGED=true ;;
+        wit/channel.wit) WIT_CHANNEL_CHANGED=true ;;
+        tools-src/*|channels-src/*)
+            # A source link is a file in Git, with no trailing slash.
+            name=${path#*/}
+            source_dir="${path%%/*}/${name%%/*}"
+            if [[ "$path" == "$source_dir/"* || -L "$source_dir" || -n "${source_roots[$source_dir]+x}" ]]; then
+                changed_sources["$source_dir"]=1
+            fi
+            ;;
+    esac
+done
 
 if $WIT_TOOL_CHANGED; then
     echo ""
@@ -364,60 +419,14 @@ if $WIT_TOOL_CHANGED || $WIT_CHANNEL_CHANGED; then
     echo "  WARNING: WIT interface changed. All published registry extensions should bump their versions for compatibility."
 fi
 
-# --- 2. Tool source changes ---------------------------------------------------
-
-TOOL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^tools-src/\([^/]*\)/.*|\1|p' | sort -u)
-
-if [[ -n "$TOOL_NAMES" ]]; then
-    echo ""
-    echo "=== Tool source changes ==="
-fi
-
-for tool in $TOOL_NAMES; do
-    SOURCE_DIR="tools-src/${tool}"
+# --- 2. Tool and channel source changes ---------------------------------------
+for SOURCE_DIR in "${!changed_sources[@]}"; do
+    registry_dir="registry/${SOURCE_DIR%%-src/*}"
     echo ""
     echo "  --- ${SOURCE_DIR}/ changed ---"
 
-    if ! REGISTRY_FILE=$(find_registry_file "registry/tools" "$SOURCE_DIR"); then
-        echo "  ERROR: registry/tools entry with source.dir '${SOURCE_DIR}' is required."
-        ERRORS=$((ERRORS + 1))
-        continue
-    fi
-
-    NEW_VER=$(extract_json_version "$REGISTRY_FILE")
-    OLD_VER=$(extract_json_version_base "$REGISTRY_FILE")
-
-    echo "  Registry version: ${OLD_VER:-<none>} -> ${NEW_VER:-<missing>}"
-
-    if [[ "$NEW_VER" == "$OLD_VER" ]] && capabilities_alignment_only "$SOURCE_DIR" "$REGISTRY_FILE"; then
-        echo "  OK: registry pin unchanged; only the capabilities metadata was aligned to it."
-        continue
-    fi
-
-    if ! version_was_bumped "${NEW_VER}" "${OLD_VER}"; then
-        echo "  ERROR: ${REGISTRY_FILE} version was not bumped (${OLD_VER} -> ${NEW_VER:-<missing>}). Bump the version when changing ${SOURCE_DIR}/."
-        ERRORS=$((ERRORS + 1))
-    else
-        echo "  OK: version bumped."
-    fi
-done
-
-# --- 3. Channel source changes ------------------------------------------------
-
-CHANNEL_NAMES=$(echo "$CHANGED_FILES" | sed -n 's|^channels-src/\([^/]*\)/.*|\1|p' | sort -u)
-
-if [[ -n "$CHANNEL_NAMES" ]]; then
-    echo ""
-    echo "=== Channel source changes ==="
-fi
-
-for channel in $CHANNEL_NAMES; do
-    SOURCE_DIR="channels-src/${channel}"
-    echo ""
-    echo "  --- ${SOURCE_DIR}/ changed ---"
-
-    if ! REGISTRY_FILE=$(find_registry_file "registry/channels" "$SOURCE_DIR"); then
-        echo "  ERROR: registry/channels entry with source.dir '${SOURCE_DIR}' is required."
+    if ! REGISTRY_FILE=$(find_registry_file "$registry_dir" "$SOURCE_DIR"); then
+        echo "  ERROR: ${registry_dir} entry with source.dir '${SOURCE_DIR}' is required."
         ERRORS=$((ERRORS + 1))
         continue
     fi

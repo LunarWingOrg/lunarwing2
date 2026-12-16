@@ -278,29 +278,6 @@ async function evaluate(): Promise<Evaluation> {
     await Bun.sleep(250);
   }
 
-  const created = await fetch(`${base}/api/credential`, {
-    method: "POST",
-    headers: { ...auth, "content-type": "application/json" },
-    body: JSON.stringify({
-      integrationID: "opencode",
-      label: "WI#665 evaluation",
-      value: {
-        type: "key",
-        key: "wi665-eval-key",
-        metadata: {
-          server: `http://127.0.0.1:${CONSOLE_PORT}`,
-          ...(EVAL_ORG ? { orgID: EVAL_ORG } : {}),
-        },
-      },
-    }),
-  });
-  const createdBody = await created.text();
-  if (!created.ok) throw new Error(`credential create failed: ${created.status} ${createdBody}`);
-
-  // The plugin loads on connection, then the skill download runs in the
-  // background; give both a bounded moment before reading.
-  await Bun.sleep(8_000);
-
   // Exercise the real tool hook: create a session and assert the exact
   // `action:resource` the Console policy denies. A granted assertion returns
   // 204; a refusal is an error response, so the status is the observation.
@@ -441,6 +418,33 @@ async function evaluate(): Promise<Evaluation> {
   // observation stays unproven rather than being measured from an unknown base.
   if (baselineObserved && observerStopped.length === 0) {
     instructionEnabled = true;
+    // WI#1192: create the credential only now. The Console plugin fetches
+    // /api/v2/instructions exactly once when the credential connects, and
+    // that fetch used to happen while the marker was still withheld, so the
+    // sole fetch burned the empty list and no later reload re-fetched it:
+    // every control stayed silent (run 746, 0/5). Installing the credential
+    // after enablement makes that one fetch carry the marker. The plugin
+    // still loads on connection and the skill download runs in the
+    // background; give both a bounded moment before reading.
+    const created = await fetch(`${base}/api/credential`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        integrationID: "opencode",
+        label: "WI#665 evaluation",
+        value: {
+          type: "key",
+          key: "wi665-eval-key",
+          metadata: {
+            server: `http://127.0.0.1:${CONSOLE_PORT}`,
+            ...(EVAL_ORG ? { orgID: EVAL_ORG } : {}),
+          },
+        },
+      }),
+    });
+    const createdBody = await created.text();
+    if (!created.ok) throw new Error(`credential create failed: ${created.status} ${createdBody}`);
+    await Bun.sleep(8_000);
     await request("/api/location/reload", { method: "POST", headers: auth });
   }
   const consoleSkillWaitMs = await waitFor(

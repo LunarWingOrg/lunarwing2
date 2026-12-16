@@ -544,10 +544,13 @@ class RunnerTests(unittest.TestCase):
         scripts = pathlib.Path(__file__).resolve().parent
         fixture = r"""
 const scenario = process.argv[2];
+const connectionTest = ["connect", "missing-baseline", "stopped-reader"].includes(scenario);
 let clock = 0;
 Date.now = () => clock;
+let consoleHandler, connectedAt;
 const Bun = {
-  serve: () => ({ stop() {} }), spawn: () => ({ kill() {} }),
+  serve: options => { consoleHandler = options.fetch; return { stop() {} }; },
+  spawn: () => ({ kill() {} }),
   sleep: async ms => { clock += ms; },
   file: () => ({ text: async () => "integration.use" }),
 };
@@ -557,15 +560,36 @@ function emit(initial, text) {
                  metadata: {instructions: {initial}}};
   stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
 }
-const fetch = async url => {
+const fetch = async (url, options) => {
   const path = new URL(url).pathname;
   if (path === scenario) return new Response("fixture failure", {status: 503});
   if (path === "/api/session") return Response.json({data: {id: "s"}});
   if (path === "/api/event") return new Response(new ReadableStream({
-    start(controller) { stream = controller; emit(true); }
+    start(controller) {
+      stream = controller;
+      if (scenario !== "missing-baseline") emit(true);
+      if (scenario === "stopped-reader") stream.close();
+    }
   }));
+  if (connectionTest && path === "/api/credential") {
+    // The plugin reads the list once at connection. A reload does not retry.
+    if (options.method !== "POST") throw new Error("expected credential creation");
+    const { server } = JSON.parse(options.body).value.metadata;
+    const response = await consoleHandler(new Request(`${server}/api/v2/instructions`));
+    const { instructions } = await response.json();
+    connectedAt = clock;
+    for (const { id, content } of instructions) {
+      emit(false, `New instructions apply from:\nInstructions from: OpenCode Console instruction ${id}\n${content}`);
+    }
+  }
+  if (connectionTest && path === "/api/location/reload") {
+    if (connectedAt === undefined || clock - connectedAt < 8000) {
+      throw new Error("reload before credential settled");
+    }
+    requests.push("fixture: settled reload");
+  }
   if (path === "/api/provider") {
-    if (scenario !== "quiet") emit(false, NOTICE);
+    if (!connectionTest && scenario !== "quiet") emit(false, NOTICE);
     if (scenario === "eof") stream.close();
     return Response.json([{id: LANE_PROVIDER}]);
   }
@@ -592,6 +616,28 @@ const fetch = async url => {
                    if line.startswith("EVAL_JSON:")]
         self.assertEqual(len(reports), 1, result.stderr)
         return json.loads(reports[0])
+
+    def test_credential_connection_reads_enabled_instruction_once(self):
+        report = self._run("connect")
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["baselineObserved"])
+        self.assertTrue(report["instructionObserverHealthy"])
+        self.assertEqual(report["consoleRequests"], [
+            "GET /api/v2/instructions", "fixture: settled reload",
+        ])
+        self.assertEqual(report["instructionNotices"], [CONSOLE_INSTRUCTION_NOTICE])
+        self.assertTrue(report["instructionObservedBeforeProbe"])
+        self.assertEqual(report["instructionAttempts"], 0)
+
+    def test_no_credential_without_a_healthy_baseline(self):
+        for scenario in ("missing-baseline", "stopped-reader"):
+            with self.subTest(scenario=scenario):
+                report = self._run(scenario)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["baselineObserved"], scenario != "missing-baseline")
+                self.assertEqual(report["instructionObserverHealthy"], scenario != "stopped-reader")
+                self.assertEqual(report["consoleRequests"], [])
+                self.assertEqual(report["instructionNotices"], [])
 
     def test_late_notice_before_shutdown(self):
         for scenario in ("quiet", "late", "eof"):
@@ -685,13 +731,6 @@ console.log(JSON.stringify(report()));
         self.assertLess(source.index("const baselineObserved ="), source.index("instructionEnabled = true"))
         self.assertLess(source.index("instructionEnabled = true"), source.index('await request("/api/location/reload"'))
         self.assertNotIn("instructionEvents.length = 0", source)
-
-    def test_runner_keeps_the_marker_withheld_without_a_baseline(self):
-        # AZQ-4: an unobserved baseline cannot prove the marker was absent, so
-        # the marker must not be enabled from that state.
-        source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()
-        guard = source.index("if (baselineObserved && observerStopped.length === 0)")
-        self.assertLess(guard, source.index("instructionEnabled = true"))
 
     def test_runner_records_why_the_event_reader_stopped(self):
         source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()
