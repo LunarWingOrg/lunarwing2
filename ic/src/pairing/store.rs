@@ -25,6 +25,31 @@ const PAIRING_APPROVE_RATE_LIMIT: usize = 10;
 /// Time window for rate limit (seconds).
 const PAIRING_APPROVE_RATE_WINDOW_SECS: u64 = 5 * 60;
 
+/// Read and parse the approve-attempts snapshot.
+///
+/// Fails closed with [`PairingStoreError::ApproveAttemptsDamaged`] when the
+/// file exists but does not deserialize. The old `unwrap_or_default()` turned
+/// any damaged snapshot into "zero failures — not rate limited", silently
+/// resetting the brute-force counter and letting the next window's guesses
+/// through unthrottled.
+fn read_approve_attempts_snapshot(path: &Path) -> Result<ApproveAttemptsFile, PairingStoreError> {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ApproveAttemptsFile::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    serde_json::from_str(&content).map_err(|e| {
+        warn!(
+            channel_path = %path.display(),
+            error = %e,
+            "approve-attempts snapshot is damaged; failing closed"
+        );
+        PairingStoreError::ApproveAttemptsDamaged
+    })
+}
+
 /// Error from pairing store operations.
 #[derive(Debug, thiserror::Error)]
 pub enum PairingStoreError {
@@ -50,6 +75,15 @@ pub enum PairingStoreError {
          explicitly decide whether to rebuild grants. Only after recovery, retry an unexpired code."
     )]
     AllowFromDamaged,
+
+    /// An under-counted failure history would let a code-guessing client
+    /// past the approve rate limit, so damaged attempts state fails closed.
+    #[error(
+        "approve-attempts store is damaged; rate limiting is withheld until the \
+         file is restored or explicitly removed. Preserve the damaged file, then \
+         verify the failure counts and the rate-limit decision after reopening."
+    )]
+    ApproveAttemptsDamaged,
 }
 
 /// Once a grant is published, cleanup failures cannot revoke it.
@@ -182,6 +216,14 @@ fn pairing_lock_path(base_dir: &Path, channel: &str) -> Result<PathBuf, PairingS
 fn allow_from_lock_path(base_dir: &Path, channel: &str) -> Result<PathBuf, PairingStoreError> {
     let key = safe_channel_key(channel)?;
     Ok(base_dir.join(format!("{}-allowFrom.json.lock", key)))
+}
+
+fn approve_attempts_lock_path(
+    base_dir: &Path,
+    channel: &str,
+) -> Result<PathBuf, PairingStoreError> {
+    let key = safe_channel_key(channel)?;
+    Ok(base_dir.join(format!("{}-approve-attempts.json.lock", key)))
 }
 
 /// Read and parse the pairing snapshot.
@@ -507,41 +549,72 @@ impl PairingStore {
         })
     }
 
-    fn is_approve_rate_limited(&self, channel: &str) -> Result<bool, PairingStoreError> {
-        let path = approve_attempts_path(&self.base_dir, channel)?;
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        let mut data: ApproveAttemptsFile = serde_json::from_str(&content).unwrap_or_default();
-        let now = now_secs();
-        let cutoff = now.saturating_sub(PAIRING_APPROVE_RATE_WINDOW_SECS);
-        data.failed_at.retain(|&t| t >= cutoff);
-        Ok(data.failed_at.len() >= PAIRING_APPROVE_RATE_LIMIT)
-    }
-
-    fn record_failed_approve(&self, channel: &str) -> Result<(), PairingStoreError> {
-        let path = approve_attempts_path(&self.base_dir, channel)?;
-        let parent = path.parent().ok_or_else(|| {
-            PairingStoreError::InvalidPath(format!("path has no parent: {}", path.display()))
-        })?;
-        fs::create_dir_all(parent)?;
-
-        // Open (or create) and lock before reading so concurrent callers
-        // don't clobber each other's writes.
+    /// Take the exclusive flock guarding one channel's approve-attempts
+    /// snapshot. The lock lives on a dedicated sibling file that is never
+    /// renamed over, so writers racing the atomic publish still serialize on
+    /// the same inode.
+    fn lock_approve_attempts(&self, channel: &str) -> Result<fs::File, PairingStoreError> {
+        let lock_path = approve_attempts_lock_path(&self.base_dir, channel)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)?;
+            .open(&lock_path)?;
         file.lock()?;
+        Ok(file)
+    }
 
-        let mut data: ApproveAttemptsFile = fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default();
+    /// Take the shared flock guarding one channel's approve-attempts
+    /// snapshot for reading. Returns the held handle; the lock releases
+    /// when it drops.
+    fn lock_approve_attempts_shared(&self, channel: &str) -> Result<fs::File, PairingStoreError> {
+        let lock_path = approve_attempts_lock_path(&self.base_dir, channel)?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    fn is_approve_rate_limited(&self, channel: &str) -> Result<bool, PairingStoreError> {
+        let path = approve_attempts_path(&self.base_dir, channel)?;
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        // Shared flock so the read cannot interleave with a writer's publish.
+        // The publish is atomic (rename), so a shared lock on the sibling
+        // makes the observation all-or-nothing; without it a torn or stale
+        // read fail-opens to "zero failures, not rate limited".
+        let _shared = self.lock_approve_attempts_shared(channel)?;
+        let data = read_approve_attempts_snapshot(&path)?;
+        let now = now_secs();
+        let cutoff = now.saturating_sub(PAIRING_APPROVE_RATE_WINDOW_SECS);
+        let in_window = data.failed_at.iter().filter(|&&t| t >= cutoff).count();
+        Ok(in_window >= PAIRING_APPROVE_RATE_LIMIT)
+    }
+
+    fn record_failed_approve(&self, channel: &str) -> Result<(), PairingStoreError> {
+        let path = approve_attempts_path(&self.base_dir, channel)?;
+        // Hold the sibling lock across the whole read-modify-publish: the
+        // attempts snapshot is published by rename, so a lock on the data
+        // file's own inode would not serialize writers against each other or
+        // against the reader above.
+        let lock = self.lock_approve_attempts(channel)?;
+
+        // A damaged snapshot must never be silently replaced by a fresh
+        // empty history: that would under-count failed approvals and let a
+        // code-guessing client past the rate limit.
+        let mut data = read_approve_attempts_snapshot(&path)?;
 
         let now = now_secs();
         data.failed_at.push(now);
@@ -549,8 +622,8 @@ impl PairingStore {
         data.failed_at.retain(|&t| t >= cutoff);
 
         let json = serde_json::to_string_pretty(&data)?;
-        fs::write(&path, json)?;
-        file.unlock()?;
+        publish_snapshot_atomically(&path, json.as_bytes())?;
+        lock.unlock()?;
         Ok(())
     }
 
