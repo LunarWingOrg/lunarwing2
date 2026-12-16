@@ -3398,7 +3398,7 @@ mod tests {
         // text nudge, and the next iteration hits the limit branch with
         // final_text_used already true — it must terminalise with no extra
         // final-text model call.
-        let mut responses = vec![text_response("Let me check the workspace path first.")];
+        let responses = vec![text_response("Let me check the workspace path first.")];
         let llm = Arc::new(MockLlm::new(responses));
         let config = ThreadConfig {
             max_iterations: 2,
