@@ -438,14 +438,21 @@ fn request_json(method: &str, url: &str, body: Option<Vec<u8>>) -> Result<Vec<u8
         .map_err(|e| format!("bridge request failed: {}", e))?;
 
     if response.status / 100 != 2 {
-        let body_text = String::from_utf8_lossy(&response.body);
-        return Err(format!(
-            "bridge request returned HTTP {}: {}",
-            response.status, body_text
-        ));
+        // Keep the numeric status but drop the untrusted bridge body: it
+        // flows into forwarded log records (WI#1191).
+        return Err(bridge_error_for_status(response.status));
     }
 
     Ok(response.body)
+}
+
+/// Build the bridge error for a non-2xx status, without the response body.
+///
+/// Split from [`request_json`] so the sanitization rule (WI#1191: numeric
+/// status survives, untrusted relay body does not) is unit-testable without
+/// the WASM host imports.
+fn bridge_error_for_status(status: u16) -> String {
+    format!("bridge request returned HTTP {status} (body omitted)")
 }
 
 /// How many messages of a poll response to process this tick, and the cursor
@@ -613,6 +620,16 @@ fn json_response(status: u16, value: serde_json::Value) -> OutgoingHttpResponse 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_errors_keep_ordinal_and_drop_body() {
+        // WI#1191: the numeric status must survive into forwarded log
+        // records while the untrusted bridge body is omitted.
+        assert_eq!(
+            bridge_error_for_status(500),
+            "bridge request returned HTTP 500 (body omitted)"
+        );
+    }
 
     #[test]
     fn replay_controls_have_safe_defaults_and_accept_overrides() {
