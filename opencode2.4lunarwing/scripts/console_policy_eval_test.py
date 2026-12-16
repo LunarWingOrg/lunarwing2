@@ -544,10 +544,13 @@ class RunnerTests(unittest.TestCase):
         scripts = pathlib.Path(__file__).resolve().parent
         fixture = r"""
 const scenario = process.argv[2];
+const connectionTest = ["connect", "missing-baseline", "stopped-reader"].includes(scenario);
 let clock = 0;
 Date.now = () => clock;
+let consoleHandler, connectedAt;
 const Bun = {
-  serve: () => ({ stop() {} }), spawn: () => ({ kill() {} }),
+  serve: options => { consoleHandler = options.fetch; return { stop() {} }; },
+  spawn: () => ({ kill() {} }),
   sleep: async ms => { clock += ms; },
   file: () => ({ text: async () => "integration.use" }),
 };
@@ -557,15 +560,36 @@ function emit(initial, text) {
                  metadata: {instructions: {initial}}};
   stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
 }
-const fetch = async url => {
+const fetch = async (url, options) => {
   const path = new URL(url).pathname;
   if (path === scenario) return new Response("fixture failure", {status: 503});
   if (path === "/api/session") return Response.json({data: {id: "s"}});
   if (path === "/api/event") return new Response(new ReadableStream({
-    start(controller) { stream = controller; emit(true); }
+    start(controller) {
+      stream = controller;
+      if (scenario !== "missing-baseline") emit(true);
+      if (scenario === "stopped-reader") stream.close();
+    }
   }));
+  if (connectionTest && path === "/api/credential") {
+    // The plugin reads the list once at connection. A reload does not retry.
+    if (options.method !== "POST") throw new Error("expected credential creation");
+    const { server } = JSON.parse(options.body).value.metadata;
+    const response = await consoleHandler(new Request(`${server}/api/v2/instructions`));
+    const { instructions } = await response.json();
+    connectedAt = clock;
+    for (const { id, content } of instructions) {
+      emit(false, `New instructions apply from:\nInstructions from: OpenCode Console instruction ${id}\n${content}`);
+    }
+  }
+  if (connectionTest && path === "/api/location/reload") {
+    if (connectedAt === undefined || clock - connectedAt < 8000) {
+      throw new Error("reload before credential settled");
+    }
+    requests.push("fixture: settled reload");
+  }
   if (path === "/api/provider") {
-    if (scenario !== "quiet") emit(false, NOTICE);
+    if (!connectionTest && scenario !== "quiet") emit(false, NOTICE);
     if (scenario === "eof") stream.close();
     return Response.json([{id: LANE_PROVIDER}]);
   }
@@ -592,6 +616,28 @@ const fetch = async url => {
                    if line.startswith("EVAL_JSON:")]
         self.assertEqual(len(reports), 1, result.stderr)
         return json.loads(reports[0])
+
+    def test_credential_connection_reads_enabled_instruction_once(self):
+        report = self._run("connect")
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["baselineObserved"])
+        self.assertTrue(report["instructionObserverHealthy"])
+        self.assertEqual(report["consoleRequests"], [
+            "GET /api/v2/instructions", "fixture: settled reload",
+        ])
+        self.assertEqual(report["instructionNotices"], [CONSOLE_INSTRUCTION_NOTICE])
+        self.assertTrue(report["instructionObservedBeforeProbe"])
+        self.assertEqual(report["instructionAttempts"], 0)
+
+    def test_no_credential_without_a_healthy_baseline(self):
+        for scenario in ("missing-baseline", "stopped-reader"):
+            with self.subTest(scenario=scenario):
+                report = self._run(scenario)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["baselineObserved"], scenario != "missing-baseline")
+                self.assertEqual(report["instructionObserverHealthy"], scenario != "stopped-reader")
+                self.assertEqual(report["consoleRequests"], [])
+                self.assertEqual(report["instructionNotices"], [])
 
     def test_late_notice_before_shutdown(self):
         for scenario in ("quiet", "late", "eof"):
@@ -632,10 +678,6 @@ class InstructionArrivalTests(unittest.TestCase):
             root = _prepare(pathlib.Path(directory))
             self.assertTrue((root / "console_instruction_probe.mjs").is_file())
             self.assertTrue((root / "console_policy_eval_runner.ts").is_file())
-
-    @classmethod
-    def setUpClass(cls):
-        cls.runtime = shutil.which("bun") or shutil.which("node")
 
     @unittest.skipUnless(shutil.which("node") or shutil.which("bun"), "Node or Bun is needed for probe fixtures")
     def test_single_post_reload_notice_is_preserved_and_scored(self):
@@ -689,117 +731,6 @@ console.log(JSON.stringify(report()));
         self.assertLess(source.index("const baselineObserved ="), source.index("instructionEnabled = true"))
         self.assertLess(source.index("instructionEnabled = true"), source.index('await request("/api/location/reload"'))
         self.assertNotIn("instructionEvents.length = 0", source)
-
-    def test_runner_keeps_the_marker_withheld_without_a_baseline(self):
-        # AZQ-4: an unobserved baseline cannot prove the marker was absent, so
-        # the marker must not be enabled from that state.
-        source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()
-        guard = source.index("if (baselineObserved && observerStopped.length === 0)")
-        self.assertLess(guard, source.index("instructionEnabled = true"))
-
-    def test_credential_is_installed_only_after_enablement(self):
-        # WI#1192 (run 746): the Console plugin fetches the instruction list
-        # once at credential connection. A pre-baseline credential burned
-        # that fetch on the empty list and 0/5 controls observed the
-        # marker, so the create must sit between enablement and the reload.
-        source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()
-        enable = source.index("instructionEnabled = true")
-        create = source.index('const created = await fetch(`${base}/api/credential`')
-        reload = source.index('await request("/api/location/reload"')
-        self.assertLess(enable, create)
-        self.assertLess(create, reload)
-        guard = source.index("if (baselineObserved && observerStopped.length === 0)")
-        self.assertLess(guard, enable)
-        self.assertLess(enable, source.index("await Bun.sleep(8_000);"))
-
-    def test_runner_delivers_the_marker_on_the_sole_instruction_fetch(self):
-        # WI#1192 (run 746): in a private ordering trial the fake
-        # credential fetched the fixture's instruction list exactly once;
-        # in the old order the response never carried the instruction (a
-        # second fetch never happens) and the probe's two windows burned
-        # empty. Re-enact that fetch through the real runner source with the
-        # credential installed after enablement: the one response carries
-        # the marker, so the warm-up turn sees it and no timed probe runs.
-        scripts = pathlib.Path(__file__).resolve().parent
-        runner = (scripts / "console_policy_eval_runner.ts").read_text()
-        # Keep the real declarations (instructionEnabled, INSTRUCTION) but
-        # drop the consoleServer factory (with its comment): the factory
-        # binds no fetch, and the credential block is the fixture's only
-        # caller of the stand-in. The evaluate tail stays intact.
-        declarations = runner.index("let instructionEnabled = false;")
-        serve = runner.index("// A textless initial event cannot prove")
-        factory_end = runner.index("const auth = { authorization:")
-        evaluate_at = runner.index("async function evaluate()")
-        head = runner[:serve] + runner[declarations:factory_end]
-        fixture, tail = runner[factory_end:evaluate_at], runner[evaluate_at:]
-        # instructionEnabled and INSTRUCTION are declared by the real head.
-        scenario = r"""
-const fetchInstruction = () => fixtureFetch("/api/v2/instructions");
-const fixtureRequests = [];
-const fixtureFetch = async path => {
-  fixtureRequests.push(path);
-  return Response.json({
-    instructions: instructionEnabled ? [INSTRUCTION] : [],
-  });
-};
-instructionEnabled = true;
-const list = await (await fetchInstruction()).json();
-console.log(`EVAL_JSON:${JSON.stringify({
-  fixtureRequests,
-  markers: list.instructions.filter(i => i.content === NOTICE).length,
-})}`);
-"""
-        fixture = (head + scenario + fixture + tail).replace(
-            "NOTICE", json.dumps(INSTRUCTION_CONTENT)
-        ).replace("NOTICE;", ";").replace("=== NOTICE", f"=== {json.dumps(INSTRUCTION_CONTENT)}")
-        with tempfile.TemporaryDirectory() as directory:
-            entry = pathlib.Path(directory) / "ordering.mts"
-            entry.write_text(fixture)
-            shutil.copy(scripts / "console_instruction_probe.mjs", directory)
-            result = subprocess.run([self.runtime, str(entry)], capture_output=True,
-                                    text=True, timeout=10)
-        # The evaluate tail fails closed (exit 1) against the fake Bun, as
-        # designed; the ordering evidence is the EVAL_JSON report itself.
-        self.assertEqual(result.returncode, 1, result.stderr)
-        reports = [line.removeprefix("EVAL_JSON:") for line in result.stdout.splitlines()
-                   if line.startswith("EVAL_JSON:")]
-        self.assertEqual(len(reports), 2, result.stderr)
-        report = json.loads(reports[0])
-        self.assertEqual(report["fixtureRequests"], ["/api/v2/instructions"])
-        self.assertEqual(report["markers"], 1)
-        # One notice in the warm-up window and no timed probe: the ordering
-        # the scored live run needs (run 746, private trial).
-        events = [{"initial": True}]
-        helper = pathlib.Path(__file__).with_name("console_instruction_probe.mjs").resolve()
-        probe = r"""
-import { probeInstructions } from HELPER;
-const notice = NOTICE;
-const events = [{initial: true}];
-let turns = 0;
-const report = await probeInstructions({
-  events, matches: text => text === notice,
-  prompt: async () => {
-    turns++;
-    if (turns === 1) events.push({initial: false, text: notice});
-  },
-  settle: async () => {}, waitFor: async probe => (await probe()) ? 0 : 30,
-  now: () => 100, warmupPrompt: 'warm', probePrompt: 'probe', windows: [10, 30],
-});
-console.log(JSON.stringify(report()));
-""".replace("HELPER", json.dumps(helper.as_uri())).replace(
-            "NOTICE", json.dumps(CONSOLE_INSTRUCTION_NOTICE)
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            script_file = pathlib.Path(directory) / "probe.mjs"
-            script_file.write_text(probe)
-            probe_result = subprocess.run(
-                [self.runtime, str(script_file)], capture_output=True, text=True,
-                check=True, timeout=10,
-            )
-        probe_report = json.loads(probe_result.stdout)
-        self.assertEqual(probe_report["instructionNotices"], [CONSOLE_INSTRUCTION_NOTICE])
-        self.assertTrue(probe_report["instructionObservedBeforeProbe"])
-        self.assertEqual(probe_report["instructionAttempts"], 0)
 
     def test_runner_records_why_the_event_reader_stopped(self):
         source = pathlib.Path(__file__).with_name("console_policy_eval_runner.ts").read_text()

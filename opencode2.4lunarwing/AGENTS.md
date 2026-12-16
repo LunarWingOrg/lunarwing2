@@ -83,16 +83,15 @@ The driver reports instruction observation separately from overall acceptance:
 `PASS` requires exit 0; `OBSERVED` means every control saw the instruction but
 another condition failed or is unproven. Every verdict path gets the class.
 A guarded notice fails even when a control or baseline is missing. Silence
-alone proves nothing. The v2.4.4 acceptance and WI#1164 remain open pending a
-pinned-image rerun or an explicit maintainer decision. No live rerun is claimed.
-WI#1192 (run 746) then showed the ordering the marker fix left broken: the
+alone proves nothing. WI#1164 closed on 2026-12-14. WI#1192 tracks the
+remaining verification. Run 746 showed the ordering the marker fix left broken: the
 Console plugin fetches the instruction list once at credential connection, so
 the credential install (with its eight-second settle) now sits inside the
 healthy-baseline guard between `instructionEnabled = true` and the reload —
 installed earlier, the sole fetch burned the empty list and 0/5 controls
-observed the marker. The private trial with that ordering scored PASS / exit 0
-on both pinned images; the live rerun of the landed revision stays open
-(WI#1192, carried on #1157).
+observed the marker. Run 748 verified the proposed runner on both pinned
+images (WI#1157 note 32366). WI#1192 still requires the reviewed, integrated
+evaluator and protected candidate; keep the release wording on WI#1157 qualified.
 
 ## Protocol Compatibility
 
