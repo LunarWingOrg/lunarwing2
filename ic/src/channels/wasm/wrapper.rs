@@ -2424,10 +2424,7 @@ impl WasmChannel {
                 );
                 Ok(())
             }
-            Ok(Err(ExecutionError::Guest(WasmSendFailure {
-                error,
-                host_state,
-            }))) => {
+            Ok(Err(ExecutionError::Guest(WasmSendFailure { error, host_state }))) => {
                 if let Some(mut host_state) = host_state {
                     // The guest failed after producing its log buffer; drain
                     // it so the per-part evidence survives (WI#1191).
@@ -2570,10 +2567,7 @@ impl WasmChannel {
                 );
                 Ok(())
             }
-            Ok(Err(ExecutionError::Guest(WasmSendFailure {
-                error,
-                host_state,
-            }))) => {
+            Ok(Err(ExecutionError::Guest(WasmSendFailure { error, host_state }))) => {
                 if let Some(mut host_state) = host_state {
                     // The guest failed after producing its log buffer; drain
                     // it so the per-part evidence survives (WI#1191).
@@ -7260,7 +7254,7 @@ mod tests {
             )
             .expect("logging must be enabled in tests");
         host_state
-            .workspace_write("wi1191/respond-marker".to_string(), "committed".to_string())
+            .workspace_write("wi1191/respond-marker", "committed".to_string())
             .expect("test workspace path must validate");
 
         channel
@@ -7328,7 +7322,7 @@ mod tests {
             )
             .expect("logging must be enabled in tests");
         host_state
-            .workspace_write("wi1191/status-marker".to_string(), "committed".to_string())
+            .workspace_write("wi1191/status-marker", "committed".to_string())
             .expect("test workspace path must validate");
 
         let writes = WasmChannel::drain_status_host_state("test", &mut host_state);
