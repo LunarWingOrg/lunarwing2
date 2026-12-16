@@ -314,14 +314,39 @@ pub fn validate_required_channel_config(
             .get(&field.name)
             .or_else(|| cap_file.config.get(&field.name));
         if !value.is_some_and(setting_value_is_present) {
-            return Err(format!(
-                "invalid {} config: required field '{}' is not configured",
-                cap_file.name, field.name
-            ));
+            return Err(missing_required_field_reason(cap_file, field));
         }
     }
 
     Ok(())
+}
+
+/// Build the error reason for a missing required setup field, naming every
+/// source that could supply it so an operator reading only the boot log has a
+/// path to a fix (WI#1069).
+fn missing_required_field_reason(
+    cap_file: &crate::channels::wasm::ChannelCapabilitiesFile,
+    field: &crate::tools::wasm::ToolFieldSetupSchema,
+) -> String {
+    let mut sources = vec![format!(
+        "the '{}' setup field (lunarwing setup / extensions setup for '{}', \
+         settings key extensions.{}.setup_fields.{})",
+        field.name, cap_file.name, cap_file.name, field.name
+    )];
+    if let Some(setting_path) = field.setting_path.as_deref() {
+        sources.push(format!("setting '{setting_path}' in the settings store"));
+    }
+    if field.env.is_some() && channel_env_config_allowed(&cap_file.name)
+        && let Some(env_var) = field.env.as_deref()
+    {
+        sources.push(format!("the {env_var} environment variable"));
+    }
+    format!(
+        "invalid {} config: required field '{}' is not configured; set {}",
+        cap_file.name,
+        field.name,
+        sources.join(", or ")
+    )
 }
 
 /// Inject credentials for a channel based on naming convention.
