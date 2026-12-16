@@ -4620,17 +4620,15 @@ fn auth_failure_credential(error: &str) -> Option<String> {
         return None;
     }
     // Accept only the structured shape the tool adapter emits: a
-    // `credential_name` key adjacent to its value, quoted or bare. Prose or
-    // an action name that merely mentions the marker has no such pair
+    // `credential_name` key followed by `:` and a quoted value. Prose or an
+    // action name that merely mentions the marker has no such pair
     // (WI#1201).
     let value = error
-        .split_once("credential_name")?
+        .split_once("credential_name\":")?
         .1
         .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
         .strip_prefix('"')?;
-    let end = value.find(['"', ',', '}', ' ', ':']).unwrap_or(value.len());
+    let end = value.find(['"', ',', '}']).unwrap_or(value.len());
     let name = &value[..end];
     if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
     {
@@ -10602,6 +10600,154 @@ pub(crate) mod tests {
         }
 
         assert!(thread_event_to_app_events(&event, "thread-1").is_empty());
+    }
+
+    // ── WI#1201: ordinary denials never raise a phantom auth prompt ──────
+
+    fn action_failed_event(action_name: &str, error: &str) -> lunarwing_engine::ThreadEvent {
+        lunarwing_engine::ThreadEvent::new(
+            lunarwing_engine::ThreadId::new(),
+            lunarwing_engine::EventKind::ActionFailed {
+                step_id: lunarwing_engine::StepId::new(),
+                action_name: action_name.into(),
+                call_id: "call-1201".into(),
+                error: error.into(),
+                params_summary: None,
+            },
+        )
+    }
+
+    fn captured_auth_requests(statuses: &[StatusUpdate]) -> Vec<(&str, &Option<String>)> {
+        statuses
+            .iter()
+            .filter_map(|s| match s {
+                StatusUpdate::AuthRequired {
+                    extension_name,
+                    instructions,
+                    ..
+                } => Some((extension_name.as_str(), instructions)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn missing_lease_denial_keeps_failure_without_auth_prompt() {
+        use crate::testing::StubChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        let (stub, _tx) = StubChannel::new("gateway");
+        let statuses = stub.captured_statuses_handle();
+        manager.add(Box::new(stub)).await;
+
+        let event = action_failed_event("policy_status", "no lease for action 'policy_status'");
+        forward_event_to_channel(&event, &manager, "gateway", &serde_json::json!({}), None).await;
+
+        let captured = statuses.lock().expect("poisoned");
+        assert!(
+            captured.iter().any(|s| matches!(
+                s,
+                StatusUpdate::ToolCompleted { name, success: false, .. } if name == "policy_status"
+            )),
+            "missing-lease denial should still report the failed tool status"
+        );
+        assert!(
+            captured_auth_requests(&captured).is_empty(),
+            "missing-lease denial must not prompt for a credential, got {:?}",
+            captured_auth_requests(&captured)
+        );
+    }
+
+    #[tokio::test]
+    async fn marker_in_action_name_does_not_prompt_for_unknown() {
+        use crate::testing::StubChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        let (stub, _tx) = StubChannel::new("gateway");
+        let statuses = stub.captured_statuses_handle();
+        manager.add(Box::new(stub)).await;
+
+        let event = action_failed_event(
+            "authentication_required_status",
+            "Tool 'authentication_required_status' failed: no lease for action \
+             'authentication_required_status'",
+        );
+        forward_event_to_channel(&event, &manager, "gateway", &serde_json::json!({}), None).await;
+
+        let captured = statuses.lock().expect("poisoned");
+        assert!(
+            captured
+                .iter()
+                .any(|s| matches!(s, StatusUpdate::ToolCompleted { success: false, .. })),
+            "the ordinary failure status is preserved"
+        );
+        assert!(
+            captured_auth_requests(&captured).is_empty(),
+            "action name containing the marker must not raise AuthRequired for 'unknown'"
+        );
+    }
+
+    #[tokio::test]
+    async fn genuine_structured_auth_failure_prompts_once_with_credential() {
+        use crate::testing::StubChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        let (stub, _tx) = StubChannel::new("gateway");
+        let statuses = stub.captured_statuses_handle();
+        manager.add(Box::new(stub)).await;
+
+        let error = r#"Tool 'http' failed: execution failed: {"error":"authentication_required","credential_name":"github_token","message":"Credential 'github_token' is not configured."}"#;
+        forward_event_to_channel(
+            &action_failed_event("http", error),
+            &manager,
+            "gateway",
+            &serde_json::json!({}),
+            None,
+        )
+        .await;
+
+        let captured = statuses.lock().expect("poisoned");
+        let prompts = captured_auth_requests(&captured);
+        assert_eq!(
+            prompts.len(),
+            1,
+            "a genuine auth failure prompts exactly once, got {prompts:?}"
+        );
+        assert_eq!(prompts[0].0, "github_token");
+        assert!(prompts[0].1.is_some(), "setup instructions are attached");
+        assert!(
+            captured
+                .iter()
+                .any(|s| matches!(s, StatusUpdate::ToolCompleted { success: false, .. })),
+            "the failed tool status still precedes the prompt"
+        );
+    }
+
+    #[test]
+    fn auth_failure_credential_rejects_incidental_marker_mentions() {
+        assert_eq!(
+            auth_failure_credential("no lease for action 'policy_status'"),
+            None
+        );
+        assert_eq!(
+            auth_failure_credential(
+                "Tool 'authentication_required_status' failed: timeout mentioning \
+                 authentication_required in diagnostics"
+            ),
+            None
+        );
+        assert_eq!(
+            auth_failure_credential(
+                r#"{"error":"authentication_required","message":"marker without a name"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            auth_failure_credential(
+                r#"{"error":"authentication_required","credential_name":"gitlab"}"#
+            ),
+            Some("gitlab".to_string())
+        );
     }
 
     #[tokio::test]
