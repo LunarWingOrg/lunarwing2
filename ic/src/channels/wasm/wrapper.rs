@@ -931,7 +931,6 @@ enum WasmChannelHealthState {
     PollFailed,
     PollDispatchFailed,
     PollAuthFailed,
-    SendAuthFailed,
 }
 
 const CALLBACK_HEALTH_PREFIX: &str = "[health]";
@@ -978,7 +977,6 @@ impl WasmChannelHealthState {
             value if value == Self::PollFailed as u8 => Self::PollFailed,
             value if value == Self::PollDispatchFailed as u8 => Self::PollDispatchFailed,
             value if value == Self::PollAuthFailed as u8 => Self::PollAuthFailed,
-            value if value == Self::SendAuthFailed as u8 => Self::SendAuthFailed,
             _ => Self::StartupFailed,
         }
     }
@@ -993,12 +991,14 @@ impl WasmChannelHealthState {
             Self::PollAuthFailed => {
                 Some("polling authentication rejected; credentials need refresh")
             }
-            Self::SendAuthFailed => Some(
-                "sending rejected by the relay; the configured credential does not match and needs rotation",
-            ),
         }
     }
 }
+
+/// Health reason for a rejected send credential, kept outside the poll-health
+/// enum so an ordinary successful poll can never erase it (WI#1187 BBO-2).
+const SEND_AUTH_HEALTH_REASON: &str =
+    "sending rejected by the relay; the configured credential does not match and needs rotation";
 
 /// A WASM-based channel implementing the Channel trait.
 #[allow(dead_code)]
@@ -1113,6 +1113,12 @@ pub struct WasmChannel {
     /// cadence instead of 401-ing every hour forever.
     send_auth_park: RwLock<SendAuthPark>,
 
+    /// Actual credential-rejected send outcomes (rejections, not skipped
+    /// broadcasts), composed into `health_check` independently of the poll
+    /// health so an ordinary successful poll can never erase a send-side
+    /// failure (WI#1187 BBO-2). `0` means no send-side problem.
+    send_auth_rejections: std::sync::atomic::AtomicU32,
+
     /// Credential revision observed when the send park was entered; a later
     /// revision clears the park because the credential has been rotated.
     send_auth_credential_revision: RwLock<u64>,
@@ -1120,6 +1126,13 @@ pub struct WasmChannel {
     /// Suppresses repeated send-credential escalation logs until a send
     /// succeeds or the credential changes.
     send_auth_escalated: std::sync::atomic::AtomicBool,
+
+    /// Credential revision of the in-flight send callback, when one is running.
+    /// A result is applied only while its revision is still current, so a
+    /// rejection that lands after a rotation cannot re-park the new credential
+    /// and a stale success cannot clear a newer failure (WI#1187 BBO-5).
+    /// `u64::MAX` marks "no callback in flight".
+    send_dispatch_revision: std::sync::atomic::AtomicU64,
 }
 
 /// Update broadcast metadata in memory and persist to the settings store when
@@ -1333,6 +1346,8 @@ impl WasmChannel {
             send_auth_park: RwLock::new(SendAuthPark::default()),
             send_auth_credential_revision: RwLock::new(0),
             send_auth_escalated: std::sync::atomic::AtomicBool::new(false),
+            send_auth_rejections: std::sync::atomic::AtomicU32::new(0),
+            send_dispatch_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
             endpoints: RwLock::new(Vec::new()),
             credentials: Arc::new(RwLock::new(HashMap::new())),
             credential_updates,
@@ -1772,6 +1787,26 @@ impl WasmChannel {
         )
     }
 
+    /// Stamp the credential revision a send callback was dispatched with, so
+    /// its late result can be checked against the current revision before
+    /// mutating park state (WI#1187 BBO-5). The last in-flight sender wins the
+    /// slot; each callback checks its own stamp before applying anything.
+    fn begin_send_dispatch(&self) -> u64 {
+        let revision = *self.credential_updates.borrow();
+        self.send_dispatch_revision
+            .store(revision, std::sync::atomic::Ordering::Release);
+        revision
+    }
+
+    /// Whether a send callback dispatched at `dispatch_revision` may still
+    /// apply its result. `false` means the credential rotated underneath the
+    /// in-flight request: a delayed rejection must not re-park the new
+    /// credential and a delayed success must not clear a newer failure.
+    fn send_dispatch_is_current(&self, dispatch_revision: u64) -> bool {
+        self.send_dispatch_revision.load(std::sync::atomic::Ordering::Acquire)
+            == dispatch_revision
+    }
+
     /// Test-only: drain one batch of a guest's buffered log records through
     /// the same arms [`log_callback_host_state`] uses, so a regression can
     /// read what a WASM channel's `channel_host::log` lines become. A shipped
@@ -1807,11 +1842,30 @@ impl WasmChannel {
 
     /// Fold a finished send callback's signals into the park state.
     ///
+    /// `dispatch_revision` is the credential revision the callback was
+    /// dispatched with (WI#1187 BBO-5). When a rotation happened underneath
+    /// the in-flight request the result is stale and dropped: a delayed
+    /// rejection must not re-park the new credential, and a delayed success
+    /// must not clear a newer failure.
+    ///
     /// A credential rejection is a permanent failure for the current
     /// credential: it is counted, and once it repeats it is escalated once and
     /// surfaced through `health_check` instead of being retried at the routine
-    /// cadence forever. Any other outcome clears the park.
-    async fn record_send_auth_signal(&self, signals: GuestLogSignals, delivered: bool) {
+    /// cadence forever. Any other delivered outcome clears the park.
+    async fn record_send_auth_signal(
+        &self,
+        signals: GuestLogSignals,
+        delivered: bool,
+        dispatch_revision: u64,
+    ) {
+        if !self.send_dispatch_is_current(dispatch_revision) {
+            tracing::info!(
+                channel = %self.name,
+                "Dropping a stale send result: the credential rotated while the request was in flight"
+            );
+            return;
+        }
+
         if !signals.credential_rejected {
             if delivered {
                 self.clear_send_auth_park("a send completed without a credential rejection")
@@ -1820,10 +1874,7 @@ impl WasmChannel {
             return;
         }
 
-        // Copy the revision out before any await: a `watch::Ref` guard is not
-        // `Send`, so holding one across a suspension point breaks the trait
-        // future's `Send` bound.
-        let revision = *self.credential_updates.borrow();
+        let revision = dispatch_revision;
         let now_ms = epoch_millis();
         let consecutive = {
             let mut park = self.send_auth_park.write().await;
@@ -1832,6 +1883,11 @@ impl WasmChannel {
             park.consecutive_rejections
         };
         *self.send_auth_credential_revision.write().await = revision;
+
+        // Count actual rejections, not skipped attempts, in a dimension an
+        // ordinary poll can never touch (WI#1187 BBO-2).
+        self.send_auth_rejections
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
         if consecutive >= SEND_AUTH_ESCALATION_THRESHOLD
             && !self
@@ -1845,12 +1901,6 @@ impl WasmChannel {
                 consecutive
             );
         }
-
-        if consecutive >= SEND_AUTH_ESCALATION_THRESHOLD
-            && self.callback_health() != WasmChannelHealthState::PollAuthFailed
-        {
-            self.set_callback_health(WasmChannelHealthState::SendAuthFailed);
-        }
     }
 
     /// Clear the send-side credential park and its health/escalation state.
@@ -1863,11 +1913,12 @@ impl WasmChannel {
         *park = SendAuthPark::default();
         drop(park);
 
+        // A clean send clears only the send-side failure; it must never touch
+        // the poll-health dimension (WI#1187 BBO-2).
+        self.send_auth_rejections
+            .store(0, std::sync::atomic::Ordering::Release);
         self.send_auth_escalated
             .store(false, std::sync::atomic::Ordering::Release);
-        if self.callback_health() == WasmChannelHealthState::SendAuthFailed {
-            self.set_callback_health(WasmChannelHealthState::Healthy);
-        }
         tracing::info!(
             channel = %self.name,
             previous_consecutive_rejections = previous,
@@ -2456,6 +2507,9 @@ impl WasmChannel {
         .await;
         let pairing_store = self.pairing_store.clone();
         let allowed_bridge_origins = self.allowed_bridge_origins.clone();
+        // Stamp the dispatch revision with the credential this request carries
+        // (WI#1187 BBO-5); a late result is applied only if still current.
+        let dispatch_revision = self.begin_send_dispatch();
 
         // Prepare response data
         let message_id_str = message_id.to_string();
@@ -2560,7 +2614,8 @@ impl WasmChannel {
                         "WASM channel on_respond completed"
                     );
                 }
-                self.record_send_auth_signal(signals, outcome.is_ok()).await;
+                self.record_send_auth_signal(signals, outcome.is_ok(), dispatch_revision)
+                    .await;
                 outcome
             }
             Ok(Err(e)) => Err(e),
@@ -2613,6 +2668,9 @@ impl WasmChannel {
         .await;
         let pairing_store = self.pairing_store.clone();
         let allowed_bridge_origins = self.allowed_bridge_origins.clone();
+        // Stamp the dispatch revision with the credential this request carries
+        // (WI#1187 BBO-5); a late result is applied only if still current.
+        let dispatch_revision = self.begin_send_dispatch();
 
         let user_id = user_id.to_string();
         let content = content.to_string();
@@ -2694,7 +2752,8 @@ impl WasmChannel {
                         "WASM channel on_broadcast completed"
                     );
                 }
-                self.record_send_auth_signal(signals, outcome.is_ok()).await;
+                self.record_send_auth_signal(signals, outcome.is_ok(), dispatch_revision)
+                    .await;
                 outcome
             }
             Ok(Err(e)) => Err(e),
@@ -2733,6 +2792,9 @@ impl WasmChannel {
         .await;
         let pairing_store = self.pairing_store.clone();
         let allowed_bridge_origins = self.allowed_bridge_origins.clone();
+        // Stamp the dispatch revision with the credential this request carries
+        // (WI#1187 BBO-5); a late result is applied only if still current.
+        let dispatch_revision = self.begin_send_dispatch();
 
         let Some(wit_update) = status_to_wit(status, metadata) else {
             return Ok(());
@@ -2777,7 +2839,8 @@ impl WasmChannel {
             Ok(Ok(mut host_state)) => {
                 let signals = self.finish_send_callback(&mut host_state, "on_status");
                 // A status send is best-effort; it never clears a park.
-                self.record_send_auth_signal(signals, false).await;
+                self.record_send_auth_signal(signals, false, dispatch_revision)
+                    .await;
                 tracing::debug!(
                     channel = %self.name,
                     "WASM channel on_status completed"
@@ -3826,6 +3889,16 @@ impl Channel for WasmChannel {
             });
         }
 
+        // Send health is an independent dimension (WI#1187 BBO-2): a clean
+        // poll must never erase a rejected send credential, and a clean send
+        // must never erase a poll failure.
+        if self.send_auth_rejections.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return Err(ChannelError::HealthCheckFailed {
+                name: self.name.clone(),
+                reason: SEND_AUTH_HEALTH_REASON.to_string(),
+            });
+        }
+
         if self.message_tx.read().await.is_none() {
             return Err(ChannelError::HealthCheckFailed {
                 name: self.name.clone(),
@@ -4594,6 +4667,19 @@ mod tests {
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
     use crate::tools::wasm::ResourceLimits;
+
+    /// Drive `record_send_auth_signal` the way a completed dispatch does:
+    /// stamp the callback's dispatch revision as current first, then record.
+    async fn record_as_current_dispatch(
+        channel: &WasmChannel,
+        signals: GuestLogSignals,
+        delivered: bool,
+    ) {
+        let revision = channel.begin_send_dispatch();
+        channel
+            .record_send_auth_signal(signals, delivered, revision)
+            .await;
+    }
 
     fn create_test_channel() -> WasmChannel {
         create_test_channel_with_owner_scope("default")
@@ -7404,7 +7490,7 @@ mod tests {
         };
 
         for _ in 0..SEND_AUTH_ESCALATION_THRESHOLD {
-            channel.record_send_auth_signal(rejected, false).await;
+            record_as_current_dispatch(&channel, rejected, false).await;
         }
 
         // Health names the rotation requirement instead of staying silent.
@@ -7433,12 +7519,10 @@ mod tests {
             degraded: true,
             credential_rejected: true,
         };
-        channel.record_send_auth_signal(rejected, false).await;
+        record_as_current_dispatch(&channel, rejected, false).await;
         assert!(channel.send_auth_park_error().await.is_some());
 
-        channel
-            .record_send_auth_signal(GuestLogSignals::default(), true)
-            .await;
+        record_as_current_dispatch(&channel, GuestLogSignals::default(), true).await;
 
         assert!(channel.send_auth_park_error().await.is_none());
         assert!(channel.health_check().await.is_ok());
@@ -7452,7 +7536,7 @@ mod tests {
             degraded: true,
             credential_rejected: true,
         };
-        channel.record_send_auth_signal(rejected, false).await;
+        record_as_current_dispatch(&channel, rejected, false).await;
         assert!(channel.send_auth_park_error().await.is_some());
 
         channel
@@ -7467,15 +7551,15 @@ mod tests {
     async fn a_single_rejection_is_counted_but_not_yet_unhealthy() {
         let channel = create_test_channel();
         let _stream = channel.start().await.expect("Channel should start");
-        channel
-            .record_send_auth_signal(
-                GuestLogSignals {
-                    degraded: true,
-                    credential_rejected: true,
-                },
-                false,
-            )
-            .await;
+        record_as_current_dispatch(
+            &channel,
+            GuestLogSignals {
+                degraded: true,
+                credential_rejected: true,
+            },
+            false,
+        )
+        .await;
 
         // One rejection is recorded (so the next broadcast is parked) but a
         // single transient 401 does not flip externally reported health.
