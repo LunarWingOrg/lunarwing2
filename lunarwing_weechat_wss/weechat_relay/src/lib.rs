@@ -588,7 +588,11 @@ impl Guest for WeechatRelayChannel {
 
         let mut successful_chunks = 0;
         let mut last_error = None;
-        for chunk in &chunks {
+        // The warn line must name the ATTEMPTED chunk position, not
+        // `successful_chunks + 1`: after an earlier failure the counter
+        // lags and consecutive failures would all report the same index
+        // (WI#1191, run 745).
+        for (attempted_index, chunk) in chunks.iter().enumerate() {
             let result = if route.is_dm {
                 send_dm(
                     &relay_url,
@@ -609,7 +613,7 @@ impl Guest for WeechatRelayChannel {
                         channel_host::LogLevel::Warn,
                         &format!(
                             "Failed to proactively send chunk {} to '{}': {}",
-                            successful_chunks + 1,
+                            attempted_index + 1,
                             route.buffer,
                             error
                         ),
@@ -831,7 +835,11 @@ impl Guest for WeechatRelayChannel {
         let mut successful_chunks = 0;
         let mut last_error = None;
 
-        for chunk in &chunks {
+        // The warn line must name the ATTEMPTED chunk position, not
+        // `successful_chunks + 1`: after an earlier failure the counter
+        // lags and consecutive failures would all report the same index
+        // (WI#1191, run 745).
+        for (attempted_index, chunk) in chunks.iter().enumerate() {
             let result = if metadata.is_dm {
                 send_dm(
                     &relay_url,
@@ -854,7 +862,7 @@ impl Guest for WeechatRelayChannel {
                         channel_host::LogLevel::Warn,
                         &format!(
                             "Failed to send chunk {} to '{}': {}",
-                            successful_chunks + 1,
+                            attempted_index + 1,
                             metadata.buffer,
                             e
                         ),
