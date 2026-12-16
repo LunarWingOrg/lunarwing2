@@ -93,13 +93,20 @@ FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a
 
 ARG DEBIAN_SNAPSHOT
 ARG SOURCE_REVISION
+# WI#1200: re-declared in the runtime stage so the shipped image records the
+# upstream commit the pinned pebble tree was built from, independent of the
+# LunarWing checkout revision in org.opencontainers.image.revision (a global
+# ARG is invisible to a stage that does not re-declare it).
+ARG PEBBLE_REF
 # WITH_TOOLCHAINS=false (default): slim runtime — no Rust/Go/C++ toolchains.
 # Pass --build-arg WITH_TOOLCHAINS=true for the fat image (dev containers that
 # must compile native code), matching the opencode/kimi toolchain profile.
 ARG WITH_TOOLCHAINS=false
 
 LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" \
-      org.opencontainers.image.toolchain-profile="${WITH_TOOLCHAINS}"
+      org.opencontainers.image.toolchain-profile="${WITH_TOOLCHAINS}" \
+      org.lunarwing.pebble.revision="${PEBBLE_REF}"
+ENV PEBBLE_IMAGE_REF="${PEBBLE_REF}"
 
 COPY --from=docker.io/library/python:3.12-slim-bookworm@sha256:d50fb7611f86d04a3b0471b46d7557818d88983fc3136726336b2a4c657aa30b /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
