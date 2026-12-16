@@ -2044,6 +2044,11 @@ impl WasmChannel {
         let channel_name = self.name.clone();
         match result {
             Ok(Ok((response, mut host_state, pending_writes))) => {
+                // The guest's own log records (partial-delivery evidence,
+                // per-part failures) must reach the daemon log before the
+                // state is dropped (WI#1191).
+                self.log_callback_host_state(&mut host_state);
+
                 // Process emitted messages before checking the overflow so an
                 // over-limit webhook callback still delivers what it accepted
                 // and persists its pending writes instead of losing the whole
@@ -2609,6 +2614,8 @@ impl WasmChannel {
             return Ok(());
         };
 
+        let workspace_store = Arc::clone(&self.workspace_store);
+
         let result = tokio::time::timeout(timeout, async move {
             tokio::task::spawn_blocking(move || {
                 let mut store = Self::create_store(
@@ -2627,7 +2634,12 @@ impl WasmChannel {
                     .call_on_status(&mut store, &wit_update)
                     .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
 
-                Ok(())
+                // on_status previously never extracted host state, so the
+                // guest's log records, pending writes and any emits were
+                // discarded wholesale (WI#1191).
+                let mut host_state =
+                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                Ok((host_state, workspace_store))
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
@@ -2638,7 +2650,12 @@ impl WasmChannel {
         .await;
 
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok((host_state, workspace_store))) => {
+                let mut host_state = host_state;
+                Self::log_callback_entries(&self.name, host_state.take_logs());
+                Self::log_emit_overflow(&self.name, "on_status", host_state.emits_dropped());
+                let pending_writes = host_state.take_pending_writes();
+                workspace_store.commit_writes(&pending_writes);
                 tracing::debug!(
                     channel = %self.name,
                     "WASM channel on_status completed"
@@ -2669,6 +2686,7 @@ impl WasmChannel {
         allowed_bridge_origins: SharedBridgeOrigins,
         timeout: Duration,
         wit_update: wit_channel::StatusUpdate,
+        workspace_store: &ChannelWorkspaceStore,
     ) -> Result<(), WasmChannelError> {
         if prepared.component().is_none() {
             return Ok(());
@@ -2679,6 +2697,7 @@ impl WasmChannel {
         let capabilities = capabilities.clone();
         let credentials_snapshot = credentials.read().await.clone();
         let channel_name_owned = channel_name.to_string();
+        let workspace_store = Arc::clone(workspace_store);
 
         let result = tokio::time::timeout(timeout, async move {
             tokio::task::spawn_blocking(move || {
@@ -2698,6 +2717,13 @@ impl WasmChannel {
                     .call_on_status(&mut store, &wit_update)
                     .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
 
+                // The typing repeater dropped the guest's log records too
+                // (WI#1191); drain them and commit pending workspace writes.
+                let mut host_state =
+                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                let pending_writes =
+                    Self::drain_status_host_state(&channel_name_owned, &mut host_state);
+                workspace_store.commit_writes(&pending_writes);
                 Ok(())
             })
             .await
@@ -2794,6 +2820,7 @@ impl WasmChannel {
                 let pairing_store = self.pairing_store.clone();
                 let allowed_bridge_origins = self.allowed_bridge_origins.clone();
                 let callback_timeout = self.runtime.config().callback_timeout;
+                let workspace_store = Arc::clone(&self.workspace_store);
                 let Some(wit_update) = status_to_wit(&status, metadata) else {
                     return Ok(());
                 };
@@ -2820,6 +2847,7 @@ impl WasmChannel {
                             allowed_bridge_origins.clone(),
                             callback_timeout,
                             wit_update_clone,
+                            &workspace_store,
                         )
                         .await
                         {

@@ -674,16 +674,24 @@ fn adapter_send(adapter_url: &str, to: &str, text: &str) -> Result<(), String> {
     let response =
         channel_host::http_request("POST", &url, &headers_json, Some(&payload), Some(5_000))?;
 
-    match response.status {
+    send_error_for_status(response.status)
+}
+
+/// Map an adapter `/send` response status to the send result.
+///
+/// Split from [`adapter_send`] so the status mapping — including the
+/// WI#1191 rule of keeping the numeric status while dropping the untrusted
+/// relay body that previously flowed into both the returned error and the
+/// per-part Error log the host forwards — stays unit-testable without the
+/// WASM host imports.
+fn send_error_for_status(status: u16) -> Result<(), String> {
+    match status {
         // 200 = queued (outbox adapter) or sent (legacy adapter); 202 kept
         // for forward compatibility with explicit async-accepted semantics.
         200 | 202 => Ok(()),
         429 => Err("adapter outbox full (message rejected, not queued)".to_string()),
         503 => Err("IRC not connected".to_string()),
-        status => {
-            let body_str = String::from_utf8_lossy(&response.body);
-            Err(format!("HTTP {}: {}", status, body_str))
-        }
+        status => Err(format!("HTTP {status} (body omitted)")),
     }
 }
 
@@ -1275,6 +1283,18 @@ mod tests {
         assert_eq!(parsed.nick, "sun");
         assert!(parsed.principal.is_none());
         assert_eq!(parsed.chat_type, "private");
+    }
+
+    #[test]
+    fn send_status_errors_keep_ordinal_and_drop_body() {
+        // WI#1191: the numeric status must survive into the per-part Error
+        // log while the untrusted response body is omitted.
+        assert!(send_error_for_status(200).is_ok());
+        assert!(send_error_for_status(202).is_ok());
+        assert_eq!(
+            send_error_for_status(500).unwrap_err(),
+            "HTTP 500 (body omitted)"
+        );
     }
 
     #[test]
