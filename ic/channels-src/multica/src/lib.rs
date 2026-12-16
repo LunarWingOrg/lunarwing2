@@ -692,6 +692,16 @@ mod tests {
     }
 
     #[test]
+    fn http_error_keeps_operation_and_status_but_drops_the_body() {
+        // WI#1199: the upstream body is untrusted content, so the formatted
+        // failure message must carry only the operation and HTTP status.
+        let message = http_error("post_comment failed", 503);
+        assert_eq!(message, "post_comment failed (HTTP 503, body omitted)");
+        assert!(message.contains("post_comment failed"));
+        assert!(message.contains("503"));
+    }
+
+    #[test]
     fn complete_config_preserves_values_and_defaults() {
         let config = parse_config(&config_with_required_fields(
             "https://multica.example".into(),
