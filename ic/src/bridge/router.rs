@@ -4606,6 +4606,39 @@ async fn forward_reasoning_delta_to_channel(
         .await;
 }
 
+/// Credential named by a failed action's error, when the failure is a genuine
+/// `authentication_required` (WI#1201).
+///
+/// Tool auth errors carry a structured marker plus a named credential, e.g.
+/// `{"error":"authentication_required","credential_name":"github_token",...}`.
+/// A credential name is only accepted when the marker is the error's own
+/// field value and the name follows as a `credential_name` key; the bare
+/// action name or prose that merely mentions the marker yields `None`, so an
+/// ordinary denial never issues a credential prompt.
+fn auth_failure_credential(error: &str) -> Option<String> {
+    if !error.contains("authentication_required") {
+        return None;
+    }
+    // Accept only the structured shape the tool adapter emits: a
+    // `credential_name` key adjacent to its value, quoted or bare. Prose or
+    // an action name that merely mentions the marker has no such pair
+    // (WI#1201).
+    let value = error
+        .split_once("credential_name")?
+        .1
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let end = value.find(['"', ',', '}', ' ', ':']).unwrap_or(value.len());
+    let name = &value[..end];
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 /// Forward an engine ThreadEvent to the channel as a StatusUpdate.
 ///
 /// `generated` is the image an image-tool `ActionExecuted` event produced; it is sent
@@ -4707,15 +4740,14 @@ async fn forward_event_to_channel(
                 )
                 .await;
 
-            // When the HTTP tool fails with authentication_required, show the
-            // auth prompt in the CLI/REPL so the user can authenticate.
-            if error.contains("authentication_required") {
-                let cred_name = error
-                    .split("credential '")
-                    .nth(1)
-                    .and_then(|s| s.split('\'').next())
-                    .unwrap_or("unknown")
-                    .to_string();
+            // When a tool fails with a structured authentication_required
+            // error, show the auth prompt in the CLI/REPL so the user can
+            // authenticate. The credential must be named in the error's own
+            // structured field (WI#1201): an incidental mention of the marker
+            // — an action called `authentication_required_status`, or echoed
+            // diagnostic text — must not raise a phantom prompt for an
+            // unnamed credential.
+            if let Some(cred_name) = auth_failure_credential(error) {
                 let _ = channels
                     .send_status(
                         channel_name,
