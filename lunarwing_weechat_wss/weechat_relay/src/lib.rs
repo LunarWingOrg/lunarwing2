@@ -2056,9 +2056,9 @@ impl ChunkReport {
         self.failures
             .iter()
             .filter_map(|failure| {
-                failure.status.map(|status| {
-                    format!("chunk {}: HTTP {}", failure.position, status)
-                })
+                failure
+                    .status
+                    .map(|status| format!("chunk {}: HTTP {}", failure.position, status))
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -3615,11 +3615,17 @@ mod tests {
 
     #[test]
     fn invalid_password_body_recognizes_only_the_documented_condition() {
-        assert!(indicates_invalid_password(r#"{"error":"Invalid password"}"#));
+        assert!(indicates_invalid_password(
+            r#"{"error":"Invalid password"}"#
+        ));
         // Case-insensitive on the documented condition string.
-        assert!(indicates_invalid_password(r#"{"error":"invalid password"}"#));
+        assert!(indicates_invalid_password(
+            r#"{"error":"invalid password"}"#
+        ));
         // Any other body never reads as a password mismatch.
-        assert!(!indicates_invalid_password(r#"{"error":"Permission denied"}"#));
+        assert!(!indicates_invalid_password(
+            r#"{"error":"Permission denied"}"#
+        ));
         assert!(!indicates_invalid_password("not json"));
         assert!(!indicates_invalid_password(""));
     }
@@ -3627,10 +3633,12 @@ mod tests {
     #[test]
     fn credentials_are_rejected_only_on_the_password_mismatch_body() {
         // Password mismatch: the credential itself is wrong.
-        let mismatch = SendError::from_status_with_body(401, Some(r#"{"error":"Invalid password"}"#));
+        let mismatch =
+            SendError::from_status_with_body(401, Some(r#"{"error":"Invalid password"}"#));
         assert_eq!(mismatch.failure, SendFailure::CredentialRejected);
         // A different 401 cause is actionable but not a password problem.
-        let other_401 = SendError::from_status_with_body(401, Some(r#"{"error":"Insufficient access"}"#));
+        let other_401 =
+            SendError::from_status_with_body(401, Some(r#"{"error":"Insufficient access"}"#));
         assert_eq!(other_401.failure, SendFailure::AuthRejected);
         // 403 is the relay's documented insufficient-permissions code.
         let forbidden = SendError::from_status(403);
