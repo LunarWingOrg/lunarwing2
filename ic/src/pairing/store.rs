@@ -1954,6 +1954,173 @@ mod tests {
     }
 
     #[test]
+    fn test_concurrent_failed_approvals_are_all_accounted() {
+        // The attempts file must record every failure: writers serialize on
+        // the sibling lock and publish atomically, so no entry may be lost
+        // even with the check and the increment in separate operations.
+        let (store, dir) = test_store();
+        store.upsert_request("xmpp", "user123", None).unwrap();
+        const WORKERS: usize = 4;
+        const FAILURES: usize = 25;
+        let mut handles = Vec::new();
+        for _ in 0..WORKERS {
+            let store = std::sync::Arc::new(PairingStore::with_base_dir(dir.path().to_path_buf()));
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..FAILURES {
+                    // record_failed_approve directly: the per-window rate
+                    // limit would otherwise stop recording before every
+                    // worker gets to write.
+                    store.record_failed_approve("xmpp").unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let path = approve_attempts_path(dir.path(), "xmpp").unwrap();
+        let data: ApproveAttemptsFile =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            data.failed_at.len(),
+            WORKERS * FAILURES,
+            "every failed approval must be persisted, none clobbered"
+        );
+        // Reopened store must see the committed count, not file contents alone.
+        let reopened = PairingStore::with_base_dir(dir.path().to_path_buf());
+        assert!(reopened.is_approve_rate_limited("xmpp").unwrap());
+    }
+
+    #[test]
+    fn test_rate_limit_reader_never_observes_torn_attempts_file() {
+        // The reader takes the shared flock; even a fully unlocked observer
+        // must never see a torn snapshot because publication is a rename.
+        // A torn read used to fail open to "zero failures".
+        let (store, dir) = test_store();
+        store.upsert_request("xmpp", "user123", None).unwrap();
+        store.record_failed_approve("xmpp").unwrap();
+        let path = approve_attempts_path(dir.path(), "xmpp").unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = stop.clone();
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut observed = 0u32;
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(content) = fs::read_to_string(&reader_path) {
+                    if let Err(e) = serde_json::from_str::<ApproveAttemptsFile>(&content) {
+                        return Err(format!("observed torn attempts file ({e}): {content:?}"));
+                    }
+                    observed += 1;
+                }
+            }
+            Ok(observed)
+        });
+
+        for _ in 0..200 {
+            store.record_failed_approve("xmpp").unwrap();
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let observed = reader.join().unwrap().expect("attempts file observed torn");
+        assert!(observed > 0, "reader thread never read the attempts file");
+    }
+
+    #[test]
+    fn test_damaged_attempts_file_fails_closed() {
+        // The old unwrap_or_default turned a damaged snapshot into "zero
+        // failures - not rate limited", silently resetting the counter.
+        let (store, dir) = test_store();
+        store.upsert_request("xmpp", "user123", None).unwrap();
+        let path = approve_attempts_path(dir.path(), "xmpp").unwrap();
+        fs::write(&path, "{not json").unwrap();
+
+        assert!(matches!(
+            store.is_approve_rate_limited("xmpp").unwrap_err(),
+            PairingStoreError::ApproveAttemptsDamaged
+        ));
+        assert!(matches!(
+            store.approve("xmpp", "WRONG01").unwrap_err(),
+            PairingStoreError::ApproveAttemptsDamaged
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{not json",
+            "a failed write must leave the previous file byte-identical"
+        );
+    }
+
+    #[test]
+    fn test_interrupted_attempts_write_preserves_previous_history() {
+        // Durability check independent of concurrency: with a child-process
+        // file-size limit below the payload, the publish must fail while the
+        // previous complete snapshot survives byte-identical (temp file +
+        // rename, never in-place truncation).
+        use nix::sys::resource::{Resource, setrlimit};
+        use nix::sys::signal::{SigSet, Signal};
+
+        const LIMIT: &str = "WI1068_CHILD_FILE_LIMIT";
+        if let Ok(limit) = std::env::var(LIMIT) {
+            let limit = limit.parse().unwrap();
+            let store = PairingStore::with_base_dir(std::env::current_dir().unwrap());
+            let mut signals = SigSet::empty();
+            signals.add(Signal::SIGXFSZ);
+            signals.thread_block().unwrap();
+            setrlimit(Resource::RLIMIT_FSIZE, limit, limit).unwrap();
+
+            let result = store.record_failed_approve("xmpp");
+            assert!(matches!(
+                result,
+                Err(PairingStoreError::Io(e))
+                    if e.kind() == std::io::ErrorKind::FileTooLarge
+            ));
+            return;
+        }
+
+        let (store, dir) = test_store();
+        store.record_failed_approve("xmpp").unwrap();
+        let path = approve_attempts_path(dir.path(), "xmpp").unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(!before.is_empty());
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pairing::store::tests::test_interrupted_attempts_write_preserves_previous_history",
+            ])
+            .env_clear()
+            .current_dir(dir.path())
+            .env(LIMIT, (before.len() + 4).to_string())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "a failed attempts publish must preserve the previous complete history"
+        );
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "no temp file may be left behind, got {entries:?}"
+        );
+        // The committed count survives and stays readable after reopening.
+        let reopened = PairingStore::with_base_dir(dir.path().to_path_buf());
+        let data: ApproveAttemptsFile =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(data.failed_at.len(), 1);
+        assert!(!reopened.is_approve_rate_limited("xmpp").unwrap());
+    }
+
+    #[test]
     fn test_is_sender_allowed_by_id() {
         let (store, _) = test_store();
         let r = store.upsert_request("xmpp", "user999", None).unwrap();
