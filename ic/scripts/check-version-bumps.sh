@@ -28,6 +28,32 @@ repo_file_path() {
     fi
 }
 
+# Repository path of a registry source directory: the project-relative path,
+# with directory symlinks (the linked WeeChat, DarkIRC and Gotify extensions,
+# WI#1195) resolved to their real location outside the project prefix.
+source_repo_path() {
+    local source_dir="$1"
+    local resolved
+    resolved=$(cd "$source_dir" 2>/dev/null && pwd -P) || resolved=""
+    if [[ -z "$resolved" ]]; then
+        # Deleted or dangling link: keep the literal project-relative path.
+        printf '%s' "$source_dir"
+        return
+    fi
+    printf '%s' "${resolved#"$REPO_ROOT"/}"
+}
+
+# Repository path of any project-relative file, prefix-aware, without
+# touching the filesystem.
+repo_file_path() {
+    local file="$1"
+    if [[ -n "$PROJECT_PREFIX" ]]; then
+        printf '%s/%s' "$PROJECT_PREFIX" "$file"
+    else
+        printf '%s' "$file"
+    fi
+}
+
 # --- Determine base branch and changed files ----------------------------------
 
 BASE_BRANCH="${BASE_BRANCH:-}"
@@ -80,6 +106,39 @@ if [[ -n "$PROJECT_PREFIX" ]]; then
     CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only --relative="$PROJECT_PREFIX" "$BASE_REF...HEAD" -- "$PROJECT_PREFIX")
 else
     CHANGED_FILES=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
+fi
+
+# Registry `source.dir` entries for linked extensions (WeeChat, DarkIRC,
+# Gotify) live behind directory symlinks under `ic/`, and the prefix-scoped
+# diff above cannot see changes to their repository targets outside `ic/`
+# (WI#1195). Re-scan the unscoped diff for those targets and inject the
+# logical source paths so the bump checks below select the linked extensions
+# exactly like the in-tree ones.
+if [[ -n "$PROJECT_PREFIX" ]]; then
+    LINKED_ALL=$(git -C "$REPO_ROOT" diff --name-only "$BASE_REF...HEAD")
+    LINKED_CHANGES=""
+    for linked_registry in registry/tools/*.json registry/channels/*.json; do
+        [[ -f "$linked_registry" ]] || continue
+        linked_source=$(jq -r '.source.dir // empty' "$linked_registry")
+        [[ -n "$linked_source" ]] || continue
+        linked_repo_dir=$(source_repo_path "$linked_source")
+        # Only sources behind a real filesystem redirect need mapping: the
+        # prefix-scoped diff cannot see through symlinks. A source that
+        # merely uses `..` while staying a real directory (e.g.
+        # ../outside-lane/outside) is still covered by the scoped diff, so
+        # mapping it again would double-count its changes.
+        [[ -L "$linked_source" ]] || continue
+        # Scan the base-side paths too: a link repointed at a new target
+        # changes the symlink blob itself, and the old target's files vanish
+        # from the new side without ever appearing as additions (WI#1195).
+        while IFS= read -r linked_path; do
+            [[ "$linked_path" == "$linked_repo_dir"/* ]] || continue
+            LINKED_CHANGES+="${linked_source}/${linked_path#"$linked_repo_dir"/}"$'\n'
+        done <<< "$LINKED_ALL"
+    done
+    if [[ -n "$LINKED_CHANGES" ]]; then
+        CHANGED_FILES=$(printf '%s\n%s\n' "$CHANGED_FILES" "$LINKED_CHANGES" | grep -v '^$' | sort -u)
+    fi
 fi
 
 # --- Helper functions ---------------------------------------------------------
@@ -208,7 +267,13 @@ capabilities_alignment_only() {
     sidecar="${source_dir}/${capabilities_file}"
     [[ "$directory_changes" == "$sidecar" ]] || return 1
 
-    old_sidecar=$(git show "$BASE_REF:$(repo_file_path "$sidecar")") || return 1
+    # Git cannot resolve a blob through a directory symlink in a commit tree,
+    # so for linked sources read the base sidecar through its resolved
+    # repository path and fall back to the literal project-relative path
+    # (WI#1195 / run 751).
+    old_sidecar=$(git show "$BASE_REF:$(source_repo_path "$source_dir")/${capabilities_file}") \
+        || old_sidecar=$(git show "$BASE_REF:$(repo_file_path "$sidecar")") \
+        || return 1
     old_registry=$(git show "$BASE_REF:$(repo_file_path "$registry_file")") || return 1
     jq -e --argjson old "$old_registry"         '.version == $old.version and .wit_version == $old.wit_version' "$registry_file" >/dev/null || return 1
     jq -e --argjson old "$old_sidecar" --slurpfile pin "$registry_file" '
