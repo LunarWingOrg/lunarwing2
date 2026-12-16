@@ -488,9 +488,12 @@ env override.
 
 When a turn ends with "Execution made no progress" or "Code execution kept
 failing", the error text after the headline names the failing actions (if any)
-and the thread's own limits. It names a setting only when that setting governs
-the thread that failed: `ENGINE_V2_TOOL_ASYNC_TIMEOUT_SECS` for a no-progress
-failure, where a slow call is aborted and counts as failed work. A counter
+and the thread's own limits. Each displayed cause belongs to that call.
+The repeated-failure guard issues one warning per thread. Successful work
+resets the streak, but a later streak can still end without another warning.
+Check the individual failure before adjusting a timeout:
+`ENGINE_V2_TOOL_ASYNC_TIMEOUT_SECS` governs deferred tool futures and does
+not extend a tool's own deadline or resolve a rejected argument. A counter
 with no setting, such as `max_consecutive_errors` (engine default 5), is
 reported as a value, not as something to raise. `AGENT_MAX_TOOL_ITERATIONS`
 raises `max_iterations` for foreground threads only; a mission thread's limit
