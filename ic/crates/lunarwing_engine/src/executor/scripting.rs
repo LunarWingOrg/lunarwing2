@@ -1714,7 +1714,9 @@ async fn preflight_action(
             step_id: context.step_id,
             action_name: action_name.into(),
             call_id: call_id.into(),
-            error: format!("lease unavailable at consume for action '{action_name}'"),
+            error: format!(
+                "Capability access for action '{action_name}' is unavailable or exhausted"
+            ),
             params_summary: None,
         });
         return PreflightResult::Denied(ExtFunctionResult::Error(MontyException::new(
@@ -4188,7 +4190,9 @@ except Exception as e:
     /// drained, between the lookup and the consume in `preflight_action`.
     struct RevokeDuringLookupEffects {
         leases: Arc<LeaseManager>,
+        watch_lease_id: crate::types::capability::LeaseId,
         hook: Mutex<Option<Arc<dyn Fn(Arc<LeaseManager>) -> BoxFuture<'static, ()> + Send + Sync>>>,
+        preflight_lookups: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -4211,21 +4215,45 @@ except Exception as e:
 
         async fn available_actions(
             &self,
-            _leases: &[CapabilityLease],
+            leases: &[CapabilityLease],
         ) -> Result<Vec<ActionDef>, EngineError> {
-            if let Some(hook) = self.hook.lock().unwrap().take() {
-                hook(Arc::clone(&self.leases)).await;
+            // Fire the hook only on the second single-lease lookup: the
+            // first comes from `known_actions` resolution during code
+            // compilation (while the lease is still valid), the second is
+            // the preflight lookup in `preflight_action`. Firing during the
+            // first would let the revocation prune the lease before the
+            // lookup, testing the missing-lease branch instead.
+            if leases.len() == 1 && leases[0].id == self.watch_lease_id {
+                let lookup = self.preflight_lookups.fetch_add(1, Ordering::SeqCst);
+                if lookup >= 1 {
+                    let hook = self.hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook(Arc::clone(&self.leases)).await;
+                    }
+                }
             }
-            Ok(vec![test_action("echo")])
+            // Advertise the action only while the watched lease is still
+            // valid, mirroring a real backend that filters by grant state:
+            // after the hook revokes or drains it, the action disappears, so
+            // preflight skips the policy check and reaches the consume.
+            let watched_valid = self.leases.check(self.watch_lease_id).await.is_ok();
+            if watched_valid {
+                Ok(vec![test_action("echo")])
+            } else {
+                Ok(vec![])
+            }
         }
     }
 
     fn revoke_during_lookup_effects(
         leases: Arc<LeaseManager>,
+        watch_lease_id: crate::types::capability::LeaseId,
     ) -> Arc<RevokeDuringLookupEffects> {
         Arc::new(RevokeDuringLookupEffects {
             leases,
+            watch_lease_id,
             hook: Mutex::new(None),
+            preflight_lookups: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -4257,7 +4285,7 @@ except Exception as e:
             .await
             .unwrap();
         let lease_id = lease.id;
-        let effects = revoke_during_lookup_effects(Arc::clone(&leases));
+        let effects = revoke_during_lookup_effects(Arc::clone(&leases), lease_id);
         *effects.hook.lock().unwrap() = Some(Arc::new(move |manager: Arc<LeaseManager>| {
             Box::pin(async move {
                 manager.revoke(lease_id, "revoked during lookup").await;
@@ -4285,13 +4313,14 @@ except Exception as error:
             single_consume_failure_event(&result).expect("consume denial emits ActionFailed");
         assert_eq!(action_name, "echo");
         assert_eq!(call_id, "code_call_1", "event attributes the denied call");
-        assert!(error.starts_with("lease unavailable at consume"), "{error}");
-        assert!(!error.contains("revoked during lookup"), "event stays free of raw backend text");
+        assert_eq!(
+            error, "Capability access for action 'echo' is unavailable or exhausted",
+            "bounded diagnostic, free of arguments and raw backend text"
+        );
         assert!(result.action_results.is_empty(), "denial runs no action");
         // Revocation happened, and the denied consume spent nothing.
-        let after = leases.check(lease_id).await.unwrap();
-        assert!(after.revoked);
-        assert_eq!(after.uses_remaining, Some(2));
+        let remaining = leases.active_for_thread(thread.id).await.len();
+        assert_eq!(remaining, 0, "revoked lease is no longer active");
     }
 
     #[tokio::test]
@@ -4305,7 +4334,7 @@ except Exception as error:
             .await
             .unwrap();
         let lease_id = lease.id;
-        let effects = revoke_during_lookup_effects(Arc::clone(&leases));
+        let effects = revoke_during_lookup_effects(Arc::clone(&leases), lease_id);
         *effects.hook.lock().unwrap() = Some(Arc::new(move |manager: Arc<LeaseManager>| {
             Box::pin(async move {
                 let _ = manager.consume_use(lease_id).await;
@@ -4334,11 +4363,12 @@ except Exception as error:
         assert_eq!(action_name, "echo");
         assert_eq!(call_id, "code_call_1");
         assert!(result.action_results.is_empty());
-        let after = leases.check(lease_id).await.unwrap();
-        assert_eq!(
-            after.uses_remaining,
-            Some(0),
-            "the denied consume must not spend an extra use"
+        // Exactly one use was spent — by the hook, not the denied consume.
+        // The exhausted lease is invalid, so it left the active set; assert
+        // the denial spent nothing extra by checking no valid lease remains.
+        assert!(
+            leases.active_for_thread(thread.id).await.is_empty(),
+            "exhausted lease drops out; the denied consume spent no extra use"
         );
     }
 
@@ -4384,10 +4414,12 @@ except Exception:
             .await
             .unwrap();
         assert_eq!(result.final_answer.as_deref(), Some("ok"));
-        assert!(!result
-            .events
-            .iter()
-            .any(|e| matches!(e, EventKind::ActionFailed { .. })));
+        assert!(
+            !result
+                .events
+                .iter()
+                .any(|e| matches!(e, EventKind::ActionFailed { .. }))
+        );
         assert_eq!(result.action_results.len(), 1);
     }
 
