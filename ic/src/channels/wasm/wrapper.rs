@@ -41,9 +41,7 @@ use wasmtime::component::{Linker, ResourceTable};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::channels::wasm::capabilities::ChannelCapabilities;
-use crate::channels::wasm::error::{
-    WasmChannelError, WasmExecutionError as ExecutionError, WasmSendFailure,
-};
+use crate::channels::wasm::error::WasmChannelError;
 use crate::channels::wasm::host::{
     ChannelEmitRateLimiter, ChannelHostState, ChannelWorkspaceStore, EmittedMessage,
     PendingWorkspaceWrite,
@@ -1812,64 +1810,6 @@ impl WasmChannel {
         })?
     }
 
-    /// Drain a send callback's host state (on_respond / on_broadcast).
-    ///
-    /// The guest records partial-delivery evidence (failed chunk Warn lines,
-    /// per-part Error lines) only in its own log buffer; dropping the state
-    /// discarded it before it reached the daemon log (WI#1191). Pending
-    /// workspace writes and any accepted emits are committed alongside the
-    /// drain. Emits are logged and dispatched before an emit-overflow error
-    /// is reported so an accepted page is never lost with the error
-    /// (same shape as the on_poll WI#850 fix).
-    async fn finish_send_callback(
-        &self,
-        channel_name: &str,
-        callback: &str,
-        mut host_state: ChannelHostState,
-    ) -> Result<(), WasmChannelError> {
-        self.log_callback_host_state(&mut host_state);
-
-        let emitted = host_state.take_emitted_messages();
-        let emits_dropped = host_state.emits_dropped();
-        Self::log_emit_overflow(channel_name, callback, emits_dropped);
-        if !emitted.is_empty() {
-            tracing::debug!(
-                channel = %channel_name,
-                count = emitted.len(),
-                "WASM send callback emitted {} message(s)",
-                emitted.len(),
-            );
-        }
-        if let Err(error) = self.process_emitted_messages(emitted).await {
-            return Err(error);
-        }
-        let pending_writes = host_state.take_pending_writes();
-        self.workspace_store.commit_writes(&pending_writes);
-
-        if emits_dropped > 0 {
-            return Err(WasmChannelError::CallbackFailed {
-                name: channel_name.to_string(),
-                reason: "send callback exceeded the per-callback emit limit".to_string(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Drain a status callback's host state on the static (typing-repeater)
-    /// path, which has no name-scoped helpers. Returns the pending workspace
-    /// writes so the caller can commit them; emits are logged and dropped
-    /// (the repeater never has a dispatch channel, and no shipped guest emits
-    /// from on_status today).
-    fn drain_status_host_state(
-        channel_name: &str,
-        host_state: &mut ChannelHostState,
-    ) -> Vec<crate::channels::wasm::host::PendingWorkspaceWrite> {
-        Self::log_callback_entries(channel_name, host_state.take_logs());
-        let pending_writes = host_state.take_pending_writes();
-        Self::log_emit_overflow(channel_name, "on_status", host_state.emits_dropped());
-        pending_writes
-    }
-
     /// Execute the on_start callback.
     ///
     /// Returns the channel configuration for HTTP endpoint registration.
@@ -1946,16 +1886,6 @@ impl WasmChannel {
             "call_on_http_request invoked (webhook received)"
         );
 
-        // Log the body for debugging (truncated at char boundary)
-        if let Ok(body_str) = std::str::from_utf8(body) {
-            let truncated = if body_str.chars().count() > 1000 {
-                format!("{}...", body_str.chars().take(1000).collect::<String>())
-            } else {
-                body_str.to_string()
-            };
-            tracing::debug!(body = %truncated, "Webhook request body");
-        }
-
         // Log credentials state (without values)
         let creds = self.get_credentials().await;
         tracing::info!(
@@ -2029,11 +1959,8 @@ impl WasmChannel {
                     .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
 
                 let response = convert_http_response(wit_response);
-                let mut host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-
-                let pending_writes = host_state.take_pending_writes();
-                Ok((response, host_state, pending_writes))
+                let state = Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                Ok((response, state))
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
@@ -2045,27 +1972,10 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok((response, mut host_state, pending_writes))) => {
-                // The guest's own log records (partial-delivery evidence,
-                // per-part failures) must reach the daemon log before the
-                // state is dropped (WI#1191).
-                self.log_callback_host_state(&mut host_state);
-
-                // Process emitted messages before checking the overflow so an
-                // over-limit webhook callback still delivers what it accepted
-                // and persists its pending writes instead of losing the whole
-                // batch (WI#850).
-                let emitted = host_state.take_emitted_messages();
-                let emits_dropped = host_state.emits_dropped();
-                Self::log_emit_overflow(&channel_name, "on_http_request", emits_dropped);
-                self.process_emitted_messages(emitted).await?;
-                self.workspace_store.commit_writes(&pending_writes);
-                if emits_dropped > 0 {
-                    return Err(WasmChannelError::CallbackFailed {
-                        name: channel_name,
-                        reason: "on_http_request exceeded the per-callback emit limit".to_string(),
-                    });
-                }
+            Ok(Ok((response, state))) => {
+                self.callback_delivery()
+                    .finish("on_http_request", state, Ok(()))
+                    .await?;
 
                 tracing::debug!(
                     channel = %channel_name,
@@ -2328,7 +2238,7 @@ impl WasmChannel {
         tracing::info!(channel = %channel_name, "Starting on_respond WASM execution");
 
         let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || -> Result<_, ExecutionError> {
+            tokio::task::spawn_blocking(move || {
                 // Read attachment files from disk before entering WASM
                 let wit_attachments = read_attachments(&attachments).map_err(|e| {
                     WasmChannelError::CallbackFailed {
@@ -2360,13 +2270,6 @@ impl WasmChannel {
                     attachments: wit_attachments,
                 };
 
-                // Truncate at char boundary for logging (avoid panic on multi-byte UTF-8)
-                let content_preview: String = content.chars().take(50).collect();
-                tracing::info!(
-                    content_preview = %content_preview,
-                    "Calling WASM on_respond"
-                );
-
                 // Call on_respond using the generated typed interface
                 let channel_iface = instance.lunarwing_agent_channel();
                 let wasm_result = channel_iface
@@ -2376,30 +2279,8 @@ impl WasmChannel {
                         Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
                     })?;
 
-                tracing::info!(wasm_result = ?wasm_result, "WASM on_respond returned");
-
-                // Extract host state before branching on the guest result:
-                // total failures also carry per-part evidence in the guest's
-                // log buffer (WI#1191).
-                let host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-
-                // Check for WASM-level errors. The error carries the host
-                // state out so the caller can still drain the guest's log
-                // buffer (WI#1191).
-                if let Err(ref err_msg) = wasm_result {
-                    tracing::error!(error = %err_msg, "WASM on_respond returned error");
-                    return Err(ExecutionError::Guest(WasmSendFailure::new(
-                        WasmChannelError::CallbackFailed {
-                            name: prepared.name.clone(),
-                            reason: err_msg.clone(),
-                        },
-                        host_state,
-                    )));
-                }
-
-                tracing::info!("on_respond WASM execution completed successfully");
-                Ok(((), host_state))
+                let state = Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                Ok((state, wasm_result))
             })
             .await
             .map_err(|e| {
@@ -2414,27 +2295,12 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), host_state))) => {
-                self.finish_send_callback(&channel_name, "on_respond", host_state)
-                    .await?;
-                tracing::debug!(
-                    channel = %channel_name,
-                    message_id = %message_id,
-                    "WASM channel on_respond completed"
-                );
-                Ok(())
+            Ok(Ok((state, outcome))) => {
+                self.callback_delivery()
+                    .finish("on_respond", state, outcome)
+                    .await
             }
-            Ok(Err(ExecutionError::Guest(WasmSendFailure { error, host_state }))) => {
-                if let Some(mut host_state) = host_state {
-                    // The guest failed after producing its log buffer; drain
-                    // it so the per-part evidence survives (WI#1191).
-                    self.log_callback_host_state(&mut host_state);
-                    let pending_writes = host_state.take_pending_writes();
-                    self.workspace_store.commit_writes(&pending_writes);
-                }
-                Err(error)
-            }
-            Ok(Err(ExecutionError::Plain(e))) => Err(e),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
                 name: channel_name,
                 callback: "on_respond".to_string(),
@@ -2491,7 +2357,7 @@ impl WasmChannel {
         let attachments = attachments.to_vec();
 
         let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || -> Result<_, ExecutionError> {
+            tokio::task::spawn_blocking(move || {
                 // Read attachment files from disk
                 let wit_attachments = read_attachments(&attachments).map_err(|e| {
                     WasmChannelError::CallbackFailed {
@@ -2528,25 +2394,8 @@ impl WasmChannel {
                         Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
                     })?;
 
-                // Extract host state before branching on the guest result:
-                // total failures also carry per-part evidence in the guest's
-                // log buffer (WI#1191).
-                let host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-
-                if let Err(ref err_msg) = wasm_result {
-                    tracing::error!(error = %err_msg, "WASM on_broadcast returned error");
-                    return Err(ExecutionError::Guest(WasmSendFailure::new(
-                        WasmChannelError::CallbackFailed {
-                            name: prepared.name.clone(),
-                            reason: err_msg.clone(),
-                        },
-                        host_state,
-                    )));
-                }
-
-                tracing::info!("on_broadcast WASM execution completed successfully");
-                Ok(((), host_state))
+                let state = Self::extract_host_state(&mut store, &prepared.name, &capabilities);
+                Ok((state, wasm_result))
             })
             .await
             .map_err(|e| WasmChannelError::ExecutionPanicked {
@@ -2558,26 +2407,12 @@ impl WasmChannel {
 
         let channel_name = self.name.clone();
         match result {
-            Ok(Ok(((), host_state))) => {
-                self.finish_send_callback(&channel_name, "on_broadcast", host_state)
-                    .await?;
-                tracing::debug!(
-                    channel = %channel_name,
-                    "WASM channel on_broadcast completed"
-                );
-                Ok(())
+            Ok(Ok((state, outcome))) => {
+                self.callback_delivery()
+                    .finish("on_broadcast", state, outcome)
+                    .await
             }
-            Ok(Err(ExecutionError::Guest(WasmSendFailure { error, host_state }))) => {
-                if let Some(mut host_state) = host_state {
-                    // The guest failed after producing its log buffer; drain
-                    // it so the per-part evidence survives (WI#1191).
-                    self.log_callback_host_state(&mut host_state);
-                    let pending_writes = host_state.take_pending_writes();
-                    self.workspace_store.commit_writes(&pending_writes);
-                }
-                Err(error)
-            }
-            Ok(Err(ExecutionError::Plain(e))) => Err(e),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(WasmChannelError::Timeout {
                 name: channel_name,
                 callback: "on_broadcast".to_string(),
@@ -2593,166 +2428,33 @@ impl WasmChannel {
         status: &StatusUpdate,
         metadata: &serde_json::Value,
     ) -> Result<(), WasmChannelError> {
-        // If no WASM bytes, do nothing (for testing)
-        if self.prepared.component().is_none() {
-            return Ok(());
-        }
-
-        let runtime = Arc::clone(&self.runtime);
-        let prepared = Arc::clone(&self.prepared);
-        let capabilities = Self::inject_workspace_reader(&self.capabilities, &self.workspace_store);
-        let timeout = self.runtime.config().callback_timeout;
-        let channel_name = self.name.clone();
-        let credentials = self.get_credentials().await;
-        let host_credentials = resolve_channel_host_credentials(
-            &self.name,
-            &self.capabilities,
-            self.secrets_store.as_deref(),
-            &self.owner_scope_id,
-        )
-        .await;
-        let pairing_store = self.pairing_store.clone();
-        let allowed_bridge_origins = self.allowed_bridge_origins.clone();
-
-        let Some(wit_update) = status_to_wit(status, metadata) else {
+        let Some(update) = status_to_wit(status, metadata) else {
             return Ok(());
         };
+        self.status_context().execute_status(update).await
+    }
 
-        let workspace_store = Arc::clone(&self.workspace_store);
-
-        let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut store = Self::create_store(
-                    &runtime,
-                    &prepared,
-                    &capabilities,
-                    credentials,
-                    host_credentials,
-                    pairing_store,
-                    allowed_bridge_origins,
-                )?;
-                let instance = Self::instantiate_component(&runtime, &prepared, &mut store)?;
-
-                let channel_iface = instance.lunarwing_agent_channel();
-                channel_iface
-                    .call_on_status(&mut store, &wit_update)
-                    .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
-
-                // on_status previously never extracted host state, so the
-                // guest's log records, pending writes and any emits were
-                // discarded wholesale (WI#1191).
-                let host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-                Ok((host_state, workspace_store))
-            })
-            .await
-            .map_err(|e| WasmChannelError::ExecutionPanicked {
-                name: channel_name.clone(),
-                reason: e.to_string(),
-            })?
-        })
-        .await;
-
-        match result {
-            Ok(Ok((host_state, workspace_store))) => {
-                let mut host_state = host_state;
-                Self::log_callback_entries(&self.name, host_state.take_logs());
-                Self::log_emit_overflow(&self.name, "on_status", host_state.emits_dropped());
-                let pending_writes = host_state.take_pending_writes();
-                workspace_store.commit_writes(&pending_writes);
-                tracing::debug!(
-                    channel = %self.name,
-                    "WASM channel on_status completed"
-                );
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(WasmChannelError::Timeout {
-                name: self.name.clone(),
-                callback: "on_status".to_string(),
-            }),
+    fn status_context(&self) -> StatusContext {
+        StatusContext {
+            runtime: self.runtime.clone(),
+            prepared: self.prepared.clone(),
+            capabilities: Self::inject_workspace_reader(&self.capabilities, &self.workspace_store),
+            credentials: self.credentials.clone(),
+            secrets_store: self.secrets_store.clone(),
+            pairing_store: self.pairing_store.clone(),
+            allowed_bridge_origins: self.allowed_bridge_origins.clone(),
+            delivery: self.callback_delivery(),
         }
     }
 
-    /// Execute a single on_status callback with a fresh WASM instance.
-    ///
-    /// Static method for use by the background typing repeat task (which
-    /// doesn't have access to `&self`).
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_status(
-        channel_name: &str,
-        runtime: &Arc<WasmChannelRuntime>,
-        prepared: &Arc<PreparedChannelModule>,
-        capabilities: &ChannelCapabilities,
-        credentials: &RwLock<HashMap<String, String>>,
-        host_credentials: Vec<ResolvedHostCredential>,
-        pairing_store: Arc<PairingStore>,
-        allowed_bridge_origins: SharedBridgeOrigins,
-        timeout: Duration,
-        wit_update: wit_channel::StatusUpdate,
-        workspace_store: &Arc<ChannelWorkspaceStore>,
-    ) -> Result<(), WasmChannelError> {
-        if prepared.component().is_none() {
-            return Ok(());
-        }
-
-        let runtime = Arc::clone(runtime);
-        let prepared = Arc::clone(prepared);
-        let capabilities = capabilities.clone();
-        let credentials_snapshot = credentials.read().await.clone();
-        let channel_name_owned = channel_name.to_string();
-        let panic_name = channel_name_owned.clone();
-        let workspace_store = Arc::clone(workspace_store);
-
-        let result = tokio::time::timeout(timeout, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut store = Self::create_store(
-                    &runtime,
-                    &prepared,
-                    &capabilities,
-                    credentials_snapshot,
-                    host_credentials,
-                    pairing_store,
-                    allowed_bridge_origins,
-                )?;
-                let instance = Self::instantiate_component(&runtime, &prepared, &mut store)?;
-
-                let channel_iface = instance.lunarwing_agent_channel();
-                channel_iface
-                    .call_on_status(&mut store, &wit_update)
-                    .map_err(|e| Self::map_wasm_error(e, &prepared.name, prepared.limits.fuel))?;
-
-                // The typing repeater dropped the guest's log records too
-                // (WI#1191); drain them and commit pending workspace writes.
-                let mut host_state =
-                    Self::extract_host_state(&mut store, &prepared.name, &capabilities);
-                let pending_writes =
-                    Self::drain_status_host_state(&channel_name_owned, &mut host_state);
-                workspace_store.commit_writes(&pending_writes);
-                Ok(())
-            })
-            .await
-            .map_err(|e| WasmChannelError::ExecutionPanicked {
-                name: panic_name,
-                reason: e.to_string(),
-            })?
-        })
-        .await;
-
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(WasmChannelError::Timeout {
-                name: channel_name.to_string(),
-                callback: "on_status".to_string(),
-            }),
-        }
-    }
-
-    /// Cancel the background typing indicator task if running.
+    /// Stop repeating the previous typing indicator.
     async fn cancel_typing_task(&self) {
-        if let Some(handle) = self.typing_task.write().await.take() {
+        let handle = self.typing_task.write().await.take();
+        if let Some(handle) = handle {
             handle.abort();
+            // A repeat may already be finishing on another executor thread.
+            // Let its async side exit before publishing a newer status.
+            let _ = handle.await;
         }
     }
 
@@ -2806,26 +2508,7 @@ impl WasmChannel {
                     );
                 }
 
-                // Spawn background repeater
-                let channel_name = self.name.clone();
-                let runtime = Arc::clone(&self.runtime);
-                let prepared = Arc::clone(&self.prepared);
-                let capabilities =
-                    Self::inject_workspace_reader(&self.capabilities, &self.workspace_store);
-                let credentials = self.credentials.clone();
-                // Pre-resolve host credentials once for the lifetime of the repeater.
-                // Channels tokens rarely change, so a snapshot per-repeater is correct.
-                let repeater_host_credentials = resolve_channel_host_credentials(
-                    &self.name,
-                    &self.capabilities,
-                    self.secrets_store.as_deref(),
-                    &self.owner_scope_id,
-                )
-                .await;
-                let pairing_store = self.pairing_store.clone();
-                let allowed_bridge_origins = self.allowed_bridge_origins.clone();
-                let callback_timeout = self.runtime.config().callback_timeout;
-                let workspace_store = Arc::clone(&self.workspace_store);
+                let context = self.status_context();
                 let Some(wit_update) = status_to_wit(&status, metadata) else {
                     return Ok(());
                 };
@@ -2838,26 +2521,12 @@ impl WasmChannel {
                     loop {
                         interval.tick().await;
 
-                        let wit_update_clone = clone_wit_status_update(&wit_update);
-                        let hc = repeater_host_credentials.clone();
-
-                        if let Err(e) = Self::execute_status(
-                            &channel_name,
-                            &runtime,
-                            &prepared,
-                            &capabilities,
-                            &credentials,
-                            hc,
-                            pairing_store.clone(),
-                            allowed_bridge_origins.clone(),
-                            callback_timeout,
-                            wit_update_clone,
-                            &workspace_store,
-                        )
-                        .await
+                        if let Err(e) = context
+                            .execute_status(clone_wit_status_update(&wit_update))
+                            .await
                         {
                             tracing::debug!(
-                                channel = %channel_name,
+                                channel = %context.delivery.channel_name,
                                 error = %e,
                                 "Typing repeat on_status failed (best-effort)"
                             );
@@ -2981,28 +2650,25 @@ impl WasmChannel {
         Ok(())
     }
 
-    /// Process emitted messages from a callback.
+    /// Clone just the delivery handles needed after guest execution.
+    fn callback_delivery(&self) -> CallbackDelivery {
+        CallbackDelivery {
+            channel_name: self.name.clone(),
+            owner_scope_id: self.owner_scope_id.clone(),
+            owner_actor_id: self.owner_actor_id.clone(),
+            message_tx: self.message_tx.clone(),
+            rate_limiter: self.rate_limiter.clone(),
+            last_broadcast_metadata: self.last_broadcast_metadata.clone(),
+            settings_store: self.settings_store.clone(),
+            workspace_store: self.workspace_store.clone(),
+        }
+    }
+
     async fn process_emitted_messages(
         &self,
         messages: Vec<EmittedMessage>,
     ) -> Result<(), WasmChannelError> {
-        if messages.is_empty() {
-            tracing::debug!(channel = %self.name, "No messages emitted");
-            return Ok(());
-        }
-        Self::dispatch_emitted_messages(
-            EmitDispatchContext {
-                channel_name: &self.name,
-                owner_scope_id: &self.owner_scope_id,
-                owner_actor_id: self.owner_actor_id.as_deref(),
-                message_tx: &self.message_tx,
-                rate_limiter: &self.rate_limiter,
-                last_broadcast_metadata: &self.last_broadcast_metadata,
-                settings_store: self.settings_store.as_ref(),
-            },
-            messages,
-        )
-        .await
+        self.callback_delivery().dispatch(messages).await
     }
 
     /// Start the supervised polling loop.
@@ -3132,7 +2798,7 @@ impl WasmChannel {
         tracing::info!(
             channel = %dispatch.channel_name,
             message_count = messages.len(),
-            "Processing emitted messages from polling callback"
+            "Processing emitted messages from channel callback"
         );
 
         // Clone sender to avoid holding RwLock read guard across send().await in the loop
@@ -3267,9 +2933,150 @@ impl WasmChannel {
             user_id = %emitted.user_id,
             content_len = emitted.content.len(),
             attachment_count = msg.attachments.len(),
-            "Prepared polled message for agent queue"
+            "Prepared channel message for agent queue"
         );
         msg
+    }
+}
+
+/// The repeater owns these handles, never the channel or its task handle.
+struct StatusContext {
+    runtime: Arc<WasmChannelRuntime>,
+    prepared: Arc<PreparedChannelModule>,
+    capabilities: ChannelCapabilities,
+    credentials: Arc<RwLock<HashMap<String, String>>>,
+    secrets_store: Option<Arc<dyn SecretsStore + Send + Sync>>,
+    pairing_store: Arc<PairingStore>,
+    allowed_bridge_origins: SharedBridgeOrigins,
+    delivery: CallbackDelivery,
+}
+
+impl StatusContext {
+    /// Both direct status and typing repeats use this completion boundary.
+    /// A blocking guest can outlive cancellation. Only its live async caller
+    /// may publish messages or commit the returned workspace state.
+    async fn execute_status(
+        &self,
+        update: wit_channel::StatusUpdate,
+    ) -> Result<(), WasmChannelError> {
+        if self.prepared.component().is_none() {
+            return Ok(());
+        }
+        let runtime = self.runtime.clone();
+        let prepared = self.prepared.clone();
+        let capabilities = self.capabilities.clone();
+        let credentials = self.credentials.read().await.clone();
+        let host_credentials = resolve_channel_host_credentials(
+            &self.delivery.channel_name,
+            &capabilities,
+            self.secrets_store.as_deref(),
+            &self.delivery.owner_scope_id,
+        )
+        .await;
+        let pairing_store = self.pairing_store.clone();
+        let origins = self.allowed_bridge_origins.clone();
+        self.run_status(self.runtime.config().callback_timeout, move || {
+            let mut store = WasmChannel::create_store(
+                &runtime,
+                &prepared,
+                &capabilities,
+                credentials,
+                host_credentials,
+                pairing_store,
+                origins,
+            )?;
+            let instance = WasmChannel::instantiate_component(&runtime, &prepared, &mut store)?;
+            instance
+                .lunarwing_agent_channel()
+                .call_on_status(&mut store, &update)
+                .map_err(|e| {
+                    WasmChannel::map_wasm_error(e, &prepared.name, prepared.limits.fuel)
+                })?;
+            Ok(WasmChannel::extract_host_state(
+                &mut store,
+                &prepared.name,
+                &capabilities,
+            ))
+        })
+        .await
+    }
+
+    async fn run_status(
+        &self,
+        timeout: Duration,
+        guest: impl FnOnce() -> Result<ChannelHostState, WasmChannelError> + Send + 'static,
+    ) -> Result<(), WasmChannelError> {
+        let state = tokio::time::timeout(timeout, tokio::task::spawn_blocking(guest))
+            .await
+            .map_err(|_| WasmChannelError::Timeout {
+                name: self.delivery.channel_name.clone(),
+                callback: "on_status".to_string(),
+            })?
+            .map_err(|e| WasmChannelError::ExecutionPanicked {
+                name: self.delivery.channel_name.clone(),
+                reason: e.to_string(),
+            })??;
+        self.delivery.finish("on_status", state, Ok(())).await
+    }
+}
+
+/// Delivery handles shared by completed HTTP, send and status callbacks.
+struct CallbackDelivery {
+    channel_name: String,
+    owner_scope_id: String,
+    owner_actor_id: Option<String>,
+    message_tx: Arc<RwLock<Option<mpsc::Sender<IncomingMessage>>>>,
+    rate_limiter: Arc<RwLock<ChannelEmitRateLimiter>>,
+    last_broadcast_metadata: Arc<RwLock<Option<String>>>,
+    settings_store: Option<Arc<dyn crate::db::SettingsStore>>,
+    workspace_store: Arc<ChannelWorkspaceStore>,
+}
+
+impl CallbackDelivery {
+    async fn finish(
+        &self,
+        callback: &str,
+        mut state: ChannelHostState,
+        outcome: Result<(), String>,
+    ) -> Result<(), WasmChannelError> {
+        // A completed guest error still carries diagnostics, but its side
+        // effects depend on a successful callback (channel.wit).
+        WasmChannel::log_callback_entries(&self.channel_name, state.take_logs());
+        outcome.map_err(|reason| WasmChannelError::CallbackFailed {
+            name: self.channel_name.clone(),
+            reason,
+        })?;
+        let dropped = state.emits_dropped();
+        WasmChannel::log_emit_overflow(&self.channel_name, callback, dropped);
+        self.dispatch(state.take_emitted_messages()).await?;
+        self.workspace_store
+            .commit_writes(&state.take_pending_writes());
+        if dropped > 0 {
+            return Err(WasmChannelError::CallbackFailed {
+                name: self.channel_name.clone(),
+                reason: format!("{callback} exceeded the per-callback emit limit"),
+            });
+        }
+        Ok(())
+    }
+
+    async fn dispatch(&self, messages: Vec<EmittedMessage>) -> Result<(), WasmChannelError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        WasmChannel::dispatch_emitted_messages(
+            EmitDispatchContext {
+                channel_name: &self.channel_name,
+                owner_scope_id: &self.owner_scope_id,
+                owner_actor_id: self.owner_actor_id.as_deref(),
+                message_tx: &self.message_tx,
+                rate_limiter: &self.rate_limiter,
+                last_broadcast_metadata: &self.last_broadcast_metadata,
+                settings_store: self.settings_store.as_ref(),
+            },
+            messages,
+        )
+        .await
     }
 }
 
@@ -4787,6 +4594,7 @@ mod tests {
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|value| value.to_str().ok())
                             .map(ToOwned::to_owned);
+                        let scripted_failure = payload["command"].as_str() == Some("fail");
                         let missing_dm_buffer =
                             payload["buffer_name"].as_str() == Some("irc.libera.alice");
                         requests
@@ -4796,10 +4604,12 @@ mod tests {
                                 authorization,
                                 payload,
                             });
-                        if missing_dm_buffer {
-                            StatusCode::NOT_FOUND
+                        if scripted_failure {
+                            (StatusCode::BAD_GATEWAY, "relay-body-marker 404")
+                        } else if missing_dm_buffer {
+                            (StatusCode::NOT_FOUND, "")
                         } else {
-                            StatusCode::NO_CONTENT
+                            (StatusCode::NO_CONTENT, "")
                         }
                     },
                 ),
@@ -4816,6 +4626,184 @@ mod tests {
                 .expect("Mock WeeChat relay failed");
         });
         (format!("http://{address}"), requests, task)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn real_guest_logs_cross_each_completed_callback_once() {
+        use crate::channels::StatusUpdate;
+
+        require_weechat_wasm!();
+        let _env_lock = crate::channels::wasm::WEECHAT_MANAGED_ENV_LOCK.lock().await;
+        let _guard = RelayPasswordEnvGuard::without_managed_password();
+        let (url, requests, server) = start_mock_weechat_relay().await;
+        let channel = create_real_weechat_channel(
+            &serde_json::json!({
+                "relay_url": url, "connection_mode": "http", "debug_logging": true,
+                "relay_password": "fixture", "ws_adapter_url": "",
+            })
+            .to_string(),
+        )
+        .await;
+        channel.call_on_start().await.unwrap();
+        let metadata = serde_json::json!({
+            "buffer": "irc.libera.bob", "network": "libera",
+            "target": "bob", "nick": "bob", "is_dm": true,
+        });
+        let http = channel
+            .call_on_http_request("POST", "/", &HashMap::new(), &HashMap::new(), &[], true)
+            .await
+            .unwrap();
+        assert_eq!(http.status, 404);
+        // Exercise both the immediate callback and the actual detached repeater.
+        let typing_count = || {
+            let count = std::cell::Cell::new(0);
+            logs_assert(|lines| {
+                count.set(
+                    lines
+                        .iter()
+                        .filter(|l| l.contains("WeeChat received a typing indicator"))
+                        .count(),
+                );
+                Ok(())
+            });
+            count.get()
+        };
+        channel
+            .send_status(StatusUpdate::Thinking("typing".into()), &metadata)
+            .await
+            .unwrap();
+        assert_eq!(typing_count(), 1);
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(4100)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while typing_count() == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("typing repeat never reached the log sink");
+        channel.cancel_typing_task().await;
+        for (text, success) in [("ok\nfail\nfail", true), ("fail", false)] {
+            let reply = channel
+                .call_on_respond(uuid::Uuid::new_v4(), text, None, &metadata.to_string(), &[])
+                .await;
+            let broadcast = channel
+                .call_on_broadcast("irc.libera.#room", text, None, &[])
+                .await;
+            for result in [reply, broadcast] {
+                if success {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("HTTP 502") && !error.contains("relay-body-marker"));
+                }
+            }
+        }
+        server.abort();
+        // A 404 in the body of a 502 must not trigger a DM fallback.
+        assert_eq!(requests.lock().unwrap().len(), 8);
+        logs_assert(|lines| {
+            for (needle, expected) in [
+                ("WeeChat ignored an unsupported webhook", 1),
+                ("WeeChat received a typing indicator", 2),
+                ("WeeChat received a reply", 2),
+                ("Failed to send chunk 2 of 3", 2),
+                ("Failed to send chunk 3 of 3", 2),
+                ("Failed to send chunk 1 of 1", 2),
+                ("relay_unavailable (HTTP 502)", 6),
+                ("relay-body-marker", 0),
+            ] {
+                let count = lines.iter().filter(|line| line.contains(needle)).count();
+                if count != expected {
+                    return Err(format!("{needle}: expected {expected}, saw {count}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    fn status_page(count: usize) -> ChannelHostState {
+        let mut state = ChannelHostState::new("test", ChannelCapabilities::for_channel("test"));
+        state.workspace_write("cursor", "advanced".into()).unwrap();
+        for i in 0..count {
+            state
+                .emit_message(EmittedMessage::new("user", format!("item {i}")))
+                .unwrap();
+        }
+        state
+    }
+
+    #[tokio::test]
+    async fn status_dispatch_precedes_cursor_commit_even_on_overflow() {
+        use crate::tools::wasm::WorkspaceReader;
+        let channel = create_test_channel();
+        let context = channel.status_context();
+        let cursor = || channel.workspace_store.read("channels/test/cursor");
+        let execute = || {
+            context.run_status(Duration::from_secs(5), || {
+                Ok(status_page(MAX_EMITS_PER_EXECUTION + 1))
+            })
+        };
+        assert!(execute().await.unwrap_err().to_string().contains("queue"));
+        assert_eq!(cursor(), None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(MAX_EMITS_PER_EXECUTION);
+        *channel.message_tx.write().await = Some(tx);
+        assert!(
+            execute()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("emit limit")
+        );
+        for i in 0..MAX_EMITS_PER_EXECUTION {
+            assert_eq!(rx.try_recv().unwrap().content, format!("item {i}"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(cursor().as_deref(), Some("advanced"));
+    }
+
+    #[tokio::test]
+    async fn late_status_completion_cannot_commit_after_timeout_or_cancellation() {
+        use crate::tools::wasm::WorkspaceReader;
+        for cancel in [false, true] {
+            let channel = create_test_channel();
+            let context = channel.status_context();
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let timeout = if cancel {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(50)
+                };
+                context
+                    .run_status(timeout, move || {
+                        entered.send(()).unwrap();
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                        let state = status_page(0);
+                        done.send(()).unwrap();
+                        Ok(state)
+                    })
+                    .await
+            });
+            running.await.unwrap();
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(matches!(
+                    task.await.unwrap(),
+                    Err(WasmChannelError::Timeout { .. })
+                ));
+            }
+            release.send(()).unwrap();
+            finished.await.unwrap();
+            assert_eq!(channel.workspace_store.read("channels/test/cursor"), None);
+        }
     }
 
     struct RelayPasswordEnvGuard(Option<std::ffi::OsString>);
@@ -7235,100 +7223,6 @@ mod tests {
             "test",
             vec![entry(LogLevel::Error, "[health] invalid upstream response")],
         ));
-    }
-
-    #[tokio::test]
-    #[traced_test]
-    async fn send_callback_drains_guest_logs_and_writes() {
-        // WI#1191: the guest's buffered log records and pending workspace
-        // writes must survive a send callback instead of being dropped with
-        // the host state.
-        use crate::tools::wasm::WorkspaceReader;
-
-        let channel = create_test_channel();
-        let mut host_state = ChannelHostState::new("test", channel.capabilities.clone());
-        host_state
-            .log(
-                crate::tools::wasm::LogLevel::Warn,
-                "Failed to send chunk 2 to '#channel': HTTP 401".to_string(),
-            )
-            .expect("logging must be enabled in tests");
-        host_state
-            .workspace_write("wi1191/respond-marker", "committed".to_string())
-            .expect("test workspace path must validate");
-
-        channel
-            .finish_send_callback("test", "on_respond", host_state)
-            .await
-            .expect("clean host state must not fail the drain");
-
-        assert!(logs_contain("Failed to send chunk 2"));
-        assert_eq!(
-            channel
-                .workspace_store
-                .read("channels/test/wi1191/respond-marker")
-                .as_deref(),
-            Some("committed"),
-            "pending write must be committed under the channel namespace"
-        );
-    }
-
-    #[tokio::test]
-    #[traced_test]
-    async fn guest_failure_with_host_state_still_drains_logs() {
-        // WI#1191: a total guest failure (WasmSendFailure) carries its host
-        // state out of the blocking task so the per-part evidence is drained
-        // on the error path too.
-        let channel = create_test_channel();
-        let mut host_state = ChannelHostState::new("test", channel.capabilities.clone());
-        host_state
-            .log(
-                crate::tools::wasm::LogLevel::Error,
-                "Failed to queue part 1/1 for 'bob': IRC not connected".to_string(),
-            )
-            .expect("logging must be enabled in tests");
-
-        let failure = crate::channels::wasm::error::WasmSendFailure::new(
-            WasmChannelError::CallbackFailed {
-                name: "test".to_string(),
-                reason: "queued 0 of 1 part(s) to 'bob', then failed".to_string(),
-            },
-            host_state,
-        );
-        let crate::channels::wasm::error::WasmSendFailure { error, host_state } = failure;
-        let error = match host_state {
-            Some(mut host_state) => {
-                channel.log_callback_host_state(&mut host_state);
-                error
-            }
-            None => panic!("WasmSendFailure must carry the host state"),
-        };
-
-        assert!(logs_contain("Failed to queue part 1/1"));
-        assert!(matches!(error, WasmChannelError::CallbackFailed { .. }));
-    }
-
-    #[test]
-    #[traced_test]
-    fn status_drain_forwards_logs_and_returns_writes() {
-        // WI#1191: the typing-repeater status path drains the guest log
-        // buffer and hands pending writes back for committing.
-        let mut host_state =
-            ChannelHostState::new("test", ChannelCapabilities::for_channel("test"));
-        host_state
-            .log(
-                crate::tools::wasm::LogLevel::Debug,
-                "WI1191_STATUS_MARKER".to_string(),
-            )
-            .expect("logging must be enabled in tests");
-        host_state
-            .workspace_write("wi1191/status-marker", "committed".to_string())
-            .expect("test workspace path must validate");
-
-        let writes = WasmChannel::drain_status_host_state("test", &mut host_state);
-        assert_eq!(writes.len(), 1);
-        assert!(writes[0].path.ends_with("wi1191/status-marker"));
-        assert!(logs_contain("WI1191_STATUS_MARKER"));
     }
 
     #[tokio::test]

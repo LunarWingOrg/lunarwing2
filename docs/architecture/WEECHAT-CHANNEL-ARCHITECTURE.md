@@ -154,6 +154,16 @@ migration behavior.
 
 ### Status delivery
 
+Completed HTTP, reply, broadcast and status calls forward the guest's buffered
+logs once, including diagnostics from a failed send. A successful callback
+dispatches accepted messages before committing workspace writes. An overflow
+still delivers the accepted page and reports an error. A failed dispatch, a
+guest error or a cancelled or timed-out typing repeat cannot advance the cursor.
+For a partial send the guest reports the failed chunk positions, categories
+and HTTP statuses without copying relay text. It returns success if any chunk
+arrived, so a retry cannot duplicate the accepted chunks. Only a real HTTP 404
+on a DM triggers the server-buffer fallback.
+
 The host can call the guest's `on_status` callback independently of normal
 `on_respond` delivery. WeeChat renders actionable updates as a single,
 IRC-sanitized `[status] ...` line addressed through the original message
