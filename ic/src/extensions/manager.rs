@@ -7128,14 +7128,20 @@ while IFS= read -r line; do
       fi
       if [ -n "$MCP_FAIL_RESTART_ONCE_FILE" ] && [ -e "$MCP_CRASH_ONCE_FILE" ] && [ ! -e "$MCP_FAIL_RESTART_ONCE_FILE" ]; then
         : > "$MCP_FAIL_RESTART_ONCE_FILE"
+        if [ -n "$MCP_FAIL_HOLD_DIR" ]; then
+          printf '%s\n' "$$" > "$MCP_FAIL_HOLD_DIR/pid"
+          remaining=200
+          while [ ! -e "$MCP_FAIL_HOLD_DIR/release" ]; do
+            [ "$remaining" -gt 0 ] || exit 19
+            remaining=$((remaining - 1))
+            sleep 0.05
+          done
+        fi
         if [ -n "$MCP_FAIL_RESTART_DELAY" ]; then
           sleep "$MCP_FAIL_RESTART_DELAY"
         fi
         if [ -n "$MCP_FAIL_HOLD_DIR" ]; then
-          printf '%s\n' "$$" > "$MCP_FAIL_HOLD_DIR/pid"
-          while [ ! -e "$MCP_FAIL_HOLD_DIR/release" ]; do
-            sleep 0.05
-          done
+          printf '%s\n' "$$" > "$MCP_FAIL_HOLD_DIR/ack"
         fi
         printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"fixture restart failure"}}'
         exit 18
@@ -9605,26 +9611,22 @@ done
             .await
             .expect("first pass completes");
 
-        // Handshake: the second start holds its failing reply at the marker
-        // (release file absent) until the held assertions ran, instead of
-        // racing the fixture's two-second failure delay.
+        // Give the retry its recovery budget. The child announces entry
+        // before the artificial delay and cannot reply until released.
         tokio::time::timeout(
             Duration::from_secs(5),
             Arc::clone(&manager).supervise_mcp_runtimes_once(),
         )
         .await
         .expect("circuit pass did not return");
-        let pid_file = hold_dir.join("pid");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match std::fs::read_to_string(&pid_file) {
-                    Ok(pid) if !pid.trim().is_empty() => break,
-                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
-                }
-            }
-        })
+        let pid = tokio::time::timeout(
+            MCP_TEST_RECOVERY_IDLE_TIMEOUT,
+            read_fixture_pid(hold_dir.join("pid")),
+        )
         .await
         .expect("failed rebuild never entered the hold arm");
+        let ack = hold_dir.join("ack");
+        assert!(!ack.exists(), "fixture replied before release");
         // While the reply is held the child is genuinely in flight, so the
         // cleanup assertion below is checked against a live transport.
         assert!(
@@ -9642,15 +9644,13 @@ done
             ),
             "held fixture child must still be a running transport"
         );
-        let release = hold_dir.join("release");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !release.exists() {
-                std::fs::write(&release, "").expect("release hold");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("release signal never reached the child");
+        // A transport timeout also opens the circuit. Only the held child
+        // can acknowledge release on the path to the intended error reply.
+        std::fs::write(hold_dir.join("release"), "").expect("release hold");
+        let acknowledged = tokio::time::timeout(Duration::from_secs(10), read_fixture_pid(ack))
+            .await
+            .expect("failed rebuild did not acknowledge release");
+        assert_eq!(acknowledged, pid, "a different child acknowledged release");
         wait_for_mcp_recovery_idle(&manager, NAME, MCP_TEST_RECOVERY_IDLE_TIMEOUT)
             .await
             .expect("circuit pass completes");
@@ -9689,6 +9689,18 @@ done
             .deactivate(NAME, "test")
             .await
             .expect("deactivate delayed-rebuild fixture");
+    }
+
+    #[cfg(unix)]
+    async fn read_fixture_pid(path: std::path::PathBuf) -> u32 {
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(&path)
+                && let Ok(pid) = contents.trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// WI#1184 negative control: the persistence wait must fail when the
