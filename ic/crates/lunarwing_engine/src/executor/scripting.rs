@@ -4181,6 +4181,216 @@ except Exception as e:
         );
     }
 
+    // ── WI#1198: lease-consumption denial emits ActionFailed ──
+
+    /// Effects host whose `available_actions` runs a one-shot hook after
+    /// reporting the action — the point where the lease can be revoked or
+    /// drained, between the lookup and the consume in `preflight_action`.
+    struct RevokeDuringLookupEffects {
+        leases: Arc<LeaseManager>,
+        hook: Mutex<Option<Arc<dyn Fn(Arc<LeaseManager>) -> BoxFuture<'static, ()> + Send + Sync>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EffectExecutor for RevokeDuringLookupEffects {
+        async fn execute_action(
+            &self,
+            name: &str,
+            _params: serde_json::Value,
+            _lease: &CapabilityLease,
+            _ctx: &ThreadExecutionContext,
+        ) -> Result<ActionResult, EngineError> {
+            Ok(ActionResult {
+                call_id: String::new(),
+                action_name: name.into(),
+                output: serde_json::json!({"result": "ok"}),
+                is_error: false,
+                duration: Duration::from_millis(1),
+            })
+        }
+
+        async fn available_actions(
+            &self,
+            _leases: &[CapabilityLease],
+        ) -> Result<Vec<ActionDef>, EngineError> {
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook(Arc::clone(&self.leases)).await;
+            }
+            Ok(vec![test_action("echo")])
+        }
+    }
+
+    fn revoke_during_lookup_effects(
+        leases: Arc<LeaseManager>,
+    ) -> Arc<RevokeDuringLookupEffects> {
+        Arc::new(RevokeDuringLookupEffects {
+            leases,
+            hook: Mutex::new(None),
+        })
+    }
+
+    fn single_consume_failure_event(
+        result: &CodeExecutionResult,
+    ) -> Option<(&String, &String, &String)> {
+        let mut found = None;
+        for event in &result.events {
+            if let EventKind::ActionFailed {
+                action_name,
+                call_id,
+                error,
+                ..
+            } = event
+            {
+                assert!(found.is_none(), "denial must be emitted exactly once");
+                found = Some((action_name, call_id, error));
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn revoked_during_lookup_emits_one_action_failed_for_the_denied_call() {
+        let thread = make_test_thread();
+        let leases = Arc::new(LeaseManager::new());
+        let lease = leases
+            .grant(thread.id, "tools", GrantedActions::All, None, Some(2))
+            .await
+            .unwrap();
+        let lease_id = lease.id;
+        let effects = revoke_during_lookup_effects(Arc::clone(&leases));
+        *effects.hook.lock().unwrap() = Some(Arc::new(move |manager: Arc<LeaseManager>| {
+            Box::pin(async move {
+                manager.revoke(lease_id, "revoked during lookup").await;
+            }) as BoxFuture<'static, ()>
+        }));
+        let effects: Arc<dyn EffectExecutor> = effects;
+
+        let code = r#"
+try:
+    await echo()
+    FINAL("unexpected success")
+except Exception as error:
+    FINAL("caught: " + type(error).__name__)
+"#;
+        let result = run_code_with_leases(code, effects, &thread, &leases)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.final_answer.as_deref(),
+            Some("caught: RuntimeError"),
+            "stdout: {}",
+            result.stdout
+        );
+        let (action_name, call_id, error) =
+            single_consume_failure_event(&result).expect("consume denial emits ActionFailed");
+        assert_eq!(action_name, "echo");
+        assert_eq!(call_id, "code_call_1", "event attributes the denied call");
+        assert!(error.starts_with("lease unavailable at consume"), "{error}");
+        assert!(!error.contains("revoked during lookup"), "event stays free of raw backend text");
+        assert!(result.action_results.is_empty(), "denial runs no action");
+        // Revocation happened, and the denied consume spent nothing.
+        let after = leases.check(lease_id).await.unwrap();
+        assert!(after.revoked);
+        assert_eq!(after.uses_remaining, Some(2));
+    }
+
+    #[tokio::test]
+    async fn exhausted_during_lookup_emits_one_action_failed_for_the_denied_call() {
+        let thread = make_test_thread();
+        let leases = Arc::new(LeaseManager::new());
+        // Sole use: consuming it inside `available_actions` leaves the lease
+        // valid at lookup time but empty at consume time.
+        let lease = leases
+            .grant(thread.id, "tools", GrantedActions::All, None, Some(1))
+            .await
+            .unwrap();
+        let lease_id = lease.id;
+        let effects = revoke_during_lookup_effects(Arc::clone(&leases));
+        *effects.hook.lock().unwrap() = Some(Arc::new(move |manager: Arc<LeaseManager>| {
+            Box::pin(async move {
+                let _ = manager.consume_use(lease_id).await;
+            }) as BoxFuture<'static, ()>
+        }));
+        let effects: Arc<dyn EffectExecutor> = effects;
+
+        let code = r#"
+try:
+    await echo()
+    FINAL("unexpected success")
+except Exception as error:
+    FINAL("caught: " + type(error).__name__)
+"#;
+        let result = run_code_with_leases(code, effects, &thread, &leases)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.final_answer.as_deref(),
+            Some("caught: RuntimeError"),
+            "stdout: {}",
+            result.stdout
+        );
+        let (action_name, call_id, _) =
+            single_consume_failure_event(&result).expect("consume denial emits ActionFailed");
+        assert_eq!(action_name, "echo");
+        assert_eq!(call_id, "code_call_1");
+        assert!(result.action_results.is_empty());
+        let after = leases.check(lease_id).await.unwrap();
+        assert_eq!(
+            after.uses_remaining,
+            Some(0),
+            "the denied consume must not spend an extra use"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_controls_missing_and_valid_lookup_stay_unchanged() {
+        // Control 1: no lease at lookup — the pre-existing denial event,
+        // exactly one, never the consume-branch event.
+        let thread = make_test_thread();
+        let leases = LeaseManager::new();
+        let effects: Arc<dyn EffectExecutor> = Arc::new(MockEffects::new(vec![], vec![]));
+        let code = r#"
+try:
+    await echo()
+    FINAL("unexpected success")
+except Exception:
+    FINAL("caught")
+"#;
+        let result = run_code_with_leases(code, effects, &thread, &leases)
+            .await
+            .unwrap();
+        assert_eq!(result.final_answer.as_deref(), Some("caught"));
+        let failures: Vec<_> = result
+            .events
+            .iter()
+            .filter(|e| matches!(e, EventKind::ActionFailed { .. }))
+            .collect();
+        assert_eq!(failures.len(), 1);
+        let EventKind::ActionFailed { error, .. } = failures[0] else {
+            unreachable!()
+        };
+        assert_eq!(error, "no lease for action 'echo'");
+
+        // Control 2: valid lease throughout — approved, no failure event.
+        let thread = make_test_thread();
+        let leases = LeaseManager::new();
+        leases
+            .grant(thread.id, "tools", GrantedActions::All, None, None)
+            .await
+            .unwrap();
+        let effects = Arc::new(MockEffects::new(vec![test_action("echo")], vec![]));
+        let code = "result = await echo()\nFINAL('ok')";
+        let result = run_code_with_leases(code, effects, &thread, &leases)
+            .await
+            .unwrap();
+        assert_eq!(result.final_answer.as_deref(), Some("ok"));
+        assert!(!result
+            .events
+            .iter()
+            .any(|e| matches!(e, EventKind::ActionFailed { .. })));
+        assert_eq!(result.action_results.len(), 1);
+    }
+
     // ── FINAL works without await ───────────────────────────
 
     #[tokio::test]
