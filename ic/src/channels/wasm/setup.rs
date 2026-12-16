@@ -634,6 +634,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_field_error_names_the_remediation_sources() {
+        // WI#1069: an operator reading only the boot log must get a path to
+        // a fix — the setup field, the settings key, and the env var when
+        // the manifest declares one for a bundled channel.
+        let mut caps = ChannelCapabilitiesFile::from_json(
+            r#"{
+                "name": "multica",
+                "setup": {
+                    "required_fields": [
+                        { "name": "multica_url", "prompt": "Multica URL", "optional": false, "env": "MULTICA_URL" },
+                        { "name": "workspace_id", "prompt": "Workspace", "optional": false }
+                    ]
+                },
+                "config": { "multica_url": null, "workspace_id": null }
+            }"#,
+        )
+        .expect("valid capabilities JSON");
+        let overrides = std::collections::HashMap::new();
+
+        let error = validate_required_channel_config(Some(&caps), &overrides)
+            .expect_err("unconfigured manifest must be rejected");
+        assert!(
+            error.contains("extensions.multica.setup_fields.multica_url"),
+            "{error}"
+        );
+        assert!(error.contains("MULTICA_URL"), "{error}");
+
+        // workspace_id has no env/setting_path: the error must not invent
+        // extra sources for it, but must still carry the field name and the
+        // setup-field key.
+        caps.config.insert(
+            "multica_url".to_string(),
+            serde_json::Value::String("https://multica.example".to_string()),
+        );
+        let error = validate_required_channel_config(Some(&caps), &overrides)
+            .expect_err("missing workspace_id must be rejected");
+        assert!(error.contains("workspace_id"), "{error}");
+        assert!(
+            error.contains("extensions.multica.setup_fields.workspace_id"),
+            "{error}"
+        );
+        assert!(!error.contains("environment variable"), "{error}");
+    }
+
+    #[test]
     fn required_channel_config_rejects_null_blank_and_absent_values() {
         let mut caps = ChannelCapabilitiesFile::from_json(
             r#"{
