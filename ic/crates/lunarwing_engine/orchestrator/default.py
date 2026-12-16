@@ -854,12 +854,17 @@ def ensure_failure_recovery(state):
             "pending_model_error": None,
             "consecutive_failed_work": 0,
             "last_failed_actions": [],
+            "recovered_terminals": [],
         }
         state[RECOVERY_STATE_KEY] = recovery
         return recovery
 
     if not isinstance(recovery.get("terminal_attempted"), list):
         recovery["terminal_attempted"] = []
+    # WI#1197: checkpoints from before the recovered-terminal ledger must not
+    # crash the ledger append on resume.
+    if not isinstance(recovery.get("recovered_terminals"), list):
+        recovery["recovered_terminals"] = []
     if not isinstance(recovery.get("consecutive_failed_work"), int):
         recovery["consecutive_failed_work"] = 0
     # Old checkpoints deduplicated names and categories independently.
@@ -964,6 +969,13 @@ def activate_delivered_recovery(state):
         recovery["active_terminal"] = terminal.get("kind")
         recovery["pending_terminal"] = None
         changed = True
+    # WI#1197: a terminal warning whose recovery turn produced this response
+    # counts as recovered for that class. The class stays one-shot, but a
+    # later streak may no longer claim the final recovery attempt failed when
+    # no recovery turn was ever granted to it.
+    active = recovery.get("active_terminal")
+    if isinstance(active, str) and active not in recovery["recovered_terminals"]:
+        recovery["recovered_terminals"].append(active)
     return changed
 
 
@@ -1190,15 +1202,33 @@ def terminal_recovery_result(state, kind, config):
         return complete_result(state, "max_iterations")
     advice = terminal_advice_lines(kind, config, ensure_failure_recovery(state))
     if kind == "consecutive_errors":
-        __transition_to__("failed", "consecutive code errors after recovery")
+        recovery = ensure_failure_recovery(state)
+        # WI#1197: the headline may only claim a failed final recovery attempt
+        # when the terminal class never recorded a successful recovery turn.
+        # After a recovered streak, a fresh terminal fires with no warning of
+        # its own, so the text must describe the streak, not the old recovery.
+        recovered = kind in recovery.get("recovered_terminals", [])
+        if recovered:
+            recovery["recovered_terminals"] = [
+                entry for entry in recovery["recovered_terminals"] if entry != kind
+            ]
+            headline = (
+                "Code execution kept failing and the earlier recovery did not "
+                "prevent a new failure streak. Change approach, parameters, or "
+                "required capabilities, then retry."
+            )
+            reason = "consecutive code errors after an earlier successful recovery"
+        else:
+            headline = (
+                "Code execution kept failing after a final recovery attempt. "
+                "Change approach, parameters, or required capabilities, then retry."
+            )
+            reason = "consecutive code errors after recovery"
+        __transition_to__("failed", reason)
         return complete_result(
             state,
             "failed",
-            error=with_terminal_advice(
-                "Code execution kept failing after a final recovery attempt. "
-                "Change approach, parameters, or required capabilities, then retry.",
-                advice,
-            ),
+            error=with_terminal_advice(headline, advice),
             extra={"failure_kind": "consecutive_errors"},
         )
     __transition_to__("failed", "no progress after recovery")
