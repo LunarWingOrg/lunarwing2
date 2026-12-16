@@ -6878,11 +6878,13 @@ FINAL("unreached")
             _: &LlmCallConfig,
         ) -> Result<LlmStream<'a>, EngineError> {
             let index = self.trace.requests.fetch_add(1, Ordering::SeqCst);
-            let warned = messages
-                .iter()
-                .any(|m| m.content.contains("Loop warning:"));
+            let warned = messages.iter().any(|m| m.content.contains("Loop warning:"));
             if warned {
-                self.trace.warning_requests.lock().expect("trace lock").push(index);
+                self.trace
+                    .warning_requests
+                    .lock()
+                    .expect("trace lock")
+                    .push(index);
             }
             let response = self
                 .script
@@ -6891,9 +6893,9 @@ FINAL("unreached")
                 .unwrap_or_else(|| LlmResponse::Text("FINAL(streak over)".into()));
             let mut chunks: Vec<Result<LlmStreamChunk, EngineError>> = match &response {
                 LlmResponse::Text(text) => vec![Ok(LlmStreamChunk::TextDelta(text.clone()))],
-                LlmResponse::Code { code, .. } => vec![Ok(LlmStreamChunk::TextDelta(
-                    format!("```repl\n{code}\n```"),
-                ))],
+                LlmResponse::Code { code, .. } => vec![Ok(LlmStreamChunk::TextDelta(format!(
+                    "```repl\n{code}\n```"
+                )))],
                 LlmResponse::ActionCalls { .. } => Vec::new(),
             };
             chunks.push(Ok(LlmStreamChunk::Done {
@@ -6973,11 +6975,7 @@ FINAL("unreached")
         let trace = &llm.trace;
         ErrorStreakOutcome {
             requests: trace.requests.load(Ordering::SeqCst),
-            warning_requests: trace
-                .warning_requests
-                .lock()
-                .expect("trace lock")
-                .clone(),
+            warning_requests: trace.warning_requests.lock().expect("trace lock").clone(),
             outcome: result.outcome,
         }
     }
@@ -7013,7 +7011,10 @@ FINAL("unreached")
             "the one-shot warning belongs to the first streak's recovery turn"
         );
         let ThreadOutcome::Failed { kind, error } = result.outcome else {
-            panic!("expected consecutive_errors failure, got {:?}", result.outcome);
+            panic!(
+                "expected consecutive_errors failure, got {:?}",
+                result.outcome
+            );
         };
         assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
         assert!(
@@ -7033,8 +7034,7 @@ FINAL("unreached")
         // again, and the terminal fires with no second model request. The
         // original headline stays truthful here.
         let failed_step = error_without_failed_work_step();
-        let result =
-            run_error_streak_case(vec![failed_step.clone(); 3], Some(2)).await;
+        let result = run_error_streak_case(vec![failed_step.clone(); 3], Some(2)).await;
 
         assert_eq!(result.requests, 3);
         assert_eq!(
@@ -7043,7 +7043,10 @@ FINAL("unreached")
             "the warning rides the third request, the final recovery turn"
         );
         let ThreadOutcome::Failed { kind, error } = result.outcome else {
-            panic!("expected consecutive_errors failure, got {:?}", result.outcome);
+            panic!(
+                "expected consecutive_errors failure, got {:?}",
+                result.outcome
+            );
         };
         assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
         assert!(error.contains("Code execution kept failing after a final recovery attempt."));
@@ -7101,7 +7104,10 @@ FINAL("unreached")
         assert_eq!(result.requests, 11);
         assert_eq!(result.warning_requests, vec![5]);
         let ThreadOutcome::Failed { kind, error } = result.outcome else {
-            panic!("expected consecutive_errors failure, got {:?}", result.outcome);
+            panic!(
+                "expected consecutive_errors failure, got {:?}",
+                result.outcome
+            );
         };
         assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
         assert!(error.contains("Code execution kept failing and the earlier recovery did not prevent a new failure streak."));
