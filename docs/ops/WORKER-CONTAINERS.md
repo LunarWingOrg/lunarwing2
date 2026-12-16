@@ -6955,7 +6955,15 @@ The fix mirrors the kimi lane's WI#1190 record:
   its first use, must not override the reviewed global default, must read
   it, and must stamp the label. Negative controls (missing label,
   global-only ARG, unread re-declaration, stage override) are in
-  `.gitlab/tests/test_goal1_ci.py`.
+  `.gitlab/tests/test_goal1_ci.py`;
+- the protected-candidate promotion gate
+  (`.gitlab/scripts/promote-worker-image.py`) now compares **both**
+  provenance values for a pebble promotion using only the image config for
+  the observed side: `org.opencontainers.image.revision` against
+  `CI_COMMIT_SHA` (unchanged) and `org.lunarwing.pebble.revision` against
+  the recorded `source_ref` build input. An absent or stale label, or a
+  manifest without `source_ref`, fails the promotion closed; the
+  script's self-test covers the negative shapes.
 
 Unlike kimi, where the pin is provenance metadata for an npm tarball,
 pebble's `PEBBLE_REF` remains the install path and stays build-verified by
