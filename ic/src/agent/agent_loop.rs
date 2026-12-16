@@ -259,13 +259,9 @@ fn should_fallback_routine_notification(error: &ChannelError) -> bool {
     !matches!(error, ChannelError::MissingRoutingTarget { .. })
 }
 
-/// Whether a routine-notification send failure is a rejected credential rather
-/// than a transient outage. A parked credential is permanent until the
-/// credential is rotated, so it is reported at error severity with the
-/// operator's recovery command instead of as another hourly warning
-/// (WI#1187).
+/// Limit the relay-specific recovery advice to WeeChat authentication errors.
 fn is_credential_rejection(error: &ChannelError) -> bool {
-    matches!(error, ChannelError::AuthFailed { .. })
+    matches!(error, ChannelError::AuthFailed { name, .. } if name == "weechat")
 }
 
 /// Log one routine-notification delivery failure at the right severity.
@@ -286,7 +282,7 @@ fn log_routine_notification_failure(
         if parked_skip {
             tracing::debug!(
                 error = %error,
-                "Routine notification skipped: the channel credential is parked; the operator alert already fired"
+                "Routine notification skipped: the channel credential is parked"
             );
         } else {
             rejection_log();
@@ -3062,6 +3058,10 @@ mod tests {
             reason: "credential rejected by the relay".to_string(),
         };
         assert!(is_credential_rejection(&rejected)); // safety: test-only assertion
+        assert!(!is_credential_rejection(&ChannelError::AuthFailed {
+            name: "xmpp".to_string(),
+            reason: "credentials rejected".to_string(),
+        }));
 
         // A transient relay outage must stay a plain send failure.
         let transient = ChannelError::SendFailed {

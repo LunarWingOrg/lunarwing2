@@ -170,7 +170,7 @@ struct WeechatConfig {
     verbose_drops: bool,
 
     /// Emit verbose per-poll diagnostic logging (buffer dumps, config reloads,
-    /// per-poll line counts, response metadata). Off by default; this is the
+    /// per-poll line counts, callback activity). Off by default; this is the
     /// master switch for the chatty diagnostics used while debugging the
     /// adapter/port issues. When enabled it also implies `verbose_drops`.
     #[serde(default)]
@@ -770,6 +770,7 @@ impl Guest for WeechatRelayChannel {
 
     /// No-op: WeeChat doesn't receive inbound webhooks.
     fn on_http_request(_req: IncomingHttpRequest) -> OutgoingHttpResponse {
+        debug_log("WeeChat ignored an unsupported webhook");
         json_response(
             404,
             serde_json::json!({"error": "WeeChat channel does not accept webhooks"}),
@@ -804,10 +805,7 @@ impl Guest for WeechatRelayChannel {
 
     /// Deliver the agent's response back to IRC via WeeChat relay.
     fn on_respond(response: AgentResponse) -> Result<(), String> {
-        debug_log(&format!(
-            "on_respond metadata_json={}",
-            response.metadata_json
-        ));
+        debug_log("WeeChat received a reply");
         let metadata: WeechatMessageMetadata = serde_json::from_str(&response.metadata_json)
             .map_err(|e| format!("Failed to parse metadata: {}", e))?;
 
@@ -879,6 +877,7 @@ impl Guest for WeechatRelayChannel {
     /// Forward actionable status updates to IRC.
     fn on_status(update: StatusUpdate) {
         match update.status {
+            StatusType::Thinking => debug_log("WeeChat received a typing indicator"),
             status if is_actionable_irc_status(status) => {
                 let message = update.message.trim();
                 if message.is_empty() {
@@ -1879,9 +1878,7 @@ fn fetch_buffer_list(relay_url: &str, relay_password: &str) -> Result<Vec<Buffer
     Ok(buffers)
 }
 
-/// Marker the host recognizes on a Warn/Error guest log line: the relay
-/// rejected the credential this channel sends with. Kept in sync with
-/// `SEND_AUTH_HEALTH_PREFIX` in `ic/src/channels/wasm/wrapper.rs`.
+/// Stable Warn/Error health marker for a relay password mismatch.
 const CREDENTIAL_REJECTED_HEALTH_PREFIX: &str = "[health] credential-rejected:";
 
 /// Why a single relay send failed.
@@ -1955,12 +1952,12 @@ fn indicates_invalid_password(body: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SendError {
     failure: SendFailure,
-    /// Numeric relay status, kept for 5xx diagnostics (WI#1187 BBO-6).
+    /// Never retain response bodies or transport error strings.
     status: Option<u16>,
-    detail: String,
 }
 
 impl SendError {
+    #[cfg(test)]
     fn from_status(status: u16) -> Self {
         Self::from_status_with_body(status, None)
     }
@@ -1968,27 +1965,25 @@ impl SendError {
     fn from_status_with_body(status: u16, body: Option<&str>) -> Self {
         Self {
             failure: classify_status(status, body),
-            status: if (500..=599).contains(&status) {
-                Some(status)
-            } else {
-                None
-            },
-            detail: format!("HTTP {}", status),
+            status: Some(status),
         }
     }
 
-    fn transport(detail: String) -> Self {
+    fn transport() -> Self {
         Self {
             failure: SendFailure::Transport,
             status: None,
-            detail,
         }
     }
 }
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({})", self.failure.category(), self.detail)
+        f.write_str(self.failure.category())?;
+        if let Some(status) = self.status {
+            write!(f, " (HTTP {status})")?;
+        }
+        Ok(())
     }
 }
 
@@ -1997,8 +1992,7 @@ impl std::fmt::Display for SendError {
 struct ChunkFailure {
     position: usize,
     failure: SendFailure,
-    /// Numeric 5xx status for a `relay_unavailable` failure, so an aggregate
-    /// never loses the distinction between 500 and 503 (WI#1187 BBO-6).
+    /// The actual HTTP status, absent on transport failure.
     status: Option<u16>,
 }
 
@@ -2049,9 +2043,7 @@ impl ChunkReport {
             .join(", ")
     }
 
-    /// Body-free per-position numeric status detail for 5xx failures, so an
-    /// all-failed aggregate keeps telling 500 from 503 (WI#1187 BBO-6). No
-    /// response body, no transport detail, and no non-5xx status is copied.
+    /// Preserve numeric status per failed position without upstream text.
     fn failure_statuses(&self) -> String {
         self.failures
             .iter()
@@ -2112,7 +2104,7 @@ impl ChunkReport {
                 self.category_counts(),
             )
         } else {
-            // The numeric 5xx status rides along with its chunk position so a
+            // The numeric status rides along with its chunk position so a
             // failed broadcast keeps naming the real relay status without
             // copying any response body (WI#1187 BBO-6).
             format!(
@@ -2201,10 +2193,10 @@ fn send_input(
         buffer_name: buffer_name.to_string(),
         command: text.to_string(),
     })
-    .map_err(|e| SendError::transport(format!("serialize error: {}", e)))?;
+    .map_err(|_| SendError::transport())?;
 
     let response =
-        http_post(&url, relay_password, &payload, 5_000).map_err(SendError::transport)?;
+        http_post(&url, relay_password, &payload, 5_000).map_err(|_| SendError::transport())?;
 
     // WeeChat returns 204 No Content on success; also accept 200
     if response.status != 200 && response.status != 204 {
@@ -3661,12 +3653,15 @@ mod tests {
         assert!(error.contains("positions [1, 3]"), "{error}");
         assert!(error.contains("relay_unavailable=2"), "{error}");
 
-        // Non-5xx failures contribute no numeric status detail.
+        // Auth failures keep the actual status too, but never the body.
         let auth_only = aggregate_chunk_results(vec![
             Err(SendError::from_status(401)),
             Err(SendError::from_status(403)),
         ]);
-        assert_eq!(auth_only.failure_statuses(), "");
+        assert_eq!(
+            auth_only.failure_statuses(),
+            "chunk 1: HTTP 401, chunk 2: HTTP 403"
+        );
         assert!(auth_only
             .error_message("irc.libera.#lunarwing")
             .contains("categories: auth_rejected=2"));
@@ -3696,12 +3691,12 @@ mod tests {
                 ChunkFailure {
                     position: 2,
                     failure: SendFailure::CredentialRejected,
-                    status: None,
+                    status: Some(401),
                 },
                 ChunkFailure {
                     position: 3,
                     failure: SendFailure::CredentialRejected,
-                    status: None,
+                    status: Some(401),
                 },
             ]
         );
@@ -3714,7 +3709,7 @@ mod tests {
         let report = aggregate_chunk_results(vec![
             Err(SendError::from_status(503)),
             Ok(()),
-            Err(SendError::transport("timeout".to_string())),
+            Err(SendError::transport()),
         ]);
 
         assert_eq!(report.delivered, 1);
@@ -3755,10 +3750,10 @@ mod tests {
         assert!(error.contains("credential_rejected=1"));
 
         // The relay body is never carried into a diagnostic: SendError only
-        // ever holds the status code or a transport message.
+        // ever holds a category and an optional status code.
         assert!(!health.contains("Invalid password"));
         assert!(!error.contains("Invalid password"));
-        assert!(!error.contains("HTTP 401"));
+        assert!(error.contains("HTTP 401"));
     }
 
     #[test]
