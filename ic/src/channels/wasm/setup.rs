@@ -336,7 +336,8 @@ fn missing_required_field_reason(
     if let Some(setting_path) = field.setting_path.as_deref() {
         sources.push(format!("setting '{setting_path}' in the settings store"));
     }
-    if field.env.is_some() && channel_env_config_allowed(&cap_file.name)
+    if field.env.is_some()
+        && channel_env_config_allowed(&cap_file.name)
         && let Some(env_var) = field.env.as_deref()
     {
         sources.push(format!("the {env_var} environment variable"));
