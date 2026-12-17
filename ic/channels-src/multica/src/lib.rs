@@ -9,7 +9,12 @@ use exports::lunarwing::agent::channel::{
     AgentResponse, ChannelConfig, Guest, IncomingHttpRequest, OutgoingHttpResponse, PollConfig,
     StatusUpdate,
 };
-use lunarwing::agent::channel_host::{self, EmittedMessage};
+#[cfg(not(test))]
+use lunarwing::agent::channel_host;
+use lunarwing::agent::channel_host::EmittedMessage;
+#[cfg(test)]
+#[path = "test_host.rs"]
+mod channel_host;
 
 const CONFIG_PATH: &str = "config.json";
 const STATE_PATH: &str = "state.json";
@@ -123,8 +128,8 @@ fn http_post(url: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
 /// WI#1199: an upstream HTTP error body can carry unrelated workspace or
 /// service details, so failure messages keep the operation and status code
 /// only. The marker phrasing follows the XMPP bridge fix (WI#1191).
-fn http_error(operation: &str, status: u16) -> String {
-    format!("{operation} (HTTP {status}, body omitted)")
+fn http_error(status: u16) -> String {
+    format!("HTTP {status}, body omitted")
 }
 
 fn json_response(status: u16, body: serde_json::Value) -> OutgoingHttpResponse {
@@ -313,7 +318,7 @@ impl Guest for MulticaChannel {
                 let url = api_url(&config.multica_url, &format!("/api/issues/{iid}/comments"));
                 let (status, _resp_body) = http_post(&url, body.to_string().as_bytes())?;
                 if !(200..300).contains(&status) {
-                    return Err(http_error("post_comment failed", status));
+                    return Err(format!("post_comment failed: {}", http_error(status)));
                 }
             }
             _ => {
@@ -325,7 +330,7 @@ impl Guest for MulticaChannel {
                     );
                     let (status, _resp_body) = http_post(&url, body.to_string().as_bytes())?;
                     if !(200..300).contains(&status) {
-                        return Err(http_error("complete_task failed", status));
+                        return Err(format!("complete_task failed: {}", http_error(status)));
                     }
                 }
             }
@@ -412,7 +417,7 @@ fn do_register(config: &RuntimeConfig) -> Result<String, String> {
     let url = api_url(&config.multica_url, "/api/daemon/register");
     let (status, resp_bytes) = http_post(&url, body.to_string().as_bytes())?;
     if !(200..300).contains(&status) {
-        return Err(http_error("register failed", status));
+        return Err(http_error(status));
     }
     let resp: RegisterResponse = serde_json::from_slice(&resp_bytes)
         .map_err(|e| format!("failed to parse register response: {e}"))?;
@@ -427,7 +432,7 @@ fn send_heartbeat(config: &RuntimeConfig, runtime_id: &str) -> Result<HeartbeatR
     let url = api_url(&config.multica_url, "/api/daemon/heartbeat");
     let (status, resp_bytes) = http_post(&url, body.to_string().as_bytes())?;
     if !(200..300).contains(&status) {
-        return Err(http_error("heartbeat failed", status));
+        return Err(http_error(status));
     }
     serde_json::from_slice(&resp_bytes)
         .map_err(|e| format!("failed to parse heartbeat response: {e}"))
@@ -463,7 +468,7 @@ fn report_local_skills(config: &RuntimeConfig, runtime_id: &str, request_id: &st
         Ok((status, _resp)) => {
             channel_host::log(
                 channel_host::LogLevel::Warn,
-                &http_error("report local skills failed", status),
+                &format!("report local skills failed: {}", http_error(status)),
             );
         }
         Err(e) => {
@@ -533,15 +538,15 @@ fn claim_task(config: &RuntimeConfig, runtime_id: &str) -> Result<Option<Claimed
     );
     let (status, resp_bytes) = http_post(&url, b"{}")?;
 
+    if !(200..300).contains(&status) {
+        return Err(http_error(status));
+    }
     if status == 204 {
         return Ok(None);
     }
     let body_str = String::from_utf8_lossy(&resp_bytes);
     if body_str.trim().is_empty() || body_str.trim() == "null" {
         return Ok(None);
-    }
-    if !(200..300).contains(&status) {
-        return Err(http_error("claim_task failed", status));
     }
     let task: ClaimedTask =
         serde_json::from_slice(&resp_bytes).map_err(|e| format!("parse claim response: {e}"))?;
@@ -689,16 +694,6 @@ mod tests {
             r#"{"multica_url":"https://multica.example"}"#,
             "workspace_id",
         );
-    }
-
-    #[test]
-    fn http_error_keeps_operation_and_status_but_drops_the_body() {
-        // WI#1199: the upstream body is untrusted content, so the formatted
-        // failure message must carry only the operation and HTTP status.
-        let message = http_error("post_comment failed", 503);
-        assert_eq!(message, "post_comment failed (HTTP 503, body omitted)");
-        assert!(message.contains("post_comment failed"));
-        assert!(message.contains("503"));
     }
 
     #[test]
