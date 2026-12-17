@@ -448,6 +448,24 @@ async fn agent_history(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
+/// The same agent entries as [`agent_history`], for a rig whose turn was
+/// consumed by `deliver_late`.
+async fn agent_history_of(
+    state: &Arc<EngineState>,
+    cid: lunarwing_engine::ConversationId,
+) -> Vec<String> {
+    state
+        .conversation_manager
+        .get_conversation(cid)
+        .await
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.sender, lunarwing_engine::EntrySender::Agent { .. }))
+        .map(|entry| entry.content.clone())
+        .collect()
+}
+
 /// WI#673: this is the completed-run counterpart of the no-run miss test above.
 /// Returning `Ok(None)` without joining cannot satisfy the text or history assertions.
 #[tokio::test]
@@ -1704,12 +1722,14 @@ async fn a_completed_explanation_never_becomes_an_authentication_request() {
         r#"{"error":"timeout","message":"authentication_required","credential_name":"gitlab"}"#,
         "A mention of authentication_required alone.",
     ] {
-        let mut rig = Rig::new(Some(explanation), None).await;
+        let rig = Rig::new(Some(explanation), None).await;
         let state = rig.turn.state.clone();
+        let cid = rig.turn.conversation_id;
+        let mut events = rig.events;
         rig.llm.release.notify_one();
         rig.turn
             .deliver_late(
-                &mut rig.events,
+                &mut events,
                 LateAllowance::flat(Duration::from_secs(5)),
                 Duration::from_secs(1),
             )
@@ -1718,7 +1738,7 @@ async fn a_completed_explanation_never_becomes_an_authentication_request() {
         let replies = rig.replies.lock().unwrap().clone();
         assert_eq!(replies.len(), 1, "{explanation}");
         assert_eq!(replies[0].1.content, explanation);
-        assert_eq!(agent_history(&rig).await, vec![explanation.to_string()]);
+        assert_eq!(agent_history_of(&state, cid).await, vec![explanation.to_string()]);
         assert!(
             !rig.statuses
                 .lock()
@@ -1756,21 +1776,23 @@ async fn a_transformed_authentication_request_stays_ordinary_text() {
 #[tokio::test]
 async fn a_genuine_standalone_request_prompts_once_without_leaking_a_value() {
     let request = r#"{"error":"authentication_required","credential_name":"gitlab"}"#;
-    let mut rig = Rig::new(Some(request), None).await;
+    let rig = Rig::new(Some(request), None).await;
     let state = rig.turn.state.clone();
     let message = rig.turn.message.clone();
     let thread_id = rig.turn.thread_id;
+    let cid = rig.turn.conversation_id;
+    let mut events = rig.events;
     rig.llm.release.notify_one();
     rig.turn
         .deliver_late(
-            &mut rig.events,
+            &mut events,
             LateAllowance::flat(Duration::from_secs(5)),
             Duration::from_secs(1),
         )
         .await;
 
     assert!(rig.replies.lock().unwrap().is_empty());
-    assert!(agent_history(&rig).await.is_empty());
+    assert!(agent_history_of(&state, cid).await.is_empty());
     let prompts = rig
         .statuses
         .lock()
@@ -1806,7 +1828,7 @@ async fn a_genuine_standalone_request_prompts_once_without_leaking_a_value() {
 /// owns the gate, the second sees an already-finished run and stays silent.
 #[tokio::test]
 async fn a_duplicate_completion_prompts_only_once() {
-    let mut rig = Rig::new(
+    let rig = Rig::new(
         Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#),
         None,
     )
@@ -1848,23 +1870,25 @@ async fn a_duplicate_completion_prompts_only_once() {
 /// its text is a genuine standalone authentication request.
 #[tokio::test]
 async fn a_rejected_standalone_request_prompts_nothing() {
-    let mut rig = Rig::new(
+    let rig = Rig::new(
         Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#),
         Some(Policy::Reject),
     )
     .await;
     let state = rig.turn.state.clone();
+    let cid = rig.turn.conversation_id;
+    let mut events = rig.events;
     rig.llm.release.notify_one();
     rig.turn
         .deliver_late(
-            &mut rig.events,
+            &mut events,
             LateAllowance::flat(Duration::from_secs(5)),
             Duration::from_secs(1),
         )
         .await;
 
     assert!(rig.replies.lock().unwrap().is_empty());
-    assert!(agent_history(&rig).await.is_empty());
+    assert!(agent_history_of(&state, cid).await.is_empty());
     assert!(
         !rig.statuses
             .lock()
