@@ -2472,11 +2472,14 @@ async fn execute_routine_tool(
                 "Lightweight routine tool execution completed"
             );
         }
-        Ok(Err(e)) => {
+        Ok(Err(_)) => {
+            // The unsanitized tool error can contain a credential response
+            // (a WASM guest's own error string, an MCP server's isError
+            // content). Keep the tool, duration and status, never the
+            // upstream error body (WI#1203).
             tracing::debug!(
                 tool = %tc.name,
                 elapsed_ms = elapsed.as_millis() as u64,
-                error = %e,
                 status = "failed",
                 "Lightweight routine tool execution completed"
             );
