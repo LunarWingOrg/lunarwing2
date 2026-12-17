@@ -38,6 +38,8 @@ mod thread_ops;
 mod tool_images;
 pub mod undo;
 
+#[cfg(test)]
+pub(crate) use agent_loop::forward_routine_notification;
 pub use agent_loop::{Agent, AgentDeps};
 pub(crate) use agent_loop::{HARD_KILL_GRACE_SECS, truncate_for_preview};
 pub use compaction::{CompactionResult, ContextCompactor};

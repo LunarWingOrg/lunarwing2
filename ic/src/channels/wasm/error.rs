@@ -11,6 +11,12 @@ pub enum WasmChannelError {
     #[error("Channel {name} callback failed: {reason}")]
     CallbackFailed { name: String, reason: String },
 
+    /// The guest completed the send but the relay rejected the credential
+    /// (401 invalid password). Typed so callers distinguish a confirmed
+    /// credential failure from a transient send failure (WI#1187).
+    #[error("Channel {name} send rejected by the relay: the configured credential was refused")]
+    CredentialRejected { name: String },
+
     #[error("Channel {name} WASM execution trapped: {reason}")]
     Trapped { name: String, reason: String },
 

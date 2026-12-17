@@ -260,8 +260,15 @@ fn should_fallback_routine_notification(error: &ChannelError) -> bool {
 }
 
 /// Limit the relay-specific recovery advice to WeeChat authentication errors.
+///
+/// Two shapes reach the routine forwarder: a live rejection, which the
+/// wrapper reports as a typed `AuthFailed` carrying the send-health reason,
+/// and a skip of an already-parked broadcast, which reuses the same reason
+/// text with the park suffix (WI#1187).
 fn is_credential_rejection(error: &ChannelError) -> bool {
-    matches!(error, ChannelError::AuthFailed { name, .. } if name == "weechat")
+    matches!(error, ChannelError::AuthFailed { name, reason, .. }
+        if name == "weechat"
+            && reason.contains("sending rejected by the relay"))
 }
 
 /// Log one routine-notification delivery failure at the right severity.
@@ -289,6 +296,62 @@ fn log_routine_notification_failure(
         }
     } else {
         transient_log();
+    }
+}
+
+pub(crate) async fn forward_routine_notification(
+    channels: &ChannelManager,
+    notify_channel: Option<&str>,
+    user: &str,
+    fallback_user: Option<&str>,
+    response: OutgoingResponse,
+) {
+    if let Some(channel) = notify_channel {
+        let Err(e) = channels.broadcast(channel, user, response.clone()).await else {
+            // Includes partial delivery. Replaying the whole response on
+            // another route could duplicate already accepted content.
+            return;
+        };
+        let should_fallback = should_fallback_routine_notification(&e);
+        log_routine_notification_failure(
+            || {
+                tracing::warn!(
+                    %channel, %user, error = %e, should_fallback,
+                    "Failed to send routine notification to configured channel"
+                )
+            },
+            || {
+                tracing::error!(
+                    %channel, %user, error = %e, should_fallback,
+                    "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
+                )
+            },
+            &e,
+        );
+        if !should_fallback {
+            return;
+        }
+    }
+    let Some(user) = fallback_user else { return };
+    for (channel, result) in channels.broadcast_all(user, response).await {
+        if let Err(e) = result {
+            log_routine_notification_failure(
+                || {
+                    tracing::warn!(
+                        "Failed to broadcast routine notification to {}: {}",
+                        channel,
+                        e
+                    )
+                },
+                || {
+                    tracing::error!(
+                        %channel, error = %e,
+                        "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
+                    )
+                },
+                &e,
+            );
+        }
     }
 }
 
@@ -1135,70 +1198,14 @@ impl Agent {
                                 continue;
                             };
 
-                            // Try the configured channel first, fall back to
-                            // broadcasting on all channels.
-                            let targeted_ok = if let Some(ref channel) = notify_channel {
-                                match channels.broadcast(channel, &user, response.clone()).await {
-                                    Ok(()) => true,
-                                    Err(e) => {
-                                        let should_fallback =
-                                            should_fallback_routine_notification(&e);
-                                        log_routine_notification_failure(
-                                            || {
-                                                tracing::warn!(
-                                                    channel = %channel,
-                                                    user = %user,
-                                                    error = %e,
-                                                    should_fallback,
-                                                    "Failed to send routine notification to configured channel"
-                                                )
-                                            },
-                                            || {
-                                                tracing::error!(
-                                                    channel = %channel,
-                                                    user = %user,
-                                                    error = %e,
-                                                    should_fallback,
-                                                    "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
-                                                )
-                                            },
-                                            &e,
-                                        );
-                                        if !should_fallback {
-                                            continue;
-                                        }
-                                        false
-                                    }
-                                }
-                            } else {
-                                false
-                            };
-
-                            if !targeted_ok && let Some(user) = fallback_user {
-                                let results = channels.broadcast_all(&user, response).await;
-                                for (ch, result) in results {
-                                    if let Err(e) = result {
-                                        let ch = ch.clone();
-                                        log_routine_notification_failure(
-                                            || {
-                                                tracing::warn!(
-                                                    "Failed to broadcast routine notification to {}: {}",
-                                                    ch,
-                                                    e
-                                                )
-                                            },
-                                            || {
-                                                tracing::error!(
-                                                    channel = %ch,
-                                                    error = %e,
-                                                    "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
-                                                )
-                                            },
-                                            &e,
-                                        );
-                                    }
-                                }
-                            }
+                            forward_routine_notification(
+                                &channels,
+                                notify_channel.as_deref(),
+                                &user,
+                                fallback_user.as_deref(),
+                                response,
+                            )
+                            .await;
                         }
                     });
 
@@ -3053,14 +3060,23 @@ mod tests {
 
     #[test]
     fn only_a_rejected_credential_is_reported_as_a_credential_failure() {
+        // The live rejection path: the wrapper maps a guest-confirmed
+        // credential rejection to AuthFailed carrying the send-health reason
+        // (WI#1187 review note 1).
         let rejected = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "credential rejected by the relay".to_string(),
+            reason: "sending rejected by the relay; the configured credential does not match and needs rotation".to_string(),
         };
         assert!(is_credential_rejection(&rejected)); // safety: test-only assertion
         assert!(!is_credential_rejection(&ChannelError::AuthFailed {
             name: "xmpp".to_string(),
-            reason: "credentials rejected".to_string(),
+            reason: "sending rejected by the relay".to_string(),
+        }));
+        // A weechat AuthFailed without the credential marker (for example a
+        // poll-authentication failure) is not a relay send rejection.
+        assert!(!is_credential_rejection(&ChannelError::AuthFailed {
+            name: "weechat".to_string(),
+            reason: "/api/wait auth rejected".to_string(),
         }));
 
         // A transient relay outage must stay a plain send failure.
@@ -3075,14 +3091,15 @@ mod tests {
     fn parked_skip_routine_failures_are_quiet_but_rejections_escalate() {
         // WI#1187 BBO-1: an actual rejection logs at error severity; a skip of
         // an already-parked channel (no request was made) must not raise
-        // another error on every hourly tick.
+        // another error on every hourly tick. Both shapes carry the shared
+        // send-health reason; the parked variant appends the park suffix.
         let rejection = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "credential rejected by the relay on 2 consecutive send(s)".to_string(),
+            reason: "sending rejected by the relay; the configured credential does not match and needs rotation".to_string(),
         };
         let parked_skip = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "credential rejected by the relay on 2 consecutive send(s); delivery is parked and will re-probe in 21600s or after the credential changes".to_string(),
+            reason: "sending rejected by the relay; the configured credential does not match and needs rotation; delivery is parked for 21600s or until the credential changes".to_string(),
         };
 
         let mut escalation_logs = 0;

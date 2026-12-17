@@ -95,6 +95,10 @@ struct ResolvedHostCredential {
 }
 
 type SharedBridgeOrigins = Arc<std::sync::RwLock<Vec<String>>>;
+type SendCallbackResult = Result<
+    Result<(ChannelHostState, Result<(), String>), WasmChannelError>,
+    tokio::time::error::Elapsed,
+>;
 
 const BRIDGE_ORIGIN_KEYS: [&str; 5] = [
     "bridge_url",
@@ -1496,10 +1500,29 @@ impl WasmChannel {
         Some(ChannelError::AuthFailed {
             name: self.name.clone(),
             reason: format!(
-                "credential rejected by the relay; delivery is parked for {}s or until the credential changes",
+                "{}; delivery is parked for {}s or until the credential changes",
+                SEND_AUTH_HEALTH_REASON,
                 (deadline - now).as_secs(),
             ),
         })
+    }
+
+    /// Map a broadcast/respond callback failure to the typed channel error.
+    ///
+    /// A guest-confirmed credential rejection keeps its own variant (the
+    /// routine forwarder logs the rotation advice); every other send failure
+    /// stays the generic transient-shaped [`ChannelError::SendFailed`].
+    fn map_send_error(&self, error: WasmChannelError) -> ChannelError {
+        match error {
+            WasmChannelError::CredentialRejected { .. } => ChannelError::AuthFailed {
+                name: self.name.clone(),
+                reason: SEND_AUTH_HEALTH_REASON.to_string(),
+            },
+            other => ChannelError::SendFailed {
+                name: self.name.clone(),
+                reason: other.to_string(),
+            },
+        }
     }
 
     /// Get a snapshot of credentials for use in callbacks.
@@ -2402,25 +2425,7 @@ impl WasmChannel {
         })
         .await;
 
-        let delivery = match &result {
-            Ok(Ok((state, _))) if state.credential_rejected() => SendOutcome::CredentialRejected,
-            Ok(Ok((_, Ok(())))) => SendOutcome::Delivered,
-            _ => SendOutcome::Inconclusive,
-        };
-        self.record_send_result(dispatch, delivery).await;
-        let channel_name = self.name.clone();
-        match result {
-            Ok(Ok((state, outcome))) => {
-                self.callback_delivery()
-                    .finish("on_respond", state, outcome)
-                    .await
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(WasmChannelError::Timeout {
-                name: channel_name,
-                callback: "on_respond".to_string(),
-            }),
-        }
+        self.finish_send("on_respond", dispatch, result).await
     }
 
     /// Execute the on_broadcast callback.
@@ -2521,24 +2526,40 @@ impl WasmChannel {
         })
         .await;
 
+        self.finish_send("on_broadcast", dispatch, result).await
+    }
+
+    async fn finish_send(
+        &self,
+        callback: &str,
+        dispatch: SendDispatch,
+        result: SendCallbackResult,
+    ) -> Result<(), WasmChannelError> {
+        // A confirmed rejection parks the credential even if another chunk
+        // was delivered. Only the guest knows whether any chunk succeeded.
         let delivery = match &result {
             Ok(Ok((state, _))) if state.credential_rejected() => SendOutcome::CredentialRejected,
             Ok(Ok((_, Ok(())))) => SendOutcome::Delivered,
             _ => SendOutcome::Inconclusive,
         };
         self.record_send_result(dispatch, delivery).await;
-        let channel_name = self.name.clone();
-        match result {
-            Ok(Ok((state, outcome))) => {
-                self.callback_delivery()
-                    .finish("on_broadcast", state, outcome)
-                    .await
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(WasmChannelError::Timeout {
-                name: channel_name,
-                callback: "on_broadcast".to_string(),
-            }),
+        let (state, outcome) = result.map_err(|_| WasmChannelError::Timeout {
+            name: self.name.clone(),
+            callback: callback.into(),
+        })??;
+        let rejected = outcome.is_err() && matches!(delivery, SendOutcome::CredentialRejected);
+        // Drain diagnostics on every completed callback. A host dispatch
+        // failure after guest success is not a credential failure.
+        let finished = self
+            .callback_delivery()
+            .finish(callback, state, outcome)
+            .await;
+        if rejected {
+            Err(WasmChannelError::CredentialRejected {
+                name: self.name.clone(),
+            })
+        } else {
+            finished
         }
     }
 
@@ -3579,10 +3600,7 @@ impl Channel for WasmChannel {
             &response.attachments,
         )
         .await
-        .map_err(|e| ChannelError::SendFailed {
-            name: self.name.clone(),
-            reason: e.to_string(),
-        })?;
+        .map_err(|e| self.map_send_error(e))?;
 
         Ok(())
     }
@@ -3621,10 +3639,7 @@ impl Channel for WasmChannel {
             &response.attachments,
         )
         .await
-        .map_err(|e| ChannelError::SendFailed {
-            name: self.name.clone(),
-            reason: e.to_string(),
-        })
+        .map_err(|e| self.map_send_error(e))
     }
 
     async fn send_status(
@@ -4711,8 +4726,9 @@ mod tests {
 
     // The guest always has its startup password. Only a fresh host-side
     // resolution of the rotated store secret can satisfy this relay.
-    async fn start_credential_relay() -> (String, Arc<Mutex<Vec<bool>>>, tokio::task::JoinHandle<()>)
-    {
+    async fn start_credential_relay(
+        accept_chunk: Option<usize>,
+    ) -> (String, Arc<Mutex<Vec<bool>>>, tokio::task::JoinHandle<()>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
             .route(
@@ -4730,13 +4746,17 @@ mod tests {
             .route(
                 "/api/input",
                 post(
-                    |State(requests): State<Arc<Mutex<Vec<bool>>>>, headers: HeaderMap| async move {
+                    move |State(requests): State<Arc<Mutex<Vec<bool>>>>, headers: HeaderMap| async move {
                         let header = headers.get(axum::http::header::AUTHORIZATION);
-                        let accepted = header.is_some_and(|value| value == "Basic cGxhaW46bmV3");
-                        requests.lock().unwrap().push(accepted);
+                        let mut requests = requests.lock().unwrap();
+                        let accepted = accept_chunk.map_or_else(
+                            || header.is_some_and(|value| value == "Basic cGxhaW46bmV3"),
+                            |index| requests.len() == index,
+                        );
+                        requests.push(accepted);
                         if accepted {
                             (StatusCode::NO_CONTENT, "")
-                        } else if header.is_some_and(|value| value == "Basic cGxhaW46b2xk") {
+                        } else if accept_chunk.is_some() || header.is_some_and(|value| value == "Basic cGxhaW46b2xk") {
                             (StatusCode::UNAUTHORIZED, r#"{"error":"Invalid password"}"#)
                         } else {
                             // A missing host override must fail the first assertion too.
@@ -5327,7 +5347,7 @@ mod tests {
         require_weechat_wasm!();
         let _env_lock = crate::channels::wasm::WEECHAT_MANAGED_ENV_LOCK.lock().await;
         let _guard = RelayPasswordEnvGuard::without_managed_password();
-        let (relay_url, requests, relay_task) = start_credential_relay().await;
+        let (relay_url, requests, relay_task) = start_credential_relay(None).await;
         let secrets = Arc::new(crate::testing::credentials::test_secrets_store());
         secrets
             .create(
@@ -5352,7 +5372,10 @@ mod tests {
                 expire_send_auth_reprobe(&channel).await;
             }
             let rejection = send().await.unwrap_err();
-            assert!(rejection.to_string().contains("credential_rejected"));
+            assert!(
+                matches!(rejection, crate::error::ChannelError::AuthFailed { reason, .. }
+                if reason == super::SEND_AUTH_HEALTH_REASON)
+            );
             // Both the configured route and a fallback revisit stay quiet.
             for _ in 0..2 {
                 assert!(matches!(
@@ -5398,6 +5421,71 @@ mod tests {
         });
         channel.shutdown().await.unwrap();
         relay_task.abort();
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn weechat_partial_delivery_parks_without_replaying_accepted_chunks() {
+        require_weechat_wasm!();
+        let target = "irc.libera.#lunarwing";
+        for accepted in [0, 1, 2] {
+            let (url, requests, relay) = start_credential_relay(Some(accepted)).await;
+            let channel = create_real_weechat_channel(
+                &serde_json::json!({
+                    "relay_url": url, "relay_password": "fixture",
+                    "connection_mode": "http", "ws_adapter_url": "",
+                })
+                .to_string(),
+            )
+            .await;
+            channel.call_on_start().await.unwrap();
+            let manager = crate::channels::ChannelManager::new();
+            let (fallback, sent) = crate::testing::RecordingBroadcastChannel::new("fallback");
+            manager.add(Box::new(fallback)).await;
+            manager.add(Box::new(channel)).await;
+            crate::agent::forward_routine_notification(
+                &manager,
+                Some("weechat"),
+                target,
+                Some("owner"),
+                OutgoingResponse::text("first\nsecond"),
+            )
+            .await;
+            // Index two is beyond this two-chunk send: only total failure
+            // should reach the fallback sink. The relay remains parked.
+            assert_eq!(sent.lock().await.len(), usize::from(accepted == 2));
+            assert_eq!(
+                logs_contain(
+                    "Routine notification not delivered: the channel credential was rejected"
+                ),
+                accepted == 2
+            );
+            assert!(
+                matches!(manager.broadcast("weechat", target, OutgoingResponse::text("again")).await,
+                Err(crate::error::ChannelError::AuthFailed { reason, .. }) if reason.contains("delivery is parked"))
+            );
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            let msg = crate::channels::IncomingMessage::new("weechat", "user", "question")
+                .with_metadata(serde_json::json!({
+                    "buffer": target, "network":"libera", "target":"#lunarwing",
+                    "nick":"user", "is_dm":false,
+                }));
+            let channel = manager.get_channel("weechat").await.unwrap();
+            let result = channel
+                .respond(&msg, OutgoingResponse::text("one\ntwo"))
+                .await;
+            if accepted == 2 {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(crate::error::ChannelError::AuthFailed { reason, .. })
+                    if reason == super::SEND_AUTH_HEALTH_REASON)
+                );
+            }
+            assert_eq!(requests.lock().unwrap().len(), 4);
+            channel.shutdown().await.unwrap();
+            relay.abort();
+        }
     }
 
     #[tokio::test]
@@ -7519,8 +7607,11 @@ mod tests {
             .send_auth_park_error()
             .await
             .expect("parked broadcast must report an error");
+        // The parked skip carries the shared send-health reason plus the
+        // park suffix, so the routine forwarder can classify it (WI#1187).
         assert!(
-            parked.to_string().contains("credential rejected"),
+            parked.to_string().contains("needs rotation")
+                && parked.to_string().contains("delivery is parked"),
             "{parked}"
         );
     }
@@ -7659,6 +7750,39 @@ mod tests {
         let park = channel.send_auth_park.read().await;
         assert_eq!(park.consecutive_rejections, 1);
         assert!(park.retry_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn reverse_order_rejections_count_once_and_later_success_wins() {
+        // Completions older than the last applied sequence are stale.
+        let channel = create_test_channel();
+        let (_, first) = channel.send_snapshot().await;
+        let (_, second) = channel.send_snapshot().await;
+
+        // The later dispatch completes first, then the older one lands.
+        channel
+            .record_send_result(second, SendOutcome::CredentialRejected)
+            .await;
+        channel
+            .record_send_result(first, SendOutcome::CredentialRejected)
+            .await;
+        {
+            let park = channel.send_auth_park.read().await;
+            assert_eq!(
+                park.consecutive_rejections, 1,
+                "an older rejection arriving after a newer one must not count"
+            );
+        }
+
+        let (_, older) = channel.send_snapshot().await;
+        let (_, newer) = channel.send_snapshot().await;
+        channel
+            .record_send_result(newer, SendOutcome::Delivered)
+            .await;
+        channel
+            .record_send_result(older, SendOutcome::CredentialRejected)
+            .await;
+        assert!(channel.send_auth_park_error().await.is_none());
     }
 
     #[tokio::test]
