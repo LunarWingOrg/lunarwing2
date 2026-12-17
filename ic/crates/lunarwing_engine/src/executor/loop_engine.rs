@@ -3733,6 +3733,57 @@ mod tests {
         assert!(exec.thread.state.is_terminal());
     }
 
+    // WI#1206: final_text_used rode the checkpointed recovery blob, so a
+    // thread that already spent one class's final-text turn lost every later
+    // class's turn. Scheduling a warning for a class that is not in
+    // terminal_attempted must reopen it; the same class still terminalises
+    // (the test above).
+    #[tokio::test]
+    async fn second_terminal_class_gets_its_own_final_text_turn() {
+        // Resumed at step 2 with max_iterations=2 and no_progress already
+        // spent: the loop schedules the iteration_limit warning, the reply is
+        // a tool-intent slip that trips the text nudge, and the next
+        // iteration must force one plain-text turn instead of terminalising.
+        let llm = Arc::new(MockLlm::new(vec![
+            text_response("Let me check the workspace path first."),
+            text_response("The workspace was empty."),
+        ]));
+        let config = ThreadConfig {
+            max_iterations: 2,
+            ..ThreadConfig::default()
+        };
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+        exec.thread.metadata = serde_json::json!({
+            RUNTIME_CHECKPOINT_METADATA_KEY: {
+                "persisted_state": {
+                    "_failure_recovery": {
+                        "schema_version": 1,
+                        "terminal_attempted": ["no_progress"],
+                        "pending_terminal": null,
+                        "active_terminal": null,
+                        "final_text_used": true,
+                        "consecutive_failed_work": 0,
+                        "last_failed_actions": []
+                    }
+                }
+            }
+        });
+        exec.thread.step_count = 2;
+
+        let outcome = exec.run().await.unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                ThreadOutcome::Completed { response: Some(answer) }
+                    if answer == "The workspace was empty."
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(*llm.text_only.lock().unwrap(), [false, true]);
+        assert_eq!(llm.requests().len(), 2);
+    }
+
     #[tokio::test]
     async fn stop_signal_exits() {
         // LLM would loop forever, but we send a stop signal
