@@ -1659,3 +1659,247 @@ async fn a_step_during_the_late_wait_extends_the_deadline() {
     assert_eq!(completed.text.as_deref(), Some("late answer"));
     assert_eq!(completed.budget, LATE_TIMEOUT + LATE_STEP_ALLOWANCE);
 }
+
+/// WI#1202: only a complete standalone failure object is an authentication
+/// request. A marker plus a credential label inside prose, a fenced example or
+/// an unrelated diagnostic is ordinary assistant text.
+#[test]
+fn only_a_standalone_auth_failure_object_is_a_credential_request() {
+    for text in [
+        "Ordinary answer.",
+        "The marker authentication_required on its own means nothing.",
+        r#"An authentication error looks like {"error":"authentication_required","credential_name":"gitlab"}."#,
+        "```json\n{\"error\":\"authentication_required\",\"credential_name\":\"gitlab\"}\n```",
+        r#"{"error":"timeout","message":"authentication_required","credential_name":"gitlab"}"#,
+        r#"{"error":"authentication_required","metadata":{"credential_name":"gitlab"}}"#,
+        r#"{"error":"authentication_required","credential_name":"gitlab"} trailing"#,
+        r#"{"error":"authentication_required","credential_name":"bad name"}"#,
+        r#"{"error":"authentication_required","credential_name":""}"#,
+        r#"["authentication_required","gitlab"]"#,
+    ] {
+        assert_eq!(auth_fallback_credential(text), None, "{text}");
+    }
+    assert_eq!(
+        auth_fallback_credential(
+            r#"{"error":"authentication_required","credential_name":"gitlab"}"#
+        ),
+        Some("gitlab".to_string())
+    );
+    assert_eq!(
+        auth_fallback_credential(
+            "\n  {\"credential_name\" : \"gitlab_token\", \"error\":\"authentication_required\"}  \n"
+        ),
+        Some("gitlab_token".to_string())
+    );
+}
+
+/// WI#1202: a completed explanation must stay ordinary text through late
+/// delivery — one reply, one assistant history entry, no prompt, no pending
+/// entry and nothing restorable from persistence.
+#[tokio::test]
+async fn a_completed_explanation_never_becomes_an_authentication_request() {
+    for explanation in [
+        r#"The error format is {"error":"authentication_required","credential_name":"gitlab"}."#,
+        "```json\n{\"error\":\"authentication_required\",\"credential_name\":\"gitlab\"}\n```",
+        r#"{"error":"timeout","message":"authentication_required","credential_name":"gitlab"}"#,
+        "A mention of authentication_required alone.",
+    ] {
+        let mut rig = Rig::new(Some(explanation), None).await;
+        rig.llm.release.notify_one();
+        rig.turn
+            .deliver_late(
+                &mut rig.events,
+                LateAllowance::flat(Duration::from_secs(5)),
+                Duration::from_secs(1),
+            )
+            .await;
+
+        let replies = rig.replies.lock().unwrap().clone();
+        assert_eq!(replies.len(), 1, "{explanation}");
+        assert_eq!(replies[0].1.content, explanation);
+        assert_eq!(agent_history(&rig).await, vec![explanation.to_string()]);
+        assert!(
+            !rig.statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|status| matches!(status, StatusUpdate::AuthRequired { .. })),
+            "{explanation}"
+        );
+        assert!(
+            rig.turn
+                .state
+                .pending_gates
+                .list_for_user("alice")
+                .await
+                .is_empty(),
+            "{explanation}"
+        );
+        let restored = crate::gate::store::PendingGateStore::new(Some(Arc::new(
+            crate::gate::persistence::FileGatePersistence::new(rig._disk.path().join("gates.json")),
+        )));
+        assert_eq!(restored.restore_from_persistence().await.unwrap(), 0);
+    }
+}
+
+/// WI#1202: the response transform runs before the recognizer, so a hook that
+/// rewrites a genuine request into prose leaves the reply and its history alone.
+#[tokio::test]
+async fn a_transformed_authentication_request_stays_ordinary_text() {
+    Rig::new(
+        Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#),
+        Some(Policy::Modify),
+    )
+    .await
+    .finish(Some(
+        r#"transformed: {"error":"authentication_required","credential_name":"gitlab"}"#,
+    ))
+    .await;
+}
+
+/// WI#1202: a genuine standalone request still yields exactly one gate, scoped
+/// to its user, channel and thread, and never leaks a credential value into
+/// the reply, the history or the recorded outcome.
+#[tokio::test]
+async fn a_genuine_standalone_request_prompts_once_without_leaking_a_value() {
+    let request = r#"{"error":"authentication_required","credential_name":"gitlab"}"#;
+    let mut rig = Rig::new(Some(request), None).await;
+    let state = rig.turn.state.clone();
+    let message = rig.turn.message.clone();
+    rig.llm.release.notify_one();
+    rig.turn
+        .deliver_late(
+            &mut rig.events,
+            LateAllowance::flat(Duration::from_secs(5)),
+            Duration::from_secs(1),
+        )
+        .await;
+
+    assert!(rig.replies.lock().unwrap().is_empty());
+    assert!(agent_history(&rig).await.is_empty());
+    let prompts = rig
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|status| matches!(status, StatusUpdate::AuthRequired { .. }))
+        .count();
+    assert_eq!(prompts, 1);
+    let gates = state.pending_gates.list_for_user("alice").await;
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0].user_id, "alice");
+    assert_eq!(gates[0].source_channel, "xmpp");
+    assert_eq!(gates[0].thread_id, rig.turn.thread_id);
+    assert_eq!(gates[0].action_name, "authentication_fallback");
+    assert!(
+        state
+            .pending_gates
+            .list_for_user("mallory")
+            .await
+            .is_empty()
+    );
+    let PendingGateResolution::Resolved(gate) = matching_engine_auth_gate(&state, &message).await
+    else {
+        panic!("auth fallback must be resolvable")
+    };
+    assert_eq!(gate.parameters["credential_name"], "gitlab");
+    assert_eq!(gate.display_parameters, None);
+    assert!(gate.resume_output.is_none());
+    assert!(gate.outlives_thread());
+}
+
+/// WI#1202: claiming completion twice must not prompt twice — the first claim
+/// owns the gate, the second sees an already-finished run and stays silent.
+#[tokio::test]
+async fn a_duplicate_completion_prompts_only_once() {
+    let mut rig = Rig::new(
+        Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#),
+        None,
+    )
+    .await;
+    let state = rig.turn.state.clone();
+    rig.llm.release.notify_one();
+    rig.turn
+        .deliver_late(
+            &mut rig.events,
+            LateAllowance::flat(Duration::from_secs(5)),
+            Duration::from_secs(1),
+        )
+        .await;
+    let duplicate = rig
+        .turn
+        .complete_once(ThreadOutcome::Completed {
+            response: Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#.into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(duplicate.as_deref(), Some(""));
+
+    assert_eq!(state.pending_gates.list_for_user("alice").await.len(), 1);
+    let prompts = rig
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|status| matches!(status, StatusUpdate::AuthRequired { .. }))
+        .count();
+    assert_eq!(prompts, 1);
+}
+
+/// WI#1202: a rejected response is never delivered and never prompts, even when
+/// its text is a genuine standalone authentication request.
+#[tokio::test]
+async fn a_rejected_standalone_request_prompts_nothing() {
+    let mut rig = Rig::new(
+        Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#),
+        Some(Policy::Reject),
+    )
+    .await;
+    rig.llm.release.notify_one();
+    rig.turn
+        .deliver_late(
+            &mut rig.events,
+            LateAllowance::flat(Duration::from_secs(5)),
+            Duration::from_secs(1),
+        )
+        .await;
+
+    assert!(rig.replies.lock().unwrap().is_empty());
+    assert!(agent_history(&rig).await.is_empty());
+    assert!(
+        !rig.statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|status| matches!(status, StatusUpdate::AuthRequired { .. }))
+    );
+    assert!(
+        rig.turn
+            .state
+            .pending_gates
+            .list_for_user("alice")
+            .await
+            .is_empty()
+    );
+}
+
+/// WI#1202: the gate of a genuine request outlives its terminated thread, while
+/// an explanation leaves nothing behind to reap or restore.
+#[tokio::test]
+async fn an_explanation_leaves_no_gate_for_termination_cleanup() {
+    let rig = Rig::new(None, None).await;
+    let explanation = r#"For example: {"error":"authentication_required","credential_name":"gitlab"}"#;
+    rig.turn
+        .complete(ThreadOutcome::Completed {
+            response: Some(explanation.into()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(agent_history(&rig).await, vec![explanation.to_string()]);
+    assert!(rig.turn.state.pending_gates.list_all().await.is_empty());
+    let restored = crate::gate::store::PendingGateStore::new(Some(Arc::new(
+        crate::gate::persistence::FileGatePersistence::new(rig._disk.path().join("gates.json")),
+    )));
+    assert_eq!(restored.restore_from_persistence().await.unwrap(), 0);
+}
