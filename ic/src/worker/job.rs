@@ -892,11 +892,12 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 Ok(())
             }
             Err(e) => {
+                // Upstream error bodies are private at WARN as well as DEBUG (WI#1203).
                 tracing::warn!(
-                    "Tool {} failed for job {}: {}",
-                    selection.tool_name,
-                    self.job_id,
-                    e
+                    tool = %selection.tool_name,
+                    job = %self.job_id,
+                    status = "failed",
+                    "Job tool call failed"
                 );
 
                 // Record failure for self-repair tracking
@@ -2682,20 +2683,45 @@ mod tests {
         }
 
         let worker = make_worker(vec![Arc::new(FailingJobTool)]).await;
-        let params = serde_json::json!({});
+        let selection = ToolSelection {
+            tool_name: TOOL_NAME.to_string(),
+            parameters: serde_json::json!({}),
+            reasoning: String::new(),
+            alternatives: vec![],
+            tool_call_id: "call-failed".to_string(),
+        };
+        let mut reason_ctx = ReasoningContext::new();
 
         let mut capture = DiagnosticCapture::new();
         let guard = capture.install_debug();
-        let outcome =
-            Worker::execute_tool_inner(&worker.deps, worker.job_id, TOOL_NAME, &params).await;
+        let outcome = worker
+            .execute_tool(&selection.tool_name, &selection.parameters)
+            .await;
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains(MARKER))
+        );
+        // The normal result handler also emits a warning at the default log level.
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection, outcome)
+            .await
+            .unwrap();
         capture.emit_scrubber_control();
         drop(guard);
 
-        assert!(outcome.is_err(), "the fixture tool must fail");
-
+        assert_eq!(reason_ctx.messages.len(), 1);
         for (sink, text) in capture.sink_texts() {
             pairing_diagnostics::assert_present(sink, &text, TOOL_NAME, "tool name");
             pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
+            pairing_diagnostics::assert_present(sink, &text, "Job tool call failed", "job warning");
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "job",
+                &worker.job_id.to_string(),
+                "job id",
+            );
             pairing_diagnostics::assert_present_field(
                 sink,
                 &text,

@@ -1245,3 +1245,8 @@ should usually request 300 or more. Named external workers such as OpenCode,
 OpenCode, Kimi Code, and Pebble control their own iteration policy and reject this option.
 
 This budget is separate from interactive chat's `AGENT_MAX_TOOL_ITERATIONS`.
+
+Worker tool failures log the tool name, elapsed time and status at DEBUG.
+Result processing logs the tool name, job ID and failure status at WARN.
+Both omit the upstream error body because it can contain private data even
+when the log scrubber recognizes no credential pattern (WI#1203).
