@@ -532,6 +532,11 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   with actionable user text; `ENGINE_V2_MODEL_RECOVERY_TOTAL_ATTEMPTS` bounds
   all of this per thread lifetime (mt-admin tenants are provisioned with 2/2,
   see `docs/ops/TENANT-CONFIGURATION.md`).
+- A typed provider error on the forced text-only follow-up can retry within
+  those limits while another iteration remains. The final reserved step may
+  run a queued text request. If it fails, the engine emits the typed failure
+  with the existing attempt count, without charging or announcing another
+  retry (WI#1205).
 - Mid-stream transport failures (`transient`, `unavailable`) remain recoverable
   after partial text has been streamed (WI#244). The failed response never
   reaches assistant-history or action commitment, so retrying cannot execute

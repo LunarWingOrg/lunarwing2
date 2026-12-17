@@ -1152,9 +1152,8 @@ def record_final_text_model_recovery(state, response, goal, context):
     The retry reuses the engine's existing ladder controls, so the thread only
     ever sees what an ordinary recoverable model error produces: a charged
     attempt, a recovery event, the bounded instruction in the next request and
-    one more text-only final-text call with zero actions. The spent flag stays
-    set while the pending turn is re-armed, so a restart after this point
-    stops without reissuing the inference.
+    one more text-only final-text call with zero actions. A known failure
+    allows the pending retry to be checkpointed before its own pre-call guard.
     """
     recovery = ensure_failure_recovery(state)
     observation = provider_stream_observation(response)
@@ -1657,11 +1656,10 @@ def run_loop(context, goal, actions, state, config):
 
         if final_text:
             if final_text_model_error_known(response):
-                # WI#1205: the forced final-text turn returned a failed provider
-                # call with a known outcome. A recoverable kind the ladder still
-                # permits retries the text-only turn; anything else keeps the
-                # safe typed model failure.
-                if not final_text_model_recovery_allowed(response, state, config):
+                # The inclusive last slot can run a queued request, but there
+                # is no next step to spend or announce another retry (WI#1205).
+                if (step >= hard_iteration_limit
+                        or not final_text_model_recovery_allowed(response, state, config)):
                     return model_failure_result(state, response)
                 record_final_text_model_recovery(state, response, goal, context)
                 working_messages = ensure_working_messages(state, context)

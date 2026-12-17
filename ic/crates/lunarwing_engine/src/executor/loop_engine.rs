@@ -3789,8 +3789,7 @@ mod tests {
     // WI#1205: a recoverable model_error on the forced final-text turn must
     // fall through to the recovery ladder instead of terminalising the thread
     // with zero recovery attempts consumed. The retried turn stays text-only
-    // with zero actions, re-checks stop and budgets, and exercises the last
-    // available iteration slot.
+    // with zero actions and re-checks stop and budgets.
     #[tokio::test]
     async fn final_text_model_error_retries_through_the_recovery_ladder() {
         for kind in [ModelFailureKind::Transient, ModelFailureKind::Unavailable] {
@@ -3825,9 +3824,7 @@ mod tests {
             assert_eq!(requests.len(), 3, "{kind:?}");
             // The retry is a forced text-only turn with zero actions.
             assert_eq!(llm.text_only(), [false, true, true], "{kind:?}");
-            // The retry runs on the last available iteration slot: the loop
-            // started at step 2 and the retry is step 4 of hard limit 5
-            // (max_iterations 2 + MAX_RECOVERY_ITERATIONS 3).
+            // Starting at step 2, the warning and two text calls use steps 2..=4.
             assert_eq!(exec.thread.step_count, 5, "{kind:?}");
             // The bounded ladder instruction reaches the retried request.
             assert!(
@@ -3865,6 +3862,78 @@ mod tests {
                 (kind, crate::types::event::ModelRecoveryState::Recovered, 1),
                 "{kind:?}: {recoveries:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn final_text_model_error_does_not_charge_an_unavailable_retry() {
+        use crate::types::event::ModelRecoveryState::{Failed, Recovered, Retrying};
+        use ModelFailureKind::{ContextOverflow, Transient, Unavailable};
+
+        // From step zero, use the warning's shrink ladder to put either the
+        // first text call or its retry in the inclusive last slot (step 4).
+        for (shrinks, kind) in [(2, Transient), (2, Unavailable), (1, Transient)] {
+            let failure = |kind| {
+                Err(EngineError::Llm {
+                    kind,
+                    reason: "private diagnostic".into(),
+                })
+            };
+            let mut replies = vec![Ok(action_response("test_tool", "work"))];
+            replies.extend((0..shrinks).map(|_| failure(ContextOverflow)));
+            replies.push(Ok(text_response("Let me check the workspace path first.")));
+            replies.extend((shrinks..3).map(|_| failure(kind)));
+            let llm = Arc::new(ScriptedLlm::new(replies));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                model_recovery_max_attempts: 2,
+                model_recovery_total_attempts: 4,
+                ..ThreadConfig::default()
+            };
+            let results = vec![Ok(ActionResult {
+                call_id: "work".into(),
+                action_name: "test_tool".into(),
+                output: serde_json::json!({"ok": true}),
+                is_error: false,
+                duration: Duration::from_millis(1),
+            })];
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), results, config).await;
+            let outcome = exec.run().await.unwrap();
+            assert!(
+                matches!(
+                    &outcome,
+                    ThreadOutcome::Failed { kind: ThreadFailureKind::Model(actual), error }
+                        if *actual == kind && error == kind.terminal_message()
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(exec.thread.step_count, 5);
+            assert_eq!(llm.text_only(), [false, false, false, shrinks == 1, true]);
+
+            let events: Vec<_> = exec
+                .thread
+                .events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::ModelRecovery {
+                        failure_kind,
+                        recovery_state,
+                        attempt,
+                    } => Some((*failure_kind, *recovery_state, *attempt)),
+                    _ => None,
+                })
+                .collect();
+            let mut expected = vec![(ContextOverflow, Retrying, 1)];
+            if shrinks == 2 {
+                expected.extend([
+                    (ContextOverflow, Retrying, 2),
+                    (ContextOverflow, Recovered, 2),
+                ]);
+            } else {
+                expected.extend([(ContextOverflow, Recovered, 1), (kind, Retrying, 2)]);
+            }
+            expected.push((kind, Failed, 2));
+            assert_eq!(events, expected);
         }
     }
 
