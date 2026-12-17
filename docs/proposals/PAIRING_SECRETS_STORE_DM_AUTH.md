@@ -44,6 +44,13 @@ position and recovery steps, never file contents, sender IDs or codes.
 allowlists are distinct from damage. Signal and XMPP withhold pairing-based
 access on error; the WASM host functions propagate the error.
 
+**Approval attempts:** Upgrade the CLI and daemon together. New writers lock
+the stable sibling of `{channel}-approve-attempts.json` and publish by atomic
+replacement; old writers locked the data file itself. Approvals recheck the
+limit under the pending lock and retain it through failure recording. Damage
+blocks approval. Stop writers, preserve the file and restore a verified
+snapshot; deleting the history resets the count.
+
 **Recovering a damaged allowlist:** Repeating approval cannot repair it.
 
 1. Stop all writers, including the daemon and CLI approvals. Preserve a private
