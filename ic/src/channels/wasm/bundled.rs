@@ -17,8 +17,13 @@ use tokio::fs;
 const CARGO_MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 /// Known channel names and their crate names (for locating build artifacts).
+///
+/// The crate names must match `registry/channels/<name>.json`'s
+/// `source.crate_name` (dashes are accepted in either spelling by
+/// `find_wasm_artifact`).
 const KNOWN_CHANNELS: &[(&str, &str)] = &[
     ("darkirc", "darkirc_channel"),
+    ("multica", "multica-channel"),
     ("weechat", "weechat_relay_channel"),
     ("xmpp", "xmpp_channel"),
 ];
@@ -147,6 +152,7 @@ mod tests {
     fn test_known_channels_includes_all() {
         let names = bundled_channel_names();
         assert!(names.contains(&"darkirc"));
+        assert!(names.contains(&"multica"));
         assert!(names.contains(&"weechat"));
         assert!(names.contains(&"xmpp"));
     }

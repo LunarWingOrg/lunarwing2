@@ -1,5 +1,5 @@
 {
-    "version": "0.1.29",
+    "version": "0.1.30",
     "wit_version": "0.3.0",
     "type": "channel",
     "name": "multica",
@@ -16,12 +16,14 @@
             {
                 "name": "multica_url",
                 "prompt": "Multica/Lunartica server URL (e.g. http://localhost:8080)",
-                "optional": false
+                "optional": false,
+                "env": "MULTICA_URL"
             },
             {
                 "name": "workspace_id",
                 "prompt": "Workspace UUID from Multica/Lunartica",
-                "optional": false
+                "optional": false,
+                "env": "MULTICA_WORKSPACE_ID"
             },
             {
                 "name": "daemon_id",
