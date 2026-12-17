@@ -28,9 +28,9 @@ fn lock_cause(code: &tokio_postgres::error::SqlState) -> Option<&'static str> {
         Some("deadlock detected")
     } else if *code == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE {
         Some("lock not available")
-    } else if *code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE {
-        Some("serialization failure")
     } else {
+        // A serialization failure (40001) can be a nonblocking dependency
+        // conflict. It is not evidence that this statement waited on a lock.
         None
     }
 }
@@ -1605,12 +1605,7 @@ async fn lock_document_chunks(
         &[&document_id.to_string()],
     )
     .await
-    .map_err(|e| {
-        // WI#1186: this is the one statement whose whole purpose is to wait
-        // on a lock, so its failure is the clearest contention signal on the
-        // write path — keep it typed instead of flattening it to text.
-        statement_error("Failed to lock document chunks", e)
-    })?;
+    .map_err(|e| chunk_statement_error("Failed to lock document chunks", e))?;
     Ok(())
 }
 
@@ -1632,6 +1627,24 @@ fn fts_or_query(query: &str) -> Option<String> {
         return None;
     }
     Some(terms.into_iter().take(24).collect::<Vec<_>>().join(" | "))
+}
+
+#[cfg(test)]
+#[test]
+fn only_lock_specific_sqlstates_report_workspace_contention() {
+    use tokio_postgres::error::SqlState;
+
+    assert_eq!(
+        lock_cause(&SqlState::from_code("55P03")),
+        Some("lock not available")
+    );
+    assert_eq!(
+        lock_cause(&SqlState::from_code("40P01")),
+        Some("deadlock detected")
+    );
+    for code in ["40001", "23505", "57014"] {
+        assert_eq!(lock_cause(&SqlState::from_code(code)), None, "{code}");
+    }
 }
 
 #[cfg(test)]

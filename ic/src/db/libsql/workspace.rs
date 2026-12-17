@@ -412,16 +412,13 @@ impl WorkspaceStore for LibSqlBackend {
                 params![user_id, agent_id_str.as_deref(), path],
             )
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Query failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Query failed", e))?;
 
         let doc = match rows
             .next()
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Row fetch failed: {e}"),
-            })? {
+            .map_err(|e| statement_error("Row fetch failed", e))?
+        {
             Some(row) => row_to_memory_document(&row),
             None => {
                 return Err(WorkspaceError::DocumentNotFound {
@@ -434,9 +431,7 @@ impl WorkspaceStore for LibSqlBackend {
 
         tx.commit()
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Commit failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Commit failed", e))?;
 
         Ok(doc)
     }
@@ -456,9 +451,7 @@ impl WorkspaceStore for LibSqlBackend {
             params![id.to_string(), content, now],
         )
         .await
-        .map_err(|e| WorkspaceError::SearchFailed {
-            reason: format!("Update failed: {}", e),
-        })?;
+        .map_err(|e| statement_error("Update failed", e))?;
         Ok(())
     }
 
@@ -501,36 +494,28 @@ impl WorkspaceStore for LibSqlBackend {
                 params![id.to_string()],
             )
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Read-back failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Read-back failed", e))?;
 
-        let new_content: String =
-            match rows
-                .next()
-                .await
-                .map_err(|e| WorkspaceError::SearchFailed {
-                    reason: format!("Row fetch failed: {e}"),
-                })? {
-                Some(row) => row
-                    .get::<String>(0)
-                    .map_err(|e| WorkspaceError::SearchFailed {
-                        reason: format!("Column read failed: {e}"),
-                    })?,
-                None => {
-                    return Err(WorkspaceError::DocumentNotFound {
-                        doc_type: "unknown".to_string(),
-                        user_id: "unknown".to_string(),
-                    });
-                }
-            };
+        let new_content: String = match rows
+            .next()
+            .await
+            .map_err(|e| statement_error("Row fetch failed", e))?
+        {
+            Some(row) => row
+                .get::<String>(0)
+                .map_err(|e| statement_error("Column read failed", e))?,
+            None => {
+                return Err(WorkspaceError::DocumentNotFound {
+                    doc_type: "unknown".to_string(),
+                    user_id: "unknown".to_string(),
+                });
+            }
+        };
         drop(rows);
 
         tx.commit()
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Commit failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Commit failed", e))?;
 
         Ok(new_content)
     }
@@ -1019,9 +1004,7 @@ impl WorkspaceStore for LibSqlBackend {
             params![id.to_string(), content, now],
         )
         .await
-        .map_err(|e| WorkspaceError::SearchFailed {
-            reason: format!("Update failed: {e}"),
-        })?;
+        .map_err(|e| statement_error("Update failed", e))?;
 
         tx.execute(
             "DELETE FROM memory_chunks WHERE document_id = ?1",
@@ -1056,9 +1039,7 @@ impl WorkspaceStore for LibSqlBackend {
 
         tx.commit()
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Commit failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Commit failed", e))?;
 
         Ok(())
     }
@@ -1986,6 +1967,42 @@ mod tests {
         let backend = LibSqlBackend::new_local(&db_path).await.expect("new_local");
         backend.run_migrations().await.expect("migrations");
         (backend, dir)
+    }
+
+    #[tokio::test]
+    async fn contended_workspace_writes_preserve_the_lock_cause_after_lookup() {
+        let (backend, _dir) = setup_backend().await;
+        let doc = backend
+            .get_or_create_document_by_path("alice", None, "notes.md")
+            .await
+            .unwrap();
+        // Each write opens a separate connection. Take the writer slot after
+        // lookup so both operations reach their own UPDATE before failing.
+        let writer = backend.connect().await.unwrap();
+        writer.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+        let append = backend.append_document(doc.id, "append", "\n").await;
+        let replace = backend
+            .update_document_and_replace_chunks(doc.id, "replace", &[])
+            .await;
+        writer.execute("ROLLBACK", ()).await.unwrap();
+
+        for error in [append.unwrap_err(), replace.unwrap_err()] {
+            assert!(
+                matches!(error, WorkspaceError::DatabaseLocked { .. }),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            backend
+                .append_document(doc.id, "append", "\n")
+                .await
+                .unwrap(),
+            "append"
+        );
+        backend
+            .update_document_and_replace_chunks(doc.id, "replace", &[])
+            .await
+            .unwrap();
     }
 
     /// Helper: insert a document and chunk with an optional embedding.

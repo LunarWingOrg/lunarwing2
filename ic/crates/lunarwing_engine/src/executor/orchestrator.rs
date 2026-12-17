@@ -5286,7 +5286,7 @@ FINAL(ok)
         // The tenant's reported shape. Every prefix below is produced by the
         // write lane itself — the storage boundary keeps the lock cause typed
         // (WorkspaceError::DatabaseLocked renders `database is locked: …`),
-        // map_write_err adds `Write failed: `, the tool adds
+        // map_write_err forwards this cause directly, the tool adds
         // `Execution failed: `, and the adapter adds the `Tool error:` /
         // `Tool '<name>' failed:` / `<tool_output>` envelopes. Before the
         // storage boundary preserved the cause, this reported `internal`.
@@ -5299,11 +5299,6 @@ FINAL(ok)
             (
                 "Tool memory_write execution failed: Execution failed: \
                  database is locked: deadlock detected",
-                "db_lock",
-            ),
-            (
-                "Tool memory_write execution failed: Execution failed: \
-                 database is locked: serialization failure",
                 "db_lock",
             ),
             (

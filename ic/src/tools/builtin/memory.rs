@@ -1423,7 +1423,6 @@ mod tests {
         for reason in [
             "deadlock detected",
             "lock not available",
-            "serialization failure",
             "database busy",
             "database locked",
         ] {
