@@ -3800,7 +3800,9 @@ mod tests {
                     kind,
                     reason: "flaky upstream".into(),
                 }),
-                Ok(text_response("Every probe failed; the tool lease was missing.")),
+                Ok(text_response(
+                    "Every probe failed; the tool lease was missing.",
+                )),
             ]));
             let config = ThreadConfig {
                 max_iterations: 2,
@@ -3813,7 +3815,7 @@ mod tests {
 
             assert!(
                 matches!(
-                    outcome,
+                    &outcome,
                     ThreadOutcome::Completed { response: Some(answer) }
                         if answer == "Every probe failed; the tool lease was missing."
                 ),
@@ -3823,7 +3825,10 @@ mod tests {
             assert_eq!(requests.len(), 3, "{kind:?}");
             // The retry is a forced text-only turn with zero actions.
             assert_eq!(llm.text_only(), [false, true, true], "{kind:?}");
-            assert_eq!(exec.thread.step_count, 4, "{kind:?}");
+            // The retry runs on the last available iteration slot: the loop
+            // started at step 2 and the retry is step 4 of hard limit 5
+            // (max_iterations 2 + MAX_RECOVERY_ITERATIONS 3).
+            assert_eq!(exec.thread.step_count, 5, "{kind:?}");
             // The bounded ladder instruction reaches the retried request.
             assert!(
                 requests[2].iter().any(|m| m.role == MessageRole::System
@@ -3831,7 +3836,9 @@ mod tests {
                 "{kind:?}: the recovery instruction must reach the retried turn"
             );
             assert!(
-                requests[2].iter().all(|m| !m.content.contains("flaky upstream")),
+                requests[2]
+                    .iter()
+                    .all(|m| !m.content.contains("flaky upstream")),
                 "{kind:?}: provider diagnostics must stay out of the request"
             );
             let recoveries: Vec<_> = exec
@@ -3850,20 +3857,12 @@ mod tests {
             assert_eq!(recoveries.len(), 2, "{kind:?}: {recoveries:?}");
             assert_eq!(
                 recoveries[0],
-                (
-                    kind,
-                    crate::types::event::ModelRecoveryState::Retrying,
-                    1
-                ),
+                (kind, crate::types::event::ModelRecoveryState::Retrying, 1),
                 "{kind:?}: {recoveries:?}"
             );
             assert_eq!(
                 recoveries[1],
-                (
-                    kind,
-                    crate::types::event::ModelRecoveryState::Recovered,
-                    1
-                ),
+                (kind, crate::types::event::ModelRecoveryState::Recovered, 1),
                 "{kind:?}: {recoveries:?}"
             );
         }
@@ -3900,11 +3899,11 @@ mod tests {
 
             assert!(
                 matches!(
-                    outcome,
+                    &outcome,
                     ThreadOutcome::Failed {
                         kind: ThreadFailureKind::Model(actual),
                         error,
-                    } if actual == kind && error == kind.terminal_message()
+                    } if *actual == kind && error == kind.terminal_message()
                 ),
                 "{kind:?} caps={step_cap}/{total_cap}: {outcome:?}"
             );
