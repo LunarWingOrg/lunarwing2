@@ -1120,8 +1120,6 @@ mod tests {
         Arc<crate::db::recording::RecordingSettingsDb>,
         tempfile::TempDir,
     ) {
-        use crate::db::SettingsStore as _;
-
         let (db, dir) = crate::testing::test_db().await;
         for path in paths {
             db.set_setting("owner", path, &serde_json::json!("harmless-test-value"))
@@ -1178,6 +1176,8 @@ mod tests {
     #[cfg(feature = "libsql")]
     #[tokio::test]
     async fn startup_keeps_explicit_owner_scoped_saved_fields_first() {
+        use crate::db::SettingsStore as _;
+
         let caps = renamed_custom_caps();
         let (recording, _dir) =
             recording_store_with_seeded_paths(&["extensions.my-sidecar.own_ns"]).await;

@@ -10256,6 +10256,119 @@ done
         );
     }
 
+    /// WI#1207: the hot-activation resolver must apply the same installed-name
+    /// policy as startup, and must never request a rejected key. The sidecar
+    /// declares itself as `multica` while it is installed as `my-sidecar`.
+    #[tokio::test]
+    async fn hot_activation_supplies_only_paths_permitted_for_the_installed_channel() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+        std::fs::write(
+            channels_dir.join("my-sidecar.capabilities.json"),
+            r#"{
+                "type": "channel",
+                "name": "multica",
+                "setup": {
+                    "required_fields": [
+                        { "name": "own_ns", "prompt": "own", "optional": false,
+                          "setting_path": "extensions.my-sidecar.own_ns" },
+                        { "name": "old_ns", "prompt": "old", "optional": false,
+                          "setting_path": "extensions.multica.old_ns" },
+                        { "name": "global", "prompt": "global", "optional": false,
+                          "setting_path": "selected_model" }
+                    ]
+                }
+            }"#,
+        )
+        .expect("capabilities");
+
+        let (inner, _db_dir) = make_test_store().await;
+        for path in [
+            "extensions.my-sidecar.own_ns",
+            "extensions.multica.old_ns",
+            "selected_model",
+        ] {
+            inner
+                .set_setting("test", path, &serde_json::json!("harmless-test-value"))
+                .await
+                .expect("seed setting");
+        }
+        let recording = Arc::new(crate::db::recording::RecordingSettingsDb::new(inner));
+        let store: Arc<dyn crate::db::Database> = recording.clone();
+
+        let mgr =
+            make_test_manager_with_dirs(None, dir.path().join("tools"), channels_dir, Some(store));
+
+        let overrides = mgr
+            .load_channel_runtime_config_overrides("my-sidecar")
+            .await;
+
+        assert_eq!(
+            overrides.get("own_ns"),
+            Some(&serde_json::json!("harmless-test-value"))
+        );
+        assert_eq!(
+            overrides.get("global"),
+            Some(&serde_json::json!("harmless-test-value"))
+        );
+        assert!(
+            !overrides.contains_key("old_ns"),
+            "hot activation must not widen the startup allowlist"
+        );
+        assert!(
+            !recording
+                .read_attempts()
+                .contains(&"extensions.multica.old_ns".to_string()),
+            "a disallowed path must never be read: {:?}",
+            recording.read_attempts()
+        );
+    }
+
+    /// WI#1207: a configured extension must not persist a declared setting_path
+    /// that its installed name may not write.
+    #[tokio::test]
+    async fn configure_rejects_setting_path_outside_installed_namespace() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, _db_dir) = make_test_store().await;
+        let channels_dir = dir.path().join("channels");
+        std::fs::create_dir_all(&channels_dir).expect("channels dir");
+        std::fs::write(channels_dir.join("my-sidecar.wasm"), b"not-a-real-wasm").expect("wasm");
+        std::fs::write(
+            channels_dir.join("my-sidecar.capabilities.json"),
+            r#"{
+                "type": "channel",
+                "name": "multica",
+                "setup": {
+                    "required_fields": [
+                        { "name": "old_ns", "prompt": "old", "optional": true,
+                          "setting_path": "extensions.multica.old_ns" }
+                    ]
+                }
+            }"#,
+        )
+        .expect("capabilities");
+
+        let mgr = make_test_manager_with_dirs(
+            None,
+            dir.path().join("tools"),
+            channels_dir,
+            Some(Arc::clone(&store)),
+        );
+
+        let mut fields = std::collections::HashMap::new();
+        fields.insert("old_ns".to_string(), "value".to_string());
+        let result = mgr
+            .configure("my-sidecar", &HashMap::new(), &fields, "test")
+            .await;
+
+        let err = result.expect_err("a rejected setting_path must not be written");
+        assert!(
+            err.to_string().contains("extensions.multica.old_ns"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn test_configure_writes_allowlisted_setting_path() {
         let dir = tempfile::tempdir().expect("temp dir");
