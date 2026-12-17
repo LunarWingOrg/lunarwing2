@@ -715,11 +715,14 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                     "Tool call succeeded"
                 );
             }
-            Ok(Err(e)) => {
+            Ok(Err(_)) => {
+                // The unsanitized tool error can contain a credential response
+                // (a WASM guest's own error string, an MCP server's isError
+                // content). Keep the tool and duration, never the upstream
+                // error body (WI#1203).
                 tracing::debug!(
                     tool = %tool_name,
                     elapsed_ms = elapsed.as_millis() as u64,
-                    error = %e,
                     "Tool call failed"
                 );
             }
