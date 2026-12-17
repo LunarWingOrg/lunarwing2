@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { test } from "node:test"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -7,6 +7,78 @@ import { join } from "node:path"
 import { expandWorkspacePath, isNonRetryableBootstrapErrno, resolveWorkspacePath, resolveTaskWorkspace, workspacePathsOverlap } from "./workspace_path.js"
 
 const workspaceRoot = "/workspace"
+
+// WI#1194: a bare `child.kill("SIGKILL")` only queues the signal — the child
+// stays runnable until the kernel reaps it and can still mkdir/symlink inside
+// the temp root while the parent's `rmSync` walks it (ENOTEMPTY, job 259881).
+// The teardown helpers below await the real `exit` event before removing
+// anything, and never let a cleanup failure mask the test's own assertion.
+const EXIT_WAIT_MS = 30_000
+const KILL_GRACE_MS = 3_000
+
+/** Await `exited`, or resolve after `ms` so teardown can never hang the file. */
+function withTimeout(exited: Promise<void>, ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => resolve(), ms)
+    timer.unref()
+    void exited.then(() => { clearTimeout(timer); resolve() })
+  })
+}
+
+/**
+ * Kill `child` and wait until it has actually exited.
+ *
+ * The `exit` listener is registered BEFORE the signal is sent, so a child that
+ * never started (a failed spawn raises `error`, and an already-dead pid still
+ * emits `exit`) resolves instead of hanging. SIGTERM goes first so a child
+ * that wants to finish cleanly can, and the grace timer escalates to SIGKILL
+ * for one that ignores it (the swap attacker, and the delayed-exit pin below);
+ * the timeout bounds the wait itself.
+ */
+async function killAndWait(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const exited = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve())
+    child.once("error", () => resolve())
+  })
+  child.kill("SIGTERM")
+  const escalate = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS)
+  escalate.unref()
+  try {
+    await withTimeout(exited, EXIT_WAIT_MS)
+  } finally {
+    clearTimeout(escalate)
+  }
+}
+
+/**
+ * Stop a swap attacker, then remove its directories.
+ *
+ * Swallowing the removal error is deliberate: this runs from a `finally`, and
+ * a throw there replaces the assertion failure that made the test fail — which
+ * is how a real containment escape can surface as a teardown ENOTEMPTY with no
+ * assertion in the trace. When the body passed, a cleanup failure must still
+ * fail the run (CI can see the dir left behind), so `cleanupError` is reported
+ * after the `finally` rather than thrown from inside it.
+ */
+async function stopAttackerAndClean(
+  child: ChildProcess,
+  directories: string[],
+  cleanupError: { error: unknown },
+): Promise<void> {
+  try {
+    await killAndWait(child)
+  } finally {
+    for (const directory of directories) {
+      try {
+        rmSync(directory, { recursive: true, force: true })
+      } catch (error) {
+        if (cleanupError.error === undefined) cleanupError.error = error
+        console.error(`teardown could not remove ${directory}: ${String(error)}`)
+      }
+    }
+  }
+}
 
 test("expandWorkspacePath: ~ resolves to workspace root", () => {
   assert.equal(expandWorkspacePath("~", workspaceRoot), workspaceRoot)
@@ -206,7 +278,7 @@ test("cron bootstrap: a FIFO component fails fast as permanent (pins O_DIRECTORY
 // component between a real directory and a symlink to an outside directory
 // while the cron bootstrap walks it. A successful resolve must never land
 // outside the root, and the outside directory must stay empty.
-test("cron bootstrap swap race never escapes the root", () => {
+test("cron bootstrap swap race never escapes the root", async () => {
   const root = mkdtempSync(join(tmpdir(), "kimi-swap-root-"))
   const outside = mkdtempSync(join(tmpdir(), "kimi-swap-outside-"))
   const linkPath = join(root, "missions")
@@ -225,6 +297,7 @@ for (;;) {
 }
 `)
   const attacker = spawn(process.execPath, [attackerPath, linkPath, outside], { stdio: "ignore" })
+  const cleanupError: { error: unknown } = { error: undefined }
   try {
     const context = { project_dir: "missions/x", cron_tick: { event: "cron.tick" } }
     const realRoot = realpathSync(root)
@@ -251,10 +324,11 @@ for (;;) {
     assert.ok(succeeded > 0, "harness never completed a bootstrap — vacuous")
     assert.deepEqual(readdirSync(outside), [])
   } finally {
-    attacker.kill("SIGKILL")
-    rmSync(root, { recursive: true, force: true })
-    rmSync(outside, { recursive: true, force: true })
+    await stopAttackerAndClean(attacker, [root, outside], cleanupError)
   }
+  // The escape assertion above already ran inside the try; this only turns a
+  // swallowed cleanup failure into a visible one when nothing else failed.
+  if (cleanupError.error !== undefined) throw cleanupError.error
 })
 
 // WI#375 DS-1 / MR !1669 review IK-3: an in-root redirect raced between the
@@ -263,7 +337,7 @@ for (;;) {
 // the compare a raced resolve returns root/decoy/x. The loop runs until the
 // race window is hit once (a redirected success or the DS-1 refusal) or the
 // time budget runs out, and every check happens outside the catch.
-test("cron bootstrap refuses an in-root redirect raced after the walk (DS-1)", () => {
+test("cron bootstrap refuses an in-root redirect raced after the walk (DS-1)", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "kimi-ds1-root-")))
   const linkPath = join(root, "missions")
   const decoy = join(root, "decoy")
@@ -283,6 +357,7 @@ for (;;) {
   const attacker = spawn(process.execPath, [attackerPath, linkPath, decoy], { stdio: "ignore" })
   const redirected: string[] = []
   let refused = 0
+  const cleanupError: { error: unknown } = { error: undefined }
   try {
     const deadline = Date.now() + 30000
     while (Date.now() < deadline) {
@@ -300,14 +375,16 @@ for (;;) {
       if (resolved.startsWith(decoy)) redirected.push(resolved)
     }
   } finally {
-    attacker.kill("SIGKILL")
-    rmSync(root, { recursive: true, force: true })
+    await stopAttackerAndClean(attacker, [root], cleanupError)
   }
   assert.deepEqual(redirected, [])
   // WI#444: the refusal count is a harness liveness signal, not the security
   // property (that is the empty redirected list above); a quiet runner must
   // not fail CI on it.
   if (refused === 0) console.error("DS-1 race window never hit within the time budget (harness liveness only; no redirect was returned)")
+  // Only reached when the redirect assertion above passed, so a swallowed
+  // cleanup failure still fails the run without masking a redirect.
+  if (cleanupError.error !== undefined) throw cleanupError.error
 })
 
 // WI#444: deterministic DS-1 pin — the injected hook fires between the
@@ -431,4 +508,97 @@ test("cron bootstrap: a non-EINVAL fchown failure stays transient (WI#449 NP-1)"
     else process.env.KIMI_TASK_GID = previous.gid
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// WI#1194 ordering pin, and the negative control the study note asked for: the
+// teardown must wait for the child's real exit before it removes the root.
+//
+// The child ignores SIGTERM (a deliberately delayed exit) and, once armed with
+// SIGUSR2, keeps creating entries inside its target, so the ordering is
+// observable instead of lucky. The control half runs the pre-fix ordering —
+// signal, then remove immediately — and must still hit ENOTEMPTY, so this test
+// fails if the wait is ever dropped. The second half runs the fixed teardown
+// on the same shape and must leave nothing behind.
+const LATE_WRITER = `
+const fs = require("fs")
+const [target] = process.argv.slice(2)
+process.on("SIGTERM", () => {})
+process.on("SIGUSR2", () => {
+  // The parent is already inside its teardown here: the kernel has not reaped
+  // this process, so these entries land inside a walking rmSync.
+  for (let i = 0; i < 200000; i++) {
+    try { fs.mkdirSync(target + "-" + i) } catch {}
+  }
+})
+setInterval(() => {}, 1000)
+`
+
+test("teardown waits for a delayed child exit before removing the root (WI#1194)", async () => {
+  const script = join(mkdtempSync(join(tmpdir(), "kimi-teardown-src-")), "late-writer.cjs")
+  writeFileSync(script, LATE_WRITER)
+  const armed = () => new Promise<void>((resolve) => { setTimeout(resolve, 250).unref() })
+
+  // Control: the pre-fix ordering. `kill()` is only a signal send, so the
+  // child is still runnable while `rmSync` walks the root.
+  const controlRoot = mkdtempSync(join(tmpdir(), "kimi-teardown-control-"))
+  const control = spawn(process.execPath, [script, join(controlRoot, "late")], { stdio: "ignore" })
+  let collisions = 0
+  try {
+    await armed()
+    control.kill("SIGUSR2")
+    control.kill("SIGTERM")
+    for (let attempt = 0; attempt < 50 && collisions === 0; attempt++) {
+      try {
+        rmSync(controlRoot, { recursive: true, force: true })
+      } catch {
+        collisions++
+      }
+      mkdirSync(controlRoot, { recursive: true })
+    }
+  } finally {
+    await killAndWait(control)
+    rmSync(controlRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  }
+  assert.ok(collisions > 0, "the pre-fix ordering must collide with a child that outlives the signal")
+
+  // Fixed ordering: same child shape, but the teardown waits for `exit`.
+  const root = mkdtempSync(join(tmpdir(), "kimi-teardown-order-"))
+  const attacker = spawn(process.execPath, [script, join(root, "late")], { stdio: "ignore" })
+  const cleanupError: { error: unknown } = { error: undefined }
+  try {
+    await armed()
+    attacker.kill("SIGUSR2")
+  } finally {
+    await stopAttackerAndClean(attacker, [root], cleanupError)
+  }
+  assert.equal(cleanupError.error, undefined, `teardown raced the child: ${String(cleanupError.error)}`)
+  assert.equal(existsSync(root), false, "the root must be gone once the child has exited")
+})
+
+// WI#1194: a cleanup failure must not replace the assertion failure that made
+// the test fail — that masking is how a real containment escape could reach CI
+// as a bare teardown error with no assertion in the trace. Both directories
+// are still removed, and the original error survives.
+test("cleanup failure never masks the original failure, and both dirs are removed (WI#1194)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kimi-cleanup-mask-"))
+  const outside = mkdtempSync(join(tmpdir(), "kimi-cleanup-mask-outside-"))
+  const attackerPath = join(root, "idle.cjs")
+  writeFileSync(attackerPath, "setInterval(() => {}, 1000)\n")
+  const attacker = spawn(process.execPath, [attackerPath], { stdio: "ignore" })
+  const cleanupError: { error: unknown } = { error: undefined }
+  let original: unknown
+  try {
+    try {
+      await stopAttackerAndClean(attacker, ["bad\u0000path", root, outside], cleanupError)
+      throw new Error("original assertion failure")
+    } catch (error) {
+      original = error
+    }
+  } finally {
+    await killAndWait(attacker)
+  }
+  assert.match(String(original), /original assertion failure/)
+  assert.notEqual(cleanupError.error, undefined, "the cleanup failure must still be recorded")
+  assert.equal(existsSync(root), false, "the first directory must be removed despite the earlier failure")
+  assert.equal(existsSync(outside), false, "every later directory must be removed too")
 })
