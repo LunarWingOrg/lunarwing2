@@ -1839,6 +1839,8 @@ async fn a_duplicate_completion_prompts_only_once() {
     .await;
     let state = rig.turn.state.clone();
     let statuses = rig.statuses.clone();
+    rig.llm.release.notify_one();
+    wait_for_run_end(&rig).await;
     let request = ThreadOutcome::Completed {
         response: Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#.into()),
     };

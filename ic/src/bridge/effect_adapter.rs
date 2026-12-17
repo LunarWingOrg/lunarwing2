@@ -2099,9 +2099,6 @@ pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String>
         .or_else(|| reason.strip_prefix("execution failed: "))
         .unwrap_or(reason)
         .trim_start();
-    if !payload.starts_with('{') {
-        return None;
-    }
     standalone_auth_failure_credential(payload)
 }
 
@@ -2111,7 +2108,13 @@ pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String>
 /// ordinary text. Prose that merely quotes the object is rejected here because
 /// `serde_json::from_str` demands the entire payload.
 pub(super) fn standalone_auth_failure_credential(payload: &str) -> Option<String> {
-    let failure: AuthFailure = serde_json::from_str(payload.trim()).ok()?;
+    let payload = payload.trim();
+    // `serde` also reads a struct from a positional array, so an array such as
+    // `["authentication_required","gitlab"]` must be refused before it parses.
+    if !payload.starts_with('{') {
+        return None;
+    }
+    let failure: AuthFailure = serde_json::from_str(payload).ok()?;
     let name = failure.credential_name;
     (failure.error == "authentication_required"
         && (1..=64).contains(&name.len())
