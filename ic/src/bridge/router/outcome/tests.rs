@@ -1705,6 +1705,7 @@ async fn a_completed_explanation_never_becomes_an_authentication_request() {
         "A mention of authentication_required alone.",
     ] {
         let mut rig = Rig::new(Some(explanation), None).await;
+        let state = rig.turn.state.clone();
         rig.llm.release.notify_one();
         rig.turn
             .deliver_late(
@@ -1726,15 +1727,7 @@ async fn a_completed_explanation_never_becomes_an_authentication_request() {
                 .any(|status| matches!(status, StatusUpdate::AuthRequired { .. })),
             "{explanation}"
         );
-        assert!(
-            rig.turn
-                .state
-                .pending_gates
-                .list_for_user("alice")
-                .await
-                .is_empty(),
-            "{explanation}"
-        );
+        assert!(state.pending_gates.list_for_user("alice").await.is_empty());
         let restored = crate::gate::store::PendingGateStore::new(Some(Arc::new(
             crate::gate::persistence::FileGatePersistence::new(rig._disk.path().join("gates.json")),
         )));
@@ -1766,6 +1759,7 @@ async fn a_genuine_standalone_request_prompts_once_without_leaking_a_value() {
     let mut rig = Rig::new(Some(request), None).await;
     let state = rig.turn.state.clone();
     let message = rig.turn.message.clone();
+    let thread_id = rig.turn.thread_id;
     rig.llm.release.notify_one();
     rig.turn
         .deliver_late(
@@ -1789,7 +1783,7 @@ async fn a_genuine_standalone_request_prompts_once_without_leaking_a_value() {
     assert_eq!(gates.len(), 1);
     assert_eq!(gates[0].user_id, "alice");
     assert_eq!(gates[0].source_channel, "xmpp");
-    assert_eq!(gates[0].thread_id, rig.turn.thread_id);
+    assert_eq!(gates[0].thread_id, thread_id);
     assert_eq!(gates[0].action_name, "authentication_fallback");
     assert!(
         state
@@ -1818,26 +1812,30 @@ async fn a_duplicate_completion_prompts_only_once() {
     )
     .await;
     let state = rig.turn.state.clone();
+    let turn = rig.turn;
+    let mut events = rig.events;
+    let replies = rig.replies.clone();
+    let statuses = rig.statuses.clone();
     rig.llm.release.notify_one();
-    rig.turn
-        .deliver_late(
-            &mut rig.events,
+    turn.deliver_late(
+            &mut events,
             LateAllowance::flat(Duration::from_secs(5)),
             Duration::from_secs(1),
         )
         .await;
-    let duplicate = rig
-        .turn
+    let duplicate = turn
         .complete_once(ThreadOutcome::Completed {
-            response: Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#.into()),
+            response: Some(
+                r#"{"error":"authentication_required","credential_name":"gitlab"}"#.into(),
+            ),
         })
         .await
         .unwrap();
     assert_eq!(duplicate.as_deref(), Some(""));
 
+    assert!(replies.lock().unwrap().is_empty());
     assert_eq!(state.pending_gates.list_for_user("alice").await.len(), 1);
-    let prompts = rig
-        .statuses
+    let prompts = statuses
         .lock()
         .unwrap()
         .iter()
@@ -1855,6 +1853,7 @@ async fn a_rejected_standalone_request_prompts_nothing() {
         Some(Policy::Reject),
     )
     .await;
+    let state = rig.turn.state.clone();
     rig.llm.release.notify_one();
     rig.turn
         .deliver_late(
@@ -1873,14 +1872,7 @@ async fn a_rejected_standalone_request_prompts_nothing() {
             .iter()
             .any(|status| matches!(status, StatusUpdate::AuthRequired { .. }))
     );
-    assert!(
-        rig.turn
-            .state
-            .pending_gates
-            .list_for_user("alice")
-            .await
-            .is_empty()
-    );
+    assert!(state.pending_gates.list_for_user("alice").await.is_empty());
 }
 
 /// WI#1202: the gate of a genuine request outlives its terminated thread, while
