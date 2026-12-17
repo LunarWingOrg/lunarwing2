@@ -1190,15 +1190,26 @@ def terminal_recovery_result(state, kind, config):
         return complete_result(state, "max_iterations")
     advice = terminal_advice_lines(kind, config, ensure_failure_recovery(state))
     if kind == "consecutive_errors":
-        __transition_to__("failed", "consecutive code errors after recovery")
+        recovery = ensure_failure_recovery(state)
+        # A structured success does not reset the code counter. Older
+        # checkpoints also know only that the warning was spent (WI#1197).
+        if recovery.get("code_recovery_failed") is not True:
+            headline = (
+                "The consecutive code-error limit was reached. The recovery warning "
+                "was already used. Change approach, parameters, or required capabilities, then retry."
+            )
+            reason = "consecutive code errors; warning already used"
+        else:
+            headline = (
+                "Code execution kept failing after a final recovery attempt. "
+                "Change approach, parameters, or required capabilities, then retry."
+            )
+            reason = "consecutive code errors after recovery"
+        __transition_to__("failed", reason)
         return complete_result(
             state,
             "failed",
-            error=with_terminal_advice(
-                "Code execution kept failing after a final recovery attempt. "
-                "Change approach, parameters, or required capabilities, then retry.",
-                advice,
-            ),
+            error=with_terminal_advice(headline, advice),
             extra={"failure_kind": "consecutive_errors"},
         )
     __transition_to__("failed", "no progress after recovery")
@@ -1215,7 +1226,7 @@ def terminal_recovery_result(state, kind, config):
     )
 
 
-def observe_work_progress(state, failed, results=None):
+def observe_work_progress(state, failed, results=None, step_had_error=None):
     """Track only consecutive failed work; successful work resets detection."""
     recovery = ensure_failure_recovery(state)
     record_failed_actions(recovery, results if failed and isinstance(results, list) else [])
@@ -1226,6 +1237,10 @@ def observe_work_progress(state, failed, results=None):
     if active in ("no_progress", "consecutive_errors"):
         recovery["active_terminal"] = None
         recovery["consecutive_failed_work"] = 0
+        if active == "consecutive_errors":
+            # Code can error after a successful action. Record that error
+            # independently of the no-progress counter.
+            recovery["code_recovery_failed"] = step_had_error if step_had_error is not None else failed
         return active if failed else None
 
     if not failed:
@@ -1261,7 +1276,9 @@ def advance_code_step_recovery(state, step_failed, step_had_error, results,
     "ok", "warning_scheduled", "iteration_limit", "no_progress", or
     "consecutive_errors".
     """
-    progress = observe_work_progress(state, step_failed, results)
+    progress = observe_work_progress(
+        state, step_failed, results, step_had_error=step_had_error
+    )
     if progress in ("iteration_limit", "no_progress", "consecutive_errors"):
         return {"progress": progress, "consecutive_errors": consecutive_errors}
 
