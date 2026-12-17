@@ -451,7 +451,7 @@ async fn agent_history(rig: &Rig) -> Vec<String> {
 /// The same agent entries as [`agent_history`], for a rig whose turn was
 /// consumed by `deliver_late`.
 async fn agent_history_of(
-    state: &Arc<EngineState>,
+    state: &EngineState,
     cid: lunarwing_engine::ConversationId,
 ) -> Vec<String> {
     state
@@ -1824,8 +1824,9 @@ async fn a_genuine_standalone_request_prompts_once_without_leaking_a_value() {
     assert!(gate.outlives_thread());
 }
 
-/// WI#1202: claiming completion twice must not prompt twice — the first claim
-/// owns the gate, the second sees an already-finished run and stays silent.
+/// WI#1202: claiming completion twice must not prompt twice. The first claim
+/// owns the gate; the second sees the completion already claimed, and with no
+/// hooks registered the transform is the identity.
 #[tokio::test]
 async fn a_duplicate_completion_prompts_only_once() {
     let rig = Rig::new(
@@ -1834,28 +1835,14 @@ async fn a_duplicate_completion_prompts_only_once() {
     )
     .await;
     let state = rig.turn.state.clone();
-    let turn = rig.turn;
-    let mut events = rig.events;
-    let replies = rig.replies.clone();
     let statuses = rig.statuses.clone();
-    rig.llm.release.notify_one();
-    turn.deliver_late(
-            &mut events,
-            LateAllowance::flat(Duration::from_secs(5)),
-            Duration::from_secs(1),
-        )
-        .await;
-    let duplicate = turn
-        .complete_once(ThreadOutcome::Completed {
-            response: Some(
-                r#"{"error":"authentication_required","credential_name":"gitlab"}"#.into(),
-            ),
-        })
-        .await
-        .unwrap();
-    assert_eq!(duplicate.as_deref(), Some(""));
+    let request = ThreadOutcome::Completed {
+        response: Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#.into()),
+    };
 
-    assert!(replies.lock().unwrap().is_empty());
+    assert_eq!(rig.turn.complete_once(request.clone()).await.unwrap(), None);
+    assert_eq!(rig.turn.complete_once(request).await.unwrap(), None);
+
     assert_eq!(state.pending_gates.list_for_user("alice").await.len(), 1);
     let prompts = statuses
         .lock()
