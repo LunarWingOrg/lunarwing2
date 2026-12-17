@@ -2122,6 +2122,43 @@ struct HistoryQuery {
     thread_id: Option<String>,
     limit: Option<usize>,
     before: Option<String>,
+    /// Id of the oldest message of the previous page. Together with `before`
+    /// it pins the keyset boundary, so rows sharing that timestamp are not
+    /// skipped by the strict `<` filter (WI#1211).
+    before_id: Option<String>,
+}
+
+/// Parse a history page cursor.
+///
+/// `before` alone is the pre-WI#1211 contract and stays accepted: it resolves to
+/// the newest possible id at that instant, so the keyset window degrades to the
+/// old strict `created_at < before` behaviour rather than erroring for clients
+/// that have not been updated.
+pub(crate) fn history_cursor(
+    before: Option<&str>,
+    before_id: Option<&str>,
+) -> Result<Option<crate::history::MessageCursor>, (StatusCode, String)> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    let created_at = chrono::DateTime::parse_from_rfc3339(before)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid 'before' timestamp".to_string(),
+            )
+        })?;
+    let id = match before_id {
+        Some(raw) => Uuid::parse_str(raw).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid 'before_id' message id".to_string(),
+            )
+        })?,
+        None => Uuid::max(),
+    };
+    Ok(Some(crate::history::MessageCursor::new(created_at, id)))
 }
 
 /// Engine V2 approval gate for this thread, shaped for the history envelope
@@ -2164,20 +2201,7 @@ async fn chat_history_handler(
     let sess = session.lock().await;
 
     let limit = query.limit.unwrap_or(50);
-    let before_cursor = query
-        .before
-        .as_deref()
-        .map(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .map_err(|_| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "Invalid 'before' timestamp".to_string(),
-                    )
-                })
-        })
-        .transpose()?;
+    let before_cursor = history_cursor(query.before.as_deref(), query.before_id.as_deref())?;
 
     // Find the thread
     let thread_id = if let Some(ref tid) = query.thread_id {
@@ -2216,6 +2240,7 @@ async fn chat_history_handler(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         let oldest_timestamp = messages.first().map(|m| m.created_at.to_rfc3339());
+        let oldest_message_id = messages.first().map(|m| m.id.to_string());
         let turns = build_turns_from_db_messages(&messages);
         let pending_approval = engine_pending_approval(&user.user_id, thread_id).await;
         return Ok(Json(HistoryResponse {
@@ -2223,6 +2248,7 @@ async fn chat_history_handler(
             turns,
             has_more,
             oldest_timestamp,
+            oldest_message_id,
             pending_approval,
         }));
     }
@@ -2279,6 +2305,7 @@ async fn chat_history_handler(
             turns,
             has_more: false,
             oldest_timestamp: None,
+            oldest_message_id: None,
             pending_approval,
         }));
     }
@@ -2292,6 +2319,7 @@ async fn chat_history_handler(
 
         if !messages.is_empty() {
             let oldest_timestamp = messages.first().map(|m| m.created_at.to_rfc3339());
+            let oldest_message_id = messages.first().map(|m| m.id.to_string());
             let turns = build_turns_from_db_messages(&messages);
             let pending_approval = engine_pending_approval(&user.user_id, thread_id).await;
             return Ok(Json(HistoryResponse {
@@ -2299,6 +2327,7 @@ async fn chat_history_handler(
                 turns,
                 has_more,
                 oldest_timestamp,
+                oldest_message_id,
                 pending_approval,
             }));
         }
@@ -2311,6 +2340,7 @@ async fn chat_history_handler(
         turns: Vec::new(),
         has_more: false,
         oldest_timestamp: None,
+        oldest_message_id: None,
         pending_approval,
     }))
 }

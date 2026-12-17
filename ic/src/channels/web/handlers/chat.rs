@@ -177,6 +177,9 @@ pub struct HistoryQuery {
     pub thread_id: Option<String>,
     pub limit: Option<usize>,
     pub before: Option<String>,
+    /// Id of the oldest message of the previous page; pins the keyset boundary
+    /// so rows sharing the `before` timestamp stay reachable (WI#1211).
+    pub before_id: Option<String>,
 }
 
 /// Engine V2 approval gate for this thread, shaped for the history envelope
@@ -214,20 +217,10 @@ pub async fn chat_history_handler(
         .await;
 
     let limit = query.limit.unwrap_or(50);
-    let before_cursor = query
-        .before
-        .as_deref()
-        .map(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .map_err(|_| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "Invalid 'before' timestamp".to_string(),
-                    )
-                })
-        })
-        .transpose()?;
+    let before_cursor = crate::channels::web::server::history_cursor(
+        query.before.as_deref(),
+        query.before_id.as_deref(),
+    )?;
 
     // Find the thread (lock only briefly to get active_thread if needed)
     let thread_id = if let Some(ref tid) = query.thread_id {
@@ -265,6 +258,7 @@ pub async fn chat_history_handler(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         let oldest_timestamp = messages.first().map(|m| m.created_at.to_rfc3339());
+        let oldest_message_id = messages.first().map(|m| m.id.to_string());
         let turns = build_turns_from_db_messages(&messages);
         let pending_approval = engine_pending_approval(&identity.user_id, thread_id).await;
         return Ok(Json(HistoryResponse {
@@ -272,6 +266,7 @@ pub async fn chat_history_handler(
             turns,
             has_more,
             oldest_timestamp,
+            oldest_message_id,
             pending_approval,
         }));
     }
@@ -330,6 +325,7 @@ pub async fn chat_history_handler(
                 turns,
                 has_more: false,
                 oldest_timestamp: None,
+            oldest_message_id: None,
                 pending_approval,
             }));
         }
@@ -344,6 +340,7 @@ pub async fn chat_history_handler(
 
         if !messages.is_empty() {
             let oldest_timestamp = messages.first().map(|m| m.created_at.to_rfc3339());
+            let oldest_message_id = messages.first().map(|m| m.id.to_string());
             let turns = build_turns_from_db_messages(&messages);
             let pending_approval = engine_pending_approval(&identity.user_id, thread_id).await;
             return Ok(Json(HistoryResponse {
@@ -351,6 +348,7 @@ pub async fn chat_history_handler(
                 turns,
                 has_more,
                 oldest_timestamp,
+                oldest_message_id,
                 pending_approval,
             }));
         }
@@ -363,6 +361,7 @@ pub async fn chat_history_handler(
         turns: Vec::new(),
         has_more: false,
         oldest_timestamp: None,
+        oldest_message_id: None,
         pending_approval,
     }))
 }
