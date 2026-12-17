@@ -1111,6 +1111,100 @@ def shrink_context_for_model_recovery(state, goal, budget_factor=1.0):
     state["working_messages"] = reduced
 
 
+def final_text_model_error_known(response):
+    """Tell a known failed provider call apart from a non-text reply (WI#1205).
+
+    Only a typed `model_error` reports a failed inference whose outcome is
+    known. Anything else the forced final-text turn returns — a tool call, a
+    code block, an empty or slipped answer — is an answered turn whose outcome
+    is already defined, so it keeps the original terminal result.
+    """
+    return isinstance(response, dict) and response.get("type") == "model_error"
+
+
+def final_text_model_recovery_allowed(response, state, config):
+    """Report whether the ladder still permits one retry of the final turn."""
+    kind = response.get("kind", "internal")
+    if not isinstance(kind, str) or not kind:
+        kind = "internal"
+    policy = MODEL_RECOVERY_POLICY.get(kind, {"max_attempts": 0})
+    if kind == "context_overflow":
+        # Same clamp rules as an ordinary turn: the shrink ladder is exempt
+        # from the per-streak clamp, but a clamp of 0 still switches engine
+        # recovery off entirely (WI#298).
+        if config.get("model_recovery_max_attempts", 1) > 0:
+            max_attempts = policy.get("max_attempts", 0)
+        else:
+            max_attempts = 0
+    else:
+        max_attempts = min(policy.get("max_attempts", 0),
+                           config.get("model_recovery_max_attempts", 1))
+    recovery = ensure_failure_recovery(state)
+    return (response.get("recoverable", False) is True
+            and recovery.get("model_recovery_attempts", 0) < max_attempts
+            and recovery.get("model_recovery_total_attempts", 0)
+            < config.get("model_recovery_total_attempts", 4))
+
+
+def record_final_text_model_recovery(state, response, goal, context):
+    """Charge one ladder attempt and re-arm the forced final-text turn.
+
+    The retry reuses the engine's existing ladder controls, so the thread only
+    ever sees what an ordinary recoverable model error produces: a charged
+    attempt, a recovery event, the bounded instruction in the next request and
+    one more text-only final-text call with zero actions. The spent flag stays
+    set while the pending turn is re-armed, so a restart after this point
+    stops without reissuing the inference.
+    """
+    recovery = ensure_failure_recovery(state)
+    observation = provider_stream_observation(response)
+    kind = response.get("kind", "internal")
+    if not isinstance(kind, str) or not kind:
+        kind = "internal"
+    total_attempts = recovery.get("model_recovery_total_attempts", 0)
+    recovery["model_recovery_attempts"] = recovery.get("model_recovery_attempts", 0) + 1
+    recovery["model_recovery_total_attempts"] = total_attempts + 1
+    instruction = response.get(
+        "instruction",
+        "Model request failed. Continue concisely from current state.",
+    )
+    if observation is not None:
+        instruction = observation + "\n" + instruction
+    recovery["pending_model_error"] = {
+        "kind": kind,
+        "instruction": instruction,
+    }
+    if kind == "context_overflow":
+        policy = MODEL_RECOVERY_POLICY.get(kind, {})
+        shrink_factors = policy.get("shrink") or [1.0]
+        factor = shrink_factors[min(
+            recovery["model_recovery_attempts"] - 1, len(shrink_factors) - 1)]
+        shrink_context_for_model_recovery(state, goal, factor)
+    # Re-arm only the forced text turn. The terminal stays active, so the next
+    # iteration re-enters this branch instead of terminalising on the spent
+    # flag. The flag is cleared here because this failure is known: no
+    # inference is in flight, so a resume may safely reissue the retry. The
+    # loop's own pre-call checkpoint re-spends it before the retry request, so
+    # a restart with an unknown inference outcome still stops (WI#1196).
+    recovery["pending_final_text"] = recovery.get("active_terminal")
+    recovery["final_text_used"] = False
+    __emit_event__("model_recovery", failure_kind=kind, recovery_state="retrying",
+                   attempt=total_attempts + 1)
+
+
+def consume_final_text_recovery(state):
+    """Report a delivered ladder retry on the forced final-text turn."""
+    recovery = ensure_failure_recovery(state)
+    pending = recovery.get("pending_model_error")
+    if not isinstance(pending, dict):
+        return
+    recovery["pending_model_error"] = None
+    recovery["model_recovery_attempts"] = 0
+    __emit_event__("model_recovery", failure_kind=pending.get("kind", "internal"),
+                   recovery_state="recovered",
+                   attempt=recovery.get("model_recovery_total_attempts", 0))
+
+
 def model_failure_result(state, response):
     """Create typed terminal failure without exposing provider diagnostics."""
     kind = response.get("kind", "internal")
@@ -1559,9 +1653,22 @@ def run_loop(context, goal, actions, state, config):
         resp_type = response.get("type", "text")
 
         if final_text:
+            if final_text_model_error_known(response):
+                # WI#1205: the forced final-text turn returned a failed provider
+                # call with a known outcome. A recoverable kind the ladder still
+                # permits retries the text-only turn; anything else keeps the
+                # safe typed model failure.
+                if not final_text_model_recovery_allowed(response, state, config):
+                    return model_failure_result(state, response)
+                record_final_text_model_recovery(state, response, goal, context)
+                working_messages = ensure_working_messages(state, context)
+                checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
+                continue
             answer = final_text_answer(response, memory_outcomes)
             if answer is None:
                 return terminal_recovery_result(state, active, config)
+            if consume_final_text_recovery(state):
+                checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
             append_message(working_messages, "Assistant", answer)
             recovery["active_terminal"] = None
             __transition_to__("completed", "text response")
