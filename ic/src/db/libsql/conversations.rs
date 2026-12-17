@@ -1,7 +1,7 @@
 //! Conversation-related ConversationStore implementation for LibSqlBackend.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use libsql::params;
 use uuid::Uuid;
 
@@ -558,33 +558,31 @@ impl ConversationStore for LibSqlBackend {
         let has_more = if scan_exhausted {
             all.len() > take_count
         } else {
-            let older = match all.get(take_count.min(all.len()).saturating_sub(1)) {
+            match all.get(take_count.saturating_sub(1)) {
                 Some(boundary) => {
-                    conn.query(
-                        r#"
-                        SELECT 1
-                        FROM conversation_messages
-                        WHERE conversation_id = ?1
-                          AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
-                        LIMIT 1
-                        "#,
-                        params![
-                            conversation_id.to_string(),
-                            fmt_ts(&boundary.created_at),
-                            boundary.id.to_string(),
-                        ],
-                    )
-                    .await
-                    .map_err(|e| DatabaseError::Query(e.to_string()))?
+                    let mut older = conn
+                        .query(
+                            r#"
+                            SELECT 1
+                            FROM conversation_messages
+                            WHERE conversation_id = ?1
+                              AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                            LIMIT 1
+                            "#,
+                            params![
+                                conversation_id.to_string(),
+                                fmt_ts(&boundary.created_at),
+                                boundary.id.to_string(),
+                            ],
+                        )
+                        .await
+                        .map_err(|e| DatabaseError::Query(e.to_string()))?;
+                    older
+                        .next()
+                        .await
+                        .map_err(|e| DatabaseError::Query(e.to_string()))?
+                        .is_some()
                 }
-                None => None,
-            };
-            match older {
-                Some(mut rows) => rows
-                    .next()
-                    .await
-                    .map_err(|e| DatabaseError::Query(e.to_string()))?
-                    .is_some(),
                 None => false,
             }
         };
@@ -897,3 +895,283 @@ mod tests {
         }
     }
 }
+
+    /// WI#1211: page with `limit=50` over a recovered turn that the page
+    /// boundary would otherwise split, and prove the cursor still reaches the
+    /// oldest rows.
+    ///
+    /// Layout (oldest first): one plain pair, a six-row recovered turn
+    /// (`user`, three `turn_recovery` markers, `tool_calls`, `assistant`), then
+    /// `newer` plain pairs. `newer` is swept across the 45..=51 window the
+    /// report found lossy; every value must round-trip through the cursors.
+    #[tokio::test]
+    async fn test_paginated_messages_reaches_older_turns_across_boundary() {
+        use crate::history::roles::{ASSISTANT_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE};
+
+        for newer in 45..=51 {
+            let backend = LibSqlBackend::new_memory().await.unwrap();
+            backend.run_migrations().await.unwrap();
+            let conv = backend
+                .create_conversation("gateway", "alice", None)
+                .await
+                .unwrap();
+
+            let mut expected = Vec::new();
+            let mut push = |role: &str, content: String| {
+                expected.push((role.to_string(), content));
+            };
+            push(USER_ROLE, "oldest question".to_string());
+            push(ASSISTANT_ROLE, "oldest answer".to_string());
+            push(USER_ROLE, "recovered question".to_string());
+            for marker in ["Retrying", "Processing", "Completed"] {
+                push(
+                    TURN_RECOVERY_ROLE,
+                    format!(r#"{{"state":"{marker}"}}"#),
+                );
+            }
+            push(TOOL_CALLS_ROLE, "[]".to_string());
+            push(ASSISTANT_ROLE, "Complete.".to_string());
+            for i in 0..newer {
+                push(USER_ROLE, format!("q{i}"));
+                push(ASSISTANT_ROLE, format!("a{i}"));
+            }
+
+            let conn = backend.connect().await.unwrap();
+            let base = chrono::Utc::now() - chrono::Duration::seconds(expected.len() as i64);
+            for (idx, (role, content)) in expected.iter().enumerate() {
+                let ts = super::super::fmt_ts(&(base + chrono::Duration::seconds(idx as i64)));
+                conn.execute(
+                    "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        conv.to_string(),
+                        role,
+                        content,
+                        ts
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+
+            let total = expected.len();
+            let (first, mut has_more) = backend
+                .list_conversation_messages_paginated(conv, None, 50)
+                .await
+                .unwrap();
+            let mut collected: Vec<(String, String)> = first
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect();
+            let mut cursor = MessageCursor::oldest(&first);
+            let mut pages = 1;
+
+            while has_more {
+                let cursor_value = cursor.expect("a page with has_more must expose a cursor");
+                let (page, more) = backend
+                    .list_conversation_messages_paginated(conv, Some(cursor_value), 50)
+                    .await
+                    .unwrap();
+                assert!(
+                    !page.is_empty(),
+                    "newer={newer}: a page with has_more must not be empty"
+                );
+                let next = MessageCursor::oldest(&page);
+                assert_ne!(
+                    next,
+                    Some(cursor_value),
+                    "newer={newer}: the cursor must advance"
+                );
+                cursor = next;
+                has_more = more;
+                pages += 1;
+                assert!(pages <= 8, "newer={newer}: pagination did not terminate");
+                collected.extend(page.iter().map(|m| (m.role.clone(), m.content.clone())));
+            }
+
+            assert_eq!(
+                collected, expected,
+                "newer={newer}: paging must reach every row exactly once"
+            );
+            assert_eq!(collected.len(), total);
+        }
+    }
+
+    /// WI#1211: two rows sharing a timestamp must both be reachable, and the
+    /// cursor must not skip the tied row that is still older than the page.
+    #[tokio::test]
+    async fn test_paginated_messages_does_not_skip_equal_timestamp_rows() {
+        use crate::history::roles::{ASSISTANT_ROLE, USER_ROLE};
+
+        let backend = LibSqlBackend::new_memory().await.unwrap();
+        backend.run_migrations().await.unwrap();
+        let conv = backend
+            .create_conversation("gateway", "alice", None)
+            .await
+            .unwrap();
+        let conn = backend.connect().await.unwrap();
+
+        let base = chrono::Utc::now() - chrono::Duration::seconds(100);
+        let mut expected: Vec<(String, String)> = Vec::new();
+        expected.push((USER_ROLE.to_string(), "oldest question".to_string()));
+        expected.push((ASSISTANT_ROLE.to_string(), "oldest answer".to_string()));
+        expected.push((USER_ROLE.to_string(), "tied first".to_string()));
+        expected.push((USER_ROLE.to_string(), "tied second".to_string()));
+        expected.push((ASSISTANT_ROLE.to_string(), "answer".to_string()));
+        for i in 0..24 {
+            expected.push((USER_ROLE.to_string(), format!("q{i}")));
+            expected.push((ASSISTANT_ROLE.to_string(), format!("a{i}")));
+        }
+
+        for (idx, (role, content)) in expected.iter().enumerate() {
+            // Rows 2 and 3 deliberately share one timestamp.
+            let offset = if idx <= 2 { idx } else { idx - 1 } as i64;
+            let ts = super::super::fmt_ts(&(base + chrono::Duration::seconds(offset)));
+            conn.execute(
+                "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    conv.to_string(),
+                    role,
+                    content,
+                    ts
+                ],
+            )
+            .await
+            .unwrap();
+        }
+
+        let (first, mut has_more) = backend
+            .list_conversation_messages_paginated(conv, None, 50)
+            .await
+            .unwrap();
+        let mut collected: Vec<(String, String)> = first
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        let mut cursor = MessageCursor::oldest(&first);
+        while has_more {
+            let (page, more) = backend
+                .list_conversation_messages_paginated(
+                    conv,
+                    Some(cursor.expect("cursor must exist")),
+                    50,
+                )
+                .await
+                .unwrap();
+            cursor = MessageCursor::oldest(&page);
+            has_more = more;
+            collected.extend(page.iter().map(|m| (m.role.clone(), m.content.clone())));
+        }
+
+        assert_eq!(
+            collected, expected,
+            "tied rows must appear exactly once and older history must stay reachable"
+        );
+    }
+
+    /// WI#1211: a run of standalone assistant rows has no owning user row, so
+    /// the page boundary must still report older rows and keep them reachable.
+    #[tokio::test]
+    async fn test_paginated_messages_reaches_below_standalone_rows() {
+        use crate::history::roles::{ASSISTANT_ROLE, USER_ROLE};
+
+        let backend = LibSqlBackend::new_memory().await.unwrap();
+        backend.run_migrations().await.unwrap();
+        let conv = backend
+            .create_conversation("gateway", "alice", None)
+            .await
+            .unwrap();
+        let conn = backend.connect().await.unwrap();
+
+        let base = chrono::Utc::now() - chrono::Duration::seconds(200);
+        let mut expected: Vec<(String, String)> = Vec::new();
+        expected.push((USER_ROLE.to_string(), "oldest question".to_string()));
+        expected.push((ASSISTANT_ROLE.to_string(), "oldest answer".to_string()));
+        for i in 0..55 {
+            expected.push((ASSISTANT_ROLE.to_string(), format!("notice {i}")));
+        }
+
+        for (idx, (role, content)) in expected.iter().enumerate() {
+            let ts = super::super::fmt_ts(&(base + chrono::Duration::seconds(idx as i64)));
+            conn.execute(
+                "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    conv.to_string(),
+                    role,
+                    content,
+                    ts
+                ],
+            )
+            .await
+            .unwrap();
+        }
+
+        let (first, mut has_more) = backend
+            .list_conversation_messages_paginated(conv, None, 50)
+            .await
+            .unwrap();
+        let mut collected: Vec<(String, String)> = first
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        let mut cursor = MessageCursor::oldest(&first);
+        while has_more {
+            let (page, more) = backend
+                .list_conversation_messages_paginated(
+                    conv,
+                    Some(cursor.expect("cursor must exist")),
+                    50,
+                )
+                .await
+                .unwrap();
+            cursor = MessageCursor::oldest(&page);
+            has_more = more;
+            collected.extend(page.iter().map(|m| (m.role.clone(), m.content.clone())));
+        }
+
+        assert_eq!(
+            collected, expected,
+            "standalone rows must not exhaust the page and hide older history"
+        );
+    }
+
+    /// WI#1211: pagination stays scoped to its own conversation.
+    #[tokio::test]
+    async fn test_paginated_messages_keeps_conversation_isolation() {
+        use crate::history::roles::USER_ROLE;
+
+        let backend = LibSqlBackend::new_memory().await.unwrap();
+        backend.run_migrations().await.unwrap();
+        let mine = backend
+            .create_conversation("gateway", "alice", None)
+            .await
+            .unwrap();
+        let theirs = backend
+            .create_conversation("gateway", "mallory", None)
+            .await
+            .unwrap();
+
+        for i in 0..3 {
+            backend
+                .add_conversation_message(mine, USER_ROLE, &format!("mine {i}"))
+                .await
+                .unwrap();
+            backend
+                .add_conversation_message(theirs, USER_ROLE, &format!("theirs {i}"))
+                .await
+                .unwrap();
+        }
+
+        let (rows, has_more) = backend
+            .list_conversation_messages_paginated(mine, None, 50)
+            .await
+            .unwrap();
+        assert!(!has_more);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|m| m.content.starts_with("mine")));
+    }
