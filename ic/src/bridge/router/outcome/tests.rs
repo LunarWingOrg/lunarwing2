@@ -1693,6 +1693,9 @@ fn only_a_standalone_auth_failure_object_is_a_credential_request() {
         r#"{"error":"authentication_required","credential_name":"gitlab"} trailing"#,
         r#"{"error":"authentication_required","credential_name":"bad name"}"#,
         r#"{"error":"authentication_required","credential_name":""}"#,
+        r#"{"error":"authentication_required","credential_name":"gitlab","credential_name":"other"}"#,
+        r#"{"error":"timeout","error":"authentication_required","credential_name":"gitlab"}"#,
+        r#"{"error":"authentication_required","credential_name":"gitlab"} and more prose"#,
         r#"["authentication_required","gitlab"]"#,
     ] {
         assert_eq!(auth_fallback_credential(text), None, "{text}");
@@ -1840,8 +1843,11 @@ async fn a_duplicate_completion_prompts_only_once() {
         response: Some(r#"{"error":"authentication_required","credential_name":"gitlab"}"#.into()),
     };
 
-    assert_eq!(rig.turn.complete_once(request.clone()).await.unwrap(), None);
-    assert_eq!(rig.turn.complete_once(request).await.unwrap(), None);
+    // The gate sentinel is the empty string; the second claim returns it
+    // without recording a second outcome, history entry or prompt.
+    assert_eq!(rig.turn.complete_once(request.clone()).await.unwrap(), Some(String::new()));
+    assert_eq!(rig.turn.complete_once(request).await.unwrap(), Some(String::new()));
+    assert!(agent_history(&rig).await.is_empty());
 
     assert_eq!(state.pending_gates.list_for_user("alice").await.len(), 1);
     let prompts = statuses
