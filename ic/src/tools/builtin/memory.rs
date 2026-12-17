@@ -383,6 +383,13 @@ fn map_write_err(e: crate::error::WorkspaceError) -> ToolError {
         error @ WorkspaceError::InvalidPath { .. } => {
             ToolError::InvalidParameters(error.to_string())
         }
+        // WI#1186: the write lane's lock cause is typed at the storage
+        // boundary; keep it anchored so the engine's bounded classifier can
+        // still read it after the tool and adapter envelopes wrap it. Nothing
+        // from the document, the path or the arguments enters this text.
+        WorkspaceError::DatabaseLocked { reason } => {
+            ToolError::ExecutionFailed(format!("Write failed: database is locked: {reason}"))
+        }
         WorkspaceError::InjectionRejected { path, reason } => {
             ToolError::ContentRejected(injection_rejection_message(&path, &reason))
         }
