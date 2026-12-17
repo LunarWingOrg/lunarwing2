@@ -1395,17 +1395,22 @@ impl Tool for MemoryTreeTool {
 mod tests {
     use super::*;
 
-    /// The whole host-side conversion of a locked workspace write, built from
-    /// the real error types rather than from a copied string: the storage
-    /// boundary's typed variant, [`map_write_err`], the tool error's own
-    /// `Display`, and the crate error's `Tool error: ` envelope that
-    /// `crate::bridge::effect_adapter` prefixes with `Tool '<name>' failed: `.
-    fn host_write_error_text(reason: &str) -> String {
-        let tool_error = map_write_err(crate::error::WorkspaceError::DatabaseLocked {
-            reason: reason.to_string(),
-        });
-        let host_error = crate::error::Error::Tool(tool_error);
-        format!("Tool 'memory_write' failed: {host_error}")
+    /// The whole host-side conversion of a workspace write failure, built from
+    /// the real error types rather than from a copied string.
+    ///
+    /// The layers are the ones the runtime actually applies, in order:
+    /// [`map_write_err`] turns the storage error into a tool error, and
+    /// `crate::tools::execute` wraps that in
+    /// `ToolError::ExecutionFailed { name, reason: e.to_string() }` before the
+    /// adapter renders it. The outer `Tool '<name>' failed: ` prefix is added
+    /// by `crate::bridge::effect_adapter`.
+    fn host_write_error_text(workspace_error: crate::error::WorkspaceError) -> String {
+        let tool_error = map_write_err(workspace_error);
+        let wrapped = crate::error::ToolError::ExecutionFailed {
+            name: "memory_write".to_string(),
+            reason: tool_error.to_string(),
+        };
+        format!("Tool 'memory_write' failed: {wrapped}")
     }
 
     #[test]
@@ -1421,16 +1426,14 @@ mod tests {
             "database busy",
             "database locked",
         ] {
-            let text = host_write_error_text(reason);
-            assert!(
-                text.ends_with(&format!("database is locked: {reason}")),
-                "cause must lead the host error, got {text:?}"
-            );
+            let text = host_write_error_text(crate::error::WorkspaceError::DatabaseLocked {
+                reason: reason.to_string(),
+            });
             assert_eq!(
                 text,
                 format!(
-                    "Tool 'memory_write' failed: Tool error: Tool memory_write \
-                     execution failed: Execution failed: database is locked: {reason}"
+                    "Tool 'memory_write' failed: Tool memory_write execution failed: \
+                     Execution failed: database is locked: {reason}"
                 )
             );
         }
@@ -1440,14 +1443,19 @@ mod tests {
     fn untyped_backend_failure_does_not_gain_a_lock_cause() {
         // The other workspace write failures keep their existing shape, so the
         // engine still reports them as unrecognised rather than as contention.
-        let tool_error = map_write_err(crate::error::WorkspaceError::SearchFailed {
-            reason: "Append failed: db error".to_string(),
-        });
-        let text = format!("Tool 'memory_write' failed: {}", crate::error::Error::Tool(tool_error));
-        assert!(
-            !text.contains("database is locked"),
-            "untyped failure must not read as a lock, got {text:?}"
-        );
+        for reason in [
+            "Append failed: db error",
+            "Commit failed: db error",
+            "Append failed: SQLite failure: `no such table: memory_documents`",
+        ] {
+            let text = host_write_error_text(crate::error::WorkspaceError::SearchFailed {
+                reason: reason.to_string(),
+            });
+            assert!(
+                !text.contains("database is locked"),
+                "untyped failure must not read as a lock, got {text:?}"
+            );
+        }
     }
 
     #[test]

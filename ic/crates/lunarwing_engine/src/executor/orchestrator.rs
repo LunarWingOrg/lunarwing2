@@ -5255,14 +5255,14 @@ FINAL(ok)
     // now carries a fixed-vocabulary category; the classifier reads the error
     // but only the matched token escapes.
 
-    /// Rebuild the envelope the host adapter actually puts on a failed call:
-    /// `Tool '<name>' failed: Tool error: <tool error>` inside the safety
-    /// layer's `<tool_output>` wrapper.
+    /// Rebuild the envelope the host adapter puts on a failed call: the
+    /// `<tool_output>` wrapper comes from `lunarwing_safety`, the same source
+    /// the adapter uses, so the escaping cannot drift.
     ///
-    /// Each layer is taken from its source so this cannot drift into asserting
-    /// a shape the runtime no longer produces: `wrap_for_llm` from
-    /// `lunarwing_safety`, and the `Tool error: ` / `Tool '<name>' failed: `
-    /// prefixes from `crate::error`'s and the adapter's own `Display` impls.
+    /// The `Tool '<name>' failed: Tool error: ` lead-in is written out here
+    /// because it is built in the `ic` crate, which the engine does not depend
+    /// on. `ic/src/tools/builtin/memory.rs` pins the inner conversion against
+    /// the real error types, so the two sides stay checked against each other.
     fn adapter_wrapped_error(tool: &str, tool_error: &str) -> String {
         let safety = lunarwing_safety::SafetyLayer::new(&lunarwing_safety::SafetyConfig {
             max_output_length: 100_000,
