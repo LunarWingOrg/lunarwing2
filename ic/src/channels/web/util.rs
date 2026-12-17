@@ -566,4 +566,132 @@ mod tests {
         assert!(turns[0].reasoning.is_none());
         assert_eq!(turns[0].state, "Completed");
     }
+
+    // ---- WI#1208: a finished turn never claims to still be running ----
+
+    fn live_marker(user_message_id: uuid::Uuid, state: &str) -> String {
+        serde_json::json!({
+            "user_message_id": user_message_id, "state": state, "completed_at": null,
+            "recovery": {"failure_kind": "transient", "recovery_state": "retrying",
+                "recovery_attempt": 1, "error": "Recovery attempt 1 is still running."},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn finished_turn_never_projects_a_live_recovery_state() {
+        for state in ["Retrying", "Processing"] {
+            let user = make_msg("user", "delegate once", 0);
+            let turns = build_turns_from_db_messages(&[
+                user.clone(),
+                make_msg("turn_recovery", &live_marker(user.id, state), 1),
+                make_msg("assistant", "Reached maximum iterations after a final recovery attempt.", 2),
+            ]);
+            assert_eq!(turns.len(), 1);
+            let turn = serde_json::to_value(&turns[0]).unwrap();
+            assert_eq!(turn["state"], "Failed", "state {state}");
+            assert!(turn["completed_at"].is_string(), "state {state}");
+            // `recovery` is serde-flattened onto the turn.
+            assert_eq!(turn["recovery_state"], "failed", "state {state}");
+            assert_eq!(turn["recovery_attempt"], 1, "state {state}");
+            assert_eq!(turn["failure_kind"], "transient", "state {state}");
+            assert!(
+                !turn["error"].as_str().unwrap().contains("still running"),
+                "state {state} kept a running claim: {turn}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_recovery_marker_survives_while_the_turn_has_no_response() {
+        // The genuine in-flight case: no response yet, so the claim is true and
+        // the fix must not touch it.
+        let user = make_msg("user", "delegate once", 0);
+        let turns = build_turns_from_db_messages(&[
+            user.clone(),
+            make_msg("turn_recovery", &live_marker(user.id, "Retrying"), 1),
+        ]);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, "Retrying");
+        assert_eq!(turns[0].response, None);
+        assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_state, "retrying");
+    }
+
+    #[test]
+    fn a_terminal_recovery_state_is_never_rewritten_by_the_guard() {
+        // Completed/Failed/Interrupted already end the turn: the guard only
+        // rewrites live claims, and it must not invent a completion time that
+        // a terminal marker deliberately left unset.
+        for (state, recovery_state) in [
+            ("Completed", "recovered"),
+            ("Failed", "failed"),
+            ("Interrupted", "interrupted"),
+        ] {
+            let user = make_msg("user", "delegate once", 0);
+            let marker = serde_json::json!({
+                "user_message_id": user.id, "state": state, "completed_at": null,
+                "recovery": {"failure_kind": "transient", "recovery_state": recovery_state,
+                    "recovery_attempt": 2, "error": "terminal"},
+            });
+            let turns = build_turns_from_db_messages(&[
+                user.clone(),
+                make_msg("turn_recovery", &marker.to_string(), 1),
+                make_msg("assistant", "answer", 2),
+            ]);
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].state, state);
+            assert_eq!(
+                turns[0].recovery.as_ref().unwrap().recovery_state,
+                recovery_state
+            );
+            assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_attempt, 2);
+        }
+    }
+
+    #[test]
+    fn finished_turn_guard_does_not_touch_another_users_or_turns_marker() {
+        let first = make_msg("user", "delegate once", 0);
+        let second = make_msg("user", "later unrelated turn", 1000);
+        let turns = build_turns_from_db_messages(&[
+            first.clone(),
+            make_msg("turn_recovery", &live_marker(first.id, "Processing"), 1),
+            make_msg("assistant", "first turn response", 2),
+            second.clone(),
+            make_msg("turn_recovery", &live_marker(second.id, "Retrying"), 3),
+            make_msg("assistant", "second turn response", 4),
+        ]);
+        assert_eq!(turns.len(), 2);
+        // The first turn ended, so its live marker is closed.
+        assert_eq!(turns[0].state, "Failed");
+        assert_eq!(turns[0].response.as_deref(), Some("first turn response"));
+        // The second turn shares the same shape, and a marker addressed to a
+        // message id nobody owns must never land on either turn.
+        assert_eq!(turns[1].state, "Failed");
+        assert_eq!(turns[1].response.as_deref(), Some("second turn response"));
+
+        let orphan = make_msg("user", "orphan", 0);
+        let turns = build_turns_from_db_messages(&[
+            orphan.clone(),
+            make_msg("turn_recovery", &live_marker(uuid::Uuid::new_v4(), "Retrying"), 1),
+            make_msg("assistant", "orphan response", 2),
+        ]);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, "Completed");
+        assert!(turns[0].recovery.is_none());
+    }
+
+    #[test]
+    fn interrupted_turn_keeps_its_state_and_marker() {
+        // Interrupted is terminal and already wins over any marker state.
+        let user = make_msg("user", "delegate once", 0);
+        let turns = build_turns_from_db_messages(&[
+            user.clone(),
+            make_msg("turn_recovery", &live_marker(user.id, "Retrying"), 1),
+            make_msg("interrupted", "", 2),
+            make_msg("assistant", "partial", 3),
+        ]);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, "Interrupted");
+        assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_state, "retrying");
+    }
 }
