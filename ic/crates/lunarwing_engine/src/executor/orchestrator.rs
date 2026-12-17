@@ -3491,6 +3491,37 @@ FINAL(first == "memory_write (blocked on a database lock)" and second == "memory
     }
 
     #[test]
+    fn consume_denial_event_reaches_preflight_consumer_exactly_once() {
+        // WI#1198: a lease-consumption denial now emits an ActionFailed at
+        // the source, so the preflight consumer (WI#1186) can attribute it
+        // to the rejected call. The event must map to exactly one bounded
+        // diagnostic and never double up with an execution result.
+        let events = vec![EventKind::ActionFailed {
+            step_id: StepId::new(),
+            action_name: "echo".into(),
+            call_id: "code_call_1".into(),
+            error: "Capability access is unavailable or exhausted".into(),
+            params_summary: None,
+        }];
+        let failures = code_preflight_failures(&events, &[]);
+        assert_eq!(failures.len(), 1, "exactly one diagnostic: {failures:?}");
+        assert_eq!(failures[0]["action_name"], "echo");
+        assert_eq!(failures[0]["failure_category"], "denied");
+        assert_eq!(failures[0]["is_error"], true);
+
+        // With an execution result for the same call it stops being a
+        // preflight failure — the two sources never double-count.
+        let results = vec![ActionResult {
+            call_id: "code_call_1".into(),
+            action_name: "echo".into(),
+            output: serde_json::json!({"result": "ok"}),
+            is_error: false,
+            duration: Duration::from_millis(1),
+        }];
+        assert!(code_preflight_failures(&events, &results).is_empty());
+    }
+
+    #[test]
     fn failure_categories_stay_with_their_call_even_on_repetition_or_overflow() {
         assert!(eval_python_body_bool(
             r#"
