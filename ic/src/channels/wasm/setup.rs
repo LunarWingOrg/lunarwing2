@@ -337,7 +337,9 @@ pub fn validate_required_channel_config(
 /// path to a fix (WI#1069).
 ///
 /// Each source is named exactly as the resolver reads it, so the hint cannot
-/// point at a settings key or environment variable that would be ignored.
+/// point at a settings key or environment variable that would be ignored. A
+/// `setting_path` the installed channel may not read is never advertised; the
+/// reason says the declaration itself needs correcting instead (WI#1207).
 fn missing_required_field_reason(
     channel_name: &str,
     field: &crate::tools::wasm::ToolFieldSetupSchema,
@@ -347,8 +349,13 @@ fn missing_required_field_reason(
          extensions.{}.setup_fields; use saved setup for hot activation)",
         field.name, channel_name, channel_name
     )];
+    let mut declared_but_unusable = false;
     if let Some(setting_path) = field.setting_path.as_deref() {
-        sources.push(format!("setting '{setting_path}' in the settings store"));
+        if channel_setting_path_allowed(channel_name, setting_path) {
+            sources.push(format!("setting '{setting_path}' in the settings store"));
+        } else {
+            declared_but_unusable = true;
+        }
     }
     if channel_env_config_allowed(channel_name)
         && let Some(env_var) = field.env.as_deref()
@@ -357,12 +364,22 @@ fn missing_required_field_reason(
             "the {env_var} environment variable (startup only; restart required)"
         ));
     }
-    format!(
+    let mut reason = format!(
         "invalid {} config: required field '{}' is not configured; set {}",
         channel_name,
         field.name,
         sources.join(", or ")
-    )
+    );
+    if declared_but_unusable {
+        reason.push_str(&format!(
+            "; this channel declares a setting_path that is not permitted for the \
+             installed channel '{}' and is never read, so correct the declaration to \
+             'extensions.{}.*' or an approved global setting, or remove it and use \
+             saved setup fields",
+            channel_name, channel_name
+        ));
+    }
+    reason
 }
 
 /// Inject credentials for a channel based on naming convention.
@@ -497,19 +514,7 @@ async fn resolve_channel_setup_fields(
 
     // Explicit per-channel setup fields saved in the settings store (if a
     // store is configured). Env-sourcing below works even without a store.
-    let saved_fields = match settings_store {
-        Some(store) => {
-            let key = format!("extensions.{channel_name}.setup_fields");
-            match store.get_setting(owner_id, &key).await {
-                Ok(Some(value)) => {
-                    serde_json::from_value::<std::collections::HashMap<String, String>>(value)
-                        .unwrap_or_default()
-                }
-                _ => std::collections::HashMap::new(),
-            }
-        }
-        None => std::collections::HashMap::new(),
-    };
+    let saved_fields = load_saved_channel_setup_fields(settings_store, owner_id, channel_name).await;
 
     let env_config_allowed = channel_env_config_allowed(channel_name);
 
@@ -522,9 +527,11 @@ async fn resolve_channel_setup_fields(
             continue;
         }
 
-        // 2. A value persisted at an approved setting path.
+        // 2. A value persisted at an approved setting path. A path that is not
+        //    permitted for the installed channel is never read (WI#1207).
         if let Some(store) = settings_store
             && let Some(setting_path) = field.setting_path.as_deref()
+            && channel_setting_path_allowed(channel_name, setting_path)
             && let Ok(Some(value)) = store.get_setting(owner_id, setting_path).await
             && setting_value_is_present(&value)
         {
@@ -553,6 +560,41 @@ async fn resolve_channel_setup_fields(
     }
 
     overrides
+}
+
+/// Read the explicit owner-scoped saved setup fields for a channel.
+///
+/// Split out of the resolver so the `extensions.<channel>.setup_fields` read
+/// stays the first (highest-precedence) tier.
+async fn load_saved_channel_setup_fields(
+    settings_store: Option<&Arc<dyn crate::db::SettingsStore>>,
+    owner_id: &str,
+    channel_name: &str,
+) -> std::collections::HashMap<String, String> {
+    let Some(store) = settings_store else {
+        return std::collections::HashMap::new();
+    };
+    let key = format!("extensions.{channel_name}.setup_fields");
+    match store.get_setting(owner_id, &key).await {
+        Ok(Some(value)) => {
+            serde_json::from_value::<std::collections::HashMap<String, String>>(value)
+                .unwrap_or_default()
+        }
+        _ => std::collections::HashMap::new(),
+    }
+}
+
+/// Whether an installed channel may read a declared `setting_path`.
+///
+/// The namespace is matched against the **installed** channel name (the
+/// artifact stem), never the `name` a sidecar declares for itself, so a
+/// renamed custom channel cannot keep reading another extension's namespace.
+/// Shares one definition with hot activation and the setup wizard (WI#1207).
+pub(crate) fn channel_setting_path_allowed(channel_name: &str, setting_path: &str) -> bool {
+    crate::extensions::setup_setting_policy::is_allowed_setup_setting_path(
+        channel_name,
+        setting_path,
+    )
 }
 
 /// Whether a channel may source setup-field values from the process

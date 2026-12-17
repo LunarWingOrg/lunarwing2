@@ -20,6 +20,7 @@ pub mod discovery;
 pub mod manager;
 pub mod naming;
 pub mod registry;
+pub mod setup_setting_policy;
 
 pub use discovery::OnlineDiscovery;
 pub use manager::ExtensionManager;
