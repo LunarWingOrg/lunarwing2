@@ -4243,9 +4243,7 @@ FINAL(ok)
             ("All steps completed using memory_write.", all_true, true),
             ("memory_write reported 300 bytes written.", all_true, true),
         ] {
-            let expr = format!(
-                "signals_claimed_tool_success({text:?}, {outcomes})"
-            );
+            let expr = format!("signals_claimed_tool_success({text:?}, {outcomes})");
             assert_eq!(
                 eval_python_bool(&expr),
                 unsupported,
