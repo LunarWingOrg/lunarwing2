@@ -1963,3 +1963,267 @@ async fn an_explanation_leaves_no_gate_for_termination_cleanup() {
     )));
     assert_eq!(restored.restore_from_persistence().await.unwrap(), 0);
 }
+
+/// WI#1208: the engine's normal warning sequence — a transient provider error
+/// on the iteration warning, a successful retry, then the limit — must leave a
+/// terminal history entry, not the live marker the last recovery event wrote.
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn max_iterations_ends_the_recovery_status_of_its_own_turn() {
+    use lunarwing_engine::types::event::ModelRecoveryState;
+    use lunarwing_engine::{EventKind, ModelFailureKind, ThreadEvent};
+
+    for last_live in [ModelRecoveryState::Retrying, ModelRecoveryState::Recovered] {
+        let mut rig = Rig::new(None, None).await;
+        let db = rig.turn.state.db.as_ref().unwrap().clone();
+        let cid = resolve_v1_conversation_for_message(db.as_ref(), &rig.turn.message)
+            .await
+            .unwrap();
+        let user_message_id = db
+            .add_conversation_message(cid, "user", "delegate once")
+            .await
+            .unwrap();
+        let started_at = rig.turn.message.received_at;
+        db.update_conversation_metadata_field(
+            cid,
+            &turn_history_metadata_key(rig.turn.thread_id),
+            &serde_json::json!({
+                "thread_id": rig.turn.thread_id.to_string(), "user_message_id": user_message_id,
+                "started_at": started_at,
+            }),
+        )
+        .await
+        .unwrap();
+        let reference = history_reference(&rig.turn.state, &rig.turn.message, rig.turn.thread_id)
+            .await
+            .unwrap();
+        rig.turn.history = Some(reference);
+
+        // The live warning sequence the bridge forwards per recovery event.
+        let mut thread = rig
+            .turn
+            .state
+            .store
+            .load_thread(rig.turn.thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut events = Vec::new();
+        for (offset, recovery_state) in [
+            (1, ModelRecoveryState::Retrying),
+            (2, ModelRecoveryState::Retrying),
+            (3, last_live),
+        ] {
+            let mut event = ThreadEvent::new(
+                thread.id,
+                EventKind::ModelRecovery {
+                    failure_kind: ModelFailureKind::Transient,
+                    recovery_state,
+                    attempt: 1,
+                },
+            );
+            event.timestamp = started_at + chrono::TimeDelta::seconds(offset);
+            events.push(event.clone());
+            thread.events.push(event);
+        }
+        rig.turn.state.store.save_thread(&thread).await.unwrap();
+        for event in &events {
+            rig.turn.forward(event).await;
+        }
+
+        // Before the limit is reached the turn is legitimately still running.
+        let mid = crate::channels::web::util::build_turns_from_db_messages(
+            &db.list_conversation_messages(cid).await.unwrap(),
+        );
+        assert_eq!(mid.len(), 1);
+        assert!(mid[0].response.is_none());
+        assert!(
+            matches!(mid[0].state.as_str(), "Retrying" | "Processing"),
+            "live marker expected, got {}",
+            mid[0].state
+        );
+
+        rig.turn.write_recovery_outcome(&ThreadOutcome::MaxIterations).await;
+        let turns = crate::channels::web::util::build_turns_from_db_messages(
+            &db.list_conversation_messages(cid).await.unwrap(),
+        );
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert_eq!(turn.state, "Failed", "last live {last_live:?}");
+        let recovery = turn.recovery.as_ref().unwrap();
+        assert_eq!(recovery.recovery_state, "failed", "last live {last_live:?}");
+        assert_eq!(recovery.failure_kind, "transient");
+        assert_eq!(recovery.recovery_attempt, 1);
+        assert!(turn.completed_at.is_some(), "a terminal marker needs a time");
+        let error = recovery.error.to_lowercase();
+        assert!(!error.contains("still running"), "{error}");
+        assert!(!error.contains("is still running"), "{error}");
+        assert!(error.contains("no retry is running"), "{error}");
+    }
+}
+
+/// WI#1208: the terminal marker is addressed to this turn's own user message,
+/// and the limit still writes one when the turn never recovered.
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn max_iterations_marker_stays_on_its_own_turn() {
+    use lunarwing_engine::types::event::ModelRecoveryState;
+    use lunarwing_engine::{EventKind, ModelFailureKind, ThreadEvent};
+
+    let mut rig = Rig::new(None, None).await;
+    let db = rig.turn.state.db.as_ref().unwrap().clone();
+    let cid = resolve_v1_conversation_for_message(db.as_ref(), &rig.turn.message)
+        .await
+        .unwrap();
+    let own = db.add_conversation_message(cid, "user", "own turn").await.unwrap();
+    let other = db
+        .add_conversation_message(cid, "user", "other turn")
+        .await
+        .unwrap();
+    let started_at = rig.turn.message.received_at;
+    db.update_conversation_metadata_field(
+        cid,
+        &turn_history_metadata_key(rig.turn.thread_id),
+        &serde_json::json!({
+            "thread_id": rig.turn.thread_id.to_string(), "user_message_id": own,
+            "started_at": started_at,
+        }),
+    )
+    .await
+    .unwrap();
+    rig.turn.history = Some(
+        history_reference(&rig.turn.state, &rig.turn.message, rig.turn.thread_id)
+            .await
+            .unwrap(),
+    );
+
+    let mut thread = rig
+        .turn
+        .state
+        .store
+        .load_thread(rig.turn.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut event = ThreadEvent::new(
+        thread.id,
+        EventKind::ModelRecovery {
+            failure_kind: ModelFailureKind::Transient,
+            recovery_state: ModelRecoveryState::Retrying,
+            attempt: 2,
+        },
+    );
+    event.timestamp = started_at + chrono::TimeDelta::seconds(1);
+    thread.events.push(event.clone());
+    rig.turn.state.store.save_thread(&thread).await.unwrap();
+    rig.turn.forward(&event).await;
+    // A foreign turn's live marker must survive this turn's terminal write.
+    db.add_conversation_message(
+        cid,
+        crate::history::roles::TURN_RECOVERY_ROLE,
+        &serde_json::json!({
+            "user_message_id": other, "state": "Retrying", "completed_at": null,
+            "recovery": {"failure_kind": "transient", "recovery_state": "retrying",
+                "recovery_attempt": 9, "error": "foreign live marker"},
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    rig.turn.write_recovery_outcome(&ThreadOutcome::MaxIterations).await;
+
+    let markers: Vec<_> = db
+        .list_conversation_messages(cid)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|msg| msg.role == crate::history::roles::TURN_RECOVERY_ROLE)
+        .filter_map(|msg| serde_json::from_str::<serde_json::Value>(&msg.content).ok())
+        .collect();
+    let state_for = |id: uuid::Uuid| {
+        markers
+            .iter()
+            .rev()
+            .find(|marker| marker["user_message_id"] == serde_json::json!(id))
+            .map(|marker| marker["state"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    assert_eq!(state_for(own), "Failed");
+    assert_eq!(state_for(other), "Retrying");
+}
+
+/// WI#1208: a resumable pause must keep its live marker, and the terminal
+/// outcomes that already worked still do.
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn gate_pause_keeps_the_recovery_marker_live() {
+    use lunarwing_engine::types::event::ModelRecoveryState;
+    use lunarwing_engine::{EventKind, ModelFailureKind, ThreadEvent};
+
+    let mut rig = Rig::new(None, None).await;
+    let db = rig.turn.state.db.as_ref().unwrap().clone();
+    let cid = resolve_v1_conversation_for_message(db.as_ref(), &rig.turn.message)
+        .await
+        .unwrap();
+    let user_message_id = db
+        .add_conversation_message(cid, "user", "delegate once")
+        .await
+        .unwrap();
+    let started_at = rig.turn.message.received_at;
+    db.update_conversation_metadata_field(
+        cid,
+        &turn_history_metadata_key(rig.turn.thread_id),
+        &serde_json::json!({
+            "thread_id": rig.turn.thread_id.to_string(), "user_message_id": user_message_id,
+            "started_at": started_at,
+        }),
+    )
+    .await
+    .unwrap();
+    rig.turn.history = Some(
+        history_reference(&rig.turn.state, &rig.turn.message, rig.turn.thread_id)
+            .await
+            .unwrap(),
+    );
+    let mut thread = rig
+        .turn
+        .state
+        .store
+        .load_thread(rig.turn.thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut event = ThreadEvent::new(
+        thread.id,
+        EventKind::ModelRecovery {
+            failure_kind: ModelFailureKind::Transient,
+            recovery_state: ModelRecoveryState::Retrying,
+            attempt: 1,
+        },
+    );
+    event.timestamp = started_at + chrono::TimeDelta::seconds(1);
+    thread.events.push(event.clone());
+    rig.turn.state.store.save_thread(&thread).await.unwrap();
+    rig.turn.forward(&event).await;
+
+    rig.turn
+        .write_recovery_outcome(&ThreadOutcome::GatePaused {
+            gate_name: "approval".into(),
+            action_name: "shell".into(),
+            call_id: "call-1".into(),
+            parameters: serde_json::json!({}),
+            resume_kind: lunarwing_engine::ResumeKind::Approval {
+                allow_always: false,
+            },
+            resume_output: None,
+        })
+        .await;
+
+    let turns = crate::channels::web::util::build_turns_from_db_messages(
+        &db.list_conversation_messages(cid).await.unwrap(),
+    );
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].state, "Retrying", "a pause must stay resumable");
+    assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_state, "retrying");
+}
