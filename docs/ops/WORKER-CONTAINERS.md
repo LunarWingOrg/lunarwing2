@@ -6658,6 +6658,34 @@ integrated revision on both digests and the resulting protected candidate.
 Record all eleven per-run lines, `INSTRUCTION CONTROL` and exit status per
 digest. Keep the release wording on WI#1157 qualified until then.
 
+**WI#1192: run 754 — the integrated live comparison is complete (2026-12-16).**
+The reviewed credential-ordering fix merged via !3314 (`5ddb30896`); the
+evaluator landed on master at `de9680cd2` with runner SHA-256
+`8881d562c568e81c96e34559076ab796cc28caba838306a905300fb77106d3f0`, matching
+the run-748 comparison. Run 754 (WI#1157 note 32648, WI#1192 note 32650) then
+ran that unmodified evaluator on all three images in isolated non-root
+containers with networking disabled and the mock Console on loopback:
+
+| image | job | manifest | verdict |
+|---|---|---|---|
+| v2.4.4 baseline | 256042 | `sha256:e60893b6…` | PASS / exit 0 |
+| v2.5.1 pin (supersedes 257616) | 258263 | `sha256:806bb63d…` | PASS / exit 0 |
+| protected v2.5.1 candidate | 261509 | `sha256:fded37a5…` | PASS / exit 0 |
+
+Per image: `INSTRUCTION CONTROL: PASS`, exit 0, 11/11 baselines and observers
+healthy, 5/5 positive controls observed the instruction before a timed probe,
+0/6 managed runs saw the marker. All 33 observations, the three
+manifest/config pairs, and the exit codes are recorded in WI#1157 note 32648.
+The candidate and the clean rebuild in job 261509 share manifest
+`sha256:fded37a5f16659267cfdc15ec69c9c71cdaaf8dcfc073869d394d7264e767655`;
+against job 258263 the recorded inputs differ only in the runner and the
+evaluator test. The earlier v2.4.4 INCONCLUSIVE and run-746
+HARNESS-INCONCLUSIVE results above remain as history: the acceptance gap was
+an evaluator-ordering issue, not a lane regression. The results are specific
+to these three digests; a replacement image must be verified separately.
+No tenant rollout is implied. WI#1157 may now report the observed result for
+these digests instead of the standing caveat.
+
 ## v2.2.5.0 worker upstream re-check and bumps — WI#1159 (2026-12-14)
 
 **Re-check at 2026-12-14 06:00Z.** `@moonshot-ai/kimi-code` was read from the
