@@ -747,8 +747,15 @@ prompts. Listening to `approval_needed` alone misses non-approval gates.
 Pending gates are filtered by live thread state (WI#332): a gate parked on a
 thread is only listed while that thread exists, is still `Waiting`, and belongs
 to the gate's user — the same validity rule boot-time reconciliation enforces.
-Authentication-fallback gates are exempt: they are inserted after their thread
-completed and are resolved by re-dispatching the original message, so they
+The completion fallback reserves exactly one legacy reply shape:
+`{"error":"authentication_required","credential_name":"gitlab"}` with a valid
+credential name. To show an example, quote or fence it, or add an `example`
+field. Extra fields, duplicate keys and surrounding prose keep the response
+in assistant history without prompting. Actual tool failures may include
+diagnostic fields such as `message` (WI#1202).
+
+Authentication-fallback gates are exempt from the live-thread check: they are
+inserted after completion and resolved by re-dispatching the original message, so they
 remain listed until expiry. Terminal turn outcomes synchronously drain that
 thread's turn-bound gates, including already-expired entries, while paused
 turns keep their gates (WI#473). The 60-second pending-gate sweep remains the

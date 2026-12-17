@@ -13,6 +13,7 @@ use lunarwing_engine::{EventKind, ThreadOutcome};
 
 use crate::agent::Agent;
 use crate::agent::response_delivery::ResponseDelivery;
+use crate::bridge::effect_adapter::validated_auth_credential;
 use crate::channels::{IncomingMessage, MessageLifecycle, StatusUpdate, TurnOutcome};
 use crate::error::Error;
 use crate::gate::pending::PendingGate;
@@ -830,20 +831,23 @@ impl TurnCompletion {
     }
 }
 
-/// A mention of the marker alone is ordinary text, never a hook exemption or
-/// a request to store a credential named "unknown".
+/// WI#1202: only the exact two-field legacy request is reserved in completed
+/// text. Extra fields (even a tool-style `message`) leave an ordinary reply.
 fn auth_fallback_credential(text: &str) -> Option<String> {
-    if !text.contains("authentication_required") {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CompletionRequest {
+        error: String,
+        credential_name: String,
+    }
+
+    let payload = text.trim();
+    // A positional array can deserialize into a struct too.
+    if !payload.starts_with('{') {
         return None;
     }
-    text.split_once("credential_name")?
-        .1
-        .split(['"', '\'', '`'])
-        .find(|part| !part.is_empty() && !part.contains(':') && !part.contains(' '))
-        .filter(|name| {
-            name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-        .map(str::to_string)
+    let request: CompletionRequest = serde_json::from_str(payload).ok()?;
+    validated_auth_credential(&request.error, request.credential_name)
 }
 
 #[cfg(test)]

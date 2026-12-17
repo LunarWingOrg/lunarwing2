@@ -2074,15 +2074,17 @@ fn parse_cadence_with_secret(
     Ok(cadence)
 }
 
+/// Tool failures can carry extra diagnostic fields such as `message`.
+/// Completed assistant text has a separate, stricter contract (WI#1202).
+#[derive(serde::Deserialize)]
+struct ToolAuthFailure {
+    error: String,
+    credential_name: String,
+}
+
 /// Accept one complete failure object, optionally inside the tool's own
 /// legacy display envelope. Never scan diagnostic prose or action names.
 pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct AuthFailure {
-        error: String,
-        credential_name: String,
-    }
-
     let text = error.trim();
     let reason = if let Some(rest) = text.strip_prefix("Tool '") {
         rest.strip_prefix(tool)?.strip_prefix("' failed: ")?
@@ -2094,12 +2096,16 @@ pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String>
         .or_else(|| reason.strip_prefix("execution failed: "))
         .unwrap_or(reason)
         .trim_start();
+    // Serde also accepts positional arrays for structs.
     if !payload.starts_with('{') {
         return None;
     }
-    let failure: AuthFailure = serde_json::from_str(payload).ok()?;
-    let name = failure.credential_name;
-    (failure.error == "authentication_required"
+    let failure: ToolAuthFailure = serde_json::from_str(payload).ok()?;
+    validated_auth_credential(&failure.error, failure.credential_name)
+}
+
+pub(super) fn validated_auth_credential(error: &str, name: String) -> Option<String> {
+    (error == "authentication_required"
         && (1..=64).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     .then_some(name)
