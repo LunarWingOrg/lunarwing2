@@ -13,7 +13,7 @@ use lunarwing_engine::{EventKind, ThreadOutcome};
 
 use crate::agent::Agent;
 use crate::agent::response_delivery::ResponseDelivery;
-use crate::bridge::effect_adapter::standalone_auth_failure_credential;
+use crate::bridge::effect_adapter::validated_auth_credential;
 use crate::channels::{IncomingMessage, MessageLifecycle, StatusUpdate, TurnOutcome};
 use crate::error::Error;
 use crate::gate::pending::PendingGate;
@@ -831,12 +831,23 @@ impl TurnCompletion {
     }
 }
 
-/// WI#1202: a completed turn that merely explains, quotes or fences an
-/// authentication error is ordinary assistant text. Only a reply that *is* a
-/// complete standalone failure object requests a credential, so the reply and
-/// its assistant history survive and no gate is inserted or restored.
+/// WI#1202: only the exact two-field legacy request is reserved in completed
+/// text. Extra fields (even a tool-style `message`) leave an ordinary reply.
 fn auth_fallback_credential(text: &str) -> Option<String> {
-    standalone_auth_failure_credential(text)
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CompletionRequest {
+        error: String,
+        credential_name: String,
+    }
+
+    let payload = text.trim();
+    // A positional array can deserialize into a struct too.
+    if !payload.starts_with('{') {
+        return None;
+    }
+    let request: CompletionRequest = serde_json::from_str(payload).ok()?;
+    validated_auth_credential(&request.error, request.credential_name)
 }
 
 #[cfg(test)]

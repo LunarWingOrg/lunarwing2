@@ -1714,6 +1714,42 @@ fn only_a_standalone_auth_failure_object_is_a_credential_request() {
     );
 }
 
+const AUTH_EXAMPLES: [&str; 3] = [
+    r#"{"example":true,"error":"authentication_required","credential_name":"gitlab"}"#,
+    r#"{"kind":"documentation","error":"authentication_required","credential_name":"gitlab","message":"Example only."}"#,
+    r#"{"error":"authentication_required","credential_name":"gitlab","message":"Use auth_setup"}"#,
+];
+
+/// A whole JSON example must survive the foreground path as an ordinary reply.
+#[tokio::test]
+async fn standalone_auth_examples_preserve_foreground_replies() {
+    for example in AUTH_EXAMPLES {
+        let rig = Rig::new(Some(example), None).await;
+        let state = rig.turn.state.clone();
+        let cid = rig.turn.conversation_id;
+        rig.llm.release.notify_one();
+        let reply = rig
+            .turn
+            .await_outcome(rig.events, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(reply.as_deref(), Some(example));
+        assert_eq!(agent_history_of(&state, cid).await, vec![example]);
+        assert!(
+            !rig.statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|status| matches!(status, StatusUpdate::AuthRequired { .. }))
+        );
+        assert!(state.pending_gates.list_all().await.is_empty());
+        let restored = crate::gate::store::PendingGateStore::new(Some(Arc::new(
+            crate::gate::persistence::FileGatePersistence::new(rig._disk.path().join("gates.json")),
+        )));
+        assert_eq!(restored.restore_from_persistence().await.unwrap(), 0);
+    }
+}
+
 /// WI#1202: a completed explanation must stay ordinary text through late
 /// delivery — one reply, one assistant history entry, no prompt, no pending
 /// entry and nothing restorable from persistence.
@@ -1724,7 +1760,10 @@ async fn a_completed_explanation_never_becomes_an_authentication_request() {
         "```json\n{\"error\":\"authentication_required\",\"credential_name\":\"gitlab\"}\n```",
         r#"{"error":"timeout","message":"authentication_required","credential_name":"gitlab"}"#,
         "A mention of authentication_required alone.",
-    ] {
+    ]
+    .into_iter()
+    .chain(AUTH_EXAMPLES)
+    {
         let rig = Rig::new(Some(explanation), None).await;
         let state = rig.turn.state.clone();
         let cid = rig.turn.conversation_id;

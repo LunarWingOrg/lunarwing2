@@ -2074,13 +2074,10 @@ fn parse_cadence_with_secret(
     Ok(cadence)
 }
 
-/// The only authentication-failure shape this boundary accepts: a complete
-/// standalone object whose own `error` is exactly `authentication_required`
-/// and whose own top-level `credential_name` is a usable credential name.
-/// An object that merely mentions the marker in some other field is not a
-/// request, so a diagnostic or an example never opens an authentication gate.
+/// Tool failures can carry extra diagnostic fields such as `message`.
+/// Completed assistant text has a separate, stricter contract (WI#1202).
 #[derive(serde::Deserialize)]
-struct AuthFailure {
+struct ToolAuthFailure {
     error: String,
     credential_name: String,
 }
@@ -2099,24 +2096,16 @@ pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String>
         .or_else(|| reason.strip_prefix("execution failed: "))
         .unwrap_or(reason)
         .trim_start();
-    standalone_auth_failure_credential(payload)
-}
-
-/// WI#1202: the marker plus a credential label anywhere in prose is not a
-/// request. Only a whole payload that *is* the failure object qualifies, so a
-/// completed explanation, a fenced example or an unrelated diagnostic stays
-/// ordinary text. Prose that merely quotes the object is rejected here because
-/// `serde_json::from_str` demands the entire payload.
-pub(super) fn standalone_auth_failure_credential(payload: &str) -> Option<String> {
-    let payload = payload.trim();
-    // `serde` also reads a struct from a positional array, so an array such as
-    // `["authentication_required","gitlab"]` must be refused before it parses.
+    // Serde also accepts positional arrays for structs.
     if !payload.starts_with('{') {
         return None;
     }
-    let failure: AuthFailure = serde_json::from_str(payload).ok()?;
-    let name = failure.credential_name;
-    (failure.error == "authentication_required"
+    let failure: ToolAuthFailure = serde_json::from_str(payload).ok()?;
+    validated_auth_credential(&failure.error, failure.credential_name)
+}
+
+pub(super) fn validated_auth_credential(error: &str, name: String) -> Option<String> {
+    (error == "authentication_required"
         && (1..=64).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     .then_some(name)
