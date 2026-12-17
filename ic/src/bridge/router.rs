@@ -38,8 +38,8 @@ use crate::extensions::naming::legacy_extension_alias;
 use crate::gate::pending::{PendingGate, PendingGateKey};
 use crate::gate::wait_analytics::GateWaitOutcome;
 use crate::history::roles::{
-    ASSISTANT_ROLE, EngineRole, INTERRUPTED_ROLE, USER_ROLE, classify_engine_role,
-    is_bookkeeping_role,
+    ASSISTANT_ROLE, EngineRole, INTERRUPTED_ROLE, MISSION_NOTICE_ROLE, USER_ROLE,
+    classify_engine_role, is_bookkeeping_role,
 };
 use crate::tools::builtin::image_gen::{GeneratedImage, is_image_tool_name};
 
@@ -4571,13 +4571,19 @@ async fn handle_mission_notification(
     // Write to v1 DB so the history API shows the mission result.
     // Use the "assistant" conversation for the user on the first channel that
     // accepted the broadcast (WI#1060: history mirrors actual acceptance).
+    //
+    // WI#1210: the notice is an independent event, never the answer to a
+    // pending question on this conversation, so it gets its own durable role.
+    // An `assistant` row here would be adopted by adjacency as the response
+    // of whatever turn is still running, orphaning that turn's real answer and
+    // tool transcript.
     if let Some(db) = db
         && let Ok(conv_id) = db
             .get_or_create_assistant_conversation(&notif.user_id, &history_channel)
             .await
     {
         let _ = db
-            .add_conversation_message(conv_id, ASSISTANT_ROLE, &accepted_text)
+            .add_conversation_message(conv_id, MISSION_NOTICE_ROLE, &accepted_text)
             .await;
     }
 }
