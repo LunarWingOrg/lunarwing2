@@ -182,12 +182,14 @@ async fn record_marker(db: &dyn crate::db::Database, v1_conversation_id: Uuid) {
 
 /// Map v1 rows to importable conversation entries.
 ///
-/// Only conversation roles ([`crate::history::roles::CONVERSATION_ROLES`]) are
-/// context. `tool_calls`, `interrupted`, `turn_recovery`, and any other v1
-/// bookkeeping role are skipped: the engine does not replay them, and
-/// importing them would put non-conversational text into the seeded history.
-/// The caller has already bounded the rows to those created before the surface
-/// cutoff.
+/// Only conversation roles ([`crate::history::roles::CONVERSATION_ROLES`]) and
+/// mission notices are context; a notice is assistant-authored text that was
+/// replayed as such before WI#1210 gave it its own durable role, so it stays
+/// importable as agent text. `tool_calls`, `interrupted`, `turn_recovery`, and
+/// any other v1 bookkeeping role are skipped: the engine does not replay them,
+/// and importing them would put non-conversational text into the seeded
+/// history. The caller has already bounded the rows to those created before the
+/// surface cutoff.
 fn importable_entries(rows: Vec<crate::history::ConversationMessage>) -> Vec<ConversationEntry> {
     rows.into_iter()
         .filter_map(|row| match classify_conversation_role(&row.role) {
@@ -195,10 +197,9 @@ fn importable_entries(rows: Vec<crate::history::ConversationMessage>) -> Vec<Con
                 &row.content,
                 row.created_at,
             )),
-            ConversationRole::Assistant => Some(ConversationEntry::imported_agent(
-                &row.content,
-                row.created_at,
-            )),
+            ConversationRole::Assistant | ConversationRole::Notice => {
+                Some(ConversationEntry::imported_agent(&row.content, row.created_at))
+            }
             ConversationRole::ToolCalls | ConversationRole::Marker | ConversationRole::Unknown => {
                 None
             }
@@ -225,10 +226,11 @@ mod tests {
     }
 
     #[test]
-    fn only_user_and_assistant_rows_are_imported() {
+    fn only_user_assistant_and_notice_rows_are_imported() {
         let now = Utc::now();
         // Built from the census: a new durable role automatically exercises
-        // this filter, and only conversation roles may come through.
+        // this filter, and only conversation roles plus notices may come
+        // through.
         let rows: Vec<_> = crate::history::roles::ALL_ROLES
             .iter()
             .enumerate()
@@ -244,13 +246,22 @@ mod tests {
         let entries = importable_entries(rows);
 
         let contents: Vec<&str> = entries.iter().map(|e| e.content.as_str()).collect();
-        assert_eq!(contents, ["user content", "assistant content"]);
+        assert_eq!(
+            contents,
+            ["user content", "assistant content", "mission_notice content"]
+        );
         assert!(matches!(
             entries[0].sender,
             lunarwing_engine::EntrySender::User
         ));
         assert!(matches!(
             entries[1].sender,
+            lunarwing_engine::EntrySender::ImportedAgent
+        ));
+        // A notice is assistant-authored text: it keeps its pre-WI#1210
+        // import behaviour rather than silently dropping out of context.
+        assert!(matches!(
+            entries[2].sender,
             lunarwing_engine::EntrySender::ImportedAgent
         ));
         assert_eq!(entries[0].metadata["imported_from"], "v1");
