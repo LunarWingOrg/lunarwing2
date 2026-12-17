@@ -3774,7 +3774,7 @@ mod tests {
 
         assert!(
             matches!(
-                outcome,
+                &outcome,
                 ThreadOutcome::Completed { response: Some(answer) }
                     if answer == "The workspace was empty."
             ),
