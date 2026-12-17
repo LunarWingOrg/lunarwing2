@@ -4199,6 +4199,32 @@ FINAL(ok)
             ("`memory_read` succeeded.", "{}", true),
             ("**memory_read** succeeded.", all_true, false),
             (
+                "I successfully **read** memory_read.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            ("I successfully `read` memory_read.", all_true, false),
+            (
+                "I successfully **wrote** memory_write.",
+                r#"{"memory_write": False}"#,
+                true,
+            ),
+            (
+                "I successfully wrote memory_write and read the memory entry.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            (
+                "I successfully wrote memory_write and read the memory entry.",
+                r#"{"memory_write": True, "memory_read": True}"#,
+                false,
+            ),
+            (
+                "I successfully wrote memory_write and I read the memory entry.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            (
                 "I successfully wrote memory_write / successfully read the memory entry.",
                 r#"{"memory_write": True, "memory_read": False}"#,
                 true,

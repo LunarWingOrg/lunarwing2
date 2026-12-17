@@ -276,25 +276,49 @@ MEMORY_CLAIM_PHRASES = {
 # break character, or a clause bounded by a coordinating word.
 MEMORY_CLAUSE_BREAK_CHARS = ".;,\n"
 MEMORY_CLAUSE_BREAK_WORDS = ("and", "but", "then", "while", "also", "plus")
+MEMORY_COMPLETION_VERBS = (
+    "wrote", "written", "saved", "created", "added", "updated",
+    "read", "retrieved", "searched", "deleted",
+)
 
 
 def memory_claim_clauses(lower):
-    """Keep a clause boundary even when punctuation touches both words."""
+    """Split lowercased prose into (clause, may_share_adverb) pairs.
+
+    Every punctuation boundary remains a boundary even without whitespace.
+    A coordinating break lets the next clause inherit a preceding
+    ``successfully`` for a coordinated completion verb.
+    """
     text = lower
     for char in MEMORY_CLAUSE_BREAK_CHARS:
-        text = text.replace(char, " . ")
+        text = text.replace(char, " <join> " if char in ";," else " <end> ")
     clauses = []
     current = []
     for word in text.split():
-        if word == "." or word in MEMORY_CLAUSE_BREAK_WORDS:
+        if word in ("<join>", "<end>"):
             if current:
-                clauses.append(" ".join(current))
+                clauses.append((" ".join(current), word == "<join>"))
+                current = []
+            continue
+        if word in MEMORY_CLAUSE_BREAK_WORDS:
+            if current:
+                clauses.append((" ".join(current), True))
                 current = []
             continue
         current.append(word)
     if current:
-        clauses.append(" ".join(current))
+        clauses.append((" ".join(current), False))
     return clauses
+
+
+def starts_shared_completion(words):
+    """Whether a clause starts with a completion verb that can share an adverb."""
+    start = 1 if words and words[0] in ("i", "we") else 0
+    return (
+        start < len(words)
+        and words[start] in MEMORY_COMPLETION_VERBS
+        and ("memory" in words or any(name in words for name in MEMORY_ACTIONS))
+    )
 
 
 def unsupported_memory_claim(lower, memory_outcomes):
@@ -304,7 +328,8 @@ def unsupported_memory_claim(lower, memory_outcomes):
     a clause that names an operation checks that operation's bit, and an
     unnamed clause checks the bit of the action it claims. Naming two
     actions, or naming one while mentioning a second, is no longer a
-    rejection by itself.
+    rejection by itself. Markdown wrappers are ignored in claim words and
+    a coordinated completion verb can inherit a preceding ``successfully``.
     """
     if memory_outcomes is None:
         # Ordinary turns have no outcome evidence. Keep their original nudge
@@ -314,8 +339,14 @@ def unsupported_memory_claim(lower, memory_outcomes):
                 return True
         return False
 
-    for clause in memory_claim_clauses(lower):
-        words = [word.strip(".,:;!?()[]{}'`*") for word in clause.split()]
+    share_success = False
+    for clause, share_next in memory_claim_clauses(lower):
+        words = [word.strip(".,:;!?()[]{}'`*_") for word in clause.split()]
+        normalized = " ".join(words)
+        claim_text = normalized
+        if share_success and starts_shared_completion(words):
+            start = 1 if words[0] in ("i", "we") else 0
+            claim_text = "successfully " + " ".join(words[start:])
         # "memory_read succeeded" is a positive claim even without a verb
         # phrase like "successfully read". A mere mention supplies no claim.
         for i in range(1, len(words)):
@@ -325,16 +356,16 @@ def unsupported_memory_claim(lower, memory_outcomes):
                 return True
 
         claims = [name for name, phrases in MEMORY_CLAIM_PHRASES.items()
-                  if any(phrase in clause for phrase in phrases)]
-        if not claims:
-            continue
-        named = [name for name in MEMORY_ACTIONS if name in words]
-        if named and not any(name in named for name in claims):
-            return True
-        # A matching named operation cannot vouch for an unnamed claim in
-        # the same clause. Each verb needs its own successful outcome.
-        if any(memory_outcomes.get(name) is not True for name in claims):
-            return True
+                  if any(phrase in claim_text for phrase in phrases)]
+        if claims:
+            named = [name for name in MEMORY_ACTIONS if name in words]
+            if named and not any(name in named for name in claims):
+                return True
+            # A matching named operation cannot vouch for an unnamed claim in
+            # the same clause. Each verb needs its own successful outcome.
+            if any(memory_outcomes.get(name) is not True for name in claims):
+                return True
+        share_success = share_next and "successfully" in words
     return False
 
 

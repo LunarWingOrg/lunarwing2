@@ -581,9 +581,12 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   failed action is allowed. A swapped pairing such as “successfully read with
   `memory_write`” stays unsupported even when both operations succeeded.
   Backticks, emphasis and parentheses around an operation preserve its name.
-  Success flags cannot substantiate output details or a blanket claim that
-  all steps succeeded. Delete phrases are checked only on the forced
-  follow-up, so ordinary explanations keep their existing behavior. This check keeps only
+  Markdown wrappers are also stripped before matching the completion wording,
+  and a coordinated completion verb can share an immediately preceding
+  `successfully` within the same clause chain. Success flags cannot
+  substantiate output details or a blanket claim that all steps succeeded.
+  Delete phrases are checked only on the forced follow-up, so ordinary
+  explanations keep their existing behavior. This check keeps only
   per-operation success flags across an in-turn checkpoint; a fresh turn, gate
   resume or user injection clears them. Empty answers, actions and repeated
   slips retain the original terminal outcome.

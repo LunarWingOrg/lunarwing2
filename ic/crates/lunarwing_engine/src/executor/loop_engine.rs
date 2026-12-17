@@ -3541,6 +3541,8 @@ mod tests {
         let mixed = "I successfully wrote memory_write, but memory_search failed.";
         let separate = "I successfully wrote memory_write. I successfully read the memory entry.";
         let explicit = "I successfully wrote memory_write; memory_read succeeded too.";
+        let formatted = "I successfully **read** memory_read.";
+        let coordinated = "I successfully wrote memory_write and read the memory entry.";
         let swapped =
             "I successfully read with memory_write and successfully wrote with memory_read.";
         let unnamed = "I successfully wrote the memory entry.";
@@ -3553,6 +3555,11 @@ mod tests {
             (false, false, separate, true),
             (false, true, explicit, false),
             (false, false, explicit, true),
+            (false, true, formatted, false),
+            (false, false, formatted, true),
+            (false, true, coordinated, false),
+            (false, false, coordinated, true),
+            (true, false, coordinated, false),
             (
                 false,
                 false,
