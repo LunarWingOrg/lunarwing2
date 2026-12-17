@@ -1741,7 +1741,10 @@ async fn a_completed_explanation_never_becomes_an_authentication_request() {
         let replies = rig.replies.lock().unwrap().clone();
         assert_eq!(replies.len(), 1, "{explanation}");
         assert_eq!(replies[0].1.content, explanation);
-        assert_eq!(agent_history_of(&state, cid).await, vec![explanation.to_string()]);
+        assert_eq!(
+            agent_history_of(&state, cid).await,
+            vec![explanation.to_string()]
+        );
         assert!(
             !rig.statuses
                 .lock()
@@ -1847,8 +1850,14 @@ async fn a_duplicate_completion_prompts_only_once() {
 
     // The gate sentinel is the empty string; the second claim returns it
     // without recording a second outcome, history entry or prompt.
-    assert_eq!(rig.turn.complete_once(request.clone()).await.unwrap(), Some(String::new()));
-    assert_eq!(rig.turn.complete_once(request).await.unwrap(), Some(String::new()));
+    assert_eq!(
+        rig.turn.complete_once(request.clone()).await.unwrap(),
+        Some(String::new())
+    );
+    assert_eq!(
+        rig.turn.complete_once(request).await.unwrap(),
+        Some(String::new())
+    );
     assert!(agent_history(&rig).await.is_empty());
 
     assert_eq!(state.pending_gates.list_for_user("alice").await.len(), 1);
@@ -1899,7 +1908,8 @@ async fn a_rejected_standalone_request_prompts_nothing() {
 #[tokio::test]
 async fn an_explanation_leaves_no_gate_for_termination_cleanup() {
     let rig = Rig::new(None, None).await;
-    let explanation = r#"For example: {"error":"authentication_required","credential_name":"gitlab"}"#;
+    let explanation =
+        r#"For example: {"error":"authentication_required","credential_name":"gitlab"}"#;
     rig.turn
         .complete(ThreadOutcome::Completed {
             response: Some(explanation.into()),
