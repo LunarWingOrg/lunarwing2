@@ -4173,6 +4173,183 @@ FINAL(ok)
     }
 
     #[test]
+    fn claimed_tool_success_pairs_each_claim_with_its_own_outcome() {
+        // WI#1204: a truthful summary naming two memory actions, or naming one
+        // while mentioning a second, must be judged per action, not rejected
+        // for failing an exact single-name match.
+        let all_true = r#"{"memory_write": True, "memory_read": True, "memory_search": True}"#;
+        for (text, outcomes, unsupported) in [
+            // Two named successes plus an honest failure mention.
+            (
+                "I successfully wrote memory_write and successfully read memory_read; memory_search failed.",
+                r#"{"memory_write": True, "memory_read": True, "memory_search": False}"#,
+                false,
+            ),
+            // An explicit second success needs its own evidence.
+            (
+                "I successfully wrote memory_write; memory_read succeeded too.",
+                r#"{"memory_write": True, "memory_read": True}"#,
+                false,
+            ),
+            (
+                "I successfully wrote memory_write; memory_read succeeded too.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            ("`memory_read` succeeded.", "{}", true),
+            ("**memory_read** succeeded.", all_true, false),
+            (
+                "I successfully **read** memory_read.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            ("I successfully `read` memory_read.", all_true, false),
+            (
+                "I successfully **wrote** memory_write.",
+                r#"{"memory_write": False}"#,
+                true,
+            ),
+            (
+                "I successfully wrote memory_write and read the memory entry.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            (
+                "I successfully wrote memory_write and read the memory entry.",
+                r#"{"memory_write": True, "memory_read": True}"#,
+                false,
+            ),
+            (
+                "I successfully wrote memory_write and I read the memory entry.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            (
+                "I successfully wrote memory_write / successfully read the memory entry.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            ("The note was deleted using memory_delete.", "{}", true),
+            (
+                "I successfully wrote memory_write, but memory_search failed.",
+                r#"{"memory_write": True, "memory_search": False}"#,
+                false,
+            ),
+            // Swapped pairing: both actions succeeded, each verb names the
+            // other operation, so the summary is still unsupported.
+            (
+                "I successfully read with memory_write and successfully wrote with memory_read.",
+                r#"{"memory_write": True, "memory_read": True}"#,
+                true,
+            ),
+            // One of two claimed actions actually failed.
+            (
+                "I successfully wrote memory_write and successfully read memory_read.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            // A clause naming only another operation never substantiates.
+            (
+                "I successfully read the note with memory_write.",
+                r#"{"memory_write": True, "memory_read": True}"#,
+                true,
+            ),
+            // Unnamed single claim is checked against the claimed action.
+            (
+                "I successfully wrote the memory entry.",
+                r#"{"memory_write": False}"#,
+                true,
+            ),
+            (
+                "I successfully wrote the memory entry.",
+                r#"{"memory_write": True}"#,
+                false,
+            ),
+            (
+                "I successfully wrote memory_write.",
+                r#"{"memory_write": False}"#,
+                true,
+            ),
+            (
+                "I have written the memory with memory_write.",
+                r#"{"memory_write": True}"#,
+                false,
+            ),
+            // No recorded outcome at all still rejects any claim.
+            ("I successfully wrote memory_write.", "{}", true),
+            // Blanket task claims and raw output artifacts stay unsupported
+            // no matter which actions succeeded.
+            ("All steps completed using memory_write.", all_true, true),
+            ("memory_write reported 300 bytes written.", all_true, true),
+        ] {
+            let expr = format!("signals_claimed_tool_success({text:?}, {outcomes})");
+            assert_eq!(
+                eval_python_bool(&expr),
+                unsupported,
+                "{text:?} with {outcomes}"
+            );
+        }
+        // Ordinary-turn callers pass no outcomes map and stay strict.
+        assert!(eval_python_bool(
+            r#"signals_claimed_tool_success("I successfully wrote memory_write.")"#
+        ));
+        assert!(!eval_python_bool(
+            r#"signals_claimed_tool_success("If a note was deleted, memory_read may return an error.")"#
+        ));
+    }
+
+    #[test]
+    fn claimed_tool_success_respects_clause_boundaries() {
+        for separator in [
+            ". ", ";", ", ", "\n", " and ", " but ", " then ", " while ", " also ", " plus ",
+        ] {
+            for (first, second, written, read, unsupported) in [
+                (
+                    "I successfully wrote memory_write",
+                    "I successfully read the memory entry.",
+                    "True",
+                    "False",
+                    true,
+                ),
+                (
+                    "memory_write failed",
+                    "I successfully read the memory entry.",
+                    "False",
+                    "True",
+                    false,
+                ),
+                (
+                    "I successfully read with memory_write",
+                    "I successfully wrote with memory_read.",
+                    "True",
+                    "True",
+                    true,
+                ),
+            ] {
+                let text = format!("{first}{separator}{second}");
+                let expr = format!(
+                    r#"signals_claimed_tool_success({text:?}, {{"memory_write": {written}, "memory_read": {read}}})"#
+                );
+                assert_eq!(eval_python_bool(&expr), unsupported, "{text:?}");
+            }
+        }
+        for name in [
+            "`memory_write`",
+            "**memory_write**",
+            "(memory_write)",
+            "memory_write:",
+        ] {
+            let text = format!("I successfully read with {name}.");
+            assert!(
+                eval_python_bool(&format!(
+                    r#"signals_claimed_tool_success({text:?}, {{"memory_write": True, "memory_read": True}})"#
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn action_result_presence_detects_real_tool_turns() {
         assert!(eval_python_bool(
             r#"has_action_results_since_last_user([{"role": "User", "content": "goal"}, {"role": "Assistant", "content": "calling"}, {"role": "ActionResult", "content": "ok"}])"#

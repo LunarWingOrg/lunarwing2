@@ -255,6 +255,120 @@ MEMORY_ACTIONS = (
 )
 
 
+MEMORY_CLAIM_PHRASES = {
+    "memory_write": (
+        "successfully wrote", "successfully written", "successfully saved",
+        "successfully created", "successfully added", "successfully updated",
+        "i've written", "i have written", "i've saved", "i have saved",
+        "i've created", "i have created", "i've added", "i have added",
+        "i've updated", "i have updated", "wrote the document", "saved the document",
+        "has been written", "has been saved", "has been created",
+        "was written", "was saved", "was stored", "was persisted",
+    ),
+    "memory_read": ("successfully read", "successfully retrieved", "i've read",
+                    "i have read", "was retrieved"),
+    "memory_search": ("successfully searched",),
+    "memory_delete": ("successfully deleted", "was deleted", "i have deleted"),
+}
+
+# A truthful multi-action summary pairs each completion verb with its own
+# operation, so pairing is decided inside one clause: a clause ending in a
+# break character, or a clause bounded by a coordinating word.
+MEMORY_CLAUSE_BREAK_CHARS = ".;,\n"
+MEMORY_CLAUSE_BREAK_WORDS = ("and", "but", "then", "while", "also", "plus")
+MEMORY_COMPLETION_VERBS = (
+    "wrote", "written", "saved", "created", "added", "updated",
+    "read", "retrieved", "searched", "deleted",
+)
+
+
+def memory_claim_clauses(lower):
+    """Split lowercased prose into (clause, may_share_adverb) pairs.
+
+    Every punctuation boundary remains a boundary even without whitespace.
+    A coordinating break lets the next clause inherit a preceding
+    ``successfully`` for a coordinated completion verb.
+    """
+    text = lower
+    for char in MEMORY_CLAUSE_BREAK_CHARS:
+        text = text.replace(char, " <join> " if char in ";," else " <end> ")
+    clauses = []
+    current = []
+    for word in text.split():
+        if word in ("<join>", "<end>"):
+            if current:
+                clauses.append((" ".join(current), word == "<join>"))
+                current = []
+            continue
+        if word in MEMORY_CLAUSE_BREAK_WORDS:
+            if current:
+                clauses.append((" ".join(current), True))
+                current = []
+            continue
+        current.append(word)
+    if current:
+        clauses.append((" ".join(current), False))
+    return clauses
+
+
+def starts_shared_completion(words):
+    """Whether a clause starts with a completion verb that can share an adverb."""
+    start = 1 if words and words[0] in ("i", "we") else 0
+    return (
+        start < len(words)
+        and words[start] in MEMORY_COMPLETION_VERBS
+        and ("memory" in words or any(name in words for name in MEMORY_ACTIONS))
+    )
+
+
+def unsupported_memory_claim(lower, memory_outcomes):
+    """True when any clause claims a memory action that did not succeed.
+
+    Every claimed action is judged on its own against ``memory_outcomes``:
+    a clause that names an operation checks that operation's bit, and an
+    unnamed clause checks the bit of the action it claims. Naming two
+    actions, or naming one while mentioning a second, is no longer a
+    rejection by itself. Markdown wrappers are ignored in claim words and
+    a coordinated completion verb can inherit a preceding ``successfully``.
+    """
+    if memory_outcomes is None:
+        # Ordinary turns have no outcome evidence. Keep their original nudge
+        # vocabulary; delete wording is common in conditional explanations.
+        for name, phrases in MEMORY_CLAIM_PHRASES.items():
+            if name != "memory_delete" and any(phrase in lower for phrase in phrases):
+                return True
+        return False
+
+    share_success = False
+    for clause, share_next in memory_claim_clauses(lower):
+        words = [word.strip(".,:;!?()[]{}'`*_") for word in clause.split()]
+        normalized = " ".join(words)
+        claim_text = normalized
+        if share_success and starts_shared_completion(words):
+            start = 1 if words[0] in ("i", "we") else 0
+            claim_text = "successfully " + " ".join(words[start:])
+        # "memory_read succeeded" is a positive claim even without a verb
+        # phrase like "successfully read". A mere mention supplies no claim.
+        for i in range(1, len(words)):
+            name = words[i - 1]
+            if (words[i] == "succeeded" and name in MEMORY_ACTIONS
+                    and memory_outcomes.get(name) is not True):
+                return True
+
+        claims = [name for name, phrases in MEMORY_CLAIM_PHRASES.items()
+                  if any(phrase in claim_text for phrase in phrases)]
+        if claims:
+            named = [name for name in MEMORY_ACTIONS if name in words]
+            if named and not any(name in named for name in claims):
+                return True
+            # A matching named operation cannot vouch for an unnamed claim in
+            # the same clause. Each verb needs its own successful outcome.
+            if any(memory_outcomes.get(name) is not True for name in claims):
+                return True
+        share_success = share_next and "successfully" in words
+    return False
+
+
 def signals_claimed_tool_success(text, memory_outcomes=None):
     """Detect unsupported tool/memory results in prose.
 
@@ -279,7 +393,12 @@ def signals_claimed_tool_success(text, memory_outcomes=None):
 
     lower = lower.replace("memory write", "memory_write")
     if not any(name in lower for name in MEMORY_ACTIONS + ("memory/",)):
-        return False
+        # An unnamed claim ("I successfully wrote the memory entry.") still
+        # has to be judged against the recorded bits when an outcomes map is
+        # supplied. The ordinary-turn callers pass no map and keep the
+        # stricter tool-mention gate.
+        if memory_outcomes is None or "memory" not in lower:
+            return False
     # An action's success bit cannot substantiate a raw output artifact
     # above, or a claim about completion of the entire task.
     task_claims = [
@@ -289,32 +408,7 @@ def signals_claimed_tool_success(text, memory_outcomes=None):
     ]
     if any(claim in lower for claim in task_claims):
         return True
-    claims = {
-        "memory_write": (
-            "successfully wrote", "successfully written", "successfully saved",
-            "successfully created", "successfully added", "successfully updated",
-            "i've written", "i have written", "i've saved", "i have saved",
-            "i've created", "i have created", "i've added", "i have added",
-            "i've updated", "i have updated", "wrote the document", "saved the document",
-            "has been written", "has been saved", "has been created",
-            "was written", "was saved", "was stored", "was persisted",
-        ),
-        "memory_read": ("successfully read", "successfully retrieved", "i've read",
-                        "i have read", "was retrieved"),
-        "memory_search": ("successfully searched",),
-    }
-    if memory_outcomes is not None:
-        claims["memory_delete"] = ("successfully deleted", "was deleted", "i have deleted")
-    claimed = [name for name in claims if any(phrase in lower for phrase in claims[name])]
-    if not claimed:
-        return False
-    if not memory_outcomes or len(claimed) != 1:
-        return True
-    # The final nudge is itself a synthetic User message. Allow only an
-    # unambiguous summary naming the same operation as the completion verb.
-    words = [word.strip(".,:;!?()`*") for word in lower.split()]
-    named = [name for name in MEMORY_ACTIONS if name in words]
-    return named != claimed or memory_outcomes.get(claimed[0]) is not True
+    return unsupported_memory_claim(lower, memory_outcomes)
 
 
 def has_action_results_since_last_user(messages):
