@@ -72,13 +72,17 @@ pub struct CorrelatedEvent {
 ///
 /// `user_id = None` means the event is global (e.g. Heartbeat) and delivered
 /// to all subscribers. `user_id = Some(id)` means the event is only delivered
-/// to subscribers that match that user_id.
+/// to subscribers that match that user_id — plus, unless `owner_only` is set,
+/// unscoped subscribers.
 #[derive(Debug, Clone)]
 pub(crate) struct ScopedEvent {
     pub(crate) user_id: Option<String>,
     pub(crate) event: SseEvent,
     /// Ids merged into the SSE payload; `None` for uncorrelated broadcasts.
     pub(crate) correlation: Option<Correlation>,
+    /// When set, the event is delivered only to subscribers that match
+    /// `user_id` exactly; unscoped subscribers never see it.
+    pub(crate) owner_only: bool,
 }
 
 /// Manages SSE broadcast to all connected browser tabs.
@@ -153,11 +157,35 @@ impl SseManager {
         self.send(user_id, event.into(), Correlation::from_metadata(metadata));
     }
 
+    /// Broadcast an event that must reach one owner and nobody else.
+    ///
+    /// Unlike [`Self::broadcast_for_user`], an event sent this way is never visible to
+    /// an unscoped subscriber, and it is dropped outright when the owner is unknown
+    /// instead of falling back to global delivery. Use it for per-owner data (worker
+    /// job events) where a global fallback would hand the payload to every connected
+    /// user.
+    pub fn broadcast_owner_scoped(&self, user_id: Option<&str>, event: impl Into<SseEvent>) {
+        let Some(owner) = user_id.filter(|id| !id.is_empty()) else {
+            tracing::warn!(
+                event = event.into().event_name(),
+                "Dropping owner-scoped event with no known owner"
+            );
+            return;
+        };
+        let _ = self.tx.send(ScopedEvent {
+            user_id: Some(owner.to_string()),
+            event: event.into(),
+            correlation: None,
+            owner_only: true,
+        });
+    }
+
     fn send(&self, user_id: Option<&str>, event: SseEvent, correlation: Option<Correlation>) {
         let _ = self.tx.send(ScopedEvent {
             user_id: user_id.map(str::to_string),
             event,
             correlation,
+            owner_only: false,
         });
     }
 
@@ -247,7 +275,11 @@ impl SseManager {
     ) -> impl Stream<Item = CorrelatedEvent> + Send + Unpin + 'static + use<> {
         BroadcastStream::new(self.tx.subscribe()).filter_map(move |result| match result {
             Ok(scoped) => {
-                let visible = visible_to(user_id.as_deref(), scoped.user_id.as_deref());
+                let visible = visible_to(
+                    user_id.as_deref(),
+                    scoped.user_id.as_deref(),
+                    scoped.owner_only,
+                );
                 visible.then_some(CorrelatedEvent {
                     event: scoped.event,
                     correlation: scoped.correlation,
@@ -274,8 +306,15 @@ impl Default for SseManager {
 }
 
 /// Global events reach every subscriber, an unscoped subscriber receives every
-/// event, and a user-scoped event reaches only that user's subscribers.
-fn visible_to(subscriber: Option<&str>, scope: Option<&str>) -> bool {
+/// ordinary event, and a user-scoped event reaches only that user's subscribers.
+///
+/// An owner-only event (per-owner job data) is exempt from both fallbacks: it
+/// reaches a subscriber only on an exact identity match, so neither an unscoped
+/// subscriber nor a global scope can widen its audience.
+fn visible_to(subscriber: Option<&str>, scope: Option<&str>, owner_only: bool) -> bool {
+    if owner_only {
+        return matches!((subscriber, scope), (Some(subscriber), Some(scope)) if subscriber == scope);
+    }
     match (subscriber, scope) {
         (_, None) | (None, _) => true,
         (Some(subscriber), Some(scope)) => subscriber == scope,
@@ -508,6 +547,70 @@ mod tests {
         // Bob only gets the global heartbeat (alice's event was filtered)
         let e = bob.next().await.unwrap(); // safety: test-only
         assert!(matches!(e, SseEvent::Heartbeat)); // safety: test assertion
+    }
+
+    #[tokio::test]
+    async fn owner_scoped_events_never_reach_other_or_unscoped_subscribers() {
+        let manager = SseManager::new();
+        let mut alice = Box::pin(
+            manager
+                .subscribe_raw(Some("alice".to_string()))
+                .expect("subscribe"),
+        );
+        let mut bob = Box::pin(
+            manager
+                .subscribe_raw(Some("bob".to_string()))
+                .expect("subscribe"),
+        );
+        let mut unscoped = Box::pin(manager.subscribe_raw(None).expect("subscribe"));
+
+        manager.broadcast_owner_scoped(
+            Some("alice"),
+            SseEvent::JobStatus {
+                job_id: "job-1".to_string(),
+                message: "alice only".to_string(),
+            },
+        );
+        // Ordinary global delivery still reaches everyone.
+        manager.broadcast(SseEvent::Heartbeat);
+
+        // Positive owner control: alice keeps both events, in order.
+        assert!(matches!(
+            alice.next().await,
+            Some(SseEvent::JobStatus { .. })
+        ));
+        assert!(matches!(alice.next().await, Some(SseEvent::Heartbeat)));
+
+        // Bob and the unscoped subscriber see only the heartbeat, never job data.
+        assert!(matches!(bob.next().await, Some(SseEvent::Heartbeat)));
+        assert!(matches!(unscoped.next().await, Some(SseEvent::Heartbeat)));
+    }
+
+    #[tokio::test]
+    async fn owner_scoped_event_without_owner_is_dropped() {
+        let manager = SseManager::new();
+        let mut unscoped = Box::pin(manager.subscribe_raw(None).expect("subscribe"));
+        let mut alice = Box::pin(
+            manager
+                .subscribe_raw(Some("alice".to_string()))
+                .expect("subscribe"),
+        );
+
+        for missing in [None, Some("")] {
+            manager.broadcast_owner_scoped(
+                missing,
+                SseEvent::JobMessage {
+                    job_id: "job-1".to_string(),
+                    role: "assistant".to_string(),
+                    content: "private".to_string(),
+                },
+            );
+        }
+        manager.broadcast(SseEvent::Heartbeat);
+
+        // No global fallback: both subscribers get only the heartbeat.
+        assert!(matches!(unscoped.next().await, Some(SseEvent::Heartbeat)));
+        assert!(matches!(alice.next().await, Some(SseEvent::Heartbeat)));
     }
 
     // ---- Correlation (TUI design 8.3.1) ----
