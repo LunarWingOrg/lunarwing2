@@ -625,6 +625,97 @@ class BuildkitParserGoVersionTests(unittest.TestCase):
         version_check.assert_called_once()
 
 
+class WorkerPromotionTests(unittest.TestCase):
+    """Exercise the same entry point as the five protected jobs, offline."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "promote", ROOT / ".gitlab/scripts/promote-worker-image.py"
+        )
+        self.promotion = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.promotion)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(os.chdir, pathlib.Path.cwd())
+        os.chdir(directory.name)
+
+    def promote(self, worker, pin=None, *, reject=False, lane=None, inputs=None):
+        sha, upstream = "a" * 40, "b" * 40
+        digest, blob = "sha256:" + "c" * 64, "sha256:" + "d" * 64
+        tag = f"{sha}-12-1"
+        dest = f"v2.2.5.0-rc1-{lane or worker}"
+        name = f"worker-{worker}"
+        image = f"registry.invalid/group/{name}:{tag}"
+        pathlib.Path("worker-image.env").write_text(
+            f"WORKER_CANDIDATE_TAG={tag}\nWORKER_IMAGE_DIGEST={digest}\n"
+            f"WORKER_IMAGE_NAME={name}\nWORKER_IMAGE_REF={image}\n"
+            f"WORKER_REBUILD_DIGEST={digest}\nWORKER_REBUILD_REF={image}-rebuild\n"
+        )
+        if inputs is None:
+            inputs = f"source_ref  {upstream}\n"
+        pathlib.Path("worker-inputs.sha256").write_text(
+            f"source_sha  {sha}\n{inputs}{'e' * 64}  Dockerfile\n"
+        )
+        pathlib.Path("worker-sbom.cdx.json").write_text("{}")
+        pathlib.Path("worker-vulnerabilities.json").write_text(
+            json.dumps({"ArtifactName": f"{image}@{digest}", "Results": []})
+        )
+        labels = {"org.opencontainers.image.revision": sha}
+        if pin is not None:
+            labels["org.lunarwing.pebble.revision"] = pin
+        config = {"Labels": labels, "Healthcheck": {"Test": ["CMD", "true"]},
+                  "Entrypoint": ["/entrypoint"]}
+        evidence = pathlib.Path("worker-image-evidence.json")
+        evidence.unlink(missing_ok=True)
+        env = dict(CI_COMMIT_SHA=sha, CI_COMMIT_TAG="v2.2.5.0-rc1", CI_PIPELINE_ID="12",
+                   CI_COMMIT_REF_PROTECTED="true", CI_PIPELINE_SOURCE="push",
+                   WORKER_PROMOTION_TAG=dest, CI_REGISTRY="registry.invalid",
+                   CI_REGISTRY_USER="fixture", CI_REGISTRY_PASSWORD="fixture")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(self.promotion, "RegistryClient") as registry:
+            client = registry.return_value
+            client.manifest.return_value = (
+                json.dumps({"config": {"digest": blob}}).encode(),
+                {"Docker-Content-Digest": digest},
+            )
+            client.request.return_value = json.dumps({"config": config}).encode(), {}
+            if lane is not None:
+                with self.assertRaisesRegex(RuntimeError, "candidate worker"):
+                    self.promotion.promote()
+                registry.assert_not_called()
+                self.assertFalse(evidence.exists())
+                return
+            if reject:
+                with self.assertRaisesRegex(RuntimeError, "pebble"):
+                    self.promotion.promote()
+                client.manifest.assert_called_once_with(tag)
+                self.assertFalse(evidence.exists())
+            else:
+                self.promotion.promote()
+                self.assertEqual(client.manifest.call_args_list, [
+                    mock.call(tag), mock.call(dest, missing_ok=True)
+                ])
+                self.assertEqual(json.loads(evidence.read_text())["promotion_tag"], dest)
+            client.request.assert_called_once_with(f"blobs/{blob}")
+
+    def test_each_worker_reaches_the_idempotent_destination_check(self):
+        for worker in ("pebble", "opencode", "opencode2", "kimi", "lunardepth"):
+            with self.subTest(worker=worker):
+                self.promote(worker, "b" * 40 if worker == "pebble" else None)
+
+    def test_unverified_pebble_stops_before_destination_access(self):
+        for pin in (None, "a" * 40):
+            with self.subTest(pin=pin):
+                self.promote("pebble", pin, reject=True)
+        ref = "b" * 40
+        for inputs in ("", "source_ref  \n", f"source_ref  {ref}\nsource_ref  {'a' * 40}\n"):
+            with self.subTest(inputs=inputs):
+                self.promote("pebble", ref, reject=True, inputs=inputs)
+
+    def test_pebble_candidate_cannot_skip_its_pin_check_under_another_worker_tag(self):
+        self.promote("pebble", lane="kimi")
+
+
 class WorkerVersionPinTests(unittest.TestCase):
     """The worker pin cross-check must bind values to each worker's own case
     block (opencode and opencode2 share the OPENCODE_REF/OPENCODE_VERSION arg
@@ -654,10 +745,7 @@ class WorkerVersionPinTests(unittest.TestCase):
         lock.parent.mkdir(parents=True)
         lock.write_text('version = 4\n[[package]]\nname = "worker"\n', encoding="utf-8")
         lock_digest = hashlib.sha256(lock.read_bytes()).hexdigest()
-        self.dockerfiles["PEBBLE_DOCKERFILE"].write_text(
-            f"ARG PEBBLE_REF={self.PEBBLE_REF}\nARG PEBBLE_LOCK_SHA256={lock_digest}\n",
-            encoding="utf-8",
-        )
+        self.write_pebble_dockerfile(lock_digest=lock_digest)
         models = self.root / "opencode4lunarwing/models-dev/api.json"
         models.parent.mkdir(parents=True)
         self.write_models_snapshot('{\n "fixture": true\n}\n')
@@ -695,6 +783,30 @@ class WorkerVersionPinTests(unittest.TestCase):
             opencode2_ref=self.OPENCODE2_REF,
             opencode2_version="v2.1.2",
             kimi_version=self.KIMI_VERSION,
+        )
+
+    def write_pebble_dockerfile(self, lock_digest, ref=None, runtime_steps=None):
+        """WI#1200: pebble's runtime stage must re-declare PEBBLE_REF and
+        stamp it into the image, mirroring the shipped layout — a global ARG
+        plus a builder stage, and a runtime stage with the re-declaration,
+        the label and the ENV read."""
+        ref = ref or self.PEBBLE_REF
+        if runtime_steps is None:
+            runtime_steps = (
+                "ARG PEBBLE_REF\n"
+                'LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" '
+                'org.lunarwing.pebble.revision="${PEBBLE_REF}"\n'
+                'ENV PEBBLE_IMAGE_REF="${PEBBLE_REF}"\n'
+            )
+        body = (
+            f"FROM base AS builder\n"
+            "ARG PEBBLE_REF\n"
+            'RUN test "$(git rev-parse HEAD)" = "${PEBBLE_REF}"\n'
+            f"FROM base AS runtime\n{runtime_steps}"
+        )
+        self.dockerfiles["PEBBLE_DOCKERFILE"].write_text(
+            f"ARG PEBBLE_REF={ref}\nARG PEBBLE_LOCK_SHA256={lock_digest}\n{body}",
+            encoding="utf-8",
         )
 
     def write_kimi_dockerfile(self, version=None, source_ref=None, stages=None):
@@ -1216,6 +1328,82 @@ class WorkerVersionPinTests(unittest.TestCase):
             config.KIMI_DOCKERFILE.read_text(encoding="utf-8"), "KIMI_SOURCE_REF"
         )
         self.assertEqual(config.kimi_source_ref_map_errors(version, source_ref), [])
+
+    # WI#1200: pebble was the only lane whose runtime stage never re-declared
+    # its upstream pin, so the shipped image carried no recoverable commit.
+
+    def test_pebble_runtime_label_is_required(self):
+        # The label is the in-image provenance record; without it the pin
+        # exists only in CI-side artifacts that expire.
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(
+            lock_digest=digest,
+            runtime_steps=(
+                "ARG PEBBLE_REF\n"
+                'ENV PEBBLE_IMAGE_REF="${PEBBLE_REF}"\n'
+            ),
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("must label the image org.lunarwing.pebble.revision" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_pebble_runtime_label_is_exact_and_unique(self):
+        text = config.PEBBLE_DOCKERFILE.read_text(encoding="utf-8")
+        key = "org.lunarwing.pebble.revision"
+        for bad in (text.replace(key, f"x.{key}"), text + f'\nLABEL {key}="stale"\n'):
+            self.assertTrue(config.pebble_source_ref_label_errors(bad))
+
+    def test_pebble_global_only_arg_is_caught(self):
+        # The original defect shape: the runtime stage never re-declares the
+        # global ARG, so a stage-level reader sees an empty value.
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(lock_digest=digest, runtime_steps="RUN true\n")
+        errors = self.errors()
+        self.assertTrue(
+            any("pebble4lunarwing/Dockerfile runtime stage must re-declare "
+                "ARG PEBBLE_REF" in error for error in errors),
+            errors,
+        )
+
+    def test_pebble_redeclared_but_unread_arg_is_caught(self):
+        # Re-declaring without reading it stamps nothing into the image.
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(lock_digest=digest, runtime_steps="ARG PEBBLE_REF\nRUN true\n")
+        errors = self.errors()
+        self.assertTrue(
+            any("runtime stage declares ARG PEBBLE_REF but never reads it" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_pebble_runtime_stage_must_not_override_the_reviewed_pin(self):
+        lock = self.root / "pebble4lunarwing/upstream/Cargo.lock"
+        digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.write_pebble_dockerfile(
+            lock_digest=digest,
+            runtime_steps=(
+                f"ARG PEBBLE_REF={'2' * 40}\n"
+                'LABEL org.lunarwing.pebble.revision="${PEBBLE_REF}"\n'
+            ),
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("overrides the reviewed PEBBLE_REF" in error for error in errors),
+            errors,
+        )
+
+    def test_shipped_pebble_dockerfile_satisfies_the_provenance_checks(self):
+        # The fixtures above are synthetic; this binds them to the real file
+        # so the shipped Dockerfile cannot drift away from them.
+        real = config.PEBBLE_DOCKERFILE.read_text(encoding="utf-8")
+        self.assertEqual(config.pebble_source_ref_stage_errors(real), [])
+        self.assertEqual(config.pebble_source_ref_label_errors(real), [])
 
     def test_kimi_block_must_not_pass_debian_snapshot(self):
         # MR !1627 review HE-7: a DEBIAN_SNAPSHOT build-arg would override

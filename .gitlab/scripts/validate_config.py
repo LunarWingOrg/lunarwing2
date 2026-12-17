@@ -2785,6 +2785,80 @@ def kimi_source_ref_label_errors(kimi_text: str) -> list[str]:
     return ["kimicode4lunarwing/Dockerfile has no runtime stage to label with KIMI_SOURCE_REF"]
 
 
+def pebble_source_ref_stage_errors(pebble_text: str) -> list[str]:
+    """WI#1200: the pebble commit pin must be visible to the runtime stage.
+
+    PEBBLE_REF is declared globally and used only by the builder stage's
+    shape check, fetch and rev-parse tie; Docker exposes a global ARG only to
+    a stage that re-declares it, so the runtime stage saw an empty value and
+    the shipped image carried no upstream-commit record. The runtime stage
+    must re-declare it without overriding the reviewed default and must read
+    it (the label/ENV below are the read), so the provenance record cannot
+    rot back out silently."""
+    global_defaults = stage_arg_defaults(dockerfile_stages(pebble_text)[0][1], "PEBBLE_REF")
+    reviewed = global_defaults[0] if global_defaults else ""
+    if not reviewed:
+        return ["pebble4lunarwing/Dockerfile must declare a global ARG PEBBLE_REF default"]
+    errors: list[str] = []
+    for stage, instructions in dockerfile_stages(pebble_text)[1:]:
+        if stage.lower() != "runtime":
+            continue
+        defaults = stage_arg_defaults(instructions, "PEBBLE_REF")
+        if not defaults:
+            errors.append(
+                "pebble4lunarwing/Dockerfile runtime stage must re-declare "
+                "ARG PEBBLE_REF; a global ARG is invisible to a stage"
+            )
+            continue
+        for value in defaults:
+            if value and value != reviewed:
+                errors.append(
+                    f"pebble4lunarwing/Dockerfile runtime stage overrides the reviewed "
+                    f"PEBBLE_REF {reviewed!r} with {value!r}"
+                )
+        declaration = next(i for i, line in enumerate(instructions)
+                           if re.fullmatch(r"ARG PEBBLE_REF(?:=\S*)?", line))
+        if stage_references_arg(instructions[:declaration], "PEBBLE_REF"):
+            errors.append(
+                "pebble4lunarwing/Dockerfile runtime stage must re-declare "
+                "ARG PEBBLE_REF before its first use"
+            )
+        if not stage_references_arg(instructions[declaration + 1:], "PEBBLE_REF"):
+            errors.append(
+                "pebble4lunarwing/Dockerfile runtime stage declares ARG PEBBLE_REF "
+                "but never reads it, so the pin is still not stamped into the image"
+            )
+    return errors
+
+
+def pebble_source_ref_label_errors(pebble_text: str) -> list[str]:
+    """WI#1200: the shipped image must record the pin in its config, so the
+    upstream commit is recoverable from the image independently of the
+    LunarWing revision (mirrors kimi_source_ref_label_errors)."""
+    for stage, instructions in dockerfile_stages(pebble_text)[1:]:
+        if stage.lower() != "runtime":
+            continue
+        values = []
+        for instruction in instructions:
+            if not instruction.startswith("LABEL "):
+                continue
+            try:
+                fields = shlex.split(instruction[6:])
+            except ValueError:
+                return ["pebble4lunarwing/Dockerfile has a malformed runtime LABEL"]
+            for field in fields:
+                key, _, value = field.partition("=")
+                if key == "org.lunarwing.pebble.revision":
+                    values.append(value)
+        if values == ["${PEBBLE_REF}"]:
+            return []
+        return [
+            "pebble4lunarwing/Dockerfile runtime stage must label the image "
+            'org.lunarwing.pebble.revision="${PEBBLE_REF}" exactly once'
+        ]
+    return ["pebble4lunarwing/Dockerfile has no runtime stage to label with PEBBLE_REF"]
+
+
 def kimi_source_ref_gate_errors(kimi_text: str) -> list[str]:
     """Both installs must run the committed gate, so an override of either
     build-arg cannot publish an image whose provenance record names a commit
@@ -3192,6 +3266,10 @@ def validate_worker_versions(errors: list[str]) -> None:
                 f"{pinned!r} != Dockerfile KIMI_CODE_VERSION {kimi_version!r}"
             )
 
+    # WI#1200: pebble was the only lane whose runtime stage never re-declared
+    # its upstream pin, so the image carried no recoverable commit.
+    errors.extend(pebble_source_ref_stage_errors(pebble_text))
+    errors.extend(pebble_source_ref_label_errors(pebble_text))
     errors.extend(kimi_source_ref_stage_errors(kimi_text))
     errors.extend(kimi_source_ref_label_errors(kimi_text))
     errors.extend(kimi_source_ref_gate_errors(kimi_text))

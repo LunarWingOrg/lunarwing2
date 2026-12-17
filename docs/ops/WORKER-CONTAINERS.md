@@ -6955,3 +6955,50 @@ with no modification to the tree, at the pins above:
   `lunarwing_tool_proxy_test` fail. The lane's CI job pins
   `CI_NODE_IMAGE` at `node:22.23.4-bookworm-slim`, so these were not
   reproduced at the pinned runtime.
+
+## Pebble image provenance — WI#1200 (2026-12-16)
+
+Pebble was the only worker lane whose upstream commit was not recoverable
+from the built image. `pebble4lunarwing/Dockerfile` declared
+`ARG PEBBLE_REF=2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b` globally, and
+only the builder stage re-declared and used it (shape check, fetch, and the
+`rev-parse HEAD` tie). Docker exposes a global ARG only to a stage that
+re-declares it, so the runtime stage saw an empty value: the shipped image
+carried `org.opencontainers.image.revision` (the LunarWing checkout SHA)
+and nothing naming the upstream commit. The only durable record was the
+CI-side `source_ref` line in `worker-inputs.sha256` / evidence JSON, which
+expire with the pipeline.
+
+The fix mirrors the kimi lane's WI#1190 record:
+
+- the runtime stage is named (`AS runtime`) and re-declares
+  `ARG PEBBLE_REF`;
+- the image carries `LABEL org.lunarwing.pebble.revision="${PEBBLE_REF}"`
+  (the `org.lunarwing.lunardepth.revision` precedent) and
+  `ENV PEBBLE_IMAGE_REF="${PEBBLE_REF}"`, so the verified upstream commit is
+  inspectable with image-only tools;
+- `validate_config.py` gains `pebble_source_ref_stage_errors` and
+  `pebble_source_ref_label_errors`, wired into `validate_worker_versions`
+  next to the kimi gates: the runtime stage must re-declare the ARG before
+  its first use, must not override the reviewed global default, must read
+  it, and must stamp the label. Negative controls (missing label,
+  global-only ARG, unread re-declaration, stage override) are in
+  `.gitlab/tests/test_goal1_ci.py`;
+- the protected-candidate promotion gate
+  (`.gitlab/scripts/promote-worker-image.py`) now compares **both**
+  provenance values for a pebble promotion using only the image config for
+  the observed side: `org.opencontainers.image.revision` against
+  `CI_COMMIT_SHA` (unchanged) and `org.lunarwing.pebble.revision` against
+  the recorded `source_ref` build input. An absent or stale label, or a
+  manifest without `source_ref`, fails the promotion closed; the
+  script's self-test covers the negative shapes.
+
+Unlike kimi, where the pin is provenance metadata for an npm tarball,
+pebble's `PEBBLE_REF` remains the install path and stays build-verified by
+the builder's `test rev-parse HEAD = PEBBLE_REF`; this change is about
+recoverability from the image, not a new install constraint. Read
+`org.lunarwing.pebble.revision` (or `PEBBLE_IMAGE_REF`) from the image even
+after the CI artifacts expire. While the build manifest is available, compare
+that value with `source_ref`. The LunarWing revision label is
+unchanged, so a protected candidate check compares both values using only
+image metadata for the observed side.
