@@ -1860,14 +1860,15 @@ ONBOARD_COMPLETED=true
 HEARTBEAT_ENABLED=false
 RUST_LOG=lunarwing=info
 ENVEOF
-  # WI#318: keep optional estimation overrides without materializing defaults.
-  local estimate_key estimate_value estimate_quoted
-  for estimate_key in LUNARWING_TOOL_ESTIMATES LUNARWING_TOOL_ESTIMATES_CATEGORIES \
-    LUNARWING_TOOL_ESTIMATES_TRACE LUNARWING_LLM_TIMINGS; do
-    if grep -q "^${estimate_key}=" "$env_snapshot"; then
-      estimate_value="$(_env_existing "$env_snapshot" "$estimate_key")"
-      estimate_quoted="$(_quote_env_value "$estimate_value")" || die "invalid value for $estimate_key"
-      printf '%s=%s\n' "$estimate_key" "$estimate_quoted" >> "$staged_env"
+  # Preserve optional overrides only from this tenant's snapshot. In
+  # particular, the caller's environment must never select a polling target.
+  local optional_key optional_value optional_quoted
+  for optional_key in LUNARWING_TOOL_ESTIMATES LUNARWING_TOOL_ESTIMATES_CATEGORIES \
+    LUNARWING_TOOL_ESTIMATES_TRACE LUNARWING_LLM_TIMINGS MULTICA_URL MULTICA_WORKSPACE_ID; do
+    if grep -q "^${optional_key}=" "$env_snapshot"; then
+      optional_value="$(_env_existing "$env_snapshot" "$optional_key")"
+      optional_quoted="$(_quote_env_value "$optional_value")" || die "invalid value for $optional_key"
+      printf '%s=%s\n' "$optional_key" "$optional_quoted" >> "$staged_env"
     fi
   done
   if tenant_darkirc_enabled "$name"; then
@@ -3476,24 +3477,6 @@ patch_tenant_env() {
   fi
 
   patch_tenant_coordination_env "$name" "$env_path"
-
-  # WI#1069: an operator-supplied multica server must reach the WASM channel
-  # through the capabilities `env` source (MULTICA_URL / MULTICA_WORKSPACE_ID).
-  # Without this hand-off the installed multica channel fails its required
-  # field check on every boot even when the tenant intends to use it. Only
-  # values already present in lunarwing.env are carried; nothing is invented.
-  if grep -q '^MULTICA_URL=' "$env_path"; then
-    say "MULTICA_URL already set in $env_path (skipping)"
-  elif [[ -n "${MULTICA_URL:-}" ]]; then
-    printf '\n# Multica/Lunartica server consumed by the in-process WASM channel\nMULTICA_URL=%s\n' "$MULTICA_URL" | _tenant_env_append "$name" "$env_path" || die "could not safely update $env_path"
-    say "added MULTICA_URL to $env_path"
-  fi
-  if grep -q '^MULTICA_WORKSPACE_ID=' "$env_path"; then
-    say "MULTICA_WORKSPACE_ID already set in $env_path (skipping)"
-  elif [[ -n "${MULTICA_WORKSPACE_ID:-}" ]]; then
-    printf 'MULTICA_WORKSPACE_ID=%s\n' "$MULTICA_WORKSPACE_ID" | _tenant_env_append "$name" "$env_path" || die "could not safely update $env_path"
-    say "added MULTICA_WORKSPACE_ID to $env_path"
-  fi
 
   if tenant_darkirc_enabled "$name"; then
     local darkirc_adapter_port

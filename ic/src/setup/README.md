@@ -576,7 +576,10 @@ key first, then falls back to the standard env var.
 - Reads `capabilities.json` for `setup.required_fields`
 - For each secret: check existing, prompt or auto-generate, validate regex
 - For each field: prompt for the value, validate required/non-empty rules,
-  and persist under `extensions.<channel>.setup_fields`
+  and persist as members of the single `extensions.<channel>.setup_fields` object.
+  For Multica, save both `multica_url` and `workspace_id` for hot activation.
+  The bundled channel can fill missing fields from the tenant's `MULTICA_URL`
+  and `MULTICA_WORKSPACE_ID` at startup only. Saved fields take precedence.
 - Save each secret via `SecretsContext`
 - Returns `restart_required` if any configured field declares it
 - Before startup or hot activation, the host also validates the resolved config
