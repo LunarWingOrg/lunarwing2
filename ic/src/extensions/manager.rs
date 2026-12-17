@@ -307,15 +307,6 @@ pub struct ExtensionSetupSchema {
     pub fields: Vec<crate::channels::web::types::SetupFieldInfo>,
 }
 
-/// Only these global (non-namespaced) setting paths may be written by extension
-/// setup fields. Everything else must be under `extensions.<name>.*`.
-const ALLOWED_GLOBAL_SETUP_SETTING_PATHS: &[&str] = &[
-    "llm_backend",
-    "selected_model",
-    "ollama_base_url",
-    "openai_compatible_base_url",
-];
-
 fn build_wasm_channel_runtime_config_updates(
     tunnel_url: Option<&str>,
     webhook_secret: Option<&str>,
@@ -5960,10 +5951,12 @@ impl ExtensionManager {
         format!("extensions.{name}.setup_fields")
     }
 
+    /// Whether the installed extension may use a declared setup `setting_path`.
+    ///
+    /// Shared with channel startup and the setup wizard so every path agrees on
+    /// the installed-name namespace (WI#1207).
     fn is_allowed_setup_setting_path(name: &str, setting_path: &str) -> bool {
-        let namespaced_prefix = format!("extensions.{name}.");
-        setting_path.starts_with(&namespaced_prefix)
-            || ALLOWED_GLOBAL_SETUP_SETTING_PATHS.contains(&setting_path)
+        crate::extensions::setup_setting_policy::is_allowed_setup_setting_path(name, setting_path)
     }
 
     fn validate_setup_setting_path(name: &str, setting_path: &str) -> Result<(), ExtensionError> {
