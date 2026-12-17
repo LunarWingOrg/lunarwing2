@@ -2684,7 +2684,7 @@ mod tests {
         let params = serde_json::json!({});
 
         let mut capture = DiagnosticCapture::new();
-        let guard = capture.install();
+        let guard = capture.install_debug();
         let outcome =
             Worker::execute_tool_inner(&worker.deps, worker.job_id, TOOL_NAME, &params).await;
         capture.emit_scrubber_control();

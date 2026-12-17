@@ -792,7 +792,13 @@ mod tests {
         for (sink, text) in capture.sink_texts() {
             pairing_diagnostics::assert_present(sink, &text, TOOL_NAME, "tool name");
             pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
-            pairing_diagnostics::assert_present(sink, &text, "status=failed", "failure status");
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "status",
+                "failed",
+                "failure status",
+            );
             pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
         }
         pairing_diagnostics::assert_positive_control(&mut capture);

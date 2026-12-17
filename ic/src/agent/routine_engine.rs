@@ -4095,6 +4095,8 @@ mod tests {
     /// error field can keep it out — a disabled log level cannot pass.
     #[tokio::test]
     async fn lightweight_routine_tool_failure_logs_no_error_body() {
+        use std::sync::Arc;
+
         use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
 
         const MARKER: &str = "wi1203-routine-marker";
@@ -4140,7 +4142,7 @@ mod tests {
         let allowed = [call.name.clone()].into_iter().collect();
 
         let mut capture = DiagnosticCapture::new();
-        let guard = capture.install();
+        let guard = capture.install_debug();
         let outcome = super::execute_routine_tool(&tools, &safety, &ctx, &allowed, &call).await;
         capture.emit_scrubber_control();
         drop(guard);
@@ -4150,7 +4152,13 @@ mod tests {
         for (sink, text) in capture.sink_texts() {
             pairing_diagnostics::assert_present(sink, &text, TOOL, "tool name");
             pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
-            pairing_diagnostics::assert_present(sink, &text, "status=failed", "failure status");
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "status",
+                "failed",
+                "failure status",
+            );
             pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
         }
         pairing_diagnostics::assert_positive_control(&mut capture);
