@@ -854,17 +854,12 @@ def ensure_failure_recovery(state):
             "pending_model_error": None,
             "consecutive_failed_work": 0,
             "last_failed_actions": [],
-            "recovered_terminals": [],
         }
         state[RECOVERY_STATE_KEY] = recovery
         return recovery
 
     if not isinstance(recovery.get("terminal_attempted"), list):
         recovery["terminal_attempted"] = []
-    # WI#1197: checkpoints from before the recovered-terminal ledger must not
-    # crash the ledger append on resume.
-    if not isinstance(recovery.get("recovered_terminals"), list):
-        recovery["recovered_terminals"] = []
     if not isinstance(recovery.get("consecutive_failed_work"), int):
         recovery["consecutive_failed_work"] = 0
     # Old checkpoints deduplicated names and categories independently.
@@ -1196,21 +1191,14 @@ def terminal_recovery_result(state, kind, config):
     advice = terminal_advice_lines(kind, config, ensure_failure_recovery(state))
     if kind == "consecutive_errors":
         recovery = ensure_failure_recovery(state)
-        # WI#1197: the headline may only claim a failed final recovery attempt
-        # when the terminal class never recorded a successful recovery turn.
-        # After a recovered streak, a fresh terminal fires with no warning of
-        # its own, so the text must describe the streak, not the old recovery.
-        recovered = kind in recovery.get("recovered_terminals", [])
-        if recovered:
-            recovery["recovered_terminals"] = [
-                entry for entry in recovery["recovered_terminals"] if entry != kind
-            ]
+        # A structured success does not reset the code counter. Older
+        # checkpoints also know only that the warning was spent (WI#1197).
+        if recovery.get("code_recovery_failed") is not True:
             headline = (
-                "Code execution kept failing and the earlier recovery did not "
-                "prevent a new failure streak. Change approach, parameters, or "
-                "required capabilities, then retry."
+                "The consecutive code-error limit was reached. The recovery warning "
+                "was already used. Change approach, parameters, or required capabilities, then retry."
             )
-            reason = "consecutive code errors after an earlier successful recovery"
+            reason = "consecutive code errors; warning already used"
         else:
             headline = (
                 "Code execution kept failing after a final recovery attempt. "
@@ -1249,19 +1237,10 @@ def observe_work_progress(state, failed, results=None, step_had_error=None):
     if active in ("no_progress", "consecutive_errors"):
         recovery["active_terminal"] = None
         recovery["consecutive_failed_work"] = 0
-        # WI#1197: the active terminal's warning turn was consumed and this
-        # step ran under it. A step that still errored means that recovery
-        # attempt failed; a clean step means it succeeded. The class stays
-        # one-shot, but a later streak must be able to tell the operator
-        # which of the two happened. Callers that know the step's error
-        # flag pass it; otherwise the failed-work flag is the best proxy.
-        recovery_succeeded = (
-            not step_had_error if step_had_error is not None else not failed
-        )
-        if recovery_succeeded and isinstance(active, str):
-            recovered = recovery.setdefault("recovered_terminals", [])
-            if active not in recovered:
-                recovered.append(active)
+        if active == "consecutive_errors":
+            # Code can error after a successful action. Record that error
+            # independently of the no-progress counter.
+            recovery["code_recovery_failed"] = step_had_error if step_had_error is not None else failed
         return active if failed else None
 
     if not failed:

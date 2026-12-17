@@ -6896,7 +6896,18 @@ FINAL("unreached")
                 LlmResponse::Code { code, .. } => vec![Ok(LlmStreamChunk::TextDelta(format!(
                     "```repl\n{code}\n```"
                 )))],
-                LlmResponse::ActionCalls { .. } => Vec::new(),
+                LlmResponse::ActionCalls { calls, .. } => calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| {
+                        Ok(LlmStreamChunk::ToolCallDelta {
+                            index,
+                            id: Some(call.id.clone()),
+                            name: Some(call.action_name.clone()),
+                            args_delta: call.parameters.to_string(),
+                        })
+                    })
+                    .collect(),
             };
             chunks.push(Ok(LlmStreamChunk::Done {
                 usage: None,
@@ -7018,13 +7029,42 @@ FINAL("unreached")
         };
         assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
         assert!(
-            error.contains("Code execution kept failing and the earlier recovery did not prevent a new failure streak."),
+            error.contains("The consecutive code-error limit was reached. The recovery warning was already used."),
             "second-streak headline must describe the streak, not a failed recovery: {error}"
         );
         assert!(
             !error.contains("after a final recovery attempt"),
             "the final recovery attempt succeeded and belongs to the earlier streak: {error}"
         );
+        assert!(error.contains("max_consecutive_errors=2"));
+    }
+
+    #[tokio::test]
+    async fn structured_recovery_does_not_claim_a_new_code_streak() {
+        let failed = error_without_failed_work_step();
+        let structured = LlmResponse::ActionCalls {
+            calls: vec![ActionCall {
+                id: "recovery".into(),
+                action_name: "echo".into(),
+                parameters: serde_json::json!({}),
+            }],
+            content: None,
+        };
+        let result = run_error_streak_case(
+            vec![failed.clone(), failed.clone(), structured, failed],
+            Some(2),
+        )
+        .await;
+        assert_eq!(result.requests, 4);
+        assert_eq!(result.warning_requests, vec![2]);
+        let ThreadOutcome::Failed {
+            kind: ThreadFailureKind::ConsecutiveErrors,
+            error,
+        } = result.outcome
+        else {
+            panic!("expected the continuing streak to stop at request four");
+        };
+        assert!(error.starts_with("The consecutive code-error limit was reached. The recovery warning was already used."), "{error}");
         assert!(error.contains("max_consecutive_errors=2"));
     }
 
@@ -7110,7 +7150,9 @@ FINAL("unreached")
             );
         };
         assert!(matches!(kind, ThreadFailureKind::ConsecutiveErrors));
-        assert!(error.contains("Code execution kept failing and the earlier recovery did not prevent a new failure streak."));
+        assert!(error.contains(
+            "The consecutive code-error limit was reached. The recovery warning was already used."
+        ));
         assert!(error.contains("max_consecutive_errors=unset (engine default 5, no setting)"));
     }
 

@@ -486,11 +486,13 @@ aggressively; note that supervised approval prompts are separately bounded by
 the fixed 300s `supervised_timeout_secs` fail-closed auto-deny, which has no
 env override.
 
-When a turn ends with "Execution made no progress" or "Code execution kept
-failing", the error text after the headline names the failing actions (if any)
+When a turn ends for lack of progress or consecutive code errors,
+the error text after the headline names the failing actions (if any)
 and the thread's own limits. Each displayed cause belongs to that call.
 The repeated-failure guard issues one warning per thread. Successful work
-resets the streak, but a later streak can still end without another warning.
+resets the no-progress streak, but a later streak can still end without another warning.
+Only clean code resets consecutive code errors. A successful structured action
+can use the warning without starting a new code streak.
 Check the individual failure before adjusting a timeout:
 `ENGINE_V2_TOOL_ASYNC_TIMEOUT_SECS` governs deferred tool futures and does
 not extend a tool's own deadline or resolve a rejected argument. A counter
