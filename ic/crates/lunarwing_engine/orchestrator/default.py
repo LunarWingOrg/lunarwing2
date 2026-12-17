@@ -249,8 +249,14 @@ def signals_execution_intent(text):
     return any(phrase in lower for phrase in exec_phrases)
 
 
-def signals_claimed_tool_success(text):
-    """Detect prose that claims tool/memory results without any real tool call.
+MEMORY_ACTIONS = (
+    "memory_write", "memory_read", "memory_search",
+    "memory_list", "memory_tree", "memory_delete",
+)
+
+
+def signals_claimed_tool_success(text, memory_outcomes=None):
+    """Detect unsupported tool/memory results in prose.
 
     Models sometimes skip tool calls entirely and narrate fabricated results
     ("all steps completed: memory_write status ok, 24 bytes written"). The data
@@ -271,30 +277,44 @@ def signals_claimed_tool_success(text):
         if marker in lower:
             return True
 
-    TOOL_MENTIONS = [
-        "memory_write", "memory_read", "memory_search",
-        "memory_list", "memory_tree", "memory_delete",
-        "memory write", "memory/",
-    ]
-    COMPLETION_CLAIMS = [
+    lower = lower.replace("memory write", "memory_write")
+    if not any(name in lower for name in MEMORY_ACTIONS + ("memory/",)):
+        return False
+    # An action's success bit cannot substantiate a raw output artifact
+    # above, or a claim about completion of the entire task.
+    task_claims = [
         "all steps completed", "all four steps", "all three steps",
         "all requested steps", "steps completed",
         "task completed successfully", "completed successfully",
-        "successfully wrote", "successfully written", "successfully saved",
-        "successfully created", "successfully added", "successfully updated",
-        "successfully read", "successfully retrieved", "successfully searched",
-        "i've written", "i have written", "i've saved", "i have saved",
-        "i've created", "i have created", "i've added", "i have added",
-        "i've updated", "i have updated", "i've read", "i have read",
-        "i've written", "wrote the document", "saved the document",
-        "has been written", "has been saved", "has been created",
-        "was written", "was saved", "was stored", "was persisted",
-        "was retrieved",
     ]
-    has_tool = any(mention in lower for mention in TOOL_MENTIONS)
-    if not has_tool:
+    if any(claim in lower for claim in task_claims):
+        return True
+    claims = {
+        "memory_write": (
+            "successfully wrote", "successfully written", "successfully saved",
+            "successfully created", "successfully added", "successfully updated",
+            "i've written", "i have written", "i've saved", "i have saved",
+            "i've created", "i have created", "i've added", "i have added",
+            "i've updated", "i have updated", "wrote the document", "saved the document",
+            "has been written", "has been saved", "has been created",
+            "was written", "was saved", "was stored", "was persisted",
+        ),
+        "memory_read": ("successfully read", "successfully retrieved", "i've read",
+                        "i have read", "was retrieved"),
+        "memory_search": ("successfully searched",),
+    }
+    if memory_outcomes is not None:
+        claims["memory_delete"] = ("successfully deleted", "was deleted", "i have deleted")
+    claimed = [name for name in claims if any(phrase in lower for phrase in claims[name])]
+    if not claimed:
         return False
-    return any(claim in lower for claim in COMPLETION_CLAIMS)
+    if not memory_outcomes or len(claimed) != 1:
+        return True
+    # The final nudge is itself a synthetic User message. Allow only an
+    # unambiguous summary naming the same operation as the completion verb.
+    words = [word.strip(".,:;!?()`*") for word in lower.split()]
+    named = [name for name in MEMORY_ACTIONS if name in words]
+    return named != claimed or memory_outcomes.get(claimed[0]) is not True
 
 
 def has_action_results_since_last_user(messages):
@@ -967,6 +987,59 @@ def activate_delivered_recovery(state):
     return changed
 
 
+def checkpoint_text_turn(state, nudges, errors):
+    __save_checkpoint__(state, {
+        "nudge_count": nudges,
+        "consecutive_errors": errors,
+        "compaction_count": state.get("compaction_count", 0),
+        "obligation_nudge_count": state.get("_obligation_nudge_count", 0),
+    })
+
+
+def append_text_nudge(state, working_messages, nudges, errors, reason, instruction):
+    """A nudged warning permits one text answer, never another tool turn."""
+    recovery = ensure_failure_recovery(state)
+    active = recovery.get("active_terminal")
+    if active is None:
+        append_message(working_messages, "User", instruction)
+        return
+    recovery["pending_final_text"] = active
+    append_message(
+        working_messages,
+        "User",
+        reason + " Give one plain-text final answer now, without more tools. "
+        "Report what you found, what failed and what remains. Do not claim "
+        "unperformed actions or describe what you intend to do.",
+    )
+    checkpoint_text_turn(state, nudges, errors)
+
+
+def record_memory_outcomes(outcomes, results):
+    """Keep only the latest success bit per known action, never its output."""
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        name = result.get("action_name")
+        if name in MEMORY_ACTIONS:
+            outcomes[name] = not is_gate_result(result) and result.get("is_error") is False
+
+
+def final_text_answer(response, memory_outcomes):
+    """Extract only a nonempty answer, never another slip or execution."""
+    if response.get("type") != "text":
+        return None
+    text = response.get("content", "")
+    if not isinstance(text, str) or "```repl" in text:
+        return None
+    final = extract_final(text)
+    answer = text if final is None else final
+    if (not answer.strip() or signals_tool_intent(answer)
+            or signals_leaked_roleplay_or_meta(answer)
+            or signals_claimed_tool_success(answer, memory_outcomes)):
+        return None
+    return answer
+
+
 def provider_stream_observation(response):
     observation = response.get("provider_observation")
     if (not isinstance(observation, str)
@@ -1346,6 +1419,13 @@ def run_loop(context, goal, actions, state, config):
     state.setdefault("_obligation_resolved", False)
     state.setdefault("_obligation_nudge_count", 0)
     recovery = ensure_failure_recovery(state)
+    # A fresh turn or gate resume builds a new transcript. Only an in-turn
+    # checkpoint can carry action evidence through a restart.
+    memory_outcomes = state.get("_memory_outcomes")
+    if (step_count == 0 or not state.get("working_messages")
+            or recovery.get("gate_paused") or not isinstance(memory_outcomes, dict)):
+        memory_outcomes = {}
+        state["_memory_outcomes"] = memory_outcomes
     if recovery.get("gate_paused", False):
         recovery["gate_paused"] = False
         recovery["active_terminal"] = None
@@ -1360,7 +1440,8 @@ def run_loop(context, goal, actions, state, config):
     working_messages = ensure_working_messages(state, context)
 
     hard_iteration_limit = max_iterations + MAX_RECOVERY_ITERATIONS
-    for step in range(step_count, hard_iteration_limit):
+    # The extra slot is reserved exclusively for an already queued nudge.
+    for step in range(step_count, hard_iteration_limit + 1):
         # 1. Check signals
         signal = __check_signals__()
         if signal == "stop":
@@ -1369,6 +1450,7 @@ def run_loop(context, goal, actions, state, config):
             __transition_to__("failed", "stopped by signal")
             return complete_result(state, "stopped")
         if signal and isinstance(signal, dict) and "inject" in signal:
+            memory_outcomes.clear()
             injected_text = signal["inject"]
             append_message(
                 working_messages,
@@ -1382,9 +1464,15 @@ def run_loop(context, goal, actions, state, config):
                 state["_obligation_nudge_count"] = 0
 
         recovery = ensure_failure_recovery(state)
-        if recovery.get("active_terminal") is not None:
-            return terminal_recovery_result(state, recovery["active_terminal"], config)
-        if step >= max_iterations and recovery.get("pending_terminal") is None:
+        active = recovery.get("active_terminal")
+        final_text = (active in ("iteration_limit", "no_progress", "consecutive_errors")
+                      and recovery.get("pending_final_text") == active
+                      and not recovery.get("final_text_used"))
+        if active is not None and not final_text:
+            return terminal_recovery_result(state, active, config)
+        if not final_text and step >= hard_iteration_limit:
+            return terminal_recovery_result(state, "iteration_limit", config)
+        if not final_text and step >= max_iterations and recovery.get("pending_terminal") is None:
             if schedule_terminal_warning(
                     state,
                     "iteration_limit",
@@ -1446,12 +1534,19 @@ def run_loop(context, goal, actions, state, config):
                         state["skill_snippet_names"].append(sn.get("name", ""))
 
         # 3.5 Compact context before the next model call when needed.
-        compaction_result = compact_if_needed(state, config)
+        compaction_result = None if final_text else compact_if_needed(state, config)
         working_messages = ensure_working_messages(state, context)
 
         # 4. Call LLM
         __emit_event__("step_started", step=step)
-        if isinstance(compaction_result, dict):
+        if final_text:
+            # Keep the original terminal active. A checkpoint resumed after
+            # this point must stop without reissuing the inference.
+            recovery["pending_final_text"] = None
+            recovery["final_text_used"] = True
+            checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
+            response = __llm_complete__(working_messages, [], {"force_text": True})
+        elif isinstance(compaction_result, dict):
             response = compaction_result
         else:
             request_messages = messages_with_recovery_controls(state, working_messages)
@@ -1462,6 +1557,15 @@ def run_loop(context, goal, actions, state, config):
 
         # 5. Handle response based on type
         resp_type = response.get("type", "text")
+
+        if final_text:
+            answer = final_text_answer(response, memory_outcomes)
+            if answer is None:
+                return terminal_recovery_result(state, active, config)
+            append_message(working_messages, "Assistant", answer)
+            recovery["active_terminal"] = None
+            __transition_to__("completed", "text response")
+            return complete_result(state, "completed", answer)
 
         if resp_type == "model_error":
             recovery = ensure_failure_recovery(state)
@@ -1531,13 +1635,9 @@ def run_loop(context, goal, actions, state, config):
             text = response.get("content", "")
             append_message(working_messages, "Assistant", text)
             append_provider_stream_observation(working_messages, observation)
-            if delivered_recovery:
-                __save_checkpoint__(state, {
-                    "nudge_count": consecutive_nudges,
-                    "consecutive_errors": consecutive_errors,
-                    "compaction_count": state.get("compaction_count", 0),
-                    "obligation_nudge_count": state.get("_obligation_nudge_count", 0),
-                })
+            warned_kind = recovery.get("active_terminal")
+            if delivered_recovery and warned_kind is None:
+                checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
 
             # Check for FINAL()
             final_answer = extract_final(text)
@@ -1549,9 +1649,9 @@ def run_loop(context, goal, actions, state, config):
                         and not has_action_results_since_last_user(working_messages)
                         and signals_claimed_tool_success(final_answer)):
                     fabricated_claim_nudges += 1
-                    append_message(
-                        working_messages,
-                        "User",
+                    append_text_nudge(
+                        state, working_messages, consecutive_nudges, consecutive_errors,
+                        "You claimed to have completed an action that did not run.",
                         "You claimed to have completed memory/tool actions, but no tool "
                         "calls were made in this turn — those actions did NOT actually "
                         "run and nothing was written, read, or searched.\n"
@@ -1560,6 +1660,9 @@ def run_loop(context, goal, actions, state, config):
                         "their real outputs. If you cannot perform them, say so plainly.",
                     )
                     continue
+                if warned_kind is not None and not final_answer.strip():
+                    return terminal_recovery_result(state, warned_kind, config)
+                recovery["active_terminal"] = None
                 __transition_to__("completed", "FINAL() in text")
                 return complete_result(state, "completed", final_answer)
 
@@ -1567,9 +1670,9 @@ def run_loop(context, goal, actions, state, config):
             # format-recovery nudges below.
             if nudge_enabled and consecutive_nudges < max_nudges and signals_tool_intent(text):
                 consecutive_nudges += 1
-                append_message(
-                    working_messages,
-                    "User",
+                append_text_nudge(
+                    state, working_messages, consecutive_nudges, consecutive_errors,
+                    "You said you would perform an action, but you did not include any tool calls.",
                     "You said you would perform an action, but you did not include any tool calls.\n"
                     "Do NOT describe what you intend to do — actually call the tool now.\n"
                     "Use the tool_calls mechanism to invoke the appropriate tool.",
@@ -1583,9 +1686,9 @@ def run_loop(context, goal, actions, state, config):
                     and not is_simple_goal(goal)
                     and signals_leaked_roleplay_or_meta(text)):
                 consecutive_nudges += 1
-                append_message(
-                    working_messages,
-                    "User",
+                append_text_nudge(
+                    state, working_messages, consecutive_nudges, consecutive_errors,
+                    "Your last response contained roleplay or retry commentary.",
                     "Your last response contained roleplay or retry commentary and did not complete this task.\n"
                     "Respond with a ```repl code block containing tool calls or FINAL().\n"
                     "Do not respond with plain text only.",
@@ -1599,9 +1702,9 @@ def run_loop(context, goal, actions, state, config):
                     and not state.get("_obligation_resolved", False)
                     and state.get("_obligation_nudge_count", 0) < max_obligation_nudges):
                 state["_obligation_nudge_count"] = state.get("_obligation_nudge_count", 0) + 1
-                append_message(
-                    working_messages,
-                    "User",
+                append_text_nudge(
+                    state, working_messages, consecutive_nudges, consecutive_errors,
+                    "You were asked to perform an action, but it was not attempted.",
                     "You were asked to perform an action, but you responded with text only.\n"
                     "Do NOT describe or explain — call the appropriate tool now.\n"
                     "Use the tool_calls mechanism to invoke the tool.",
@@ -1618,9 +1721,9 @@ def run_loop(context, goal, actions, state, config):
                     and not has_action_results_since_last_user(working_messages)
                     and signals_claimed_tool_success(text)):
                 fabricated_claim_nudges += 1
-                append_message(
-                    working_messages,
-                    "User",
+                append_text_nudge(
+                    state, working_messages, consecutive_nudges, consecutive_errors,
+                    "You claimed to have completed an action that did not run.",
                     "You claimed to have completed memory/tool actions, but no tool "
                     "calls were made in this turn — those actions did NOT actually "
                     "run and nothing was written, read, or searched.\n"
@@ -1635,6 +1738,9 @@ def run_loop(context, goal, actions, state, config):
                 consecutive_nudges = 0
 
             # Plain text response - done
+            if warned_kind is not None and not text.strip():
+                return terminal_recovery_result(state, warned_kind, config)
+            recovery["active_terminal"] = None
             __transition_to__("completed", "text response")
             return complete_result(state, "completed", text)
 
@@ -1655,6 +1761,8 @@ def run_loop(context, goal, actions, state, config):
             result = __execute_code_step__(code, state)
             if result.get("action_results"):
                 ran_tool_this_turn = True
+            record_memory_outcomes(memory_outcomes, result.get("action_results", []))
+            record_memory_outcomes(memory_outcomes, result.get("preflight_failures", []))
 
             # Update persisted state with results
             if result.get("return_value") is not None:
@@ -1765,6 +1873,7 @@ def run_loop(context, goal, actions, state, config):
             # Rust handles preflight (lease/policy), parallel execution via
             # JoinSet, and event emission in call order.
             results = __execute_actions_parallel__(calls)
+            record_memory_outcomes(memory_outcomes, results)
             append_structured_action_results(working_messages, calls, results)
 
             # Check results for gate interrupts
