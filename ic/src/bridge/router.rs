@@ -26,7 +26,7 @@ use lunarwing_engine::types::{is_shared_owner, shared_owner_id};
 use crate::agent::Agent;
 use crate::bridge::auth_manager::AuthManager;
 use crate::bridge::effect_adapter::{
-    EffectBridgeAdapter, MISSIONS_CAPABILITY, mission_action_defs,
+    EffectBridgeAdapter, MISSIONS_CAPABILITY, auth_failure_credential, mission_action_defs,
 };
 use crate::bridge::llm_adapter::{DEFAULT_MAX_OUTPUT_TOKENS, LlmBridgeAdapter};
 use crate::bridge::store_adapter::{HybridStore, canonical_default_project};
@@ -4606,37 +4606,6 @@ async fn forward_reasoning_delta_to_channel(
         .await;
 }
 
-/// Credential named by a failed action's error, when the failure is a genuine
-/// `authentication_required` (WI#1201).
-///
-/// Tool auth errors carry a structured marker plus a named credential, e.g.
-/// `{"error":"authentication_required","credential_name":"github_token",...}`.
-/// A credential name is only accepted when the marker is the error's own
-/// field value and the name follows as a `credential_name` key; the bare
-/// action name or prose that merely mentions the marker yields `None`, so an
-/// ordinary denial never issues a credential prompt.
-fn auth_failure_credential(error: &str) -> Option<String> {
-    if !error.contains("authentication_required") {
-        return None;
-    }
-    // Accept only the structured shape the tool adapter emits: a
-    // `credential_name` key followed by `:` and a quoted value. Prose or an
-    // action name that merely mentions the marker has no such pair
-    // (WI#1201).
-    let value = error
-        .split_once("credential_name\":")?
-        .1
-        .trim_start()
-        .strip_prefix('"')?;
-    let end = value.find(['"', ',', '}']).unwrap_or(value.len());
-    let name = &value[..end];
-    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    Some(name.to_string())
-}
-
 /// Forward an engine ThreadEvent to the channel as a StatusUpdate.
 ///
 /// `generated` is the image an image-tool `ActionExecuted` event produced; it is sent
@@ -4708,6 +4677,13 @@ async fn forward_event_to_channel(
             params_summary,
             ..
         } => {
+            // A failure event has no pending request to receive a token.
+            // Keep legacy auth diagnostics useful without echoing their body
+            // or opening a setup dialog for a secret name. The typed gate
+            // owns the one interactive prompt and its setup instructions.
+            let failure = auth_failure_credential(error, action_name)
+                .map(|name| format!("Authentication required for {name}. Retry the action and complete its authentication prompt."))
+                .unwrap_or_else(|| error.clone());
             if let Some(reasoning) =
                 StatusUpdate::reasoning_for_tools(std::slice::from_ref(action_name))
             {
@@ -4731,37 +4707,12 @@ async fn forward_event_to_channel(
                     StatusUpdate::ToolCompleted {
                         name: display_name,
                         success: false,
-                        error: Some(error.clone()),
+                        error: Some(failure),
                         parameters: None,
                     },
                     metadata,
                 )
                 .await;
-
-            // When a tool fails with a structured authentication_required
-            // error, show the auth prompt in the CLI/REPL so the user can
-            // authenticate. The credential must be named in the error's own
-            // structured field (WI#1201): an incidental mention of the marker
-            // — an action called `authentication_required_status`, or echoed
-            // diagnostic text — must not raise a phantom prompt for an
-            // unnamed credential.
-            if let Some(cred_name) = auth_failure_credential(error) {
-                let _ = channels
-                    .send_status(
-                        channel_name,
-                        StatusUpdate::AuthRequired {
-                            extension_name: cred_name,
-                            instructions: Some(
-                                "Store the credential with: lunarwing secret set <name> <value>"
-                                    .into(),
-                            ),
-                            auth_url: None,
-                            setup_url: None,
-                        },
-                        metadata,
-                    )
-                    .await;
-            }
         }
         EventKind::StepCompleted { tokens, .. } => {
             let tok_msg = format!(
@@ -10688,63 +10639,126 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn genuine_structured_auth_failure_prompts_once_with_credential() {
-        use crate::testing::StubChannel;
+    async fn genuine_auth_gate_prompts_once_on_the_owning_gateway_route() {
+        use crate::channels::web::{GatewayChannel, types::SseEvent};
+        use futures::{FutureExt, StreamExt};
 
-        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
-        let (stub, _tx) = StubChannel::new("gateway");
-        let statuses = stub.captured_statuses_handle();
-        manager.add(Box::new(stub)).await;
-
-        let error = r#"Tool 'http' failed: execution failed: {"error":"authentication_required","credential_name":"github_token","message":"Credential 'github_token' is not configured."}"#;
-        forward_event_to_channel(
-            &action_failed_event("http", error),
+        let gateway = GatewayChannel::new(
+            crate::config::GatewayConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                auth_token: Some("test-token".into()),
+                mascot_enabled: false,
+                ws_ping_interval_secs: 30,
+                ws_idle_timeout_secs: 120,
+            },
+            "alice".into(),
+        );
+        let mut alice = gateway
+            .state()
+            .sse
+            .subscribe_raw_correlated(Some("alice".into()))
+            .unwrap();
+        let mut bob = gateway
+            .state()
+            .sse
+            .subscribe_raw(Some("bob".into()))
+            .unwrap();
+        let manager = Arc::new(crate::channels::ChannelManager::new());
+        let mut state = make_expected_test_state(Arc::new(TestStore::new()));
+        state.sse = Some(Arc::clone(&gateway.state().sse));
+        manager.add(Box::new(gateway)).await;
+        let message = correlated_gateway_message("turn-1201");
+        let thread = lunarwing_engine::ThreadId::new();
+        let id = thread.to_string();
+        let legacy = r#"Tool 'http' failed: execution failed: {"error":"authentication_required","credential_name":"github_token","message":"private-marker"}"#;
+        deliver_thread_event(
             &manager,
-            "gateway",
-            &serde_json::json!({}),
-            None,
+            &state,
+            &message,
+            &id,
+            &action_failed_event("http", legacy),
         )
         .await;
+        assert!(matches!(
+            next_correlated(&mut alice).await.event,
+            SseEvent::ReasoningUpdate { .. }
+        ));
+        assert!(matches!(next_correlated(&mut alice).await.event,
+            SseEvent::ToolStarted { name, thread_id: Some(t) } if name == "http" && t == id));
+        assert!(matches!(next_correlated(&mut alice).await.event,
+            SseEvent::ToolCompleted { name, success: false, error: Some(error), thread_id: Some(t), .. }
+            if name == "http" && t == id && error == "Authentication required for github_token. Retry the action and complete its authentication prompt."));
+        assert!(alice.next().now_or_never().is_none());
+        assert!(state.pending_gates.list_for_user("alice").await.is_empty());
 
-        let captured = statuses.lock().expect("poisoned");
-        let prompts = captured_auth_requests(&captured);
+        let instructions = "Enter the token for github_token in this authentication prompt.";
+        let outcome = ThreadOutcome::GatePaused {
+            gate_name: "authentication".into(),
+            action_name: "http".into(),
+            call_id: "call-1201".into(),
+            parameters: serde_json::json!({}),
+            resume_output: None,
+            resume_kind: lunarwing_engine::ResumeKind::Authentication {
+                credential_name: "github_token".into(),
+                instructions: instructions.into(),
+                auth_url: None,
+            },
+        };
+        let result = persist_and_notify_thread_gate(
+            &manager,
+            &state,
+            &message,
+            lunarwing_engine::ConversationId::new(),
+            thread,
+            outcome,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.as_deref(), Some(""));
+        let gate = next_correlated(&mut alice).await;
+        assert!(matches!(gate.event, SseEvent::GateRequired {
+            gate_name, tool_name, thread_id: Some(t), resume_kind, ..
+        } if gate_name == "authentication" && tool_name == "http" && t == id
+            && resume_kind["Authentication"]["credential_name"] == "github_token"));
+        let prompt = next_correlated(&mut alice).await;
         assert_eq!(
-            prompts.len(),
-            1,
-            "a genuine auth failure prompts exactly once, got {prompts:?}"
+            prompt.correlation.unwrap().message_id,
+            message.id.to_string()
         );
-        assert_eq!(prompts[0].0, "github_token");
-        assert!(prompts[0].1.is_some(), "setup instructions are attached");
-        assert!(
-            captured
-                .iter()
-                .any(|s| matches!(s, StatusUpdate::ToolCompleted { success: false, .. })),
-            "the failed tool status still precedes the prompt"
-        );
+        assert!(matches!(prompt.event, SseEvent::AuthRequired {
+            extension_name, instructions: Some(text), auth_url: None, setup_url: None
+        } if extension_name == "github_token" && text == instructions));
+        assert!(alice.next().now_or_never().is_none());
+        assert!(bob.next().now_or_never().is_none());
+        let pending = state.pending_gates.list_for_user("alice").await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].thread_id, thread);
+        assert_eq!(pending[0].call_id, "call-1201");
+        assert!(state.pending_gates.list_for_user("bob").await.is_empty());
     }
 
     #[test]
     fn auth_failure_credential_rejects_incidental_marker_mentions() {
-        assert_eq!(
-            auth_failure_credential("no lease for action 'policy_status'"),
-            None
-        );
-        assert_eq!(
-            auth_failure_credential(
-                "Tool 'authentication_required_status' failed: timeout mentioning \
-                 authentication_required in diagnostics"
-            ),
-            None
-        );
-        assert_eq!(
-            auth_failure_credential(
-                r#"{"error":"authentication_required","message":"marker without a name"}"#
-            ),
-            None
-        );
+        for error in [
+            "no lease for action 'policy_status'",
+            r#"{"error":"timeout","message":"authentication_required","credential_name":"gitlab"}"#,
+            r#"{"error":"authentication_required","metadata":{"credential_name":"gitlab"}}"#,
+            r#"{"error":"authentication_required","not_credential_name":"gitlab"}"#,
+            r#"{"error":"authentication_required","credential_name":"gitlab"#,
+            r#"{"error":"authentication_required","credential_name":"gitlab"} trailing"#,
+            r#"{"error":"authentication_required","credential_name":"bad name"}"#,
+            r#"{"error":"authentication_required","error":"timeout","credential_name":"gitlab"}"#,
+            r#"["authentication_required","gitlab"]"#,
+            r#"no lease for action '{"error":"authentication_required","credential_name":"gitlab"}'"#,
+            r#"Tool 'other' failed: {"error":"authentication_required","credential_name":"gitlab"}"#,
+        ] {
+            assert_eq!(auth_failure_credential(error, "http"), None, "{error}");
+        }
         assert_eq!(
             auth_failure_credential(
-                r#"{"error":"authentication_required","credential_name":"gitlab"}"#
+                r#"{"credential_name" : "gitlab", "error":"authentication_required"}"#,
+                "http"
             ),
             Some("gitlab".to_string())
         );

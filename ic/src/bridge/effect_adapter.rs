@@ -1802,12 +1802,25 @@ impl EffectBridgeAdapter {
                 })
             }
             Err(e) => {
-                let error_msg = format!("Tool '{}' failed: {}", lookup_name, e);
-                if error_msg.contains("authentication_required")
-                    && let Some(cred_name) = extract_credential_name(&error_msg)
+                if let crate::error::Error::Tool(crate::error::ToolError::ExecutionFailed {
+                    name,
+                    reason,
+                }) = &e
+                    && name == lookup_name
+                    && let Some(cred_name) = auth_failure_credential(reason, lookup_name)
                 {
+                    let instructions = self
+                        .auth_manager
+                        .read()
+                        .await
+                        .as_ref()
+                        .and_then(|manager| manager.get_setup_instructions(&cred_name))
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Enter the token for {cred_name} in this authentication prompt."
+                            )
+                        });
                     tracing::warn!(
-                        credential = %cred_name,
                         tool = %lookup_name,
                         user = %context.user_id,
                         "Credential missing — returning GatePaused(authentication)"
@@ -1818,14 +1831,15 @@ impl EffectBridgeAdapter {
                         context.current_call_id.as_deref(),
                         parameters,
                         lunarwing_engine::ResumeKind::Authentication {
-                            credential_name: cred_name.clone(),
-                            instructions: format!("Provide your {} token", cred_name),
+                            credential_name: cred_name,
+                            instructions,
                             auth_url: None,
                         },
                         None,
                     ));
                 }
 
+                let error_msg = format!("Tool '{}' failed: {}", lookup_name, e);
                 let sanitized = self.safety.sanitize_tool_output(lookup_name, &error_msg);
                 let wrapped_error = self.safety.wrap_for_llm(lookup_name, &sanitized.content);
 
@@ -2060,22 +2074,35 @@ fn parse_cadence_with_secret(
     Ok(cadence)
 }
 
-/// Extract credential name from an authentication_required error message.
-///
-/// The HTTP tool returns errors like:
-/// `{"error":"authentication_required","credential_name":"github_token",...}`
-fn extract_credential_name(error_msg: &str) -> Option<String> {
-    // The error is JSON-encoded inside the tool error string.
-    // Find the JSON portion and parse credential_name from it.
-    if let Some(json_start) = error_msg.find('{')
-        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&error_msg[json_start..])
-    {
-        return parsed
-            .get("credential_name")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+/// Accept one complete failure object, optionally inside the tool's own
+/// legacy display envelope. Never scan diagnostic prose or action names.
+pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct AuthFailure {
+        error: String,
+        credential_name: String,
     }
-    None
+
+    let text = error.trim();
+    let reason = if let Some(rest) = text.strip_prefix("Tool '") {
+        rest.strip_prefix(tool)?.strip_prefix("' failed: ")?
+    } else {
+        text
+    };
+    let payload = reason
+        .strip_prefix("Execution failed: ")
+        .or_else(|| reason.strip_prefix("execution failed: "))
+        .unwrap_or(reason)
+        .trim_start();
+    if !payload.starts_with('{') {
+        return None;
+    }
+    let failure: AuthFailure = serde_json::from_str(payload).ok()?;
+    let name = failure.credential_name;
+    (failure.error == "authentication_required"
+        && (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(name)
 }
 
 /// Capability name the `mission_*` functions are registered under.
@@ -5157,13 +5184,13 @@ FINAL(echoed + "|" + http_result["error"])"#,
         assert!(matches!(after_delete, Err(EngineError::GatePaused { .. })));
     }
 
-    // ── extract_credential_name tests ──────────────────────────
+    // ── Authentication failure boundary ──────────────────────────
 
     #[test]
     fn extract_credential_from_auth_required_error() {
         let msg = r#"Tool 'http' failed: execution failed: {"error":"authentication_required","credential_name":"github_token","message":"Credential 'github_token' is not configured."}"#;
         assert_eq!(
-            extract_credential_name(msg),
+            auth_failure_credential(msg, "http"),
             Some("github_token".to_string())
         );
     }
@@ -5172,7 +5199,7 @@ FINAL(echoed + "|" + http_result["error"])"#,
     fn extract_credential_from_nested_json() {
         let msg = r#"Tool 'http' failed: {"error":"authentication_required","credential_name":"linear_api_key","message":"Use auth_setup"}"#;
         assert_eq!(
-            extract_credential_name(msg),
+            auth_failure_credential(msg, "http"),
             Some("linear_api_key".to_string())
         );
     }
@@ -5180,13 +5207,77 @@ FINAL(echoed + "|" + http_result["error"])"#,
     #[test]
     fn extract_credential_returns_none_for_non_auth_error() {
         let msg = "Tool 'http' failed: connection timeout";
-        assert_eq!(extract_credential_name(msg), None);
+        assert_eq!(auth_failure_credential(msg, "http"), None);
     }
 
     #[test]
     fn extract_credential_returns_none_for_json_without_credential() {
         let msg = r#"Tool 'http' failed: {"error":"not_found","message":"404"}"#;
-        assert_eq!(extract_credential_name(msg), None);
+        assert_eq!(auth_failure_credential(msg, "http"), None);
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn only_typed_execution_auth_failure_pauses_the_original_call_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct FailingTool(AtomicUsize);
+        #[async_trait]
+        impl Tool for FailingTool {
+            fn name(&self) -> &str {
+                "fixture_auth"
+            }
+            fn description(&self) -> &str {
+                "Return a scripted error"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                _: serde_json::Value,
+                _: &JobContext,
+            ) -> Result<ToolOutput, ToolError> {
+                let error = match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        r#"{"error":"timeout","message":"authentication_required","credential_name":"github_token"}"#
+                    }
+                    1 => {
+                        r#"{"credential_name" : "github_token", "error":"authentication_required","message":"private-marker"}"#
+                    }
+                    _ => panic!("unexpected repeat execution"),
+                };
+                Err(ToolError::ExecutionFailed(error.into()))
+            }
+        }
+        let tools = Arc::new(ToolRegistry::new());
+        let fixture = Arc::new(FailingTool(AtomicUsize::new(0)));
+        tools.register(fixture.clone()).await;
+        let adapter = make_adapter_with_tools(tools);
+        let ctx = exec_ctx(ThreadId::new(), Some("call-1201"));
+        let lease = lease();
+        let run = || adapter.execute_action("fixture_auth", serde_json::json!({}), &lease, &ctx);
+        assert!(run().await.unwrap().is_error);
+        let EngineError::GatePaused {
+            gate_name,
+            action_name,
+            call_id,
+            resume_kind,
+            ..
+        } = run().await.unwrap_err()
+        else {
+            panic!("expected an authentication gate");
+        };
+        assert_eq!(gate_name, "authentication");
+        assert_eq!(action_name, "fixture_auth");
+        assert_eq!(call_id, "call-1201");
+        assert!(
+            matches!(*resume_kind, lunarwing_engine::ResumeKind::Authentication {
+            credential_name, instructions, auth_url: None
+        } if credential_name == "github_token" && instructions == "Enter the token for github_token in this authentication prompt.")
+        );
+        assert_eq!(fixture.0.load(Ordering::SeqCst), 2);
+        assert!(logs_contain("Credential missing"));
+        assert!(!logs_contain("private-marker"));
     }
 
     // ── is_v1_only_tool tests ──────────────────────────────────
