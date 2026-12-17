@@ -108,6 +108,7 @@ pub use schema::{
 };
 pub use setup::{WasmChannelSetup, inject_channel_credentials, setup_wasm_channels};
 pub use wrapper::{HttpResponse, SharedWasmChannel, WasmChannel};
+pub(crate) use wrapper::{SEND_AUTH_HEALTH_REASON, SEND_AUTH_PARKED_MARKER};
 
 pub(crate) fn managed_channel_secret_env(
     channel_name: &str,
