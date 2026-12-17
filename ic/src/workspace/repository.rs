@@ -190,9 +190,7 @@ impl Repository {
             &[&id, &content],
         )
         .await
-        .map_err(|e| WorkspaceError::SearchFailed {
-            reason: format!("Update failed: {}", e),
-        })?;
+        .map_err(|e| statement_error("Update failed", e))?;
 
         Ok(())
     }

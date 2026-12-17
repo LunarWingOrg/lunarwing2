@@ -589,10 +589,12 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
 - A no-progress or consecutive-error terminal names up to four failed calls
   from the last step, pairing each short identifier with its own fixed cause
   when available and marking overflow. It never quotes error details.
-  Workspace writes report `db_lock` for PostgreSQL deadlocks or unavailable
-  locks (`40P01`, `55P03`) and libSQL busy or locked results, including during
-  atomic replacement. Serialization failure (`40001`) alone does not establish
-  lock blocking and retains the generic diagnosis (WI#1186). A
+  For `memory_write`, document get-or-create, content updates (including
+  `MEMORY.md` appends), atomic appends and atomic replacements report `db_lock`
+  for PostgreSQL deadlocks or unavailable locks (`40P01`, `55P03`) and libSQL
+  busy or locked results. A later reindex failure does not turn a committed
+  append into a failed write. Serialization failure (`40001`) alone does not
+  establish lock blocking and retains the generic diagnosis (WI#1186). A
   CodeAct preflight rejection is diagnostic only, not an executed action.
   Legacy checkpoints can supply names without causes. Only settings that govern
   the failing thread are named; a limit with no setting (for example
