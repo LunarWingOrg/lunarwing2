@@ -2641,4 +2641,62 @@ mod tests {
         assert_eq!(xmpp[0].0, "owner-scope");
         assert_eq!(xmpp[0].1.content, "hello from routine");
     }
+
+    /// WI#1203: a tool error whose body echoes a credential must never reach
+    /// a daemon log sink, while the tool name and duration still do. The
+    /// marker is an unregistered synthetic value, so only dropping the error
+    /// field can keep it out — a disabled log level cannot pass.
+    #[tokio::test]
+    async fn job_tool_failure_logs_no_error_body() {
+        use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
+
+        const MARKER: &str = "wi1203-job-marker";
+        const TOOL_NAME: &str = "wi1203_failing_job_tool";
+
+        struct FailingJobTool;
+
+        #[async_trait::async_trait]
+        impl Tool for FailingJobTool {
+            fn name(&self) -> &str {
+                TOOL_NAME
+            }
+            fn description(&self) -> &str {
+                "Returns an error body carrying a private marker"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn execute(
+                &self,
+                _params: serde_json::Value,
+                _ctx: &JobContext,
+            ) -> Result<ToolOutput, ToolExecError> {
+                Err(ToolExecError::ExecutionFailed(format!(
+                    "401 invalid token {MARKER}"
+                )))
+            }
+            fn requires_sanitization(&self) -> bool {
+                false
+            }
+        }
+
+        let worker = make_worker(vec![Arc::new(FailingJobTool)]).await;
+        let params = serde_json::json!({});
+
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install();
+        let outcome =
+            Worker::execute_tool_inner(&worker.deps, worker.job_id, TOOL_NAME, &params).await;
+        capture.emit_scrubber_control();
+        drop(guard);
+
+        assert!(outcome.is_err(), "the fixture tool must fail");
+
+        for (sink, text) in capture.sink_texts() {
+            pairing_diagnostics::assert_present(sink, &text, TOOL_NAME, "tool name");
+            pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
+            pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
+        }
+        pairing_diagnostics::assert_positive_control(&mut capture);
+    }
 }
