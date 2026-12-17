@@ -513,64 +513,59 @@ test("cron bootstrap: a non-EINVAL fchown failure stays transient (WI#449 NP-1)"
 // WI#1194 ordering pin, and the negative control the study note asked for: the
 // teardown must wait for the child's real exit before it removes the root.
 //
-// The child ignores SIGTERM (a deliberately delayed exit) and, once armed with
-// SIGUSR2, keeps creating entries inside its target, so the ordering is
-// observable instead of lucky. The control half runs the pre-fix ordering —
-// signal, then remove immediately — and must still hit ENOTEMPTY, so this test
-// fails if the wait is ever dropped. The second half runs the fixed teardown
-// on the same shape and must leave nothing behind.
+// The child arms a writer, and on SIGTERM takes a deliberately delayed exit:
+// it keeps creating entries inside the root for a while after the signal, so
+// the teardown ordering is observable instead of lucky. The control half runs
+// the pre-fix ordering — signal, then remove immediately — and the root must
+// come back, so this test fails if the wait is ever dropped. The second half
+// runs the fixed teardown on the same shape and must leave nothing behind.
+// The control child arms itself, so a signal that races its startup cannot
+// make the control vacuous.
 const LATE_WRITER = `
 const fs = require("fs")
 const [target] = process.argv.slice(2)
-process.on("SIGTERM", () => {})
-process.on("SIGUSR2", () => {
-  // The parent is already inside its teardown here: the kernel has not reaped
-  // this process, so these entries land inside a walking rmSync.
-  for (let i = 0; i < 200000; i++) {
-    try { fs.mkdirSync(target + "-" + i) } catch {}
-  }
-})
+process.on("SIGTERM", () => { setTimeout(() => process.exit(0), 1500) })
+const arm = () => {
+  setInterval(() => {
+    try { fs.mkdirSync(target, { recursive: true }) } catch {}
+  }, 1)
+}
+if (process.argv[3] === "arm") arm()
+else process.on("SIGUSR2", arm)
 setInterval(() => {}, 1000)
 `
 
 test("teardown waits for a delayed child exit before removing the root (WI#1194)", async () => {
   const script = join(mkdtempSync(join(tmpdir(), "kimi-teardown-src-")), "late-writer.cjs")
   writeFileSync(script, LATE_WRITER)
-  const armed = () => new Promise<void>((resolve) => { setTimeout(resolve, 250).unref() })
+  const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) })
 
   // Control: the pre-fix ordering. `kill()` is only a signal send, so the
-  // child is still runnable while `rmSync` walks the root.
+  // child is still runnable and recreates the root behind the removal.
   const controlRoot = mkdtempSync(join(tmpdir(), "kimi-teardown-control-"))
-  const control = spawn(process.execPath, [script, join(controlRoot, "late")], { stdio: "ignore" })
-  let collisions = 0
+  const control = spawn(process.execPath, [script, join(controlRoot, "late"), "arm"], { stdio: "ignore" })
   try {
-    await armed()
-    control.kill("SIGUSR2")
+    await sleep(250)
     control.kill("SIGTERM")
-    for (let attempt = 0; attempt < 50 && collisions === 0; attempt++) {
-      try {
-        rmSync(controlRoot, { recursive: true, force: true })
-      } catch {
-        collisions++
-      }
-      mkdirSync(controlRoot, { recursive: true })
-    }
+    rmSync(controlRoot, { recursive: true, force: true })
+    await sleep(300)
+    assert.ok(existsSync(controlRoot), "the pre-fix ordering must leave a child write behind")
   } finally {
     await killAndWait(control)
     rmSync(controlRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   }
-  assert.ok(collisions > 0, "the pre-fix ordering must collide with a child that outlives the signal")
 
   // Fixed ordering: same child shape, but the teardown waits for `exit`.
   const root = mkdtempSync(join(tmpdir(), "kimi-teardown-order-"))
   const attacker = spawn(process.execPath, [script, join(root, "late")], { stdio: "ignore" })
   const cleanupError: { error: unknown } = { error: undefined }
   try {
-    await armed()
+    await sleep(250)
     attacker.kill("SIGUSR2")
   } finally {
     await stopAttackerAndClean(attacker, [root], cleanupError)
   }
+  await sleep(300)
   assert.equal(cleanupError.error, undefined, `teardown raced the child: ${String(cleanupError.error)}`)
   assert.equal(existsSync(root), false, "the root must be gone once the child has exited")
 })
