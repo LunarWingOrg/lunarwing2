@@ -1399,18 +1399,19 @@ mod tests {
     /// the real error types rather than from a copied string.
     ///
     /// The layers are the ones the runtime actually applies, in order:
-    /// [`map_write_err`] turns the storage error into a tool error, and
+    /// [`map_write_err`] turns the storage error into a tool error,
     /// `crate::tools::execute` wraps that in
-    /// `ToolError::ExecutionFailed { name, reason: e.to_string() }` before the
-    /// adapter renders it. The outer `Tool '<name>' failed: ` prefix is added
-    /// by `crate::bridge::effect_adapter`.
+    /// `ToolError::ExecutionFailed { name, reason: e.to_string() }`, and
+    /// `crate::bridge::effect_adapter` renders the resulting crate error as
+    /// `Tool '<name>' failed: {error}`. The safety layer's `<tool_output>`
+    /// wrapper is applied after that, in the engine crate's own fixture.
     fn host_write_error_text(workspace_error: crate::error::WorkspaceError) -> String {
         let tool_error = map_write_err(workspace_error);
-        let wrapped = crate::error::ToolError::ExecutionFailed {
+        let host_error = crate::error::Error::Tool(crate::error::ToolError::ExecutionFailed {
             name: "memory_write".to_string(),
             reason: tool_error.to_string(),
-        };
-        format!("Tool 'memory_write' failed: {wrapped}")
+        });
+        format!("Tool 'memory_write' failed: {host_error}")
     }
 
     #[test]
@@ -1432,8 +1433,8 @@ mod tests {
             assert_eq!(
                 text,
                 format!(
-                    "Tool 'memory_write' failed: Tool memory_write execution failed: \
-                     Execution failed: database is locked: {reason}"
+                    "Tool 'memory_write' failed: Tool error: Tool memory_write \
+                     execution failed: Execution failed: database is locked: {reason}"
                 )
             );
         }
