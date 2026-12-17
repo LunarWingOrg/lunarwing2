@@ -282,6 +282,23 @@ such as local bridge URLs, policy flags, room lists, or device IDs. Use
 `required_secrets` only for sensitive values that must go through the encrypted
 secrets store.
 
+A field may also declare a `setting_path`. The host permits only
+`extensions.<installed-name>.*` and the approved global settings
+(`llm_backend`, `selected_model`, `ollama_base_url`,
+`openai_compatible_base_url`). The namespace is matched against the
+**installed** name — the artifact stem the channel is installed under — not the
+`name` the sidecar declares for itself. The same policy applies at startup, at
+hot activation and in the setup wizard, and a path that is not permitted is
+never read, so a value stored there cannot supply the field.
+
+**Existing custom channels:** if a sidecar declares a `setting_path` under its
+own `name` and the channel is installed under a different name (a rename, or a
+sidecar whose `name` does not match the artifact), the host now ignores that
+path. Repoint it at `extensions.<installed-name>.*`, drop the `setting_path`
+and rely on saved setup fields, or declare an approved global setting. The
+missing-field diagnostic names the usable inputs and says when the declaration
+itself needs correcting.
+
 Every field declared with `"optional": false` must resolve to a non-null,
 non-blank value from setup, an approved setting, an allowed environment source,
 or the manifest's `config` defaults. The host rejects missing values before

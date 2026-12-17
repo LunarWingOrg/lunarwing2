@@ -327,7 +327,7 @@ For each capability `required_field`, the effective value is resolved **highest-
 | Precedence | Source | Notes |
 |-----------:|--------|-------|
 | 1 (highest) | DB `extensions.weechat.setup_fields` | Saved by the setup wizard / written by ops. |
-| 2 | DB `setting_path` | If the field declares one. |
+| 2 | DB `setting_path` | If the field declares one **and** it is permitted for the installed channel (`extensions.<installed-name>.*` or an approved global); a rejected path is never read (WI#1207). |
 | 3 | `env` (capability `env` key) | **Gated to bundled channels** for security. Multi-tenant ports come from here (`RELAY_URL`, `WS_ADAPTER_URL`). |
 | 4 (lowest) | capabilities `config` block | Defaults shipped in `weechat.capabilities.json`. |
 
@@ -358,7 +358,7 @@ Ports (`relay_url`/`ws_adapter_url`) are **not** refreshed this way — they are
 
 So the live precedence is:
 
-- **Ports:** `setup_fields` > `setting_path` > `env` > caps defaults (start-time only).
+- **Ports:** `setup_fields` > permitted `setting_path` > `env` > caps defaults (start-time only).
 - **Relay password:** non-empty managed `RELAY_PASSWORD` > per-owner secrets store, at both setup
   and host HTTP credential injection.
 - **Policy (`dm_policy`/`group_policy`/`allow_from`/`networks`):** adapter `/api/config` (if it

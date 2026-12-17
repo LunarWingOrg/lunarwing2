@@ -77,17 +77,12 @@ const DEFAULT_WORKSPACE_TEMPLATE_FILES: &[(&str, &str)] = &[
         include_str!("../../deploy/workspace-template/USER.md"),
     ),
 ];
-const ALLOWED_GLOBAL_EXTENSION_SETUP_SETTING_PATHS: &[&str] = &[
-    "llm_backend",
-    "selected_model",
-    "ollama_base_url",
-    "openai_compatible_base_url",
-];
-
+/// Whether the installed extension may persist a declared setup `setting_path`.
+///
+/// Shares one definition with channel startup and hot activation so the wizard
+/// can never accept a path the resolvers refuse to read (WI#1207).
 fn is_allowed_extension_setup_setting_path(name: &str, setting_path: &str) -> bool {
-    let namespaced_prefix = format!("extensions.{name}.");
-    setting_path.starts_with(&namespaced_prefix)
-        || ALLOWED_GLOBAL_EXTENSION_SETUP_SETTING_PATHS.contains(&setting_path)
+    crate::extensions::setup_setting_policy::is_allowed_setup_setting_path(name, setting_path)
 }
 
 fn validate_extension_setup_setting_path(name: &str, setting_path: &str) -> Result<(), SetupError> {
@@ -4406,6 +4401,31 @@ mod tests {
         assert_eq!(
             config.lunarwing_cloud.base_url, "https://lunarwing.org",
             "API key auth must use cloud-api base URL"
+        );
+    }
+
+    /// WI#1207: the wizard must keep refusing a declared setting_path outside
+    /// the installed channel's namespace, now that it shares one policy with
+    /// startup and hot activation.
+    #[test]
+    fn wizard_setting_path_gate_keys_off_the_installed_channel() {
+        assert!(is_allowed_extension_setup_setting_path(
+            "my-sidecar",
+            "extensions.my-sidecar.own_ns"
+        ));
+        assert!(!is_allowed_extension_setup_setting_path(
+            "my-sidecar",
+            "extensions.multica.old_ns"
+        ));
+        assert!(is_allowed_extension_setup_setting_path(
+            "my-sidecar",
+            "selected_model"
+        ));
+        let err = validate_extension_setup_setting_path("my-sidecar", "extensions.multica.old_ns")
+            .expect_err("a path outside the installed namespace must be refused");
+        assert!(
+            err.to_string().contains("extensions.multica.old_ns"),
+            "{err}"
         );
     }
 }
