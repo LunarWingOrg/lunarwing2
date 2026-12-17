@@ -4403,4 +4403,29 @@ mod tests {
             "API key auth must use cloud-api base URL"
         );
     }
+
+    /// WI#1207: the wizard must keep refusing a declared setting_path outside
+    /// the installed channel's namespace, now that it shares one policy with
+    /// startup and hot activation.
+    #[test]
+    fn wizard_setting_path_gate_keys_off_the_installed_channel() {
+        assert!(is_allowed_extension_setup_setting_path(
+            "my-sidecar",
+            "extensions.my-sidecar.own_ns"
+        ));
+        assert!(!is_allowed_extension_setup_setting_path(
+            "my-sidecar",
+            "extensions.multica.old_ns"
+        ));
+        assert!(is_allowed_extension_setup_setting_path(
+            "my-sidecar",
+            "selected_model"
+        ));
+        let err = validate_extension_setup_setting_path("my-sidecar", "extensions.multica.old_ns")
+            .expect_err("a path outside the installed namespace must be refused");
+        assert!(
+            err.to_string().contains("extensions.multica.old_ns"),
+            "{err}"
+        );
+    }
 }
