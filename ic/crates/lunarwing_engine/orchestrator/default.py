@@ -895,13 +895,24 @@ def ensure_failure_recovery(state):
 
 
 def schedule_terminal_warning(state, kind, limit=None, repeated_failures=None):
-    """Schedule one checkpointed warning per terminal class."""
+    """Schedule one checkpointed warning per terminal class.
+
+    Each class owns its own final-text turn (WI#1206). A warning scheduled
+    after a different class already spent the forced plain-text answer must
+    still get one, so the sticky final_text_used flag is cleared here — the
+    same class can never be rescheduled (terminal_attempted), so this only
+    ever reopens the turn for a genuinely new class. The stale
+    pending_final_text of an earlier class can never be honoured again, so it
+    is dropped with it.
+    """
     recovery = ensure_failure_recovery(state)
     if (recovery.get("pending_terminal") is not None
             or recovery.get("active_terminal") is not None
             or kind in recovery["terminal_attempted"]):
         return False
     recovery["terminal_attempted"].append(kind)
+    recovery["final_text_used"] = False
+    recovery["pending_final_text"] = None
     recovery["pending_terminal"] = {
         "kind": kind,
         "limit": limit,
