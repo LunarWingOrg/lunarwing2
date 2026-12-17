@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{LibSqlBackend, fmt_ts, get_i64, get_json, get_opt_text, get_text, get_ts, opt_text};
 use crate::db::ConversationStore;
 use crate::error::DatabaseError;
-use crate::history::{ConversationMessage, ConversationSummary};
+use crate::history::{ConversationMessage, ConversationSummary, MessageCursor};
 
 #[async_trait]
 impl ConversationStore for LibSqlBackend {
@@ -480,37 +480,51 @@ impl ConversationStore for LibSqlBackend {
     async fn list_conversation_messages_paginated(
         &self,
         conversation_id: Uuid,
-        before: Option<DateTime<Utc>>,
+        before: Option<MessageCursor>,
         limit: i64,
     ) -> Result<(Vec<ConversationMessage>, bool), DatabaseError> {
         let conn = self.connect().await?;
-        let fetch_limit = limit + 1;
+        // A persisted turn can span user/tool_calls/interrupted/assistant rows.
+        // Walk back to the turn's user row so a page never starts mid-turn.
+        const TURN_LOOKBEHIND: i64 = 8;
+        let scan_limit = limit.max(0) + TURN_LOOKBEHIND;
         let cid = conversation_id.to_string();
 
-        let mut rows = if let Some(before_ts) = before {
-            conn.query(
-                r#"
-                    SELECT id, role, content, created_at
-                    FROM conversation_messages
-                    WHERE conversation_id = ?1 AND created_at < ?2
-                    ORDER BY created_at DESC, rowid DESC
-                    LIMIT ?3
-                    "#,
-                params![cid, fmt_ts(&before_ts), fetch_limit],
-            )
-            .await
-        } else {
-            conn.query(
-                r#"
+        // Keyset window on (created_at, id): a timestamp alone skips rows that
+        // share it, because the stored precision is milliseconds (WI#1211).
+        let mut rows = match before {
+            Some(cursor) => {
+                conn.query(
+                    r#"
                     SELECT id, role, content, created_at
                     FROM conversation_messages
                     WHERE conversation_id = ?1
-                    ORDER BY created_at DESC, rowid DESC
+                      AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?4
+                    "#,
+                    params![
+                        cid,
+                        fmt_ts(&cursor.created_at),
+                        cursor.id.to_string(),
+                        scan_limit
+                    ],
+                )
+                .await
+            }
+            None => {
+                conn.query(
+                    r#"
+                    SELECT id, role, content, created_at
+                    FROM conversation_messages
+                    WHERE conversation_id = ?1
+                    ORDER BY created_at DESC, id DESC
                     LIMIT ?2
                     "#,
-                params![cid, fetch_limit],
-            )
-            .await
+                    params![cid, scan_limit],
+                )
+                .await
+            }
         }
         .map_err(|e| DatabaseError::Query(e.to_string()))?;
 
@@ -528,8 +542,54 @@ impl ConversationStore for LibSqlBackend {
             });
         }
 
-        let has_more = all.len() as i64 > limit;
-        all.truncate(limit as usize);
+        // Rows are newest-first: extend the page past `limit` only while its
+        // oldest row is a continuation of a turn whose user row is older.
+        let mut take_count = (all.len() as i64).min(limit.max(0)) as usize;
+        while take_count > 0 && take_count < all.len() {
+            if all[take_count - 1].role == crate::history::roles::USER_ROLE {
+                break;
+            }
+            take_count += 1;
+        }
+
+        // Only an exhausted scan proves nothing older exists; a batch that ran
+        // out mid-turn still has older rows behind it.
+        let scan_exhausted = (all.len() as i64) < scan_limit;
+        let has_more = if scan_exhausted {
+            all.len() > take_count
+        } else {
+            let older = match all.get(take_count.min(all.len()).saturating_sub(1)) {
+                Some(boundary) => {
+                    conn.query(
+                        r#"
+                        SELECT 1
+                        FROM conversation_messages
+                        WHERE conversation_id = ?1
+                          AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                        LIMIT 1
+                        "#,
+                        params![
+                            conversation_id.to_string(),
+                            fmt_ts(&boundary.created_at),
+                            boundary.id.to_string(),
+                        ],
+                    )
+                    .await
+                    .map_err(|e| DatabaseError::Query(e.to_string()))?
+                }
+                None => None,
+            };
+            match older {
+                Some(mut rows) => rows
+                    .next()
+                    .await
+                    .map_err(|e| DatabaseError::Query(e.to_string()))?
+                    .is_some(),
+                None => false,
+            }
+        };
+
+        all.truncate(take_count);
         all.reverse(); // oldest first
         Ok((all, has_more))
     }
