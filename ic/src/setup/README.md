@@ -580,6 +580,12 @@ key first, then falls back to the standard env var.
   For Multica, save both `multica_url` and `workspace_id` for hot activation.
   The bundled channel can fill missing fields from the tenant's `MULTICA_URL`
   and `MULTICA_WORKSPACE_ID` at startup only. Saved fields take precedence.
+- A field's declared `setting_path` is written only when it is permitted for the
+  **installed** channel name (`extensions.<installed-name>.*` or an approved
+  global setting), matching the read policy used at startup and hot activation
+  (`extensions::setup_setting_policy`). A path outside that namespace is never
+  read and never written; the missing-field diagnostic says the declaration
+  needs correcting instead of naming it as an input (WI#1207).
 - Save each secret via `SecretsContext`
 - Returns `restart_required` if any configured field declares it
 - Before startup or hot activation, the host also validates the resolved config

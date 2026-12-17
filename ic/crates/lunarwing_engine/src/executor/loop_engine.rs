@@ -1066,6 +1066,59 @@ mod tests {
         }
     }
 
+    // Records the force_text flag of every call while scripting per-call
+    // results, so a test can prove a retried final-text turn stays text-only
+    // with zero actions (WI#1205).
+    struct ScriptedLlm {
+        responses: Mutex<Vec<Result<LlmOutput, EngineError>>>,
+        requests: Mutex<Vec<Vec<ThreadMessage>>>,
+        text_only: Mutex<Vec<bool>>,
+    }
+
+    impl ScriptedLlm {
+        fn new(responses: Vec<Result<LlmOutput, EngineError>>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+                requests: Mutex::new(Vec::new()),
+                text_only: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<Vec<ThreadMessage>> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn text_only(&self) -> Vec<bool> {
+            self.text_only.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmBackend for ScriptedLlm {
+        async fn complete(
+            &self,
+            messages: &[ThreadMessage],
+            actions: &[ActionDef],
+            config: &LlmCallConfig,
+        ) -> Result<LlmOutput, EngineError> {
+            self.text_only
+                .lock()
+                .unwrap()
+                .push(config.force_text && actions.is_empty());
+            self.requests.lock().unwrap().push(messages.to_vec());
+            let mut responses = self.responses.lock().unwrap();
+            if responses.is_empty() {
+                Ok(text_response("(no more responses)"))
+            } else {
+                responses.remove(0)
+            }
+        }
+
+        fn model_name(&self) -> &str {
+            "scripted-mock"
+        }
+    }
+
     struct StreamingMockLlm {
         streams: Mutex<VecDeque<Vec<Result<LlmStreamChunk, EngineError>>>>,
         requests: Mutex<Vec<Vec<ThreadMessage>>>,
@@ -1224,6 +1277,28 @@ mod tests {
                     action_name: action_name.into(),
                     parameters: serde_json::json!({}),
                 }],
+                content: None,
+            },
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                ..Default::default()
+            },
+            finish_reason: "tool_calls".to_string(),
+        }
+    }
+
+    fn action_batch_response(calls: &[(&str, &str)]) -> LlmOutput {
+        LlmOutput {
+            response: LlmResponse::ActionCalls {
+                calls: calls
+                    .iter()
+                    .map(|(action_name, call_id)| crate::types::step::ActionCall {
+                        id: (*call_id).into(),
+                        action_name: (*action_name).into(),
+                        parameters: serde_json::json!({}),
+                    })
+                    .collect(),
                 content: None,
             },
             usage: TokenUsage {
@@ -3511,6 +3586,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nudged_warning_judges_each_claimed_action_separately() {
+        // WI#1204: the final-text turn must deliver a truthful summary that
+        // names two memory actions, or names one while mentioning a second.
+        // Each claimed action is checked against its own success bit.
+        let both = "I successfully wrote memory_write and successfully read memory_read.";
+        let mixed = "I successfully wrote memory_write, but memory_search failed.";
+        let separate = "I successfully wrote memory_write. I successfully read the memory entry.";
+        let explicit = "I successfully wrote memory_write; memory_read succeeded too.";
+        let formatted = "I successfully **read** memory_read.";
+        let coordinated = "I successfully wrote memory_write and read the memory entry.";
+        let swapped =
+            "I successfully read with memory_write and successfully wrote with memory_read.";
+        let unnamed = "I successfully wrote the memory entry.";
+        // (memory_write failed, memory_read failed, claim, supported)
+        for (write_failed, read_failed, claim, supported) in [
+            (false, false, both, true),
+            (true, false, both, false),
+            (false, true, both, false),
+            (false, true, separate, false),
+            (false, false, separate, true),
+            (false, true, explicit, false),
+            (false, false, explicit, true),
+            (false, true, formatted, false),
+            (false, false, formatted, true),
+            (false, true, coordinated, false),
+            (false, false, coordinated, true),
+            (true, false, coordinated, false),
+            (
+                false,
+                false,
+                "I successfully read with `memory_write`.",
+                false,
+            ),
+            // A bare mention of a failed action is not a claim of success.
+            (false, false, mixed, true),
+            // Swapped pairing stays unsupported even when both succeeded.
+            (false, false, swapped, false),
+            // An unnamed claim is checked against the action it claims.
+            (false, false, unnamed, true),
+            (true, false, unnamed, false),
+        ] {
+            let llm = Arc::new(MockLlm::new(vec![
+                action_batch_response(&[("memory_write", "write"), ("memory_read", "read")]),
+                text_response("Let me check the workspace path first."),
+                text_response(&format!("FINAL({claim})")),
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.effects = Arc::new(MockEffects::new(
+                vec![
+                    ActionDef {
+                        name: "memory_write".into(),
+                        ..test_action()
+                    },
+                    ActionDef {
+                        name: "memory_read".into(),
+                        ..test_action()
+                    },
+                ],
+                vec![
+                    Ok(ActionResult {
+                        call_id: "write".into(),
+                        action_name: "memory_write".into(),
+                        output: serde_json::json!({"ok": !write_failed}),
+                        is_error: write_failed,
+                        duration: Duration::from_millis(1),
+                    }),
+                    Ok(ActionResult {
+                        call_id: "read".into(),
+                        action_name: "memory_read".into(),
+                        output: serde_json::json!({"ok": !read_failed}),
+                        is_error: read_failed,
+                        duration: Duration::from_millis(1),
+                    }),
+                ],
+            ));
+            let result = exec.run().await.unwrap();
+            if supported {
+                assert!(
+                    matches!(
+                        &result,
+                        ThreadOutcome::Completed { response: Some(answer) } if answer == claim
+                    ),
+                    "write_failed={write_failed} read_failed={read_failed} claim={claim}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, ThreadOutcome::MaxIterations),
+                    "write_failed={write_failed} read_failed={read_failed} claim={claim}: {result:?}"
+                );
+            }
+            assert_eq!(*llm.text_only.lock().unwrap(), [false, false, true]);
+        }
+    }
+
+    #[tokio::test]
     async fn nudged_warning_rejects_non_answers_without_reopening_work() {
         for reply in [
             text_response(""),
@@ -3731,6 +3905,232 @@ mod tests {
         assert_eq!(llm.requests().len(), 0);
         assert!(matches!(outcome, ThreadOutcome::MaxIterations));
         assert!(exec.thread.state.is_terminal());
+    }
+
+    // WI#1205: a recoverable model_error on the forced final-text turn must
+    // fall through to the recovery ladder instead of terminalising the thread
+    // with zero recovery attempts consumed. The retried turn stays text-only
+    // with zero actions and re-checks stop and budgets.
+    #[tokio::test]
+    async fn final_text_model_error_retries_through_the_recovery_ladder() {
+        for kind in [ModelFailureKind::Transient, ModelFailureKind::Unavailable] {
+            let llm = Arc::new(ScriptedLlm::new(vec![
+                Ok(text_response("Let me check the workspace path first.")),
+                Err(EngineError::Llm {
+                    kind,
+                    reason: "flaky upstream".into(),
+                }),
+                Ok(text_response(
+                    "Every probe failed; the tool lease was missing.",
+                )),
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 2,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.thread.step_count = 2;
+
+            let outcome = exec.run().await.unwrap();
+
+            assert!(
+                matches!(
+                    &outcome,
+                    ThreadOutcome::Completed { response: Some(answer) }
+                        if answer == "Every probe failed; the tool lease was missing."
+                ),
+                "{kind:?}: {outcome:?}"
+            );
+            let requests = llm.requests();
+            assert_eq!(requests.len(), 3, "{kind:?}");
+            // The retry is a forced text-only turn with zero actions.
+            assert_eq!(llm.text_only(), [false, true, true], "{kind:?}");
+            // Starting at step 2, the warning and two text calls use steps 2..=4.
+            assert_eq!(exec.thread.step_count, 5, "{kind:?}");
+            // The bounded ladder instruction reaches the retried request.
+            assert!(
+                requests[2].iter().any(|m| m.role == MessageRole::System
+                    && m.content.contains(kind.recovery_instruction())),
+                "{kind:?}: the recovery instruction must reach the retried turn"
+            );
+            assert!(
+                requests[2]
+                    .iter()
+                    .all(|m| !m.content.contains("flaky upstream")),
+                "{kind:?}: provider diagnostics must stay out of the request"
+            );
+            let recoveries: Vec<_> = exec
+                .thread
+                .events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    crate::types::event::EventKind::ModelRecovery {
+                        failure_kind,
+                        recovery_state,
+                        attempt,
+                    } => Some((*failure_kind, *recovery_state, *attempt)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(recoveries.len(), 2, "{kind:?}: {recoveries:?}");
+            assert_eq!(
+                recoveries[0],
+                (kind, crate::types::event::ModelRecoveryState::Retrying, 1),
+                "{kind:?}: {recoveries:?}"
+            );
+            assert_eq!(
+                recoveries[1],
+                (kind, crate::types::event::ModelRecoveryState::Recovered, 1),
+                "{kind:?}: {recoveries:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn final_text_model_error_does_not_charge_an_unavailable_retry() {
+        use crate::types::event::ModelRecoveryState::{Failed, Recovered, Retrying};
+        use ModelFailureKind::{ContextOverflow, Transient, Unavailable};
+
+        // From step zero, use the warning's shrink ladder to put either the
+        // first text call or its retry in the inclusive last slot (step 4).
+        for (shrinks, kind) in [(2, Transient), (2, Unavailable), (1, Transient)] {
+            let failure = |kind| {
+                Err(EngineError::Llm {
+                    kind,
+                    reason: "private diagnostic".into(),
+                })
+            };
+            let mut replies = vec![Ok(action_response("test_tool", "work"))];
+            replies.extend((0..shrinks).map(|_| failure(ContextOverflow)));
+            replies.push(Ok(text_response("Let me check the workspace path first.")));
+            replies.extend((shrinks..3).map(|_| failure(kind)));
+            let llm = Arc::new(ScriptedLlm::new(replies));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                model_recovery_max_attempts: 2,
+                model_recovery_total_attempts: 4,
+                ..ThreadConfig::default()
+            };
+            let results = vec![Ok(ActionResult {
+                call_id: "work".into(),
+                action_name: "test_tool".into(),
+                output: serde_json::json!({"ok": true}),
+                is_error: false,
+                duration: Duration::from_millis(1),
+            })];
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), results, config).await;
+            let outcome = exec.run().await.unwrap();
+            assert!(
+                matches!(
+                    &outcome,
+                    ThreadOutcome::Failed { kind: ThreadFailureKind::Model(actual), error }
+                        if *actual == kind && error == kind.terminal_message()
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(exec.thread.step_count, 5);
+            assert_eq!(llm.text_only(), [false, false, false, shrinks == 1, true]);
+
+            let events: Vec<_> = exec
+                .thread
+                .events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::ModelRecovery {
+                        failure_kind,
+                        recovery_state,
+                        attempt,
+                    } => Some((*failure_kind, *recovery_state, *attempt)),
+                    _ => None,
+                })
+                .collect();
+            let mut expected = vec![(ContextOverflow, Retrying, 1)];
+            if shrinks == 2 {
+                expected.extend([
+                    (ContextOverflow, Retrying, 2),
+                    (ContextOverflow, Recovered, 2),
+                ]);
+            } else {
+                expected.extend([(ContextOverflow, Recovered, 1), (kind, Retrying, 2)]);
+            }
+            expected.push((kind, Failed, 2));
+            assert_eq!(events, expected);
+        }
+    }
+
+    // WI#1205: with recovery disabled, exhausted or disallowed, the forced
+    // final-text turn keeps the safe typed model failure instead of the
+    // misleading no-progress terminal.
+    #[tokio::test]
+    async fn final_text_model_error_keeps_typed_failure_without_recovery() {
+        for (kind, step_cap, total_cap) in [
+            (ModelFailureKind::Authentication, 1, 4),
+            (ModelFailureKind::RateLimited, 1, 4),
+            (ModelFailureKind::Transient, 0, 4),
+            (ModelFailureKind::Transient, 1, 0),
+        ] {
+            let llm = Arc::new(ScriptedLlm::new(vec![
+                Ok(text_response("Let me check the workspace path first.")),
+                Err(EngineError::Llm {
+                    kind,
+                    reason: "private diagnostic".into(),
+                }),
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 2,
+                model_recovery_max_attempts: step_cap,
+                model_recovery_total_attempts: total_cap,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.thread.step_count = 2;
+
+            let outcome = exec.run().await.unwrap();
+
+            assert!(
+                matches!(
+                    &outcome,
+                    ThreadOutcome::Failed {
+                        kind: ThreadFailureKind::Model(actual),
+                        error,
+                    } if *actual == kind && error == kind.terminal_message()
+                ),
+                "{kind:?} caps={step_cap}/{total_cap}: {outcome:?}"
+            );
+            // No extra retry call was made.
+            assert_eq!(llm.requests().len(), 2, "{kind:?}");
+            assert_eq!(llm.text_only(), [false, true], "{kind:?}");
+        }
+    }
+
+    // WI#1205: an answered turn with a known outcome keeps the original
+    // terminal result — only a typed model_error opens the ladder.
+    #[tokio::test]
+    async fn final_text_non_model_error_keeps_original_terminal() {
+        for reply in [
+            action_response("test_tool", "unexpected"),
+            text_response("```repl\nFINAL('not prose')\n```"),
+            text_response(""),
+        ] {
+            let llm = Arc::new(ScriptedLlm::new(vec![
+                Ok(text_response("Let me check the workspace path first.")),
+                Ok(reply),
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 2,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.thread.step_count = 2;
+
+            let outcome = exec.run().await.unwrap();
+
+            assert!(
+                matches!(outcome, ThreadOutcome::MaxIterations),
+                "{outcome:?}"
+            );
+            assert_eq!(llm.requests().len(), 2);
+        }
     }
 
     #[tokio::test]

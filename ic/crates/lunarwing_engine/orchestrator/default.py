@@ -255,6 +255,120 @@ MEMORY_ACTIONS = (
 )
 
 
+MEMORY_CLAIM_PHRASES = {
+    "memory_write": (
+        "successfully wrote", "successfully written", "successfully saved",
+        "successfully created", "successfully added", "successfully updated",
+        "i've written", "i have written", "i've saved", "i have saved",
+        "i've created", "i have created", "i've added", "i have added",
+        "i've updated", "i have updated", "wrote the document", "saved the document",
+        "has been written", "has been saved", "has been created",
+        "was written", "was saved", "was stored", "was persisted",
+    ),
+    "memory_read": ("successfully read", "successfully retrieved", "i've read",
+                    "i have read", "was retrieved"),
+    "memory_search": ("successfully searched",),
+    "memory_delete": ("successfully deleted", "was deleted", "i have deleted"),
+}
+
+# A truthful multi-action summary pairs each completion verb with its own
+# operation, so pairing is decided inside one clause: a clause ending in a
+# break character, or a clause bounded by a coordinating word.
+MEMORY_CLAUSE_BREAK_CHARS = ".;,\n"
+MEMORY_CLAUSE_BREAK_WORDS = ("and", "but", "then", "while", "also", "plus")
+MEMORY_COMPLETION_VERBS = (
+    "wrote", "written", "saved", "created", "added", "updated",
+    "read", "retrieved", "searched", "deleted",
+)
+
+
+def memory_claim_clauses(lower):
+    """Split lowercased prose into (clause, may_share_adverb) pairs.
+
+    Every punctuation boundary remains a boundary even without whitespace.
+    A coordinating break lets the next clause inherit a preceding
+    ``successfully`` for a coordinated completion verb.
+    """
+    text = lower
+    for char in MEMORY_CLAUSE_BREAK_CHARS:
+        text = text.replace(char, " <join> " if char in ";," else " <end> ")
+    clauses = []
+    current = []
+    for word in text.split():
+        if word in ("<join>", "<end>"):
+            if current:
+                clauses.append((" ".join(current), word == "<join>"))
+                current = []
+            continue
+        if word in MEMORY_CLAUSE_BREAK_WORDS:
+            if current:
+                clauses.append((" ".join(current), True))
+                current = []
+            continue
+        current.append(word)
+    if current:
+        clauses.append((" ".join(current), False))
+    return clauses
+
+
+def starts_shared_completion(words):
+    """Whether a clause starts with a completion verb that can share an adverb."""
+    start = 1 if words and words[0] in ("i", "we") else 0
+    return (
+        start < len(words)
+        and words[start] in MEMORY_COMPLETION_VERBS
+        and ("memory" in words or any(name in words for name in MEMORY_ACTIONS))
+    )
+
+
+def unsupported_memory_claim(lower, memory_outcomes):
+    """True when any clause claims a memory action that did not succeed.
+
+    Every claimed action is judged on its own against ``memory_outcomes``:
+    a clause that names an operation checks that operation's bit, and an
+    unnamed clause checks the bit of the action it claims. Naming two
+    actions, or naming one while mentioning a second, is no longer a
+    rejection by itself. Markdown wrappers are ignored in claim words and
+    a coordinated completion verb can inherit a preceding ``successfully``.
+    """
+    if memory_outcomes is None:
+        # Ordinary turns have no outcome evidence. Keep their original nudge
+        # vocabulary; delete wording is common in conditional explanations.
+        for name, phrases in MEMORY_CLAIM_PHRASES.items():
+            if name != "memory_delete" and any(phrase in lower for phrase in phrases):
+                return True
+        return False
+
+    share_success = False
+    for clause, share_next in memory_claim_clauses(lower):
+        words = [word.strip(".,:;!?()[]{}'`*_") for word in clause.split()]
+        normalized = " ".join(words)
+        claim_text = normalized
+        if share_success and starts_shared_completion(words):
+            start = 1 if words[0] in ("i", "we") else 0
+            claim_text = "successfully " + " ".join(words[start:])
+        # "memory_read succeeded" is a positive claim even without a verb
+        # phrase like "successfully read". A mere mention supplies no claim.
+        for i in range(1, len(words)):
+            name = words[i - 1]
+            if (words[i] == "succeeded" and name in MEMORY_ACTIONS
+                    and memory_outcomes.get(name) is not True):
+                return True
+
+        claims = [name for name, phrases in MEMORY_CLAIM_PHRASES.items()
+                  if any(phrase in claim_text for phrase in phrases)]
+        if claims:
+            named = [name for name in MEMORY_ACTIONS if name in words]
+            if named and not any(name in named for name in claims):
+                return True
+            # A matching named operation cannot vouch for an unnamed claim in
+            # the same clause. Each verb needs its own successful outcome.
+            if any(memory_outcomes.get(name) is not True for name in claims):
+                return True
+        share_success = share_next and "successfully" in words
+    return False
+
+
 def signals_claimed_tool_success(text, memory_outcomes=None):
     """Detect unsupported tool/memory results in prose.
 
@@ -279,7 +393,12 @@ def signals_claimed_tool_success(text, memory_outcomes=None):
 
     lower = lower.replace("memory write", "memory_write")
     if not any(name in lower for name in MEMORY_ACTIONS + ("memory/",)):
-        return False
+        # An unnamed claim ("I successfully wrote the memory entry.") still
+        # has to be judged against the recorded bits when an outcomes map is
+        # supplied. The ordinary-turn callers pass no map and keep the
+        # stricter tool-mention gate.
+        if memory_outcomes is None or "memory" not in lower:
+            return False
     # An action's success bit cannot substantiate a raw output artifact
     # above, or a claim about completion of the entire task.
     task_claims = [
@@ -289,32 +408,7 @@ def signals_claimed_tool_success(text, memory_outcomes=None):
     ]
     if any(claim in lower for claim in task_claims):
         return True
-    claims = {
-        "memory_write": (
-            "successfully wrote", "successfully written", "successfully saved",
-            "successfully created", "successfully added", "successfully updated",
-            "i've written", "i have written", "i've saved", "i have saved",
-            "i've created", "i have created", "i've added", "i have added",
-            "i've updated", "i have updated", "wrote the document", "saved the document",
-            "has been written", "has been saved", "has been created",
-            "was written", "was saved", "was stored", "was persisted",
-        ),
-        "memory_read": ("successfully read", "successfully retrieved", "i've read",
-                        "i have read", "was retrieved"),
-        "memory_search": ("successfully searched",),
-    }
-    if memory_outcomes is not None:
-        claims["memory_delete"] = ("successfully deleted", "was deleted", "i have deleted")
-    claimed = [name for name in claims if any(phrase in lower for phrase in claims[name])]
-    if not claimed:
-        return False
-    if not memory_outcomes or len(claimed) != 1:
-        return True
-    # The final nudge is itself a synthetic User message. Allow only an
-    # unambiguous summary naming the same operation as the completion verb.
-    words = [word.strip(".,:;!?()`*") for word in lower.split()]
-    named = [name for name in MEMORY_ACTIONS if name in words]
-    return named != claimed or memory_outcomes.get(claimed[0]) is not True
+    return unsupported_memory_claim(lower, memory_outcomes)
 
 
 def has_action_results_since_last_user(messages):
@@ -1111,6 +1205,99 @@ def shrink_context_for_model_recovery(state, goal, budget_factor=1.0):
     state["working_messages"] = reduced
 
 
+def final_text_model_error_known(response):
+    """Tell a known failed provider call apart from a non-text reply (WI#1205).
+
+    Only a typed `model_error` reports a failed inference whose outcome is
+    known. Anything else the forced final-text turn returns — a tool call, a
+    code block, an empty or slipped answer — is an answered turn whose outcome
+    is already defined, so it keeps the original terminal result.
+    """
+    return isinstance(response, dict) and response.get("type") == "model_error"
+
+
+def final_text_model_recovery_allowed(response, state, config):
+    """Report whether the ladder still permits one retry of the final turn."""
+    kind = response.get("kind", "internal")
+    if not isinstance(kind, str) or not kind:
+        kind = "internal"
+    policy = MODEL_RECOVERY_POLICY.get(kind, {"max_attempts": 0})
+    if kind == "context_overflow":
+        # Same clamp rules as an ordinary turn: the shrink ladder is exempt
+        # from the per-streak clamp, but a clamp of 0 still switches engine
+        # recovery off entirely (WI#298).
+        if config.get("model_recovery_max_attempts", 1) > 0:
+            max_attempts = policy.get("max_attempts", 0)
+        else:
+            max_attempts = 0
+    else:
+        max_attempts = min(policy.get("max_attempts", 0),
+                           config.get("model_recovery_max_attempts", 1))
+    recovery = ensure_failure_recovery(state)
+    return (response.get("recoverable", False) is True
+            and recovery.get("model_recovery_attempts", 0) < max_attempts
+            and recovery.get("model_recovery_total_attempts", 0)
+            < config.get("model_recovery_total_attempts", 4))
+
+
+def record_final_text_model_recovery(state, response, goal, context):
+    """Charge one ladder attempt and re-arm the forced final-text turn.
+
+    The retry reuses the engine's existing ladder controls, so the thread only
+    ever sees what an ordinary recoverable model error produces: a charged
+    attempt, a recovery event, the bounded instruction in the next request and
+    one more text-only final-text call with zero actions. A known failure
+    allows the pending retry to be checkpointed before its own pre-call guard.
+    """
+    recovery = ensure_failure_recovery(state)
+    observation = provider_stream_observation(response)
+    kind = response.get("kind", "internal")
+    if not isinstance(kind, str) or not kind:
+        kind = "internal"
+    total_attempts = recovery.get("model_recovery_total_attempts", 0)
+    recovery["model_recovery_attempts"] = recovery.get("model_recovery_attempts", 0) + 1
+    recovery["model_recovery_total_attempts"] = total_attempts + 1
+    instruction = response.get(
+        "instruction",
+        "Model request failed. Continue concisely from current state.",
+    )
+    if observation is not None:
+        instruction = observation + "\n" + instruction
+    recovery["pending_model_error"] = {
+        "kind": kind,
+        "instruction": instruction,
+    }
+    if kind == "context_overflow":
+        policy = MODEL_RECOVERY_POLICY.get(kind, {})
+        shrink_factors = policy.get("shrink") or [1.0]
+        factor = shrink_factors[min(
+            recovery["model_recovery_attempts"] - 1, len(shrink_factors) - 1)]
+        shrink_context_for_model_recovery(state, goal, factor)
+    # Re-arm only the forced text turn. The terminal stays active, so the next
+    # iteration re-enters this branch instead of terminalising on the spent
+    # flag. The flag is cleared here because this failure is known: no
+    # inference is in flight, so a resume may safely reissue the retry. The
+    # loop's own pre-call checkpoint re-spends it before the retry request, so
+    # a restart with an unknown inference outcome still stops (WI#1196).
+    recovery["pending_final_text"] = recovery.get("active_terminal")
+    recovery["final_text_used"] = False
+    __emit_event__("model_recovery", failure_kind=kind, recovery_state="retrying",
+                   attempt=total_attempts + 1)
+
+
+def consume_final_text_recovery(state):
+    """Report a delivered ladder retry on the forced final-text turn."""
+    recovery = ensure_failure_recovery(state)
+    pending = recovery.get("pending_model_error")
+    if not isinstance(pending, dict):
+        return
+    recovery["pending_model_error"] = None
+    recovery["model_recovery_attempts"] = 0
+    __emit_event__("model_recovery", failure_kind=pending.get("kind", "internal"),
+                   recovery_state="recovered",
+                   attempt=recovery.get("model_recovery_total_attempts", 0))
+
+
 def model_failure_result(state, response):
     """Create typed terminal failure without exposing provider diagnostics."""
     kind = response.get("kind", "internal")
@@ -1545,7 +1732,10 @@ def run_loop(context, goal, actions, state, config):
             recovery["pending_final_text"] = None
             recovery["final_text_used"] = True
             checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
-            response = __llm_complete__(working_messages, [], {"force_text": True})
+            # A ladder retry (WI#1205) must reach the model with its bounded
+            # recovery instruction; the request stays text-only either way.
+            request_messages = messages_with_recovery_controls(state, working_messages)
+            response = __llm_complete__(request_messages, [], {"force_text": True})
         elif isinstance(compaction_result, dict):
             response = compaction_result
         else:
@@ -1559,9 +1749,21 @@ def run_loop(context, goal, actions, state, config):
         resp_type = response.get("type", "text")
 
         if final_text:
+            if final_text_model_error_known(response):
+                # The inclusive last slot can run a queued request, but there
+                # is no next step to spend or announce another retry (WI#1205).
+                if (step >= hard_iteration_limit
+                        or not final_text_model_recovery_allowed(response, state, config)):
+                    return model_failure_result(state, response)
+                record_final_text_model_recovery(state, response, goal, context)
+                working_messages = ensure_working_messages(state, context)
+                checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
+                continue
             answer = final_text_answer(response, memory_outcomes)
             if answer is None:
                 return terminal_recovery_result(state, active, config)
+            if consume_final_text_recovery(state):
+                checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
             append_message(working_messages, "Assistant", answer)
             recovery["active_terminal"] = None
             __transition_to__("completed", "text response")

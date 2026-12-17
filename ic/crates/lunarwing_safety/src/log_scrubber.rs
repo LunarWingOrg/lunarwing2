@@ -16,7 +16,10 @@
 //!   secret-named query parameters (`?token=`, `&client_secret=`,
 //!   `&password=`, `X-Amz-Signature=`, ...), and `Authorization:`/`Bearer`
 //!   values including `+`, `/`, `=` and `%`, also inside quoted header-map
-//!   dumps;
+//!   dumps, and bare token shapes that carry no scheme word: a Multica PAT
+//!   (`mul_…`) and a JWT (WI#1203) — an upstream error body such as
+//!   `401 invalid token mul_…` echoes the credential without a `Bearer ` or
+//!   `Authorization:` prefix, so only its shape can catch it;
 //! - the exact values of secrets the process knows, at least
 //!   [`MIN_KNOWN_SECRET_LEN`] bytes: given to [`LogScrubber::new`] or learned
 //!   later through [`LogScrubber::add_secret`] (the daemon registers the
@@ -279,6 +282,30 @@ fn log_patterns() -> Vec<LeakPattern> {
             severity: LeakSeverity::High,
             action: LeakAction::Redact,
         },
+        LeakPattern {
+            // Multica personal access tokens echoed without a `Bearer ` or
+            // `Authorization:` prefix — the common upstream error shape
+            // ("401 invalid token mul_…", "Bad credentials: mul_…"). The
+            // bare prefix carries no scheme word, so only the value shape
+            // can catch it (WI#1203).
+            name: "log_bare_multica_pat".to_string(),
+            regex: Regex::new(r"\bmul_[A-Za-z0-9]{16,}\b").unwrap(), // safety: hardcoded literal
+            severity: LeakSeverity::High,
+            action: LeakAction::Redact,
+        },
+        LeakPattern {
+            // A bare JWT (three base64url segments, no scheme word). The
+            // signature must be long enough that ordinary dotted identifiers
+            // (`pkg.module.Class`) cannot match; an unsigned `alg: none`
+            // token is matched by its header and payload segments (WI#1203).
+            name: "log_bare_jwt".to_string(),
+            regex: Regex::new(
+                r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.(?:[A-Za-z0-9_-]{8,})?",
+            )
+            .unwrap(), // safety: hardcoded literal
+            severity: LeakSeverity::High,
+            action: LeakAction::Redact,
+        },
     ]
 }
 
@@ -497,5 +524,58 @@ mod tests {
         assert!(!scrubbed.contains("-tail"), "{scrubbed}");
         assert!(!scrubbed.contains(&short), "{scrubbed}");
         assert!(scrubbed.contains("in header"), "{scrubbed}");
+    }
+
+    /// WI#1203: a Multica PAT and a bare JWT echoed by an upstream error body
+    /// carry no `Bearer ` or `Authorization:` prefix, so only their shape can
+    /// catch them. Fixtures are built at runtime so the CI secret scan does
+    /// not read the source as a credential.
+    #[test]
+    fn bare_multica_pat_and_jwt_are_redacted_in_logs() {
+        let scrubber = LogScrubber::new::<&str>(&[]);
+        let pat = format!("mul_{}", "a1B2c3D4e5".repeat(3));
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJhbGljZSJ9", "c2lnbmF0dXJlLXYx"
+        );
+        for (record, secret, kept) in [
+            (
+                format!("upstream 401 invalid token {pat}"),
+                pat.clone(),
+                "upstream 401 invalid token",
+            ),
+            (
+                format!("Bad credentials: {pat}"),
+                pat.clone(),
+                "Bad credentials:",
+            ),
+            (
+                format!("401 invalid_token {jwt}"),
+                jwt.clone(),
+                "401 invalid_token",
+            ),
+        ] {
+            let scrubbed = scrubber.scrub(&record);
+            assert!(!scrubbed.contains(&secret), "{record} -> {scrubbed}");
+            assert!(scrubbed.contains(kept), "{record} -> {scrubbed}");
+        }
+    }
+
+    /// WI#1203 guard: the new shapes are log-only and value-shaped, so
+    /// ordinary dotted identifiers and short `mul_`-prefixed words that are
+    /// not tokens stay readable.
+    #[test]
+    fn bare_token_shapes_do_not_mask_ordinary_text() {
+        let scrubber = LogScrubber::new::<&str>(&[]);
+        for record in [
+            "resolved pkg.module.Class in 12ms",
+            "credential name mul_short is not configured",
+            "header x-request-id: 7f3a-91bc",
+        ] {
+            assert!(
+                matches!(scrubber.scrub(record), Cow::Borrowed(r) if r == record),
+                "{record} must pass through unchanged"
+            );
+        }
     }
 }

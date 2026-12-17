@@ -337,7 +337,9 @@ pub fn validate_required_channel_config(
 /// path to a fix (WI#1069).
 ///
 /// Each source is named exactly as the resolver reads it, so the hint cannot
-/// point at a settings key or environment variable that would be ignored.
+/// point at a settings key or environment variable that would be ignored. A
+/// `setting_path` the installed channel may not read is never advertised; the
+/// reason says the declaration itself needs correcting instead (WI#1207).
 fn missing_required_field_reason(
     channel_name: &str,
     field: &crate::tools::wasm::ToolFieldSetupSchema,
@@ -347,8 +349,13 @@ fn missing_required_field_reason(
          extensions.{}.setup_fields; use saved setup for hot activation)",
         field.name, channel_name, channel_name
     )];
+    let mut declared_but_unusable = false;
     if let Some(setting_path) = field.setting_path.as_deref() {
-        sources.push(format!("setting '{setting_path}' in the settings store"));
+        if channel_setting_path_allowed(channel_name, setting_path) {
+            sources.push(format!("setting '{setting_path}' in the settings store"));
+        } else {
+            declared_but_unusable = true;
+        }
     }
     if channel_env_config_allowed(channel_name)
         && let Some(env_var) = field.env.as_deref()
@@ -357,12 +364,22 @@ fn missing_required_field_reason(
             "the {env_var} environment variable (startup only; restart required)"
         ));
     }
-    format!(
+    let mut reason = format!(
         "invalid {} config: required field '{}' is not configured; set {}",
         channel_name,
         field.name,
         sources.join(", or ")
-    )
+    );
+    if declared_but_unusable {
+        reason.push_str(&format!(
+            "; this channel declares a setting_path that is not permitted for the \
+             installed channel '{}' and is never read, so correct the declaration to \
+             'extensions.{}.*' or an approved global setting, or remove it and use \
+             saved setup fields",
+            channel_name, channel_name
+        ));
+    }
+    reason
 }
 
 /// Inject credentials for a channel based on naming convention.
@@ -497,19 +514,8 @@ async fn resolve_channel_setup_fields(
 
     // Explicit per-channel setup fields saved in the settings store (if a
     // store is configured). Env-sourcing below works even without a store.
-    let saved_fields = match settings_store {
-        Some(store) => {
-            let key = format!("extensions.{channel_name}.setup_fields");
-            match store.get_setting(owner_id, &key).await {
-                Ok(Some(value)) => {
-                    serde_json::from_value::<std::collections::HashMap<String, String>>(value)
-                        .unwrap_or_default()
-                }
-                _ => std::collections::HashMap::new(),
-            }
-        }
-        None => std::collections::HashMap::new(),
-    };
+    let saved_fields =
+        load_saved_channel_setup_fields(settings_store, owner_id, channel_name).await;
 
     let env_config_allowed = channel_env_config_allowed(channel_name);
 
@@ -522,9 +528,11 @@ async fn resolve_channel_setup_fields(
             continue;
         }
 
-        // 2. A value persisted at an approved setting path.
+        // 2. A value persisted at an approved setting path. A path that is not
+        //    permitted for the installed channel is never read (WI#1207).
         if let Some(store) = settings_store
             && let Some(setting_path) = field.setting_path.as_deref()
+            && channel_setting_path_allowed(channel_name, setting_path)
             && let Ok(Some(value)) = store.get_setting(owner_id, setting_path).await
             && setting_value_is_present(&value)
         {
@@ -553,6 +561,41 @@ async fn resolve_channel_setup_fields(
     }
 
     overrides
+}
+
+/// Read the explicit owner-scoped saved setup fields for a channel.
+///
+/// Split out of the resolver so the `extensions.<channel>.setup_fields` read
+/// stays the first (highest-precedence) tier.
+async fn load_saved_channel_setup_fields(
+    settings_store: Option<&Arc<dyn crate::db::SettingsStore>>,
+    owner_id: &str,
+    channel_name: &str,
+) -> std::collections::HashMap<String, String> {
+    let Some(store) = settings_store else {
+        return std::collections::HashMap::new();
+    };
+    let key = format!("extensions.{channel_name}.setup_fields");
+    match store.get_setting(owner_id, &key).await {
+        Ok(Some(value)) => {
+            serde_json::from_value::<std::collections::HashMap<String, String>>(value)
+                .unwrap_or_default()
+        }
+        _ => std::collections::HashMap::new(),
+    }
+}
+
+/// Whether an installed channel may read a declared `setting_path`.
+///
+/// The namespace is matched against the **installed** channel name (the
+/// artifact stem), never the `name` a sidecar declares for itself, so a
+/// renamed custom channel cannot keep reading another extension's namespace.
+/// Shares one definition with hot activation and the setup wizard (WI#1207).
+pub(crate) fn channel_setting_path_allowed(channel_name: &str, setting_path: &str) -> bool {
+    crate::extensions::setup_setting_policy::is_allowed_setup_setting_path(
+        channel_name,
+        setting_path,
+    )
 }
 
 /// Whether a channel may source setup-field values from the process
@@ -1044,5 +1087,171 @@ mod tests {
             Some(&serde_json::Value::String("xmpp-pw".to_string()))
         );
         assert_eq!(updates.len(), 1, "testchan has no secret mapping");
+    }
+
+    /// A renamed custom channel whose sidecar still declares the old
+    /// namespace, one field in its own namespace, and one approved global.
+    fn renamed_custom_caps() -> ChannelCapabilitiesFile {
+        ChannelCapabilitiesFile::from_json(
+            r#"{
+                "name": "multica",
+                "setup": {
+                    "required_fields": [
+                        { "name": "own_ns", "prompt": "own", "optional": false,
+                          "setting_path": "extensions.my-sidecar.own_ns" },
+                        { "name": "old_ns", "prompt": "old", "optional": false,
+                          "setting_path": "extensions.multica.old_ns" },
+                        { "name": "global", "prompt": "global", "optional": false,
+                          "setting_path": "selected_model" }
+                    ]
+                },
+                "config": { "own_ns": null, "old_ns": null, "global": null }
+            }"#,
+        )
+        .expect("valid capabilities JSON")
+    }
+
+    /// Seed every declared path for the owner and wrap the store so the
+    /// resolver's reads are observable.
+    #[cfg(feature = "libsql")]
+    async fn recording_store_with_seeded_paths(
+        paths: &[&str],
+    ) -> (
+        Arc<crate::db::recording::RecordingSettingsDb>,
+        tempfile::TempDir,
+    ) {
+        let (db, dir) = crate::testing::test_db().await;
+        for path in paths {
+            db.set_setting("owner", path, &serde_json::json!("harmless-test-value"))
+                .await
+                .expect("seed setting");
+        }
+        (
+            Arc::new(crate::db::recording::RecordingSettingsDb::new(db)),
+            dir,
+        )
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn startup_supplies_only_paths_permitted_for_the_installed_channel() {
+        let caps = renamed_custom_caps();
+        let (recording, _dir) = recording_store_with_seeded_paths(&[
+            "extensions.my-sidecar.own_ns",
+            "extensions.multica.old_ns",
+            "selected_model",
+        ])
+        .await;
+        let store: Arc<dyn crate::db::SettingsStore> = recording.clone();
+
+        let overrides =
+            resolve_channel_setup_fields(Some(&store), "owner", "my-sidecar", Some(&caps), |_| {
+                None
+            })
+            .await;
+
+        assert_eq!(
+            overrides.get("own_ns"),
+            Some(&serde_json::json!("harmless-test-value"))
+        );
+        assert_eq!(
+            overrides.get("global"),
+            Some(&serde_json::json!("harmless-test-value"))
+        );
+        assert!(
+            !overrides.contains_key("old_ns"),
+            "a path outside the installed channel's namespace must not supply a field"
+        );
+        assert_eq!(
+            recording.read_attempts(),
+            vec![
+                "extensions.my-sidecar.setup_fields".to_string(),
+                "extensions.my-sidecar.own_ns".to_string(),
+                "selected_model".to_string(),
+            ],
+            "saved setup fields stay first and a rejected key is never requested"
+        );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn startup_keeps_explicit_owner_scoped_saved_fields_first() {
+        use crate::db::SettingsStore as _;
+
+        let caps = renamed_custom_caps();
+        let (recording, _dir) =
+            recording_store_with_seeded_paths(&["extensions.my-sidecar.own_ns"]).await;
+        recording
+            .set_setting(
+                "owner",
+                "extensions.my-sidecar.setup_fields",
+                &serde_json::json!({"own_ns": "saved-value"}),
+            )
+            .await
+            .expect("seed saved setup fields");
+        let store: Arc<dyn crate::db::SettingsStore> = recording.clone();
+
+        let overrides =
+            resolve_channel_setup_fields(Some(&store), "owner", "my-sidecar", Some(&caps), |_| {
+                None
+            })
+            .await;
+
+        assert_eq!(
+            overrides.get("own_ns"),
+            Some(&serde_json::json!("saved-value"))
+        );
+        assert!(
+            !recording
+                .read_attempts()
+                .contains(&"extensions.my-sidecar.own_ns".to_string()),
+            "a saved field must short-circuit before its declared path is read"
+        );
+    }
+
+    #[test]
+    fn missing_field_reason_never_advertises_a_rejected_path() {
+        let caps = renamed_custom_caps();
+        // Only the field whose declared path is rejected is still missing.
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("own_ns".to_string(), serde_json::json!("provided"));
+        overrides.insert("global".to_string(), serde_json::json!("provided"));
+
+        let reason = validate_required_channel_config("my-sidecar", Some(&caps), &overrides)
+            .expect_err("missing required field must be rejected");
+        assert!(
+            reason.contains("extensions.my-sidecar.setup_fields"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("extensions.multica.old_ns"),
+            "a path the resolver refuses must not be advertised: {reason}"
+        );
+        assert!(
+            reason.contains("declares a setting_path that is not permitted"),
+            "the operator must be told the declaration needs correcting: {reason}"
+        );
+    }
+
+    #[test]
+    fn setting_path_gate_matches_the_installed_channel_namespace() {
+        assert!(channel_setting_path_allowed(
+            "my-sidecar",
+            "extensions.my-sidecar.own_ns"
+        ));
+        assert!(!channel_setting_path_allowed(
+            "my-sidecar",
+            "extensions.multica.old_ns"
+        ));
+        assert!(channel_setting_path_allowed("my-sidecar", "selected_model"));
+        assert!(!channel_setting_path_allowed(
+            "my-sidecar",
+            "lunarwing_cloud.session_token"
+        ));
+        // The prefix must be the whole namespace segment, not a substring.
+        assert!(!channel_setting_path_allowed(
+            "my-sidecar",
+            "extensions.my-sidecareful.x"
+        ));
     }
 }

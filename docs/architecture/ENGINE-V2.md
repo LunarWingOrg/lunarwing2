@@ -532,6 +532,11 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   with actionable user text; `ENGINE_V2_MODEL_RECOVERY_TOTAL_ATTEMPTS` bounds
   all of this per thread lifetime (mt-admin tenants are provisioned with 2/2,
   see `docs/ops/TENANT-CONFIGURATION.md`).
+- A typed provider error on the forced text-only follow-up can retry within
+  those limits while another iteration remains. The final reserved step may
+  run a queued text request. If it fails, the engine emits the typed failure
+  with the existing attempt count, without charging or announcing another
+  retry (WI#1205).
 - Mid-stream transport failures (`transient`, `unavailable`) remain recoverable
   after partial text has been streamed (WI#244). The failed response never
   reaches assistant-history or action commitment, so retrying cannot execute
@@ -571,13 +576,25 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   answer it. The nudge is checkpointed first. Stop and resource limits apply
   before the follow-up, and the engine saves the spent state before calling
   the model. This request counts as a step with usage, cannot execute tools
-  and cannot earn another warning. The fabricated-claim heuristic allows a
-  single named memory operation when its completion wording matches a
-  successful result. That does not validate output details or a claim that
-  all steps succeeded. This check keeps only per-operation success flags
-  across an in-turn checkpoint; a fresh turn, gate resume or user injection
-  clears them. Empty answers, actions and repeated slips retain the original
-  terminal outcome.
+  and cannot earn another warning. The fabricated-claim heuristic judges every
+  claimed memory operation on its own against the recorded success flags, so a
+  truthful summary may name several operations, or name one while mentioning a
+  second. Pairing is decided inside one clause (bounded by `.`, `;`, `,`, a
+  newline, or `and`/`but`/`then`/`while`/`also`/`plus`). Each completion verb
+  needs its own success flag, including an unnamed action alongside a named
+  one. “`memory_read` succeeded” also needs a successful read. Mentioning a
+  failed action is allowed. A swapped pairing such as “successfully read with
+  `memory_write`” stays unsupported even when both operations succeeded.
+  Backticks, emphasis and parentheses around an operation preserve its name.
+  Markdown wrappers are also stripped before matching the completion wording,
+  and a coordinated completion verb can share an immediately preceding
+  `successfully` within the same clause chain. Success flags cannot
+  substantiate output details or a blanket claim that all steps succeeded.
+  Delete phrases are checked only on the forced follow-up, so ordinary
+  explanations keep their existing behavior. This check keeps only
+  per-operation success flags across an in-turn checkpoint; a fresh turn, gate
+  resume or user injection clears them. Empty answers, actions and repeated
+  slips retain the original terminal outcome.
 - Three consecutive code steps or structured action batches with no successful
   work schedule one no-progress warning. Repeating failure on warning turn
   returns `ThreadFailureKind::NoProgress`; successful work resets the streak,
@@ -1934,6 +1951,13 @@ each other's reference (WI#517). The pre-WI#517 single `engine_turn_history`
 slot is still read as a fallback, guarded by a `thread_id` match, so a turn that
 started before an upgrade still records its terminal markers. Keys are written
 once per thread and never reused.
+
+After model recovery, reaching `MaxIterations` writes a terminal `Failed`
+marker for the owning user message before saving the limit response. It
+retains the failure class and attempt number. An approval pause leaves the
+marker live. History readers use the addressed marker for recovery status:
+an adjacent assistant row may belong to a different turn or a mission notice
+and cannot establish a failure or completion time (WI#1208).
 
 #### Pre-switch history import (WI#442 F7)
 

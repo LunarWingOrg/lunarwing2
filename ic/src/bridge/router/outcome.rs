@@ -773,7 +773,19 @@ impl TurnCompletion {
                 recovery.error = "The turn was interrupted during model recovery.".into();
                 "Interrupted"
             }
-            _ => return,
+            // WI#1208: the limit is terminal, so the live `Retrying`/`Processing`
+            // marker left by the last recovery event must not outlive the turn.
+            // Without this arm history keeps claiming the turn is still running
+            // next to a finished response. The limit itself is the failure
+            // cause, so it overrides a `recovered` event that preceded it;
+            // diagnostics stay out of the marker.
+            ThreadOutcome::MaxIterations => {
+                recovery.recovery_state = "failed".into();
+                recovery.error = "The turn reached its iteration limit after model recovery; no retry is running. Check for an existing job id before re-dispatching.".into();
+                "Failed"
+            }
+            // A gate pause is resumable: its recovery marker must stay live.
+            ThreadOutcome::GatePaused { .. } => return,
         };
         self.write_recovery(recovery, state, Some(chrono::Utc::now().to_rfc3339()))
             .await;

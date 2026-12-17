@@ -2472,11 +2472,14 @@ async fn execute_routine_tool(
                 "Lightweight routine tool execution completed"
             );
         }
-        Ok(Err(e)) => {
+        Ok(Err(_)) => {
+            // The unsanitized tool error can contain a credential response
+            // (a WASM guest's own error string, an MCP server's isError
+            // content). Keep the tool, duration and status, never the
+            // upstream error body (WI#1203).
             tracing::debug!(
                 tool = %tc.name,
                 elapsed_ms = elapsed.as_millis() as u64,
-                error = %e,
                 status = "failed",
                 "Lightweight routine tool execution completed"
             );
@@ -4084,5 +4087,80 @@ mod tests {
                 .description
                 .contains(crate::tools::mcp::SERVER_INSTRUCTIONS_PREFIX)
         );
+    }
+
+    /// WI#1203: a tool error whose body echoes a credential must never reach
+    /// a daemon log sink, while the tool name, duration and status still do.
+    /// The marker is an unregistered synthetic value, so only dropping the
+    /// error field can keep it out — a disabled log level cannot pass.
+    #[tokio::test]
+    async fn lightweight_routine_tool_failure_logs_no_error_body() {
+        use std::sync::Arc;
+
+        use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
+
+        const MARKER: &str = "wi1203-routine-marker";
+        const TOOL: &str = "wi1203_failing_routine_tool";
+
+        struct FailingRoutineTool;
+
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for FailingRoutineTool {
+            fn name(&self) -> &str {
+                TOOL
+            }
+            fn description(&self) -> &str {
+                "Returns an error body carrying a private marker"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                _: serde_json::Value,
+                _: &crate::context::JobContext,
+            ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+                Err(crate::tools::ToolError::ExecutionFailed(format!(
+                    "401 invalid token {MARKER}"
+                )))
+            }
+        }
+
+        let tools = crate::tools::ToolRegistry::new();
+        tools.register(Arc::new(FailingRoutineTool)).await;
+        let safety = crate::safety::SafetyLayer::new(&crate::config::SafetyConfig {
+            max_output_length: 100_000,
+            injection_check_enabled: false,
+        });
+        let ctx = crate::context::JobContext::with_user("alice", "test", "routine");
+        let call = crate::llm::ToolCall {
+            id: "call-1".into(),
+            name: TOOL.into(),
+            arguments: serde_json::json!({}),
+            reasoning: None,
+        };
+        let allowed = [call.name.clone()].into_iter().collect();
+
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install_debug();
+        let outcome = super::execute_routine_tool(&tools, &safety, &ctx, &allowed, &call).await;
+        capture.emit_scrubber_control();
+        drop(guard);
+
+        assert!(outcome.is_err(), "the fixture tool must fail");
+
+        for (sink, text) in capture.sink_texts() {
+            pairing_diagnostics::assert_present(sink, &text, TOOL, "tool name");
+            pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "status",
+                "failed",
+                "failure status",
+            );
+            pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
+        }
+        pairing_diagnostics::assert_positive_control(&mut capture);
     }
 }

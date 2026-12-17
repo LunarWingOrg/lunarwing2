@@ -890,6 +890,15 @@ pub struct ToolFieldSetupSchema {
     ///
     /// Example: `extensions.switch-llm.provider`, `llm_backend`, or
     /// `selected_model`.
+    ///
+    /// The namespace is matched against the **installed** extension's
+    /// directory/artifact name, not the `name` a sidecar declares for itself:
+    /// `extensions.<installed-name>.*`. A path that is not permitted for the
+    /// installed extension is never read, at startup or during hot activation,
+    /// and never written by setup. Existing custom channels that declared a
+    /// path under their sidecar `name` must repoint it at their installed
+    /// name, drop the `setting_path` and use saved setup fields, or declare an
+    /// approved global path (WI#1207).
     #[serde(default)]
     pub setting_path: Option<String>,
     /// Optional environment variable to source this field's value from at

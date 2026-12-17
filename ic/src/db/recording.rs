@@ -14,6 +14,10 @@
 //! before one succeeds. Every prefixed write attempt is recorded so tests
 //! assert on retry counts, not just surviving rows.
 //!
+//! `RecordingSettingsDb` (WI#1207): delegates every call and records each
+//! `get_setting` key in order, so tests assert that a setting key a policy
+//! rejects is never requested at all — not merely that its value was ignored.
+//!
 //! Test-support only; integration tests in `ic/tests/` import the crate as a
 //! regular dependency, so this module is always compiled (same shape as
 //! `channels::web::test_helpers`). The delegation bodies are a mechanical
@@ -194,7 +198,7 @@ macro_rules! delegate_database {
 // SandboxStore and SettingsStore stay out of the shared list: RecordingDb
 // overrides `save_job_event` (hand-written above) and FaultingSettingsDb
 // overrides the prefixed `get_setting`/`set_setting` (hand-written below).
-delegate_database! {[RecordingDb, FaultingSettingsDb]
+delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
     ConversationStore {
         create_conversation( &self, channel: &str, user_id: &str, thread_id: Option<&str>, ) -> Result<Uuid, DatabaseError>;
         touch_conversation(&self, id: Uuid) -> Result<(), DatabaseError>;
@@ -497,6 +501,124 @@ impl SettingsStore for FaultingSettingsDb {
     }
     async fn has_settings(&self, user_id: &str) -> Result<bool, DatabaseError> {
         self.inner.has_settings(user_id).await
+    }
+}
+
+/// Settings read recorder for tests (WI#1207).
+///
+/// Records every `get_setting` key in order before delegating, so a test can
+/// assert that a key a policy rejects was never requested — an ignored value
+/// and an unread key are otherwise indistinguishable in the stored rows.
+pub struct RecordingSettingsDb {
+    inner: Arc<dyn Database>,
+    read_attempts: std::sync::Mutex<Vec<String>>,
+}
+
+impl RecordingSettingsDb {
+    pub fn new(inner: Arc<dyn Database>) -> Self {
+        Self {
+            inner,
+            read_attempts: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every `get_setting` key requested so far, in order.
+    pub fn read_attempts(&self) -> Vec<String> {
+        self.read_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[async_trait]
+impl Database for RecordingSettingsDb {
+    async fn run_migrations(&self) -> Result<(), DatabaseError> {
+        self.inner.run_migrations().await
+    }
+}
+
+#[async_trait]
+impl SettingsStore for RecordingSettingsDb {
+    async fn get_setting(
+        &self,
+        user_id: &str,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>, DatabaseError> {
+        self.read_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(key.to_string());
+        self.inner.get_setting(user_id, key).await
+    }
+    async fn get_setting_full(
+        &self,
+        user_id: &str,
+        key: &str,
+    ) -> Result<Option<SettingRow>, DatabaseError> {
+        self.inner.get_setting_full(user_id, key).await
+    }
+    async fn set_setting(
+        &self,
+        user_id: &str,
+        key: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), DatabaseError> {
+        self.inner.set_setting(user_id, key, value).await
+    }
+    async fn compare_and_set_setting(
+        &self,
+        user_id: &str,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: &serde_json::Value,
+    ) -> Result<bool, DatabaseError> {
+        self.inner
+            .compare_and_set_setting(user_id, key, expected, value)
+            .await
+    }
+    async fn delete_setting(&self, user_id: &str, key: &str) -> Result<bool, DatabaseError> {
+        self.inner.delete_setting(user_id, key).await
+    }
+    async fn list_settings(&self, user_id: &str) -> Result<Vec<SettingRow>, DatabaseError> {
+        self.inner.list_settings(user_id).await
+    }
+    async fn get_all_settings(
+        &self,
+        user_id: &str,
+    ) -> Result<HashMap<String, serde_json::Value>, DatabaseError> {
+        self.inner.get_all_settings(user_id).await
+    }
+    async fn set_all_settings(
+        &self,
+        user_id: &str,
+        settings: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), DatabaseError> {
+        self.inner.set_all_settings(user_id, settings).await
+    }
+    async fn has_settings(&self, user_id: &str) -> Result<bool, DatabaseError> {
+        self.inner.has_settings(user_id).await
+    }
+}
+
+// Pure delegation — RecordingSettingsDb only records settings reads.
+delegate_database! {[RecordingSettingsDb]
+    SandboxStore {
+        save_sandbox_job(&self, job: &SandboxJobRecord) -> Result<(), DatabaseError>;
+        get_sandbox_job(&self, id: Uuid) -> Result<Option<SandboxJobRecord>, DatabaseError>;
+        list_sandbox_jobs(&self) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
+        update_sandbox_job_status( &self, id: Uuid, status: &str, success: Option<bool>, message: Option<&str>, started_at: Option<DateTime<Utc>>, completed_at: Option<DateTime<Utc>>, ) -> Result<(), DatabaseError>;
+        cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError>;
+        sandbox_job_summary(&self) -> Result<SandboxJobSummary, DatabaseError>;
+        list_sandbox_jobs_for_user( &self, user_id: &str, ) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
+        sandbox_job_summary_for_user( &self, user_id: &str, ) -> Result<SandboxJobSummary, DatabaseError>;
+        sandbox_job_belongs_to_user( &self, job_id: Uuid, user_id: &str, ) -> Result<bool, DatabaseError>;
+        update_sandbox_job_mode(&self, id: Uuid, mode: &str) -> Result<(), DatabaseError>;
+        get_sandbox_job_mode(&self, id: Uuid) -> Result<Option<String>, DatabaseError>;
+        save_job_event( &self, job_id: Uuid, event_type: &str, data: &serde_json::Value, ) -> Result<(), DatabaseError>;
+        list_job_events( &self, job_id: Uuid, limit: Option<i64>, ) -> Result<Vec<JobEventRecord>, DatabaseError>;
+        list_cron_mission_ticks( &self, user_id: &str, job_mode: &str, title_prefix: &str, ) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
+        delete_sandbox_job_cascade(&self, job_id: Uuid) -> Result<bool, DatabaseError>;
     }
 }
 

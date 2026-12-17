@@ -715,11 +715,15 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                     "Tool call succeeded"
                 );
             }
-            Ok(Err(e)) => {
+            Ok(Err(_)) => {
+                // The unsanitized tool error can contain a credential response
+                // (a WASM guest's own error string, an MCP server's isError
+                // content). Keep the tool, duration and status, never the
+                // upstream error body (WI#1203).
                 tracing::debug!(
                     tool = %tool_name,
                     elapsed_ms = elapsed.as_millis() as u64,
-                    error = %e,
+                    status = "failed",
                     "Tool call failed"
                 );
             }
@@ -888,11 +892,12 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 Ok(())
             }
             Err(e) => {
+                // Upstream error bodies are private at WARN as well as DEBUG (WI#1203).
                 tracing::warn!(
-                    "Tool {} failed for job {}: {}",
-                    selection.tool_name,
-                    self.job_id,
-                    e
+                    tool = %selection.tool_name,
+                    job = %self.job_id,
+                    status = "failed",
+                    "Job tool call failed"
                 );
 
                 // Record failure for self-repair tracking
@@ -2637,5 +2642,95 @@ mod tests {
         assert_eq!(xmpp.len(), 1);
         assert_eq!(xmpp[0].0, "owner-scope");
         assert_eq!(xmpp[0].1.content, "hello from routine");
+    }
+
+    /// WI#1203: a tool error whose body echoes a credential must never reach
+    /// a daemon log sink, while the tool name and duration still do. The
+    /// marker is an unregistered synthetic value, so only dropping the error
+    /// field can keep it out — a disabled log level cannot pass.
+    #[tokio::test]
+    async fn job_tool_failure_logs_no_error_body() {
+        use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
+
+        const MARKER: &str = "wi1203-job-marker";
+        const TOOL_NAME: &str = "wi1203_failing_job_tool";
+
+        struct FailingJobTool;
+
+        #[async_trait::async_trait]
+        impl Tool for FailingJobTool {
+            fn name(&self) -> &str {
+                TOOL_NAME
+            }
+            fn description(&self) -> &str {
+                "Returns an error body carrying a private marker"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn execute(
+                &self,
+                _params: serde_json::Value,
+                _ctx: &JobContext,
+            ) -> Result<ToolOutput, ToolExecError> {
+                Err(ToolExecError::ExecutionFailed(format!(
+                    "401 invalid token {MARKER}"
+                )))
+            }
+            fn requires_sanitization(&self) -> bool {
+                false
+            }
+        }
+
+        let worker = make_worker(vec![Arc::new(FailingJobTool)]).await;
+        let selection = ToolSelection {
+            tool_name: TOOL_NAME.to_string(),
+            parameters: serde_json::json!({}),
+            reasoning: String::new(),
+            alternatives: vec![],
+            tool_call_id: "call-failed".to_string(),
+        };
+        let mut reason_ctx = ReasoningContext::new();
+
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install_debug();
+        let outcome = worker
+            .execute_tool(&selection.tool_name, &selection.parameters)
+            .await;
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains(MARKER))
+        );
+        // The normal result handler also emits a warning at the default log level.
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection, outcome)
+            .await
+            .unwrap();
+        capture.emit_scrubber_control();
+        drop(guard);
+
+        assert_eq!(reason_ctx.messages.len(), 1);
+        for (sink, text) in capture.sink_texts() {
+            pairing_diagnostics::assert_present(sink, &text, TOOL_NAME, "tool name");
+            pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
+            pairing_diagnostics::assert_present(sink, &text, "Job tool call failed", "job warning");
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "job",
+                &worker.job_id.to_string(),
+                "job id",
+            );
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "status",
+                "failed",
+                "failure status",
+            );
+            pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
+        }
+        pairing_diagnostics::assert_positive_control(&mut capture);
     }
 }
