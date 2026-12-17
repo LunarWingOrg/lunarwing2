@@ -300,6 +300,21 @@ pub enum WorkspaceError {
     #[error("Search failed: {reason}")]
     SearchFailed { reason: String },
 
+    /// A workspace statement could not take the lock it needed.
+    ///
+    /// WI#1186: the write path formatted the driver error into
+    /// [`WorkspaceError::SearchFailed`], and PostgreSQL's driver renders as the
+    /// bare string `db error`, so the SQLSTATE identifying lock contention was
+    /// gone before the engine's bounded classifier ever saw the text — a
+    /// locked `memory_write` reported `internal`. Carry the cause as a typed
+    /// variant instead: it is decided from the driver's own code, never from
+    /// message text, a filename, or call arguments.
+    ///
+    /// `reason` is a fixed-vocabulary driver cause, never server message text
+    /// or document content, so it stays value-free.
+    #[error("database is locked: {reason}")]
+    DatabaseLocked { reason: String },
+
     #[error("Embedding generation failed: {reason}")]
     EmbeddingFailed { reason: String },
 
