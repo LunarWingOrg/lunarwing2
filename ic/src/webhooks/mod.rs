@@ -187,10 +187,21 @@ async fn tool_webhook_handler_inner(
         "Process external webhook",
     );
 
+    let started = tokio::time::Instant::now();
     let output = match tool_impl.execute(params, &ctx).await {
         Ok(out) => out,
-        Err(e) => {
-            tracing::warn!(tool = %tool, error = %e, "Webhook tool execution failed");
+        Err(_) => {
+            // The unsanitized tool error can contain a credential response
+            // (a WASM guest's own error string, an MCP server's isError
+            // content). This is a warn, so it reaches the default info-level
+            // sandbox log copy: keep the tool, the duration and a fixed
+            // failure status, never the upstream error body (WI#1203).
+            tracing::warn!(
+                tool = %tool,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                status = "failed",
+                "Webhook tool execution failed"
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": "Tool execution failed" })),
@@ -687,5 +698,109 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// WI#1203: a tool error whose body echoes a credential must never reach
+    /// a daemon log sink, while the tool name, elapsed time and failure
+    /// status still do. The marker is an unregistered synthetic value, so
+    /// only dropping the error field can keep it out — a disabled log level
+    /// cannot pass.
+    #[tokio::test]
+    async fn webhook_tool_failure_logs_no_error_body() {
+        use crate::testing::pairing_diagnostics::{self, DiagnosticCapture};
+
+        const MARKER: &str = "wi1203-webhook-marker";
+        const TOOL_NAME: &str = "failing_webhook";
+
+        struct FailingWebhookTool;
+
+        #[async_trait]
+        impl Tool for FailingWebhookTool {
+            fn name(&self) -> &str {
+                TOOL_NAME
+            }
+
+            fn description(&self) -> &str {
+                "Returns an error body carrying a private marker"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object"})
+            }
+
+            async fn execute(
+                &self,
+                _params: serde_json::Value,
+                _ctx: &JobContext,
+            ) -> Result<ToolOutput, ToolError> {
+                Err(ToolError::ExecutionFailed(format!(
+                    "401 invalid token {MARKER}"
+                )))
+            }
+
+            fn webhook_capability(&self) -> Option<crate::tools::wasm::WebhookCapability> {
+                Some(crate::tools::wasm::WebhookCapability {
+                    secret_name: Some("failing_webhook_secret".to_string()),
+                    secret_header: Some("x-webhook-secret".to_string()),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register(Arc::new(FailingWebhookTool)).await;
+
+        let secrets = Arc::new(InMemorySecretsStore::new(Arc::new(
+            SecretsCrypto::new(secrecy::SecretString::from(
+                "test-key-at-least-32-chars-long!!".to_string(),
+            ))
+            .expect("crypto"),
+        )));
+        secrets
+            .create(
+                "test",
+                CreateSecretParams::new("failing_webhook_secret", "s3cret"),
+            )
+            .await
+            .expect("secret create");
+
+        let app = routes(ToolWebhookState {
+            tools,
+            routine_engine: Arc::new(tokio::sync::RwLock::new(None)),
+            user_id: "test".to_string(),
+            secrets_store: Some(secrets),
+        });
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/webhook/tools/failing_webhook")
+            .header("content-type", "application/json")
+            .header("x-webhook-secret", "s3cret")
+            .body(Body::from(r#"{"ok":true}"#))
+            .expect("request");
+
+        let mut capture = DiagnosticCapture::new();
+        let guard = capture.install();
+        let resp = ServiceExt::<axum::http::Request<Body>>::oneshot(app, req)
+            .await
+            .expect("response");
+        capture.emit_scrubber_control();
+        drop(guard);
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        for (sink, text) in capture.sink_texts() {
+            pairing_diagnostics::assert_present(sink, &text, TOOL_NAME, "tool name");
+            pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "status",
+                "failed",
+                "failure status",
+            );
+            pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
+        }
+        pairing_diagnostics::assert_positive_control(&mut capture);
     }
 }

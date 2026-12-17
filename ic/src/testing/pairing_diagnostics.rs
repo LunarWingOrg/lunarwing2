@@ -34,6 +34,11 @@ use crate::tracing_fmt::{
 /// emitted — which [`assert_present`] checks separately.
 const DEFAULT_FILTER: &str = "lunarwing=info";
 
+/// The filter for a producer that emits at DEBUG — the daemon's
+/// `RUST_LOG=lunarwing=debug` / runtime log-level switch, with
+/// `SANDBOX_TENANT_LOGS=debug` for the sandbox-visible copy.
+const DEBUG_FILTER: &str = "lunarwing=debug";
+
 /// Marker of the positive-control event.
 pub(crate) const CONTROL_MARKER: &str = "wi1170-scrubber-positive-control";
 
@@ -109,8 +114,22 @@ impl DiagnosticCapture {
     /// Install a default subscriber carrying every sink. The returned guard
     /// must stay alive while the producers emit.
     pub(crate) fn install(&self) -> tracing::subscriber::DefaultGuard {
+        self.install_with(DEFAULT_FILTER, LevelFilter::INFO)
+    }
+
+    /// The same sinks with the daemon's debug filter and the sandbox-visible
+    /// copy capped at debug, for a producer that emits at DEBUG.
+    pub(crate) fn install_debug(&self) -> tracing::subscriber::DefaultGuard {
+        self.install_with(DEBUG_FILTER, LevelFilter::DEBUG)
+    }
+
+    fn install_with(
+        &self,
+        filter: &str,
+        tenant_logs_cap: LevelFilter,
+    ) -> tracing::subscriber::DefaultGuard {
         let subscriber = tracing_subscriber::registry()
-            .with(EnvFilter::new(DEFAULT_FILTER))
+            .with(EnvFilter::new(filter))
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_target(false)
@@ -118,7 +137,7 @@ impl DiagnosticCapture {
             )
             .with(sandbox_log_layer(
                 self.sandbox_writer.clone(),
-                LevelFilter::INFO,
+                tenant_logs_cap,
             ))
             .with(WebLogLayer::new(Arc::clone(&self.broadcaster)));
         tracing::subscriber::set_default(subscriber)
@@ -228,6 +247,18 @@ pub(crate) fn assert_count(sink: &str, text: &str, needle: &str, expected: usize
     let found = text.matches(needle).count();
     let expected_text = format!("{sink} sink carries {found} of the {what}, expected {expected}");
     assert!(found == expected, "{expected_text}"); // safety: test-only harness
+}
+
+/// Assert `field=value` is in `text`, naming only the sink and what was
+/// expected. The web stream renders a field value bare and the fmt sinks
+/// render it quoted, so both spellings pass.
+pub(crate) fn assert_present_field(sink: &str, text: &str, field: &str, value: &str, what: &str) {
+    let bare = format!("{field}={value}");
+    let quoted = format!("{field}=\"{value}\"");
+    assert!(
+        text.contains(&bare) || text.contains(&quoted),
+        "{sink} sink is missing the {what}"
+    ); // safety: test-only harness
 }
 
 /// Assert `needle` is not in `text`, naming only the sink and what leaked.
