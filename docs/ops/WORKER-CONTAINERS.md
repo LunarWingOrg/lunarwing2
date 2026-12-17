@@ -6968,9 +6968,9 @@ The fix mirrors the kimi lane's WI#1190 record:
 Unlike kimi, where the pin is provenance metadata for an npm tarball,
 pebble's `PEBBLE_REF` remains the install path and stays build-verified by
 the builder's `test rev-parse HEAD = PEBBLE_REF`; this change is about
-recoverability from the image, not a new install constraint. A deployed
-image can now be tied to its upstream commit after the CI artifacts expire:
-compare `org.lunarwing.pebble.revision` (or `PEBBLE_IMAGE_REF`) against the
-recorded `source_ref` build input. The LunarWing revision label is
+recoverability from the image, not a new install constraint. Read
+`org.lunarwing.pebble.revision` (or `PEBBLE_IMAGE_REF`) from the image even
+after the CI artifacts expire. While the build manifest is available, compare
+that value with `source_ref`. The LunarWing revision label is
 unchanged, so a protected candidate check compares both values using only
 image metadata for the observed side.

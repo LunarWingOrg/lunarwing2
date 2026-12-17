@@ -625,6 +625,97 @@ class BuildkitParserGoVersionTests(unittest.TestCase):
         version_check.assert_called_once()
 
 
+class WorkerPromotionTests(unittest.TestCase):
+    """Exercise the same entry point as the five protected jobs, offline."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "promote", ROOT / ".gitlab/scripts/promote-worker-image.py"
+        )
+        self.promotion = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.promotion)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(os.chdir, pathlib.Path.cwd())
+        os.chdir(directory.name)
+
+    def promote(self, worker, pin=None, *, reject=False, lane=None, inputs=None):
+        sha, upstream = "a" * 40, "b" * 40
+        digest, blob = "sha256:" + "c" * 64, "sha256:" + "d" * 64
+        tag = f"{sha}-12-1"
+        dest = f"v2.2.5.0-rc1-{lane or worker}"
+        name = f"worker-{worker}"
+        image = f"registry.invalid/group/{name}:{tag}"
+        pathlib.Path("worker-image.env").write_text(
+            f"WORKER_CANDIDATE_TAG={tag}\nWORKER_IMAGE_DIGEST={digest}\n"
+            f"WORKER_IMAGE_NAME={name}\nWORKER_IMAGE_REF={image}\n"
+            f"WORKER_REBUILD_DIGEST={digest}\nWORKER_REBUILD_REF={image}-rebuild\n"
+        )
+        if inputs is None:
+            inputs = f"source_ref  {upstream}\n"
+        pathlib.Path("worker-inputs.sha256").write_text(
+            f"source_sha  {sha}\n{inputs}{'e' * 64}  Dockerfile\n"
+        )
+        pathlib.Path("worker-sbom.cdx.json").write_text("{}")
+        pathlib.Path("worker-vulnerabilities.json").write_text(
+            json.dumps({"ArtifactName": f"{image}@{digest}", "Results": []})
+        )
+        labels = {"org.opencontainers.image.revision": sha}
+        if pin is not None:
+            labels["org.lunarwing.pebble.revision"] = pin
+        config = {"Labels": labels, "Healthcheck": {"Test": ["CMD", "true"]},
+                  "Entrypoint": ["/entrypoint"]}
+        evidence = pathlib.Path("worker-image-evidence.json")
+        evidence.unlink(missing_ok=True)
+        env = dict(CI_COMMIT_SHA=sha, CI_COMMIT_TAG="v2.2.5.0-rc1", CI_PIPELINE_ID="12",
+                   CI_COMMIT_REF_PROTECTED="true", CI_PIPELINE_SOURCE="push",
+                   WORKER_PROMOTION_TAG=dest, CI_REGISTRY="registry.invalid",
+                   CI_REGISTRY_USER="fixture", CI_REGISTRY_PASSWORD="fixture")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(self.promotion, "RegistryClient") as registry:
+            client = registry.return_value
+            client.manifest.return_value = (
+                json.dumps({"config": {"digest": blob}}).encode(),
+                {"Docker-Content-Digest": digest},
+            )
+            client.request.return_value = json.dumps({"config": config}).encode(), {}
+            if lane is not None:
+                with self.assertRaisesRegex(RuntimeError, "candidate worker"):
+                    self.promotion.promote()
+                registry.assert_not_called()
+                self.assertFalse(evidence.exists())
+                return
+            if reject:
+                with self.assertRaisesRegex(RuntimeError, "pebble"):
+                    self.promotion.promote()
+                client.manifest.assert_called_once_with(tag)
+                self.assertFalse(evidence.exists())
+            else:
+                self.promotion.promote()
+                self.assertEqual(client.manifest.call_args_list, [
+                    mock.call(tag), mock.call(dest, missing_ok=True)
+                ])
+                self.assertEqual(json.loads(evidence.read_text())["promotion_tag"], dest)
+            client.request.assert_called_once_with(f"blobs/{blob}")
+
+    def test_each_worker_reaches_the_idempotent_destination_check(self):
+        for worker in ("pebble", "opencode", "opencode2", "kimi", "lunardepth"):
+            with self.subTest(worker=worker):
+                self.promote(worker, "b" * 40 if worker == "pebble" else None)
+
+    def test_unverified_pebble_stops_before_destination_access(self):
+        for pin in (None, "a" * 40):
+            with self.subTest(pin=pin):
+                self.promote("pebble", pin, reject=True)
+        ref = "b" * 40
+        for inputs in ("", "source_ref  \n", f"source_ref  {ref}\nsource_ref  {'a' * 40}\n"):
+            with self.subTest(inputs=inputs):
+                self.promote("pebble", ref, reject=True, inputs=inputs)
+
+    def test_pebble_candidate_cannot_skip_its_pin_check_under_another_worker_tag(self):
+        self.promote("pebble", lane="kimi")
+
+
 class WorkerVersionPinTests(unittest.TestCase):
     """The worker pin cross-check must bind values to each worker's own case
     block (opencode and opencode2 share the OPENCODE_REF/OPENCODE_VERSION arg
@@ -1259,6 +1350,12 @@ class WorkerVersionPinTests(unittest.TestCase):
                 for error in errors),
             errors,
         )
+
+    def test_pebble_runtime_label_is_exact_and_unique(self):
+        text = config.PEBBLE_DOCKERFILE.read_text(encoding="utf-8")
+        key = "org.lunarwing.pebble.revision"
+        for bad in (text.replace(key, f"x.{key}"), text + f'\nLABEL {key}="stale"\n'):
+            self.assertTrue(config.pebble_source_ref_label_errors(bad))
 
     def test_pebble_global_only_arg_is_caught(self):
         # The original defect shape: the runtime stage never re-declares the

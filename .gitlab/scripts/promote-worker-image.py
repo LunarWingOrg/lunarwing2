@@ -158,7 +158,7 @@ class RegistryClient:
         )
 
 
-def validate_pipeline_context() -> tuple[str, str, str]:
+def validate_pipeline_context() -> tuple[str, str, str, str]:
     source_sha = required_env("CI_COMMIT_SHA")
     release_tag = required_env("CI_COMMIT_TAG")
     promotion_tag = required_env("WORKER_PROMOTION_TAG")
@@ -169,9 +169,11 @@ def validate_pipeline_context() -> tuple[str, str, str]:
     if not RELEASE_TAG_RE.fullmatch(release_tag):
         raise RuntimeError(f"release tag {release_tag!r} does not match release policy")
     worker = promotion_tag.removeprefix(f"{release_tag}-")
-    if worker not in {"pebble", "opencode", "opencode2", "kimi", "lunardepth"}:
+    if promotion_tag != f"{release_tag}-{worker}" or worker not in {
+        "pebble", "opencode", "opencode2", "kimi", "lunardepth"
+    }:
         raise RuntimeError("worker promotion tag does not match the release tag")
-    return source_sha, release_tag, promotion_tag
+    return source_sha, release_tag, promotion_tag, worker
 
 
 def verify_inputs(source_sha: str) -> list[str]:
@@ -221,19 +223,16 @@ def verify_image_config(
     # can compare both provenance values using only the image for the
     # observed side. The recorded side is the source_ref build input.
     if worker == "pebble":
-        recorded = next(
-            (line.split(None, 1)[1] for line in (input_lines or [])
-             if line.startswith("source_ref  ")),
-            None,
-        )
+        refs = [line for line in (input_lines or []) if line.split()[:1] == ["source_ref"]]
+        if len(refs) != 1 or not re.fullmatch(r"source_ref  [0-9a-f]{40}", refs[0]):
+            raise RuntimeError("candidate pebble input manifest must record one full source_ref")
+        recorded = refs[0].removeprefix("source_ref  ")
         observed = labels.get("org.lunarwing.pebble.revision")
         if observed is None:
             raise RuntimeError(
                 "candidate image has no org.lunarwing.pebble.revision label; "
                 "the upstream commit is not recoverable from the image"
             )
-        if recorded is None:
-            raise RuntimeError("candidate input manifest records no source_ref")
         if observed != recorded:
             raise RuntimeError(
                 f"candidate pebble upstream revision does not match the recorded "
@@ -248,7 +247,7 @@ def verify_image_config(
 
 
 def promote() -> None:
-    source_sha, release_tag, promotion_tag = validate_pipeline_context()
+    source_sha, release_tag, promotion_tag, worker = validate_pipeline_context()
     registry = required_env("CI_REGISTRY")
     metadata = candidate_metadata()
     candidate_ref = metadata["WORKER_IMAGE_REF"]
@@ -266,6 +265,8 @@ def promote() -> None:
         raise RuntimeError("candidate tag metadata is inconsistent")
     if repository.rsplit("/", 1)[-1] != metadata["WORKER_IMAGE_NAME"]:
         raise RuntimeError("candidate repository does not match its worker name")
+    if metadata["WORKER_IMAGE_NAME"] != f"worker-{worker}":
+        raise RuntimeError("candidate worker does not match the promotion tag")
     if metadata["WORKER_REBUILD_REF"] != f"{candidate_ref}-rebuild":
         raise RuntimeError("clean rebuild reference is inconsistent")
     client = RegistryClient(

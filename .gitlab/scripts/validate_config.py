@@ -2838,14 +2838,23 @@ def pebble_source_ref_label_errors(pebble_text: str) -> list[str]:
     for stage, instructions in dockerfile_stages(pebble_text)[1:]:
         if stage.lower() != "runtime":
             continue
+        values = []
         for instruction in instructions:
-            if instruction.startswith("LABEL ") and (
-                'org.lunarwing.pebble.revision="${PEBBLE_REF}"' in instruction
-            ):
-                return []
+            if not instruction.startswith("LABEL "):
+                continue
+            try:
+                fields = shlex.split(instruction[6:])
+            except ValueError:
+                return ["pebble4lunarwing/Dockerfile has a malformed runtime LABEL"]
+            for field in fields:
+                key, _, value = field.partition("=")
+                if key == "org.lunarwing.pebble.revision":
+                    values.append(value)
+        if values == ["${PEBBLE_REF}"]:
+            return []
         return [
             "pebble4lunarwing/Dockerfile runtime stage must label the image "
-            'org.lunarwing.pebble.revision="${PEBBLE_REF}"'
+            'org.lunarwing.pebble.revision="${PEBBLE_REF}" exactly once'
         ]
     return ["pebble4lunarwing/Dockerfile has no runtime stage to label with PEBBLE_REF"]
 
