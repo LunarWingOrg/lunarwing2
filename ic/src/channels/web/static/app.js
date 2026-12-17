@@ -85,6 +85,10 @@ let currentThreadIsReadOnly = false;
 let assistantThreadId = null;
 let hasMore = false;
 let oldestTimestamp = null;
+// Row id of the oldest message on the current page. Paired with
+// oldestTimestamp it pins an exact keyset boundary, so rows sharing that
+// timestamp are not skipped when paging backwards (WI#1211).
+let oldestMessageId = null;
 let loadingOlder = false;
 let sseHasConnectedBefore = false;
 let jobEvents = new Map(); // job_id -> Array of events
@@ -2368,7 +2372,7 @@ function loadPendingGates() {
   });
 }
 
-function loadHistory(before) {
+function loadHistory(before, beforeId) {
   clearSuggestionChips();
   const requestedThreadId = currentThreadId;
   const requestSequence = ++_historyRequestSequence;
@@ -2378,6 +2382,10 @@ function loadHistory(before) {
   }
   if (before) {
     historyUrl += '&before=' + encodeURIComponent(before);
+    // A page cursor is only exact when the id travels with the timestamp.
+    if (beforeId) {
+      historyUrl += '&before_id=' + encodeURIComponent(beforeId);
+    }
   }
 
   const isPaginating = !!before;
@@ -2488,6 +2496,7 @@ function loadHistory(before) {
 
     hasMore = data.has_more || false;
     oldestTimestamp = data.oldest_timestamp || null;
+    oldestMessageId = data.oldest_message_id || null;
   }).catch(() => {
     // No history or no active thread
   }).finally(() => {
@@ -2842,6 +2851,7 @@ function switchToAssistant() {
   unreadThreads.delete(assistantThreadId);
   hasMore = false;
   oldestTimestamp = null;
+  oldestMessageId = null;
   loadHistory();
   loadThreads();
   if (window.innerWidth <= 768) {
@@ -2858,6 +2868,7 @@ function switchThread(threadId) {
   unreadThreads.delete(threadId);
   hasMore = false;
   oldestTimestamp = null;
+  oldestMessageId = null;
   loadHistory();
   loadThreads();
   if (window.innerWidth <= 768) {
@@ -2979,7 +2990,7 @@ document.getElementById('chat-messages').addEventListener('scroll', function () 
     spinner.className = 'scroll-load-spinner';
     spinner.innerHTML = '<div class="spinner"></div> ' + escapeHtml(I18n.t('chat.loadingOlder'));
     this.insertBefore(spinner, this.firstChild);
-    loadHistory(oldestTimestamp);
+    loadHistory(oldestTimestamp, oldestMessageId);
   }
 });
 
