@@ -567,6 +567,12 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   daemon log.
 - Reaching `max_iterations` schedules one final tool-capable model request before
   returning `ThreadOutcome::MaxIterations`.
+- If a warning's text reply triggers a nudge, one text-only follow-up may
+  answer it. The nudge is checkpointed first. Stop and resource limits apply
+  before the follow-up, and the engine saves the spent state before calling
+  the model. This request counts as a step with usage, cannot execute tools
+  and cannot earn another warning. Empty answers, actions and repeated slips
+  retain the original terminal outcome.
 - Three consecutive code steps or structured action batches with no successful
   work schedule one no-progress warning. Repeating failure on warning turn
   returns `ThreadFailureKind::NoProgress`; successful work resets the streak,

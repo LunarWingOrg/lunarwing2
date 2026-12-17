@@ -776,11 +776,17 @@ async fn handle_llm_complete(
         action_images.attach(&mut messages);
     }
 
-    let active_leases = leases.active_for_thread(thread.id).await;
-    let actions = effects
-        .available_actions(&active_leases)
-        .await
-        .unwrap_or_default();
+    // A text-only call must withhold tools even from backends that ignore
+    // the provider-specific force_text option.
+    let actions = if force_text {
+        Vec::new()
+    } else {
+        let active_leases = leases.active_for_thread(thread.id).await;
+        effects
+            .available_actions(&active_leases)
+            .await
+            .unwrap_or_default()
+    };
 
     let config = LlmCallConfig {
         max_tokens: explicit_config
