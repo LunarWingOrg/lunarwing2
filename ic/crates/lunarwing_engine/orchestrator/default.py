@@ -1639,7 +1639,10 @@ def run_loop(context, goal, actions, state, config):
             recovery["pending_final_text"] = None
             recovery["final_text_used"] = True
             checkpoint_text_turn(state, consecutive_nudges, consecutive_errors)
-            response = __llm_complete__(working_messages, [], {"force_text": True})
+            # A ladder retry (WI#1205) must reach the model with its bounded
+            # recovery instruction; the request stays text-only either way.
+            request_messages = messages_with_recovery_controls(state, working_messages)
+            response = __llm_complete__(request_messages, [], {"force_text": True})
         elif isinstance(compaction_result, dict):
             response = compaction_result
         else:
