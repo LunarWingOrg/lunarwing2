@@ -95,6 +95,17 @@ struct HistoryRecovery {
     recovery: crate::channels::web::types::TurnRecoveryInfo,
 }
 
+/// Bounded, diagnostics-free text for a turn that ended after its recovery
+/// markers stopped updating (WI#1208).
+const RECOVERY_ENDED_ERROR: &str =
+    "The turn ended after model recovery; no retry is running. Check for an existing job id before re-dispatching.";
+
+/// A recovery marker state that claims the owning turn is still running.
+/// Such a claim cannot survive a turn that already produced its response.
+fn is_live_recovery_state(state: &str) -> bool {
+    matches!(state, "Retrying" | "Processing")
+}
+
 /// Pair user/tool/assistant rows and overlay recovery markers by user-message id.
 pub fn build_turns_from_db_messages(
     messages: &[crate::history::ConversationMessage],
@@ -169,6 +180,20 @@ pub fn build_turns_from_db_messages(
                     turn.completed_at = status.completed_at.clone().or(turn.completed_at);
                 }
                 turn.recovery = Some(status.recovery.clone());
+            }
+            // WI#1208: a live marker is written per recovery event, while the
+            // terminal marker is written once at completion. A reader that
+            // catches the window between the two — or a crash that loses the
+            // terminal write — would otherwise serve "still running" next to a
+            // finished response, and a client would wait for work that ended.
+            // A response proves the turn ended, so no live claim may survive.
+            if turn.response.is_some() && is_live_recovery_state(&turn.state) {
+                turn.state = "Failed".to_string();
+                if let Some(recovery) = turn.recovery.as_mut() {
+                    recovery.recovery_state = "failed".into();
+                    recovery.error = RECOVERY_ENDED_ERROR.into();
+                }
+                turn.completed_at.get_or_insert_with(|| msg.created_at.to_rfc3339());
             }
             turn.reasoning = reasoning_summary(&turn.tool_calls);
             turns.push(turn);
