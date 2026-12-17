@@ -5255,6 +5255,157 @@ FINAL(ok)
     // now carries a fixed-vocabulary category; the classifier reads the error
     // but only the matched token escapes.
 
+    /// Rebuild the envelope the host adapter puts on a failed call: the
+    /// `<tool_output>` wrapper comes from `lunarwing_safety`, the same source
+    /// the adapter uses, so the escaping cannot drift.
+    ///
+    /// The `Tool '<name>' failed: Tool error: ` lead-in is written out here
+    /// because it is built in the `ic` crate, which the engine does not depend
+    /// on. `ic/src/tools/builtin/memory.rs` pins the inner conversion against
+    /// the real error types, so the two sides stay checked against each other.
+    fn adapter_wrapped_error(tool: &str, tool_error: &str) -> String {
+        let safety = lunarwing_safety::SafetyLayer::new(&lunarwing_safety::SafetyConfig {
+            max_output_length: 100_000,
+            injection_check_enabled: false,
+        });
+        let inner = format!(
+            "Tool '{tool}' failed: Tool error: {tool_error}",
+            tool = tool,
+            tool_error = tool_error
+        );
+        safety.wrap_for_llm(tool, &inner)
+    }
+
+    /// The whole `memory_write` write lane, as the engine receives it.
+    fn workspace_write_envelope(tool_error: &str) -> serde_json::Value {
+        serde_json::json!({"error": adapter_wrapped_error("memory_write", tool_error)})
+    }
+
+    #[test]
+    fn classification_reads_the_real_workspace_write_conversion() {
+        // The tenant's reported shape. Every prefix below is produced by the
+        // write lane itself — the storage boundary keeps the lock cause typed
+        // (WorkspaceError::DatabaseLocked renders `database is locked: …`),
+        // map_write_err forwards this cause directly, the tool adds
+        // `Execution failed: `, and the adapter adds the `Tool error:` /
+        // `Tool '<name>' failed:` / `<tool_output>` envelopes. Before the
+        // storage boundary preserved the cause, this reported `internal`.
+        for (tool_error, category) in [
+            (
+                "Tool memory_write execution failed: Execution failed: \
+                 database is locked: lock not available",
+                "db_lock",
+            ),
+            (
+                "Tool memory_write execution failed: Execution failed: \
+                 database is locked: deadlock detected",
+                "db_lock",
+            ),
+            (
+                "Tool memory_write execution failed: Execution failed: \
+                 database is locked: database busy",
+                "db_lock",
+            ),
+            (
+                "Tool memory_write execution failed: Execution failed: \
+                 database is locked: database locked",
+                "db_lock",
+            ),
+        ] {
+            assert_eq!(
+                classify_failure_output(&workspace_write_envelope(tool_error)),
+                category,
+                "real conversion of {tool_error:?}"
+            );
+        }
+
+        // A backend error the storage boundary did not type as a lock keeps its
+        // generic shape and must not become a lock diagnosis.
+        for tool_error in [
+            "Tool memory_write execution failed: Execution failed: Write failed: \
+             Search failed: Append failed: db error",
+            "Tool memory_write execution failed: Execution failed: Write failed: \
+             Search failed: Append failed: SQLite failure: `no such table: memory_documents`",
+            "Tool memory_write execution failed: Execution failed: Write failed: \
+             Search failed: Commit failed: db error",
+        ] {
+            assert_eq!(
+                classify_failure_output(&workspace_write_envelope(tool_error)),
+                "internal",
+                "untyped backend failure {tool_error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_envelope_cannot_supply_a_false_cause() {
+        // The lock anchor is a prefix of the error the write lane itself
+        // builds, so no filename, argument, path or prose a caller controls
+        // can reach it. Every control below is the real wrapped envelope with
+        // hostile text in the one place the caller controls.
+        for (tool_error, category) in [
+            // Rejected arguments: the path guard's own error wins.
+            (
+                "Tool memory_write execution failed: Execution failed: Invalid \
+                 parameters: /tmp/deadlock.md looks like a local filesystem path",
+                "invalid_input",
+            ),
+            (
+                "Tool memory_write execution failed: Execution failed: Invalid \
+                 parameters: /tmp/database is locked.md is outside the workspace",
+                "invalid_input",
+            ),
+            // Path guard rejections before any storage call.
+            (
+                "Tool memory_write execution failed: Execution failed: Not \
+                 authorized: shadow backup files are reserved",
+                "denied",
+            ),
+            (
+                "Tool memory_write execution failed: Execution failed: Not \
+                 authorized: target '/tmp/database is locked' is not permitted",
+                "denied",
+            ),
+            // Unrelated prose that merely mentions the cause words.
+            (
+                "Tool memory_write execution failed: Execution failed: Write failed: \
+                 note that the database is locked by another tenant",
+                "internal",
+            ),
+            (
+                "Tool memory_write execution failed: Execution failed: Write failed: \
+                 Search failed: Append failed: connection reset by peer",
+                "internal",
+            ),
+            (
+                "Tool memory_write execution failed: Execution failed: Write failed: \
+                 lock timeout is documented, not the cause here",
+                "internal",
+            ),
+        ] {
+            assert_eq!(
+                classify_failure_output(&workspace_write_envelope(tool_error)),
+                category,
+                "false-cause control {tool_error:?}"
+            );
+        }
+
+        // The engine's own timeout spelling still wins over the lock word, and
+        // a real per-tool deadline stays a timeout through the same envelope.
+        assert_eq!(
+            classify_failure_output(&workspace_write_envelope(
+                "Tool memory_write timed out after 60s"
+            )),
+            "timeout"
+        );
+        assert_eq!(
+            classify_failure_output(&workspace_write_envelope(
+                "Tool memory_write execution failed: Execution failed: Timeout after 10s"
+            )),
+            "timeout"
+        );
+    }
+
     #[test]
     fn failure_classification_covers_the_reported_memory_write_causes() {
         // The reported production shape: repeated memory_write failures whose

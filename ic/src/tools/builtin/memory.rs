@@ -383,6 +383,16 @@ fn map_write_err(e: crate::error::WorkspaceError) -> ToolError {
         error @ WorkspaceError::InvalidPath { .. } => {
             ToolError::InvalidParameters(error.to_string())
         }
+        // WI#1186: the write lane's lock cause is typed at the storage
+        // boundary. Emit it first, with no `Write failed: ` lead-in, so the
+        // engine's bounded classifier still reads it after the tool and
+        // adapter envelopes wrap it — and so no extra envelope has to be
+        // stripped from arbitrary tool text. `reason` is fixed-vocabulary
+        // driver output; nothing from the document, path or arguments enters
+        // this text.
+        WorkspaceError::DatabaseLocked { reason } => {
+            ToolError::ExecutionFailed(format!("database is locked: {reason}"))
+        }
         WorkspaceError::InjectionRejected { path, reason } => {
             ToolError::ContentRejected(injection_rejection_message(&path, &reason))
         }
@@ -1384,6 +1394,69 @@ impl Tool for MemoryTreeTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole host-side conversion of a workspace write failure, built from
+    /// the real error types rather than from a copied string.
+    ///
+    /// The layers are the ones the runtime actually applies, in order:
+    /// [`map_write_err`] turns the storage error into a tool error,
+    /// `crate::tools::execute` wraps that in
+    /// `ToolError::ExecutionFailed { name, reason: e.to_string() }`, and
+    /// `crate::bridge::effect_adapter` renders the resulting crate error as
+    /// `Tool '<name>' failed: {error}`. The safety layer's `<tool_output>`
+    /// wrapper is applied after that, in the engine crate's own fixture.
+    fn host_write_error_text(workspace_error: crate::error::WorkspaceError) -> String {
+        let tool_error = map_write_err(workspace_error);
+        let host_error = crate::error::Error::Tool(crate::error::ToolError::ExecutionFailed {
+            name: "memory_write".to_string(),
+            reason: tool_error.to_string(),
+        });
+        format!("Tool 'memory_write' failed: {host_error}")
+    }
+
+    #[test]
+    fn locked_write_keeps_its_cause_at_the_front_of_the_host_error() {
+        // WI#1186: the engine's bounded classifier only reads a cause anchored
+        // at the front of the error, after its fixed envelopes. Every driver
+        // cause the storage boundary can produce must therefore survive the
+        // tool and host envelopes with `database is locked` still leading.
+        for reason in [
+            "deadlock detected",
+            "lock not available",
+            "database busy",
+            "database locked",
+        ] {
+            let text = host_write_error_text(crate::error::WorkspaceError::DatabaseLocked {
+                reason: reason.to_string(),
+            });
+            assert_eq!(
+                text,
+                format!(
+                    "Tool 'memory_write' failed: Tool error: Tool memory_write \
+                     execution failed: Execution failed: database is locked: {reason}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn untyped_backend_failure_does_not_gain_a_lock_cause() {
+        // The other workspace write failures keep their existing shape, so the
+        // engine still reports them as unrecognised rather than as contention.
+        for reason in [
+            "Append failed: db error",
+            "Commit failed: db error",
+            "Append failed: SQLite failure: `no such table: memory_documents`",
+        ] {
+            let text = host_write_error_text(crate::error::WorkspaceError::SearchFailed {
+                reason: reason.to_string(),
+            });
+            assert!(
+                !text.contains("database is locked"),
+                "untyped failure must not read as a lock, got {text:?}"
+            );
+        }
+    }
 
     #[test]
     fn detects_filesystem_paths() {

@@ -735,10 +735,13 @@ outage, so the daemon no longer retries it at the routine cadence:
   actionable, but not automatically a password problem.
 - The routine forwarder distinguishes the two failure shapes from the
   wrapper: a **live** credential rejection and a **skip of an already-parked**
-  channel both use `AuthFailed`. The skip includes `delivery is parked`, so the first logs the
-  rotation command at error severity while every hourly skip of the park stays
-  quiet at debug. A partial delivery parks a rejected credential but remains
-  successful, preventing a whole-message fallback to other channels.
+  channel both use `AuthFailed`. The skip carries the `delivery is parked`
+  marker, so the first logs the rotation command at error severity while every
+  hourly skip of the park stays quiet at debug. A partial delivery parks a
+  rejected credential but remains successful, preventing a whole-message
+  fallback to other channels. Both reason fragments are owned by the wrapper
+  and shared with the forwarder, so the classifier cannot drift from the
+  message it matches.
 - The first credential rejection parks outgoing broadcasts. After three consecutive
   credential-rejected sends the daemon escalates once at `error` severity and
   marks the channel unhealthy (`sending rejected by the relay; the configured
@@ -771,18 +774,35 @@ outage, so the daemon no longer retries it at the routine cadence:
   alternative (applying every out-of-order result) lets a stale callback
   re-park a credential that already recovered.
 
-Operator recovery — verify the credential privately, without printing it:
+Operator recovery — confirm the installed build first, then verify the
+credential privately, without printing it:
 
 ```bash
+sudo ic/scripts/lunarwing-mt-admin.sh verify-extensions <tenant>
 sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>
 ```
+
+Check the `weechat` row of `verify-extensions` before touching the credential.
+An older channel may lack send-side rejection handling. The check compares
+the installed component with its install record and checks build provenance
+and the capabilities sidecar. Neither `LAGGING` nor `DRIFT` alone proves the
+WASM bytes changed. The installer can also strip a freshly built component,
+so a raw hash difference from CI alone is not a reason to rebuild.
+
+Follow the reason and action printed for that row. For example, a different
+recorded commit or missing rebuild evidence can give `LAGGING` and call for
+`refresh-extensions <tenant>`. A missing capabilities sidecar gives `DRIFT`
+and calls for `install-wasm <tenant>`. Run the indicated `lunarwing-mt-admin.sh`
+action and repeat `verify-extensions` before checking relay acceptance.
 
 Preflight proves *local configuration* drift (the `weechat.env` and
 `lunarwing.env` values disagree); a pass does not establish that the running
 relay accepts the active credential. If the files agree, confirm the relay
 side privately in WeeChat and rotate with `rotate-relay-password`, then send
 one controlled message to confirm recovery — a parked channel resumes on its
-own once the credential changes.
+own once the credential changes. Record only the build, the UTC time, the
+outcome and the channel health; never the credential or the relay's response
+body.
 
 ### CLI pairing approve fails with "no pairing file"
 

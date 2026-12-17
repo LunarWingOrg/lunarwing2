@@ -5,16 +5,22 @@
 //! Set DATABASE_URL=postgres://localhost/lunarwing_test
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lunarwing::config::DatabaseConfig;
 use lunarwing::db::Database;
 use lunarwing::db::postgres::PgBackend;
-use lunarwing::workspace::{MockEmbeddings, SearchConfig, Workspace, paths};
+use lunarwing::error::WorkspaceError;
+use lunarwing::workspace::{MockEmbeddings, Repository, SearchConfig, Workspace, paths};
 
 async fn get_pool() -> deadpool_postgres::Pool {
+    get_pool_with_size(4).await
+}
+
+async fn get_pool_with_size(size: usize) -> deadpool_postgres::Pool {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://localhost/lunarwing_test".to_string());
-    let backend = PgBackend::new(&DatabaseConfig::from_postgres_url(&database_url, 4))
+    let backend = PgBackend::new(&DatabaseConfig::from_postgres_url(&database_url, size))
         .await
         .expect("failed to connect to PostgreSQL test service");
     backend
@@ -181,6 +187,48 @@ async fn test_workspace_memory_operations() {
     assert!(memory.content.contains("\n\n"));
 
     cleanup_user(&pool, user_id).await;
+}
+
+/// WI#1186: append_memory reads MEMORY.md before updating its content. Lock
+/// after lookup so the test exercises the UPDATE, not the initial upsert.
+#[tokio::test]
+async fn memory_content_update_preserves_postgres_lock_timeout() {
+    let pool = get_pool_with_size(2).await;
+    let repo = Repository::new(pool.clone());
+    let user_id = format!("memory-lock-{}", uuid::Uuid::new_v4());
+    let doc = repo
+        .get_or_create_document_by_path(&user_id, None, paths::MEMORY)
+        .await
+        .unwrap();
+    let mut holder = pool.get().await.unwrap();
+    let tx = holder.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT id FROM memory_documents WHERE id = $1 FOR UPDATE",
+        &[&doc.id],
+    )
+    .await
+    .unwrap();
+
+    // The holder stays checked out, so only this session can run the UPDATE.
+    let writer = pool.get().await.unwrap();
+    writer
+        .batch_execute("SET lock_timeout = '100ms'")
+        .await
+        .unwrap();
+    drop(writer);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        repo.update_document(doc.id, "blocked"),
+    )
+    .await;
+    tx.rollback().await.unwrap();
+    let retry = repo.update_document(doc.id, "recovered").await;
+    cleanup_user(&pool, &user_id).await;
+    assert!(
+        matches!(&result, Ok(Err(WorkspaceError::DatabaseLocked { reason })) if reason == "lock not available"),
+        "expected typed lock contention, got {result:?}"
+    );
+    retry.expect("content update should succeed after rollback");
 }
 
 #[tokio::test]

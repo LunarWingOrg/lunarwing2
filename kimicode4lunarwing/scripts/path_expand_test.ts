@@ -8,6 +8,110 @@ import { expandWorkspacePath, isNonRetryableBootstrapErrno, resolveWorkspacePath
 
 const workspaceRoot = "/workspace"
 
+// WI#1194: a signal send is not an exit. Bound both startup and teardown;
+// neither a failed signal nor a deadline makes it safe to remove live roots.
+async function bounded(event: Promise<void>, phase: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([event, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`attacker ${phase} timed out`)), 30_000)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function withAttacker(
+  args: string[],
+  directories: string[],
+  exercise: (stop: () => Promise<void>) => void | Promise<void>,
+  executable = process.execPath,
+): Promise<number | null> {
+  let safeToRemove = true
+  let cleanupError: unknown
+  let exitCode: number | null = null
+  try {
+    const child = spawn(executable, args, { stdio: ["ignore", "pipe", "inherit"] })
+    safeToRemove = child.pid == null // spawn failed: no writer
+    let stopping: Promise<void> | undefined
+    const exited = new Promise<void>((resolve) => {
+      child.once("exit", (code) => {
+        safeToRemove = true
+        exitCode = code
+        if (!stopping) cleanupError ??= new Error("attacker exited unexpectedly")
+        resolve()
+      })
+    })
+    const ready = new Promise<void>((resolve, reject) => {
+      child.on("error", (error) => { cleanupError ??= error; reject(error) })
+      child.once("exit", () => reject(new Error("attacker exited before ready")))
+      child.stdout.once("data", (data) => {
+        if (String(data) === "R") resolve()
+        else reject(new Error("invalid attacker readiness marker"))
+      })
+    })
+    function signal(name: NodeJS.Signals) {
+      try {
+        if (!child.kill(name)) cleanupError ??= new Error(`attacker ${name} failed`)
+      } catch (error) {
+        cleanupError ??= error
+      }
+    }
+    async function terminate() {
+      signal("SIGTERM")
+      const escalate = setTimeout(() => signal("SIGKILL"), 3_000)
+      try {
+        await bounded(exited, "exit")
+      } finally {
+        clearTimeout(escalate)
+      }
+    }
+    const stop = () => stopping ??= terminate()
+    try {
+      await bounded(ready, "startup")
+      await exercise(stop)
+    } finally {
+      if (!safeToRemove || stopping) {
+        try {
+          await stop()
+        } catch (error) {
+          cleanupError ??= error
+          child.stdout.destroy()
+          child.unref()
+        }
+      }
+    }
+  } finally {
+    if (safeToRemove) {
+      for (const directory of directories) {
+        try {
+          rmSync(directory, { recursive: true, force: true })
+        } catch (error) {
+          cleanupError ??= error
+        }
+      }
+    }
+  }
+  // An exception from the containment check skips this line and wins.
+  if (cleanupError !== undefined) throw cleanupError
+  return exitCode
+}
+
+// Acknowledge a real swap before allowing the parent to exercise containment.
+const SWAP_ATTACKER = `
+const fs = require("fs")
+const [linkPath, target] = process.argv.slice(2)
+fs.rmSync(linkPath, { recursive: true })
+fs.symlinkSync(target, linkPath)
+fs.writeSync(1, "R")
+for (;;) {
+  try { fs.rmSync(linkPath, { recursive: true, force: true }) } catch {}
+  try { fs.mkdirSync(linkPath) } catch {}
+  try { fs.rmSync(linkPath, { recursive: true, force: true }) } catch {}
+  try { fs.symlinkSync(target, linkPath) } catch {}
+}
+`
+
 test("expandWorkspacePath: ~ resolves to workspace root", () => {
   assert.equal(expandWorkspacePath("~", workspaceRoot), workspaceRoot)
 })
@@ -28,8 +132,9 @@ test("expandWorkspacePath: ~user preserved literally", () => {
   assert.equal(expandWorkspacePath("~kimi/foo", workspaceRoot), "~kimi/foo")
 })
 
-test("resolveWorkspacePath: canonicalizes aliases for consistent locking", () => {
+test("resolveWorkspacePath: canonicalizes aliases for consistent locking", (t) => {
   const root = mkdtempSync(join(tmpdir(), "kimi-workspace-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
   const project = join(root, "project")
   mkdirSync(project)
   symlinkSync(project, join(root, "alias"))
@@ -37,16 +142,19 @@ test("resolveWorkspacePath: canonicalizes aliases for consistent locking", () =>
   assert.equal(resolveWorkspacePath("alias", root), project)
 })
 
-test("resolveWorkspacePath: rejects traversal and escaping symlinks", () => {
+test("resolveWorkspacePath: rejects traversal and escaping symlinks", (t) => {
   const root = mkdtempSync(join(tmpdir(), "kimi-workspace-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
   const outside = mkdtempSync(join(tmpdir(), "kimi-outside-"))
+  t.after(() => rmSync(outside, { recursive: true, force: true }))
   symlinkSync(outside, join(root, "escape"))
   assert.throws(() => resolveWorkspacePath("..", root), /escapes WORKSPACE_ROOT/)
   assert.throws(() => resolveWorkspacePath("escape", root), /escapes WORKSPACE_ROOT/)
 })
 
-test("resolveWorkspacePath: in-root '..' prefixed names are not escapes (WI#375 DS-5)", () => {
+test("resolveWorkspacePath: in-root '..' prefixed names are not escapes (WI#375 DS-5)", (t) => {
   const root = mkdtempSync(join(tmpdir(), "kimi-workspace-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
   // `relative()` yields "..foo" for this in-root child; a startsWith("..")
   // escape predicate misclassifies it and rejects a legitimate path.
   const dotdotPrefixed = join(root, "..foo")
@@ -206,7 +314,7 @@ test("cron bootstrap: a FIFO component fails fast as permanent (pins O_DIRECTORY
 // component between a real directory and a symlink to an outside directory
 // while the cron bootstrap walks it. A successful resolve must never land
 // outside the root, and the outside directory must stay empty.
-test("cron bootstrap swap race never escapes the root", () => {
+test("cron bootstrap swap race never escapes the root", async () => {
   const root = mkdtempSync(join(tmpdir(), "kimi-swap-root-"))
   const outside = mkdtempSync(join(tmpdir(), "kimi-swap-outside-"))
   const linkPath = join(root, "missions")
@@ -214,18 +322,8 @@ test("cron bootstrap swap race never escapes the root", () => {
   // Plain JS attacker source (runs under node or bun): alternate missions
   // between a symlink to the outside dir and a real dir as fast as possible.
   const attackerPath = join(root, "swap-attacker.cjs")
-  writeFileSync(attackerPath, `
-const fs = require("fs")
-const [linkPath, outside] = process.argv.slice(2)
-for (;;) {
-  try { fs.rmSync(linkPath, { recursive: true, force: true }) } catch {}
-  try { fs.symlinkSync(outside, linkPath) } catch {}
-  try { fs.rmSync(linkPath, { recursive: true, force: true }) } catch {}
-  try { fs.mkdirSync(linkPath) } catch {}
-}
-`)
-  const attacker = spawn(process.execPath, [attackerPath, linkPath, outside], { stdio: "ignore" })
-  try {
+  writeFileSync(attackerPath, SWAP_ATTACKER)
+  await withAttacker([attackerPath, linkPath, outside], [root, outside], () => {
     const context = { project_dir: "missions/x", cron_tick: { event: "cron.tick" } }
     const realRoot = realpathSync(root)
     // MR !1669 review IK-4: results are collected outside the try so a bare
@@ -250,11 +348,7 @@ for (;;) {
     assert.deepEqual(escaped, [])
     assert.ok(succeeded > 0, "harness never completed a bootstrap — vacuous")
     assert.deepEqual(readdirSync(outside), [])
-  } finally {
-    attacker.kill("SIGKILL")
-    rmSync(root, { recursive: true, force: true })
-    rmSync(outside, { recursive: true, force: true })
-  }
+  })
 })
 
 // WI#375 DS-1 / MR !1669 review IK-3: an in-root redirect raced between the
@@ -263,27 +357,17 @@ for (;;) {
 // the compare a raced resolve returns root/decoy/x. The loop runs until the
 // race window is hit once (a redirected success or the DS-1 refusal) or the
 // time budget runs out, and every check happens outside the catch.
-test("cron bootstrap refuses an in-root redirect raced after the walk (DS-1)", () => {
+test("cron bootstrap refuses an in-root redirect raced after the walk (DS-1)", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "kimi-ds1-root-")))
   const linkPath = join(root, "missions")
   const decoy = join(root, "decoy")
   mkdirSync(linkPath)
   mkdirSync(join(decoy, "x"), { recursive: true })
   const attackerPath = join(root, "ds1-attacker.cjs")
-  writeFileSync(attackerPath, `
-const fs = require("fs")
-const [linkPath, decoy] = process.argv.slice(2)
-for (;;) {
-  try { fs.rmSync(linkPath, { recursive: true, force: true }) } catch {}
-  try { fs.symlinkSync(decoy, linkPath) } catch {}
-  try { fs.rmSync(linkPath, { recursive: true, force: true }) } catch {}
-  try { fs.mkdirSync(linkPath) } catch {}
-}
-`)
-  const attacker = spawn(process.execPath, [attackerPath, linkPath, decoy], { stdio: "ignore" })
+  writeFileSync(attackerPath, SWAP_ATTACKER)
   const redirected: string[] = []
   let refused = 0
-  try {
+  await withAttacker([attackerPath, linkPath, decoy], [root], () => {
     const deadline = Date.now() + 30000
     while (Date.now() < deadline) {
       try { if (lstatSync(linkPath).isSymbolicLink()) break } catch {}
@@ -299,15 +383,12 @@ for (;;) {
       }
       if (resolved.startsWith(decoy)) redirected.push(resolved)
     }
-  } finally {
-    attacker.kill("SIGKILL")
-    rmSync(root, { recursive: true, force: true })
-  }
-  assert.deepEqual(redirected, [])
-  // WI#444: the refusal count is a harness liveness signal, not the security
-  // property (that is the empty redirected list above); a quiet runner must
-  // not fail CI on it.
-  if (refused === 0) console.error("DS-1 race window never hit within the time budget (harness liveness only; no redirect was returned)")
+    assert.deepEqual(redirected, [])
+    // WI#444: the refusal count is a harness liveness signal, not the security
+    // property (that is the empty redirected list above); a quiet runner must
+    // not fail CI on it.
+    if (refused === 0) console.error("DS-1 race window never hit within the time budget (harness liveness only; no redirect was returned)")
+  })
 })
 
 // WI#444: deterministic DS-1 pin — the injected hook fires between the
@@ -431,4 +512,70 @@ test("cron bootstrap: a non-EINVAL fchown failure stays transient (WI#449 NP-1)"
     else process.env.KIMI_TASK_GID = previous.gid
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// Arm the handler before acknowledging readiness. On SIGTERM, perform one
+// final write only after the parent releases it. No concurrent directory walk.
+const LATE_WRITER = `
+const fs = require("fs")
+const [target, release] = process.argv.slice(2)
+process.on("SIGTERM", () => {
+  function write() {
+    if (!fs.existsSync(release)) return setTimeout(write, 5)
+    fs.mkdirSync(target, { recursive: true })
+    process.exit(0)
+  }
+  write()
+})
+setInterval(() => {}, 1000)
+fs.writeSync(1, "R")
+`
+
+test("teardown waits for a delayed child exit before removing the root (WI#1194)", async () => {
+  for (const control of [true, false]) {
+    const source = mkdtempSync(join(tmpdir(), "kimi-teardown-src-"))
+    const root = join(source, "root")
+    const late = join(root, "late")
+    const release = join(source, "release")
+    const script = join(source, "late-writer.cjs")
+    mkdirSync(root)
+    writeFileSync(script, LATE_WRITER)
+    const code = await withAttacker([script, late, release], [root, source], async (stop) => {
+      if (control) {
+        // Old ordering: the writer cannot race rmSync, but will undo it.
+        const exited = stop()
+        rmSync(root, { recursive: true })
+        writeFileSync(release, "")
+        await exited
+        assert.ok(existsSync(late), "the pre-fix ordering must leave a child write behind")
+      } else {
+        // The helper must wait until the armed child has written and exited.
+        writeFileSync(release, "")
+      }
+    })
+    assert.equal(code, 0, "the child must complete its final write")
+    assert.equal(existsSync(source), false, "both root and script must be removed")
+  }
+})
+
+test("a failed attacker start fails the test (WI#1194)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kimi-spawn-failure-"))
+  let ran = false
+  await assert.rejects(withAttacker([], [root], () => { ran = true }, join(root, "missing")))
+  assert.equal(ran, false)
+  assert.equal(existsSync(root), false)
+})
+
+test("cleanup failure never masks the original failure, and both dirs are removed (WI#1194)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kimi-cleanup-mask-"))
+  const outside = mkdtempSync(join(tmpdir(), "kimi-cleanup-mask-outside-"))
+  const script = join(root, "idle.cjs")
+  writeFileSync(script, 'setInterval(() => {}, 1000); require("fs").writeSync(1, "R")')
+  const original = new Error("original assertion failure")
+  await assert.rejects(
+    withAttacker([script], ["bad\u0000path", root, outside], () => { throw original }),
+    (error) => error === original,
+  )
+  assert.equal(existsSync(root), false)
+  assert.equal(existsSync(outside), false)
 })

@@ -17,6 +17,49 @@ use crate::workspace::document::{
 };
 use crate::workspace::search::{RankedResult, SearchConfig, SearchResult, fuse_results};
 
+/// Lock SQLSTATEs a workspace statement can hit, as a fixed-vocabulary cause.
+///
+/// WI#1186: `tokio_postgres::Error`'s `Display` is the bare string `db error`,
+/// so formatting it into a `SearchFailed` reason discarded the one field that
+/// identifies lock contention. The code is read from the driver, never from
+/// message text.
+fn lock_cause(code: &tokio_postgres::error::SqlState) -> Option<&'static str> {
+    if *code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED {
+        Some("deadlock detected")
+    } else if *code == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE {
+        Some("lock not available")
+    } else {
+        // A serialization failure (40001) can be a nonblocking dependency
+        // conflict. It is not evidence that this statement waited on a lock.
+        None
+    }
+}
+
+/// Classify a PostgreSQL statement error, keeping a lock cause typed.
+///
+/// Anything that is not lock contention keeps the existing `SearchFailed`
+/// shape, so only the previously-invisible lock class changes.
+fn statement_error(context: &str, error: tokio_postgres::Error) -> WorkspaceError {
+    match error.code().and_then(lock_cause) {
+        Some(reason) => WorkspaceError::DatabaseLocked {
+            reason: reason.to_string(),
+        },
+        None => WorkspaceError::SearchFailed {
+            reason: format!("{context}: {error}"),
+        },
+    }
+}
+
+/// The chunk-projection arm of [`statement_error`]: a lock cause still wins
+/// over the `ChunkingFailed` catch-all, so a contended chunk write is not
+/// reported as a chunking fault.
+fn chunk_statement_error(context: &str, error: tokio_postgres::Error) -> WorkspaceError {
+    match statement_error(context, error) {
+        WorkspaceError::SearchFailed { reason } => WorkspaceError::ChunkingFailed { reason },
+        typed => typed,
+    }
+}
+
 /// Database repository for workspace operations.
 pub struct Repository {
     pool: Pool,
@@ -131,9 +174,7 @@ impl Repository {
                 &[&id, &user_id, &agent_id, &path, &metadata, &now, &now],
             )
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Insert/get failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Insert/get failed", e))?;
 
         Ok(self.row_to_document(&row))
     }
@@ -149,9 +190,7 @@ impl Repository {
             &[&id, &content],
         )
         .await
-        .map_err(|e| WorkspaceError::SearchFailed {
-            reason: format!("Update failed: {}", e),
-        })?;
+        .map_err(|e| statement_error("Update failed", e))?;
 
         Ok(())
     }
@@ -179,9 +218,7 @@ impl Repository {
                 &[&id, &content, &separator],
             )
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Append failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Append failed", e))?;
 
         Ok(row.get("content"))
     }
@@ -524,9 +561,7 @@ impl Repository {
         let tx = conn
             .transaction()
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Failed to start transaction: {e}"),
-            })?;
+            .map_err(|e| statement_error("Failed to start transaction", e))?;
 
         lock_document_chunks(&tx, id).await?;
 
@@ -535,15 +570,11 @@ impl Repository {
             &[&id, &content],
         )
         .await
-        .map_err(|e| WorkspaceError::SearchFailed {
-            reason: format!("Update failed: {e}"),
-        })?;
+        .map_err(|e| statement_error("Update failed", e))?;
 
         tx.execute("DELETE FROM memory_chunks WHERE document_id = $1", &[&id])
             .await
-            .map_err(|e| WorkspaceError::ChunkingFailed {
-                reason: format!("Delete chunks failed: {e}"),
-            })?;
+            .map_err(|e| chunk_statement_error("Delete chunks failed", e))?;
 
         for (chunk_index, chunk_content, embedding) in chunks {
             let chunk_id = Uuid::new_v4();
@@ -563,16 +594,12 @@ impl Repository {
                 ],
             )
             .await
-            .map_err(|e| WorkspaceError::ChunkingFailed {
-                reason: format!("Insert chunk failed: {e}"),
-            })?;
+            .map_err(|e| chunk_statement_error("Insert chunk failed", e))?;
         }
 
         tx.commit()
             .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Commit failed: {e}"),
-            })?;
+            .map_err(|e| statement_error("Commit failed", e))?;
 
         Ok(())
     }
@@ -1576,9 +1603,7 @@ async fn lock_document_chunks(
         &[&document_id.to_string()],
     )
     .await
-    .map_err(|e| WorkspaceError::ChunkingFailed {
-        reason: format!("Failed to lock document chunks: {e}"),
-    })?;
+    .map_err(|e| chunk_statement_error("Failed to lock document chunks", e))?;
     Ok(())
 }
 
@@ -1600,6 +1625,24 @@ fn fts_or_query(query: &str) -> Option<String> {
         return None;
     }
     Some(terms.into_iter().take(24).collect::<Vec<_>>().join(" | "))
+}
+
+#[cfg(test)]
+#[test]
+fn only_lock_specific_sqlstates_report_workspace_contention() {
+    use tokio_postgres::error::SqlState;
+
+    assert_eq!(
+        lock_cause(&SqlState::from_code("55P03")),
+        Some("lock not available")
+    );
+    assert_eq!(
+        lock_cause(&SqlState::from_code("40P01")),
+        Some("deadlock detected")
+    );
+    for code in ["40001", "23505", "57014"] {
+        assert_eq!(lock_cause(&SqlState::from_code(code)), None, "{code}");
+    }
 }
 
 #[cfg(test)]

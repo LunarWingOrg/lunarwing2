@@ -588,7 +588,13 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   attempt that did not happen.
 - A no-progress or consecutive-error terminal names up to four failed calls
   from the last step, pairing each short identifier with its own fixed cause
-  when available and marking overflow. It never quotes error details. A
+  when available and marking overflow. It never quotes error details.
+  For `memory_write`, document get-or-create, content updates (including
+  `MEMORY.md` appends), atomic appends and atomic replacements report `db_lock`
+  for PostgreSQL deadlocks or unavailable locks (`40P01`, `55P03`) and libSQL
+  busy or locked results. A later reindex failure does not turn a committed
+  append into a failed write. Serialization failure (`40001`) alone does not
+  establish lock blocking and retains the generic diagnosis (WI#1186). A
   CodeAct preflight rejection is diagnostic only, not an executed action.
   Legacy checkpoints can supply names without causes. Only settings that govern
   the failing thread are named; a limit with no setting (for example
@@ -747,8 +753,15 @@ prompts. Listening to `approval_needed` alone misses non-approval gates.
 Pending gates are filtered by live thread state (WI#332): a gate parked on a
 thread is only listed while that thread exists, is still `Waiting`, and belongs
 to the gate's user — the same validity rule boot-time reconciliation enforces.
-Authentication-fallback gates are exempt: they are inserted after their thread
-completed and are resolved by re-dispatching the original message, so they
+The completion fallback reserves exactly one legacy reply shape:
+`{"error":"authentication_required","credential_name":"gitlab"}` with a valid
+credential name. To show an example, quote or fence it, or add an `example`
+field. Extra fields, duplicate keys and surrounding prose keep the response
+in assistant history without prompting. Actual tool failures may include
+diagnostic fields such as `message` (WI#1202).
+
+Authentication-fallback gates are exempt from the live-thread check: they are
+inserted after completion and resolved by re-dispatching the original message, so they
 remain listed until expiry. Terminal turn outcomes synchronously drain that
 thread's turn-bound gates, including already-expired entries, while paused
 turns keep their gates (WI#473). The 60-second pending-gate sweep remains the

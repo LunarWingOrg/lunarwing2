@@ -964,8 +964,13 @@ impl WasmChannelHealthState {
 
 const SEND_AUTH_ESCALATION_THRESHOLD: u32 = 3;
 const SEND_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const SEND_AUTH_HEALTH_REASON: &str =
+/// Shared with the routine forwarder, which classifies a send failure by
+/// matching this reason. Keep both sides on the constant (WI#1187 BCN-1).
+pub(crate) const SEND_AUTH_HEALTH_REASON: &str =
     "sending rejected by the relay; the configured credential does not match and needs rotation";
+/// Marks a skipped attempt of an already-parked channel, as opposed to a
+/// live rejection that made a request.
+pub(crate) const SEND_AUTH_PARKED_MARKER: &str = "delivery is parked";
 
 /// Ordered within one credential revision. A late result must not undo a
 /// more recent decision, even before the next dispatch after rotation.
@@ -1500,8 +1505,7 @@ impl WasmChannel {
         Some(ChannelError::AuthFailed {
             name: self.name.clone(),
             reason: format!(
-                "{}; delivery is parked for {}s or until the credential changes",
-                SEND_AUTH_HEALTH_REASON,
+                "{SEND_AUTH_HEALTH_REASON}; {SEND_AUTH_PARKED_MARKER} for {}s or until the credential changes",
                 (deadline - now).as_secs(),
             ),
         })
@@ -5462,7 +5466,8 @@ mod tests {
             );
             assert!(
                 matches!(manager.broadcast("weechat", target, OutgoingResponse::text("again")).await,
-                Err(crate::error::ChannelError::AuthFailed { reason, .. }) if reason.contains("delivery is parked"))
+                Err(crate::error::ChannelError::AuthFailed { reason, .. })
+                    if reason.contains(super::SEND_AUTH_PARKED_MARKER))
             );
             assert_eq!(requests.lock().unwrap().len(), 2);
             let msg = crate::channels::IncomingMessage::new("weechat", "user", "question")
@@ -7611,7 +7616,7 @@ mod tests {
         // park suffix, so the routine forwarder can classify it (WI#1187).
         assert!(
             parked.to_string().contains("needs rotation")
-                && parked.to_string().contains("delivery is parked"),
+                && parked.to_string().contains(super::SEND_AUTH_PARKED_MARKER),
             "{parked}"
         );
     }
