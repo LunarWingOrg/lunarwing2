@@ -279,14 +279,14 @@ MEMORY_CLAUSE_BREAK_WORDS = ("and", "but", "then", "while", "also", "plus")
 
 
 def memory_claim_clauses(lower):
-    """Split lowercased prose into the clauses that carry one claim each."""
+    """Keep a clause boundary even when punctuation touches both words."""
     text = lower
     for char in MEMORY_CLAUSE_BREAK_CHARS:
-        text = text.replace(char, " ")
+        text = text.replace(char, " . ")
     clauses = []
     current = []
     for word in text.split():
-        if word in MEMORY_CLAUSE_BREAK_WORDS:
+        if word == "." or word in MEMORY_CLAUSE_BREAK_WORDS:
             if current:
                 clauses.append(" ".join(current))
                 current = []
@@ -306,26 +306,35 @@ def unsupported_memory_claim(lower, memory_outcomes):
     actions, or naming one while mentioning a second, is no longer a
     rejection by itself.
     """
-    claimed = [name for name, phrases in MEMORY_CLAIM_PHRASES.items()
-               if any(phrase in lower for phrase in phrases)]
-    if not claimed:
+    if memory_outcomes is None:
+        # Ordinary turns have no outcome evidence. Keep their original nudge
+        # vocabulary; delete wording is common in conditional explanations.
+        for name, phrases in MEMORY_CLAIM_PHRASES.items():
+            if name != "memory_delete" and any(phrase in lower for phrase in phrases):
+                return True
         return False
-    if not memory_outcomes:
-        return True
+
     for clause in memory_claim_clauses(lower):
-        claims = [name for name in claimed
-                  if any(phrase in clause for phrase in MEMORY_CLAIM_PHRASES[name])]
+        words = [word.strip(".,:;!?()[]{}'`*") for word in clause.split()]
+        # "memory_read succeeded" is a positive claim even without a verb
+        # phrase like "successfully read". A mere mention supplies no claim.
+        for i in range(1, len(words)):
+            name = words[i - 1]
+            if (words[i] == "succeeded" and name in MEMORY_ACTIONS
+                    and memory_outcomes.get(name) is not True):
+                return True
+
+        claims = [name for name, phrases in MEMORY_CLAIM_PHRASES.items()
+                  if any(phrase in clause for phrase in phrases)]
         if not claims:
             continue
-        words = clause.split()
         named = [name for name in MEMORY_ACTIONS if name in words]
-        # A clause that names operations but pairs none of them with the
-        # verb it claims is a swapped or unrelated pairing, never truth.
-        if named and not [name for name in claims if name in named]:
+        if named and not any(name in named for name in claims):
             return True
-        for name in [name for name in claims if name in named] or claims:
-            if memory_outcomes.get(name) is not True:
-                return True
+        # A matching named operation cannot vouch for an unnamed claim in
+        # the same clause. Each verb needs its own successful outcome.
+        if any(memory_outcomes.get(name) is not True for name in claims):
+            return True
     return False
 
 

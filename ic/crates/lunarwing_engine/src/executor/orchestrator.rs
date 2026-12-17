@@ -4185,12 +4185,25 @@ FINAL(ok)
                 r#"{"memory_write": True, "memory_read": True, "memory_search": False}"#,
                 false,
             ),
-            // A bare mention of a second action is not a second claim.
+            // An explicit second success needs its own evidence.
             (
                 "I successfully wrote memory_write; memory_read succeeded too.",
                 r#"{"memory_write": True, "memory_read": True}"#,
                 false,
             ),
+            (
+                "I successfully wrote memory_write; memory_read succeeded too.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            ("`memory_read` succeeded.", "{}", true),
+            ("**memory_read** succeeded.", all_true, false),
+            (
+                "I successfully wrote memory_write / successfully read the memory entry.",
+                r#"{"memory_write": True, "memory_read": False}"#,
+                true,
+            ),
+            ("The note was deleted using memory_delete.", "{}", true),
             (
                 "I successfully wrote memory_write, but memory_search failed.",
                 r#"{"memory_write": True, "memory_search": False}"#,
@@ -4254,6 +4267,60 @@ FINAL(ok)
         assert!(eval_python_bool(
             r#"signals_claimed_tool_success("I successfully wrote memory_write.")"#
         ));
+        assert!(!eval_python_bool(
+            r#"signals_claimed_tool_success("If a note was deleted, memory_read may return an error.")"#
+        ));
+    }
+
+    #[test]
+    fn claimed_tool_success_respects_clause_boundaries() {
+        for separator in [
+            ". ", ";", ", ", "\n", " and ", " but ", " then ", " while ", " also ", " plus ",
+        ] {
+            for (first, second, written, read, unsupported) in [
+                (
+                    "I successfully wrote memory_write",
+                    "I successfully read the memory entry.",
+                    "True",
+                    "False",
+                    true,
+                ),
+                (
+                    "memory_write failed",
+                    "I successfully read the memory entry.",
+                    "False",
+                    "True",
+                    false,
+                ),
+                (
+                    "I successfully read with memory_write",
+                    "I successfully wrote with memory_read.",
+                    "True",
+                    "True",
+                    true,
+                ),
+            ] {
+                let text = format!("{first}{separator}{second}");
+                let expr = format!(
+                    r#"signals_claimed_tool_success({text:?}, {{"memory_write": {written}, "memory_read": {read}}})"#
+                );
+                assert_eq!(eval_python_bool(&expr), unsupported, "{text:?}");
+            }
+        }
+        for name in [
+            "`memory_write`",
+            "**memory_write**",
+            "(memory_write)",
+            "memory_write:",
+        ] {
+            let text = format!("I successfully read with {name}.");
+            assert!(
+                eval_python_bool(&format!(
+                    r#"signals_claimed_tool_success({text:?}, {{"memory_write": True, "memory_read": True}})"#
+                )),
+                "{text}"
+            );
+        }
     }
 
     #[test]

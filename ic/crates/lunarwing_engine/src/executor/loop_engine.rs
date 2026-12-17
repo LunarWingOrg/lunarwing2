@@ -3539,6 +3539,8 @@ mod tests {
         // Each claimed action is checked against its own success bit.
         let both = "I successfully wrote memory_write and successfully read memory_read.";
         let mixed = "I successfully wrote memory_write, but memory_search failed.";
+        let separate = "I successfully wrote memory_write. I successfully read the memory entry.";
+        let explicit = "I successfully wrote memory_write; memory_read succeeded too.";
         let swapped =
             "I successfully read with memory_write and successfully wrote with memory_read.";
         let unnamed = "I successfully wrote the memory entry.";
@@ -3547,6 +3549,16 @@ mod tests {
             (false, false, both, true),
             (true, false, both, false),
             (false, true, both, false),
+            (false, true, separate, false),
+            (false, false, separate, true),
+            (false, true, explicit, false),
+            (false, false, explicit, true),
+            (
+                false,
+                false,
+                "I successfully read with `memory_write`.",
+                false,
+            ),
             // A bare mention of a failed action is not a claim of success.
             (false, false, mixed, true),
             // Swapped pairing stays unsupported even when both succeeded.

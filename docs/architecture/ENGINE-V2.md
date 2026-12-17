@@ -575,14 +575,15 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   claimed memory operation on its own against the recorded success flags, so a
   truthful summary may name several operations, or name one while mentioning a
   second. Pairing is decided inside one clause (bounded by `.`, `;`, `,`, a
-  newline, or `and`/`but`/`then`/`while`/`also`/`plus`): a clause that names an
-  operation is checked against that operation's flag, and an unnamed clause is
-  checked against the flag of the single action it claims. A clause that names
-  only other operations — a swapped pairing such as "successfully read with
-  `memory_write`" — stays unsupported even when both operations succeeded, as
-  does any claim whose own action did not succeed. That does not validate
-  output details or a claim that all steps succeeded, and a bare mention of a
-  failed operation is not a claim of success. This check keeps only
+  newline, or `and`/`but`/`then`/`while`/`also`/`plus`). Each completion verb
+  needs its own success flag, including an unnamed action alongside a named
+  one. “`memory_read` succeeded” also needs a successful read. Mentioning a
+  failed action is allowed. A swapped pairing such as “successfully read with
+  `memory_write`” stays unsupported even when both operations succeeded.
+  Backticks, emphasis and parentheses around an operation preserve its name.
+  Success flags cannot substantiate output details or a blanket claim that
+  all steps succeeded. Delete phrases are checked only on the forced
+  follow-up, so ordinary explanations keep their existing behavior. This check keeps only
   per-operation success flags across an in-turn checkpoint; a fresh turn, gate
   resume or user injection clears them. Empty answers, actions and repeated
   slips retain the original terminal outcome.
