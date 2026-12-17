@@ -1709,6 +1709,33 @@ pub struct ConversationMessage {
     pub created_at: DateTime<Utc>,
 }
 
+/// Position of a message in the deterministic `(created_at, id)` read order.
+///
+/// A timestamp alone cannot page backwards: rows written in the same
+/// transaction share a `created_at` (the column defaults to `NOW()`), so a
+/// strict `created_at < before` filter silently drops every tied row that is
+/// still older than the page. Keying on the row id as well makes each page
+/// boundary unique, which is what keeps `has_more` and the next cursor exact
+/// (WI#1211).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+impl MessageCursor {
+    pub fn new(created_at: DateTime<Utc>, id: Uuid) -> Self {
+        Self { created_at, id }
+    }
+
+    /// Cursor of the oldest message of a page, i.e. where the next page starts.
+    pub fn oldest(messages: &[ConversationMessage]) -> Option<Self> {
+        messages
+            .first()
+            .map(|m| Self::new(m.created_at, m.id))
+    }
+}
+
 #[cfg(feature = "postgres")]
 impl Store {
     /// Ensure a conversation row exists for a given UUID.
@@ -2074,27 +2101,35 @@ impl Store {
     ///
     /// Returns `(messages_oldest_first, has_more)`.
     /// Pass `before` as a cursor to load older messages.
+    ///
+    /// The page is a strict keyset window on `(created_at, id)` and never
+    /// splits a turn: the scan walks back from the newest row until it finds a
+    /// `user` row (the start of a persisted turn) or reaches the last row of
+    /// the conversation, so `has_more` means "another row exists below this
+    /// page" instead of "the look-behind batch had leftovers" (WI#1211).
     pub async fn list_conversation_messages_paginated(
         &self,
         conversation_id: Uuid,
-        before: Option<DateTime<Utc>>,
+        before: Option<MessageCursor>,
         limit: i64,
     ) -> Result<(Vec<ConversationMessage>, bool), DatabaseError> {
         let conn = self.conn().await?;
         // A persisted turn can span user/tool_calls/interrupted/assistant rows.
-        // Fetch enough look-behind to avoid splitting its oldest boundary.
-        let fetch_limit = limit + 4;
+        // Walk back to the turn's user row so a page never starts mid-turn.
+        const TURN_LOOKBEHIND: i64 = 8;
+        let scan_limit = limit.max(0) + TURN_LOOKBEHIND;
 
-        let rows = if let Some(before_ts) = before {
+        let mut rows = if let Some(cursor) = before {
             conn.query(
                 r#"
                 SELECT id, role, content, created_at
                 FROM conversation_messages
-                WHERE conversation_id = $1 AND created_at < $2
-                ORDER BY created_at DESC
-                LIMIT $3
+                WHERE conversation_id = $1
+                  AND (created_at, id) < ($2, $3)
+                ORDER BY created_at DESC, id DESC
+                LIMIT $4
                 "#,
-                &[&conversation_id, &before_ts, &fetch_limit],
+                &[&conversation_id, &cursor.created_at, &cursor.id, &scan_limit],
             )
             .await?
         } else {
@@ -2103,15 +2138,17 @@ impl Store {
                 SELECT id, role, content, created_at
                 FROM conversation_messages
                 WHERE conversation_id = $1
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT $2
                 "#,
-                &[&conversation_id, &fetch_limit],
+                &[&conversation_id, &scan_limit],
             )
             .await?
         };
 
-        let mut take_count = (rows.len() as i64).min(limit) as usize;
+        // Rows are newest-first: extend the page past `limit` only while its
+        // oldest row is a continuation of a turn whose user row is older.
+        let mut take_count = (rows.len() as i64).min(limit.max(0)) as usize;
         while take_count > 0 && take_count < rows.len() {
             let oldest_role: String = rows[take_count - 1].get("role");
             if oldest_role == crate::history::roles::USER_ROLE {
@@ -2119,12 +2156,39 @@ impl Store {
             }
             take_count += 1;
         }
-        let has_more = rows.len() > take_count;
+
+        // Only an exhausted scan proves nothing older exists; a batch that ran
+        // out mid-turn still has older rows behind it.
+        let scan_exhausted = (rows.len() as i64) < scan_limit;
+        let has_more = if scan_exhausted {
+            rows.len() > take_count
+        } else {
+            let boundary = take_count.min(rows.len()).saturating_sub(1);
+            let older = match rows.get(boundary) {
+                Some(row) => {
+                    let created_at: DateTime<Utc> = row.get("created_at");
+                    let id: Uuid = row.get("id");
+                    conn.query(
+                        r#"
+                        SELECT 1
+                        FROM conversation_messages
+                        WHERE conversation_id = $1
+                          AND (created_at, id) < ($2, $3)
+                        LIMIT 1
+                        "#,
+                        &[&conversation_id, &created_at, &id],
+                    )
+                    .await?
+                }
+                None => Vec::new(),
+            };
+            !older.is_empty()
+        };
+        rows.truncate(take_count);
 
         // Rows come newest-first from DB; reverse so caller gets oldest-first
         let mut messages: Vec<ConversationMessage> = rows
             .iter()
-            .take(take_count)
             .map(|r| ConversationMessage {
                 id: r.get("id"),
                 role: r.get("role"),
