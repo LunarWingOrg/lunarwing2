@@ -16,7 +16,10 @@
 //!   secret-named query parameters (`?token=`, `&client_secret=`,
 //!   `&password=`, `X-Amz-Signature=`, ...), and `Authorization:`/`Bearer`
 //!   values including `+`, `/`, `=` and `%`, also inside quoted header-map
-//!   dumps;
+//!   dumps, and bare token shapes that carry no scheme word: a Multica PAT
+//!   (`mul_…`) and a JWT (WI#1203) — an upstream error body such as
+//!   `401 invalid token mul_…` echoes the credential without a `Bearer ` or
+//!   `Authorization:` prefix, so only its shape can catch it;
 //! - the exact values of secrets the process knows, at least
 //!   [`MIN_KNOWN_SECRET_LEN`] bytes: given to [`LogScrubber::new`] or learned
 //!   later through [`LogScrubber::add_secret`] (the daemon registers the
