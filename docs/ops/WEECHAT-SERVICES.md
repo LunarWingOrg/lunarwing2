@@ -782,14 +782,18 @@ sudo ic/scripts/lunarwing-mt-admin.sh verify-extensions <tenant>
 sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>
 ```
 
-Check the `weechat` row of `verify-extensions` before touching the credential:
-the send-side classification described above lives in the installed channel
-artifact, so a tenant whose WASM was stripped or carried over by an install
-keeps the old hourly 401 loop no matter what the credential says. A `LAGGING`
-or `DRIFT` row means the installed bytes are not the ones this section
-describes; `refresh-extensions <tenant>` rebuilds them. A raw CI hash
-difference alone is not a reason to rebuild — the installer can legitimately
-strip the artifact — so follow the row's stated action, not the hash.
+Check the `weechat` row of `verify-extensions` before touching the credential.
+An older channel may lack send-side rejection handling. The check compares
+the installed component with its install record and checks build provenance
+and the capabilities sidecar. Neither `LAGGING` nor `DRIFT` alone proves the
+WASM bytes changed. The installer can also strip a freshly built component,
+so a raw hash difference from CI alone is not a reason to rebuild.
+
+Follow the reason and action printed for that row. For example, a different
+recorded commit or missing rebuild evidence can give `LAGGING` and call for
+`refresh-extensions <tenant>`. A missing capabilities sidecar gives `DRIFT`
+and calls for `install-wasm <tenant>`. Run the indicated `lunarwing-mt-admin.sh`
+action and repeat `verify-extensions` before checking relay acceptance.
 
 Preflight proves *local configuration* drift (the `weechat.env` and
 `lunarwing.env` values disagree); a pass does not establish that the running
