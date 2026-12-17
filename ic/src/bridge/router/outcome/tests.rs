@@ -2046,11 +2046,14 @@ async fn max_iterations_ends_the_recovery_status_of_its_own_turn() {
         rig.turn
             .write_recovery_outcome(&ThreadOutcome::MaxIterations)
             .await;
+        let response = thread_outcome_response(&ThreadOutcome::MaxIterations).unwrap();
+        rig.turn.write_history(&response).await;
         let turns = crate::channels::web::util::build_turns_from_db_messages(
             &db.list_conversation_messages(cid).await.unwrap(),
         );
         assert_eq!(turns.len(), 1);
         let turn = &turns[0];
+        assert_eq!(turn.response.as_deref(), Some(response.as_str()));
         assert_eq!(turn.state, "Failed", "last live {last_live:?}");
         let recovery = turn.recovery.as_ref().unwrap();
         assert_eq!(recovery.recovery_state, "failed", "last live {last_live:?}");
@@ -2067,8 +2070,7 @@ async fn max_iterations_ends_the_recovery_status_of_its_own_turn() {
     }
 }
 
-/// WI#1208: the terminal marker is addressed to this turn's own user message,
-/// and the limit still writes one when the turn never recovered.
+/// WI#1208: the terminal marker and response must leave an overlapping retry live.
 #[cfg(feature = "libsql")]
 #[tokio::test]
 async fn max_iterations_marker_stays_on_its_own_turn() {
@@ -2142,25 +2144,25 @@ async fn max_iterations_marker_stays_on_its_own_turn() {
     rig.turn
         .write_recovery_outcome(&ThreadOutcome::MaxIterations)
         .await;
+    let response = thread_outcome_response(&ThreadOutcome::MaxIterations).unwrap();
+    rig.turn.write_history(&response).await;
 
-    let markers: Vec<_> = db
-        .list_conversation_messages(cid)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|msg| msg.role == crate::history::roles::TURN_RECOVERY_ROLE)
-        .filter_map(|msg| serde_json::from_str::<serde_json::Value>(&msg.content).ok())
-        .collect();
-    let state_for = |id: uuid::Uuid| {
-        markers
+    let messages = db.list_conversation_messages(cid).await.unwrap();
+    assert!(
+        messages
             .iter()
-            .rev()
-            .find(|marker| marker["user_message_id"] == serde_json::json!(id))
-            .map(|marker| marker["state"].as_str().unwrap().to_string())
-            .unwrap()
-    };
-    assert_eq!(state_for(own), "Failed");
-    assert_eq!(state_for(other), "Retrying");
+            .any(|m| m.role == "assistant" && m.content == response)
+    );
+    let turns = crate::channels::web::util::build_turns_from_db_messages(&messages);
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].state, "Failed");
+    assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_attempt, 2);
+    assert_eq!(turns[1].state, "Retrying");
+    assert!(turns[1].completed_at.is_none());
+    let live = turns[1].recovery.as_ref().unwrap();
+    assert_eq!(live.recovery_state, "retrying");
+    assert_eq!(live.recovery_attempt, 9);
+    assert_eq!(live.error, "foreign live marker");
 }
 
 /// WI#1208: a resumable pause must keep its live marker, and the terminal
@@ -2230,11 +2232,15 @@ async fn gate_pause_keeps_the_recovery_marker_live() {
         })
         .await;
 
+    db.add_conversation_message(cid, "assistant", "Unrelated mission completed.")
+        .await
+        .unwrap();
     let turns = crate::channels::web::util::build_turns_from_db_messages(
         &db.list_conversation_messages(cid).await.unwrap(),
     );
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].state, "Retrying", "a pause must stay resumable");
+    assert!(turns[0].completed_at.is_none());
     assert_eq!(
         turns[0].recovery.as_ref().unwrap().recovery_state,
         "retrying"

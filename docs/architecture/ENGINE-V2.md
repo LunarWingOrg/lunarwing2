@@ -1935,6 +1935,13 @@ slot is still read as a fallback, guarded by a `thread_id` match, so a turn that
 started before an upgrade still records its terminal markers. Keys are written
 once per thread and never reused.
 
+After model recovery, reaching `MaxIterations` writes a terminal `Failed`
+marker for the owning user message before saving the limit response. It
+retains the failure class and attempt number. An approval pause leaves the
+marker live. History readers use the addressed marker for recovery status:
+an adjacent assistant row may belong to a different turn or a mission notice
+and cannot establish a failure or completion time (WI#1208).
+
 #### Pre-switch history import (WI#442 F7)
 
 The dual-write is forward-only: rows created before a tenant switched to
