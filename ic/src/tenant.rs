@@ -30,7 +30,7 @@ use crate::db::Database;
 use crate::error::DatabaseError;
 use crate::history::{
     AgentJobRecord, AgentJobSummary, ConversationMessage, ConversationSummary, LlmCallRecord,
-    SandboxJobRecord, SandboxJobSummary, SettingRow,
+    MessageCursor, SandboxJobRecord, SandboxJobSummary, SettingRow,
 };
 use crate::workspace::Workspace;
 
@@ -384,7 +384,7 @@ impl TenantScope {
     pub async fn list_conversation_messages_paginated(
         &self,
         conversation_id: Uuid,
-        before: Option<DateTime<Utc>>,
+        before: Option<MessageCursor>,
         limit: i64,
     ) -> Result<(Vec<ConversationMessage>, bool), DatabaseError> {
         if !self.conversation_belongs_to_user(conversation_id).await? {
