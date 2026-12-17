@@ -27,6 +27,7 @@ use crate::agent::session::ThreadState;
 use crate::agent::session_manager::SessionManager;
 use crate::agent::submission::{Submission, SubmissionParser, SubmissionResult};
 use crate::agent::{HeartbeatConfig as AgentHeartbeatConfig, Router, Scheduler, SchedulerDeps};
+use crate::channels::wasm::{SEND_AUTH_HEALTH_REASON, SEND_AUTH_PARKED_MARKER};
 use crate::channels::{
     ChannelManager, IncomingMessage, MessageLifecycle, OutgoingResponse, TurnOutcome,
 };
@@ -264,11 +265,12 @@ fn should_fallback_routine_notification(error: &ChannelError) -> bool {
 /// Two shapes reach the routine forwarder: a live rejection, which the
 /// wrapper reports as a typed `AuthFailed` carrying the send-health reason,
 /// and a skip of an already-parked broadcast, which reuses the same reason
-/// text with the park suffix (WI#1187).
+/// text with the park marker appended (WI#1187). Both fragments come from
+/// the wrapper that produces them, so the wording cannot drift apart.
 fn is_credential_rejection(error: &ChannelError) -> bool {
     matches!(error, ChannelError::AuthFailed { name, reason, .. }
         if name == "weechat"
-            && reason.contains("sending rejected by the relay"))
+            && reason.contains(SEND_AUTH_HEALTH_REASON))
 }
 
 /// Log one routine-notification delivery failure at the right severity.
@@ -285,7 +287,7 @@ fn log_routine_notification_failure(
 ) {
     if is_credential_rejection(error) {
         let parked_skip = matches!(error, ChannelError::AuthFailed { reason, .. }
-            if reason.contains("delivery is parked"));
+            if reason.contains(SEND_AUTH_PARKED_MARKER));
         if parked_skip {
             tracing::debug!(
                 error = %error,
@@ -2464,6 +2466,7 @@ mod tests {
     use crate::agent::submission::SubmissionResult;
     #[cfg(feature = "libsql")]
     use crate::channels::ChannelManager;
+    use crate::channels::wasm::{SEND_AUTH_HEALTH_REASON, SEND_AUTH_PARKED_MARKER};
     use crate::channels::{AttachmentKind, IncomingAttachment, IncomingMessage, TurnOutcome};
     #[cfg(feature = "libsql")]
     use crate::config::AgentConfig;
@@ -3065,12 +3068,12 @@ mod tests {
         // (WI#1187 review note 1).
         let rejected = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "sending rejected by the relay; the configured credential does not match and needs rotation".to_string(),
+            reason: SEND_AUTH_HEALTH_REASON.to_string(),
         };
         assert!(is_credential_rejection(&rejected)); // safety: test-only assertion
         assert!(!is_credential_rejection(&ChannelError::AuthFailed {
             name: "xmpp".to_string(),
-            reason: "sending rejected by the relay".to_string(),
+            reason: SEND_AUTH_HEALTH_REASON.to_string(),
         }));
         // A weechat AuthFailed without the credential marker (for example a
         // poll-authentication failure) is not a relay send rejection.
@@ -3095,11 +3098,13 @@ mod tests {
         // send-health reason; the parked variant appends the park suffix.
         let rejection = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "sending rejected by the relay; the configured credential does not match and needs rotation".to_string(),
+            reason: SEND_AUTH_HEALTH_REASON.to_string(),
         };
         let parked_skip = ChannelError::AuthFailed {
             name: "weechat".to_string(),
-            reason: "sending rejected by the relay; the configured credential does not match and needs rotation; delivery is parked for 21600s or until the credential changes".to_string(),
+            reason: format!(
+                "{SEND_AUTH_HEALTH_REASON}; {SEND_AUTH_PARKED_MARKER} for 21600s or until the credential changes"
+            ),
         };
 
         let mut escalation_logs = 0;
