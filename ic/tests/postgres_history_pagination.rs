@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use lunarwing::config::DatabaseConfig;
-use lunarwing::db::Database;
+use lunarwing::db::{ConversationStore, Database};
 use lunarwing::db::postgres::PgBackend;
 use lunarwing::history::MessageCursor;
 use lunarwing::history::roles::{

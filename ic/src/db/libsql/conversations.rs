@@ -714,6 +714,7 @@ impl ConversationStore for LibSqlBackend {
 mod tests {
     use super::*;
     use crate::db::Database;
+    use crate::db::libsql::LibSqlBackend;
 
     #[tokio::test]
     async fn test_get_or_create_routine_conversation_is_idempotent() {
@@ -939,7 +940,7 @@ mod tests {
             let conn = backend.connect().await.unwrap();
             let base = chrono::Utc::now() - chrono::Duration::seconds(expected.len() as i64);
             for (idx, (role, content)) in expected.iter().enumerate() {
-                let ts = super::super::fmt_ts(&(base + chrono::Duration::seconds(idx as i64)));
+                let ts = fmt_ts(&(base + chrono::Duration::seconds(idx as i64)));
                 conn.execute(
                     "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1027,7 +1028,7 @@ mod tests {
         for (idx, (role, content)) in expected.iter().enumerate() {
             // Rows 2 and 3 deliberately share one timestamp.
             let offset = if idx <= 2 { idx } else { idx - 1 } as i64;
-            let ts = super::super::fmt_ts(&(base + chrono::Duration::seconds(offset)));
+            let ts = fmt_ts(&(base + chrono::Duration::seconds(offset)));
             conn.execute(
                 "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1095,7 +1096,7 @@ mod tests {
         }
 
         for (idx, (role, content)) in expected.iter().enumerate() {
-            let ts = super::super::fmt_ts(&(base + chrono::Duration::seconds(idx as i64)));
+            let ts = fmt_ts(&(base + chrono::Duration::seconds(idx as i64)));
             conn.execute(
                 "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
