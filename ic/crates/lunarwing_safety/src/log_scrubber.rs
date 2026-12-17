@@ -533,9 +533,7 @@ mod tests {
         let pat = format!("mul_{}", "a1B2c3D4e5".repeat(3));
         let jwt = format!(
             "{}.{}.{}",
-            "eyJhbGciOiJIUzI1NiJ9",
-            "eyJzdWIiOiJhbGljZSJ9",
-            "c2lnbmF0dXJlLXYx"
+            "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJhbGljZSJ9", "c2lnbmF0dXJlLXYx"
         );
         for (record, secret, kept) in [
             (
