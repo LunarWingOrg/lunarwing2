@@ -1235,6 +1235,28 @@ mod tests {
         }
     }
 
+    fn action_batch_response(calls: &[(&str, &str)]) -> LlmOutput {
+        LlmOutput {
+            response: LlmResponse::ActionCalls {
+                calls: calls
+                    .iter()
+                    .map(|(action_name, call_id)| crate::types::step::ActionCall {
+                        id: (*call_id).into(),
+                        action_name: (*action_name).into(),
+                        parameters: serde_json::json!({}),
+                    })
+                    .collect(),
+                content: None,
+            },
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                ..Default::default()
+            },
+            finish_reason: "tool_calls".to_string(),
+        }
+    }
+
     fn test_action() -> ActionDef {
         ActionDef {
             name: "test_tool".into(),
@@ -3504,6 +3526,86 @@ mod tests {
                 assert!(
                     matches!(result, ThreadOutcome::MaxIterations),
                     "{action} claim={claim}: {result:?}"
+                );
+            }
+            assert_eq!(*llm.text_only.lock().unwrap(), [false, false, true]);
+        }
+    }
+
+    #[tokio::test]
+    async fn nudged_warning_judges_each_claimed_action_separately() {
+        // WI#1204: the final-text turn must deliver a truthful summary that
+        // names two memory actions, or names one while mentioning a second.
+        // Each claimed action is checked against its own success bit.
+        let both = "I successfully wrote memory_write and successfully read memory_read.";
+        let mixed = "I successfully wrote memory_write, but memory_search failed.";
+        let swapped =
+            "I successfully read with memory_write and successfully wrote with memory_read.";
+        let unnamed = "I successfully wrote the memory entry.";
+        // (memory_write failed, memory_read failed, claim, supported)
+        for (write_failed, read_failed, claim, supported) in [
+            (false, false, both, true),
+            (true, false, both, false),
+            (false, true, both, false),
+            // A bare mention of a failed action is not a claim of success.
+            (false, false, mixed, true),
+            // Swapped pairing stays unsupported even when both succeeded.
+            (false, false, swapped, false),
+            // An unnamed claim is checked against the action it claims.
+            (false, false, unnamed, true),
+            (true, false, unnamed, false),
+        ] {
+            let llm = Arc::new(MockLlm::new(vec![
+                action_batch_response(&[("memory_write", "write"), ("memory_read", "read")]),
+                text_response("Let me check the workspace path first."),
+                text_response(&format!("FINAL({claim})")),
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.effects = Arc::new(MockEffects::new(
+                vec![
+                    ActionDef {
+                        name: "memory_write".into(),
+                        ..test_action()
+                    },
+                    ActionDef {
+                        name: "memory_read".into(),
+                        ..test_action()
+                    },
+                ],
+                vec![
+                    Ok(ActionResult {
+                        call_id: "write".into(),
+                        action_name: "memory_write".into(),
+                        output: serde_json::json!({"ok": !write_failed}),
+                        is_error: write_failed,
+                        duration: Duration::from_millis(1),
+                    }),
+                    Ok(ActionResult {
+                        call_id: "read".into(),
+                        action_name: "memory_read".into(),
+                        output: serde_json::json!({"ok": !read_failed}),
+                        is_error: read_failed,
+                        duration: Duration::from_millis(1),
+                    }),
+                ],
+            ));
+            let result = exec.run().await.unwrap();
+            if supported {
+                assert!(
+                    matches!(
+                        &result,
+                        ThreadOutcome::Completed { response: Some(answer) } if answer == claim
+                    ),
+                    "write_failed={write_failed} read_failed={read_failed} claim={claim}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, ThreadOutcome::MaxIterations),
+                    "write_failed={write_failed} read_failed={read_failed} claim={claim}: {result:?}"
                 );
             }
             assert_eq!(*llm.text_only.lock().unwrap(), [false, false, true]);
