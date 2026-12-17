@@ -471,9 +471,18 @@ would arrive twice.
 
 ## History
 
-`GET /api/chat/history?thread_id=<uuid>&limit=50&before=<rfc3339>` returns
-`thread_id`, `turns`, and `has_more`. `oldest_timestamp` (the pagination cursor)
-and `pending_approval` are omitted when absent. Each turn includes `turn_number`,
+`GET /api/chat/history?thread_id=<uuid>&limit=50&before=<rfc3339>&before_id=<uuid>`
+returns `thread_id`, `turns`, and `has_more`. `oldest_timestamp` and
+`oldest_message_id` (the pagination cursor) and `pending_approval` are omitted
+when absent.
+
+The cursor is a pair. Send both `oldest_timestamp` as `before` and
+`oldest_message_id` as `before_id` on the next request: rows written in the
+same transaction share a `created_at`, and a timestamp-only cursor silently
+skips the tied rows that are still older than the page (WI#1211). `before` on
+its own is still accepted and degrades to the old strict-timestamp window.
+`has_more` is exact — following the cursor reaches every older turn, and a page
+never starts in the middle of a persisted turn. Each turn includes `turn_number`,
 `user_input`, `response`, `state`, `started_at`, `completed_at`, and `tool_calls`.
 `response` and `completed_at` can be `null`; `reasoning` and the flattened
 recovery fields (`failure_kind`, `recovery_state`, `recovery_attempt`, `error`)
