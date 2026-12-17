@@ -2074,15 +2074,20 @@ fn parse_cadence_with_secret(
     Ok(cadence)
 }
 
+/// The only authentication-failure shape this boundary accepts: a complete
+/// standalone object whose own `error` is exactly `authentication_required`
+/// and whose own top-level `credential_name` is a usable credential name.
+/// An object that merely mentions the marker in some other field is not a
+/// request, so a diagnostic or an example never opens an authentication gate.
+#[derive(serde::Deserialize)]
+struct AuthFailure {
+    error: String,
+    credential_name: String,
+}
+
 /// Accept one complete failure object, optionally inside the tool's own
 /// legacy display envelope. Never scan diagnostic prose or action names.
 pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct AuthFailure {
-        error: String,
-        credential_name: String,
-    }
-
     let text = error.trim();
     let reason = if let Some(rest) = text.strip_prefix("Tool '") {
         rest.strip_prefix(tool)?.strip_prefix("' failed: ")?
@@ -2097,7 +2102,16 @@ pub(super) fn auth_failure_credential(error: &str, tool: &str) -> Option<String>
     if !payload.starts_with('{') {
         return None;
     }
-    let failure: AuthFailure = serde_json::from_str(payload).ok()?;
+    standalone_auth_failure_credential(payload)
+}
+
+/// WI#1202: the marker plus a credential label anywhere in prose is not a
+/// request. Only a whole payload that *is* the failure object qualifies, so a
+/// completed explanation, a fenced example or an unrelated diagnostic stays
+/// ordinary text. Prose that merely quotes the object is rejected here because
+/// `serde_json::from_str` demands the entire payload.
+pub(super) fn standalone_auth_failure_credential(payload: &str) -> Option<String> {
+    let failure: AuthFailure = serde_json::from_str(payload.trim()).ok()?;
     let name = failure.credential_name;
     (failure.error == "authentication_required"
         && (1..=64).contains(&name.len())
