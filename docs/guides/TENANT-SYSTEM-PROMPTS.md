@@ -62,7 +62,11 @@ pooled preview workspace for the same scope.
 Group context excludes `MEMORY.md`, both daily-note sections, and
 profile/onboarding personalization, but still includes the other identity
 sources (`AGENTS.md`, `SOUL.md`, `IDENTITY.md`, and hand-written `USER.md`
-sections). This control previews workspace composition; it does not change
+sections). Keep personal details out of those shared sources. The defaults
+restrict profile building, identity updates and memory-file instructions to
+direct sessions. Existing tenants keep their saved prompts; review `AGENTS.md`
+and `SOUL.md` in both previews when adopting the new wording.
+This control previews workspace composition; it does not change
 channel routing or the live engine.
 Engine V2 loads both variants at manager initialization — direct context for DMs
 and group context for threads whose `shared_conversation` is set — and selects

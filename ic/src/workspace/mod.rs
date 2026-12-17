@@ -4098,6 +4098,31 @@ mod runtime_index_tests {
     }
 
     #[tokio::test]
+    async fn group_chat_prompt_scopes_shipped_memory_instructions_to_direct_sessions() {
+        for deployed in [false, true] {
+            let (workspace, _temp_dir) = create_test_workspace().await;
+            if deployed {
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("deploy/workspace-template");
+                assert!(workspace.import_from_directory(&dir).await.unwrap() > 0);
+            }
+            workspace.seed_if_empty().await.unwrap();
+            for group in [false, true] {
+                let prompt = workspace.system_prompt_for_context(group).await.unwrap();
+                assert!(prompt.contains("In rooms, do not build a profile"));
+                assert!(prompt.contains("In direct sessions only, update `context/profile.json`"));
+                assert!(prompt.contains("`USER.md` — in direct sessions only"));
+                assert!(!prompt.contains("## Profile Building\n"));
+                if deployed {
+                    assert!(prompt.contains("## Continuity (direct sessions only)"));
+                    assert!(!prompt.contains("Read them. Update them."));
+                }
+                assert_eq!(prompt.contains("## Long-Term Memory"), !group);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn group_chat_prompt_excludes_private_context_and_onboarding() {
         let (workspace, _temp_dir) = create_test_workspace().await;
         workspace
