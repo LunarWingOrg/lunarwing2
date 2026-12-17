@@ -2043,7 +2043,9 @@ async fn max_iterations_ends_the_recovery_status_of_its_own_turn() {
             mid[0].state
         );
 
-        rig.turn.write_recovery_outcome(&ThreadOutcome::MaxIterations).await;
+        rig.turn
+            .write_recovery_outcome(&ThreadOutcome::MaxIterations)
+            .await;
         let turns = crate::channels::web::util::build_turns_from_db_messages(
             &db.list_conversation_messages(cid).await.unwrap(),
         );
@@ -2054,7 +2056,10 @@ async fn max_iterations_ends_the_recovery_status_of_its_own_turn() {
         assert_eq!(recovery.recovery_state, "failed", "last live {last_live:?}");
         assert_eq!(recovery.failure_kind, "transient");
         assert_eq!(recovery.recovery_attempt, 1);
-        assert!(turn.completed_at.is_some(), "a terminal marker needs a time");
+        assert!(
+            turn.completed_at.is_some(),
+            "a terminal marker needs a time"
+        );
         let error = recovery.error.to_lowercase();
         assert!(!error.contains("still running"), "{error}");
         assert!(!error.contains("is still running"), "{error}");
@@ -2075,7 +2080,10 @@ async fn max_iterations_marker_stays_on_its_own_turn() {
     let cid = resolve_v1_conversation_for_message(db.as_ref(), &rig.turn.message)
         .await
         .unwrap();
-    let own = db.add_conversation_message(cid, "user", "own turn").await.unwrap();
+    let own = db
+        .add_conversation_message(cid, "user", "own turn")
+        .await
+        .unwrap();
     let other = db
         .add_conversation_message(cid, "user", "other turn")
         .await
@@ -2131,7 +2139,9 @@ async fn max_iterations_marker_stays_on_its_own_turn() {
     .await
     .unwrap();
 
-    rig.turn.write_recovery_outcome(&ThreadOutcome::MaxIterations).await;
+    rig.turn
+        .write_recovery_outcome(&ThreadOutcome::MaxIterations)
+        .await;
 
     let markers: Vec<_> = db
         .list_conversation_messages(cid)
@@ -2225,5 +2235,8 @@ async fn gate_pause_keeps_the_recovery_marker_live() {
     );
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].state, "Retrying", "a pause must stay resumable");
-    assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_state, "retrying");
+    assert_eq!(
+        turns[0].recovery.as_ref().unwrap().recovery_state,
+        "retrying"
+    );
 }

@@ -97,8 +97,7 @@ struct HistoryRecovery {
 
 /// Bounded, diagnostics-free text for a turn that ended after its recovery
 /// markers stopped updating (WI#1208).
-const RECOVERY_ENDED_ERROR: &str =
-    "The turn ended after model recovery; no retry is running. Check for an existing job id before re-dispatching.";
+const RECOVERY_ENDED_ERROR: &str = "The turn ended after model recovery; no retry is running. Check for an existing job id before re-dispatching.";
 
 /// A recovery marker state that claims the owning turn is still running.
 /// Such a claim cannot survive a turn that already produced its response.
@@ -193,7 +192,8 @@ pub fn build_turns_from_db_messages(
                     recovery.recovery_state = "failed".into();
                     recovery.error = RECOVERY_ENDED_ERROR.into();
                 }
-                turn.completed_at.get_or_insert_with(|| msg.created_at.to_rfc3339());
+                turn.completed_at
+                    .get_or_insert_with(|| msg.created_at.to_rfc3339());
             }
             turn.reasoning = reasoning_summary(&turn.tool_calls);
             turns.push(turn);
@@ -585,7 +585,11 @@ mod tests {
             let turns = build_turns_from_db_messages(&[
                 user.clone(),
                 make_msg("turn_recovery", &live_marker(user.id, state), 1),
-                make_msg("assistant", "Reached maximum iterations after a final recovery attempt.", 2),
+                make_msg(
+                    "assistant",
+                    "Reached maximum iterations after a final recovery attempt.",
+                    2,
+                ),
             ]);
             assert_eq!(turns.len(), 1);
             let turn = serde_json::to_value(&turns[0]).unwrap();
@@ -614,7 +618,10 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].state, "Retrying");
         assert_eq!(turns[0].response, None);
-        assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_state, "retrying");
+        assert_eq!(
+            turns[0].recovery.as_ref().unwrap().recovery_state,
+            "retrying"
+        );
     }
 
     #[test]
@@ -672,7 +679,11 @@ mod tests {
         let orphan = make_msg("user", "orphan", 0);
         let turns = build_turns_from_db_messages(&[
             orphan.clone(),
-            make_msg("turn_recovery", &live_marker(uuid::Uuid::new_v4(), "Retrying"), 1),
+            make_msg(
+                "turn_recovery",
+                &live_marker(uuid::Uuid::new_v4(), "Retrying"),
+                1,
+            ),
             make_msg("assistant", "orphan response", 2),
         ]);
         assert_eq!(turns.len(), 1);
@@ -692,6 +703,9 @@ mod tests {
         ]);
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].state, "Interrupted");
-        assert_eq!(turns[0].recovery.as_ref().unwrap().recovery_state, "retrying");
+        assert_eq!(
+            turns[0].recovery.as_ref().unwrap().recovery_state,
+            "retrying"
+        );
     }
 }
