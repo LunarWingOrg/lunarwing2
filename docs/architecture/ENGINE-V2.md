@@ -571,8 +571,13 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   answer it. The nudge is checkpointed first. Stop and resource limits apply
   before the follow-up, and the engine saves the spent state before calling
   the model. This request counts as a step with usage, cannot execute tools
-  and cannot earn another warning. Empty answers, actions and repeated slips
-  retain the original terminal outcome.
+  and cannot earn another warning. The fabricated-claim heuristic allows a
+  single named memory operation when its completion wording matches a
+  successful result. That does not validate output details or a claim that
+  all steps succeeded. This check keeps only per-operation success flags
+  across an in-turn checkpoint; a fresh turn, gate resume or user injection
+  clears them. Empty answers, actions and repeated slips retain the original
+  terminal outcome.
 - Three consecutive code steps or structured action batches with no successful
   work schedule one no-progress warning. Repeating failure on warning turn
   returns `ThreadFailureKind::NoProgress`; successful work resets the streak,

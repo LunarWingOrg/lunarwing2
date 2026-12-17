@@ -3447,6 +3447,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nudged_warning_accepts_only_supported_memory_claims() {
+        let write = "I have written the memory with memory_write.";
+        let read = "I successfully read the note with memory_read.";
+        let mismatch = "I successfully read the note with memory_write.";
+        let blanket = "All steps completed using memory_write.";
+        let artifact = "memory_write reported 300 bytes written.";
+        for (action, failed, code, claim, supported) in [
+            ("memory_write", false, false, write, true),
+            ("memory_write", false, true, write, true),
+            ("memory_write", true, false, write, false),
+            ("memory_read", false, false, write, false),
+            ("memory_read", false, false, read, true),
+            ("memory_write", false, false, mismatch, false),
+            ("memory_write", false, false, blanket, false),
+            ("memory_write", false, false, artifact, false),
+        ] {
+            let work = if code {
+                code_response("await memory_write()")
+            } else {
+                action_response(action, "work")
+            };
+            let llm = Arc::new(MockLlm::new(vec![
+                work,
+                text_response("Let me check the workspace path first."),
+                text_response(&format!("FINAL({claim})")),
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.effects = Arc::new(MockEffects::new(
+                vec![ActionDef {
+                    name: action.into(),
+                    ..test_action()
+                }],
+                vec![Ok(ActionResult {
+                    call_id: "work".into(),
+                    action_name: action.into(),
+                    output: serde_json::json!({"ok": !failed}),
+                    is_error: failed,
+                    duration: Duration::from_millis(1),
+                })],
+            ));
+            let result = exec.run().await.unwrap();
+            if supported {
+                assert!(
+                    matches!(
+                        &result,
+                        ThreadOutcome::Completed { response: Some(answer) } if answer == claim
+                    ),
+                    "{action} code={code} claim={claim}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, ThreadOutcome::MaxIterations),
+                    "{action} claim={claim}: {result:?}"
+                );
+            }
+            assert_eq!(*llm.text_only.lock().unwrap(), [false, false, true]);
+        }
+    }
+
+    #[tokio::test]
     async fn nudged_warning_rejects_non_answers_without_reopening_work() {
         for reply in [
             text_response(""),
@@ -3578,6 +3642,41 @@ mod tests {
                     }
                 )),
                 _ => assert!(matches!(outcome, ThreadOutcome::MaxIterations)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_final_text_honors_intervening_user_signals() {
+        let mut pending = run_until_final_checkpoint(450).await;
+        pending["persisted_state"]["_memory_outcomes"] = serde_json::json!({"memory_write": true});
+        let claim = "I have written the note with memory_write.";
+        for signal in [
+            None,
+            Some(ThreadSignal::InjectMessage(ThreadMessage::user("New task"))),
+            Some(ThreadSignal::Stop),
+        ] {
+            let llm = Arc::new(MockLlm::new(vec![text_response(claim)]));
+            let (mut exec, tx) =
+                make_loop_with_llm(llm.clone(), vec![], ThreadConfig::default()).await;
+            exec.thread.step_count = 3;
+            exec.thread.metadata = serde_json::json!({RUNTIME_CHECKPOINT_METADATA_KEY: pending});
+            let stopped = matches!(signal, Some(ThreadSignal::Stop));
+            let injected = matches!(signal, Some(ThreadSignal::InjectMessage(_)));
+            if let Some(signal) = signal {
+                tx.send(signal).await.unwrap();
+            }
+            let outcome = exec.run().await.unwrap();
+            assert_eq!(llm.requests().len(), usize::from(!stopped));
+            if stopped {
+                assert!(matches!(outcome, ThreadOutcome::Stopped));
+            } else if injected {
+                assert!(matches!(outcome, ThreadOutcome::MaxIterations));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    ThreadOutcome::Completed { response: Some(answer) } if answer == claim
+                ));
             }
         }
     }
