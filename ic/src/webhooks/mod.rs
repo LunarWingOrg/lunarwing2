@@ -187,10 +187,21 @@ async fn tool_webhook_handler_inner(
         "Process external webhook",
     );
 
+    let started = tokio::time::Instant::now();
     let output = match tool_impl.execute(params, &ctx).await {
         Ok(out) => out,
-        Err(e) => {
-            tracing::warn!(tool = %tool, error = %e, "Webhook tool execution failed");
+        Err(_) => {
+            // The unsanitized tool error can contain a credential response
+            // (a WASM guest's own error string, an MCP server's isError
+            // content). This is a warn, so it reaches the default info-level
+            // sandbox log copy: keep the tool, the duration and a fixed
+            // failure status, never the upstream error body (WI#1203).
+            tracing::warn!(
+                tool = %tool,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                status = "failed",
+                "Webhook tool execution failed"
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": "Tool execution failed" })),
