@@ -147,6 +147,46 @@ envval() {  # <key> — extract DECODED value from the last-written fixture env
   _read_env_value "$MT_FIXTURE/env/lunarwing.env" "$1"
 }
 
+# Exercise both upgrade patching and full regeneration, with independent
+# per-tenant roots and an unrelated pair in the invoking process.
+(
+  export MULTICA_URL=https://ambient.invalid MULTICA_WORKSPACE_ID=ambient
+  tenant_exists_in_registry() { :; }
+  retire_tenant_nanocode() { :; }
+  ensure_tenant_tmp_dir() { :; }
+  patch_tenant_coordination_env() { :; }
+  backfill_tenant_worker_base_urls() { :; }
+  ensure_external_worker_config() { :; }
+  _tenant_env_append() { cat >>"$2"; }
+  parent="$MT_FIXTURE"
+  for scope in first second; do
+    MT_FIXTURE="$parent/$scope"
+    mkdir -p "$MT_FIXTURE/env" "$MT_FIXTURE/state" "$MT_FIXTURE/run"
+    chmod 700 "$MT_FIXTURE/env"
+    run_writer fixture-tenant
+    patch_tenant_env fixture-tenant
+    assert_eq "$scope no ambient Multica keys" "$(grep -c '^MULTICA_' "$MT_FIXTURE/env/lunarwing.env" || true)" "0"
+    printf 'MULTICA_WORKSPACE_ID="%s"\n' "$scope" >>"$MT_FIXTURE/env/lunarwing.env"
+    patch_tenant_env fixture-tenant
+    write_tenant_lunarwing_env fixture-tenant
+    assert_eq "$scope partial has no URL" "$(envval MULTICA_URL)" ""
+    assert_eq "$scope partial keeps workspace" "$(envval MULTICA_WORKSPACE_ID)" "$scope"
+    printf 'MULTICA_URL="https://%s.invalid/api?a=b&c=d"\n' "$scope" >>"$MT_FIXTURE/env/lunarwing.env"
+    for _ in 1 2; do
+      patch_tenant_env fixture-tenant
+      write_tenant_lunarwing_env fixture-tenant
+      assert_eq "$scope keeps own URL" "$(envval MULTICA_URL)" "https://$scope.invalid/api?a=b&c=d"
+      assert_eq "$scope keeps own workspace" "$(envval MULTICA_WORKSPACE_ID)" "$scope"
+    done
+  done
+  printf 'MULTICA_URL=broken\rvalue\n' >>"$MT_FIXTURE/env/lunarwing.env"
+  if (write_tenant_lunarwing_env fixture-tenant) 2>/dev/null; then
+    echo "unexpected success: multiline Multica URL" >&2
+    exit 1
+  fi
+  (( failures == 0 ))
+)
+
 # Case 1: defaults (no flags) on first write
 out="$(run_writer fixture-tenant)"
 assert_eq "default LLM_MODEL" "$(envval LLM_MODEL)" "tensorzero::function_name::lunarwing"

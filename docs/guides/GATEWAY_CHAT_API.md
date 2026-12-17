@@ -413,6 +413,10 @@ WebSocket sends emit neither. The rules (the daemon-side contract is in
 
 ## Credentials (`auth-token`, `auth-cancel`)
 
+- For Engine V2 tools the pending authentication gate provides the credential
+  name and setup instructions. Its `gate_required` and `auth_required` events
+  describe one prompt. A failed `tool_completed` event is diagnostic only:
+  never open credential entry or derive an extension name from its text.
 - `POST /api/chat/auth-token`
   `{"extension_name","token","request_id?","thread_id?","client_turn_id?"}`
   and `POST /api/chat/auth-cancel`

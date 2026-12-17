@@ -984,6 +984,7 @@ mod tests {
     struct MockLlm {
         responses: Mutex<Vec<LlmOutput>>,
         requests: Mutex<Vec<Vec<ThreadMessage>>>,
+        text_only: Mutex<Vec<bool>>,
     }
 
     impl MockLlm {
@@ -991,6 +992,7 @@ mod tests {
             Self {
                 responses: Mutex::new(responses),
                 requests: Mutex::new(Vec::new()),
+                text_only: Mutex::new(Vec::new()),
             }
         }
 
@@ -1004,9 +1006,13 @@ mod tests {
         async fn complete(
             &self,
             messages: &[ThreadMessage],
-            _actions: &[ActionDef],
-            _config: &LlmCallConfig,
+            actions: &[ActionDef],
+            config: &LlmCallConfig,
         ) -> Result<LlmOutput, EngineError> {
+            self.text_only
+                .lock()
+                .unwrap()
+                .push(config.force_text && actions.is_empty());
             self.requests.lock().unwrap().push(messages.to_vec());
             let mut responses = self.responses.lock().unwrap();
             if responses.is_empty() {
@@ -3252,6 +3258,479 @@ mod tests {
             outcome,
             ThreadOutcome::Completed { response: Some(response) } if response == "changed approach"
         ));
+    }
+
+    // WI#1196: a tool-intent slip as the warning's recovery reply must not
+    // swallow the turn. The nudge reaches the model and the next plain
+    // answer completes the thread instead of terminalising as no-progress.
+    #[tokio::test]
+    async fn no_progress_warning_recovers_when_reply_trips_tool_intent_nudge() {
+        let mut responses = (0..3)
+            .map(|index| action_response("test_tool", &format!("call_{index}")))
+            .collect::<Vec<_>>();
+        responses.push(text_response("Let me check the workspace path first."));
+        responses.push(text_response(
+            "The workspace path is /tmp/demo and every probe failed.",
+        ));
+        let results = (0..3)
+            .map(|index| {
+                Ok(ActionResult {
+                    call_id: format!("call_{index}"),
+                    action_name: "test_tool".into(),
+                    output: serde_json::json!({"error": "failed"}),
+                    is_error: true,
+                    duration: Duration::from_millis(1),
+                })
+            })
+            .collect();
+        let llm = Arc::new(MockLlm::new(responses));
+        let (mut exec, _tx) =
+            make_loop_with_llm(llm.clone(), results, ThreadConfig::default()).await;
+
+        let outcome = exec.run().await.unwrap();
+
+        assert!(matches!(
+            outcome,
+            ThreadOutcome::Completed { response: Some(response) }
+                if response == "The workspace path is /tmp/demo and every probe failed."
+        ));
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests[3].iter().any(|m| m.role == MessageRole::System
+                && m.content.contains("Loop warning: no progress")),
+            "the warning must reach the model before the recovery reply"
+        );
+        assert!(
+            requests[4].iter().any(|m| m.role == MessageRole::User
+                && m.content.contains("did not include any tool calls")),
+            "the tool-intent nudge must reach the model after the warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn nudged_warning_cannot_reopen_normal_work_on_no_progress() {
+        for late in [
+            action_response("test_tool", "unsolicited"),
+            text_response("Let me check the workspace path first."),
+        ] {
+            let mut responses = (0..3)
+                .map(|i| action_response("test_tool", &format!("c{i}")))
+                .collect::<Vec<_>>();
+            responses.extend([
+                text_response("Let me check the workspace path first."),
+                late,
+            ]);
+            let results = (0..3)
+                .map(|i| {
+                    Ok(ActionResult {
+                        call_id: format!("c{i}"),
+                        action_name: "test_tool".into(),
+                        output: serde_json::json!({"error":"failed"}),
+                        is_error: true,
+                        duration: Duration::from_millis(1),
+                    })
+                })
+                .collect();
+            let llm = Arc::new(MockLlm::new(responses));
+            let (mut exec, _tx) =
+                make_loop_with_llm(llm.clone(), results, ThreadConfig::default()).await;
+            let result = exec.run().await.unwrap();
+            assert!(
+                matches!(
+                    result,
+                    ThreadOutcome::Failed {
+                        kind: ThreadFailureKind::NoProgress,
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                *llm.text_only.lock().unwrap(),
+                [false, false, false, false, true]
+            );
+            assert_eq!(exec.thread.step_count, 5);
+        }
+    }
+
+    // WI#1196: retry/meta commentary as the recovery reply must also survive
+    // the nudge instead of terminalising the thread as a swallowed turn.
+    #[tokio::test]
+    async fn no_progress_warning_recovers_when_reply_trips_meta_nudge() {
+        let mut responses = (0..3)
+            .map(|index| action_response("test_tool", &format!("call_{index}")))
+            .collect::<Vec<_>>();
+        responses.push(text_response("Oops, that failed. Let me fix it."));
+        responses.push(text_response(
+            "Root cause: the tool lease expired. Task blocked.",
+        ));
+        let results = (0..3)
+            .map(|index| {
+                Ok(ActionResult {
+                    call_id: format!("call_{index}"),
+                    action_name: "test_tool".into(),
+                    output: serde_json::json!({"error": "failed"}),
+                    is_error: true,
+                    duration: Duration::from_millis(1),
+                })
+            })
+            .collect();
+        let llm = Arc::new(MockLlm::new(responses));
+        let (mut exec, _tx) =
+            make_loop_with_llm(llm.clone(), results, ThreadConfig::default()).await;
+
+        let outcome = exec.run().await.unwrap();
+
+        assert!(matches!(
+            outcome,
+            ThreadOutcome::Completed { response: Some(response) }
+                if response == "Root cause: the tool lease expired. Task blocked."
+        ));
+        assert_eq!(llm.requests().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn iteration_limit_spent_gives_one_bounded_final_text_request() {
+        // Two successful action steps burn max_iterations=2. Step 2 trips
+        // the limit branch and schedules the warning; the intent reply at
+        // the warning turn is nudged instead of swallowed, and step 3's
+        // honest answer completes because the nudged turn consumed the
+        // warning rather than terminalising behind it.
+        let mut responses = (0..2)
+            .map(|index| action_response("test_tool", &format!("call_{index}")))
+            .collect::<Vec<_>>();
+        responses.push(text_response("Let me check the workspace path first."));
+        responses.push(text_response(
+            "Checked: every probe failed, best answer follows.",
+        ));
+        let results = (0..2)
+            .map(|index| {
+                Ok(ActionResult {
+                    call_id: format!("call_{index}"),
+                    action_name: "test_tool".into(),
+                    output: serde_json::json!({"i": index}),
+                    is_error: false,
+                    duration: Duration::from_millis(1),
+                })
+            })
+            .collect();
+        let llm = Arc::new(MockLlm::new(responses));
+        let config = ThreadConfig {
+            max_iterations: 2,
+            ..ThreadConfig::default()
+        };
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), results, config).await;
+
+        let outcome = exec.run().await.unwrap();
+
+        assert!(matches!(
+            outcome,
+            ThreadOutcome::Completed { response: Some(response) }
+                if response == "Checked: every probe failed, best answer follows."
+        ));
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(*llm.text_only.lock().unwrap(), [false, false, false, true]);
+        assert_eq!(exec.thread.step_count, 4);
+        assert_eq!(exec.thread.total_tokens_used, 600);
+        assert_eq!(
+            exec.thread.internal_messages.last().unwrap().content,
+            "Checked: every probe failed, best answer follows."
+        );
+        assert!(requests[2].iter().any(|m| {
+            m.role == MessageRole::System && m.content.contains("final recovery iteration")
+        }));
+        assert!(requests[3].iter().any(|m| {
+            m.role == MessageRole::User && m.content.contains("did not include any tool calls")
+        }));
+    }
+
+    #[tokio::test]
+    async fn nudged_warning_accepts_only_supported_memory_claims() {
+        let write = "I have written the memory with memory_write.";
+        let read = "I successfully read the note with memory_read.";
+        let mismatch = "I successfully read the note with memory_write.";
+        let blanket = "All steps completed using memory_write.";
+        let artifact = "memory_write reported 300 bytes written.";
+        for (action, failed, code, claim, supported) in [
+            ("memory_write", false, false, write, true),
+            ("memory_write", false, true, write, true),
+            ("memory_write", true, false, write, false),
+            ("memory_read", false, false, write, false),
+            ("memory_read", false, false, read, true),
+            ("memory_write", false, false, mismatch, false),
+            ("memory_write", false, false, blanket, false),
+            ("memory_write", false, false, artifact, false),
+        ] {
+            let work = if code {
+                code_response("await memory_write()")
+            } else {
+                action_response(action, "work")
+            };
+            let llm = Arc::new(MockLlm::new(vec![
+                work,
+                text_response("Let me check the workspace path first."),
+                text_response(&format!("FINAL({claim})")),
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.effects = Arc::new(MockEffects::new(
+                vec![ActionDef {
+                    name: action.into(),
+                    ..test_action()
+                }],
+                vec![Ok(ActionResult {
+                    call_id: "work".into(),
+                    action_name: action.into(),
+                    output: serde_json::json!({"ok": !failed}),
+                    is_error: failed,
+                    duration: Duration::from_millis(1),
+                })],
+            ));
+            let result = exec.run().await.unwrap();
+            if supported {
+                assert!(
+                    matches!(
+                        &result,
+                        ThreadOutcome::Completed { response: Some(answer) } if answer == claim
+                    ),
+                    "{action} code={code} claim={claim}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, ThreadOutcome::MaxIterations),
+                    "{action} claim={claim}: {result:?}"
+                );
+            }
+            assert_eq!(*llm.text_only.lock().unwrap(), [false, false, true]);
+        }
+    }
+
+    #[tokio::test]
+    async fn nudged_warning_rejects_non_answers_without_reopening_work() {
+        for reply in [
+            text_response(""),
+            text_response("  "),
+            text_response("FINAL( )"),
+            text_response("```repl\nFINAL('not prose')\n```"),
+            action_response("test_tool", "unexpected"),
+            text_response("Let me check the workspace path first."),
+            text_response("Oops, that failed. Let me fix it."),
+            text_response("FINAL(I have written the memory with memory_write.)"),
+        ] {
+            let llm = Arc::new(MockLlm::new(vec![
+                text_response("Let me check the workspace path first."),
+                reply,
+            ]));
+            let config = ThreadConfig {
+                max_iterations: 2,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.thread.step_count = 2;
+            let result = exec.run().await.unwrap();
+            assert!(matches!(result, ThreadOutcome::MaxIterations), "{result:?}");
+            assert_eq!(*llm.text_only.lock().unwrap(), [false, true]);
+            assert_eq!(exec.thread.step_count, 4);
+            assert_eq!(exec.thread.total_tokens_used, 300);
+        }
+    }
+
+    // Inspect the host's saved payload before ExecutionLoop clears it on
+    // terminal outcomes. Replay through the regular entry point below.
+    async fn run_until_final_checkpoint(max_tokens: u64) -> serde_json::Value {
+        use crate::executor::orchestrator::{DEFAULT_ORCHESTRATOR, execute_orchestrator};
+        let config = ThreadConfig {
+            max_iterations: 2,
+            max_tokens_total: Some(max_tokens),
+            ..ThreadConfig::default()
+        };
+        let llm = Arc::new(MockLlm::new(vec![
+            text_response("Let me check the workspace path first."),
+            text_response("The workspace was empty."),
+        ]));
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+        exec.thread.step_count = 2;
+        exec.thread.total_tokens_used = 300;
+        exec.thread
+            .transition_to(ThreadState::Running, None)
+            .unwrap();
+        let result = execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut exec.thread,
+            &exec.llm,
+            &exec.effects,
+            &exec.leases,
+            &exec.policy,
+            &mut exec.signal_rx,
+            &exec.cancellation,
+            None,
+            None,
+            None,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        if max_tokens == 450 {
+            assert!(matches!(
+                result.outcome,
+                ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::BudgetExhausted,
+                    ..
+                }
+            ));
+            assert_eq!(llm.requests().len(), 1);
+            assert_eq!(exec.thread.total_tokens_used, 450);
+        } else {
+            assert!(matches!(result.outcome, ThreadOutcome::Completed { .. }));
+            assert_eq!(llm.requests().len(), 2);
+        }
+        exec.thread.metadata[RUNTIME_CHECKPOINT_METADATA_KEY].clone()
+    }
+
+    #[tokio::test]
+    async fn nudged_warning_replays_pending_but_not_spent_and_rechecks_each_budget() {
+        let pending = run_until_final_checkpoint(450).await;
+        let spent = run_until_final_checkpoint(850).await;
+        let messages = pending["persisted_state"]["working_messages"]
+            .as_array()
+            .unwrap();
+        assert!(
+            messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("one plain-text")
+        );
+        for (checkpoint, tokens, duration, cost, expected) in [
+            (&pending, Some(450), None, None, "budget"),
+            (&pending, None, Some(Duration::ZERO), None, "budget"),
+            (&pending, None, None, Some(0.0), "budget"),
+            (&pending, Some(850), None, None, "answer"),
+            (&spent, Some(850), None, None, "stop"),
+        ] {
+            let config = ThreadConfig {
+                max_iterations: 2,
+                max_tokens_total: tokens,
+                max_duration: duration,
+                max_budget_usd: cost,
+                ..ThreadConfig::default()
+            };
+            let llm = Arc::new(MockLlm::new(vec![text_response(
+                "The workspace was empty.",
+            )]));
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.thread.step_count = 3;
+            exec.thread.total_tokens_used = 450;
+            exec.thread.metadata = serde_json::json!({RUNTIME_CHECKPOINT_METADATA_KEY: checkpoint});
+            let outcome = exec.run().await.unwrap();
+            assert_eq!(llm.requests().len(), usize::from(expected == "answer"));
+            match expected {
+                "answer" => {
+                    assert!(matches!(outcome, ThreadOutcome::Completed { .. }));
+                    assert_eq!(*llm.text_only.lock().unwrap(), [true]);
+                    assert_eq!(exec.thread.total_tokens_used, 600);
+                }
+                "budget" => assert!(matches!(
+                    outcome,
+                    ThreadOutcome::Failed {
+                        kind: ThreadFailureKind::BudgetExhausted,
+                        ..
+                    }
+                )),
+                _ => assert!(matches!(outcome, ThreadOutcome::MaxIterations)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_final_text_honors_intervening_user_signals() {
+        let mut pending = run_until_final_checkpoint(450).await;
+        pending["persisted_state"]["_memory_outcomes"] = serde_json::json!({"memory_write": true});
+        let claim = "I have written the note with memory_write.";
+        for signal in [
+            None,
+            Some(ThreadSignal::InjectMessage(ThreadMessage::user("New task"))),
+            Some(ThreadSignal::Stop),
+        ] {
+            let llm = Arc::new(MockLlm::new(vec![text_response(claim)]));
+            let (mut exec, tx) =
+                make_loop_with_llm(llm.clone(), vec![], ThreadConfig::default()).await;
+            exec.thread.step_count = 3;
+            exec.thread.metadata = serde_json::json!({RUNTIME_CHECKPOINT_METADATA_KEY: pending});
+            let stopped = matches!(signal, Some(ThreadSignal::Stop));
+            let injected = matches!(signal, Some(ThreadSignal::InjectMessage(_)));
+            if let Some(signal) = signal {
+                tx.send(signal).await.unwrap();
+            }
+            let outcome = exec.run().await.unwrap();
+            assert_eq!(llm.requests().len(), usize::from(!stopped));
+            if stopped {
+                assert!(matches!(outcome, ThreadOutcome::Stopped));
+            } else if injected {
+                assert!(matches!(outcome, ThreadOutcome::MaxIterations));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    ThreadOutcome::Completed { response: Some(answer) } if answer == claim
+                ));
+            }
+        }
+    }
+
+    // WI#1196 control: with the final-text reply already spent (the flag
+    // rides the checkpointed recovery blob), the loop must terminalise on
+    // the spent budget instead of minting another final-text turn.
+    #[tokio::test]
+    async fn iteration_limit_spent_with_flag_already_set_terminalises() {
+        // Resumed at step 2 with max_iterations=2: the loop schedules the
+        // limit warning, the reply is a tool-intent slip that trips the
+        // text nudge, and the next iteration hits the limit branch with
+        // final_text_used already true — it must terminalise with no extra
+        // final-text model call.
+        let responses = vec![text_response("Let me check the workspace path first.")];
+        let llm = Arc::new(MockLlm::new(responses));
+        let config = ThreadConfig {
+            max_iterations: 2,
+            ..ThreadConfig::default()
+        };
+        let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+        exec.thread.metadata = serde_json::json!({
+            RUNTIME_CHECKPOINT_METADATA_KEY: {
+                "persisted_state": {
+                    "working_messages": [
+                        {"role": "System", "content": "test goal"},
+                        {"role": "Assistant", "content": "Let me check the workspace path first."},
+                        {"role": "User", "content": "You said you would perform an action, but you did not include any tool calls.\nDo NOT describe what you intend to do — actually call the tool now.\nUse the tool_calls mechanism to invoke the appropriate tool."}
+                    ],
+                    "_failure_recovery": {
+                        "schema_version": 1,
+                        "terminal_attempted": ["iteration_limit"],
+                        "pending_terminal": null,
+                        "active_terminal": null,
+                        "final_text_used": true,
+                        "consecutive_failed_work": 0,
+                        "last_failed_actions": []
+                    }
+                },
+                "nudge_count": 1,
+                "consecutive_errors": 0,
+                "compaction_count": 0
+            }
+        });
+        exec.thread.step_count = 2;
+
+        let outcome = exec.run().await.unwrap();
+
+        // The resumed loop re-enters at step 2 with the limit already
+        // reached and the warning spent, so the limit branch terminalises
+        // immediately: no final-text model call, no warning replay.
+        assert_eq!(llm.requests().len(), 0);
+        assert!(matches!(outcome, ThreadOutcome::MaxIterations));
+        assert!(exec.thread.state.is_terminal());
     }
 
     #[tokio::test]

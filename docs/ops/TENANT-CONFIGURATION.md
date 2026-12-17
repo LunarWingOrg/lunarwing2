@@ -486,11 +486,13 @@ aggressively; note that supervised approval prompts are separately bounded by
 the fixed 300s `supervised_timeout_secs` fail-closed auto-deny, which has no
 env override.
 
-When a turn ends with "Execution made no progress" or "Code execution kept
-failing", the error text after the headline names the failing actions (if any)
+When a turn ends for lack of progress or consecutive code errors,
+the error text after the headline names the failing actions (if any)
 and the thread's own limits. Each displayed cause belongs to that call.
 The repeated-failure guard issues one warning per thread. Successful work
-resets the streak, but a later streak can still end without another warning.
+resets the no-progress streak, but a later streak can still end without another warning.
+Only clean code resets consecutive code errors. A successful structured action
+can use the warning without starting a new code streak.
 Check the individual failure before adjusting a timeout:
 `ENGINE_V2_TOOL_ASYNC_TIMEOUT_SECS` governs deferred tool futures and does
 not extend a tool's own deadline or resolve a rejected argument. A counter
@@ -527,6 +529,17 @@ WASM_CHANNELS_DIR=/home/<tenant>/lunarwing/state/channels
 WASM tools and channels are installed into the tenant's state directory. Disable WASM entirely by setting `WASM_ENABLED=false`.
 
 Set `TOOL_ACTIVITY=true` to route tool-activity status updates (`ToolStarted` / `ToolCompleted` / `ToolResult`, plus `ImageGenerated`, which replaces the image tool's `ToolResult`) to the WASM channels. Off by default: the host drops those events before they reach a guest, so channels stay quiet. When enabled, the XMPP guest renders them in DMs and the DarkIRC/WeeChat guests emit them as `[status]` lines. Native channels (REPL, Signal) keep their own per-channel `/debug` toggles regardless of this flag.
+
+## Multica channel
+
+Use Extensions setup to save `multica_url`, `workspace_id` and the separate
+`multica_api_token` secret. Saved fields work for hot activation and take
+precedence at startup. For startup-only fallback, set `MULTICA_URL` and
+`MULTICA_WORKSPACE_ID` as single-line values in the intended tenant's
+`env/lunarwing.env` and restart that tenant. Check the server and workspace
+together. Regeneration preserves each existing field; `mt-admin` does not
+import either from the invoking shell or fill gaps from another tenant.
+Confirm polling after restart; without the stored token it stays disabled.
 
 ## WeeChat Relay Configuration
 

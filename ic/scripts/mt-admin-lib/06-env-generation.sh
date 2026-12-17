@@ -1860,14 +1860,15 @@ ONBOARD_COMPLETED=true
 HEARTBEAT_ENABLED=false
 RUST_LOG=lunarwing=info
 ENVEOF
-  # WI#318: keep optional estimation overrides without materializing defaults.
-  local estimate_key estimate_value estimate_quoted
-  for estimate_key in LUNARWING_TOOL_ESTIMATES LUNARWING_TOOL_ESTIMATES_CATEGORIES \
-    LUNARWING_TOOL_ESTIMATES_TRACE LUNARWING_LLM_TIMINGS; do
-    if grep -q "^${estimate_key}=" "$env_snapshot"; then
-      estimate_value="$(_env_existing "$env_snapshot" "$estimate_key")"
-      estimate_quoted="$(_quote_env_value "$estimate_value")" || die "invalid value for $estimate_key"
-      printf '%s=%s\n' "$estimate_key" "$estimate_quoted" >> "$staged_env"
+  # Preserve optional overrides only from this tenant's snapshot. In
+  # particular, the caller's environment must never select a polling target.
+  local optional_key optional_value optional_quoted
+  for optional_key in LUNARWING_TOOL_ESTIMATES LUNARWING_TOOL_ESTIMATES_CATEGORIES \
+    LUNARWING_TOOL_ESTIMATES_TRACE LUNARWING_LLM_TIMINGS MULTICA_URL MULTICA_WORKSPACE_ID; do
+    if grep -q "^${optional_key}=" "$env_snapshot"; then
+      optional_value="$(_env_existing "$env_snapshot" "$optional_key")"
+      optional_quoted="$(_quote_env_value "$optional_value")" || die "invalid value for $optional_key"
+      printf '%s=%s\n' "$optional_key" "$optional_quoted" >> "$staged_env"
     fi
   done
   if tenant_darkirc_enabled "$name"; then

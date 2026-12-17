@@ -314,14 +314,41 @@ pub fn validate_required_channel_config(
             .get(&field.name)
             .or_else(|| cap_file.config.get(&field.name));
         if !value.is_some_and(setting_value_is_present) {
-            return Err(format!(
-                "invalid {} config: required field '{}' is not configured",
-                cap_file.name, field.name
-            ));
+            return Err(missing_required_field_reason(cap_file, field));
         }
     }
 
     Ok(())
+}
+
+/// Build the error reason for a missing required setup field, naming every
+/// source that could supply it so an operator reading only the boot log has a
+/// path to a fix (WI#1069).
+fn missing_required_field_reason(
+    cap_file: &crate::channels::wasm::ChannelCapabilitiesFile,
+    field: &crate::tools::wasm::ToolFieldSetupSchema,
+) -> String {
+    let mut sources = vec![format!(
+        "'{}' in Extensions setup for '{}' (member of the settings object \
+         extensions.{}.setup_fields; use saved setup for hot activation)",
+        field.name, cap_file.name, cap_file.name
+    )];
+    if let Some(setting_path) = field.setting_path.as_deref() {
+        sources.push(format!("setting '{setting_path}' in the settings store"));
+    }
+    if channel_env_config_allowed(&cap_file.name)
+        && let Some(env_var) = field.env.as_deref()
+    {
+        sources.push(format!(
+            "the {env_var} environment variable (startup only; restart required)"
+        ));
+    }
+    format!(
+        "invalid {} config: required field '{}' is not configured; set {}",
+        cap_file.name,
+        field.name,
+        sources.join(", or ")
+    )
 }
 
 /// Inject credentials for a channel based on naming convention.
@@ -432,6 +459,23 @@ async fn load_channel_setup_field_overrides(
     channel_name: &str,
     capabilities_file: Option<&crate::channels::wasm::ChannelCapabilitiesFile>,
 ) -> std::collections::HashMap<String, serde_json::Value> {
+    resolve_channel_setup_fields(
+        settings_store,
+        owner_id,
+        channel_name,
+        capabilities_file,
+        |name| std::env::var(name).ok(),
+    )
+    .await
+}
+
+async fn resolve_channel_setup_fields(
+    settings_store: Option<&Arc<dyn crate::db::SettingsStore>>,
+    owner_id: &str,
+    channel_name: &str,
+    capabilities_file: Option<&crate::channels::wasm::ChannelCapabilitiesFile>,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> std::collections::HashMap<String, serde_json::Value> {
     let mut overrides = std::collections::HashMap::new();
     let Some(cap_file) = capabilities_file else {
         return overrides;
@@ -480,7 +524,7 @@ async fn load_channel_setup_field_overrides(
         //    exfiltrate arbitrary host environment variables into its config.
         if env_config_allowed
             && let Some(env_var) = field.env.as_deref()
-            && let Ok(value) = std::env::var(env_var)
+            && let Some(value) = env_value(env_var)
             && !value.trim().is_empty()
         {
             overrides.insert(field.name.clone(), serde_json::Value::String(value));
@@ -606,6 +650,71 @@ mod tests {
             }"#,
         )
         .expect("valid capabilities JSON")
+    }
+
+    fn multica_caps() -> ChannelCapabilitiesFile {
+        ChannelCapabilitiesFile::from_json(include_str!(
+            "../../../channels-src/multica/multica.capabilities.json"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shipped_multica_fields_name_saved_setup_and_startup_only_sources() {
+        let caps = multica_caps();
+        let mut overrides = std::collections::HashMap::new();
+        for (field, var) in [
+            ("multica_url", "MULTICA_URL"),
+            ("workspace_id", "MULTICA_WORKSPACE_ID"),
+        ] {
+            let error = validate_required_channel_config(Some(&caps), &overrides).unwrap_err();
+            for expected in [
+                field,
+                var,
+                "startup only",
+                "saved setup for hot activation",
+                "extensions.multica.setup_fields;",
+            ] {
+                assert!(error.contains(expected), "{error}");
+            }
+            overrides.insert(field.to_string(), serde_json::json!("provided"));
+        }
+        let from_env =
+            resolve_channel_setup_fields(None, "owner", "multica", Some(&caps), |key| match key {
+                "MULTICA_URL" => Some("https://boot.invalid".into()),
+                "MULTICA_WORKSPACE_ID" => Some("boot-workspace".into()),
+                _ => None,
+            })
+            .await;
+        validate_required_channel_config(Some(&caps), &from_env).unwrap();
+        assert_eq!(from_env["multica_url"], "https://boot.invalid");
+        assert_eq!(from_env["workspace_id"], "boot-workspace");
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn shipped_multica_saved_object_takes_precedence_for_its_owner() {
+        let caps = multica_caps();
+        let (db, _dir) = crate::testing::test_db().await;
+        let store: Arc<dyn crate::db::SettingsStore> = db;
+        let fields =
+            serde_json::json!({"multica_url":"https://saved.invalid","workspace_id":"saved"});
+        store
+            .set_setting("owner", "extensions.multica.setup_fields", &fields)
+            .await
+            .unwrap();
+        let saved =
+            resolve_channel_setup_fields(Some(&store), "owner", "multica", Some(&caps), |_| {
+                Some("other".into())
+            })
+            .await;
+        validate_required_channel_config(Some(&caps), &saved).unwrap();
+        assert_eq!(serde_json::json!(saved), fields);
+        let other =
+            resolve_channel_setup_fields(Some(&store), "other", "multica", Some(&caps), |_| None)
+                .await;
+        assert!(other.is_empty());
+        assert!(validate_required_channel_config(Some(&caps), &other).is_err());
     }
 
     #[test]

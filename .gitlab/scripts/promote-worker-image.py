@@ -158,7 +158,7 @@ class RegistryClient:
         )
 
 
-def validate_pipeline_context() -> tuple[str, str, str]:
+def validate_pipeline_context() -> tuple[str, str, str, str]:
     source_sha = required_env("CI_COMMIT_SHA")
     release_tag = required_env("CI_COMMIT_TAG")
     promotion_tag = required_env("WORKER_PROMOTION_TAG")
@@ -169,9 +169,11 @@ def validate_pipeline_context() -> tuple[str, str, str]:
     if not RELEASE_TAG_RE.fullmatch(release_tag):
         raise RuntimeError(f"release tag {release_tag!r} does not match release policy")
     worker = promotion_tag.removeprefix(f"{release_tag}-")
-    if worker not in {"pebble", "opencode", "opencode2", "kimi", "lunardepth"}:
+    if promotion_tag != f"{release_tag}-{worker}" or worker not in {
+        "pebble", "opencode", "opencode2", "kimi", "lunardepth"
+    }:
         raise RuntimeError("worker promotion tag does not match the release tag")
-    return source_sha, release_tag, promotion_tag
+    return source_sha, release_tag, promotion_tag, worker
 
 
 def verify_inputs(source_sha: str) -> list[str]:
@@ -204,7 +206,9 @@ def verify_scan(expected_target: str) -> dict:
     }
 
 
-def verify_image_config(config: dict, source_sha: str) -> dict:
+def verify_image_config(
+    config: dict, source_sha: str, worker: str = "", input_lines: list[str] | None = None
+) -> dict:
     runtime = config.get("config") or {}
     healthcheck = runtime.get("Healthcheck") or {}
     if not healthcheck.get("Test"):
@@ -214,6 +218,26 @@ def verify_image_config(config: dict, source_sha: str) -> dict:
     labels = runtime.get("Labels") or {}
     if labels.get("org.opencontainers.image.revision") != source_sha:
         raise RuntimeError("candidate image revision label does not match CI_COMMIT_SHA")
+    # WI#1200: the pebble lane's image config now carries the verified
+    # upstream commit in its own metadata, so the protected-candidate check
+    # can compare both provenance values using only the image for the
+    # observed side. The recorded side is the source_ref build input.
+    if worker == "pebble":
+        refs = [line for line in (input_lines or []) if line.split()[:1] == ["source_ref"]]
+        if len(refs) != 1 or not re.fullmatch(r"source_ref  [0-9a-f]{40}", refs[0]):
+            raise RuntimeError("candidate pebble input manifest must record one full source_ref")
+        recorded = refs[0].removeprefix("source_ref  ")
+        observed = labels.get("org.lunarwing.pebble.revision")
+        if observed is None:
+            raise RuntimeError(
+                "candidate image has no org.lunarwing.pebble.revision label; "
+                "the upstream commit is not recoverable from the image"
+            )
+        if observed != recorded:
+            raise RuntimeError(
+                f"candidate pebble upstream revision does not match the recorded "
+                f"build input: {observed} != {recorded}"
+            )
     return {
         "rootfs_diff_ids": config.get("rootfs", {}).get("diff_ids", []),
         "entrypoint": runtime["Entrypoint"],
@@ -223,7 +247,7 @@ def verify_image_config(config: dict, source_sha: str) -> dict:
 
 
 def promote() -> None:
-    source_sha, release_tag, promotion_tag = validate_pipeline_context()
+    source_sha, release_tag, promotion_tag, worker = validate_pipeline_context()
     registry = required_env("CI_REGISTRY")
     metadata = candidate_metadata()
     candidate_ref = metadata["WORKER_IMAGE_REF"]
@@ -241,6 +265,8 @@ def promote() -> None:
         raise RuntimeError("candidate tag metadata is inconsistent")
     if repository.rsplit("/", 1)[-1] != metadata["WORKER_IMAGE_NAME"]:
         raise RuntimeError("candidate repository does not match its worker name")
+    if metadata["WORKER_IMAGE_NAME"] != f"worker-{worker}":
+        raise RuntimeError("candidate worker does not match the promotion tag")
     if metadata["WORKER_REBUILD_REF"] != f"{candidate_ref}-rebuild":
         raise RuntimeError("clean rebuild reference is inconsistent")
     client = RegistryClient(
@@ -265,8 +291,10 @@ def promote() -> None:
     if config_result is None:
         raise RuntimeError("candidate config blob was not found")
     config_body, _ = config_result
-    config_summary = verify_image_config(json.loads(config_body), source_sha)
     input_lines = verify_inputs(source_sha)
+    config_summary = verify_image_config(
+        json.loads(config_body), source_sha, worker, input_lines
+    )
     scan_summary = verify_scan(f"{candidate_ref}@{expected_digest}")
 
     existing = client.manifest(promotion_tag, missing_ok=True)
@@ -320,6 +348,39 @@ def self_test() -> None:
         assert RELEASE_TAG_RE.fullmatch(valid)
     for invalid in ("v2.1.0", "v2.1.0.0-rc0", "latest", "v2.1.0.0-beta1"):
         assert not RELEASE_TAG_RE.fullmatch(invalid)
+
+    # WI#1200: the pebble promotion gate compares the image's own
+    # org.lunarwing.pebble.revision label with the recorded source_ref build
+    # input — observed side from the image config only. Absent, stale or
+    # missing-label candidates must fail closed.
+    sha = "c" * 40
+    reviewed_ref = "2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b"
+
+    def pebble_config(ref: str | None) -> dict:
+        labels: dict[str, str] = {
+            "org.opencontainers.image.revision": sha,
+            "org.opencontainers.image.toolchain-profile": "false",
+        }
+        if ref is not None:
+            labels["org.lunarwing.pebble.revision"] = ref
+        return {"config": {
+            "Healthcheck": {"Test": ["CMD", "curl", "-f"]},
+            "Entrypoint": ["/usr/local/bin/entrypoint.sh"],
+            "Labels": labels,
+        }}
+
+    pebble_inputs = [f"source_sha  {sha}", f"source_ref  {reviewed_ref}"]
+    verify_image_config(pebble_config(reviewed_ref), sha, "pebble", pebble_inputs)
+    for bad_lines, bad_ref in (
+        (pebble_inputs, None),
+        (pebble_inputs, "f" * 40),
+        ([f"source_sha  {sha}"], reviewed_ref),
+    ):
+        try:
+            verify_image_config(pebble_config(bad_ref), sha, "pebble", bad_lines)
+            raise AssertionError(f"pebble {bad_ref!r} unexpectedly accepted")
+        except RuntimeError:
+            pass
 
     challenge = 'Bearer realm="{0}",service="container_registry"'.format(
         "https://git.example/jwt/auth"

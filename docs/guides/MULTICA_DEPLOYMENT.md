@@ -7,7 +7,7 @@ LunarWing ships two registry extensions for Multica/Lunartica:
 
 This integration is available on the current LunarWing source tree; it is not tied to the retired `1.1.0-new-lunartica` branch.
 
-The channel registry manifest is `0.1.28`, the bridge registry manifest is
+The channel registry manifest is `0.1.30`, the bridge registry manifest is
 `0.1.19`, and the WASM channel crate is `2.2.5`.
 
 ## Prerequisites
@@ -106,7 +106,7 @@ For local protocol checks, use `ic/scripts/multica-local-test-server.sh` and `ic
 
 ## Troubleshooting
 
-- **`invalid multica config: required field 'multica_url' is not configured`, the equivalent `workspace_id` error, or the channel-side `multica_url is not configured` variants** — complete the named required channel field. Null placeholders, absent keys, and blank or whitespace-only strings are not usable values. Extension status marks the channel as failed rather than active, and gateway `channel_config_errors` includes the same startup reason.
+- **`invalid multica config: required field … is not configured`** — use Extensions setup to save `multica_url` and `workspace_id` as members of the single `extensions.multica.setup_fields` object. Use saved setup for hot activation. At startup only, the bundled channel can also resolve missing fields from `MULTICA_URL` and `MULTICA_WORKSPACE_ID` in this tenant's `lunarwing.env`. Restart after environment changes. Blank or absent fields fail validation; see gateway `channel_config_errors`. A successful start without `multica_api_token` leaves polling disabled.
 - **`multica_api_token secret not configured`** — complete channel setup or run `lunarwing tool auth multica-bridge`; exporting an environment variable alone does not place a token in the WASM secret store.
 - **`runtime_id not set in config`** — the tool does not persist its registration response; add the returned ID to `config/multica.json`. The channel manages its own runtime state automatically.
 - **Workspace or membership errors** — verify the workspace UUID and that the PAT's user belongs to that workspace.
