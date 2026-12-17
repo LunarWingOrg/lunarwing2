@@ -718,11 +718,12 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
             Ok(Err(_)) => {
                 // The unsanitized tool error can contain a credential response
                 // (a WASM guest's own error string, an MCP server's isError
-                // content). Keep the tool and duration, never the upstream
-                // error body (WI#1203).
+                // content). Keep the tool, duration and status, never the
+                // upstream error body (WI#1203).
                 tracing::debug!(
                     tool = %tool_name,
                     elapsed_ms = elapsed.as_millis() as u64,
+                    status = "failed",
                     "Tool call failed"
                 );
             }
@@ -2695,6 +2696,13 @@ mod tests {
         for (sink, text) in capture.sink_texts() {
             pairing_diagnostics::assert_present(sink, &text, TOOL_NAME, "tool name");
             pairing_diagnostics::assert_present(sink, &text, "elapsed_ms", "elapsed time");
+            pairing_diagnostics::assert_present_field(
+                sink,
+                &text,
+                "status",
+                "failed",
+                "failure status",
+            );
             pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
         }
         pairing_diagnostics::assert_positive_control(&mut capture);
