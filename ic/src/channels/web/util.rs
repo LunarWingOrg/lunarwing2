@@ -4,6 +4,7 @@ use crate::channels::StatusUpdate;
 use crate::channels::web::types::{ReasoningSummary, ToolCallInfo, ToolDecisionDto, TurnInfo};
 use crate::history::roles::{
     ASSISTANT_ROLE, INTERRUPTED_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE,
+    is_notice_role,
 };
 
 pub fn reasoning_summary(tool_calls: &[ToolCallInfo]) -> Option<ReasoningSummary> {
@@ -96,10 +97,53 @@ struct HistoryRecovery {
 }
 
 /// Pair user/tool/assistant rows and overlay recovery markers by user-message id.
+///
+/// A mission notice (WI#1210) is an independent event: it never completes the
+/// pending question it happens to sit next to, never adopts that turn's tool
+/// transcript, and is always surfaced as its own entry. Ownership comes from
+/// the durable role, never from the message wording.
 pub fn build_turns_from_db_messages(
     messages: &[crate::history::ConversationMessage],
 ) -> Vec<TurnInfo> {
-    let recoveries: std::collections::HashMap<_, _> = messages
+    let recoveries = recovery_markers_by_user_message(messages);
+    let mut turns = Vec::new();
+    let mut turn_number = 0;
+    let mut iter = messages
+        .iter()
+        .filter(|msg| msg.role != TURN_RECOVERY_ROLE)
+        .peekable();
+
+    while let Some(msg) = iter.next() {
+        if msg.role == USER_ROLE {
+            let mut turn = new_pending_turn(turn_number, msg);
+            let mut notices = Vec::new();
+            fill_turn_from_rows(&mut turn, &mut iter, &mut notices);
+            if turn.response.is_none() && turn.state == "Completed" {
+                turn.state = "Failed".to_string();
+            }
+            apply_recovery_marker(&mut turn, recoveries.get(&msg.id));
+            turn.reasoning = reasoning_summary(&turn.tool_calls);
+            turns.push(turn);
+            turn_number += 1;
+            // Notices this turn stepped over stay visible, in their own
+            // entries, and never become its response.
+            for notice in notices {
+                turns.push(standalone_turn(turn_number, notice));
+                turn_number += 1;
+            }
+        } else if msg.role == ASSISTANT_ROLE || is_notice_role(&msg.role) {
+            turns.push(standalone_turn(turn_number, msg));
+            turn_number += 1;
+        }
+    }
+    turns
+}
+
+/// Recovery markers keyed by the user message they describe.
+fn recovery_markers_by_user_message(
+    messages: &[crate::history::ConversationMessage],
+) -> std::collections::HashMap<uuid::Uuid, HistoryRecovery> {
+    messages
         .iter()
         .filter(|msg| msg.role == TURN_RECOVERY_ROLE)
         .filter_map(|msg| serde_json::from_str::<HistoryRecovery>(&msg.content).ok())
@@ -110,90 +154,125 @@ pub fn build_turns_from_db_messages(
             )
         })
         .map(|status| (status.user_message_id, status))
-        .collect();
-    let mut turns = Vec::new();
-    let mut turn_number = 0;
-    let mut iter = messages
-        .iter()
-        .filter(|msg| msg.role != TURN_RECOVERY_ROLE)
-        .peekable();
+        .collect()
+}
 
-    while let Some(msg) = iter.next() {
-        if msg.role == USER_ROLE {
-            let mut turn = TurnInfo {
-                turn_number,
-                user_input: msg.content.clone(),
-                response: None,
-                state: "Completed".to_string(),
-                started_at: msg.created_at.to_rfc3339(),
-                completed_at: None,
-                tool_calls: Vec::new(),
-                reasoning: None,
-                recovery: None,
-            };
-            if let Some(next) = iter.peek()
-                && next.role == TOOL_CALLS_ROLE
-                && let Some(tc_msg) = iter.next()
-            {
-                turn.tool_calls = history_tool_calls(tc_msg);
-            }
-            if let Some(next) = iter.peek()
-                && next.role == ASSISTANT_ROLE
-                && let Some(assistant_msg) = iter.next()
-            {
-                turn.response = Some(assistant_msg.content.clone());
-                turn.completed_at = Some(assistant_msg.created_at.to_rfc3339());
-            }
-            if turn.response.is_none()
-                && let Some(next) = iter.peek()
-                && next.role == INTERRUPTED_ROLE
-                && let Some(marker) = iter.next()
-            {
-                turn.state = "Interrupted".to_string();
-                turn.completed_at = Some(marker.created_at.to_rfc3339());
-                // A late assistant row stays on the interrupted turn.
-                if let Some(next) = iter.peek()
-                    && next.role == ASSISTANT_ROLE
-                    && let Some(assistant_msg) = iter.next()
-                {
-                    turn.response = Some(assistant_msg.content.clone());
-                    turn.completed_at = Some(assistant_msg.created_at.to_rfc3339());
-                }
-            }
-            if turn.response.is_none() && turn.state == "Completed" {
-                turn.state = "Failed".to_string();
-            }
-            if let Some(status) = recoveries.get(&msg.id) {
-                if turn.state != "Interrupted" {
-                    turn.state = status.state.clone();
-                    // An adjacent assistant row may be a notice or another turn's
-                    // response. Only the owning marker can end recovery (WI#1208).
-                    turn.completed_at = match status.state.as_str() {
-                        "Retrying" | "Processing" => None,
-                        _ => status.completed_at.clone().or(turn.completed_at),
-                    };
-                }
-                turn.recovery = Some(status.recovery.clone());
-            }
-            turn.reasoning = reasoning_summary(&turn.tool_calls);
-            turns.push(turn);
-            turn_number += 1;
-        } else if msg.role == ASSISTANT_ROLE {
-            turns.push(TurnInfo {
-                turn_number,
-                user_input: String::new(),
-                response: Some(msg.content.clone()),
-                state: "Completed".to_string(),
-                started_at: msg.created_at.to_rfc3339(),
-                completed_at: Some(msg.created_at.to_rfc3339()),
-                tool_calls: Vec::new(),
-                reasoning: None,
-                recovery: None,
-            });
-            turn_number += 1;
+fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessage) -> TurnInfo {
+    TurnInfo {
+        turn_number,
+        user_input: msg.content.clone(),
+        response: None,
+        state: "Completed".to_string(),
+        started_at: msg.created_at.to_rfc3339(),
+        completed_at: None,
+        tool_calls: Vec::new(),
+        reasoning: None,
+        recovery: None,
+    }
+}
+
+/// An assistant row or mission notice that belongs to no user message.
+fn standalone_turn(turn_number: usize, msg: &crate::history::ConversationMessage) -> TurnInfo {
+    TurnInfo {
+        turn_number,
+        user_input: String::new(),
+        response: Some(msg.content.clone()),
+        state: "Completed".to_string(),
+        started_at: msg.created_at.to_rfc3339(),
+        completed_at: Some(msg.created_at.to_rfc3339()),
+        tool_calls: Vec::new(),
+        reasoning: None,
+        recovery: None,
+    }
+}
+
+/// Peek the next row a turn may own, stepping over notices.
+///
+/// Stepped-over notices are handed back so the caller can still surface them;
+/// a notice is never consumed as a turn's own row (WI#1210).
+fn peek_owned_row<'a, I>(
+    iter: &mut std::iter::Peekable<I>,
+    notices: &mut Vec<&'a crate::history::ConversationMessage>,
+) -> Option<&'a crate::history::ConversationMessage>
+where
+    I: Iterator<Item = &'a crate::history::ConversationMessage>,
+{
+    loop {
+        let is_notice = match iter.peek() {
+            Some(next) => is_notice_role(&next.role),
+            None => return None,
+        };
+        if !is_notice {
+            return iter.peek().copied();
+        }
+        if let Some(notice) = iter.next() {
+            notices.push(notice);
         }
     }
-    turns
+}
+
+/// Consume the next owned row when it carries `role`.
+fn take_owned_row<'a, I>(
+    iter: &mut std::iter::Peekable<I>,
+    notices: &mut Vec<&'a crate::history::ConversationMessage>,
+    role: &str,
+) -> Option<&'a crate::history::ConversationMessage>
+where
+    I: Iterator<Item = &'a crate::history::ConversationMessage>,
+{
+    let next = peek_owned_row(iter, notices)?;
+    (next.role == role).then(|| iter.next()).flatten()
+}
+
+fn set_response(turn: &mut TurnInfo, assistant_msg: &crate::history::ConversationMessage) {
+    turn.response = Some(assistant_msg.content.clone());
+    turn.completed_at = Some(assistant_msg.created_at.to_rfc3339());
+}
+
+/// Attach the turn's own rows: tool transcript, answer, interruption marker.
+///
+/// Adjacency rules are unchanged for ordinary and legacy rows; a notice row is
+/// the only thing a turn may see past.
+fn fill_turn_from_rows<'a, I>(
+    turn: &mut TurnInfo,
+    iter: &mut std::iter::Peekable<I>,
+    notices: &mut Vec<&'a crate::history::ConversationMessage>,
+) where
+    I: Iterator<Item = &'a crate::history::ConversationMessage>,
+{
+    if let Some(tc_msg) = take_owned_row(iter, notices, TOOL_CALLS_ROLE) {
+        turn.tool_calls = history_tool_calls(tc_msg);
+    }
+    if let Some(assistant_msg) = take_owned_row(iter, notices, ASSISTANT_ROLE) {
+        set_response(turn, assistant_msg);
+    }
+    if turn.response.is_some() {
+        return;
+    }
+    if let Some(marker) = take_owned_row(iter, notices, INTERRUPTED_ROLE) {
+        turn.state = "Interrupted".to_string();
+        turn.completed_at = Some(marker.created_at.to_rfc3339());
+        // A late assistant row stays on the interrupted turn.
+        if let Some(assistant_msg) = take_owned_row(iter, notices, ASSISTANT_ROLE) {
+            set_response(turn, assistant_msg);
+        }
+    }
+}
+
+fn apply_recovery_marker(turn: &mut TurnInfo, status: Option<&HistoryRecovery>) {
+    let Some(status) = status else {
+        return;
+    };
+    if turn.state != "Interrupted" {
+        turn.state = status.state.clone();
+        // An adjacent assistant row may be a notice or another turn's
+        // response. Only the owning marker can end recovery (WI#1208).
+        turn.completed_at = match status.state.as_str() {
+            "Retrying" | "Processing" => None,
+            _ => status.completed_at.clone().or(turn.completed_at),
+        };
+    }
+    turn.recovery = Some(status.recovery.clone());
 }
 
 fn history_tool_calls(msg: &crate::history::ConversationMessage) -> Vec<ToolCallInfo> {
@@ -359,6 +438,154 @@ mod tests {
             content: content.to_string(),
             created_at: chrono::Utc::now() + chrono::TimeDelta::milliseconds(offset_ms),
         }
+    }
+
+    const NOTICE: &str = crate::history::roles::MISSION_NOTICE_ROLE;
+    const NOTICE_TEXT: &str = "**[daily-review]** mission complete";
+
+    /// WI#1210: a mission notice landing between a pending question and its
+    /// real answer must not complete that question, and the answer's tool
+    /// transcript must stay with the question.
+    #[test]
+    fn a_notice_never_completes_a_pending_question() {
+        let tc_json = serde_json::json!([{"name": "list_jobs", "result_preview": "3 jobs"}]);
+        let messages = vec![
+            make_msg(USER_ROLE, "What is the queue length?", 0),
+            make_msg(NOTICE, NOTICE_TEXT, 1),
+            make_msg(TOOL_CALLS_ROLE, &tc_json.to_string(), 2),
+            make_msg(ASSISTANT_ROLE, "There are three.", 3),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 2, "notice must be its own entry");
+        assert_eq!(turns[0].user_input, "What is the queue length?");
+        assert_eq!(turns[0].response.as_deref(), Some("There are three."));
+        assert_eq!(turns[0].tool_calls.len(), 1, "question keeps its tools");
+        assert_eq!(turns[0].tool_calls[0].name, "list_jobs");
+        assert_eq!(turns[0].state, "Completed");
+        // The notice is visible exactly once, as an independent event.
+        assert_eq!(turns[1].user_input, "");
+        assert_eq!(turns[1].response.as_deref(), Some(NOTICE_TEXT));
+        assert!(turns[1].tool_calls.is_empty());
+        assert_eq!(
+            turns
+                .iter()
+                .filter(|turn| turn.response.as_deref() == Some(NOTICE_TEXT))
+                .count(),
+            1
+        );
+    }
+
+    /// The pending case: reloading before the real answer lands. The question
+    /// must stay unanswered and the notice must stay visible.
+    #[test]
+    fn a_notice_does_not_answer_a_question_that_is_still_pending() {
+        let messages = vec![
+            make_msg(USER_ROLE, "What is the queue length?", 0),
+            make_msg(NOTICE, NOTICE_TEXT, 1),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].response.is_none(), "notice answered a question");
+        assert!(turns[0].tool_calls.is_empty());
+        assert_eq!(turns[1].response.as_deref(), Some(NOTICE_TEXT));
+    }
+
+    /// A live recovery marker keeps the pending turn's own status even when a
+    /// notice and the real answer both follow it.
+    #[test]
+    fn a_notice_between_a_live_marker_and_the_answer_keeps_the_turn_status() {
+        let user = make_msg(USER_ROLE, "delegate once", 0);
+        let messages = vec![
+            user.clone(),
+            make_msg("turn_recovery", &live_marker(user.id, "Retrying"), 1),
+            make_msg(NOTICE, NOTICE_TEXT, 2),
+            make_msg(ASSISTANT_ROLE, "real answer", 3),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].state, "Retrying");
+        assert!(turns[0].completed_at.is_none());
+        assert_eq!(turns[0].response.as_deref(), Some("real answer"));
+        assert_eq!(
+            turns[0]
+                .recovery
+                .as_ref()
+                .map(|r| r.recovery_state.as_str()),
+            Some("retrying")
+        );
+        assert_eq!(turns[1].response.as_deref(), Some(NOTICE_TEXT));
+    }
+
+    /// No tool row at all: the answer still belongs to the question.
+    #[test]
+    fn a_notice_without_a_tool_row_still_leaves_the_answer_with_the_question() {
+        let messages = vec![
+            make_msg(USER_ROLE, "question", 0),
+            make_msg(NOTICE, NOTICE_TEXT, 1),
+            make_msg(ASSISTANT_ROLE, "answer", 2),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].response.as_deref(), Some("answer"));
+        assert_eq!(turns[1].response.as_deref(), Some(NOTICE_TEXT));
+    }
+
+    /// An interrupted turn keeps its marker and its own late response when a
+    /// notice intervenes.
+    #[test]
+    fn a_notice_does_not_break_an_interrupted_turn() {
+        let messages = vec![
+            make_msg(USER_ROLE, "question", 0),
+            make_msg(NOTICE, NOTICE_TEXT, 1),
+            make_msg(INTERRUPTED_ROLE, "", 2),
+            make_msg(ASSISTANT_ROLE, "partial", 3),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].state, "Interrupted");
+        assert_eq!(turns[0].response.as_deref(), Some("partial"));
+        assert_eq!(turns[1].response.as_deref(), Some(NOTICE_TEXT));
+    }
+
+    /// A notice after a completed turn is a plain independent event, and a run
+    /// of notices on a page with no user row stays visible.
+    #[test]
+    fn notices_are_independent_events_in_every_position() {
+        let messages = vec![
+            make_msg(NOTICE, "first notice", 0),
+            make_msg(USER_ROLE, "question", 1),
+            make_msg(ASSISTANT_ROLE, "answer", 2),
+            make_msg(NOTICE, "second notice", 3),
+            make_msg(NOTICE, "third notice", 4),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        let texts: Vec<_> = turns
+            .iter()
+            .map(|turn| turn.response.as_deref().unwrap_or(turn.user_input.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "first notice",
+                "question",
+                "answer",
+                "second notice",
+                "third notice"
+            ]
+        );
+        assert_eq!(turns[1].response.as_deref(), Some("answer"));
     }
 
     #[test]
