@@ -541,6 +541,12 @@ together. Regeneration preserves each existing field; `mt-admin` does not
 import either from the invoking shell or fill gaps from another tenant.
 Confirm polling after restart; without the stored token it stays disabled.
 
+The startup error names those sources against the installed channel name —
+the `multica.wasm` file stem, not the `name` inside the sidecar — so the
+settings object it names, `extensions.multica.setup_fields`, is the one the
+resolver reads. A channel that is not a bundled first-party channel never
+gets an environment-variable hint, because the env gate refuses it.
+
 ## WeeChat Relay Configuration
 
 During `add-tenant`, the WeeChat relay is configured automatically. The relay password is generated and stored as the literal expression `${env:RELAY_PASSWORD}` in `relay.conf`. The resolved value is provided through a dedicated `env/weechat.env` file (mode `0600`, owned by the tenant user) that contains only `RELAY_PASSWORD`. The full `lunarwing.env` is never loaded into the WeeChat process.

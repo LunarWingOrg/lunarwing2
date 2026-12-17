@@ -5488,9 +5488,11 @@ impl ExtensionManager {
         };
 
         let config_overrides = self.load_channel_runtime_config_overrides(name).await;
-        if let Err(reason) =
-            validate_required_channel_config(loaded.capabilities_file.as_ref(), &config_overrides)
-        {
+        if let Err(reason) = validate_required_channel_config(
+            name,
+            loaded.capabilities_file.as_ref(),
+            &config_overrides,
+        ) {
             channel_manager
                 .record_config_error(name.to_string(), reason.clone())
                 .await;
@@ -5569,9 +5571,11 @@ impl ExtensionManager {
                 )
                 .await,
             );
-            if let Err(reason) =
-                validate_required_channel_config(loaded.capabilities_file.as_ref(), &config_updates)
-            {
+            if let Err(reason) = validate_required_channel_config(
+                &channel_name,
+                loaded.capabilities_file.as_ref(),
+                &config_updates,
+            ) {
                 channel_manager
                     .record_config_error(channel_name.clone(), reason.clone())
                     .await;

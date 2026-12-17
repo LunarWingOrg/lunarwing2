@@ -139,7 +139,11 @@ async fn register_channel(
         loaded.capabilities_file.as_ref(),
     )
     .await;
-    validate_required_channel_config(loaded.capabilities_file.as_ref(), &setup_field_overrides)?;
+    validate_required_channel_config(
+        &channel_name,
+        loaded.capabilities_file.as_ref(),
+        &setup_field_overrides,
+    )?;
 
     let secret_name = loaded.webhook_secret_name();
     let sig_key_secret_name = loaded.signature_key_secret_name();
@@ -296,7 +300,14 @@ async fn register_channel(
 }
 
 /// Validate required setup fields against resolved overrides and manifest defaults.
+///
+/// `channel_name` is the installed channel's name (its artifact file stem), which
+/// is what every remediation source is keyed by: the settings object
+/// `extensions.<channel>.setup_fields` and the bundled-channel env gate. The
+/// sidecar's own `name` is author-controlled and need not match it, so the
+/// reason is never built from it (WI#1069).
 pub fn validate_required_channel_config(
+    channel_name: &str,
     capabilities_file: Option<&crate::channels::wasm::ChannelCapabilitiesFile>,
     overrides: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Result<(), String> {
@@ -314,7 +325,7 @@ pub fn validate_required_channel_config(
             .get(&field.name)
             .or_else(|| cap_file.config.get(&field.name));
         if !value.is_some_and(setting_value_is_present) {
-            return Err(missing_required_field_reason(cap_file, field));
+            return Err(missing_required_field_reason(channel_name, field));
         }
     }
 
@@ -324,19 +335,22 @@ pub fn validate_required_channel_config(
 /// Build the error reason for a missing required setup field, naming every
 /// source that could supply it so an operator reading only the boot log has a
 /// path to a fix (WI#1069).
+///
+/// Each source is named exactly as the resolver reads it, so the hint cannot
+/// point at a settings key or environment variable that would be ignored.
 fn missing_required_field_reason(
-    cap_file: &crate::channels::wasm::ChannelCapabilitiesFile,
+    channel_name: &str,
     field: &crate::tools::wasm::ToolFieldSetupSchema,
 ) -> String {
     let mut sources = vec![format!(
         "'{}' in Extensions setup for '{}' (member of the settings object \
          extensions.{}.setup_fields; use saved setup for hot activation)",
-        field.name, cap_file.name, cap_file.name
+        field.name, channel_name, channel_name
     )];
     if let Some(setting_path) = field.setting_path.as_deref() {
         sources.push(format!("setting '{setting_path}' in the settings store"));
     }
-    if channel_env_config_allowed(&cap_file.name)
+    if channel_env_config_allowed(channel_name)
         && let Some(env_var) = field.env.as_deref()
     {
         sources.push(format!(
@@ -345,7 +359,7 @@ fn missing_required_field_reason(
     }
     format!(
         "invalid {} config: required field '{}' is not configured; set {}",
-        cap_file.name,
+        channel_name,
         field.name,
         sources.join(", or ")
     )
@@ -667,7 +681,8 @@ mod tests {
             ("multica_url", "MULTICA_URL"),
             ("workspace_id", "MULTICA_WORKSPACE_ID"),
         ] {
-            let error = validate_required_channel_config(Some(&caps), &overrides).unwrap_err();
+            let error =
+                validate_required_channel_config("multica", Some(&caps), &overrides).unwrap_err();
             for expected in [
                 field,
                 var,
@@ -686,7 +701,7 @@ mod tests {
                 _ => None,
             })
             .await;
-        validate_required_channel_config(Some(&caps), &from_env).unwrap();
+        validate_required_channel_config("multica", Some(&caps), &from_env).unwrap();
         assert_eq!(from_env["multica_url"], "https://boot.invalid");
         assert_eq!(from_env["workspace_id"], "boot-workspace");
     }
@@ -708,13 +723,13 @@ mod tests {
                 Some("other".into())
             })
             .await;
-        validate_required_channel_config(Some(&caps), &saved).unwrap();
+        validate_required_channel_config("multica", Some(&caps), &saved).unwrap();
         assert_eq!(serde_json::json!(saved), fields);
         let other =
             resolve_channel_setup_fields(Some(&store), "other", "multica", Some(&caps), |_| None)
                 .await;
         assert!(other.is_empty());
-        assert!(validate_required_channel_config(Some(&caps), &other).is_err());
+        assert!(validate_required_channel_config("multica", Some(&caps), &other).is_err());
     }
 
     #[test]
@@ -734,7 +749,7 @@ mod tests {
         .expect("valid capabilities JSON");
         let mut overrides = std::collections::HashMap::new();
 
-        let error = validate_required_channel_config(Some(&caps), &overrides)
+        let error = validate_required_channel_config("multica", Some(&caps), &overrides)
             .expect_err("null required value must be rejected");
         assert!(error.contains("multica_url"), "{error}");
 
@@ -742,16 +757,57 @@ mod tests {
             "multica_url".to_string(),
             serde_json::Value::String("  ".to_string()),
         );
-        assert!(validate_required_channel_config(Some(&caps), &overrides).is_err());
+        assert!(validate_required_channel_config("multica", Some(&caps), &overrides).is_err());
 
         caps.config.remove("multica_url");
-        assert!(validate_required_channel_config(Some(&caps), &overrides).is_err());
+        assert!(validate_required_channel_config("multica", Some(&caps), &overrides).is_err());
 
         overrides.insert(
             "multica_url".to_string(),
             serde_json::Value::String("https://multica.example".to_string()),
         );
-        assert!(validate_required_channel_config(Some(&caps), &overrides).is_ok());
+        assert!(validate_required_channel_config("multica", Some(&caps), &overrides).is_ok());
+    }
+
+    #[test]
+    fn missing_field_reason_keys_off_the_installed_channel_name() {
+        // A sidecar's `name` is author-controlled and need not match the
+        // artifact stem the resolver keys every source by. The hint must name
+        // the installed channel, and must not advertise an env source the
+        // bundled-channel gate would refuse for it.
+        let caps = ChannelCapabilitiesFile::from_json(
+            r#"{
+                "name": "multica",
+                "setup": {
+                    "required_fields": [
+                        { "name": "multica_url", "prompt": "Multica URL", "optional": false, "env": "MULTICA_URL" }
+                    ]
+                },
+                "config": { "multica_url": null }
+            }"#,
+        )
+        .expect("valid capabilities JSON");
+        let overrides = std::collections::HashMap::new();
+
+        let bundled = validate_required_channel_config("multica", Some(&caps), &overrides)
+            .expect_err("missing required field must be rejected");
+        assert!(
+            bundled.contains("extensions.multica.setup_fields"),
+            "{bundled}"
+        );
+        assert!(bundled.contains("MULTICA_URL"), "{bundled}");
+
+        let renamed = validate_required_channel_config("not-bundled", Some(&caps), &overrides)
+            .expect_err("missing required field must be rejected");
+        assert!(
+            renamed.contains("extensions.not-bundled.setup_fields"),
+            "{renamed}"
+        );
+        assert!(
+            !renamed.contains("extensions.multica.setup_fields"),
+            "{renamed}"
+        );
+        assert!(!renamed.contains("MULTICA_URL"), "{renamed}");
     }
 
     #[test]
