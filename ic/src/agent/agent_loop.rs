@@ -299,6 +299,62 @@ fn log_routine_notification_failure(
     }
 }
 
+pub(crate) async fn forward_routine_notification(
+    channels: &ChannelManager,
+    notify_channel: Option<&str>,
+    user: &str,
+    fallback_user: Option<&str>,
+    response: OutgoingResponse,
+) {
+    if let Some(channel) = notify_channel {
+        let Err(e) = channels.broadcast(channel, user, response.clone()).await else {
+            // Includes partial delivery. Replaying the whole response on
+            // another route could duplicate already accepted content.
+            return;
+        };
+        let should_fallback = should_fallback_routine_notification(&e);
+        log_routine_notification_failure(
+            || {
+                tracing::warn!(
+                    %channel, %user, error = %e, should_fallback,
+                    "Failed to send routine notification to configured channel"
+                )
+            },
+            || {
+                tracing::error!(
+                    %channel, %user, error = %e, should_fallback,
+                    "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
+                )
+            },
+            &e,
+        );
+        if !should_fallback {
+            return;
+        }
+    }
+    let Some(user) = fallback_user else { return };
+    for (channel, result) in channels.broadcast_all(user, response).await {
+        if let Err(e) = result {
+            log_routine_notification_failure(
+                || {
+                    tracing::warn!(
+                        "Failed to broadcast routine notification to {}: {}",
+                        channel,
+                        e
+                    )
+                },
+                || {
+                    tracing::error!(
+                        %channel, error = %e,
+                        "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
+                    )
+                },
+                &e,
+            );
+        }
+    }
+}
+
 /// Core dependencies for the agent.
 ///
 /// Bundles the shared components to reduce argument count.
@@ -1142,70 +1198,14 @@ impl Agent {
                                 continue;
                             };
 
-                            // Try the configured channel first, fall back to
-                            // broadcasting on all channels.
-                            let targeted_ok = if let Some(ref channel) = notify_channel {
-                                match channels.broadcast(channel, &user, response.clone()).await {
-                                    Ok(()) => true,
-                                    Err(e) => {
-                                        let should_fallback =
-                                            should_fallback_routine_notification(&e);
-                                        log_routine_notification_failure(
-                                            || {
-                                                tracing::warn!(
-                                                    channel = %channel,
-                                                    user = %user,
-                                                    error = %e,
-                                                    should_fallback,
-                                                    "Failed to send routine notification to configured channel"
-                                                )
-                                            },
-                                            || {
-                                                tracing::error!(
-                                                    channel = %channel,
-                                                    user = %user,
-                                                    error = %e,
-                                                    should_fallback,
-                                                    "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
-                                                )
-                                            },
-                                            &e,
-                                        );
-                                        if !should_fallback {
-                                            continue;
-                                        }
-                                        false
-                                    }
-                                }
-                            } else {
-                                false
-                            };
-
-                            if !targeted_ok && let Some(user) = fallback_user {
-                                let results = channels.broadcast_all(&user, response).await;
-                                for (ch, result) in results {
-                                    if let Err(e) = result {
-                                        let ch = ch.clone();
-                                        log_routine_notification_failure(
-                                            || {
-                                                tracing::warn!(
-                                                    "Failed to broadcast routine notification to {}: {}",
-                                                    ch,
-                                                    e
-                                                )
-                                            },
-                                            || {
-                                                tracing::error!(
-                                                    channel = %ch,
-                                                    error = %e,
-                                                    "Routine notification not delivered: the channel credential was rejected; verify with: sudo ic/scripts/lunarwing-weechat-preflight.sh <tenant>"
-                                                )
-                                            },
-                                            &e,
-                                        );
-                                    }
-                                }
-                            }
+                            forward_routine_notification(
+                                &channels,
+                                notify_channel.as_deref(),
+                                &user,
+                                fallback_user.as_deref(),
+                                response,
+                            )
+                            .await;
                         }
                     });
 

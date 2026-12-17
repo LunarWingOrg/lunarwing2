@@ -735,9 +735,10 @@ outage, so the daemon no longer retries it at the routine cadence:
   actionable, but not automatically a password problem.
 - The routine forwarder distinguishes the two failure shapes from the
   wrapper: a **live** credential rejection and a **skip of an already-parked**
-  channel are reported with different error types, so the first logs the
+  channel both use `AuthFailed`. The skip includes `delivery is parked`, so the first logs the
   rotation command at error severity while every hourly skip of the park stays
-  quiet at debug.
+  quiet at debug. A partial delivery parks a rejected credential but remains
+  successful, preventing a whole-message fallback to other channels.
 - The first credential rejection parks outgoing broadcasts. After three consecutive
   credential-rejected sends the daemon escalates once at `error` severity and
   marks the channel unhealthy (`sending rejected by the relay; the configured
@@ -762,8 +763,9 @@ outage, so the daemon no longer retries it at the routine cadence:
 - A send result that lands after a credential rotation is checked against the
   revision it was dispatched with: a delayed rejection cannot re-park the new
   credential and a delayed success cannot clear a newer failure. Within one
-  credential revision the gate is latest-dispatch-wins: only the most recent
-  in-flight result may change the park, streak or escalation. The tradeoff is
+  credential revision, a result applies only if its dispatch sequence is
+  newer than the last applied result. In-order rejections both count even
+  when the second request was already in flight. The tradeoff is
   deliberate — two rejections finishing in reverse dispatch order count once,
   and a late older rejection cannot undo a newer delivery — because the
   alternative (applying every out-of-order result) lets a stale callback
