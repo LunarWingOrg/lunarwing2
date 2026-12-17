@@ -185,11 +185,12 @@ async fn execute_tool_output(
                 "Tool call succeeded"
             );
         }
-        Ok(Err(e)) => {
+        Ok(Err(_)) => {
+            // The unsanitized tool error can contain a credential response.
+            // Keep the tool and duration, never the upstream error body.
             tracing::debug!(
                 tool = %tool_name,
                 elapsed_ms = elapsed.as_millis() as u64,
-                error = %e,
                 "Tool call failed"
             );
         }
