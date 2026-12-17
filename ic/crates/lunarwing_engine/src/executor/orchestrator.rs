@@ -3500,7 +3500,7 @@ FINAL(first == "memory_write (blocked on a database lock)" and second == "memory
             step_id: StepId::new(),
             action_name: "echo".into(),
             call_id: "code_call_1".into(),
-            error: "Capability access for action 'echo' is unavailable or exhausted".into(),
+            error: "Capability access is unavailable or exhausted".into(),
             params_summary: None,
         }];
         let failures = code_preflight_failures(&events, &[]);

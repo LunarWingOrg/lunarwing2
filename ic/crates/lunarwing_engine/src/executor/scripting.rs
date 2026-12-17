@@ -1714,9 +1714,7 @@ async fn preflight_action(
             step_id: context.step_id,
             action_name: action_name.into(),
             call_id: call_id.into(),
-            error: format!(
-                "Capability access for action '{action_name}' is unavailable or exhausted"
-            ),
+            error: "Capability access is unavailable or exhausted".into(),
             params_summary: None,
         });
         return PreflightResult::Denied(ExtFunctionResult::Error(MontyException::new(
@@ -4193,6 +4191,7 @@ except Exception as e:
     type LookupMutation = Arc<dyn Fn(Arc<LeaseManager>) -> BoxFuture<'static, ()> + Send + Sync>;
 
     struct RevokeDuringLookupEffects {
+        action: String,
         leases: Arc<LeaseManager>,
         watch_lease_id: crate::types::capability::LeaseId,
         hook: Mutex<Option<LookupMutation>>,
@@ -4203,18 +4202,12 @@ except Exception as e:
     impl EffectExecutor for RevokeDuringLookupEffects {
         async fn execute_action(
             &self,
-            name: &str,
+            _name: &str,
             _params: serde_json::Value,
             _lease: &CapabilityLease,
             _ctx: &ThreadExecutionContext,
         ) -> Result<ActionResult, EngineError> {
-            Ok(ActionResult {
-                call_id: String::new(),
-                action_name: name.into(),
-                output: serde_json::json!({"result": "ok"}),
-                is_error: false,
-                duration: Duration::from_millis(1),
-            })
+            panic!("a denied call must never reach dispatch")
         }
 
         async fn available_actions(
@@ -4242,7 +4235,7 @@ except Exception as e:
             // preflight skips the policy check and reaches the consume.
             let watched_valid = self.leases.check(self.watch_lease_id).await.is_ok();
             if watched_valid {
-                Ok(vec![test_action("echo")])
+                Ok(vec![test_action(&self.action)])
             } else {
                 Ok(vec![])
             }
@@ -4252,8 +4245,10 @@ except Exception as e:
     fn revoke_during_lookup_effects(
         leases: Arc<LeaseManager>,
         watch_lease_id: crate::types::capability::LeaseId,
+        action: &str,
     ) -> Arc<RevokeDuringLookupEffects> {
         Arc::new(RevokeDuringLookupEffects {
+            action: action.into(),
             leases,
             watch_lease_id,
             hook: Mutex::new(None),
@@ -4289,7 +4284,7 @@ except Exception as e:
             .await
             .unwrap();
         let lease_id = lease.id;
-        let effects = revoke_during_lookup_effects(Arc::clone(&leases), lease_id);
+        let effects = revoke_during_lookup_effects(Arc::clone(&leases), lease_id, "echo");
         *effects.hook.lock().unwrap() = Some(Arc::new(move |manager: Arc<LeaseManager>| {
             Box::pin(async move {
                 manager.revoke(lease_id, "revoked during lookup").await;
@@ -4318,11 +4313,11 @@ except Exception as error:
         assert_eq!(action_name, "echo");
         assert_eq!(call_id, "code_call_1", "event attributes the denied call");
         assert_eq!(
-            error, "Capability access for action 'echo' is unavailable or exhausted",
+            error, "Capability access is unavailable or exhausted",
             "bounded diagnostic, free of arguments and raw backend text"
         );
         assert!(result.action_results.is_empty(), "denial runs no action");
-        // Revocation happened, and the denied consume spent nothing.
+        assert_eq!(result.action_calls_attempted, 1);
         let remaining = leases.active_for_thread(thread.id).await.len();
         assert_eq!(remaining, 0, "revoked lease is no longer active");
     }
@@ -4331,29 +4326,38 @@ except Exception as error:
     async fn exhausted_during_lookup_emits_one_action_failed_for_the_denied_call() {
         let thread = make_test_thread();
         let leases = Arc::new(LeaseManager::new());
+        let name = format!("authentication_required_{}", "x".repeat(4096));
         // Sole use: consuming it inside `available_actions` leaves the lease
         // valid at lookup time but empty at consume time.
         let lease = leases
-            .grant(thread.id, "tools", GrantedActions::All, None, Some(1))
+            .grant(
+                thread.id,
+                "tools",
+                GrantedActions::Specific(vec![name.clone()]),
+                None,
+                Some(1),
+            )
             .await
             .unwrap();
         let lease_id = lease.id;
-        let effects = revoke_during_lookup_effects(Arc::clone(&leases), lease_id);
+        let effects = revoke_during_lookup_effects(Arc::clone(&leases), lease_id, &name);
         *effects.hook.lock().unwrap() = Some(Arc::new(move |manager: Arc<LeaseManager>| {
             Box::pin(async move {
-                let _ = manager.consume_use(lease_id).await;
+                manager.consume_use(lease_id).await.unwrap();
             }) as BoxFuture<'static, ()>
         }));
         let effects: Arc<dyn EffectExecutor> = effects;
 
-        let code = r#"
+        let code = format!(
+            r#"
 try:
-    await echo()
+    await {name}()
     FINAL("unexpected success")
 except Exception as error:
     FINAL("caught: " + type(error).__name__)
-"#;
-        let result = run_code_with_leases(code, effects, &thread, &leases)
+"#
+        );
+        let result = run_code_with_leases(&code, effects, &thread, &leases)
             .await
             .unwrap();
         assert_eq!(
@@ -4362,18 +4366,14 @@ except Exception as error:
             "stdout: {}",
             result.stdout
         );
-        let (action_name, call_id, _) =
+        let (action_name, call_id, error) =
             single_consume_failure_event(&result).expect("consume denial emits ActionFailed");
-        assert_eq!(action_name, "echo");
+        assert_eq!(action_name, &name);
+        assert_eq!(error, "Capability access is unavailable or exhausted");
         assert_eq!(call_id, "code_call_1");
+        assert_eq!(result.action_calls_attempted, 1);
         assert!(result.action_results.is_empty());
-        // Exactly one use was spent — by the hook, not the denied consume.
-        // The exhausted lease is invalid, so it left the active set; assert
-        // the denial spent nothing extra by checking no valid lease remains.
-        assert!(
-            leases.active_for_thread(thread.id).await.is_empty(),
-            "exhausted lease drops out; the denied consume spent no extra use"
-        );
+        assert!(leases.active_for_thread(thread.id).await.is_empty());
     }
 
     #[tokio::test]
