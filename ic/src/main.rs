@@ -930,11 +930,12 @@ async fn async_main() -> anyhow::Result<()> {
             let gw_state = Arc::clone(gw.state());
             tokio::spawn(async move {
                 while let Ok((_job_id, user_id, event)) = rx.recv().await {
-                    if user_id.is_empty() {
-                        gw_state.sse.broadcast(event);
-                    } else {
-                        gw_state.sse.broadcast_for_user(&user_id, event);
-                    }
+                    // Job events are per-owner data (WI#1209): never fall back to
+                    // a global broadcast when the owner is unknown, and never let
+                    // an unscoped subscriber see them.
+                    gw_state
+                        .sse
+                        .broadcast_owner_scoped(Some(user_id.as_str()), event);
                 }
             });
         }

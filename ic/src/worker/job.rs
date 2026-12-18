@@ -84,6 +84,87 @@ pub struct Worker {
     deps: WorkerDeps,
 }
 
+/// Map one stored job event (`event_type` + payload) onto its SSE variant.
+///
+/// `None` for event types the live stream does not carry. The `fallback_deliverable`
+/// of a `result` event is never forwarded: it embeds the raw failure reason and the
+/// last action's output preview, and the job owner reads it through the
+/// ownership-checked `job_status` tool instead.
+fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Option<SseEvent> {
+    let text = |key: &str, default: &str| {
+        data.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or(default)
+            .to_string()
+    };
+    match event_type {
+        "message" => Some(SseEvent::JobMessage {
+            job_id: job_id.to_string(),
+            role: text("role", "assistant"),
+            content: text("content", ""),
+        }),
+        "tool_use" => Some(SseEvent::JobToolUse {
+            job_id: job_id.to_string(),
+            tool_name: text("tool_name", "unknown"),
+            input: data
+                .get("input")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        }),
+        "tool_result" => Some(SseEvent::JobToolResult {
+            job_id: job_id.to_string(),
+            tool_name: text("tool_name", "unknown"),
+            output: text("output", ""),
+        }),
+        "status" => Some(SseEvent::JobStatus {
+            job_id: job_id.to_string(),
+            message: text("message", ""),
+        }),
+        "result" => Some(SseEvent::JobResult {
+            job_id: job_id.to_string(),
+            status: text("status", "completed"),
+            session_id: data
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            fallback_deliverable: None,
+        }),
+        _ => None,
+    }
+}
+
+/// A preview of a failed tool call that is safe to stream and to store.
+///
+/// Upstream tool error bodies are private (WI#1203): they can carry credentials,
+/// endpoints and request payloads. The preview therefore carries the failing tool's
+/// identity and a coarse failure class only — never the rendered error.
+fn safe_failure_preview(tool_name: &str, error: &Error) -> String {
+    format!(
+        "Tool '{}' failed ({}). Details are not included in this preview.",
+        truncate_for_preview(tool_name, 100),
+        tool_failure_class(error)
+    )
+}
+
+/// Coarse failure class of a tool error, with no upstream text in it.
+fn tool_failure_class(error: &Error) -> &'static str {
+    let Error::Tool(tool_err) = error else {
+        return "internal error";
+    };
+    match tool_err {
+        crate::error::ToolError::NotFound { .. } => "tool not found",
+        crate::error::ToolError::ExecutionFailed { .. } => "execution failed",
+        crate::error::ToolError::Timeout { .. } => "timed out",
+        crate::error::ToolError::InvalidParameters { .. } => "invalid parameters",
+        crate::error::ToolError::Disabled { .. } => "tool disabled",
+        crate::error::ToolError::Sandbox { .. } => "sandbox error",
+        crate::error::ToolError::AuthRequired { .. } => "authentication required",
+        crate::error::ToolError::AutonomousUnavailable { .. } => "not available for this run",
+        crate::error::ToolError::RateLimited { .. } => "rate limited",
+        crate::error::ToolError::BuilderFailed(_) => "tool build failed",
+    }
+}
+
 /// Result of a tool execution with metadata for context building.
 struct ToolExecResult {
     result: Result<String, Error>,
@@ -142,90 +223,76 @@ impl Worker {
     }
 
     /// Fire-and-forget persistence of a job event and SSE broadcast.
-    fn log_event(&self, event_type: &str, data: serde_json::Value) {
-        let job_id = self.job_id;
+    ///
+    /// Live delivery is owner-scoped: the job's own `user_id` is read from the
+    /// context and the event is sent with [`SseManager::broadcast_owner_scoped`],
+    /// which drops it when the owner is unknown rather than falling back to a
+    /// global broadcast. Without this, every subscriber on the shared gateway
+    /// manager — including an unscoped one — would receive another user's job
+    /// messages, tool calls/results, status and final results.
+    async fn log_event(&self, event_type: &str, data: serde_json::Value) {
+        self.persist_event(event_type, data.clone());
 
-        // Persist to DB
+        // Broadcast SSE for live web UI updates
+        if let Some(ref sse) = self.deps.sse_tx {
+            let Some(event) = job_sse_event(&self.job_id.to_string(), event_type, &data) else {
+                return;
+            };
+            match self.job_owner().await {
+                Some(owner) => sse.broadcast_owner_scoped(Some(owner.as_str()), event),
+                None => {
+                    tracing::warn!(
+                        job_id = %self.job_id,
+                        event_type,
+                        "No known owner for job event; not broadcasting"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Resolve the owner once, then log every event with it.
+    ///
+    /// Callers that emit several events in a row (or that hold a lock across the
+    /// emission) use this so the owner lookup happens outside the lock and the
+    /// job is not re-read per event.
+    async fn log_events_for(&self, owner: Option<&str>, events: &[(&str, serde_json::Value)]) {
+        for (event_type, data) in events {
+            if let Some(ref sse) = self.deps.sse_tx {
+                let Some(event) = job_sse_event(&self.job_id.to_string(), event_type, data) else {
+                    continue;
+                };
+                match owner.filter(|id| !id.is_empty()) {
+                    Some(owner) => sse.broadcast_owner_scoped(Some(owner), event),
+                    None => tracing::warn!(
+                        job_id = %self.job_id,
+                        event_type = *event_type,
+                        "No known owner for job event; not broadcasting"
+                    ),
+                }
+            }
+            self.persist_event(event_type, data.clone());
+        }
+    }
+
+    /// Fire-and-forget persistence of one job event.
+    fn persist_event(&self, event_type: &str, data: serde_json::Value) {
         if let Some(store) = self.store() {
             let store = store.clone();
+            let job_id = self.job_id;
             let et = event_type.to_string();
-            let d = data.clone();
             tokio::spawn(async move {
-                if let Err(e) = store.save_job_event(job_id, &et, &d).await {
+                if let Err(e) = store.save_job_event(job_id, &et, &data).await {
                     tracing::warn!("Failed to persist event for job {}: {}", job_id, e);
                 }
             });
         }
+    }
 
-        // Broadcast SSE for live web UI updates
-        if let Some(ref sse) = self.deps.sse_tx {
-            let job_id_str = job_id.to_string();
-            let event = match event_type {
-                "message" => Some(SseEvent::JobMessage {
-                    job_id: job_id_str,
-                    role: data
-                        .get("role")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("assistant")
-                        .to_string(),
-                    content: data
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                }),
-                "tool_use" => Some(SseEvent::JobToolUse {
-                    job_id: job_id_str,
-                    tool_name: data
-                        .get("tool_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    input: data
-                        .get("input")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                }),
-                "tool_result" => Some(SseEvent::JobToolResult {
-                    job_id: job_id_str,
-                    tool_name: data
-                        .get("tool_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    output: data
-                        .get("output")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                }),
-                "status" => Some(SseEvent::JobStatus {
-                    job_id: job_id_str,
-                    message: data
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                }),
-                "result" => Some(SseEvent::JobResult {
-                    job_id: job_id_str,
-                    status: data
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("completed")
-                        .to_string(),
-                    session_id: data
-                        .get("session_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    fallback_deliverable: data.get("fallback_deliverable").cloned(),
-                }),
-                _ => None,
-            };
-            if let Some(event) = event {
-                sse.broadcast(event);
-            }
-        }
+    /// The `user_id` that owns this job, when the context is still available.
+    async fn job_owner(&self) -> Option<String> {
+        let ctx = self.context_manager().get_context(self.job_id).await.ok()?;
+        (!ctx.user_id.is_empty()).then_some(ctx.user_id)
     }
 
     /// Run the worker to a terminal (or Stuck) outcome.
@@ -413,7 +480,7 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                             p.actions.iter().enumerate()
                                 .map(|(i, a)| format!("{}. {} - {}", i + 1, a.tool_name, a.reasoning))
                                 .collect::<Vec<_>>().join("\n"))
-                    }));
+                    })).await;
 
                     Some(p)
                 }
@@ -847,7 +914,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 "input": truncate_for_preview(
                     &selection.parameters.to_string(), 500),
             }),
-        );
+        )
+        .await;
 
         // Use shared result processing for sanitize → wrap → ChatMessage.
         // The wrapped content (XML tags) goes into reason_ctx for the LLM.
@@ -873,7 +941,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                         "success": true,
                         "output": truncate_for_preview(&sanitized.content, 500),
                     }),
-                );
+                )
+                .await;
 
                 // Last-known-good gate for self-repair: a tool that just
                 // succeeded is demonstrably not broken, so clear any
@@ -913,10 +982,7 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                     });
                 }
 
-                let error_preview = {
-                    let msg = format!("Error: {}", e);
-                    truncate_for_preview(&msg, 500).into_owned()
-                };
+                let error_preview = safe_failure_preview(&selection.tool_name, &e);
                 self.log_event(
                     "tool_result",
                     serde_json::json!({
@@ -924,7 +990,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                         "success": false,
                         "output": error_preview,
                     }),
-                );
+                )
+                .await;
 
                 if matches!(
                     &e,
@@ -935,7 +1002,7 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                         serde_json::json!({
                             "message": "Required capability is unavailable; asking the model to choose an allowed alternative.",
                         }),
-                    );
+                    ).await;
                 }
 
                 // The model-facing tool result already contains the failure and
@@ -981,13 +1048,15 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                                 "role": "user",
                                 "content": content,
                             }),
-                        );
+                        )
+                        .await;
                         self.log_event(
                             "status",
                             serde_json::json!({
                                 "message": "Plan interrupted by user message, re-evaluating...",
                             }),
-                        );
+                        )
+                        .await;
                         return Ok(());
                     }
                 }
@@ -1052,7 +1121,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 serde_json::json!({
                     "message": "Plan completed but job needs more work, continuing...",
                 }),
-            );
+            )
+            .await;
         }
 
         Ok(())
@@ -1092,7 +1162,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                     "status": "cancelled", "success": false,
                     "message": "Execution stopped before completion",
                 }),
-            );
+            )
+            .await;
             self.persist_status(
                 JobState::Cancelled,
                 Some("Execution stopped before completion".into()),
@@ -1122,7 +1193,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 "success": true,
                 "message": "Job completed successfully",
             }),
-        );
+        )
+        .await;
         self.persist_status(
             JobState::Completed,
             Some("Job completed successfully".to_string()),
@@ -1153,7 +1225,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 "success": false,
                 "message": format!("Execution failed: {}", reason),
             }),
-        );
+        )
+        .await;
         self.persist_status(JobState::Failed, Some(reason.to_string()));
         Ok(())
     }
@@ -1181,7 +1254,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 "success": false,
                 "message": format!("Job stuck: {}", reason),
             }),
-        );
+        )
+        .await;
         self.persist_status(JobState::Stuck, Some(reason.to_string()));
         Ok(())
     }
@@ -1294,15 +1368,17 @@ impl<'a> JobDelegate<'a> {
             .into());
         }
 
-        self.worker.log_event(
-            "status",
-            serde_json::json!({
-                "message": format!(
-                    "Rate limited, retrying in {}s... ({}/{})",
-                    wait.as_secs(), count, Self::MAX_CONSECUTIVE_RATE_LIMITS
-                ),
-            }),
-        );
+        self.worker
+            .log_event(
+                "status",
+                serde_json::json!({
+                    "message": format!(
+                        "Rate limited, retrying in {}s... ({}/{})",
+                        wait.as_secs(), count, Self::MAX_CONSECUTIVE_RATE_LIMITS
+                    ),
+                }),
+            )
+            .await;
         tokio::time::sleep(wait).await;
 
         Ok(crate::llm::RespondOutput {
@@ -1319,6 +1395,7 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
         // Scope the lock so it's dropped before any .await below.
         let mut stop_requested = false;
         let mut first_user_message: Option<String> = None;
+        let mut queued_events: Vec<(&str, serde_json::Value)> = Vec::new();
         {
             let mut rx = self.rx.lock().await;
             while let Ok(msg) = rx.try_recv() {
@@ -1339,13 +1416,14 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
                             job_id = %self.worker.job_id,
                             "Worker received follow-up user message"
                         );
-                        self.worker.log_event(
+                        // Emitted after the lock is released: the event lookup is async.
+                        queued_events.push((
                             "message",
                             serde_json::json!({
                                 "role": "user",
                                 "content": content,
                             }),
-                        );
+                        ));
                         // Keep only the first user message; subsequent ones will be
                         // picked up on the next iteration's drain.
                         if first_user_message.is_none() {
@@ -1355,6 +1433,13 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
                 }
             }
         } // MutexGuard dropped here, before the cancellation .await
+
+        if !queued_events.is_empty() {
+            let owner = self.worker.job_owner().await;
+            self.worker
+                .log_events_for(owner.as_deref(), &queued_events)
+                .await;
+        }
 
         // Stop takes priority over user messages
         if stop_requested {
@@ -1527,13 +1612,15 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
         // Add assistant response to context
         reason_ctx.messages.push(ChatMessage::assistant(text));
 
-        self.worker.log_event(
-            "message",
-            serde_json::json!({
-                "role": "assistant",
-                "content": text,
-            }),
-        );
+        self.worker
+            .log_event(
+                "message",
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": text,
+                }),
+            )
+            .await;
 
         TextAction::Continue
     }
@@ -1547,13 +1634,15 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
         self.consecutive_text_only
             .store(0, std::sync::atomic::Ordering::Relaxed);
         if let Some(ref text) = content {
-            self.worker.log_event(
-                "message",
-                serde_json::json!({
-                    "role": "assistant",
-                    "content": text,
-                }),
-            );
+            self.worker
+                .log_event(
+                    "message",
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": text,
+                    }),
+                )
+                .await;
         }
 
         // Add assistant message with tool_calls (OpenAI protocol)
@@ -1599,14 +1688,16 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
     }
 
     async fn on_tool_intent_nudge(&self, text: &str, _reason_ctx: &mut ReasoningContext) {
-        self.worker.log_event(
-            "message",
-            serde_json::json!({
-                "role": "assistant",
-                "content": truncate_for_preview(text, 2000),
-                "nudge": true,
-            }),
-        );
+        self.worker
+            .log_event(
+                "message",
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": truncate_for_preview(text, 2000),
+                    "nudge": true,
+                }),
+            )
+            .await;
     }
 
     async fn after_iteration(&self, _iteration: usize) {
@@ -2732,5 +2823,314 @@ mod tests {
             pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
         }
         pairing_diagnostics::assert_positive_control(&mut capture);
+    }
+}
+
+/// WI#1209: job updates belong to the job owner, and a failed tool's upstream
+/// error must not reach subscribers or the stored job timeline.
+#[cfg(all(test, feature = "libsql"))]
+mod owner_scope_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio_stream::StreamExt;
+
+    use crate::channels::web::sse::SseManager;
+    use crate::channels::web::types::SseEvent;
+    use crate::config::SafetyConfig;
+    use crate::context::{ContextManager, JobContext};
+    use crate::db::recording::RecordingDb;
+    use crate::db::{Database, JobStore, SandboxStore};
+    use crate::llm::{ReasoningContext, ToolSelection};
+    use crate::safety::SafetyLayer;
+    use crate::tools::{Tool, ToolError as ToolExecError, ToolOutput, ToolRegistry};
+
+    use super::{Worker, WorkerDeps};
+
+    const OWNER: &str = "wi1209-owner";
+    const OTHER: &str = "wi1209-other";
+    const TOOL_NAME: &str = "wi1209_failing_job_tool";
+    /// An ordinary private marker: no credential shape for any scrubber to match.
+    const PRIVATE_MARKER: &str = "wi1209-private-upstream-detail";
+    /// A second, token-shaped control, asserted independently of the plain marker.
+    const TOKEN_MARKER: &str = "sk-wi1209-abcdef0123456789abcdef0123456789";
+
+    struct StubLlm;
+
+    #[async_trait]
+    impl crate::llm::LlmProvider for StubLlm {
+        fn model_name(&self) -> &str {
+            "stub"
+        }
+        fn cost_per_token(&self) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+            (rust_decimal::Decimal::ZERO, rust_decimal::Decimal::ZERO)
+        }
+        async fn complete(
+            &self,
+            _req: crate::llm::CompletionRequest,
+        ) -> Result<crate::llm::CompletionResponse, crate::error::LlmError> {
+            unimplemented!("stub")
+        }
+        async fn complete_with_tools(
+            &self,
+            _req: crate::llm::ToolCompletionRequest,
+        ) -> Result<crate::llm::ToolCompletionResponse, crate::error::LlmError> {
+            unimplemented!("stub")
+        }
+    }
+
+    /// A tool whose failure body carries both markers.
+    struct LeakyTool;
+
+    #[async_trait]
+    impl Tool for LeakyTool {
+        fn name(&self) -> &str {
+            TOOL_NAME
+        }
+        fn description(&self) -> &str {
+            "Fails with a private upstream error body"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &JobContext,
+        ) -> Result<ToolOutput, ToolExecError> {
+            Err(ToolExecError::ExecutionFailed(format!(
+                "upstream rejected request: {PRIVATE_MARKER} {TOKEN_MARKER}"
+            )))
+        }
+        fn requires_sanitization(&self) -> bool {
+            false
+        }
+    }
+
+    fn selection() -> ToolSelection {
+        ToolSelection {
+            tool_name: TOOL_NAME.to_string(),
+            parameters: serde_json::json!({}),
+            reasoning: String::new(),
+            alternatives: vec![],
+            tool_call_id: "call-wi1209".to_string(),
+        }
+    }
+
+    /// A worker whose job is owned by `owner`, wired to `sse` and a recording store.
+    async fn scoped_worker(
+        owner: Option<&str>,
+        sse: Arc<SseManager>,
+        db: Arc<dyn Database>,
+    ) -> (Worker, Arc<RecordingDb>) {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(LeakyTool)).await;
+
+        let cm = Arc::new(ContextManager::new(5));
+        let job_id = match owner {
+            Some(owner) => cm.create_job_for_user(owner, "test", "test job").await,
+            None => cm.create_job("test", "test job").await,
+        }
+        .expect("create job"); // safety: test
+
+        let recording = Arc::new(RecordingDb::new(db));
+        // `job_events.job_id` has a foreign key to `agent_jobs`, so the job row
+        // must exist before any event can land.
+        let ctx = cm.get_context(job_id).await.expect("job context"); // safety: test
+        recording.save_job(&ctx).await.expect("save job"); // safety: test
+        let deps = WorkerDeps {
+            context_manager: cm,
+            llm: Arc::new(StubLlm),
+            safety: Arc::new(SafetyLayer::new(&SafetyConfig {
+                max_output_length: 100_000,
+                injection_check_enabled: false,
+            })),
+            tools: Arc::new(registry),
+            store: Some(recording.clone() as Arc<dyn Database>),
+            hooks: Arc::new(crate::hooks::HookRegistry::new()),
+            timeout: std::time::Duration::from_secs(30),
+            use_planning: false,
+            sse_tx: Some(sse),
+            approval_context: None,
+            http_interceptor: None,
+        };
+        (Worker::new(job_id, deps), recording)
+    }
+
+    /// Drive one failing tool call through the real result handler.
+    async fn run_failed_tool(worker: &Worker) {
+        let mut reason_ctx = ReasoningContext::new();
+        let outcome = worker.execute_tool(TOOL_NAME, &serde_json::json!({})).await;
+        assert!(
+            outcome.is_err(),
+            "the tool must fail for this test to mean anything"
+        );
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection(), outcome)
+            .await
+            .expect("process result"); // safety: test
+    }
+
+    fn is_job_event(event: &SseEvent) -> bool {
+        matches!(
+            event,
+            SseEvent::JobMessage { .. }
+                | SseEvent::JobToolUse { .. }
+                | SseEvent::JobToolResult { .. }
+                | SseEvent::JobStatus { .. }
+                | SseEvent::JobResult { .. }
+        )
+    }
+
+    fn events_mention(events: &[SseEvent], needle: &str) -> bool {
+        events
+            .iter()
+            .any(|e| serde_json::to_string(e).is_ok_and(|json| json.contains(needle)))
+    }
+
+    /// The live stream of one subscriber, drained without blocking.
+    async fn drain(stream: &mut (impl StreamExt<Item = SseEvent> + Unpin)) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await
+        {
+            events.push(event);
+        }
+        events
+    }
+
+    /// Wait for the fire-and-forget `save_job_event` tasks to land.
+    async fn stored_events(
+        recording: &RecordingDb,
+        job_id: uuid::Uuid,
+    ) -> Vec<crate::history::JobEventRecord> {
+        for _ in 0..50 {
+            if let Ok(events) = recording.list_job_events(job_id, Some(50)).await
+                && !events.is_empty()
+            {
+                return events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Vec::new()
+    }
+
+    #[tokio::test]
+    async fn owner_keeps_job_events_and_other_users_get_none() {
+        let (db, _dir) = crate::testing::test_db().await;
+        let sse = Arc::new(SseManager::new());
+        let mut owner_stream = Box::pin(
+            sse.subscribe_raw(Some(OWNER.to_string()))
+                .expect("owner subscribe"), // safety: test
+        );
+        let mut other_stream = Box::pin(
+            sse.subscribe_raw(Some(OTHER.to_string()))
+                .expect("other subscribe"), // safety: test
+        );
+        let mut unscoped_stream = Box::pin(sse.subscribe_raw(None).expect("unscoped subscribe")); // safety: test
+
+        let (worker, recording) = scoped_worker(Some(OWNER), sse.clone(), db).await;
+        let job_id = worker.job_id;
+        run_failed_tool(&worker).await;
+        // An ordinary global heartbeat must still reach everybody.
+        sse.broadcast(SseEvent::Heartbeat);
+
+        let owner_events = drain(&mut owner_stream).await;
+        let other_events = drain(&mut other_stream).await;
+        let unscoped_events = drain(&mut unscoped_stream).await;
+
+        // Positive owner control: the owner keeps both job events.
+        let owner_job_events: Vec<_> = owner_events.iter().filter(|e| is_job_event(e)).collect();
+        assert_eq!(
+            owner_job_events.len(),
+            2,
+            "owner must receive tool_use and tool_result: {owner_events:?}"
+        );
+        assert!(
+            owner_events
+                .iter()
+                .any(|e| matches!(e, SseEvent::Heartbeat))
+        );
+
+        // The other user and an unscoped subscriber get no job data at all.
+        assert!(
+            other_events.iter().all(|e| !is_job_event(e)),
+            "other user received job data: {other_events:?}"
+        );
+        assert!(
+            unscoped_events.iter().all(|e| !is_job_event(e)),
+            "unscoped subscriber received job data: {unscoped_events:?}"
+        );
+        assert!(
+            other_events
+                .iter()
+                .any(|e| matches!(e, SseEvent::Heartbeat))
+        );
+        assert!(
+            unscoped_events
+                .iter()
+                .any(|e| matches!(e, SseEvent::Heartbeat))
+        );
+
+        // Neither marker reaches the owner through the live stream.
+        for marker in [PRIVATE_MARKER, TOKEN_MARKER] {
+            assert!(
+                !events_mention(&owner_events, marker),
+                "live stream leaked {marker}"
+            );
+        }
+
+        // ...nor through what is handed to storage.
+        let stored = stored_events(&recording, job_id).await;
+        assert!(!stored.is_empty(), "job events must be persisted");
+        for record in &stored {
+            let json = record.data.to_string();
+            for marker in [PRIVATE_MARKER, TOKEN_MARKER] {
+                assert!(
+                    !json.contains(marker),
+                    "stored event leaked {marker}: {json}"
+                );
+            }
+        }
+        // The stored failure preview keeps the tool identity.
+        assert!(
+            stored
+                .iter()
+                .any(|r| r.event_type == "tool_result" && r.data.to_string().contains(TOOL_NAME)),
+            "stored failure preview must keep the tool identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn job_without_owner_broadcasts_nothing() {
+        let (db, _dir) = crate::testing::test_db().await;
+        let sse = Arc::new(SseManager::new());
+        let mut unscoped_stream = Box::pin(sse.subscribe_raw(None).expect("subscribe")); // safety: test
+        let mut owner_stream = Box::pin(
+            sse.subscribe_raw(Some(OWNER.to_string()))
+                .expect("subscribe"), // safety: test
+        );
+
+        // A job created through the default-owner path, then emptied so the
+        // owner cannot be resolved at event time.
+        let (worker, _recording) = scoped_worker(None, sse.clone(), db).await;
+        worker
+            .context_manager()
+            .update_context(worker.job_id, |ctx| ctx.user_id.clear())
+            .await
+            .expect("update context"); // safety: test
+        run_failed_tool(&worker).await;
+        sse.broadcast(SseEvent::Heartbeat);
+
+        for (label, events) in [
+            ("unscoped", drain(&mut unscoped_stream).await),
+            ("owner", drain(&mut owner_stream).await),
+        ] {
+            assert!(
+                events.iter().all(|e| !is_job_event(e)),
+                "{label} subscriber received job data without a known owner: {events:?}"
+            );
+            assert!(events.iter().any(|e| matches!(e, SseEvent::Heartbeat)));
+        }
     }
 }
