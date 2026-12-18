@@ -810,7 +810,7 @@ async fn a_failed_read_never_reopens_an_exhausted_retry() {
 async fn an_exhausted_chain_leaves_nothing_for_another_boot() {
     let store = Arc::new(TestStore::new());
     let mgr = Arc::new(super::tests::make_mission_manager(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store) as Arc<dyn Store>
     ));
     mgr.arm_retry_wake().await;
     let project_id = ProjectId::new();
@@ -869,7 +869,10 @@ async fn an_exhausted_chain_leaves_nothing_for_another_boot() {
     raised.threads_today = 0;
     store.save_mission(&raised).await.unwrap();
     assert!(
-        mgr.recover_pending_mission_retries().await.unwrap().is_empty(),
+        mgr.recover_pending_mission_retries()
+            .await
+            .unwrap()
+            .is_empty(),
         "an exhausted chain must not re-arm on another boot"
     );
     mgr.shutdown().await;
@@ -881,7 +884,7 @@ async fn an_exhausted_chain_leaves_nothing_for_another_boot() {
 async fn a_marker_past_its_lineage_is_dropped_at_boot() {
     let store = Arc::new(TestStore::new());
     let mgr = Arc::new(super::tests::make_mission_manager(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&store) as Arc<dyn Store>
     ));
     mgr.arm_retry_wake().await;
     let project_id = ProjectId::new();
@@ -923,7 +926,10 @@ async fn a_marker_past_its_lineage_is_dropped_at_boot() {
     store.save_mission(&mission).await.unwrap();
 
     assert!(
-        mgr.recover_pending_mission_retries().await.unwrap().is_empty(),
+        mgr.recover_pending_mission_retries()
+            .await
+            .unwrap()
+            .is_empty(),
         "a stale marker must not re-arm"
     );
     let settled = store.load_thread(thread.id).await.unwrap().unwrap();

@@ -5210,7 +5210,10 @@ async fn current_attempt(store: &Arc<dyn Store>, thread_id: ThreadId) -> Option<
 /// must rent exactly the next one. An absent stamp is a legitimate first fire
 /// and accepts attempt 1. Any other combination means the chain already ran
 /// past what the marker describes, so the marker is stale and must not re-arm.
-fn retry_marker_matches_lineage(thread: &crate::types::thread::Thread, marker_attempt: u32) -> bool {
+fn retry_marker_matches_lineage(
+    thread: &crate::types::thread::Thread,
+    marker_attempt: u32,
+) -> bool {
     let spent = thread
         .metadata
         .get(RETRY_ATTEMPT_METADATA_KEY)
