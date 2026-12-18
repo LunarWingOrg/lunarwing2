@@ -4142,6 +4142,13 @@ mod tests {
                 ("I successfully wrote the memory entry.", wrote),
                 ("I later successfully wrote the memory entry.", wrote),
                 ("I later wrote the memory entry.", wrote),
+                ("I wrote the note to memory/.", wrote),
+                ("I wrote to memory/stress/c1.md.", wrote),
+                ("I successfully wrote to memory/stress/c1.md.", wrote),
+                ("I never wrote to memory/stress/c1.md.", true),
+                ("No new changes were saved to memory.", true),
+                ("The new changes were saved to memory.", wrote),
+                ("I read `memory/stress/c1.md`.", read),
                 ("I read the memory entry.", read),
                 ("I read the saved memory entry.", read),
                 ("I read the previously saved memory entry.", read),
@@ -4149,6 +4156,10 @@ mod tests {
                 ("I read the memory entry saved yesterday.", read),
                 (
                     "I successfully read with memory_read. I wrote the memory entry.",
+                    read && wrote,
+                ),
+                (
+                    "I successfully read with memory_read. I wrote to memory/stress/c1.md.",
                     read && wrote,
                 ),
                 (

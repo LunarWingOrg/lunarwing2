@@ -377,10 +377,10 @@ def asserts_memory_result(words, index):
     if prev < 0:
         return True
     if passive:
-        # Check the subject of "no changes have been saved" or
-        # "no memory entry was written", never the trailing qualifier.
+        # Look through modifiers of the subject ("no new memory entries"),
+        # stopping before a separate qualifier such as "with no errors".
         determiner = prev - 1
-        if determiner >= 0 and words[determiner] == "memory":
+        while determiner >= 0 and words[determiner] in ("new", "additional", "further", "memory"):
             determiner -= 1
         if determiner >= 0 and words[determiner] == "no":
             return False
@@ -443,7 +443,11 @@ def claimed_actions_need_outcomes(words, share_success):
     """Collect only asserted results, including the older passive/adverb forms."""
     claims = []
     named_write = "memory_write" in words
-    mentions_memory = "memory" in words or any(name in words for name in MEMORY_ACTIONS)
+    # A path still identifies memory when the clause ends at a file extension.
+    mentions_memory = any(
+        word == "memory" or word.startswith("memory/") or word in MEMORY_ACTIONS
+        for word in words
+    )
     phrase_words = words[:]
     for index, word in enumerate(words):
         if word in MEMORY_ACTIONS:

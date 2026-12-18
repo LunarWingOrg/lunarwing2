@@ -4568,6 +4568,44 @@ FINAL(ok)
     }
 
     #[test]
+    fn bare_memory_path_claims_require_their_own_outcome() {
+        for (action, verb) in [
+            ("memory_write", "wrote to"),
+            ("memory_read", "read"),
+            ("memory_search", "searched"),
+            ("memory_delete", "deleted"),
+        ] {
+            let failed = format!(r#"{{"{action}": False}}"#);
+            let succeeded = format!(r#"{{"{action}": True}}"#);
+            for path in [
+                "memory/",
+                "memory/notes",
+                "memory/stress/c1.md",
+                "`memory/stress/c1.md`",
+            ] {
+                for time in ["", "later "] {
+                    let text = format!("I {time}{verb} {path}.");
+                    for (bits, unsupported) in [("{}", true), (&failed, true), (&succeeded, false)]
+                    {
+                        let expr = format!("signals_claimed_tool_success({text:?}, {bits})");
+                        assert_eq!(eval_python_bool(&expr), unsupported, "{text} with {bits}");
+                    }
+                }
+            }
+        }
+        for text in [
+            "I wrote to docs/memory/stress/c1.md.",
+            "I wrote to shared_memory/notes.",
+            "I wrote to notes/c1.md. The reference is memory/stress/c1.md.",
+            "I never wrote to memory/stress/c1.md.",
+            "I will later read memory/stress/c1.md.",
+        ] {
+            let expr = format!("signals_claimed_tool_success({text:?}, {{}})");
+            assert!(!eval_python_bool(&expr), "{text}");
+        }
+    }
+
+    #[test]
     fn memory_timing_adverbs_preserve_assertions_modals_and_negation() {
         for (action, verb) in [
             ("memory_write", "wrote"),
@@ -4642,6 +4680,13 @@ FINAL(ok)
             ("Nothing was deleted from memory.", false),
             ("No memory entry was written.", false),
             ("No changes have been saved to memory.", false),
+            ("No new changes were saved to memory.", false),
+            ("No new memory entries have been written.", false),
+            ("No additional changes were saved to memory/.", false),
+            ("No further memory entries were deleted.", false),
+            ("The new changes were saved to memory.", true),
+            ("With no errors the new changes were saved to memory.", true),
+            ("The new changes were saved to memory without errors.", true),
             ("I did not successfully delete the memory entry.", false),
             ("I added the entry with `memory_write`.", true),
             ("I updated the memory entry with **memory_write**.", true),
@@ -4679,6 +4724,7 @@ FINAL(ok)
         // Ordinary-turn callers keep the stricter tool-mention gate.
         for text in [
             "Wrote the memory entry.",
+            "I wrote to memory/stress/c1.md.",
             "memory_write completed.",
             "Deleted the stale entry from memory.",
         ] {

@@ -582,10 +582,11 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   second. Pairing is decided inside one clause (bounded by `.`, `;`, `,`, a
   newline, or `and`/`but`/`then`/`while`/`also`/`plus`). Each completion verb
   needs its own success flag, including an unnamed action alongside a named
-  one. In a clause that mentions memory or a memory operation, a bare verb
-  such as “wrote”, “read” or “searched” can assert completion. Bare “added”
-  and “updated” require an explicit `memory_write` in that clause. A success
-  status immediately after a named operation (“`memory_read` succeeded”,
+  one. A bare verb such as “wrote”, “read” or “searched” can assert completion
+  when its clause mentions memory, a `memory/` path or a memory operation.
+  For example, “I wrote to `memory/stress/c1.md`” requires a successful write.
+  Bare “added” and “updated” require an explicit `memory_write` in that clause.
+  A success status immediately after a named operation (“`memory_read` succeeded”,
   “`memory_write` completed”) also requires that operation's success flag.
   This includes `memory_list` and `memory_tree`.
 
@@ -596,11 +597,12 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   entry” claims a write, while “I will soon read the memory entry” expresses
   intent. “I read the saved memory entry” and “I read the entry previously
   saved in memory” both claim only a read. “I never wrote the memory entry”,
-  “`memory_write` failed”, “I cannot confirm whether `memory_write` completed”
-  and “There is no evidence that `memory_write` completed” make no success
-  claim. Each sentence is checked independently, including after a transient
-  retry. A swapped pairing such as “successfully
-  read with `memory_write`” stays unsupported even when both operations succeeded.
+  “No new changes were saved to memory”, “`memory_write` failed”,
+  “I cannot confirm whether `memory_write` completed” and “There is no evidence
+  that `memory_write` completed” make no success claim. Each sentence is checked
+  independently, including after a transient retry. A swapped pairing such as
+  “successfully read with `memory_write`” stays unsupported even when both
+  operations succeeded.
   Backticks, emphasis and parentheses around an operation preserve its name.
   Markdown wrappers are also stripped before matching the completion wording,
   and a coordinated completion verb can share an immediately preceding
