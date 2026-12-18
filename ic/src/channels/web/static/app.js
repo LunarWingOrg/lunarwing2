@@ -5018,6 +5018,12 @@ function activityPendingLive(view) {
 // the live stream has not shown: a stored row is rendered when the buffer holds
 // fewer copies of it than the reply does, counting in arrival order. Two
 // genuinely distinct identical messages are two copies, so both survive.
+//
+// Known limit: an event that was rendered live and then evicted from the capped
+// buffer before the reply lands is not in `counts`, so its stored copy is
+// rendered a second time. A terminal result is never lost that way — the cap
+// evicts the oldest rows and a result is the newest — so this is bounded to a
+// duplicate of a very old row during an unbounded burst, never a missing one.
 function activityStoredRows(view, events) {
   const live = jobEvents.get(view.jobId) || [];
   const counts = new Map();
@@ -5109,6 +5115,8 @@ function renderJobActivity(container, job) {
   if (input) input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') sendJobPrompt(job.id, false);
   });
+
+  if (!job || !job.id) return;
 
   // Load persisted events from DB, then catch up with any live SSE events.
   // Either callback may run long after the view was replaced; a detached view
