@@ -269,7 +269,7 @@ fn apply_recovery_marker(turn: &mut TurnInfo, status: Option<&HistoryRecovery>) 
         // response. Only the owning marker can end recovery (WI#1208).
         turn.completed_at = match status.state.as_str() {
             "Retrying" | "Processing" => None,
-            _ => status.completed_at.clone().or(turn.completed_at),
+            _ => status.completed_at.clone().or_else(|| turn.completed_at.take()),
         };
     }
     turn.recovery = Some(status.recovery.clone());
