@@ -23,6 +23,7 @@ function slice(startMarker, endMarker) {
 }
 
 const BUFFER_REGION = slice('const JOB_EVENTS_CAP = 500;', 'const MEMORY_SEARCH_QUERY_MAX_LENGTH');
+const OPEN_REGION = slice('let jobDetailRequestSeq = 0;', 'function closeJobDetail() {');
 const ACTIVITY_REGION = slice('let activityCurrentJobId = null;', 'function sendJobPrompt(jobId, done) {');
 const ESCAPE_REGION = slice('function escapeHtml(str) {', 'function escapeAttr(value) {');
 // The listener block ends with the enclosing function's closing brace.
@@ -45,14 +46,20 @@ function makeElement(tag) {
     get innerHTML() { return this._html; },
     set innerHTML(v) { this._html = String(v); this.children = []; },
     get textContent() { return this._text; },
-    set textContent(v) { this._text = String(v); this._html = String(v)
+    set textContent(v) { this.children = []; this._text = String(v); this._html = String(v)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); },
     get firstChild() { return this.children.length > 0 ? this.children[0] : null; },
     setAttribute(name, value) { this.attributes[name] = String(value); },
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name)
       ? this.attributes[name] : null; },
+    querySelector() { return null; },
     addEventListener() {},
     appendChild(child) { this.children.push(child); return child; },
+    replaceChild(node, old) {
+      const index = this.children.indexOf(old);
+      if (index < 0) throw new Error('missing row to replace');
+      this.children[index] = node;
+    },
     insertBefore(node, ref) {
       const idx = ref ? this.children.indexOf(ref) : this.children.length;
       const incoming = node.isFragment ? node.children : [node];
@@ -103,8 +110,8 @@ function buildSandbox() {
     String,
     Object,
     Promise,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => sandbox.__timers.push({ fn, ms }),
+    clearTimeout: (id) => { sandbox.__timers[id - 1] = null; },
     currentTab: 'jobs',
     currentJobId: null,
     currentJobSubTab: 'activity',
@@ -120,6 +127,7 @@ function buildSandbox() {
     let jobEvents = new Map();
     ${BUFFER_REGION}
     ${ESCAPE_REGION}
+    ${OPEN_REGION}
     ${ACTIVITY_REGION}
     function connectJobEventListeners(eventSource) {
       ${LISTENER_REGION}
@@ -174,24 +182,38 @@ function makeRig() {
   vm.runInContext('connectJobEventListeners', sandbox)(eventSource);
 
   const pending = [];
-  sandbox.apiFetch = () => new Promise((resolve, reject) => {
-    pending.push({ resolve, reject });
+  sandbox.apiFetch = (url) => new Promise((resolve, reject) => {
+    pending.push({ resolve, reject, jobId: url.split('/')[3] });
   });
 
+  let next = 0;
   const rig = {
     sandbox,
     pending,
     deliver(type, data) {
       for (const fn of listeners.get(type) || []) fn({ data: JSON.stringify(data) });
     },
-    status(jobId, message) { rig.deliver('job_status', { job_id: jobId, message }); },
-    result(jobId, status) { rig.deliver('job_result', { job_id: jobId, status }); },
+    status(jobId, message, n = ++next) {
+      rig.deliver('job_status', { job_id: jobId, message, event_id: eventId(n) });
+    },
+    result(jobId, status, n = ++next) {
+      rig.deliver('job_result', { job_id: jobId, status, event_id: eventId(n) });
+    },
+    cleanupTimers() { return sandbox.__timers.filter((t) => t && t.ms === 60000); },
+    fireCleanup() {
+      const timers = rig.cleanupTimers();
+      if (timers.length !== 1) throw new Error('expected one pending cleanup timer');
+      sandbox.clearTimeout(sandbox.__timers.indexOf(timers[0]) + 1);
+      timers[0].fn();
+    },
     open(jobId) {
       const container = sandbox.__makeContainer();
       sandbox.currentJobSubTab = 'activity';
       vm.runInContext('renderJobActivity', sandbox)(container, { id: jobId, can_prompt: false });
     },
-    resolveHistory(index, events) { pending[index].resolve({ events }); },
+    resolveHistory(index, events, jobId = pending[index].jobId) {
+      pending[index].resolve({ job_id: jobId, events });
+    },
     rejectHistory(index) { pending[index].reject(new Error('boom')); },
     visible() {
       const terminal = sandbox.__byId.get('activity-terminal');
@@ -205,8 +227,16 @@ function makeRig() {
   return rig;
 }
 
-function storedRow(type, data) {
-  return { id: 1, event_type: type, data, created_at: '2026-12-18T00:00:00Z' };
+// The sortable prefix is assigned before the asynchronous database insertion.
+// A row's database ID may have a different order.
+function eventId(n) {
+  return String(n).padStart(19, '0') + '-12345678-0000-4000-8000-000000000000';
+}
+
+let dbId = 0;
+function storedRow(type, data, n) {
+  return { id: ++dbId, event_id: n == null ? null : eventId(n),
+    event_type: type, data, created_at: '2026-12-18T00:00:00Z' };
 }
 
 async function main() {
@@ -222,7 +252,7 @@ async function main() {
     // Rows evicted before the view opened were never renderable; everything the
     // buffer held at open time, plus both arrivals, must be shown in order.
     check('cap ' + prefill + ': buffer plus both arrivals',
-      seen.length, prefill < 500 ? prefill + 2 : 501);
+      seen.length, Math.min(prefill, 500) + 2);
     check('cap ' + prefill + ': terminal result visible', seen[seen.length - 2], 'completed');
     check('cap ' + prefill + ': last arrival visible', seen[seen.length - 1], 'after');
     check('cap ' + prefill + ': result present once',
@@ -269,6 +299,30 @@ async function main() {
     check('cross-job late history (' + mode + ')', rig.visible(), ['100', '101', '102']);
   }
 
+  // A stale detail response must not create another Activity view (or close
+  // the active one on rejection), even when returning to the same job.
+  for (const mode of ['resolve', 'reject']) {
+    const rig = makeRig();
+    const opened = [];
+    rig.sandbox.renderJobDetail = (job) => opened.push(job.title);
+    rig.sandbox.addMessage = () => opened.push('error');
+    rig.sandbox.closeJobDetail = () => opened.push('closed');
+    const open = vm.runInContext('openJobDetail', rig.sandbox);
+    rig.status('B', 'before click');
+    open('A');
+    open('B');
+    open('A');
+    rig.pending[2].resolve({ id: 'A', title: 'new A' });
+    await rig.flush();
+    if (mode === 'resolve') rig.pending[0].resolve({ id: 'A', title: 'old A' });
+    else rig.rejectHistory(0);
+    rig.pending[1].resolve({ id: 'B', title: 'B' });
+    await rig.flush();
+    check('stale detail (' + mode + ') cannot replace the selected view', opened, ['new A']);
+    check('opening detail cancels queued list refresh', rig.sandbox.__timers.some(
+      (timer) => timer && timer.ms === 200), false);
+  }
+
   // 3b. Same, with A's late reply carrying rows.
   {
     const rig = makeRig();
@@ -292,11 +346,10 @@ async function main() {
     rig.open('A');
     rig.status('A', '1');
     rig.sandbox.currentJobSubTab = 'files';   // leave the tab
-    rig.open('A');                            // re-render as files: view replaced
-    rig.sandbox.currentJobSubTab = 'activity';
-    rig.open('A');                            // return to activity
-    rig.resolveHistory(0, []);
     rig.status('A', '2');
+    rig.open('A');                            // return to activity
+    rig.resolveHistory(0, [storedRow('status', { message: 'stale' }, 7)]);
+    rig.resolveHistory(1, [storedRow('status', { message: '2' }, 2)]);
     rig.status('A', '3');
     await rig.flush();
     check('leaving and returning', rig.visible(), ['1', '2', '3']);
@@ -308,9 +361,9 @@ async function main() {
     for (let i = 1; i <= 3; i++) rig.status('A', 'p' + i);
     rig.open('A');
     rig.status('A', 'live1');
-    rig.resolveHistory(0, [storedRow('status', { message: 'p1' }),
-      storedRow('status', { message: 'p2' }),
-      storedRow('status', { message: 'p3' })]);
+    rig.resolveHistory(0, [storedRow('status', { message: 'p1' }, 1),
+      storedRow('status', { message: 'p2' }, 2),
+      storedRow('status', { message: 'p3' }, 3)]);
     rig.status('A', 'live2');
     await rig.flush();
     check('prefilled buffer, late history', rig.visible(),
@@ -322,7 +375,7 @@ async function main() {
     const rig = makeRig();
     rig.open('A');
     rig.status('A', 'one');
-    rig.resolveHistory(0, [storedRow('status', { message: 'one' })]);
+    rig.resolveHistory(0, [storedRow('status', { message: 'one' }, 1)]);
     await rig.flush();
     check('single overlapping event', rig.visible(), ['one']);
   }
@@ -331,10 +384,10 @@ async function main() {
   {
     const rig = makeRig();
     rig.open('A');
-    rig.status('A', '2');
-    rig.status('A', '3');
-    rig.resolveHistory(0, [storedRow('status', { message: '1' }),
-      storedRow('status', { message: '2' })]);
+    rig.status('A', '2', 2);
+    rig.status('A', '3', 3);
+    rig.resolveHistory(0, [storedRow('status', { message: '1' }, 1),
+      storedRow('status', { message: '2' }, 2)]);
     await rig.flush();
     check('partial overlap order', rig.visible(), ['1', '2', '3']);
   }
@@ -345,8 +398,8 @@ async function main() {
     rig.open('A');
     rig.status('A', 'same');
     rig.status('A', 'same');
-    rig.resolveHistory(0, [storedRow('status', { message: 'same' }),
-      storedRow('status', { message: 'same' })]);
+    rig.resolveHistory(0, [storedRow('status', { message: 'same' }, 1),
+      storedRow('status', { message: 'same' }, 2)]);
     await rig.flush();
     check('two identical messages stay two', rig.visible(), ['same', 'same']);
   }
@@ -379,7 +432,7 @@ async function main() {
     rig.open('A');
     for (let i = 1; i <= 25; i++) rig.status('A', 's' + i);
     rig.result('A', 'completed');            // arms the cleanup timer
-    vm.runInContext('jobEvents.delete("A")', rig.sandbox);
+    rig.fireCleanup();
     rig.status('A', '101');
     rig.status('A', '102');
     rig.result('A', 'completed');
@@ -396,15 +449,15 @@ async function main() {
   // the cleanup timers are told apart by the jobEvents map they clear.
   {
     const rig = makeRig();
-    const armed = [];
-    rig.sandbox.setTimeout = (fn, ms) => { armed.push({ fn, ms }); return armed.length; };
-    rig.sandbox.clearTimeout = (id) => { armed[id - 1] = null; };
     rig.result('A', 'completed');
+    const stale = rig.cleanupTimers()[0];
+    rig.status('A', 'another prompt');
+    stale.fn();
+    check('older timer cannot clear follow-up events', rig.buffer('A').length, 2);
     rig.result('A', 'completed');
-    const cleanup = armed.filter((t) => t && t.ms === 60000);
-    check('one live cleanup timer', cleanup.length, 1);
+    check('one live cleanup timer', rig.cleanupTimers().length, 1);
     // Firing it clears the buffer once; nothing older is left to fire later.
-    cleanup[0].fn();
+    rig.fireCleanup();
     check('cleanup cleared the buffer', rig.buffer('A').length, 0);
     rig.status('A', 'after-cleanup');
     check('events after cleanup still buffer', rig.buffer('A').length, 1);
@@ -425,6 +478,175 @@ async function main() {
     check('escaped content is not markup',
       terminal.children[terminal.children.length - 1].innerHTML.includes('&lt;b&gt;'), true);
     check('auto-scroll applied', terminal.scrollTop, terminal.scrollHeight);
+  }
+
+  // BDZ-1: history and SSE can each be the first delivery. Equal text and
+  // equal tool output can also belong to genuinely different operations.
+  for (const historyFirst of [true, false]) {
+    const rig = makeRig();
+    rig.open('A');
+    const read = { tool_name: 'read', output: 'empty' };
+    const history = async () => {
+      rig.resolveHistory(0, [
+        storedRow('status', { message: 'repeat' }, 1),
+        storedRow('tool_result', { ...read, success: false }, 3),
+        storedRow('status', { message: 'shared' }, 5),
+      ]);
+      await rig.flush();
+    };
+    if (historyFirst) await history();
+    rig.status('A', 'repeat', 2);
+    rig.deliver('job_tool_result', { job_id: 'A', event_id: eventId(4), ...read, success: true });
+    rig.status('A', 'shared', 5);
+    if (!historyFirst) await history();
+    const order = historyFirst ? 'history first' : 'live first';
+    const rows = rig.sandbox.__byId.get('activity-terminal').children;
+    check(order + ': only the shared ID collapses', rows.map((r) => r.getAttribute('data-activity-id')),
+      [1, 2, 3, 4, 5].map(eventId));
+    check(order + ': independent identical statuses', rig.visible().slice(0, 2), ['repeat', 'repeat']);
+    check(order + ': failed read survives later success', rows.slice(2, 4).map(
+      (row) => row.innerHTML.includes('activity-tool-error')), [true, false]);
+  }
+
+  {
+    const rig = makeRig();
+    rig.open('A');
+    const tool = { tool_name: 'read', output: 'empty' };
+    rig.deliver('job_tool_result', { job_id: 'A', event_id: eventId(1), ...tool });
+    rig.resolveHistory(0, [storedRow('tool_result', { ...tool, success: false }, 1)]);
+    await rig.flush();
+    const rows = rig.sandbox.__byId.get('activity-terminal').children;
+    check('stored outcome enriches a single live row', rows.map(
+      (r) => r.innerHTML.includes('activity-tool-error')), [true]);
+  }
+
+  // BDZ-2: partial overlap, gaps in either stream, and out-of-order writes.
+  for (const [live, saved] of [
+    [[1, 3], [1, 2, 3]], [[1], [1, 2]], [[2], [3, 1]], [[2, 4], [5, 3, 1, 2]],
+  ]) {
+    for (const historyFirst of [true, false]) {
+      const rig = makeRig();
+      rig.open('A');
+      const history = async () => {
+        rig.resolveHistory(0, saved.map((n) => storedRow('status', { message: String(n) }, n)));
+        await rig.flush();
+      };
+      if (historyFirst) await history();
+      for (const n of live) rig.status('A', String(n), n);
+      if (!historyFirst) await history();
+      check(`merge live ${live}, saved ${saved}, historyFirst=${historyFirst}`, rig.visible(),
+        Array.from(new Set(live.concat(saved))).sort((a, b) => a - b).map(String));
+    }
+  }
+
+  // BDZ-3: the actual listener's 60-second callback runs before the request
+  // settles, including when the only row was buffered before opening.
+  for (const prefilled of [true, false]) {
+    for (const mode of ['empty', 'rejected', 'overlap']) {
+      const rig = makeRig();
+      if (prefilled) rig.result('A', 'completed', 1);
+      rig.open('A');
+      if (!prefilled) rig.result('A', 'completed', 1);
+      rig.fireCleanup();
+      if (mode === 'rejected') rig.rejectHistory(0);
+      else rig.resolveHistory(0, mode === 'empty' ? [] : [storedRow('result', { status: 'completed' }, 1)]);
+      await rig.flush();
+      check(`cleanup during ${mode} history, prefilled=${prefilled}`, rig.visible(), ['completed']);
+      check('expired buffer stays empty', rig.buffer('A').length, 0);
+    }
+  }
+  for (const count of [500, 1100]) {
+    const rig = makeRig();
+    rig.open('A');
+    const saved = [];
+    for (let n = 1; n <= count; n++) {
+      rig.status('A', 's' + n, n);
+      saved.push(storedRow('status', { message: 's' + n }, n));
+    }
+    rig.result('A', 'completed', count + 1);
+    saved.push(storedRow('result', { status: 'completed' }, count + 1));
+    rig.resolveHistory(0, saved.reverse());
+    await rig.flush();
+    check(count + ' statuses plus result, full delayed overlap', rig.visible(),
+      Array.from({ length: count }, (_, i) => 's' + (i + 1)).concat('completed'));
+    check('history does not grow the capped buffer', rig.buffer('A').length, 500);
+  }
+
+  {
+    const rig = makeRig();
+    rig.open('A');
+    rig.result('A', 'error', 1);  // /event
+    rig.result('A', 'failed', 1); // /complete
+    rig.open('A');
+    rig.resolveHistory(1, [storedRow('result', { status: 'error', success: false, message: 'failed' }, 1)]);
+    await rig.flush();
+    check('one container completion across both endpoints and reopen', rig.visible(), ['failed']);
+    const acp = { status: 'completed', session_id: 's1' };
+    for (const n of [2, 3]) rig.deliver('job_result', { job_id: 'A', event_id: eventId(n), ...acp });
+    check('distinct ACP prompts in the same session survive', rig.visible().slice(1),
+      ['completed session: s1', 'completed session: s1']);
+  }
+
+  {
+    const rig = makeRig();
+    rig.open('A');
+    rig.status('A', 'only A', 1);
+    rig.status('B', 'only B', 1);
+    rig.resolveHistory(0, [storedRow('status', { message: 'wrong job' }, 2)], 'B');
+    await rig.flush();
+    check('misrouted history is ignored', rig.visible(), ['only A']);
+    rig.open('B');
+    rig.resolveHistory(1, [storedRow('status', { message: 'only B' }, 1)]);
+    await rig.flush();
+    check('matching IDs are scoped to the current job', rig.visible(), ['only B']);
+  }
+
+  {
+    const rig = makeRig();
+    rig.open('A');
+    rig.result('A', 'completed');
+    vm.runInContext('clearJobActivity()', rig.sandbox);
+    rig.resolveHistory(0, [storedRow('status', { message: 'old owner' }, 2)]);
+    await rig.flush();
+    check('expired owner has no rows, buffer or timers', [rig.visible(), rig.buffer('A').length,
+      rig.cleanupTimers().length], [[], 0, 0]);
+  }
+
+  {
+    const rig = makeRig();
+    rig.open('A');
+    rig.status('A', 'tick 7 dispatched', 1);
+    rig.resolveHistory(0, [storedRow('cron_tick', { tick_index: 7 }, 1)]);
+    await rig.flush();
+    check('structured history replaces its live status projection', rig.visible(), ['{"tick_index":7}']);
+  }
+
+  {
+    const rig = makeRig();
+    rig.open('A');
+    rig.resolveHistory(0, [storedRow('status', null, 1),
+      storedRow('result', { success: false, message: 'failed' }, 2)]);
+    await rig.flush();
+    check('an empty worker payload cannot hide the following result', rig.visible(), ['', 'failed']);
+  }
+
+  {
+    const rig = makeRig();
+    rig.open('A');
+    const terminal = rig.sandbox.__byId.get('activity-terminal');
+    rig.sandbox.__byId.get('activity-autoscroll').checked = false;
+    rig.sandbox.__byId.get('activity-type-filter').value = 'message';
+    rig.status('A', 'repeat', 2);
+    rig.deliver('job_status', { job_id: 'A', message: 'local' });
+    rig.resolveHistory(0, [storedRow('status', { message: 'repeat', event_id: eventId(2) }),
+      storedRow('status', { message: '<before>' }, 1)]);
+    await rig.flush();
+    rig.status('A', 'repeat', 2);
+    check('legacy rows and nested worker IDs cannot suppress events', rig.visible(),
+      ['repeat', '<before>', 'repeat', 'local']);
+    check('filter applied to inserted rows', terminal.children.every((c) => c.style.display === 'none'), true);
+    check('inserted history escaped', terminal.children[1].innerHTML.includes('&lt;before&gt;'), true);
+    check('disabled auto-scroll preserved', terminal.scrollTop, 0);
   }
 
   console.log('\n' + (checks - failures) + '/' + checks + ' checks passed');

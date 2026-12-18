@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::history::ActivityId;
+
 // --- Chat ---
 
 /// Base64-encoded image data sent from the web frontend.
@@ -339,29 +341,43 @@ pub enum SseEvent {
     #[serde(rename = "heartbeat")]
     Heartbeat,
 
-    // Sandbox worker job streaming events
+    // Sandbox worker job streaming events. `event_id` is shared with the
+    // history envelope. Unstamped AppEvents retain the original wire shape.
     #[serde(rename = "job_message")]
     JobMessage {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event_id: Option<ActivityId>,
         job_id: String,
         role: String,
         content: String,
     },
     #[serde(rename = "job_tool_use")]
     JobToolUse {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event_id: Option<ActivityId>,
         job_id: String,
         tool_name: String,
         input: serde_json::Value,
     },
     #[serde(rename = "job_tool_result")]
     JobToolResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event_id: Option<ActivityId>,
         job_id: String,
         tool_name: String,
         output: String,
     },
     #[serde(rename = "job_status")]
-    JobStatus { job_id: String, message: String },
+    JobStatus {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event_id: Option<ActivityId>,
+        job_id: String,
+        message: String,
+    },
     #[serde(rename = "job_result")]
     JobResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event_id: Option<ActivityId>,
         job_id: String,
         status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -642,6 +658,7 @@ impl From<lunarwing_common::AppEvent> for SseEvent {
                 role,
                 content,
             } => SseEvent::JobMessage {
+                event_id: None,
                 job_id,
                 role,
                 content,
@@ -651,6 +668,7 @@ impl From<lunarwing_common::AppEvent> for SseEvent {
                 tool_name,
                 input,
             } => SseEvent::JobToolUse {
+                event_id: None,
                 job_id,
                 tool_name,
                 input,
@@ -660,17 +678,23 @@ impl From<lunarwing_common::AppEvent> for SseEvent {
                 tool_name,
                 output,
             } => SseEvent::JobToolResult {
+                event_id: None,
                 job_id,
                 tool_name,
                 output,
             },
-            AE::JobStatus { job_id, message } => SseEvent::JobStatus { job_id, message },
+            AE::JobStatus { job_id, message } => SseEvent::JobStatus {
+                event_id: None,
+                job_id,
+                message,
+            },
             AE::JobResult {
                 job_id,
                 status,
                 session_id,
                 fallback_deliverable,
             } => SseEvent::JobResult {
+                event_id: None,
                 job_id,
                 status,
                 session_id,

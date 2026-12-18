@@ -3077,8 +3077,10 @@ impl Tool for JobEventsTool {
             .map_err(|e| ToolError::ExecutionFailed(format!("failed to load job events: {}", e)))?;
 
         let recent: Vec<serde_json::Value> = events
-            .iter()
-            .map(|ev| {
+            .into_iter()
+            .map(|mut ev| {
+                // The browser's delivery ID is not part of the worker payload.
+                crate::history::ActivityId::take(&mut ev.data);
                 serde_json::json!({
                     "event_type": ev.event_type,
                     "data": ev.data,
@@ -3089,7 +3091,7 @@ impl Tool for JobEventsTool {
 
         let result = serde_json::json!({
             "job_id": job_id.to_string(),
-            "total_events": events.len(),
+            "total_events": recent.len(),
             "returned": recent.len(),
             "events": recent,
         });
@@ -3828,12 +3830,10 @@ mod tests {
             })
             .await
             .expect("save persisted job");
+        let mut data = serde_json::json!({ "content": "reading source files" });
+        crate::history::ActivityId::stamp(&mut data);
         store
-            .save_job_event(
-                job_id,
-                "message",
-                &serde_json::json!({ "content": "reading source files" }),
-            )
+            .save_job_event(job_id, "message", &data)
             .await
             .expect("save persisted event");
 
@@ -3854,8 +3854,8 @@ mod tests {
             .expect("query persisted events");
         assert_eq!(events.result["total_events"], 1);
         assert_eq!(
-            events.result["events"][0]["data"]["content"],
-            "reading source files"
+            events.result["events"][0]["data"],
+            serde_json::json!({ "content": "reading source files" })
         );
 
         let listed = ListJobsTool::new(manager)
@@ -4359,6 +4359,7 @@ mod tests {
                 task_description: "finalizing".to_string(),
                 last_worker_status: None,
                 worker_iteration: 0,
+                completion_event: None,
                 completion_result: None,
                 harness: Some(HarnessJobState {
                     staging_dir: None,

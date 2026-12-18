@@ -307,6 +307,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobMessage {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     role: "assistant".to_string(),
                     content: "I found a bug".to_string(),
@@ -344,6 +345,7 @@ mod tests {
                 other_job_id,
                 "test-user".to_string(),
                 SseEvent::JobMessage {
+                    event_id: None,
                     job_id: other_job_id.to_string(),
                     role: "assistant".to_string(),
                     content: "wrong job".to_string(),
@@ -374,6 +376,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobResult {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     status: "completed".to_string(),
                     session_id: None,
@@ -410,6 +413,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobToolUse {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     tool_name: "shell".to_string(),
                     input: serde_json::json!({"command": "ls"}),
@@ -423,6 +427,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobMessage {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     role: "user".to_string(),
                     content: "user prompt".to_string(),
@@ -496,6 +501,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobResult {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     status: "completed".to_string(),
                     session_id: None,
@@ -546,6 +552,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobResult {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     status: "failed".to_string(),
                     session_id: None,
@@ -591,6 +598,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobResult {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     status: "stuck".to_string(),
                     session_id: None,
@@ -636,6 +644,7 @@ mod tests {
                 job_id,
                 "test-user".to_string(),
                 SseEvent::JobResult {
+                    event_id: None,
                     job_id: job_id.to_string(),
                     status: "completed".to_string(),
                     session_id: None,

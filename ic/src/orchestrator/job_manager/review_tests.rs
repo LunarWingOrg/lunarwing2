@@ -60,6 +60,7 @@ fn running_handle(job_id: Uuid) -> ContainerHandle {
         task_description: "review regression".to_string(),
         last_worker_status: None,
         worker_iteration: 0,
+        completion_event: None,
         completion_result: None,
         harness: Some(HarnessJobState {
             staging_dir: Some(PathBuf::from("unused-review-staging")),

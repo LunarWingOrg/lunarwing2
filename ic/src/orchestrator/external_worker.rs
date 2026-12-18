@@ -24,6 +24,7 @@ use crate::config::{ExternalWorkerConfig, LoadBalanceStrategy};
 use crate::context::{ContextManager, JobContext, JobState};
 use crate::db::Database;
 use crate::error::OrchestratorError;
+use crate::history::ActivityId;
 use crate::hooks::{HookError, HookEvent, HookOutcome, HookRegistry};
 use crate::orchestrator::harness::SecretValueRedactor;
 use crate::safety::SafetyLayer;
@@ -1187,7 +1188,7 @@ impl ExternalWorkerManager {
             return Err(reason);
         }
 
-        persist_event(
+        let event_id = persist_event(
             self.store.as_ref(),
             job_id,
             "control_prompt",
@@ -1203,6 +1204,7 @@ impl ExternalWorkerManager {
             job_id,
             user_id,
             SseEvent::JobStatus {
+                event_id: Some(event_id),
                 job_id: job_id.to_string(),
                 message: format!("Control prompt seq={seq} queued for external worker"),
             },
@@ -2698,6 +2700,7 @@ async fn run_external_task(
         job_id,
         &event_user_id,
         SseEvent::JobStatus {
+            event_id: Some(ActivityId::next()),
             job_id: job_id.to_string(),
             message: format!("Connected to external worker '{worker_name}'"),
         },
@@ -2891,11 +2894,14 @@ async fn run_external_task(
                                     accumulated_output.push_str(delta.as_ref());
                                 }
 
+                                let mut data = serde_json::json!({ "content": delta.as_ref() });
+                                let event_id = ActivityId::stamp(&mut data);
                                 emit_event(
                                     event_tx,
                                     job_id,
                                     &event_user_id,
                                     SseEvent::JobMessage {
+                                        event_id: Some(event_id),
                                         job_id: job_id.to_string(),
                                         content: delta.to_string(),
                                         role: "assistant".to_string(),
@@ -2903,7 +2909,7 @@ async fn run_external_task(
                                 );
 
                                 // Persist as job event
-                                persist_event(store, job_id, "message", delta.as_ref()).await;
+                                save_stamped_event(store, job_id, "message", &data).await;
                             }
                         }
                         "task_result" => {
@@ -3408,7 +3414,7 @@ async fn run_external_task(
     }
 
     // Persist final event
-    persist_event(store, job_id, "result", &final_msg).await;
+    let event_id = persist_result_event(store, job_id, status_str, success, &final_msg).await;
 
     // Emit final SSE event
     emit_event(
@@ -3416,6 +3422,7 @@ async fn run_external_task(
         job_id,
         &event_user_id,
         SseEvent::JobResult {
+            event_id: Some(event_id),
             job_id: job_id.to_string(),
             status: status_str.to_string(),
             session_id: None,
@@ -3745,17 +3752,32 @@ async fn persist_event(
     job_id: Uuid,
     event_type: &str,
     data: &str,
-) {
-    if let Some(db) = store {
-        let value = serde_json::json!({ "content": data });
-        if let Err(error) = db.save_job_event(job_id, event_type, &value).await {
-            tracing::warn!(
-                %job_id,
-                event_type,
-                "Failed to persist external worker event: {error}"
-            );
-        }
-    }
+) -> ActivityId {
+    persist_event_value(
+        store,
+        job_id,
+        event_type,
+        serde_json::json!({ "content": data }),
+    )
+    .await
+}
+
+/// Keep the structured outcome alongside the text when history supplies the
+/// first delivery of a result (WI#1214). The live copy carries the same ID.
+async fn persist_result_event(
+    store: Option<&Arc<dyn Database>>,
+    job_id: Uuid,
+    status: &str,
+    success: bool,
+    message: &str,
+) -> ActivityId {
+    persist_event_value(
+        store,
+        job_id,
+        "result",
+        serde_json::json!({ "content": message, "status": status, "success": success }),
+    )
+    .await
 }
 
 // ── Proxied tool path helpers (WI#324) ──────────────────────────────
@@ -4012,18 +4034,27 @@ async fn send_reply_envelope(write: &mut WsWrite, env: &Envelope, worker_name: &
     }
 }
 
-/// Persist a structured job event. Unlike `persist_event`, which wraps a
-/// free-form string as `{content}`, this stores the value verbatim so
-/// `tool_use`/`tool_result` rows match the schema the web renderer and the
-/// orchestrator API already understand (MR !1506 review CQ-4).
+/// Stamp structured events too: history-only tool rows can fall between two
+/// streamed messages even if the history request completes much later.
 async fn persist_event_value(
     store: Option<&Arc<dyn Database>>,
     job_id: Uuid,
     event_type: &str,
-    value: serde_json::Value,
+    mut value: serde_json::Value,
+) -> ActivityId {
+    let event_id = ActivityId::stamp(&mut value);
+    save_stamped_event(store, job_id, event_type, &value).await;
+    event_id
+}
+
+async fn save_stamped_event(
+    store: Option<&Arc<dyn Database>>,
+    job_id: Uuid,
+    event_type: &str,
+    value: &serde_json::Value,
 ) {
     if let Some(db) = store
-        && let Err(error) = db.save_job_event(job_id, event_type, &value).await
+        && let Err(error) = db.save_job_event(job_id, event_type, value).await
     {
         tracing::warn!(
             %job_id,
@@ -5118,12 +5149,14 @@ async fn record_external_task_error(
             .await;
     }
 
-    persist_event(store, job_id, "result", &format!("{status}: {reason}")).await;
+    let event_id =
+        persist_result_event(store, job_id, status, false, &format!("{status}: {reason}")).await;
     emit_event(
         event_tx,
         job_id,
         &user_id,
         SseEvent::JobResult {
+            event_id: Some(event_id),
             job_id: job_id.to_string(),
             status: status.to_string(),
             session_id: None,
@@ -5167,12 +5200,13 @@ async fn record_external_task_cancelled(
             })
             .await;
     }
-    persist_event(store, job_id, "result", reason.as_ref()).await;
+    let event_id = persist_result_event(store, job_id, "cancelled", false, reason.as_ref()).await;
     emit_event(
         event_tx,
         job_id,
         user_id,
         SseEvent::JobResult {
+            event_id: Some(event_id),
             job_id: job_id.to_string(),
             status: "cancelled".to_string(),
             session_id: None,

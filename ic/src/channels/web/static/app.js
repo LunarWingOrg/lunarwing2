@@ -118,6 +118,7 @@ function scheduleJobEventsCleanup(jobId) {
   const pending = jobEventsCleanupTimers.get(jobId);
   if (pending) clearTimeout(pending);
   const timer = setTimeout(() => {
+    if (jobEventsCleanupTimers.get(jobId) !== timer) return;
     jobEventsCleanupTimers.delete(jobId);
     jobEvents.delete(jobId);
   }, JOB_EVENTS_CLEANUP_MS);
@@ -313,6 +314,7 @@ function handleAuthExpiry() {
   _resolvedGateRequests.clear();
   if (_pendingGateRetryTimer) { clearTimeout(_pendingGateRetryTimer); _pendingGateRetryTimer = null; }
   if (eventSource) { eventSource.close(); eventSource = null; }
+  clearJobActivity();
   if (logEventSource) { logEventSource.close(); logEventSource = null; }
   if (gatewayStatusInterval) { clearInterval(gatewayStatusInterval); gatewayStatusInterval = null; }
   stopPairingPoll();
@@ -901,7 +903,7 @@ function connectSSE() {
         jobListRefreshTimer = setTimeout(loadJobs, 200);
       }
       // Clean up finished job events after a viewing window
-      if (evtType === 'job_result') {
+      if (evtType === 'job_result' || jobEventsCleanupTimers.has(jobId)) {
         scheduleJobEventsCleanup(jobId);
       }
     });
@@ -4555,6 +4557,7 @@ let jobFilesTreeState = null;
 
 function loadJobs() {
   currentJobId = null;
+  activityView = null;
   jobFilesTreeState = null;
 
   // Rebuild DOM if renderJobDetail() destroyed it (it wipes .jobs-container innerHTML).
@@ -4660,24 +4663,31 @@ function restartJob(jobId) {
     });
 }
 
+let jobDetailRequestSeq = 0;
+
 function openJobDetail(jobId) {
+  // A list refresh scheduled just before a click must not close the detail.
+  clearTimeout(jobListRefreshTimer);
+  const request = ++jobDetailRequestSeq;
+  activityView = null;
   currentJobId = jobId;
   currentJobSubTab = 'activity';
   apiFetch('/api/jobs/' + jobId).then((job) => {
+    if (request !== jobDetailRequestSeq || currentJobId !== jobId) return;
     renderJobDetail(job);
   }).catch((err) => {
+    if (request !== jobDetailRequestSeq || currentJobId !== jobId) return;
     addMessage('system', 'Failed to load job: ' + err.message);
     closeJobDetail();
   });
 }
 
 function closeJobDetail() {
-  currentJobId = null;
-  jobFilesTreeState = null;
   loadJobs();
 }
 
 function renderJobDetail(job) {
+  activityView = null;
   const container = document.querySelector('.jobs-container');
   const stateClass = job.state.replace(' ', '_');
 
@@ -4956,6 +4966,19 @@ let activityCurrentJobId = null;
 let activityView = null;
 let activityViewSeq = 0;
 
+// Authentication can change without reloading the page. Expire the visible
+// view, outstanding history callbacks and retained events together.
+function clearJobActivity() {
+  currentJobId = null;
+  activityView = null;
+  activityCurrentJobId = null;
+  jobEvents.clear();
+  for (const timer of jobEventsCleanupTimers.values()) clearTimeout(timer);
+  jobEventsCleanupTimers.clear();
+  const terminal = document.getElementById('activity-terminal');
+  if (terminal) terminal.textContent = '';
+}
+
 // State of one rendered Activity view (WI#1217).
 //   rendered - highest live sequence already rendered into this view. A
 //              sequence, not an array index, so evicting from the capped buffer
@@ -4970,78 +4993,45 @@ function isActivityViewCurrent(view) {
   return activityView !== null && activityView.token === view.token;
 }
 
-function activityKeyPart(value) {
-  return value === undefined || value === null ? '' : String(value);
+// The daemon assigns sortable IDs before storage and broadcast diverge. Keep
+// them on the visible rows: expiry/eviction cannot erase a match, and there
+// is no second unbounded buffer. Find the first stamped row >= id, skipping
+// legacy rows and local notices (e.g. a failed prompt).
+function activityInsertionPoint(terminal, id) {
+  const rows = terminal.children;
+  let lo = 0;
+  let hi = rows.length;
+  const last = hi && rows[hi - 1].getAttribute('data-activity-id');
+  if (last && last < id) return null;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    let i = mid;
+    while (i >= lo && !rows[i].getAttribute('data-activity-id')) i--;
+    if (i < lo || rows[i].getAttribute('data-activity-id') < id) lo = mid + 1;
+    else hi = i;
+  }
+  return rows[lo] || null;
 }
 
-// What an event renders as, in one vocabulary for stored rows and for live
-// events. The two carry different envelopes (a live event adds job_id, a
-// stored row keeps the worker's own fields), so the key is built from the
-// fields both sides render with, per event type.
-function activityEventKey(eventType, data) {
-  const type = String(eventType || '').replace('job_', '');
-  const d = data || {};
-  switch (type) {
-    case 'message':
-      return 'message\u0000' + activityKeyPart(d.role) + '\u0000' + activityKeyPart(d.content);
-    case 'tool_use':
-      return 'tool_use\u0000' + activityKeyPart(d.tool_name) + '\u0000' + activityKeyPart(JSON.stringify(d.input));
-    case 'tool_result':
-      return 'tool_result\u0000' + activityKeyPart(d.tool_name) + '\u0000'
-        + activityKeyPart(d.output) + '\u0000' + activityKeyPart(d.error);
-    case 'status':
-      return 'status\u0000' + activityKeyPart(d.message);
-    case 'result':
-      // The live result carries no message, so status is the only field the
-      // stored and the live shape are both guaranteed to have.
-      return 'result\u0000' + activityKeyPart(d.status) + '\u0000' + activityKeyPart(d.session_id);
-    default:
-      return type + '\u0000' + activityKeyPart(JSON.stringify(d));
+function insertActivityRow(terminal, id, type, data, stored) {
+  const before = id ? activityInsertionPoint(terminal, id) : null;
+  const duplicate = before && before.getAttribute('data-activity-id') === id;
+  // History can supply an explicit outcome or a structured supervisor event
+  // whose live projection was a status. Keep the richer version either way.
+  if (duplicate && !stored) return false;
+  if (duplicate && type === before.getAttribute('data-event-type')
+      && type !== 'tool_result' && type !== 'result') return false;
+  const target = before ? document.createDocumentFragment() : terminal;
+  const row = appendActivityEvent(target, type, data);
+  if (id) row.setAttribute('data-activity-id', id);
+  if (duplicate) {
+    if (before.innerHTML === row.innerHTML) return false;
+    if (before.querySelector('details[open]')) row.querySelector('details')?.setAttribute('open', '');
+    terminal.replaceChild(row, before);
+  } else if (before) {
+    terminal.insertBefore(target, before);
   }
-}
-
-// The live events this view still has to render, oldest first. `rendered` is a
-// sequence, so anything at or below it was shown (or was evicted) already.
-function activityPendingLive(view) {
-  const live = jobEvents.get(view.jobId) || [];
-  const pending = [];
-  for (const evt of live) {
-    if (evt.seq > view.rendered) pending.push(evt);
-  }
-  return pending;
-}
-
-// Stored rows that were not already shown live.
-//
-// Storage is asynchronous, so a history reply may hold events this view has
-// already rendered from the live stream. Stored rows therefore only cover what
-// the live stream has not shown: a stored row is rendered when the buffer holds
-// fewer copies of it than the reply does, counting in arrival order. Two
-// genuinely distinct identical messages are two copies, so both survive.
-//
-// Known limit: an event that was rendered live and then evicted from the capped
-// buffer before the reply lands is not in `counts`, so its stored copy is
-// rendered a second time. A terminal result is never lost that way — the cap
-// evicts the oldest rows and a result is the newest — so this is bounded to a
-// duplicate of a very old row during an unbounded burst, never a missing one.
-function activityStoredRows(view, events) {
-  const live = jobEvents.get(view.jobId) || [];
-  const counts = new Map();
-  for (const evt of live) {
-    const key = activityEventKey(evt.type, evt.data);
-    counts.set(key, (counts.get(key) || 0) + 1);
-  }
-  const rows = [];
-  for (const row of events) {
-    const key = activityEventKey(row.event_type, row.data);
-    const buffered = counts.get(key) || 0;
-    if (buffered > 0) {
-      counts.set(key, buffered - 1);
-      continue;
-    }
-    rows.push(row);
-  }
-  return rows;
+  return true;
 }
 
 function scrollActivityToEnd(terminal) {
@@ -5051,28 +5041,31 @@ function scrollActivityToEnd(terminal) {
   }
 }
 
-// Render live events the view has not shown yet, in arrival order.
+// Consume live events in arrival order; each row takes its place by ID.
 function appendNewLiveEvents(terminal, view) {
-  const pending = activityPendingLive(view);
-  for (const evt of pending) {
-    appendActivityEvent(terminal, evt.type.replace('job_', ''), evt.data);
+  let changed = false;
+  for (const evt of jobEvents.get(view.jobId) || []) {
+    if (evt.seq <= view.rendered) continue;
+    if (insertActivityRow(terminal, evt.data.event_id, evt.type.slice(4), evt.data, false)) {
+      changed = true;
+    }
     view.rendered = evt.seq;
   }
-  if (pending.length > 0) scrollActivityToEnd(terminal);
+  if (changed) scrollActivityToEnd(terminal);
 }
 
-// History lands after some live rows were already rendered: its rows belong in
-// front of them, so they are prepended. Rows the live stream already showed are
-// dropped first. Ordering is by arrival, not by the reply's timing.
+// Older releases did not stamp events. Keep those history rows in database
+// order before the stamped stream; matching on content could hide a failure.
 function settleActivityHistory(terminal, view, events) {
-  const rows = activityStoredRows(view, events);
-  if (rows.length > 0) {
-    const frag = document.createDocumentFragment();
-    for (const row of rows) {
-      appendActivityEvent(frag, row.event_type, row.data);
+  const legacy = document.createDocumentFragment();
+  for (const row of events) {
+    if (row.event_id) {
+      insertActivityRow(terminal, row.event_id, row.event_type, row.data, true);
+    } else {
+      appendActivityEvent(legacy, row.event_type, row.data);
     }
-    terminal.insertBefore(frag, terminal.firstChild);
   }
+  if (legacy.firstChild) terminal.insertBefore(legacy, terminal.firstChild);
   appendNewLiveEvents(terminal, view);
   scrollActivityToEnd(terminal);
 }
@@ -5118,11 +5111,14 @@ function renderJobActivity(container, job) {
 
   if (!job || !job.id) return;
 
-  // Load persisted events from DB, then catch up with any live SSE events.
+  // Render the retained window now: a result timer or the very next arrival
+  // can remove the first buffered row while the history request is pending.
+  appendNewLiveEvents(terminal, view);
   // Either callback may run long after the view was replaced; a detached view
   // must never move the visible job's progress.
   apiFetch('/api/jobs/' + job.id + '/events').then((data) => {
     if (!isActivityViewCurrent(view)) return;
+    if (data && data.job_id && data.job_id !== view.jobId) return;
     const events = (data && Array.isArray(data.events)) ? data.events : [];
     settleActivityHistory(terminal, view, events);
   }).catch(() => {
@@ -5145,6 +5141,8 @@ function applyActivityFilter() {
 
 function appendActivityEvent(terminal, eventType, data) {
   if (!terminal) return;
+  // An empty worker payload must not interrupt replay of later events.
+  if (data == null) data = {};
   const el = document.createElement('div');
   el.className = 'activity-event activity-event-' + eventType;
   el.setAttribute('data-event-type', eventType);
@@ -5199,6 +5197,7 @@ function appendActivityEvent(terminal, eventType, data) {
   }
 
   terminal.appendChild(el);
+  return el;
 }
 
 function refreshActivityTab(jobId) {

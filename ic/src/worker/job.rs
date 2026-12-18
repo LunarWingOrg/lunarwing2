@@ -23,6 +23,7 @@ use crate::channels::web::types::SseEvent;
 use crate::context::{ContextManager, JobContext, JobState};
 use crate::db::Database;
 use crate::error::Error;
+use crate::history::ActivityId;
 use crate::hooks::HookRegistry;
 use crate::llm::{
     ActionPlan, ChatMessage, LlmProvider, Reasoning, ReasoningContext, RespondResult, ToolCall,
@@ -91,6 +92,7 @@ pub struct Worker {
 /// last action's output preview, and the job owner reads it through the
 /// ownership-checked `job_status` tool instead.
 fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Option<SseEvent> {
+    let event_id = ActivityId::from_stamped(data);
     let text = |key: &str, default: &str| {
         data.get(key)
             .and_then(|v| v.as_str())
@@ -99,11 +101,13 @@ fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Op
     };
     match event_type {
         "message" => Some(SseEvent::JobMessage {
+            event_id,
             job_id: job_id.to_string(),
             role: text("role", "assistant"),
             content: text("content", ""),
         }),
         "tool_use" => Some(SseEvent::JobToolUse {
+            event_id,
             job_id: job_id.to_string(),
             tool_name: text("tool_name", "unknown"),
             input: data
@@ -112,15 +116,18 @@ fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Op
                 .unwrap_or(serde_json::Value::Null),
         }),
         "tool_result" => Some(SseEvent::JobToolResult {
+            event_id,
             job_id: job_id.to_string(),
             tool_name: text("tool_name", "unknown"),
             output: text("output", ""),
         }),
         "status" => Some(SseEvent::JobStatus {
+            event_id,
             job_id: job_id.to_string(),
             message: text("message", ""),
         }),
         "result" => Some(SseEvent::JobResult {
+            event_id,
             job_id: job_id.to_string(),
             status: text("status", "completed"),
             session_id: data
@@ -231,48 +238,23 @@ impl Worker {
     /// manager — including an unscoped one — would receive another user's job
     /// messages, tool calls/results, status and final results.
     async fn log_event(&self, event_type: &str, data: serde_json::Value) {
-        self.persist_event(event_type, data.clone());
-
-        // Broadcast SSE for live web UI updates
-        if let Some(ref sse) = self.deps.sse_tx {
-            let Some(event) = job_sse_event(&self.job_id.to_string(), event_type, &data) else {
-                return;
-            };
-            match self.job_owner().await {
-                Some(owner) => sse.broadcast_owner_scoped(Some(owner.as_str()), event),
-                None => {
-                    tracing::warn!(
-                        job_id = %self.job_id,
-                        event_type,
-                        "No known owner for job event; not broadcasting"
-                    );
-                }
-            }
-        }
+        let owner = if self.deps.sse_tx.is_some() {
+            self.job_owner().await
+        } else {
+            None
+        };
+        self.log_event_for(owner.as_deref(), event_type, data);
     }
 
-    /// Resolve the owner once, then log every event with it.
-    ///
-    /// Callers that emit several events in a row (or that hold a lock across the
-    /// emission) use this so the owner lookup happens outside the lock and the
-    /// job is not re-read per event.
-    async fn log_events_for(&self, owner: Option<&str>, events: &[(&str, serde_json::Value)]) {
-        for (event_type, data) in events {
-            if let Some(ref sse) = self.deps.sse_tx {
-                let Some(event) = job_sse_event(&self.job_id.to_string(), event_type, data) else {
-                    continue;
-                };
-                match owner.filter(|id| !id.is_empty()) {
-                    Some(owner) => sse.broadcast_owner_scoped(Some(owner), event),
-                    None => tracing::warn!(
-                        job_id = %self.job_id,
-                        event_type = *event_type,
-                        "No known owner for job event; not broadcasting"
-                    ),
-                }
-            }
-            self.persist_event(event_type, data.clone());
+    /// Stamp once for both paths, including batches of queued user messages.
+    fn log_event_for(&self, owner: Option<&str>, event_type: &str, mut data: serde_json::Value) {
+        ActivityId::stamp(&mut data);
+        if let Some(ref sse) = self.deps.sse_tx
+            && let Some(event) = job_sse_event(&self.job_id.to_string(), event_type, &data)
+        {
+            sse.broadcast_owner_scoped(owner, event);
         }
+        self.persist_event(event_type, data);
     }
 
     /// Fire-and-forget persistence of one job event.
@@ -1436,9 +1418,10 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
 
         if !queued_events.is_empty() {
             let owner = self.worker.job_owner().await;
-            self.worker
-                .log_events_for(owner.as_deref(), &queued_events)
-                .await;
+            for (event_type, data) in queued_events {
+                self.worker
+                    .log_event_for(owner.as_deref(), event_type, data);
+            }
         }
 
         // Stop takes priority over user messages
@@ -1749,6 +1732,21 @@ mod tests {
     use crate::testing::{BroadcastCapture, RecordingBroadcastChannel};
     use crate::tools::builtin::MessageTool;
     use crate::tools::{Tool, ToolError as ToolExecError, ToolOutput};
+
+    #[test]
+    fn activity_identity_round_trips_for_all_job_frames() {
+        for kind in ["message", "tool_use", "tool_result", "status", "result"] {
+            let mut data = serde_json::json!({"message": "repeat"});
+            let event_id = ActivityId::stamp(&mut data);
+            let frame = job_sse_event("job", kind, &data).expect("known activity frame"); // safety: test
+            let wire = serde_json::to_value(frame).expect("activity JSON"); // safety: test
+            assert_eq!(wire["job_id"], "job");
+            assert_eq!(wire["type"], format!("job_{kind}"));
+            assert_eq!(wire["event_id"], serde_json::json!(event_id));
+            assert_eq!(ActivityId::take(&mut data), Some(event_id));
+            assert_eq!(data, serde_json::json!({"message": "repeat"}));
+        }
+    }
 
     #[test]
     fn terminal_run_outcome_records_once_and_never_from_stuck() {
@@ -3006,7 +3004,7 @@ mod owner_scope_tests {
     ) -> Vec<crate::history::JobEventRecord> {
         for _ in 0..50 {
             if let Ok(events) = recording.list_job_events(job_id, Some(50)).await
-                && !events.is_empty()
+                && events.len() >= 2
             {
                 return events;
             }
@@ -3082,7 +3080,16 @@ mod owner_scope_tests {
 
         // ...nor through what is handed to storage.
         let stored = stored_events(&recording, job_id).await;
-        assert!(!stored.is_empty(), "job events must be persisted");
+        assert_eq!(stored.len(), 2, "both job events must be persisted");
+        for frame in owner_job_events {
+            let wire = serde_json::to_value(frame).expect("owner frame"); // safety: test
+            assert!(wire["event_id"].is_string());
+            assert!(stored.iter().any(|row| {
+                let id = crate::history::ActivityId::from_stamped(&row.data);
+                serde_json::json!(id) == wire["event_id"]
+                    && frame.event_name() == format!("job_{}", row.event_type)
+            }));
+        }
         for record in &stored {
             let json = record.data.to_string();
             for marker in [PRIVATE_MARKER, TOKEN_MARKER] {

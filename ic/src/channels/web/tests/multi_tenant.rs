@@ -500,8 +500,8 @@ mod workspace_pool {
 mod jobs_isolation {
     use super::*;
     use crate::channels::web::handlers::jobs::{
-        jobs_cancel_handler, jobs_detail_handler, jobs_list_handler, jobs_prompt_handler,
-        jobs_restart_handler, jobs_summary_handler,
+        jobs_cancel_handler, jobs_detail_handler, jobs_events_handler, jobs_list_handler,
+        jobs_prompt_handler, jobs_restart_handler, jobs_summary_handler,
     };
     // SandboxStore methods are accessed through the Database supertrait.
 
@@ -511,11 +511,45 @@ mod jobs_isolation {
             .route("/api/jobs", get(jobs_list_handler))
             .route("/api/jobs/summary", get(jobs_summary_handler))
             .route("/api/jobs/{id}", get(jobs_detail_handler))
+            .route("/api/jobs/{id}/events", get(jobs_events_handler))
             .route("/api/jobs/{id}/cancel", post(jobs_cancel_handler))
             .route("/api/jobs/{id}/restart", post(jobs_restart_handler))
             .route("/api/jobs/{id}/prompt", post(jobs_prompt_handler))
             .layer(middleware::from_fn_with_state(auth.into(), auth_middleware))
             .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn activity_history_returns_daemon_ids_only_to_the_owner() -> anyhow::Result<()> {
+        let (db, _dir) = test_db().await;
+        let job = make_sandbox_job("alice", "job activity");
+        db.save_sandbox_job(&job).await?;
+        let legacy = serde_json::json!({"message": "same", "event_id": "worker"});
+        db.save_job_event(job.id, "status", &legacy).await?;
+        let mut stamped = legacy.clone();
+        let id = crate::history::ActivityId::stamp(&mut stamped);
+        db.save_job_event(job.id, "status", &stamped).await?;
+
+        let app = jobs_router(build_state(Some(db), None), two_user_auth());
+        let uri = format!("/api/jobs/{}/events", job.id);
+        let req = Request::builder()
+            .uri(uri.as_str())
+            .header("Authorization", "Bearer tok-bob")
+            .body(Body::empty())?;
+        assert_eq!(
+            app.clone().oneshot(req).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let body = get_job_endpoint(app, &uri).await;
+        assert_eq!(body["job_id"], job.id.to_string());
+        let events = &body["events"];
+        assert!(events[0]["event_id"].is_null());
+        assert_eq!(events[0]["data"], legacy);
+        assert!(events[1]["id"].is_number());
+        assert_eq!(events[1]["event_id"], serde_json::json!(id));
+        assert_eq!(events[1]["data"], legacy);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1163,6 +1197,7 @@ mod jobs_isolation {
             task_description: "container cancellation".to_string(),
             last_worker_status: None,
             worker_iteration: 0,
+            completion_event: None,
             completion_result: None,
             harness: Some(HarnessJobState {
                 staging_dir: None,

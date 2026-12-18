@@ -307,8 +307,19 @@ stamped message caused it.
 | `turn_cost`, `suggestions` | as named | V1 only | yes |
 | `thread_state_changed`, `turn_recovery`, `child_thread_spawned` | as named | V2 | yes |
 | `job_started` | `job_id`, `title`, `browse_url` | defined by the wire schema and exercised by the fixture; no current production emitter | — |
-| `job_message`, `job_tool_use`, `job_tool_result`, `job_status`, `job_result` | as named | the job event bus | no |
+| `job_message`, `job_tool_use`, `job_tool_result`, `job_status`, `job_result` | `job_id`, `event_id?`, event-specific fields | the owner-scoped job event bus | no |
 | `extension_status`, `skill_activated`, `error`, `heartbeat`, `stream_gap` | as named | extensions, unused, unused, global, lag | no |
+
+Jobs → Activity merges live events with `GET /api/jobs/{id}/events`. Within
+the authenticated owner's job, compare the top-level `event_id` strings in
+lexicographic order. The daemon assigns this ID before the asynchronous write;
+the numeric history `id` still identifies the database row. A container's
+result and matching completion report share an ID. Each ACP prompt result has
+its own, even when the session and text repeat. Legacy rows without an
+`event_id` retain database order before the stamped events. Equal text alone
+never establishes a match. The browser retains 500 live events per job and
+clears the buffer after 60 seconds of inactivity following a result. The
+visible rows keep their IDs until the view is replaced.
 
 Live provider reasoning is off by default. Set `ENGINE_V2_STREAM_REASONING=true`
 (or `1`) to emit it on the gateway only; browser and TUI clients then receive
