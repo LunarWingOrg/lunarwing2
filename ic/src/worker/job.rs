@@ -28,6 +28,7 @@ use crate::llm::{
     ActionPlan, ChatMessage, LlmProvider, Reasoning, ReasoningContext, RespondResult, ToolCall,
     ToolSelection,
 };
+use crate::orchestrator::api::{job_result_status, job_result_success};
 use crate::safety::SafetyLayer;
 use crate::tools::execute::process_tool_result;
 use crate::tools::rate_limiter::RateLimitResult;
@@ -115,10 +116,7 @@ fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Op
             job_id: job_id.to_string(),
             tool_name: text("tool_name", "unknown"),
             output: text("output", ""),
-            // WI#1214: the emitter states the outcome explicitly; carry it so
-            // the live stream matches the persisted event. `None` stays
-            // unknown — never inferred from the output preview.
-            success: data.get("success").and_then(|v| v.as_bool()),
+            success: job_result_success(data),
         }),
         "status" => Some(SseEvent::JobStatus {
             job_id: job_id.to_string(),
@@ -126,8 +124,8 @@ fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Op
         }),
         "result" => Some(SseEvent::JobResult {
             job_id: job_id.to_string(),
-            status: text("status", "completed"),
-            success: data.get("success").and_then(|v| v.as_bool()),
+            status: job_result_status(data),
+            success: job_result_success(data),
             session_id: data
                 .get("session_id")
                 .and_then(|v| v.as_str())
@@ -1759,6 +1757,22 @@ mod tests {
 
     #[test]
     fn job_sse_event_carries_tool_result_outcome() {
+        for (data, expected) in [
+            (serde_json::json!({"status": "failed"}), Some(false)),
+            (
+                serde_json::json!({"status": "failed", "success": true}),
+                Some(true),
+            ),
+            (serde_json::json!({"output": "done"}), None),
+        ] {
+            let Some(SseEvent::JobToolResult { success, .. }) =
+                job_sse_event("job", "tool_result", &data)
+            else {
+                panic!("expected JobToolResult");
+            };
+            assert_eq!(success, expected, "{data}");
+        }
+
         let failed = serde_json::json!({
             "tool_name": "shell",
             "success": false,
@@ -1803,14 +1817,20 @@ mod tests {
                 serde_json::json!({"status": "cancelled", "success": false}),
                 Some(false),
             ),
-            // An older payload with no outcome must not become a success.
-            (serde_json::json!({"status": "completed"}), None),
+            (serde_json::json!({"status": "completed"}), Some(true)),
+            (serde_json::json!({}), None),
+            (serde_json::json!({"message": "Finished"}), None),
         ] {
-            let Some(SseEvent::JobResult { success, .. }) = job_sse_event("job", "result", &data)
+            let Some(SseEvent::JobResult {
+                success, status, ..
+            }) = job_sse_event("job", "result", &data)
             else {
                 panic!("expected JobResult"); // safety: test
             };
             assert_eq!(success, expected, "outcome mismatch for {data}");
+            if expected.is_none() {
+                assert_eq!(status, "unknown", "{data}");
+            }
         }
     }
 

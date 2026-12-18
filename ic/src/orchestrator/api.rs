@@ -383,7 +383,7 @@ fn completion_requires_attention(message: Option<&str>) -> bool {
         || message.contains("not currently available for owner")
 }
 
-fn job_result_status(data: &serde_json::Value) -> String {
+pub(crate) fn job_result_status(data: &serde_json::Value) -> String {
     if let Some(status) = data.get("status").and_then(|v| v.as_str()) {
         status.to_string()
     } else if let Some(success) = data.get("success").and_then(|v| v.as_bool()) {
@@ -416,14 +416,14 @@ const JOB_RESULT_FAILURE_STATUSES: [&str; 9] = [
     "refused",
 ];
 
-/// Explicit outcome of a terminal `result` payload (WI#1214).
+/// Shared outcome of `result` and `tool_result` payloads (WI#1214).
 ///
 /// An explicit `success` boolean wins. Producers that only name a terminal
 /// `status` (ACP stop reasons, external workers) are read through the two
 /// allowlists above; anything unrecognised — including an absent outcome —
 /// stays `None` so the UI shows it as unknown instead of inferring success
 /// from free-form output.
-fn job_result_success(data: &serde_json::Value) -> Option<bool> {
+pub(crate) fn job_result_success(data: &serde_json::Value) -> Option<bool> {
     if let Some(success) = data.get("success").and_then(|v| v.as_bool()) {
         return Some(success);
     }
@@ -525,10 +525,7 @@ async fn job_event_handler(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            // WI#1214: the worker states the outcome explicitly; carry it so the
-            // live Activity stream matches the persisted event. `None` stays
-            // unknown — the renderer must not infer success from `output`.
-            success: payload.data.get("success").and_then(|v| v.as_bool()),
+            success: job_result_success(&payload.data),
         },
         "result" => SseEvent::JobResult {
             job_id: job_id_str,
@@ -1987,6 +1984,33 @@ mod tests {
         insert_test_handle(&state, job_id, "owner").await;
 
         let router = OrchestratorApi::router(state);
+        let legacy = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"event_type":"tool_result","data":{"tool_name":"shell","status":"failed"}}"#,
+            ))
+            .unwrap();
+        assert!(
+            router
+                .clone()
+                .oneshot(legacy)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let (_, _, event) = rx.recv().await.unwrap();
+        assert!(matches!(
+            event,
+            crate::channels::web::types::SseEvent::JobToolResult {
+                success: Some(false),
+                ..
+            }
+        ));
+
         let req = Request::builder()
             .method("POST")
             .uri(format!("/worker/{job_id}/event"))

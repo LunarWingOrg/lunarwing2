@@ -5085,7 +5085,7 @@ function appendActivityEvent(terminal, eventType, data) {
       el.className += ' activity-final';
       const outcome = activityOutcome(data);
       el.innerHTML = '<span class="activity-result-status" data-outcome="' + outcome + '">'
-        + escapeHtml(data.message || data.error || data.content || data.status || 'done') + '</span>';
+        + escapeHtml(data.message || data.error || data.content || data.status || outcome) + '</span>';
       if (data.session_id) {
         el.innerHTML += ' <span class="activity-session-id">session: ' + escapeHtml(data.session_id) + '</span>';
       }
