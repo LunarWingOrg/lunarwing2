@@ -4961,28 +4961,43 @@ let activityViewSeq = 0;
 //              sequence, not an array index, so evicting from the capped buffer
 //              or swapping in a fresh buffer after cleanup cannot make the view
 //              skip or repeat a row.
-//   overflow - live events older than `rendered` that the capped buffer no
-//              longer holds. They were never rendered and are gone.
 function newActivityView(jobId) {
   activityViewSeq += 1;
-  return { token: activityViewSeq, jobId: jobId, rendered: 0, overflow: 0 };
+  return { token: activityViewSeq, jobId: jobId, rendered: 0 };
 }
 
 function isActivityViewCurrent(view) {
   return activityView !== null && activityView.token === view.token;
 }
 
-// What an event renders as, in the same vocabulary for stored rows and for live
-// events, so the two can be compared.
+function activityKeyPart(value) {
+  return value === undefined || value === null ? '' : String(value);
+}
+
+// What an event renders as, in one vocabulary for stored rows and for live
+// events. The two carry different envelopes (a live event adds job_id, a
+// stored row keeps the worker's own fields), so the key is built from the
+// fields both sides render with, per event type.
 function activityEventKey(eventType, data) {
   const type = String(eventType || '').replace('job_', '');
-  let payload = '';
-  try {
-    payload = JSON.stringify(data === undefined ? null : data);
-  } catch (err) {
-    payload = String(data);
+  const d = data || {};
+  switch (type) {
+    case 'message':
+      return 'message\u0000' + activityKeyPart(d.role) + '\u0000' + activityKeyPart(d.content);
+    case 'tool_use':
+      return 'tool_use\u0000' + activityKeyPart(d.tool_name) + '\u0000' + activityKeyPart(JSON.stringify(d.input));
+    case 'tool_result':
+      return 'tool_result\u0000' + activityKeyPart(d.tool_name) + '\u0000'
+        + activityKeyPart(d.output) + '\u0000' + activityKeyPart(d.error);
+    case 'status':
+      return 'status\u0000' + activityKeyPart(d.message);
+    case 'result':
+      // The live result carries no message, so status is the only field the
+      // stored and the live shape are both guaranteed to have.
+      return 'result\u0000' + activityKeyPart(d.status) + '\u0000' + activityKeyPart(d.session_id);
+    default:
+      return type + '\u0000' + activityKeyPart(JSON.stringify(d));
   }
-  return type + '\u0000' + payload;
 }
 
 // The live events this view still has to render, oldest first. `rendered` is a
@@ -4993,15 +5008,6 @@ function activityPendingLive(view) {
   for (const evt of live) {
     if (evt.seq > view.rendered) pending.push(evt);
   }
-  if (view.overflow === 0) return pending;
-  // The buffer was replaced or trimmed past what this view rendered. What is
-  // left may start in the middle of the stream, so re-anchor the cursor on the
-  // oldest event still held and count the missing ones as unrecoverable.
-  const first = live.length > 0 ? live[0].seq : view.rendered + 1;
-  const missing = first - view.rendered - 1;
-  if (missing <= 0) return pending;
-  view.overflow += missing;
-  view.rendered = first - 1;
   return pending;
 }
 
