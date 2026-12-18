@@ -2018,13 +2018,21 @@ place, `ic/src/history/roles.rs`:
   by the v1 hydration path, never replayed as text.
 - **Markers** (`interrupted`, `turn_recovery`) — display state only; never
   replayed, never used as a title or message count.
+- **Notices** (`mission_notice`) — an accepted mission outcome notification
+  (WI#1210). Assistant-authored text that is still replayed into model context
+  and still importable as agent text, but that answers no question: a mission
+  can report while a foreground turn on the same conversation is still
+  pending. The gateway turns builder steps over notice rows while pairing a
+  turn, so a notice can never complete a pending question, never adopt that
+  turn's tool transcript, and always surfaces as its own independent entry.
+  Ownership comes from the durable role, never from message wording.
 
 Every consumer classifies through `classify_conversation_role` /
-`is_bookkeeping_role`: the v1 history import, `rebuild_chat_messages_from_db`,
-the gateway turns builder, and the FIFO status interpreter
-(`router.rs::interpret_message_event`, which rejects bookkeeping roles before
-its wire-role ladder). Conversation previews and counts keep the SQL
-`role = 'user'` predicate, which is safe by construction because markers can
+`is_bookkeeping_role` / `is_notice_role`: the v1 history import,
+`rebuild_chat_messages_from_db`, the gateway turns builder, and the FIFO status
+interpreter (`router.rs::interpret_message_event`, which rejects bookkeeping
+roles before its wire-role ladder). Conversation previews and counts keep the
+SQL `role = 'user'` predicate, which is safe by construction because markers can
 never be a user row. Engine `MessageAdded` wire roles are a separate namespace
 (`MessageRole::wire_name()`), classified by `classify_engine_role` with a
 positive ladder, so an unregistered wire role is never surfaced.

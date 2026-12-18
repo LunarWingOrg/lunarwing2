@@ -28,6 +28,14 @@ pub const TOOL_CALLS_ROLE: &str = "tool_calls";
 pub const INTERRUPTED_ROLE: &str = "interrupted";
 /// Marker row written by the turn-recovery train (WI#478).
 pub const TURN_RECOVERY_ROLE: &str = "turn_recovery";
+/// Row written when a channel accepts a mission outcome notification (WI#1210).
+///
+/// The notice is assistant-authored text and is still replayed into model
+/// context, but it is *not* the response to any question: a mission can report
+/// while a foreground turn is still pending on the same conversation. Its own
+/// role keeps that structural fact in the row, so readers never have to guess
+/// ownership from the message wording.
+pub const MISSION_NOTICE_ROLE: &str = "mission_notice";
 
 /// Roles that carry conversation text and are replayed into LLM context.
 pub const CONVERSATION_ROLES: [&str; 2] = [USER_ROLE, ASSISTANT_ROLE];
@@ -42,16 +50,23 @@ pub const MARKER_ROLES: [&str; 2] = [INTERRUPTED_ROLE, TURN_RECOVERY_ROLE];
 /// Every machine-written row: tool transcripts plus display markers.
 pub const BOOKKEEPING_ROLES: [&str; 3] = [TOOL_CALLS_ROLE, INTERRUPTED_ROLE, TURN_RECOVERY_ROLE];
 
+/// Assistant-authored rows that are independent events rather than answers.
+///
+/// A notice belongs to no turn: it never completes a pending question and
+/// never adopts that turn's tool transcript (WI#1210).
+pub const NOTICE_ROLES: [&str; 1] = [MISSION_NOTICE_ROLE];
+
 /// Every durable role currently written to `conversation_messages`.
 ///
 /// Add new roles here *and* to [`classify_conversation_role`]; the census
 /// tests fail until both agree.
-pub const ALL_ROLES: [&str; 5] = [
+pub const ALL_ROLES: [&str; 6] = [
     USER_ROLE,
     ASSISTANT_ROLE,
     TOOL_CALLS_ROLE,
     INTERRUPTED_ROLE,
     TURN_RECOVERY_ROLE,
+    MISSION_NOTICE_ROLE,
 ];
 
 /// Classification of a durable `conversation_messages.role` value.
@@ -65,6 +80,9 @@ pub enum ConversationRole {
     ToolCalls,
     /// Display-only marker; never replayed and never used as content.
     Marker,
+    /// Assistant-authored independent event (WI#1210). Replayed as assistant
+    /// text, but it answers no question and owns no turn's tools.
+    Notice,
     /// Not in the census: an older writer's role, or one added without
     /// registering it. Readers treat it exactly like a marker.
     Unknown,
@@ -81,8 +99,15 @@ pub fn classify_conversation_role(role: &str) -> ConversationRole {
         ASSISTANT_ROLE => ConversationRole::Assistant,
         TOOL_CALLS_ROLE => ConversationRole::ToolCalls,
         INTERRUPTED_ROLE | TURN_RECOVERY_ROLE => ConversationRole::Marker,
+        MISSION_NOTICE_ROLE => ConversationRole::Notice,
         _ => ConversationRole::Unknown,
     }
+}
+
+/// Whether `role` is an independent assistant-authored event rather than an
+/// answer to a user row (WI#1210).
+pub fn is_notice_role(role: &str) -> bool {
+    NOTICE_ROLES.contains(&role)
 }
 
 /// Whether `role` is a machine-written row rather than conversation text.
@@ -133,20 +158,26 @@ mod tests {
         }
         assert_eq!(
             ALL_ROLES.len(),
-            CONVERSATION_ROLES.len() + BOOKKEEPING_ROLES.len()
+            CONVERSATION_ROLES.len() + BOOKKEEPING_ROLES.len() + NOTICE_ROLES.len()
         );
     }
 
     #[test]
-    fn conversation_and_bookkeeping_partition_the_census() {
+    fn conversation_bookkeeping_and_notice_partition_the_census() {
         for role in ALL_ROLES {
             let conversation = CONVERSATION_ROLES.contains(&role);
             let bookkeeping = BOOKKEEPING_ROLES.contains(&role);
+            let notice = NOTICE_ROLES.contains(&role);
             assert!(
-                conversation ^ bookkeeping,
-                "role {role:?} must be exactly one of conversation or bookkeeping"
+                [conversation, bookkeeping, notice]
+                    .iter()
+                    .filter(|member| **member)
+                    .count()
+                    == 1,
+                "role {role:?} must be exactly one of conversation, bookkeeping or notice"
             );
             assert_eq!(is_bookkeeping_role(role), bookkeeping);
+            assert_eq!(is_notice_role(role), notice);
         }
     }
 
@@ -179,6 +210,24 @@ mod tests {
         for role in MARKER_ROLES {
             assert_eq!(classify_conversation_role(role), ConversationRole::Marker);
         }
+        for role in NOTICE_ROLES {
+            assert_eq!(classify_conversation_role(role), ConversationRole::Notice);
+        }
+    }
+
+    #[test]
+    fn a_notice_is_neither_a_turn_response_nor_bookkeeping() {
+        // WI#1210: the notice carries assistant text but answers no question,
+        // so it is deliberately outside both the response role and the
+        // bookkeeping set.
+        for role in NOTICE_ROLES {
+            assert!(!CONVERSATION_ROLES.contains(&role));
+            assert!(!BOOKKEEPING_ROLES.contains(&role));
+            assert!(!is_bookkeeping_role(role));
+            assert!(is_notice_role(role));
+        }
+        assert!(!is_notice_role(ASSISTANT_ROLE));
+        assert!(!is_notice_role(USER_ROLE));
     }
 
     #[test]
@@ -197,6 +246,7 @@ mod tests {
                 "role {role:?} must stay out of the conversation census"
             );
             assert!(!is_bookkeeping_role(role));
+            assert!(!is_notice_role(role));
         }
     }
 
