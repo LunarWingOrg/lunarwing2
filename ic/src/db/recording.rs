@@ -151,6 +151,16 @@ impl SandboxStore for RecordingDb {
     ) -> Result<Vec<JobEventRecord>, DatabaseError> {
         self.inner.list_job_events(job_id, limit).await
     }
+    async fn list_job_events_before(
+        &self,
+        job_id: Uuid,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<JobEventRecord>, DatabaseError> {
+        self.inner
+            .list_job_events_before(job_id, before, limit)
+            .await
+    }
     async fn list_cron_mission_ticks(
         &self,
         user_id: &str,
@@ -618,6 +628,7 @@ delegate_database! {[RecordingSettingsDb]
         get_sandbox_job_mode(&self, id: Uuid) -> Result<Option<String>, DatabaseError>;
         save_job_event( &self, job_id: Uuid, event_type: &str, data: &serde_json::Value, ) -> Result<(), DatabaseError>;
         list_job_events( &self, job_id: Uuid, limit: Option<i64>, ) -> Result<Vec<JobEventRecord>, DatabaseError>;
+        list_job_events_before( &self, job_id: Uuid, before: Option<i64>, limit: i64, ) -> Result<Vec<JobEventRecord>, DatabaseError>;
         list_cron_mission_ticks( &self, user_id: &str, job_mode: &str, title_prefix: &str, ) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
         delete_sandbox_job_cascade(&self, job_id: Uuid) -> Result<bool, DatabaseError>;
     }
@@ -695,6 +706,16 @@ impl SandboxStore for FaultingSettingsDb {
         limit: Option<i64>,
     ) -> Result<Vec<JobEventRecord>, DatabaseError> {
         self.inner.list_job_events(job_id, limit).await
+    }
+    async fn list_job_events_before(
+        &self,
+        job_id: Uuid,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<JobEventRecord>, DatabaseError> {
+        self.inner
+            .list_job_events_before(job_id, before, limit)
+            .await
     }
     async fn list_cron_mission_ticks(
         &self,

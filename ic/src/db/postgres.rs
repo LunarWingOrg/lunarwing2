@@ -465,6 +465,17 @@ impl SandboxStore for PgBackend {
         self.store.list_job_events(job_id, limit).await
     }
 
+    async fn list_job_events_before(
+        &self,
+        job_id: Uuid,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<JobEventRecord>, DatabaseError> {
+        self.store
+            .list_job_events_before(job_id, before, limit)
+            .await
+    }
+
     async fn list_cron_mission_ticks(
         &self,
         user_id: &str,
