@@ -4516,9 +4516,15 @@ FINAL(ok)
             "Deleted the stale entry from memory.",
         ] {
             let failed = format!(r#"signals_claimed_tool_success({text:?}, {all_false})"#);
-            assert!(eval_python_bool(&failed), "{text:?} after every action failed");
+            assert!(
+                eval_python_bool(&failed),
+                "{text:?} after every action failed"
+            );
             let succeeded = format!(r#"signals_claimed_tool_success({text:?}, {all_true})"#);
-            assert!(!eval_python_bool(&succeeded), "{text:?} after every action succeeded");
+            assert!(
+                !eval_python_bool(&succeeded),
+                "{text:?} after every action succeeded"
+            );
         }
         // Every named operation asserts itself through a status word, with
         // and without markdown wrappers around the name.
@@ -4535,22 +4541,25 @@ FINAL(ok)
         ] {
             let action = name.trim_matches(|c| c == '`' || c == '*');
             let text = format!("{name} {status}.");
-            let failed = format!(
-                r#"signals_claimed_tool_success({text:?}, {{"{action}": False}})"#
+            let failed =
+                format!(r#"signals_claimed_tool_success({text:?}, {{"{action}": False}})"#);
+            assert!(
+                eval_python_bool(&failed),
+                "{text:?} after its own action failed"
             );
-            assert!(eval_python_bool(&failed), "{text:?} after its own action failed");
-            let succeeded = format!(
-                r#"signals_claimed_tool_success({text:?}, {{"{action}": True}})"#
+            let succeeded =
+                format!(r#"signals_claimed_tool_success({text:?}, {{"{action}": True}})"#);
+            assert!(
+                !eval_python_bool(&succeeded),
+                "{text:?} after its own action succeeded"
             );
-            assert!(!eval_python_bool(&succeeded), "{text:?} after its own action succeeded");
         }
         // A separate sentence is judged against its own operation, so a
         // period or a newline can no longer hide a failed half of a
         // two-operation answer.
         for separator in [". ", "\n", "; ", ", "] {
-            let text = format!(
-                "I successfully read with memory_read{separator}I wrote the memory entry."
-            );
+            let text =
+                format!("I successfully read with memory_read{separator}I wrote the memory entry.");
             let expr = format!(
                 r#"signals_claimed_tool_success({text:?}, {{"memory_read": True, "memory_write": False}})"#
             );

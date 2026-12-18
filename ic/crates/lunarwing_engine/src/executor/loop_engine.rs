@@ -4132,8 +4132,7 @@ mod tests {
     async fn nudged_warning_judges_bare_verbs_and_status_words_per_action() {
         let bare = "Wrote the memory entry.";
         let named = "memory_write completed.";
-        let separate =
-            "I successfully read with memory_read. I wrote the memory entry.";
+        let separate = "I successfully read with memory_read. I wrote the memory entry.";
         let negated = "I never wrote the memory entry.";
         // (write_failed, read_failed, claim, supported)
         for (write_failed, read_failed, claim, supported) in [
@@ -4165,8 +4164,7 @@ mod tests {
                     max_iterations: 1,
                     ..ThreadConfig::default()
                 };
-                let (mut exec, _tx) =
-                    make_loop_with_llm(llm.clone(), vec![], config).await;
+                let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
                 exec.effects = Arc::new(MockEffects::new(
                     vec![
                         ActionDef {

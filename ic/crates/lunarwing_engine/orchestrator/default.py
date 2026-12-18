@@ -383,11 +383,20 @@ def clause_negates_completion(words):
 
 
 def clause_defers_completion(words):
-    """Whether a clause describes an intent or an instruction, not a result."""
-    return any(
-        word in MEMORY_FUTURE_WORDS or word in MEMORY_INSTRUCTION_WORDS
-        for word in words
-    )
+    """Whether a clause describes an intent or an instruction, not a result.
+
+    Only wording that precedes the first completion verb can defer it, so "I
+    will read the memory entry" stays an intent while "I read the memory
+    entry so you can proceed" stays a claim.
+    """
+    for index, word in enumerate(words):
+        if word in MEMORY_VERB_ACTIONS:
+            return any(
+                earlier in MEMORY_FUTURE_WORDS
+                or earlier in MEMORY_INSTRUCTION_WORDS
+                for earlier in words[:index]
+            )
+    return False
 
 
 def bare_verb_claims(words):
