@@ -328,6 +328,9 @@ async fn report_complete(
             SseEvent::JobResult {
                 job_id: job_id.to_string(),
                 status: status.to_string(),
+                // WI#1214: `completion_report_status` derives the status from
+                // `report.success`, so the completion path states it explicitly.
+                success: Some(report.success),
                 session_id: None,
                 fallback_deliverable: None,
             },
@@ -393,6 +396,50 @@ fn job_result_status(data: &serde_json::Value) -> String {
         }
     } else {
         "unknown".to_string()
+    }
+}
+
+/// Terminal `status` spellings that name a successful job (WI#1214).
+const JOB_RESULT_SUCCESS_STATUSES: [&str; 5] =
+    ["completed", "complete", "success", "succeeded", "done"];
+
+/// Terminal `status` spellings that name an unsuccessful job (WI#1214).
+const JOB_RESULT_FAILURE_STATUSES: [&str; 9] = [
+    "error",
+    "failed",
+    "failure",
+    "stuck",
+    "cancelled",
+    "canceled",
+    "timed_out",
+    "timeout",
+    "refused",
+];
+
+/// Explicit outcome of a terminal `result` payload (WI#1214).
+///
+/// An explicit `success` boolean wins. Producers that only name a terminal
+/// `status` (ACP stop reasons, external workers) are read through the two
+/// allowlists above; anything unrecognised — including an absent outcome —
+/// stays `None` so the UI shows it as unknown instead of inferring success
+/// from free-form output.
+fn job_result_success(data: &serde_json::Value) -> Option<bool> {
+    if let Some(success) = data.get("success").and_then(|v| v.as_bool()) {
+        return Some(success);
+    }
+    let status = data.get("status").and_then(|v| v.as_str())?;
+    if JOB_RESULT_SUCCESS_STATUSES
+        .iter()
+        .any(|known| status.eq_ignore_ascii_case(known))
+    {
+        Some(true)
+    } else if JOB_RESULT_FAILURE_STATUSES
+        .iter()
+        .any(|known| status.eq_ignore_ascii_case(known))
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -478,10 +525,15 @@ async fn job_event_handler(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            // WI#1214: the worker states the outcome explicitly; carry it so the
+            // live Activity stream matches the persisted event. `None` stays
+            // unknown — the renderer must not infer success from `output`.
+            success: payload.data.get("success").and_then(|v| v.as_bool()),
         },
         "result" => SseEvent::JobResult {
             job_id: job_id_str,
             status: job_result_status(&payload.data),
+            success: job_result_success(&payload.data),
             session_id: payload
                 .data
                 .get("session_id")
