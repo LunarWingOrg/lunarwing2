@@ -1708,15 +1708,25 @@ mod tests {
             .await
             .expect("newest page");
         assert_eq!(newest.len(), 2);
-        assert_eq!(newest[0].id, 2);
-        assert_eq!(newest[1].id, 3);
+        let all_ids: Vec<i64> = db
+            .list_job_events(job_id, None)
+            .await
+            .expect("all events")
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            newest.iter().map(|e| e.id).collect::<Vec<_>>(),
+            all_ids[1..],
+            "the newest page ends at the newest row, ascending"
+        );
 
         let older = db
             .list_job_events_before(job_id, Some(newest[0].id), 2)
             .await
             .expect("older page");
         assert_eq!(older.len(), 1, "the cursor is exclusive");
-        assert_eq!(older[0].id, 1);
+        assert_eq!(older[0].id, all_ids[0], "the page continues below the cursor");
 
         // Another job's rows must never leak into a page.
         let other_id = uuid::Uuid::new_v4();
