@@ -3563,6 +3563,50 @@ mod tests {
         }
     }
 
+    // WI#1206 writer invariant. `clear_runtime_checkpoint` drops both
+    // checkpoint keys on every non-gate outcome, so the only recovery blob
+    // that can outlive its turn is the one a gate pause saves. The forced
+    // final-text turn spends `final_text_used` before its text-only request
+    // and resolves without dispatching actions, so it can never reach a gate
+    // pause. This drives a spent warning turn to its worst reply — a
+    // gate-pausing action — and pins that no pause happens and no row
+    // survives: no supported writer can persist a spent flag.
+    #[tokio::test]
+    async fn spent_warning_turn_cannot_persist_a_resumable_row() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            Ok(text_response("Let me check the workspace path first.")),
+            Ok(action_response("test_tool", "call_gate")),
+        ]));
+        let config = ThreadConfig {
+            max_iterations: 2,
+            ..ThreadConfig::default()
+        };
+        let (mut exec, _tx) =
+            make_loop_with_llm(llm.clone(), vec![Err(approval_gate("call_gate"))], config).await;
+        exec.thread.step_count = 2;
+
+        let outcome = exec.run().await.unwrap();
+
+        // Call 1 is the nudged warning turn; call 2 is the forced text-only
+        // turn. The scripted gate-pausing action was never dispatched, so the
+        // engine has no gate to pause on.
+        assert_eq!(llm.requests().len(), 2);
+        assert_eq!(llm.text_only(), [false, true]);
+        assert!(
+            !matches!(outcome, ThreadOutcome::GatePaused { .. }),
+            "{outcome:?}"
+        );
+        assert!(exec.thread.state.is_terminal(), "{:?}", exec.thread.state);
+        // The checkpoint that carried the spent flag dies with the turn, so
+        // no later turn can read a spent flag out of a saved row.
+        for key in [
+            RUNTIME_CHECKPOINT_METADATA_KEY,
+            INITIAL_PERSISTED_STATE_METADATA_KEY,
+        ] {
+            assert!(exec.thread.metadata.get(key).is_none(), "retained {key}");
+        }
+    }
+
     // WI#1196: a tool-intent slip as the warning's recovery reply must not
     // swallow the turn. The nudge reaches the model and the next plain
     // answer completes the thread instead of terminalising as no-progress.
