@@ -6,10 +6,16 @@ handlers with a stub transport, so a trailing notice must neither discard the
 live work of a pending question nor revive progress of a turn that has ended.
 """
 
+import mimetypes
+from pathlib import Path
+from urllib.parse import urlparse
+
 import pytest
+from playwright.async_api import async_playwright
 
 
 PENDING_STATES = ["Processing", "Retrying"]
+STATIC = Path(__file__).resolve().parents[3] / "src/channels/web/static"
 
 
 def _question(state="Processing", **overrides):
@@ -42,18 +48,54 @@ def _page(turns, has_more=False):
     return {"turns": turns, "has_more": has_more}
 
 
+@pytest.fixture(scope="session")
+async def reconnect_browser():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        yield browser
+        await browser.close()
+
+
 @pytest.fixture
-async def gateway_page(page):
+async def gateway_page(reconnect_browser):
     """A page whose EventSource is a controllable fake.
 
     app.js constructs `new EventSource(...)` and binds named listeners; the fake
     records them and exposes `window.__sseTarget.dispatch(type, payload)` so the
     scenarios drive the exact SSE contract without a live stream.
     """
+    context = await reconnect_browser.new_context(viewport={"width": 1280, "height": 720})
+    page = await context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+
+    async def route_request(route):
+        path = urlparse(route.request.url).path
+        if not path.startswith("/api/"):
+            asset = STATIC / (path.lstrip("/") or "index.html")
+            if asset.is_file() and asset.resolve().is_relative_to(STATIC):
+                await route.fulfill(path=asset, content_type=mimetypes.guess_type(str(asset))[0])
+            else:
+                await route.fulfill(status=404, body="Not found")
+            return
+        data = {}
+        if path == "/api/chat/threads":
+            data = {"threads": []}
+        elif path == "/api/chat/pending-gates":
+            data = {"gates": []}
+        elif path == "/api/settings":
+            data = {"settings": {}}
+        await route.fulfill(json=data)
+
+    await page.route("http://reconnect.test/**", route_request)
     await page.add_init_script(
         """
         class FakeEventSource {
-          constructor(url) { this.url = url; this._listeners = {}; window.__sseTarget = this; }
+          constructor(url) {
+            this.url = url;
+            this._listeners = {};
+            if (url.includes('/api/chat/events')) window.__sseTarget = this;
+          }
           addEventListener(type, fn) { (this._listeners[type] = this._listeners[type] || []).push(fn); }
           removeEventListener(type, fn) {
             const arr = this._listeners[type] || [];
@@ -69,9 +111,13 @@ async def gateway_page(page):
         window.EventSource = FakeEventSource;
         """
     )
-    await page.reload()
+    await page.goto("http://reconnect.test/")
+    await page.locator("#token-input").fill("reconnect-test-token")
+    await page.locator("#auth-connect-btn").click()
     await page.wait_for_selector("#auth-screen", state="hidden", timeout=15000)
-    return page
+    yield page
+    await context.close()
+    assert not errors, errors
 
 
 # One page-side driver for every scenario. `spec` carries the queued pages, the
@@ -81,11 +127,19 @@ _DRIVER = """
 async (spec) => {
   const container = document.getElementById('chat-messages');
   const realFetch = window.fetch;
+  let sentBody = null;
   window.__pages = spec.pages.map((p) => p.body);
   window.__heldOnce = false;
   window.__releasePage = null;
   window.fetch = (url, opts) => {
     const u = String(url);
+    if (u.includes('/api/chat/send')) {
+      sentBody = JSON.parse(opts.body);
+      return Promise.resolve({
+        ok: true, status: 202,
+        json: () => Promise.resolve({ message_id: 'sent-message', status: 'accepted' }),
+      });
+    }
     if (!u.includes('/api/chat/history')) return realFetch(url, opts);
     const next = window.__pages.shift();
     if (!next) return Promise.reject(new Error('no queued history page'));
@@ -94,7 +148,7 @@ async (spec) => {
     });
     // Only the first page is held: the page a stale response is replaced with
     // answers immediately.
-    if (!spec.hold || window.__heldOnce) return answer();
+    if (!spec.hold || window.__heldOnce || window.__preloading) return answer();
     window.__heldOnce = true;
     return new Promise((resolve) => { window.__releasePage = () => resolve(answer()); });
   };
@@ -104,12 +158,17 @@ async (spec) => {
     live: container.querySelector('.activity-live-work-output')?.textContent || null,
     streaming: !!container.querySelector('.activity-live-work[data-streaming="true"]'),
     thinking: container.querySelector('.activity-thinking-text')?.textContent || null,
-    assistants: [...container.querySelectorAll('.message.assistant .message-content')].map((e) => e.textContent),
+    assistants: [...container.querySelectorAll('.message.assistant .message-content')].map((e) => e.textContent.trim()),
     users: [...container.querySelectorAll('.message.user .message-content')].map((e) => e.textContent),
     snapshotKept: _streamSnapshots.has('T1'),
+    responseRendered: didRenderResponse('T1'),
   });
   const fire = (events) => {
-    for (const ev of events || []) window.__sseTarget.dispatch(ev.type, ev.data);
+    for (const ev of events || []) {
+      const data = { ...ev.data };
+      if (data.client_turn_id === '$sent') data.client_turn_id = sentBody.client_turn_id;
+      window.__sseTarget.dispatch(ev.type, data);
+    }
   };
 
   finalizeActivityGroup();
@@ -118,26 +177,43 @@ async (spec) => {
   _foregroundQuestionByThread.clear();
   _liveEpochByThread.clear();
   _pendingClientTurnByThread.clear();
+  _liveNoticesByThread.clear();
+  _historyNoticeKeysByThread.clear();
+  _responseRenderedAt.clear();
   _pageSettledReply = null;
   container.replaceChildren();
   currentThreadId = 'T1';
 
-  if (spec.stream) {
+  const startStream = () => {
     getOrCreateStreamingMessage('T1');
     _streamBuffer = 'rendered ';
     flushStreamBuffer();
     _streamBuffer = 'suffix';
-  }
-  if (spec.pendingTurnId) _pendingClientTurnByThread.set('T1', spec.pendingTurnId);
+  };
+  if (spec.stream && !spec.send) startStream();
 
   // A page that is already on screen before the scenario's own load.
   if (spec.preload) {
+    window.__preloading = true;
     window.__pages = [spec.preload];
     loadHistory();
     await settle(20);
+    window.__preloading = false;
     window.__pages = spec.pages.map((p) => p.body);
   }
 
+  if (spec.send) {
+    document.getElementById('chat-input').value = spec.send;
+    const sentAt = Date.now();
+    sendMessage();
+    // The server row is newer than the send; never guess the generated turn ID.
+    for (const body of window.__pages) {
+      for (const turn of body.turns) {
+        if (turn.started_at === '$sent') turn.started_at = new Date(sentAt + 100).toISOString();
+      }
+    }
+    if (spec.stream) startStream();
+  }
   fire(spec.beforeLoad);
   loadHistory(spec.cursor ? spec.cursor.before : undefined, spec.cursor ? spec.cursor.id : undefined);
   fire(spec.duringLoad);
@@ -148,7 +224,18 @@ async (spec) => {
   if (window.__releasePage) { window.__releasePage(); window.__releasePage = null; }
   await settle(25);
   await settle(25);
-  return { mid, end: read() };
+  const loaded = read();
+  fire(spec.afterLoad);
+  await settle(spec.waitAfter || 20);
+  const refreshed = [];
+  for (const body of spec.refresh || []) {
+    window.__pages = [body];
+    loadHistory();
+    await settle(25);
+    refreshed.push(read());
+  }
+  window.fetch = realFetch;
+  return { mid, loaded, end: read(), refreshed };
 }
 """
 
@@ -331,19 +418,155 @@ async def test_page_landing_after_the_live_answer_neither_erases_nor_doubles_it(
     assert result["end"]["thinking"] is None
 
 
-async def test_page_already_carrying_the_answer_does_not_double_the_live_reply(gateway_page):
+@pytest.mark.parametrize("local_send", [True, False])
+@pytest.mark.parametrize("notice", [True, False])
+async def test_page_already_carrying_the_answer_does_not_double_the_live_reply(
+    gateway_page, local_send, notice,
+):
     """The reply is written to history before it is delivered, so it renders once."""
     result = await gateway_page.evaluate(
         _DRIVER,
         {
             "stream": True,
-            "pendingTurnId": "t1",
-            "pages": [{"body": _page([_question("Completed", response="the answer"), _notice(1)])}],
+            "send": "the question" if local_send else None,
+            "preload": _page([_question()]) if not local_send else None,
+            "pages": [{"body": _page([
+                _question("Completed", response="the answer", started_at="$sent")
+                if local_send else _question("Completed", response="the answer"),
+                _notice(1),
+            ])}],
+            "afterLoad": (
+                [{"type": "response", "data": {"thread_id": "T1", "content": "mission notice"}}]
+                if notice else []
+            ) + [
+                {"type": "status", "data": {"thread_id": "T1", "message": "Done"}},
+                {"type": "response", "data": {
+                    "thread_id": "T1", "content": "the answer", "message_id": "m1",
+                    "client_turn_id": "$sent" if local_send else "another-client",
+                }},
+            ],
         },
     )
 
     assert result["end"]["assistants"].count("the answer") == 1
     assert result["end"]["assistants"].count("notice 1") == 1
+    assert result["end"]["assistants"].count("mission notice") == int(notice)
+    assert result["end"]["responseRendered"] is True
+
+
+@pytest.mark.parametrize("same_question", [True, False])
+@pytest.mark.parametrize("same_answer", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_previous_answer_cannot_settle_a_new_local_send(
+    gateway_page, same_question, same_answer, stream,
+):
+    previous = _question("Completed", response="previous answer")
+    content = "the question" if same_question else "a new question"
+    answer = "previous answer" if same_answer else "new answer"
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": _page([previous]),
+            "send": content,
+            "stream": stream,
+            "pages": [{"body": _page([previous, _notice(1)])}],
+            "afterLoad": [
+                {"type": "status", "data": {"thread_id": "T1", "message": "Done"}},
+                {"type": "response", "data": {
+                    "thread_id": "T1", "content": answer, "message_id": "sent-message",
+                    "client_turn_id": "$sent",
+                }},
+            ],
+            "waitAfter": 1600,
+        },
+    )
+
+    assert result["end"]["assistants"] == ["previous answer", "notice 1", answer]
+    assert result["end"]["responseRendered"] is True
+    assert result["end"]["thinking"] is None
+    assert result["end"]["streaming"] is False
+    if stream:
+        assert result["loaded"]["live"] == "rendered suffix"
+        assert result["loaded"]["streaming"] is True
+
+
+@pytest.mark.parametrize("same_question", [True, False])
+async def test_current_history_answer_dedupes_when_previous_answer_is_identical(
+    gateway_page, same_question,
+):
+    previous = _question("Completed", response="same answer")
+    content = "the question" if same_question else "a new question"
+    current = _question(
+        "Completed", user_input=content, response="same answer", started_at="$sent",
+    )
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": _page([previous]),
+            "send": content,
+            "pages": [{"body": _page([previous, current])}],
+            "afterLoad": [{"type": "response", "data": {
+                "thread_id": "T1", "content": "same answer", "message_id": "sent-message",
+                "client_turn_id": "$sent",
+            }}],
+        },
+    )
+
+    assert result["loaded"]["assistants"] == ["same answer", "same answer"]
+    assert result["end"]["assistants"] == ["same answer", "same answer"]
+    assert result["end"]["users"] == ["the question", content]
+
+
+@pytest.mark.parametrize("state", PENDING_STATES)
+async def test_notice_preserves_history_only_pending_indicator(gateway_page, state):
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "pages": [{"body": _page([_question(state)])}],
+            "afterLoad": [{"type": "response", "data": {
+                "thread_id": "T1", "content": "mission notice",
+            }}],
+        },
+    )
+
+    assert result["loaded"]["thinking"] is not None
+    assert result["end"]["thinking"] == result["loaded"]["thinking"]
+    assert result["end"]["assistants"] == ["mission notice"]
+    assert result["end"]["responseRendered"] is False
+
+
+@pytest.mark.parametrize("equal_timestamps", [True, False])
+async def test_live_notice_occurrences_survive_stale_pages_until_persisted(
+    gateway_page, equal_timestamps,
+):
+    old = _notice(1)
+    first_new = {**old, "started_at": old["started_at"] if equal_timestamps else "2026-12-18T10:00:06Z"}
+    second_new = {**old, "started_at": old["started_at"] if equal_timestamps else "2026-12-18T10:00:07Z"}
+    pending = _question()
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": _page([pending, old]),
+            "hold": True,
+            "pages": [{"body": _page([pending, old])}],
+            "duringLoad": [
+                {"type": "response", "data": {"thread_id": "T1", "content": "notice 1"}},
+                {"type": "response", "data": {"thread_id": "T1", "content": "notice 1"}},
+            ],
+            "refresh": [
+                _page([pending, old]),
+                _page([pending, old, first_new]),
+                _page([pending, old, first_new]),
+                _page([pending, old, first_new, second_new]),
+                _page([pending, old, first_new, second_new]),
+            ],
+        },
+    )
+
+    for snapshot in [result["loaded"], *result["refreshed"]]:
+        assert snapshot["assistants"] == ["notice 1"] * 3
+        assert snapshot["thinking"] is not None
+        assert snapshot["responseRendered"] is False
 
 
 async def test_uncorrelated_notice_does_not_end_the_foreground_turn(gateway_page):
@@ -365,10 +588,11 @@ async def test_uncorrelated_notice_does_not_end_the_foreground_turn(gateway_page
     assert result["mid"]["streaming"] is True
     assert "mission notice" in result["mid"]["assistants"]
 
-    # Once the page lands its own notice row is authoritative, and the pending
-    # question still restores its full live text.
+    # Persistence may lag the broadcast: preserve the actual live notice too.
     assert result["end"]["live"] == "rendered suffix"
     assert result["end"]["assistants"].count("notice 1") == 1
+    assert result["end"]["assistants"].count("mission notice") == 1
+    assert result["end"]["responseRendered"] is False
 
 
 async def test_correlated_reply_still_ends_the_foreground_turn(gateway_page):

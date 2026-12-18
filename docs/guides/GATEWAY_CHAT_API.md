@@ -497,6 +497,19 @@ Durable V2 history shows an in-flight turn as `Failed`; `user_input` is the
 effective content (with an `<attachment>` block for images); history carries
 no `message_id` or `client_turn_id`.
 
+The browser reconciles foreground progress from the newest question, not from
+trailing standalone notices. A local send's ID alone cannot associate it with
+a history answer: deduplication also checks the submitted question, a new
+`started_at` at or after the local send, and matching response text. Without
+that evidence (including clock skew or transformed attachment text), SSE is
+rendered rather than discarded. For history-only turns, deduplication requires
+the same question to transition from pending to answered.
+
+Uncorrelated notices neither finish foreground progress nor consume a pending
+reply's deduplication guard. Since notices can be broadcast before persistence,
+the browser retains each live occurrence across history refreshes until a new
+standalone row accounts for it; an already-seen equal-text row does not count.
+
 ## Inputs a client must not send as chat
 
 - `/quit`, `/exit`, `/shutdown`: refused by the daemon for the `gateway` (and
