@@ -8229,40 +8229,60 @@ FINAL("unreached")
         );
     }
 
-    // WI#1219: the helper's own bool contract, exercised directly against the
-    // real orchestrator body. The negative controls snapshot the raw input
-    // (a pre-normalised blob hides their mutations) and the retry shape is
-    // checked on its second call too, which must be a no-op.
+    // WI#1219: evaluate each literal twice so even nested mutations are visible.
+    // Normalizing the fixtures first would hide added defaults and migrations.
     #[test]
-    fn consume_final_text_recovery_reports_whether_a_retry_was_consumed() {
+    fn consume_final_text_recovery_leaves_raw_state_untouched_without_a_retry() {
+        for input in [
+            "{}",
+            "{RECOVERY_STATE_KEY: None}",
+            "{RECOVERY_STATE_KEY: {}}",
+            r#"{RECOVERY_STATE_KEY: {"pending_model_error": {"kind": "transient"}}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": 0,
+                                    "pending_model_error": {"kind": "transient"}}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
+                                    "pending_model_error": "not-a-dict"}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
+                                    "pending_model_error": None,
+                                    "model_recovery_attempted": True,
+                                    "last_failed_categories": ["timeout"]}}"#,
+        ] {
+            let body = format!(
+                r#"
+state = {input}
+before = {input}
+consumed = consume_final_text_recovery(state)
+FINAL(consumed is False and state == before)
+"#
+            );
+            assert!(eval_python_body_bool(&body), "expected a no-op for {input}");
+        }
+    }
+
+    #[test]
+    fn consume_final_text_recovery_consumes_a_retry_only_once() {
         assert!(eval_python_body_bool(
             r#"
-empty = {}
-consumed_empty = consume_final_text_recovery(empty)
+def retry_state(pending, attempts):
+    return {RECOVERY_STATE_KEY: {
+        "schema_version": RECOVERY_SCHEMA_VERSION,
+        "pending_model_error": pending,
+        "model_recovery_attempts": attempts,
+        "model_recovery_total_attempts": 2,
+    }}
 
-non_dict = {RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
-                                 "pending_model_error": "not-a-dict"}}
-before = non_dict[RECOVERY_STATE_KEY]["pending_model_error"]
-consumed_non_dict = consume_final_text_recovery(non_dict)
-after = non_dict[RECOVERY_STATE_KEY]["pending_model_error"]
-
-retry = {RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
-                              "pending_model_error": {"kind": "transient",
-                                                      "instruction": "retry"},
-                              "model_recovery_attempts": 1,
-                              "model_recovery_total_attempts": 1}}
+retry = retry_state({"kind": "transient", "instruction": "retry"}, 1)
+expected = retry_state(None, 0)
+ensure_failure_recovery(expected)
 consumed_retry = consume_final_text_recovery(retry)
+cleared = retry == expected
 second_call = consume_final_text_recovery(retry)
 
 FINAL(
-    consumed_empty is False
-    and consumed_non_dict is False
-    and before == "not-a-dict" and after == "not-a-dict"
-    and consumed_retry is True
+    consumed_retry is True and cleared
     and second_call is False
-    and retry[RECOVERY_STATE_KEY]["pending_model_error"] is None
-    and retry[RECOVERY_STATE_KEY]["model_recovery_attempts"] == 0
-    and retry[RECOVERY_STATE_KEY]["model_recovery_total_attempts"] == 1
+    and retry == expected
 )
 "#
         ));

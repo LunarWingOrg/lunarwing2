@@ -953,11 +953,19 @@ def sanitize_failure_category(category):
     return category if category in FAILURE_CATEGORIES else ""
 
 
-def ensure_failure_recovery(state):
-    """Load bounded recovery accounting, replacing malformed state safely."""
+def current_failure_recovery(state):
+    """Read current-schema recovery state without initializing or migrating it."""
     recovery = state.get(RECOVERY_STATE_KEY)
     if (not isinstance(recovery, dict)
             or recovery.get("schema_version") != RECOVERY_SCHEMA_VERSION):
+        return None
+    return recovery
+
+
+def ensure_failure_recovery(state):
+    """Load bounded recovery accounting, replacing malformed state safely."""
+    recovery = current_failure_recovery(state)
+    if recovery is None:
         recovery = {
             "schema_version": RECOVERY_SCHEMA_VERSION,
             "terminal_attempted": [],
@@ -1286,17 +1294,18 @@ def record_final_text_model_recovery(state, response, goal, context):
 
 
 def consume_final_text_recovery(state):
-    """Report a delivered ladder retry on the forced final-text turn.
+    """Consume a delivered final-text retry and signal whether to checkpoint.
 
-    Returns whether a pending retry was actually consumed, mirroring
-    activate_delivered_recovery, so the caller can gate the post-success
-    checkpoint on it (WI#1219). A value-less return made that guard dead
-    code: the side effects landed but the checkpoint never ran.
+    A False return must leave the raw checkpoint untouched, so only normalize
+    recovery accounting after finding a pending retry (WI#1219).
     """
-    recovery = ensure_failure_recovery(state)
+    recovery = current_failure_recovery(state)
+    if recovery is None:
+        return False
     pending = recovery.get("pending_model_error")
     if not isinstance(pending, dict):
         return False
+    recovery = ensure_failure_recovery(state)
     recovery["pending_model_error"] = None
     recovery["model_recovery_attempts"] = 0
     __emit_event__("model_recovery", failure_kind=pending.get("kind", "internal"),

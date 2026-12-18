@@ -537,6 +537,12 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   run a queued text request. If it fails, the engine emits the typed failure
   with the existing attempt count, without charging or announcing another
   retry (WI#1205).
+- When the engine accepts a forced text-only retry's answer, it clears the
+  pending error, resets the consecutive attempt count and checkpoints those
+  changes before appending the answer. The retry still counts toward the
+  lifetime limit. Without a pending retry in the current schema,
+  `consume_final_text_recovery` leaves the state untouched and the engine
+  skips this extra checkpoint (WI#1219).
 - Mid-stream transport failures (`transient`, `unavailable`) remain recoverable
   after partial text has been streamed (WI#244). The failed response never
   reaches assistant-history or action commitment, so retrying cannot execute
