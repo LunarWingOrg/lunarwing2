@@ -2549,10 +2549,13 @@ function removeHistorySkeleton() {
   container.querySelectorAll('.skeleton-container').forEach((el) => el.remove());
 }
 
-function loadHistory(before, beforeId) {
+function loadHistory(before, beforeId, options) {
   clearSuggestionChips();
   const requestedThreadId = currentThreadId;
   const requestSequence = ++_historyRequestSequence;
+  // A refresh of what is already on screen must not blank it: the replacement
+  // page arrives in one mutation, and nothing is lost if it never does.
+  const preserveDom = !!(options && options.preserveDom);
   let historyUrl = '/api/chat/history?limit=50';
   if (currentThreadId) {
     historyUrl += '&thread_id=' + encodeURIComponent(currentThreadId);
@@ -2576,7 +2579,7 @@ function loadHistory(before, beforeId) {
   const requestEpoch = liveEpoch(requestedThreadId);
 
   // Show skeleton while loading (only for fresh loads)
-  if (!isPaginating) {
+  if (!isPaginating && !preserveDom) {
     _lastMessageDate = null;
     if (!preserveActiveStream) {
       _chatAutoScroll = true;
@@ -2598,9 +2601,10 @@ function loadHistory(before, beforeId) {
       removeHistorySkeleton();
       // Ask again for a page that describes the turn as it is now, so a reply
       // rendered while this page was in flight is neither erased nor doubled.
+      // Keep the DOM until that page lands.
       if (_historyStaleRetries >= HISTORY_STALE_RETRY_LIMIT) return;
       _historyStaleRetries += 1;
-      loadHistory();
+      loadHistory(undefined, undefined, { preserveDom: true });
       return;
     }
     const container = document.getElementById('chat-messages');
