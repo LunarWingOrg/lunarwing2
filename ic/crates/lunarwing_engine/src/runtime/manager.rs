@@ -16,8 +16,8 @@ use crate::capability::policy::PolicyEngine;
 use crate::capability::registry::CapabilityRegistry;
 use crate::executor::ExecutionLoop;
 use crate::executor::loop_engine::{
-    INITIAL_PERSISTED_STATE_METADATA_KEY, RUNTIME_CHECKPOINT_METADATA_KEY,
-    thread_has_safe_checkpoint,
+    INFLIGHT_EFFECT_METADATA_KEY, INITIAL_PERSISTED_STATE_METADATA_KEY,
+    RUNTIME_CHECKPOINT_METADATA_KEY, thread_has_safe_checkpoint,
 };
 use crate::executor::orchestrator::RECOVERY_STATE_KEY;
 use crate::runtime::messaging::{
@@ -945,6 +945,7 @@ impl ThreadManager {
             {
                 metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
                 metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+                metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
             }
             let terminal_event = exec.thread.events.iter().rev().find_map(|event| {
                 matches!(
@@ -1198,6 +1199,7 @@ impl ThreadManager {
         if let Some(metadata) = thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.store.save_thread(&thread).await?;
         if let Err(error) = self
@@ -1256,6 +1258,7 @@ impl ThreadManager {
         if let Some(metadata) = thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.store.save_thread(&thread).await?;
         if let Err(error) = self
@@ -1646,6 +1649,7 @@ impl ThreadManager {
         if let Some(metadata) = thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.store.save_thread(thread).await?;
         if let Err(error) = self
@@ -4453,7 +4457,8 @@ mod tests {
                 "persisted_state": {"last_return": 7},
                 "nudge_count": 0,
                 "consecutive_errors": 0,
-                "compaction_count": 0
+                "compaction_count": 0,
+                "origin": "in_run"
             }
         });
         store.save_thread(&running).await.unwrap();
@@ -4468,6 +4473,75 @@ mod tests {
             !saved.is_failed_by_restart(),
             "checkpoint-resumable threads are not restart failures"
         );
+    }
+
+    // WI#1215: a thread whose only checkpoint is the spawn seed never
+    // recorded any progress. Resuming it would replay whatever the dead
+    // process had already done, so the sweep must fail it as interrupted.
+    #[tokio::test]
+    async fn recover_all_threads_global_fails_a_payload_seed_instead_of_resuming_it() {
+        let store = Arc::new(MockStore::new());
+        let project = ProjectId::new();
+
+        let mut seeded = Thread::new(
+            "seeded",
+            ThreadType::Mission,
+            project,
+            "test-user",
+            ThreadConfig::default(),
+        );
+        seeded.transition_to(ThreadState::Running, None).unwrap();
+        seeded.metadata = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+                "nudge_count": 0,
+                "consecutive_errors": 0,
+                "compaction_count": 0
+            }
+        });
+        store.save_thread(&seeded).await.unwrap();
+
+        let mgr = make_manager_with_store(MockLlm::text("ignored"), Arc::clone(&store));
+        let recovered = mgr.recover_all_threads_global().await.unwrap();
+
+        assert_eq!(recovered, vec![seeded.id]);
+        let saved = store.load_thread(seeded.id).await.unwrap().unwrap();
+        assert_eq!(saved.state, ThreadState::Failed);
+        assert!(saved.is_failed_by_restart());
+    }
+
+    // WI#1215: an effect that started but was never recorded leaves the
+    // thread's outcome unknown. Even a run-progress checkpoint must not
+    // resume such a thread.
+    #[tokio::test]
+    async fn recover_all_threads_global_fails_a_thread_with_an_unrecorded_effect() {
+        let store = Arc::new(MockStore::new());
+        let project = ProjectId::new();
+
+        let mut in_flight = Thread::new(
+            "in flight",
+            ThreadType::Mission,
+            project,
+            "test-user",
+            ThreadConfig::default(),
+        );
+        in_flight.transition_to(ThreadState::Running, None).unwrap();
+        in_flight.metadata = serde_json::json!({
+            "inflight_effect": true,
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run"
+            }
+        });
+        store.save_thread(&in_flight).await.unwrap();
+
+        let mgr = make_manager_with_store(MockLlm::text("ignored"), Arc::clone(&store));
+        let recovered = mgr.recover_all_threads_global().await.unwrap();
+
+        assert_eq!(recovered, vec![in_flight.id]);
+        let saved = store.load_thread(in_flight.id).await.unwrap().unwrap();
+        assert_eq!(saved.state, ThreadState::Failed);
+        assert!(saved.is_failed_by_restart());
     }
 
     #[tokio::test]
@@ -4486,10 +4560,11 @@ mod tests {
         research.metadata = serde_json::json!({
             "user_id": "owner",
             "runtime_checkpoint": {
-                "persisted_state": {},
+                "persisted_state": {"last_return": 3},
                 "nudge_count": 0,
                 "consecutive_errors": 0,
-                "compaction_count": 0
+                "compaction_count": 0,
+                "origin": "in_run"
             }
         });
         research
@@ -4506,6 +4581,36 @@ mod tests {
 
         let outcome = mgr.join_thread(research.id).await.unwrap();
         assert!(matches!(outcome, ThreadOutcome::Completed { .. }));
+    }
+
+    // WI#1215: a suspended research thread holding only a spawn seed has no
+    // recorded progress to continue from.
+    #[tokio::test]
+    async fn resume_background_threads_skips_a_suspended_seed_only_thread() {
+        let store = Arc::new(MockStore::new());
+        let project = ProjectId::new();
+
+        let mut research = Thread::new(
+            "background research",
+            ThreadType::Research,
+            project,
+            "test-user",
+            ThreadConfig::default(),
+        );
+        research.transition_to(ThreadState::Running, None).unwrap();
+        research.metadata = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+            }
+        });
+        research
+            .transition_to(ThreadState::Suspended, None)
+            .unwrap();
+        store.save_thread(&research).await.unwrap();
+
+        let mgr = make_manager_with_store(MockLlm::text("done"), Arc::clone(&store));
+        let resumed = mgr.resume_background_threads(project).await.unwrap();
+        assert!(resumed.is_empty());
     }
 
     // Skill selection and injection tests are in tests/engine_v2_skill_codeact.rs

@@ -144,32 +144,19 @@ fn interrupted_orchestrator_result(
 async fn mark_effect_inflight(
     thread: &mut Thread,
     store: Option<&Arc<dyn Store>>,
-    total_tokens: TokenUsage,
-) -> Result<(), OrchestratorResult> {
+) -> Result<(), EngineError> {
     let Some(store) = store else {
         return Ok(());
     };
-    super::loop_engine::stamp_inflight_effect(&**store, thread)
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                thread_id = %thread.id,
-                %error,
-                "failed to record an in-flight effect before executing it"
-            );
-            interrupted_orchestrator_result(
-                thread,
-                total_tokens,
-                "interrupted: an external effect could not be recorded before it ran",
-            )
-            .unwrap_or_else(|transition_error| OrchestratorResult {
-                outcome: ThreadOutcome::Failed {
-                    kind: ThreadFailureKind::Interrupted,
-                    error: transition_error.to_string(),
-                },
-                tokens_used: total_tokens,
-            })
-        })
+    let result = super::loop_engine::stamp_inflight_effect(&**store, thread).await;
+    if let Err(error) = &result {
+        tracing::warn!(
+            thread_id = %thread.id,
+            %error,
+            "failed to record an in-flight effect before executing it"
+        );
+    }
+    result
 }
 
 /// Extract source_channel from thread metadata (set by ConversationManager).
@@ -593,10 +580,14 @@ pub async fn execute_orchestrator(
 
                     // __execute_code_step__(code, state)
                     "__execute_code_step__" => {
-                        if let Err(interrupted) =
-                            mark_effect_inflight(thread, store, total_tokens).await
-                        {
-                            return Ok(interrupted);
+                        if let Err(error) = mark_effect_inflight(thread, store).await {
+                            return interrupted_orchestrator_result(
+                                thread,
+                                total_tokens,
+                                &format!(
+                                    "interrupted: an external effect could not be recorded before it ran ({error})"
+                                ),
+                            );
                         }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_code_step(
@@ -626,10 +617,14 @@ pub async fn execute_orchestrator(
 
                     // __execute_action__(name, params, call_id=...)
                     "__execute_action__" => {
-                        if let Err(interrupted) =
-                            mark_effect_inflight(thread, store, total_tokens).await
-                        {
-                            return Ok(interrupted);
+                        if let Err(error) = mark_effect_inflight(thread, store).await {
+                            return interrupted_orchestrator_result(
+                                thread,
+                                total_tokens,
+                                &format!(
+                                    "interrupted: an external effect could not be recorded before it ran ({error})"
+                                ),
+                            );
                         }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_action(
@@ -656,10 +651,14 @@ pub async fn execute_orchestrator(
 
                     // __execute_actions_parallel__(calls)
                     "__execute_actions_parallel__" => {
-                        if let Err(interrupted) =
-                            mark_effect_inflight(thread, store, total_tokens).await
-                        {
-                            return Ok(interrupted);
+                        if let Err(error) = mark_effect_inflight(thread, store).await {
+                            return interrupted_orchestrator_result(
+                                thread,
+                                total_tokens,
+                                &format!(
+                                    "interrupted: an external effect could not be recorded before it ran ({error})"
+                                ),
+                            );
                         }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_actions_parallel(

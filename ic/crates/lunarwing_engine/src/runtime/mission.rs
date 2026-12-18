@@ -8495,10 +8495,11 @@ mod tests {
         thread.transition_to(ThreadState::Running, None).unwrap();
         thread.metadata = serde_json::json!({
             "runtime_checkpoint": {
-                "persisted_state": {},
+                "persisted_state": {"last_return": 7},
                 "nudge_count": 0,
                 "consecutive_errors": 0,
-                "compaction_count": 0
+                "compaction_count": 0,
+                "origin": "in_run"
             }
         });
         thread.transition_to(ThreadState::Suspended, None).unwrap();
@@ -8516,6 +8517,37 @@ mod tests {
 
         let resumed = mgr.resume_recoverable_threads().await.unwrap();
         assert_eq!(resumed, vec![thread.id]);
+    }
+
+    // WI#1215: a suspended mission thread whose only checkpoint is the
+    // spawn seed cannot be resumed without replaying the dead run's work.
+    #[tokio::test]
+    async fn resume_recoverable_threads_skips_a_payload_seed_checkpoint() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let project = ProjectId::new();
+
+        let mut mission = Mission::new(project, "bob", "seeded", "goal", MissionCadence::Manual);
+        let mut thread = Thread::new(
+            "seeded",
+            ThreadType::Mission,
+            project,
+            "bob",
+            ThreadConfig::default(),
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        thread.metadata = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+            }
+        });
+        thread.transition_to(ThreadState::Suspended, None).unwrap();
+        mission.record_thread(thread.id);
+        store.save_thread(&thread).await.unwrap();
+        store.save_mission(&mission).await.unwrap();
+        mgr.bootstrap_project(project).await.unwrap();
+
+        assert!(mgr.resume_recoverable_threads().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -14893,7 +14925,10 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
             ThreadConfig::default(),
         );
         thread.state = ThreadState::Suspended;
-        thread.metadata = serde_json::json!({ "runtime_checkpoint": { "persisted_state": {} } });
+        thread.metadata = serde_json::json!({ "runtime_checkpoint": {
+            "persisted_state": { "last_return": 7 },
+            "origin": "in_run"
+        } });
         mission.thread_history.push(thread.id);
         mission.metadata = serde_json::json!({ PENDING_SHUTDOWN_INTERRUPTION_KEY: {
             "thread_id": thread.id,
