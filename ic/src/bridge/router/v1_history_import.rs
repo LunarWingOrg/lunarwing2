@@ -123,7 +123,11 @@ pub(crate) async fn import_v1_history_if_needed(
     // many instead of loading the whole v1 conversation first.
     let limit = lunarwing_engine::types::conversation::MAX_CONVERSATION_ENTRIES as i64;
     let rows = match db
-        .list_conversation_messages_paginated(v1_conversation_id, Some(cutoff), limit)
+        .list_conversation_messages_paginated(
+            v1_conversation_id,
+            Some(crate::history::MessageCursor::new(cutoff, Uuid::nil())),
+            limit,
+        )
         .await
     {
         Ok((rows, _has_more)) => rows,

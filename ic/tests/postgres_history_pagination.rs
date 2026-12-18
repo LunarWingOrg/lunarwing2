@@ -160,12 +160,13 @@ async fn test_history_pagination_reaches_older_turns_across_boundary() {
 async fn test_history_pagination_keeps_equal_timestamp_rows() {
     let db = test_backend().await;
 
-    let mut expected: Vec<(String, String)> = Vec::new();
-    expected.push((USER_ROLE.to_string(), "oldest question".to_string()));
-    expected.push((ASSISTANT_ROLE.to_string(), "oldest answer".to_string()));
-    expected.push((USER_ROLE.to_string(), "tied first".to_string()));
-    expected.push((USER_ROLE.to_string(), "tied second".to_string()));
-    expected.push((ASSISTANT_ROLE.to_string(), "answer".to_string()));
+    let mut expected: Vec<(String, String)> = vec![
+        (USER_ROLE.to_string(), "oldest question".to_string()),
+        (ASSISTANT_ROLE.to_string(), "oldest answer".to_string()),
+        (USER_ROLE.to_string(), "tied first".to_string()),
+        (USER_ROLE.to_string(), "tied second".to_string()),
+        (ASSISTANT_ROLE.to_string(), "answer".to_string()),
+    ];
     for i in 0..24 {
         expected.push((USER_ROLE.to_string(), format!("q{i}")));
         expected.push((ASSISTANT_ROLE.to_string(), format!("a{i}")));
