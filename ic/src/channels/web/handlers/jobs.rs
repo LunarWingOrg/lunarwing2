@@ -973,14 +973,21 @@ pub async fn jobs_events_handler(
         .unwrap_or(DEFAULT_EVENT_PAGE)
         .clamp(1, MAX_EVENT_PAGE);
 
-    let events = store
-        .list_job_events_before(job_id, query.before, limit)
+    // Read one row past the page: its presence — not a full page — is what
+    // proves older rows exist, so a final full page never advertises a
+    // follow-up request that comes back empty.
+    let mut events = store
+        .list_job_events_before(job_id, query.before, limit + 1)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // A full page may or may not have older rows behind it; the client pages
-    // again with this cursor when `has_more` is set.
-    let next_before = if events.len() as i64 >= limit {
+    // The probe row is the oldest of the ascending result. Drop it and continue
+    // from the smallest retained row id, so the walk neither repeats nor skips.
+    let has_more = events.len() as i64 > limit;
+    if has_more {
+        events.remove(0);
+    }
+    let next_before = if has_more {
         events.first().map(|e| e.id)
     } else {
         None

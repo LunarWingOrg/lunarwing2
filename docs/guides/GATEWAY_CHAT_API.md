@@ -336,7 +336,10 @@ lifetime. The response is `{"job_id", "events", "has_more", "next_before"}`.
 exist and `next_before` is the **smallest row `id` of this page** — an
 exclusive cursor on the database row id, never on `event_id`. Repeat the
 request with `?before=<next_before>` to walk backwards; `limit` may be
-combined with it. A page that is not full always reports `has_more: false`.
+combined with it. `has_more` is exact, not inferred from the page length: the
+handler reads one row past the page and reports `true` only when that row
+exists, so a final page that happens to be full reports `has_more: false`
+instead of promising an empty follow-up request.
 The cursor is exclusive and independent of display order, because a terminal
 result can be persisted before rows that display earlier: a silent cutoff by
 row id would hide it from a returning user. Ownership is re-checked on every
