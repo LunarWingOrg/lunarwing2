@@ -625,6 +625,16 @@ successful model response, and retained when approval/authentication resume
 discards rest of live checkpoint. Terminal cleanup removes it with normal
 runtime checkpoint state.
 
+The spent flag (`final_text_used`) has no persisted writer. The forced
+final-text turn spends it before its text-only request and resolves without
+dispatching actions, so it cannot reach a gate pause, and every non-gate
+outcome drops both checkpoint keys. A gate-paused row — the only recovery blob
+that outlives its turn, and the one `resume_thread` re-inserts verbatim under
+`initial_persisted_state` — therefore always carries the flag unspent, and a
+resume clears `gate_paused` and `active_terminal` alongside it. A thread
+consequently reaches a second terminal class from an unspent state, not a
+spent one. `spent_warning_turn_cannot_persist_a_resumable_row` pins this.
+
 ## Capability Leases
 
 Threads don't have static permissions. Instead, they receive **leases** -- scoped, time-limited, use-limited grants:
