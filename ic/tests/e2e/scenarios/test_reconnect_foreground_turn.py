@@ -860,3 +860,80 @@ async def test_another_conversation_survives_a_stale_response(gateway_page):
 
     assert "notice 1" not in result["end"]["assistants"]
     assert result["end"]["live"] == "rendered "
+
+
+@pytest.mark.parametrize("delivery", ["before_load", "during_request", "after_paging", "both"])
+@pytest.mark.parametrize("count", [49, 50, 51])
+async def test_older_page_consumes_its_live_notice_copy(gateway_page, delivery, count):
+    """An older page's row must consume its live copy, leaving one occurrence."""
+    ids = [f"notice-{i}" for i in range(count)]
+    first_page = _page([_question(), *[_notice(i, notice_id=nid) for i, nid in enumerate(ids[1:], start=2)]],
+                       has_more=True)
+    older_page = _page([_notice(1, notice_id=ids[0])])
+    event = {"type": "response", "data": {
+        "thread_id": "M", "conversation_id": "T1", "content": "notice 1", "notice_id": ids[0],
+    }}
+
+    spec = {
+        "preload": first_page,
+        "cursor": {"before": "2026-12-18T10:00:00Z", "id": "cursor-id"},
+        "pages": [{"body": older_page}],
+    }
+    if delivery in ("before_load", "both"):
+        spec["beforeLoad"] = [event]
+    if delivery in ("during_request", "both"):
+        spec["duringLoad"] = [event]
+    if delivery == "after_paging":
+        spec["afterLoad"] = [event]
+
+    result = await gateway_page.evaluate(_DRIVER, spec)
+
+    assert result["end"]["assistants"].count("notice 1") == 1
+    assert result["end"]["liveNoticeCounts"] == {}
+
+
+@pytest.mark.parametrize("count", [49, 50, 51])
+async def test_equal_text_notices_keep_history_order_across_paging(gateway_page, count):
+    """Distinct ids with identical text stay one row each, in history order."""
+    ids = [f"same-{i}" for i in range(count)]
+    first_page = _page([_question(), *[_notice(0, notice_id=nid) for nid in ids[1:]]], has_more=True)
+    older_page = _page([_notice(0, notice_id=ids[0])])
+
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": first_page,
+            "cursor": {"before": "2026-12-18T10:00:00Z", "id": "cursor-id"},
+            "pages": [{"body": older_page}],
+            "beforeLoad": [{"type": "response", "data": {
+                "thread_id": "M", "conversation_id": "T1",
+                "content": "notice 0", "notice_id": ids[0],
+            }}],
+        },
+    )
+
+    assert result["end"]["assistants"] == ["notice 0"] * count
+    assert result["end"]["liveNoticeCounts"] == {}
+
+
+async def test_late_delivery_of_an_older_page_id_stays_suppressed(gateway_page):
+    """Once an older page carries a notice id, its later event renders nothing."""
+    older_id = "older-notice"
+    first_page = _page([_question(), _notice(2, notice_id="newer-notice")], has_more=True)
+    older_page = _page([_notice(1, notice_id=older_id)])
+
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": first_page,
+            "cursor": {"before": "2026-12-18T10:00:00Z", "id": "cursor-id"},
+            "pages": [{"body": older_page}],
+            "afterLoad": [{"type": "response", "data": {
+                "thread_id": "M", "conversation_id": "T1",
+                "content": "notice 1", "notice_id": older_id,
+            }}],
+        },
+    )
+
+    assert result["end"]["assistants"].count("notice 1") == 1
+    assert result["end"]["liveNoticeCounts"] == {}

@@ -2690,9 +2690,14 @@ function reconcileLiveNotices(threadId, turns, fragment) {
 // of the same id stays suppressed. Distinct equal-text rows stay in history
 // order, because a page row is only ever matched to an overlay it accounts for.
 function reconcileOlderPageNotices(threadId, turns) {
+  const rows = noticeRows(turns);
+  // Remember this page's ids first: a delivery of one of them that arrives
+  // afterwards must stay suppressed even when no overlay is outstanding.
+  const knownRows = new Set(_historyNoticeKeysByThread.get(threadId) || []);
+  rows.forEach((row) => knownRows.add(row.key));
+  _historyNoticeKeysByThread.set(threadId, knownRows);
   const notices = _liveNoticesByThread.get(threadId);
   if (!notices || !notices.length) return;
-  const rows = noticeRows(turns);
   const claimed = new Set();
   const remaining = notices.filter((notice) => {
     const row = notice.noticeId
@@ -2707,9 +2712,6 @@ function reconcileOlderPageNotices(threadId, turns) {
   });
   if (remaining.length) _liveNoticesByThread.set(threadId, remaining);
   else _liveNoticesByThread.delete(threadId);
-  const knownRows = new Set(_historyNoticeKeysByThread.get(threadId) || []);
-  rows.forEach((row) => knownRows.add(row.key));
-  _historyNoticeKeysByThread.set(threadId, knownRows);
   remaining.forEach((notice) => {
     if (!notice.knownRows) notice.knownRows = new Set();
     knownRows.forEach((key) => notice.knownRows.add(key));
