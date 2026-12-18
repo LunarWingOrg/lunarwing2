@@ -8,35 +8,33 @@
  * assertion stops a protected worker image build (OpenCode 2 candidate
  * 265011 at `lunarwing_tool_proxy_test.ts:134`).
  *
- * This harness drives the real suites against real unix sockets, one case per
- * process, with the selected test client's write delayed, suppressed or
- * duplicated at the fake hub:
+ * This harness drives the real suites against real Unix sockets, one case per
+ * process. It delays or suppresses the selected client's write or records
+ * the resulting frame twice at the fake hub:
  *
  *   - a delayed valid request passes (the suite waits for the frame),
  *   - a missing frame fails with the bounded diagnostic instead of hanging,
  *   - a duplicate frame still fails the exact-count assertion, so the wait
  *     must not have weakened any check.
  *
- * It covers v2's two-task close case, where the CI failure lost the expected
- * `still live` result. Run from a worker lane: `bun <this file>`.
+ * Candidate 265011 failed on task-2's list request. In a separate
+ * reproduction, delaying task B's write lost its `still live` result
+ * in v2's two-task close case. Run from a worker lane: `bun <this file>`.
  */
 
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, cpSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 
 const REPO_ROOT = join(import.meta.dir, "..", "..")
 const SUITE = "lunarwing_tool_proxy_test.ts"
 const DELAY_MS = 180
 const RUN_TIMEOUT_MS = 120_000
 const MISSING_DIAGNOSTIC = "timed out after 5000 ms waiting for"
-const DUPLICATE_CASE = "task-2 list"
 
 // The suite's single asynchronous client write, and the fake hub's only
-// record of a frame. Both are rewritten per case below; a drift that makes
-// either ambiguous fails this harness instead of silently testing nothing.
+// record of a frame. Rewrite one per case and fail if the match is ambiguous.
 const CONNECT_WRITE = 'conn.on("connect", () => conn.write(JSON.stringify(request) + "\\n"))'
 const HUB_PUSH = "this.sent.push(data)"
 
@@ -78,7 +76,7 @@ const LANES: ReadonlyArray<{
   },
 ]
 
-type Mode = "baseline" | "delay" | "suppress" | "duplicate"
+type Mode = "delay" | "suppress" | "duplicate"
 
 function rewriteOnce(source: string, needle: string, replacement: string): string {
   const parts = source.split(needle)
@@ -87,35 +85,37 @@ function rewriteOnce(source: string, needle: string, replacement: string): strin
 }
 
 function inject(source: string, mode: Mode, testCase: LaneCase): string {
-  if (mode === "baseline") return source
+  if (mode === "duplicate") {
+    const frame = JSON.stringify(testCase.frame)
+    return rewriteOnce(source, HUB_PUSH, `${HUB_PUSH}\n    if (data.includes(${frame})) ${HUB_PUSH}`)
+  }
   const request = JSON.stringify(testCase.request)
   const write =
     'conn.on("connect", () => {\n' +
     '      const line = JSON.stringify(request) + "\\n"\n' +
     `      if (!line.includes(${request})) { conn.write(line); return }\n` +
-    `      if (${JSON.stringify(mode)} === "suppress") return\n` +
-    `      setTimeout(() => conn.write(line), ${DELAY_MS})\n` +
+    (mode === "delay" ? `      setTimeout(() => conn.write(line), ${DELAY_MS})\n` : "") +
     "    })"
-  let patched = rewriteOnce(source, CONNECT_WRITE, write)
-  if (mode === "duplicate") {
-    const frame = JSON.stringify(testCase.frame)
-    patched = rewriteOnce(patched, HUB_PUSH, `${HUB_PUSH}\n    if (data.includes(${frame})) ${HUB_PUSH}`)
-  }
-  return patched
+  return rewriteOnce(source, CONNECT_WRITE, write)
 }
 
-function runSuite(laneDir: string, source: string): { status: number | null; output: string } {
-  const scratch = mkdtempSync(join(tmpdir(), "tool-proxy-frame-sync-"))
+function runSuite(laneDir: string, source: string) {
+  // Failed children leave their sockets behind. Keep them under our cleanup
+  // guard and the prefix short: the nested close-sabotage path takes 101 bytes.
+  const scratch = mkdtempSync("/tmp/tp-")
   try {
     const scripts = join(scratch, "scripts")
     cpSync(laneDir, scripts, { recursive: true })
     writeFileSync(join(scripts, SUITE), source, "utf8")
-    const result = spawnSync(process.execPath, [SUITE], {
+    const { status, signal, error, stdout, stderr } = spawnSync(process.execPath, [SUITE], {
       cwd: scripts,
+      env: { ...process.env, TMPDIR: scratch, FORCE_COLOR: "0" },
       encoding: "utf8",
       timeout: RUN_TIMEOUT_MS,
     })
-    return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` }
+    if (error) throw error
+    assert.equal(signal, null, `${SUITE} terminated by ${signal}\n${stderr}`)
+    return { status, stderr, output: `exit ${status}\n${stdout}${stderr}` }
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
@@ -143,18 +143,18 @@ for (const { lane, dir, cases } of LANES) {
     check(`${lane}: ${testCase.name} — a delayed valid request passes`, delayed.status === 0, delayed.output)
 
     const suppressed = runSuite(dir, inject(source, "suppress", testCase))
-    const suppressedOutput = suppressed.output
     check(
       `${lane}: ${testCase.name} — a missing frame fails with the bounded diagnostic`,
-      suppressed.status !== 0 && suppressedOutput.includes(MISSING_DIAGNOSTIC),
-      suppressedOutput,
+      suppressed.status === 1 && suppressed.stderr.includes(MISSING_DIAGNOSTIC),
+      suppressed.output,
     )
 
-    if (testCase.name !== DUPLICATE_CASE) continue
     const duplicated = runSuite(dir, inject(source, "duplicate", testCase))
     check(
       `${lane}: ${testCase.name} — a duplicate frame still fails the exact count`,
-      duplicated.status !== 0 && !duplicated.output.includes(MISSING_DIAGNOSTIC),
+      duplicated.status === 1 &&
+        duplicated.stderr.includes(`AssertionError: ${testCase.name}: expected exactly one hub frame`) &&
+        /^2 !== 1$/m.test(duplicated.stderr),
       duplicated.output,
     )
   }

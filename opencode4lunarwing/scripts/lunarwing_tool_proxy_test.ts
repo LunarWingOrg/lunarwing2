@@ -109,7 +109,7 @@ async function waitForFrames(hub: FakeHubSocket, count: number, what: string): P
     arguments: { path: "notes/x.md" },
   })
   await waitForFrames(hub, 1, "task-1's tool_call frame")
-  assert.equal(hub.sent.length, 1)
+  assert.equal(hub.sent.length, 1, "task-1 call: expected exactly one hub frame")
   const frame = JSON.parse(hub.sent[0]) as { type: string; payload: Record<string, unknown> }
   assert.equal(frame.type, "tool_call")
   assert.equal(frame.payload.task_id, "task-1")
@@ -150,7 +150,7 @@ async function waitForFrames(hub: FakeHubSocket, count: number, what: string): P
 
   const responsePromise = ipcRequest(handle.socketPath, { op: "list" })
   await waitForFrames(hub, 1, "task-2's tool_list frame")
-  assert.equal(hub.sent.length, 1)
+  assert.equal(hub.sent.length, 1, "task-2 list: expected exactly one hub frame")
   const frame = JSON.parse(hub.sent[0]) as { type: string; payload: Record<string, unknown> }
   assert.equal(frame.type, "tool_list")
   assert.equal(frame.payload.task_id, "task-2")
@@ -244,7 +244,7 @@ async function waitForFrames(hub: FakeHubSocket, count: number, what: string): P
     arguments: {},
   })
   await waitForFrames(hubA, 1, "task-4's tool_call frame on the owning hub")
-  assert.equal(hubA.sent.length, 1)
+  assert.equal(hubA.sent.length, 1, "task-4 scoped: expected exactly one hub frame")
 
   // A reply arriving on the WRONG hub socket must not resolve the call.
   const routed = relay.handleHubFrame(
@@ -274,7 +274,7 @@ async function waitForFrames(hub: FakeHubSocket, count: number, what: string): P
     arguments: {},
   })
   await waitForFrames(hub, 1, "task-5's tool_call frame before close")
-  assert.equal(hub.sent.length, 1)
+  assert.equal(hub.sent.length, 1, "task-5 pending: expected exactly one hub frame")
   handle.close()
   const response = await responsePromise
   assert.equal(response.ok, true)
@@ -336,7 +336,7 @@ async function waitForFrames(hub: FakeHubSocket, count: number, what: string): P
       arguments: {},
     })
     await waitForFrames(hub, 1, "task-drop's tool_call frame before dropping the hub socket")
-    assert.equal(hub.sent.length, 1)
+    assert.equal(hub.sent.length, 1, "task-drop: expected exactly one hub frame")
     relay.dropHubSocket(hub)
     const response = await responsePromise
     assert.equal(response.ok, true)
