@@ -908,11 +908,37 @@ pub async fn jobs_prompt_handler(
     ))
 }
 
-/// Load persisted job events for a job (for history replay on page open).
+/// Largest page `GET /api/jobs/{id}/events` will serve (WI#1223).
+///
+/// The agent-side `job_events` tool clamps to the same value, and the browser
+/// keeps a 500-row live buffer, so this bounds the gateway without changing
+/// what an Activity view normally shows.
+const MAX_EVENT_PAGE: i64 = 1000;
+
+/// Page size used when a client sends no `limit`.
+const DEFAULT_EVENT_PAGE: i64 = 500;
+
+/// Query parameters for `GET /api/jobs/{id}/events`.
+#[derive(Debug, Deserialize)]
+pub struct JobEventsQuery {
+    /// Exclusive cursor on the database row `id`: only older rows are
+    /// returned. Omit for the newest page.
+    pub before: Option<i64>,
+    /// Requested page size; clamped to `1..=MAX_EVENT_PAGE`.
+    pub limit: Option<i64>,
+}
+
+/// Load one bounded page of persisted job events (for history replay).
+///
+/// Every read is a page: a job's event history grows with every streamed
+/// delta, so an unbounded read would size gateway memory by the job's whole
+/// lifetime. Older pages are fetched by repeating the request with `before`
+/// set to the smallest row `id` the previous page returned.
 pub async fn jobs_events_handler(
     State(state): State<Arc<GatewayState>>,
     AuthenticatedUser(user): AuthenticatedUser,
     Path(id): Path<String>,
+    Query(query): Query<JobEventsQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let store = state.store.as_ref().ok_or((
         StatusCode::NOT_IMPLEMENTED,
@@ -923,7 +949,8 @@ pub async fn jobs_events_handler(
         .parse()
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid job ID".to_string()))?;
 
-    // Verify ownership before returning events.
+    // Verify ownership before returning events — on every page, not just the
+    // first, so a cursor cannot be replayed against another user's job.
     match store.get_sandbox_job(job_id).await {
         Ok(Some(job)) => {
             if job.user_id != user.user_id {
@@ -941,10 +968,23 @@ pub async fn jobs_events_handler(
         }
     }
 
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_EVENT_PAGE)
+        .clamp(1, MAX_EVENT_PAGE);
+
     let events = store
-        .list_job_events(job_id, None)
+        .list_job_events_before(job_id, query.before, limit)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // A full page may or may not have older rows behind it; the client pages
+    // again with this cursor when `has_more` is set.
+    let next_before = if events.len() as i64 >= limit {
+        events.first().map(|e| e.id)
+    } else {
+        None
+    };
 
     let events_json: Vec<serde_json::Value> = events
         .into_iter()
@@ -963,6 +1003,8 @@ pub async fn jobs_events_handler(
     Ok(Json(serde_json::json!({
         "job_id": job_id.to_string(),
         "events": events_json,
+        "has_more": next_before.is_some(),
+        "next_before": next_before,
     })))
 }
 
