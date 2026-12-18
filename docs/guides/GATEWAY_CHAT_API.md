@@ -526,6 +526,13 @@ settle a queued local send. A different question, or an observed transition of
 the same server question, restores pending progress or clears terminal progress
 even when server clocks differ or attachments augment the submitted text.
 
+If the newest page contains only notices and `has_more` is true, the browser
+keeps any live text until an older page reveals the question. That page can
+restore progress only if the foreground turn has stayed unchanged since the
+newest page loaded. A reply, terminal event, or new send in that conversation
+supersedes an older pending marker. Scrolling still prepends history and
+reconciles notice IDs.
+
 A local send's ID alone cannot associate it with a history answer. Reply
 deduplication requires matching response text plus either the submitted question
 with a new `started_at` at or after the local send, or an observed

@@ -159,9 +159,8 @@ let _streamingThreadId = null;
 const _streamSnapshots = new Map();
 // Per-thread counter bumped whenever an event ends or starts the foreground
 // turn (reply rendered, terminal status, stream gap, terminal recovery, error,
-// new send). A history page requested before the bump describes a turn that no
-// longer exists, so applying it would erase a reply that already rendered or
-// revive progress that already ended (WI#1216).
+// new send). History from before the bump cannot decide current progress
+// (WI#1216).
 const _liveEpochByThread = new Map();
 let _chatScrollFrame = null;
 let _chatAutoScroll = true;
@@ -2477,6 +2476,9 @@ function loadPendingGates() {
 // (WI#1210) and can trail a question that is still running. The pending state
 // is read from the newest question's own entry, so page order cannot decide it.
 const _foregroundQuestionByThread = new Map();
+// The displayed conversation has one history cursor. Keep the turn epoch of
+// its first page even as scrolling moves the cursor through more notices.
+let _historyCursorOrigin = null;
 // The turn this client sent and whose reply has not rendered yet.
 const _pendingClientTurnByThread = new Map();
 // Notices are broadcast before persistence. Keep an overlay until a new
@@ -2528,10 +2530,10 @@ function isEarlierClientQuestion(threadId, question) {
     && questionKey(question) === questionKey(pending.previousQuestion);
 }
 
-// Remember what a fresh page says about the foreground turn. Only a fresh page
-// decides: an older page can hold a superseded marker for the same question,
-// so reviving progress from it is never safe.
+// If the fresh page contains only notices, an older page can reveal the
+// newest question while the same turn is still live.
 function recordForegroundQuestion(threadId, question, hasMore) {
+  _historyCursorOrigin = hasMore ? { threadId, epoch: liveEpoch(threadId) } : null;
   if (question) {
     _foregroundQuestionByThread.set(threadId, question);
     return;
@@ -2539,7 +2541,7 @@ function recordForegroundQuestion(threadId, question, hasMore) {
   _foregroundQuestionByThread.delete(threadId);
   // No question on this page. With no older rows the thread has no foreground
   // turn at all, so a stashed stream is stale. Otherwise the state is unknown
-  // and must not be decided here: keep the snapshot for the next fresh page.
+  // until we find the question: keep the snapshot for that page.
   if (!hasMore) _streamSnapshots.delete(threadId);
 }
 
@@ -2750,10 +2752,8 @@ function loadHistory(before, beforeId, options) {
   const preserveActiveStream = !isPaginating && hasActiveStreamForThread(requestedThreadId);
   if (isPaginating) loadingOlder = true;
 
-  // Any event that ends or starts the foreground turn bumps this. A history
-  // page requested before the bump describes a turn that no longer exists, so
-  // applying it would erase a reply that already rendered or revive progress
-  // that already ended (WI#1216).
+  // Fresh loads replace the conversation. Older pages only prepend rows and
+  // use the epoch of the original cursor to decide foreground progress.
   const requestEpoch = liveEpoch(requestedThreadId);
 
   // Show skeleton while loading (only for fresh loads)
@@ -2774,8 +2774,7 @@ function loadHistory(before, beforeId, options) {
     // The foreground turn ended or restarted while this page was in flight, so
     // the page describes a turn that no longer exists. Rendering it would
     // erase a reply that already arrived or revive progress that already ended.
-    if (requestEpoch !== liveEpoch(requestedThreadId)) {
-      if (isPaginating) return;
+    if (!isPaginating && requestEpoch !== liveEpoch(requestedThreadId)) {
       removeHistorySkeleton();
       // Ask again for a page that describes the turn as it is now, so a reply
       // rendered while this page was in flight is neither erased nor doubled.
@@ -2868,9 +2867,12 @@ function loadHistory(before, beforeId, options) {
       // Restore scroll position so the user doesn't jump
       container.scrollTop = container.scrollHeight - savedHeight;
       reconcileOlderPageNotices(requestedThreadId, data.turns);
-      // An older page can only reveal the question the fresh page could not
-      // show. It never overrides a question the fresh page already settled.
-      if (!_foregroundQuestionByThread.has(requestedThreadId)) {
+      // The exclusive cursor omits any answer written since the first page.
+      // A reply or new send before or during this scroll supersedes an older
+      // pending marker, but the history and notice IDs above still belong here.
+      if (!_foregroundQuestionByThread.has(requestedThreadId)
+          && _historyCursorOrigin?.threadId === requestedThreadId
+          && _historyCursorOrigin.epoch === liveEpoch(requestedThreadId)) {
         const olderQuestion = newestQuestionTurn(data.turns);
         if (olderQuestion) {
           _foregroundQuestionByThread.set(requestedThreadId, olderQuestion);

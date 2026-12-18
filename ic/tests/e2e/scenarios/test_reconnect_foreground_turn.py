@@ -50,6 +50,14 @@ def _page(turns, has_more=False):
     return {"turns": turns, "has_more": has_more}
 
 
+def _notice_page(notices):
+    return {
+        **_page(notices, has_more=True),
+        "oldest_timestamp": notices[0]["started_at"],
+        "oldest_message_id": notices[0]["notice_id"],
+    }
+
+
 @pytest.fixture(scope="session")
 async def reconnect_browser():
     async with async_playwright() as playwright:
@@ -130,6 +138,7 @@ async (spec) => {
   const container = document.getElementById('chat-messages');
   const realFetch = window.fetch;
   const sending = spec.send !== undefined && spec.send !== null;
+  const cursors = [];
   let sentBody = null;
   window.__pages = spec.pages.map((p) => p.body);
   window.__heldOnce = false;
@@ -144,6 +153,8 @@ async (spec) => {
       });
     }
     if (!u.includes('/api/chat/history')) return realFetch(url, opts);
+    const params = new URL(u, location.href).searchParams;
+    cursors.push([params.get('before'), params.get('before_id')]);
     const next = window.__pages.shift();
     if (!next) return Promise.reject(new Error('no queued history page'));
     const answer = () => Promise.resolve({
@@ -163,6 +174,7 @@ async (spec) => {
     thinking: container.querySelector('.activity-thinking-text')?.textContent || null,
     assistants: [...container.querySelectorAll('.message.assistant .message-content')].map((e) => e.textContent.trim()),
     users: [...container.querySelectorAll('.message.user .message-content')].map((e) => e.textContent),
+    tools: [...container.querySelectorAll('.tool-call-name')].map((e) => e.textContent),
     snapshotKept: _streamSnapshots.has('T1'),
     responseRendered: didRenderResponse('T1'),
     liveNoticeCounts: Object.fromEntries([..._liveNoticesByThread].map(([id, rows]) => [id, rows.length])),
@@ -180,6 +192,7 @@ async (spec) => {
   resetStreamingState();
   _streamSnapshots.clear();
   _foregroundQuestionByThread.clear();
+  _historyCursorOrigin = null;
   _liveEpochByThread.clear();
   _pendingClientTurnByThread.clear();
   _liveNoticesByThread.clear();
@@ -227,7 +240,12 @@ async (spec) => {
     if (spec.stream) startStream();
   }
   fire(spec.beforeLoad);
-  loadHistory(spec.cursor ? spec.cursor.before : undefined, spec.cursor ? spec.cursor.id : undefined);
+  const scrollUp = () => {
+    container.scrollTop = 0;
+    container.dispatchEvent(new Event('scroll'));
+  };
+  if (spec.scroll) scrollUp();
+  else loadHistory(spec.cursor ? spec.cursor.before : undefined, spec.cursor ? spec.cursor.id : undefined);
   fire(spec.duringLoad);
   if (spec.switchTo) currentThreadId = spec.switchTo;
   await settle(15);
@@ -236,6 +254,12 @@ async (spec) => {
   if (window.__releasePage) { window.__releasePage(); window.__releasePage = null; }
   await settle(25);
   await settle(25);
+  if (spec.scroll) {
+    for (let i = 1; i < spec.pages.length; i++) {
+      scrollUp();
+      await settle(25);
+    }
+  }
   const loaded = read();
   fire(spec.afterLoad);
   await settle(spec.waitAfter || 20);
@@ -255,7 +279,7 @@ async (spec) => {
     visited.push(read());
   }
   window.fetch = realFetch;
-  return { mid, loaded, end, refreshed, visited };
+  return { mid, loaded, end, refreshed, visited, cursors };
 }
 """
 
@@ -372,6 +396,96 @@ async def test_older_page_revealing_the_question_restores_progress(gateway_page)
     )
 
     assert result["end"]["live"] == "rendered suffix"
+
+
+@pytest.mark.parametrize("state", PENDING_STATES)
+@pytest.mark.parametrize("count,stream", [(50, False), (51, True), (101, False)])
+@pytest.mark.parametrize("finish", ["before_scroll", "during_scroll", "still_pending"])
+async def test_notices_only_cursor_respects_live_completion(gateway_page, state, count, stream, finish):
+    """An exclusive older page cannot see an answer written after the cursor."""
+    question = _question(
+        state, error="Recovery in progress.",
+        tool_calls=[{"name": "read_file", "has_result": True, "has_error": False}],
+    )
+    notices = [_notice(i, notice_id=f"id-{i}") for i in range(1, count + 1)]
+    pages = []
+    older = notices
+    while len(older) >= 50:
+        pages.append(_notice_page(older[-50:]))
+        older = older[:-50]
+    pages.append(_page([question, *older]))
+    notice = {"type": "response", "data": {
+        "thread_id": "M", "conversation_id": "T1", "content": "notice 1", "notice_id": "id-1",
+    }}
+    terminal = [
+        {"type": "status", "data": {"thread_id": "T1", "message": "Done"}},
+        {"type": "response", "data": {
+            "thread_id": "T1", "message_id": "m1", "client_turn_id": "t1", "content": "the answer",
+        }},
+    ]
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": pages[0], "pages": [{"body": page} for page in pages[1:]],
+            "stream": stream, "scroll": True, "hold": True,
+            "beforeLoad": [notice] + (terminal if finish == "before_scroll" else []),
+            "duringLoad": terminal if finish == "during_scroll" else [],
+            "afterLoad": [notice],
+            "waitAfter": 1600 if finish == "before_scroll" and count == 50 else 20,
+        },
+    )
+
+    pending = finish == "still_pending"
+    expected = [n["response"] for n in notices] + ([] if pending else ["the answer"])
+    assert result["mid"]["thinking"] is None
+    assert result["mid"]["assistants"].count("the answer") == int(not pending)
+    assert result["cursors"] == [[None, None]] + [
+        [page["oldest_timestamp"], page["oldest_message_id"]] for page in pages[:-1]
+    ]
+    for snapshot in [result["loaded"], result["end"]]:
+        assert snapshot["users"] == ["the question"]
+        assert snapshot["tools"] == ["✓ read_file"]
+        assert snapshot["assistants"] == expected
+        assert snapshot["liveNoticeCounts"] == {}
+        assert snapshot["thinking"] == ("Recovery in progress." if pending and not stream else None)
+        assert snapshot["live"] == ("rendered suffix" if pending and stream else None)
+        assert snapshot["streaming"] is (pending and stream)
+
+
+async def test_new_send_supersedes_the_question_behind_a_notice_cursor(gateway_page):
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": _notice_page([_notice(1, notice_id="n1")]),
+            "send": "new question", "scroll": True,
+            "pages": [{"body": _page([_question("Retrying", error="Earlier recovery")])}],
+        },
+    )
+    assert result["end"]["users"] == ["the question", "new question"]
+    assert result["end"]["thinking"] is None
+    assert result["end"]["assistants"] == ["notice 1"]
+
+
+@pytest.mark.parametrize("thread_id", ["T1", "T2"])
+@pytest.mark.parametrize("event", [
+    {"type": "status", "data": {"message": "Rejected"}},
+    {"type": "error", "data": {"message": "Stopped"}},
+    {"type": "turn_recovery", "data": {
+        "failure_kind": "Model", "message": "Stopped", "recovery_state": "failed",
+    }},
+])
+async def test_older_progress_respects_only_this_conversations_failure(gateway_page, thread_id, event):
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": _notice_page([_notice(1, notice_id="n1")]),
+            "beforeLoad": [{**event, "data": {**event["data"], "thread_id": thread_id}}],
+            "scroll": True,
+            "pages": [{"body": _page([_question("Retrying", error="Earlier recovery")])}],
+        },
+    )
+    assert result["end"]["users"] == ["the question"]
+    assert result["end"]["thinking"] == ("Earlier recovery" if thread_id == "T2" else None)
 
 
 async def test_notices_only_page_with_no_older_rows_drops_the_snapshot(gateway_page):
