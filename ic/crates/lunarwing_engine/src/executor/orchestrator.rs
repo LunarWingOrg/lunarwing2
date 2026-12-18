@@ -7979,4 +7979,312 @@ FINAL("unreached")
                 .is_none()
         );
     }
+
+    // ── WI#1219: a recovered final-text turn must be checkpointed ──
+
+    /// One scripted provider turn: either a finished stream or a failed call.
+    type ScriptedStream = Result<Vec<Result<LlmStreamChunk, EngineError>>, EngineError>;
+
+    struct FinalTextTurnRun {
+        outcome: ThreadOutcome,
+        /// The checkpoint the thread itself carries after the run — the blob a
+        /// restart would restore, read before any terminal cleanup.
+        thread_checkpoint: serde_json::Value,
+        /// The same checkpoint as the store durably holds it.
+        stored_checkpoint: serde_json::Value,
+        recovery_events: Vec<(ModelFailureKind, crate::types::event::ModelRecoveryState)>,
+    }
+
+    struct FinalTextRetryLlm {
+        script: Mutex<std::collections::VecDeque<ScriptedStream>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmBackend for FinalTextRetryLlm {
+        async fn complete(
+            &self,
+            _: &[ThreadMessage],
+            _: &[ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmOutput, EngineError> {
+            Err(EngineError::Llm {
+                kind: ModelFailureKind::Internal,
+                reason: "blocking completion must not be called".into(),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _: &[ThreadMessage],
+            _: &[ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmStream<'a>, EngineError> {
+            let mut script = self.script.lock().expect("script lock");
+            let chunks = match script.pop_front() {
+                Some(Ok(chunks)) => chunks,
+                Some(Err(error)) => return Err(error),
+                None => vec![Ok(LlmStreamChunk::Done {
+                    usage: None,
+                    finish_reason: "stop".into(),
+                })],
+            };
+            Ok(futures::stream::iter(chunks).boxed())
+        }
+
+        fn model_name(&self) -> &str {
+            "final-text-retry"
+        }
+    }
+
+    fn text_stream(text: &str) -> Vec<Result<LlmStreamChunk, EngineError>> {
+        vec![
+            Ok(LlmStreamChunk::TextDelta(text.to_string())),
+            Ok(LlmStreamChunk::Done {
+                usage: None,
+                finish_reason: "stop".into(),
+            }),
+        ]
+    }
+
+    /// Drives one whole turn through the real default `run_loop`: a text reply
+    /// that only announces a tool, the iteration-limit warning, a forced
+    /// final-text turn, an optional recoverable provider failure on it, the
+    /// ladder retry, and the accepted answer.
+    async fn run_final_text_turn(retry_kind: Option<ModelFailureKind>) -> FinalTextTurnRun {
+        let answer = "Every probe failed; the tool lease was missing.";
+        let mut script: std::collections::VecDeque<ScriptedStream> = Default::default();
+        script.push_back(Ok(text_stream("Let me check the workspace path first.")));
+        if let Some(kind) = retry_kind {
+            script.push_back(Err(EngineError::Llm {
+                kind,
+                reason: "flaky upstream".into(),
+            }));
+        }
+        script.push_back(Ok(text_stream(answer)));
+
+        let llm: Arc<dyn LlmBackend> = Arc::new(FinalTextRetryLlm {
+            script: Mutex::new(script),
+        });
+        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
+        let leases = Arc::new(LeaseManager::new());
+        let policy = Arc::new(PolicyEngine::new());
+        let store: Arc<dyn Store> = Arc::new(crate::tests::InMemoryStore::new());
+
+        let mut thread = Thread::new(
+            "probe the workspace",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig {
+                // The announced-tool reply spends the only ordinary step, so
+                // the warning and the forced text turn run in recovery slots.
+                max_iterations: 0,
+                model_recovery_max_attempts: 1,
+                model_recovery_total_attempts: 4,
+                ..ThreadConfig::default()
+            },
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        let thread_id = thread.id;
+        let (_signal_tx, mut signal_rx) = signal_channel(16);
+
+        let run = execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut thread,
+            &llm,
+            &effects,
+            &leases,
+            &policy,
+            &mut signal_rx,
+            &CancellationToken::new(),
+            None,
+            None,
+            Some(&store),
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("orchestrator should complete");
+
+        let thread_checkpoint = thread
+            .metadata
+            .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let stored = store
+            .load_thread(thread_id)
+            .await
+            .expect("store read")
+            .expect("the checkpoint must be durable");
+        let stored_checkpoint = stored
+            .metadata
+            .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let recovery_events = thread
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ModelRecovery {
+                    failure_kind,
+                    recovery_state,
+                    ..
+                } => Some((*failure_kind, *recovery_state)),
+                _ => None,
+            })
+            .collect();
+
+        FinalTextTurnRun {
+            outcome: run.outcome,
+            thread_checkpoint,
+            stored_checkpoint,
+            recovery_events,
+        }
+    }
+
+    fn checkpoint_recovery(checkpoint: &serde_json::Value) -> &serde_json::Value {
+        &checkpoint["persisted_state"][RECOVERY_STATE_KEY]
+    }
+
+    // WI#1219: `consume_final_text_recovery` had no value return, so the guard
+    // at its call site was dead and the post-success checkpoint never ran. The
+    // whole recovered-final-text path must leave a durable checkpoint whose
+    // spent retry is cleared — not the pre-retry one.
+    #[tokio::test]
+    async fn recovered_final_text_turn_leaves_a_checkpoint_with_the_retry_cleared() {
+        use crate::types::event::ModelRecoveryState;
+
+        for kind in [ModelFailureKind::Transient, ModelFailureKind::Unavailable] {
+            let run = run_final_text_turn(Some(kind)).await;
+
+            assert!(
+                matches!(
+                    &run.outcome,
+                    ThreadOutcome::Completed { response: Some(answer) }
+                        if answer == "Every probe failed; the tool lease was missing."
+                ),
+                "{kind:?}: {:?}",
+                run.outcome
+            );
+            assert_eq!(
+                run.recovery_events,
+                vec![
+                    (kind, ModelRecoveryState::Retrying),
+                    (kind, ModelRecoveryState::Recovered),
+                ],
+                "{kind:?}: the ladder must announce the retry and its recovery"
+            );
+
+            // Both the in-memory blob and the durable row must carry the
+            // consumed retry, because either one is what a restart restores.
+            for checkpoint in [&run.thread_checkpoint, &run.stored_checkpoint] {
+                let recovery = checkpoint_recovery(checkpoint);
+                assert!(
+                    recovery["pending_model_error"].is_null(),
+                    "{kind:?}: the consumed retry must not survive: {recovery}"
+                );
+                assert_eq!(
+                    recovery["model_recovery_attempts"], 0,
+                    "{kind:?}: the spent attempt counter must be reset: {recovery}"
+                );
+                assert_eq!(
+                    recovery["model_recovery_total_attempts"], 1,
+                    "{kind:?}: the lifetime counter keeps the charged attempt: {recovery}"
+                );
+                assert_eq!(
+                    recovery["final_text_used"], true,
+                    "{kind:?}: the forced text turn stays spent: {recovery}"
+                );
+            }
+        }
+    }
+
+    // WI#1219 control: with no ladder retry there is nothing to consume, so the
+    // helper reports False and the call site writes no extra checkpoint. This
+    // keeps the guard meaningful instead of unconditional.
+    #[tokio::test]
+    async fn plain_final_text_turn_consumes_nothing_and_reports_false() {
+        let run = run_final_text_turn(None).await;
+
+        assert!(
+            matches!(
+                &run.outcome,
+                ThreadOutcome::Completed { response: Some(answer) }
+                    if answer == "Every probe failed; the tool lease was missing."
+            ),
+            "{:?}",
+            run.outcome
+        );
+        assert!(
+            run.recovery_events.is_empty(),
+            "no ladder attempt means no recovery event: {:?}",
+            run.recovery_events
+        );
+        let recovery = checkpoint_recovery(&run.thread_checkpoint);
+        assert!(recovery["pending_model_error"].is_null(), "{recovery}");
+        assert_eq!(recovery["model_recovery_attempts"], 0, "{recovery}");
+        assert_eq!(
+            recovery["model_recovery_total_attempts"], 0,
+            "no ladder attempt was charged: {recovery}"
+        );
+    }
+
+    // WI#1219: evaluate each literal twice so even nested mutations are visible.
+    // Normalizing the fixtures first would hide added defaults and migrations.
+    #[test]
+    fn consume_final_text_recovery_leaves_raw_state_untouched_without_a_retry() {
+        for input in [
+            "{}",
+            "{RECOVERY_STATE_KEY: None}",
+            "{RECOVERY_STATE_KEY: {}}",
+            r#"{RECOVERY_STATE_KEY: {"pending_model_error": {"kind": "transient"}}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": 0,
+                                    "pending_model_error": {"kind": "transient"}}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
+                                    "pending_model_error": "not-a-dict"}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
+                                    "pending_model_error": None,
+                                    "model_recovery_attempted": True,
+                                    "last_failed_categories": ["timeout"]}}"#,
+        ] {
+            let body = format!(
+                r#"
+state = {input}
+before = {input}
+consumed = consume_final_text_recovery(state)
+FINAL(consumed is False and state == before)
+"#
+            );
+            assert!(eval_python_body_bool(&body), "expected a no-op for {input}");
+        }
+    }
+
+    #[test]
+    fn consume_final_text_recovery_consumes_a_retry_only_once() {
+        assert!(eval_python_body_bool(
+            r#"
+def retry_state(pending, attempts):
+    return {RECOVERY_STATE_KEY: {
+        "schema_version": RECOVERY_SCHEMA_VERSION,
+        "pending_model_error": pending,
+        "model_recovery_attempts": attempts,
+        "model_recovery_total_attempts": 2,
+    }}
+
+retry = retry_state({"kind": "transient", "instruction": "retry"}, 1)
+expected = retry_state(None, 0)
+ensure_failure_recovery(expected)
+consumed_retry = consume_final_text_recovery(retry)
+cleared = retry == expected
+second_call = consume_final_text_recovery(retry)
+
+FINAL(
+    consumed_retry is True and cleared
+    and second_call is False
+    and retry == expected
+)
+"#
+        ));
+    }
 }
