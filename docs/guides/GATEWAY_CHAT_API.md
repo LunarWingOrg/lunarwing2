@@ -327,6 +327,22 @@ never establishes a match. The browser retains 500 live events per job and
 clears the buffer after 60 seconds of inactivity following a result. The
 visible rows keep their IDs until the view is replaced.
 
+`GET /api/jobs/{id}/events` serves **one bounded page** per request, not the
+job's whole persisted history: a long-running job stores one row per streamed
+delta, so an unbounded read would size the gateway's memory by the job's
+lifetime. The response is `{"job_id", "events", "has_more", "next_before"}`.
+`events` is the most recent page, ascending by row `id`; `limit` (default
+`500`, clamped to `1..=1000`) sizes it. When `has_more` is true, older rows
+exist and `next_before` is the **smallest row `id` of this page** — an
+exclusive cursor on the database row id, never on `event_id`. Repeat the
+request with `?before=<next_before>` to walk backwards; `limit` may be
+combined with it. A page that is not full always reports `has_more: false`.
+The cursor is exclusive and independent of display order, because a terminal
+result can be persisted before rows that display earlier: a silent cutoff by
+row id would hide it from a returning user. Ownership is re-checked on every
+page, so a cursor cannot be replayed against another user's job. The browser
+shows the newest page and offers **Load older events** when `has_more` is set.
+
 For `job_result` and `job_tool_result`, an explicit `success` boolean takes
 precedence over `status`. Missing or unrecognized outcomes display as unknown.
 External-worker results persist `content`, `status` and `success` together.
