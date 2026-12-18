@@ -1584,7 +1584,10 @@ impl MissionManager {
                     );
                     continue;
                 }
-                if thread.metadata.get("runtime_checkpoint").is_none() {
+                // WI#1215: only a checkpoint a live run wrote describes work
+                // that is safe to continue from. A spawn seed, or a thread
+                // left with an effect in flight, would replay prior actions.
+                if !crate::executor::loop_engine::thread_has_safe_checkpoint(&thread.metadata) {
                     continue;
                 }
 
@@ -4932,6 +4935,20 @@ async fn failed_outcome_effects(
         return OutcomeEffects {
             notify_response: Some(format!(
                 "Mission stopped: {error} Not retrying automatically; retry with a narrower scope or a higher budget"
+            )),
+            is_error: true,
+            pending_retry: None,
+        };
+    }
+    if matches!(kind, ThreadFailureKind::Interrupted) {
+        // WI#1215: the run's own progress could not be recorded, so what
+        // it already did is unknown. An automatic retry would repeat those
+        // effects, and a second interruption during that retry would repeat
+        // them again. Record it, notify once, and leave the re-fire to the
+        // operator.
+        return OutcomeEffects {
+            notify_response: Some(format!(
+                "Mission interrupted: {error} Not retrying automatically; prior effects are unknown, so re-run it manually once you know they are safe to repeat"
             )),
             is_error: true,
             pending_retry: None,

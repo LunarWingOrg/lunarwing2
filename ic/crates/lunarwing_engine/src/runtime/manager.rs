@@ -17,6 +17,7 @@ use crate::capability::registry::CapabilityRegistry;
 use crate::executor::ExecutionLoop;
 use crate::executor::loop_engine::{
     INITIAL_PERSISTED_STATE_METADATA_KEY, RUNTIME_CHECKPOINT_METADATA_KEY,
+    thread_has_safe_checkpoint,
 };
 use crate::executor::orchestrator::RECOVERY_STATE_KEY;
 use crate::runtime::messaging::{
@@ -1690,6 +1691,10 @@ impl ThreadManager {
     }
 
     /// Automatically resume checkpointed non-foreground threads.
+    ///
+    /// WI#1215: a spawn-seed checkpoint is not resumable progress, so a
+    /// suspended thread holding only a seed is left alone rather than
+    /// replayed.
     pub async fn resume_background_threads(
         &self,
         project_id: ProjectId,
@@ -1705,7 +1710,7 @@ impl ThreadManager {
             if thread.thread_type != ThreadType::Research {
                 continue;
             }
-            if thread.metadata.get("runtime_checkpoint").is_none() {
+            if !thread_has_safe_checkpoint(&thread.metadata) {
                 continue;
             }
             if thread.user_id.is_empty() {
@@ -1736,8 +1741,13 @@ impl ThreadManager {
     /// with [`crate::types::thread::RESTART_FAILURE_METADATA_KEY`] so
     /// recovery/refire policy can distinguish "interrupted by restart"
     /// from "failed by error".
+    ///
+    /// WI#1215: only a checkpoint a live run wrote is treated as resumable.
+    /// A spawn-time seed (`{trigger_payload: ...}`) describes work that had
+    /// not started when the process died, so a thread holding nothing else
+    /// is failed as interrupted instead of suspended — resuming it would
+    /// replay every action the run had already performed.
     pub async fn recover_all_threads_global(&self) -> Result<Vec<ThreadId>, EngineError> {
-        const RUNTIME_CHECKPOINT_METADATA_KEY: &str = "runtime_checkpoint";
         // System operation: recover all non-terminal threads regardless of user.
         let threads = self.store.list_all_threads_global().await?;
         let mut recovered = Vec::new();
@@ -1753,10 +1763,7 @@ impl ThreadManager {
                 continue;
             }
 
-            if thread
-                .metadata
-                .get(RUNTIME_CHECKPOINT_METADATA_KEY)
-                .is_some()
+            if thread_has_safe_checkpoint(&thread.metadata)
                 && matches!(thread.state, ThreadState::Running | ThreadState::Suspended)
             {
                 if thread.state == ThreadState::Running {

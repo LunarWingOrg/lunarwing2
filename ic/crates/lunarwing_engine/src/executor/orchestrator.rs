@@ -133,6 +133,45 @@ fn interrupted_orchestrator_result(
     })
 }
 
+/// Record that an external effect is about to run, and fail the run when
+/// that record cannot be made durable (WI#1215).
+///
+/// A crash between the stamp and the checkpoint that records the effect's
+/// result leaves a thread whose stored state does not mention the effect
+/// at all. The stamp is what lets a boot reader tell that case apart from a
+/// run that simply never got that far — without it, the thread looks like
+/// a clean seed and every prior effect would be replayed.
+async fn mark_effect_inflight(
+    thread: &mut Thread,
+    store: Option<&Arc<dyn Store>>,
+    total_tokens: TokenUsage,
+) -> Result<(), OrchestratorResult> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    super::loop_engine::stamp_inflight_effect(&**store, thread)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                thread_id = %thread.id,
+                %error,
+                "failed to record an in-flight effect before executing it"
+            );
+            interrupted_orchestrator_result(
+                thread,
+                total_tokens,
+                "interrupted: an external effect could not be recorded before it ran",
+            )
+            .unwrap_or_else(|transition_error| OrchestratorResult {
+                outcome: ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::Interrupted,
+                    error: transition_error.to_string(),
+                },
+                tokens_used: total_tokens,
+            })
+        })
+}
+
 /// Extract source_channel from thread metadata (set by ConversationManager).
 fn thread_source_channel(thread: &Thread) -> Option<String> {
     thread
@@ -554,6 +593,11 @@ pub async fn execute_orchestrator(
 
                     // __execute_code_step__(code, state)
                     "__execute_code_step__" => {
+                        if let Err(interrupted) =
+                            mark_effect_inflight(thread, store, total_tokens).await
+                        {
+                            return Ok(interrupted);
+                        }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_code_step(
                                 args,
@@ -582,6 +626,11 @@ pub async fn execute_orchestrator(
 
                     // __execute_action__(name, params, call_id=...)
                     "__execute_action__" => {
+                        if let Err(interrupted) =
+                            mark_effect_inflight(thread, store, total_tokens).await
+                        {
+                            return Ok(interrupted);
+                        }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_action(
                                 HostCallArguments { args, kwargs },
@@ -607,6 +656,11 @@ pub async fn execute_orchestrator(
 
                     // __execute_actions_parallel__(calls)
                     "__execute_actions_parallel__" => {
+                        if let Err(interrupted) =
+                            mark_effect_inflight(thread, store, total_tokens).await
+                        {
+                            return Ok(interrupted);
+                        }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_actions_parallel(
                                 args,
@@ -1789,6 +1843,11 @@ async fn handle_execute_actions_parallel(
     }
 
     let prompt_context = prompt_context_from_thread_messages(&thread.messages);
+    if runnable.is_empty() {
+        // Nothing reached an external effect (all preflight failures or a
+        // gate pause), so nothing is in flight (WI#1215).
+        super::loop_engine::clear_inflight_effect(thread);
+    }
     if runnable.len() == 1 {
         // Single call: execute directly
         let (idx, lease) = runnable.into_iter().next().unwrap(); // safety: len()==1 checked above
@@ -2410,6 +2469,9 @@ async fn handle_save_checkpoint(
         .unwrap_or(serde_json::json!({}));
 
     sync_runtime_state(thread, Some(&state));
+    // The checkpoint records the results of every action executed so far,
+    // so nothing is in flight once it lands (WI#1215).
+    super::loop_engine::clear_inflight_effect(thread);
 
     if let Some(metadata) = thread.metadata.as_object_mut() {
         metadata.insert(

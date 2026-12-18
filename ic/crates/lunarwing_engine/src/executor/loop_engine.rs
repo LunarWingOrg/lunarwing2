@@ -70,10 +70,57 @@ fn legacy_checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
 
 /// Whether a thread's metadata holds a checkpoint a boot reader may resume
 /// from without repeating work whose outcome it cannot see (WI#1215).
+///
+/// A thread carrying [`INFLIGHT_EFFECT_METADATA_KEY`] is never safe to
+/// resume: an effect it started was never recorded, so the stored
+/// checkpoint describes less than the run actually did.
 pub(crate) fn thread_has_safe_checkpoint(metadata: &serde_json::Value) -> bool {
+    !has_inflight_effect(metadata)
+        && metadata
+            .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+            .is_some_and(checkpoint_is_run_progress)
+}
+
+/// Metadata key marking that a run started an external effect whose result
+/// this process never observed (WI#1215).
+///
+/// The stamp is written to the store *before* the action executes and
+/// cleared by the checkpoint that records the action's result. A thread
+/// found carrying it at boot had an effect in flight when the process
+/// died: its outcome is unknown, so the run must not be resumed or
+/// automatically retried. Action names and parameters are deliberately not
+/// recorded — the marker is a boolean, not a transcript of the request.
+pub(crate) const INFLIGHT_EFFECT_METADATA_KEY: &str = "inflight_effect";
+
+/// Stamp [`INFLIGHT_EFFECT_METADATA_KEY`] on a thread and persist it.
+pub(crate) async fn stamp_inflight_effect(
+    store: &dyn crate::traits::store::Store,
+    thread: &mut Thread,
+) -> Result<(), EngineError> {
+    if let Some(metadata) = thread.metadata.as_object_mut() {
+        metadata.insert(INFLIGHT_EFFECT_METADATA_KEY.into(), serde_json::json!(true));
+    }
+    thread.updated_at = chrono::Utc::now();
+    store.save_thread(thread).await
+}
+
+/// Clear [`INFLIGHT_EFFECT_METADATA_KEY`] from a thread and persist it.
+///
+/// Called by the checkpoint that records an action's result: once the
+/// result is durable, nothing is in flight any more.
+pub(crate) fn clear_inflight_effect(thread: &mut Thread) {
+    if let Some(metadata) = thread.metadata.as_object_mut() {
+        metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
+    }
+    thread.updated_at = chrono::Utc::now();
+}
+
+/// Whether a thread carries an effect whose outcome was never recorded.
+pub(crate) fn has_inflight_effect(metadata: &serde_json::Value) -> bool {
     metadata
-        .get(RUNTIME_CHECKPOINT_METADATA_KEY)
-        .is_some_and(checkpoint_is_run_progress)
+        .get(INFLIGHT_EFFECT_METADATA_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Metadata key recording the UTC timestamp of the last pre-execution
@@ -447,6 +494,7 @@ impl ExecutionLoop {
         if let Some(metadata) = self.thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.thread.updated_at = chrono::Utc::now();
     }
@@ -578,10 +626,19 @@ impl ExecutionLoop {
         let purged = sanitize_checkpoint_state(&mut checkpoint.persisted_state, chrono::Utc::now());
         if purged > 0 {
             if let Some(metadata) = self.thread.metadata.as_object_mut() {
+                // Keep the origin stamp: a sanitized checkpoint still
+                // describes a live run's progress, and dropping the stamp
+                // would make the boot sweep treat it as a spawn seed.
+                let origin = metadata
+                    .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+                    .and_then(|checkpoint| checkpoint.get(CHECKPOINT_ORIGIN_FIELD))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
                 metadata.insert(
                     RUNTIME_CHECKPOINT_METADATA_KEY.into(),
                     serde_json::json!({
                         "persisted_state": checkpoint.persisted_state.clone(),
+                        CHECKPOINT_ORIGIN_FIELD: origin,
                     }),
                 );
                 metadata.insert(
