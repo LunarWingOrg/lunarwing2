@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::channels::web::types::SseEvent;
 use crate::db::Database;
+use crate::history::ActivityId;
 use crate::llm::{CompletionRequest, LlmProvider, ToolCompletionRequest};
 use crate::orchestrator::auth::{TokenStore, worker_auth_middleware};
 use crate::orchestrator::job_manager::ContainerJobManager;
@@ -246,11 +247,11 @@ async fn report_complete(
     Path(job_id): Path<Uuid>,
     Json(report): Json<CompletionReport>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let owner_id = state
+    let (owner_id, completion_event) = state
         .job_manager
         .get_handle(job_id)
         .await
-        .map(|handle| handle.owner_id)
+        .map(|handle| (handle.owner_id, handle.completion_event))
         .ok_or(StatusCode::NOT_FOUND)?;
     // DG-1: the completion message reaches the parent agent's context, the
     // `agent_jobs` table, and the web UI. The worker scrubs before sending;
@@ -322,10 +323,17 @@ async fn report_complete(
     // event_rx.recv() would block indefinitely when the worker reports
     // completion via /complete instead of /event.
     if let Some(ref tx) = state.job_event_tx {
+        // A standard container awaits /event before posting /complete. Keep
+        // both broadcasts for monitors, but let Activity recognize the echo.
+        // A conflicting outcome must never hide a failure.
+        let event_id = completion_event
+            .filter(|(success, _)| *success == report.success)
+            .map_or_else(ActivityId::next, |(_, id)| id);
         let _ = tx.send((
             job_id,
             owner_id,
             SseEvent::JobResult {
+                event_id: Some(event_id),
                 job_id: job_id.to_string(),
                 status: status.to_string(),
                 // WI#1214: `completion_report_status` derives the status from
@@ -467,6 +475,22 @@ async fn job_event_handler(
         redactor.scrub_json(&mut payload.data);
     }
 
+    let event_id = ActivityId::stamp(&mut payload.data);
+    // worker/container.rs posts a terminal result with an explicit outcome.
+    // ACP posts one result *per prompt*, each with a session_id, then reports
+    // completion of the whole session separately. Never coalesce those.
+    if payload.event_type == "result"
+        && payload
+            .data
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .is_none()
+        && let Some(success) = payload.data.get("success").and_then(|v| v.as_bool())
+        && let Some(handle) = state.job_manager.containers.write().await.get_mut(&job_id)
+    {
+        handle.completion_event = Some((success, event_id.clone()));
+    }
+
     // Persist to DB (fire-and-forget)
     if let Some(ref store) = state.store {
         let store = Arc::clone(store);
@@ -483,6 +507,7 @@ async fn job_event_handler(
     let job_id_str = job_id.to_string();
     let sse_event = match payload.event_type.as_str() {
         "message" => SseEvent::JobMessage {
+            event_id: Some(event_id),
             job_id: job_id_str,
             role: payload
                 .data
@@ -498,6 +523,7 @@ async fn job_event_handler(
                 .to_string(),
         },
         "tool_use" => SseEvent::JobToolUse {
+            event_id: Some(event_id),
             job_id: job_id_str,
             tool_name: payload
                 .data
@@ -512,6 +538,7 @@ async fn job_event_handler(
                 .unwrap_or(serde_json::Value::Null),
         },
         "tool_result" => SseEvent::JobToolResult {
+            event_id: Some(event_id),
             job_id: job_id_str,
             tool_name: payload
                 .data
@@ -528,6 +555,7 @@ async fn job_event_handler(
             success: job_result_success(&payload.data),
         },
         "result" => SseEvent::JobResult {
+            event_id: Some(event_id),
             job_id: job_id_str,
             status: job_result_status(&payload.data),
             success: job_result_success(&payload.data),
@@ -544,6 +572,7 @@ async fn job_event_handler(
             fallback_deliverable: payload.data.get("fallback_deliverable").cloned(),
         },
         _ => SseEvent::JobStatus {
+            event_id: Some(event_id),
             job_id: job_id_str,
             message: payload
                 .data
@@ -883,6 +912,7 @@ mod tests {
                 task_description: "test".to_string(),
                 last_worker_status: None,
                 worker_iteration: 0,
+                completion_event: None,
                 completion_result: None,
                 harness: None,
             },
@@ -1592,6 +1622,64 @@ mod tests {
     // -- Job event handler tests --
 
     #[tokio::test]
+    async fn activity_identity_links_only_matching_container_completions() {
+        for (prompt, completed_ok, should_match) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let mut state = test_state();
+            let (tx, mut rx) = broadcast::channel(4);
+            state.job_event_tx = Some(tx);
+            let job_id = Uuid::new_v4();
+            insert_test_handle(&state, job_id, "owner").await;
+            state
+                .job_owner_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(job_id, "owner".to_owned());
+            let mut data = serde_json::json!({
+                "success": false, "status": "error", "_lw_activity_id": "forged"
+            });
+            if prompt {
+                data["session_id"] = serde_json::json!("same-session");
+            }
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let payload = JobEventPayload {
+                    event_type: "result".to_string(),
+                    data: data.clone(),
+                };
+                let response =
+                    job_event_handler(State(state.clone()), Path(job_id), Json(payload)).await;
+                assert_eq!(response, Ok(StatusCode::OK));
+                let (job, owner, event) = rx.try_recv().expect("result broadcast"); // safety: test
+                assert_eq!((job, owner.as_str()), (job_id, "owner"));
+                let wire = serde_json::to_value(event).expect("result JSON"); // safety: test
+                assert!(wire["event_id"].is_string());
+                assert_ne!(wire["event_id"], "forged");
+                ids.push(wire["event_id"].clone());
+            }
+            assert_ne!(ids[0], ids[1]);
+            let report = CompletionReport {
+                success: completed_ok,
+                message: None,
+                iterations: 1,
+            };
+            assert!(
+                report_complete(State(state), Path(job_id), Json(report))
+                    .await
+                    .is_ok()
+            );
+            let (job, owner, event) = rx.try_recv().expect("completion broadcast"); // safety: test
+            assert_eq!((job, owner.as_str()), (job_id, "owner"));
+            let wire = serde_json::to_value(event).expect("completion JSON"); // safety: test
+            assert!(wire["event_id"].is_string());
+            assert_eq!(wire["event_id"] == ids[1], should_match);
+        }
+    }
+
+    #[tokio::test]
     async fn job_event_broadcasts_message() {
         let (tx, mut rx) = broadcast::channel(16);
         let token_store = TokenStore::new();
@@ -1641,7 +1729,9 @@ mod tests {
                 job_id: jid,
                 role,
                 content,
+                event_id,
             } => {
+                assert!(event_id.is_some());
                 assert_eq!(jid, job_id.to_string());
                 assert_eq!(role, "assistant");
                 assert_eq!(content, "Hello from worker");
@@ -1768,6 +1858,7 @@ mod tests {
                     task_description: "test".to_string(),
                     last_worker_status: None,
                     worker_iteration: 0,
+                    completion_event: None,
                     completion_result: None,
                     harness: None,
                 },

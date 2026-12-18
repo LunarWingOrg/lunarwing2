@@ -5,6 +5,7 @@
 //! - Learning from past executions
 //! - Analytics and metrics
 
+mod activity;
 #[cfg(feature = "postgres")]
 mod analytics;
 #[cfg(any(feature = "postgres", feature = "libsql"))]
@@ -13,6 +14,7 @@ pub(crate) mod pagination;
 pub mod roles;
 mod store;
 
+pub use activity::ActivityId;
 #[cfg(feature = "postgres")]
 pub use analytics::{JobStats, ToolStats};
 #[cfg(feature = "postgres")]

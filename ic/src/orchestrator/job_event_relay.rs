@@ -88,6 +88,7 @@ mod tests {
             Uuid::new_v4(),
             owner.to_string(),
             SseEvent::JobStatus {
+                event_id: None,
                 job_id: "job-1".to_string(),
                 message: format!("{PAYLOAD}-{n}"),
             },

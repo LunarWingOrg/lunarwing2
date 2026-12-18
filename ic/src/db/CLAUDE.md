@@ -88,6 +88,16 @@ migration must not drop `job_events`; current PostgreSQL workers persist
 streaming events there, and fresh libSQL databases create the same table
 directly under its current name.
 
+## Job Activity identity (WI#1217)
+
+Both backends store the daemon's `_lw_activity_id` in `job_events.data`.
+Assign it once before emitting or queuing a write. Concurrent writes can
+finish in a different order, so `job_events.id` still orders database reads
+while Activity uses the sortable `event_id` shared by history and SSE.
+The gateway moves the ID out of the payload after verifying ownership;
+`job_events` tool output omits it. Existing rows without the ID need no
+backfill. Downgrading leaves the extra JSON field in newer rows.
+
 ## Sandbox job modes (WI#693)
 
 `agent_jobs.job_mode` deliberately remains TEXT rather than gaining a

@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::channels::web::auth::AuthenticatedUser;
 use crate::channels::web::server::GatewayState;
 use crate::channels::web::types::*;
+use crate::history::ActivityId;
 use crate::orchestrator::job_cancel::{CancelPolicy, JobCancelError, JobCanceller};
 
 /// Query parameters for `GET /api/jobs`.
@@ -947,9 +948,11 @@ pub async fn jobs_events_handler(
 
     let events_json: Vec<serde_json::Value> = events
         .into_iter()
-        .map(|e| {
+        .map(|mut e| {
+            let event_id = ActivityId::take(&mut e.data);
             serde_json::json!({
                 "id": e.id,
+                "event_id": event_id,
                 "event_type": e.event_type,
                 "data": e.data,
                 "created_at": e.created_at.to_rfc3339(),

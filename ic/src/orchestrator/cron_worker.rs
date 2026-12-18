@@ -69,7 +69,7 @@ use crate::config::{CronWorkerConfig, ExternalWorkerConfig};
 use crate::context::JobState;
 use crate::db::Database;
 use crate::error::OrchestratorError;
-use crate::history::SandboxJobRecord;
+use crate::history::{ActivityId, SandboxJobRecord};
 use crate::orchestrator::external_worker::{
     CancelReason, CronCommand, CronCommandOrigin, CronMissionControl, CronMissionStatus, CronTick,
     ExternalWorkerManager, build_task_context,
@@ -801,8 +801,8 @@ async fn record_lifecycle_event(
         );
         return;
     };
-    persist_cron_event(ctx.manager.store_handle(), job_id, event_type, value).await;
-    emit_cron_status(ctx.manager, job_id, ctx.owner_id, sse_message);
+    let event_id = persist_cron_event(ctx.manager.store_handle(), job_id, event_type, value).await;
+    emit_cron_status(ctx.manager, job_id, ctx.owner_id, event_id, sse_message);
 }
 
 /// The mission's most recent tick job, if any.
@@ -852,7 +852,7 @@ async fn after_tick(
                     durable,
                     "Cron mission circuit breaker tripped; mission paused until owner resumes"
                 );
-                persist_cron_event(
+                let event_id = persist_cron_event(
                     ctx.manager.store_handle(),
                     job_id,
                     "cron_paused",
@@ -870,6 +870,7 @@ async fn after_tick(
                     ctx.manager,
                     job_id,
                     ctx.owner_id,
+                    event_id,
                     format!(
                         "cron mission {} paused: circuit breaker after {} abandoned ticks",
                         ctx.mission_id, state.consecutive_abandoned
@@ -1474,7 +1475,7 @@ async fn dispatch_tick_job(
     remember_tick_job(ctx, job_id).await;
 
     let tick_timeout_ms = cron.tick_timeout_ms();
-    persist_cron_event(
+    let event_id = persist_cron_event(
         manager.store_handle(),
         job_id,
         "cron_tick",
@@ -1493,6 +1494,7 @@ async fn dispatch_tick_job(
         manager,
         job_id,
         owner_id,
+        event_id,
         format!("cron tick #{tick_index} (mission {mission_id}) dispatched"),
     );
 
@@ -1745,23 +1747,31 @@ async fn persist_cron_event(
     store: Option<&Arc<dyn Database>>,
     job_id: Uuid,
     event_type: &str,
-    value: serde_json::Value,
-) {
-    let Some(db) = store else {
-        return;
-    };
-    if let Err(error) = db.save_job_event(job_id, event_type, &value).await {
+    mut value: serde_json::Value,
+) -> ActivityId {
+    let event_id = ActivityId::stamp(&mut value);
+    if let Some(db) = store
+        && let Err(error) = db.save_job_event(job_id, event_type, &value).await
+    {
         tracing::warn!(%job_id, %event_type, "Failed to persist cron supervisor event: {error}");
     }
+    event_id
 }
 
 /// Emit an SSE job-status frame so live subscribers see tick transitions.
-fn emit_cron_status(manager: &ExternalWorkerManager, job_id: Uuid, user_id: &str, message: String) {
+fn emit_cron_status(
+    manager: &ExternalWorkerManager,
+    job_id: Uuid,
+    user_id: &str,
+    event_id: ActivityId,
+    message: String,
+) {
     if let Some(tx) = manager.event_tx_handle() {
         let _ = tx.send((
             job_id,
             user_id.to_string(),
             SseEvent::JobStatus {
+                event_id: Some(event_id),
                 job_id: job_id.to_string(),
                 message,
             },
