@@ -990,19 +990,6 @@ pub struct JobEventRecord {
 }
 
 #[cfg(feature = "postgres")]
-fn job_event_records(rows: &[tokio_postgres::Row]) -> Vec<JobEventRecord> {
-    rows.iter()
-        .map(|r| JobEventRecord {
-            id: r.get("id"),
-            job_id: r.get("job_id"),
-            event_type: r.get("event_type"),
-            data: r.get("data"),
-            created_at: r.get("created_at"),
-        })
-        .collect()
-}
-
-#[cfg(feature = "postgres")]
 impl Store {
     /// Persist a job event (fire-and-forget from orchestrator handler).
     pub async fn save_job_event(
@@ -1068,7 +1055,16 @@ impl Store {
             )
             .await?
         };
-        Ok(job_event_records(&rows))
+        Ok(rows
+            .iter()
+            .map(|r| JobEventRecord {
+                id: r.get("id"),
+                job_id: r.get("job_id"),
+                event_type: r.get("event_type"),
+                data: r.get("data"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
     }
 
     /// Load job events for a job, ordered by id.
@@ -1110,7 +1106,16 @@ impl Store {
             )
             .await?
         };
-        Ok(job_event_records(&rows))
+        Ok(rows
+            .iter()
+            .map(|r| JobEventRecord {
+                id: r.get("id"),
+                job_id: r.get("job_id"),
+                event_type: r.get("event_type"),
+                data: r.get("data"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
     }
 
     /// Update the job_mode column for a sandbox job.
