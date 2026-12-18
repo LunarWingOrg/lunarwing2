@@ -1726,7 +1726,10 @@ mod tests {
             .await
             .expect("older page");
         assert_eq!(older.len(), 1, "the cursor is exclusive");
-        assert_eq!(older[0].id, all_ids[0], "the page continues below the cursor");
+        assert_eq!(
+            older[0].id, all_ids[0],
+            "the page continues below the cursor"
+        );
 
         // Another job's rows must never leak into a page.
         let other_id = uuid::Uuid::new_v4();
