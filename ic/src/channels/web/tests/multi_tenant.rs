@@ -552,6 +552,86 @@ mod jobs_isolation {
         Ok(())
     }
 
+    /// WI#1223: the handler must never read a job's whole event history. A
+    /// long job persists one row per streamed delta, so the HTTP read is one
+    /// bounded page, walked backwards with an exclusive row-id cursor.
+    #[tokio::test]
+    async fn activity_history_is_bounded_and_pages_by_row_id() -> anyhow::Result<()> {
+        const TOTAL: usize = 7;
+        let (db, _dir) = test_db().await;
+        let job = make_sandbox_job("alice", "job activity paging");
+        db.save_sandbox_job(&job).await?;
+        for n in 0..TOTAL {
+            db.save_job_event(job.id, "message", &serde_json::json!({"n": n}))
+                .await?;
+        }
+
+        let app = jobs_router(build_state(Some(db), None), two_user_auth());
+        let base = format!("/api/jobs/{}/events", job.id);
+
+        // A full page is capped and advertises the cursor behind it.
+        let first = get_job_endpoint(app.clone(), &format!("{base}?limit=3")).await;
+        let page = first["events"].as_array().expect("events array");
+        assert_eq!(page.len(), 3, "the read is bounded by the page size");
+        let n_of = |row: &serde_json::Value| row["data"]["n"].as_u64().expect("n");
+        assert_eq!(
+            page.iter().map(n_of).collect::<Vec<_>>(),
+            vec![4, 5, 6],
+            "the newest rows come first, ascending within the page"
+        );
+        assert_eq!(first["has_more"], serde_json::json!(true));
+        let cursor = first["next_before"].as_i64().expect("cursor");
+        assert_eq!(
+            cursor,
+            page[0]["id"].as_i64().expect("row id"),
+            "the cursor is the smallest row id of the page"
+        );
+
+        // The cursor is exclusive: the next page continues right below it.
+        let second = get_job_endpoint(app.clone(), &format!("{base}?limit=3&before={cursor}")).await;
+        assert_eq!(
+            second["events"]
+                .as_array()
+                .expect("events array")
+                .iter()
+                .map(n_of)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(second["has_more"], serde_json::json!(true));
+
+        // A partial page ends the walk; a default read stays bounded.
+        let last = get_job_endpoint(
+            app.clone(),
+            &format!(
+                "{base}?before={}",
+                second["next_before"].as_i64().expect("cursor")
+            ),
+        )
+        .await;
+        assert_eq!(last["events"].as_array().expect("events array").len(), 1);
+        assert_eq!(last["has_more"], serde_json::json!(false));
+        assert!(last["next_before"].is_null());
+
+        let unbounded = get_job_endpoint(app.clone(), &base).await;
+        assert!(
+            unbounded["events"].as_array().expect("events array").len() <= 1000,
+            "a default read must stay within the page cap"
+        );
+
+        // A cursor must not be replayable against another user's job.
+        let req = Request::builder()
+            .uri(format!("{base}?before={cursor}").as_str())
+            .header("Authorization", "Bearer tok-bob")
+            .body(Body::empty())?;
+        assert_eq!(
+            app.oneshot(req).await?.status(),
+            StatusCode::NOT_FOUND,
+            "ownership is re-checked on every page"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_jobs_summary_scoped_to_user() {
         let (db, _dir) = test_db().await;
