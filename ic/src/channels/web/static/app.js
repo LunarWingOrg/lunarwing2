@@ -680,7 +680,8 @@ function connectSSE() {
     // Mission thread IDs describe the origin, not the Assistant inbox where
     // the notice is persisted. Use the destination for display and overlays.
     const threadId = independent ? (data.conversation_id || data.thread_id) : data.thread_id;
-    if (independent && threadId && !rememberLiveNotice(threadId, data)) return;
+    const liveNotice = independent && threadId ? rememberLiveNotice(threadId, data) : null;
+    if (independent && threadId && !liveNotice) return;
     if (!independent && threadId) {
       markResponseRendered(threadId);
       bumpLiveEpoch(threadId);
@@ -704,7 +705,8 @@ function connectSSE() {
     // A fresh page may already have rendered this reply (history is written
     // before the reply is delivered); render it once.
     if (!consumePageSettledReply(threadId, data)) {
-      addMessage('assistant', data.content);
+      const rendered = addMessage('assistant', data.content);
+      if (liveNotice) liveNotice.element = rendered;
     }
     enableChatInput();
     // Refresh thread list so new titles appear after first message
@@ -2626,21 +2628,25 @@ function rememberLiveNotice(threadId, data) {
   const knownRows = _historyNoticeKeysByThread.get(threadId);
   const noticeId = data.notice_id || null;
   if (noticeId && (knownRows?.has(noticeKey(data))
-      || notices.some((notice) => notice.noticeId === noticeId))) return false;
-  notices.push({
+      || notices.some((notice) => notice.noticeId === noticeId))) return null;
+  const notice = {
     content: data.content,
     noticeId,
+    // The live copy on screen, so a page that later carries its persisted row
+    // can consume exactly that copy instead of showing the notice twice.
+    element: null,
     // Unknown is different from an observed empty page. The first page may
     // contain older equal-text rows that were never on screen (BEF-2).
     knownRows: knownRows ? new Set(knownRows) : null,
-  });
+  };
+  notices.push(notice);
   _liveNoticesByThread.set(threadId, notices);
-  return true;
+  return notice;
 }
 
-function reconcileLiveNotices(threadId, turns, fragment) {
+function noticeRows(turns) {
   const occurrences = new Map();
-  const rows = turns.filter((turn) => !turnOwnsQuestion(turn) && turn.response).map((turn) => {
+  return turns.filter((turn) => !turnOwnsQuestion(turn) && turn.response).map((turn) => {
     const key = noticeKey(turn);
     const occurrence = occurrences.get(key) || 0;
     occurrences.set(key, occurrence + 1);
@@ -2650,6 +2656,10 @@ function reconcileLiveNotices(threadId, turns, fragment) {
       key: turn.notice_id ? key : JSON.stringify([key, occurrence]),
     };
   });
+}
+
+function reconcileLiveNotices(threadId, turns, fragment) {
+  const rows = noticeRows(turns);
   const claimed = new Set();
   const remaining = (_liveNoticesByThread.get(threadId) || []).filter((notice) => {
     // Shared identity is authoritative even on the very first page and when
@@ -2669,7 +2679,40 @@ function reconcileLiveNotices(threadId, turns, fragment) {
   remaining.forEach((notice) => {
     if (!notice.knownRows) notice.knownRows = new Set();
     knownRows.forEach((key) => notice.knownRows.add(key));
-    fragment.appendChild(createMessageElement('assistant', notice.content));
+    notice.element = createMessageElement('assistant', notice.content);
+    fragment.appendChild(notice.element);
+  });
+}
+
+// An older page cannot re-render the whole conversation, so the notices it
+// carries are reconciled against what is already on screen: its row consumes
+// the matching live copy, and its ids join the known rows so a later delivery
+// of the same id stays suppressed. Distinct equal-text rows stay in history
+// order, because a page row is only ever matched to an overlay it accounts for.
+function reconcileOlderPageNotices(threadId, turns) {
+  const notices = _liveNoticesByThread.get(threadId);
+  if (!notices || !notices.length) return;
+  const rows = noticeRows(turns);
+  const claimed = new Set();
+  const remaining = notices.filter((notice) => {
+    const row = notice.noticeId
+      ? rows.find((row) => row.noticeId === notice.noticeId)
+      : notice.knownRows && rows.find((row) => !row.noticeId && row.content === notice.content
+        && !notice.knownRows.has(row.key) && !claimed.has(row.key));
+    if (!row) return true;
+    claimed.add(row.key);
+    // The persisted row now sits at its place in history order.
+    if (notice.element?.isConnected) notice.element.remove();
+    return false;
+  });
+  if (remaining.length) _liveNoticesByThread.set(threadId, remaining);
+  else _liveNoticesByThread.delete(threadId);
+  const knownRows = new Set(_historyNoticeKeysByThread.get(threadId) || []);
+  rows.forEach((row) => knownRows.add(row.key));
+  _historyNoticeKeysByThread.set(threadId, knownRows);
+  remaining.forEach((notice) => {
+    if (!notice.knownRows) notice.knownRows = new Set();
+    knownRows.forEach((key) => notice.knownRows.add(key));
   });
 }
 
@@ -2822,6 +2865,7 @@ function loadHistory(before, beforeId, options) {
       container.insertBefore(fragment, container.firstChild);
       // Restore scroll position so the user doesn't jump
       container.scrollTop = container.scrollHeight - savedHeight;
+      reconcileOlderPageNotices(requestedThreadId, data.turns);
       // An older page can only reveal the question the fresh page could not
       // show. It never overrides a question the fresh page already settled.
       if (!_foregroundQuestionByThread.has(requestedThreadId)) {
