@@ -4134,15 +4134,35 @@ mod tests {
         let named = "memory_write completed.";
         let separate = "I successfully read with memory_read. I wrote the memory entry.";
         let negated = "I never wrote the memory entry.";
+        let without_errors = "I wrote the memory entry without errors.";
+        let no_errors = "I wrote the memory entry with no errors.";
+        let using = "Using memory_write I saved the memory entry.";
+        let read_saved = "I read the saved memory entry.";
+        let uncertain = "I cannot confirm whether memory_write completed.";
+        let updated = "I updated the memory entry with memory_write.";
+        let added = "I added the entry with memory_write.";
         // (write_failed, read_failed, claim, supported)
         for (write_failed, read_failed, claim, supported) in [
             (true, false, bare, false),
             (false, false, bare, true),
             (true, false, named, false),
             (false, false, named, true),
+            (true, false, separate, false),
             (false, true, separate, false),
             (false, false, separate, true),
             (true, false, negated, true),
+            (true, false, without_errors, false),
+            (true, false, no_errors, false),
+            (true, false, using, false),
+            (false, true, using, true),
+            (true, false, "I read the memory entry.", true),
+            (true, false, read_saved, true),
+            (false, true, read_saved, false),
+            (true, false, uncertain, true),
+            (true, false, updated, false),
+            (false, true, updated, true),
+            (true, false, added, false),
+            (false, true, added, true),
         ] {
             for retry in [false, true] {
                 let mut replies = vec![
@@ -4194,20 +4214,15 @@ mod tests {
                     ],
                 ));
                 let result = exec.run().await.unwrap();
-                if supported {
-                    assert!(
-                        matches!(
-                            &result,
-                            ThreadOutcome::Completed { response: Some(answer) } if answer == claim
-                        ),
-                        "write_failed={write_failed} read_failed={read_failed} retry={retry} claim={claim}: {result:?}"
-                    );
+                let expected = if supported {
+                    matches!(&result, ThreadOutcome::Completed { response: Some(answer) } if answer == claim)
                 } else {
-                    assert!(
-                        matches!(result, ThreadOutcome::MaxIterations),
-                        "write_failed={write_failed} read_failed={read_failed} retry={retry} claim={claim}: {result:?}"
-                    );
-                }
+                    matches!(result, ThreadOutcome::MaxIterations)
+                };
+                assert!(
+                    expected,
+                    "write_failed={write_failed} read_failed={read_failed} retry={retry} claim={claim}: {result:?}"
+                );
                 // The action batch and the tool-intent slip are tool-capable;
                 // the forced answer (and its retry) are text-only.
                 assert_forced_after_warning(&llm.text_only(), 2, retry);

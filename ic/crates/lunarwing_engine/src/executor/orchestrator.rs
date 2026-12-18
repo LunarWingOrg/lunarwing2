@@ -4568,6 +4568,44 @@ FINAL(ok)
     }
 
     #[test]
+    fn memory_claims_distinguish_assertions_from_qualifiers_and_descriptions() {
+        let read_only = r#"{"memory_write": False, "memory_read": True}"#;
+        for (text, unsupported) in [
+            ("I wrote the memory entry without errors.", true),
+            ("I wrote the memory entry with no errors.", true),
+            ("With no errors I wrote the memory entry.", true),
+            ("Using `memory_write` I saved the memory entry.", true),
+            ("I never wrote the memory entry.", false),
+            ("I read the saved memory entry.", false),
+            ("I read the previously saved memory entry.", false),
+            ("I read saved memory entries.", false),
+            ("I cannot confirm whether `memory_write` completed.", false),
+            (
+                "I cannot confirm whether **memory_write** succeeded.",
+                false,
+            ),
+            ("I can't verify that memory_write completed.", false),
+            ("I can confirm that memory_write completed.", true),
+            (
+                "I cannot confirm whether memory_write completed, but I wrote the memory entry.",
+                true,
+            ),
+            ("Nothing was deleted from memory.", false),
+            ("No memory entry was written.", false),
+            ("No changes have been saved to memory.", false),
+            ("I did not successfully delete the memory entry.", false),
+            ("I added the entry with `memory_write`.", true),
+            ("I updated the memory entry with **memory_write**.", true),
+            ("I never updated the entry with memory_write.", false),
+            ("I read the updated memory entry.", false),
+            ("I added a heading to the memory guide.", false),
+        ] {
+            let expr = format!(r#"signals_claimed_tool_success({text:?}, {read_only})"#);
+            assert_eq!(eval_python_bool(&expr), unsupported, "{text:?}");
+        }
+    }
+
+    #[test]
     fn truthful_failure_and_intent_reports_stay_supported() {
         // WI#1218: the bare-verb claim must not turn a truthful failure
         // report, an intent or an instruction into an unsupported claim.
@@ -4581,6 +4619,10 @@ FINAL(ok)
             "memory_write is available.",
             "I will write the memory entry next.",
             "I could not read the memory entry.",
+            "I will read the memory entry next.",
+            "Use memory_read to read the memory entry.",
+            "The memory read was unsuccessful.",
+            "I cannot confirm whether I read the memory entry.",
         ] {
             let expr = format!(r#"signals_claimed_tool_success({text:?}, {write_failed})"#);
             assert!(!eval_python_bool(&expr), "{text:?}");

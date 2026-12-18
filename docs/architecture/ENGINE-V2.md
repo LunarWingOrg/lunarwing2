@@ -582,22 +582,21 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
   second. Pairing is decided inside one clause (bounded by `.`, `;`, `,`, a
   newline, or `and`/`but`/`then`/`while`/`also`/`plus`). Each completion verb
   needs its own success flag, including an unnamed action alongside a named
-  one. “`memory_read` succeeded” also needs a successful read. A clause claims
-  an action without any adverb or passive phrase too: a bare past-tense verb
-  whose wording names exactly one operation (“Wrote the memory entry.”,
-  “Memory written to the store.”, “Searched memory for the config.”) needs that
-  action's success flag whenever the clause mentions memory or a memory
-  operation, and a success status word right after a named operation
-  (“`memory_write` completed.”) claims that operation, including
-  `memory_list` and `memory_tree`. A clause that reports a failure or a
-  refusal (“I never wrote the memory entry.”, “`memory_write` failed.”), or
-  that describes an intent or an instruction instead of a result (“I will read
-  the memory entry next.”, “You can use `memory_write` to save the note”), is
-  not a claim, and a bare verb with no memory mention never is. Each sentence
-  is judged on its own operation's flag, so a period or a newline cannot hide
-  the failed half of a two-operation answer. Mentioning a
-  failed action is allowed. A swapped pairing such as “successfully read with
-  `memory_write`” stays unsupported even when both operations succeeded.
+  one. In a clause that mentions memory or a memory operation, a bare verb
+  such as “wrote”, “read” or “searched” can assert completion. Bare “added”
+  and “updated” require an explicit `memory_write` in that clause. A success
+  status immediately after a named operation (“`memory_read` succeeded”,
+  “`memory_write` completed”) also requires that operation's success flag.
+  This includes `memory_list` and `memory_tree`.
+
+  The heuristic checks the words around each verb or status. “I wrote the
+  memory entry without errors” and “Using `memory_write` I saved the memory
+  entry” both claim a write. “I read the saved memory entry” claims only a
+  read. “I never wrote the memory entry”, “`memory_write` failed”, “I will
+  read the memory entry” and “I cannot confirm whether `memory_write`
+  completed” make no success claim. Each sentence is checked independently,
+  including after a transient retry. A swapped pairing such as “successfully
+  read with `memory_write`” stays unsupported even when both operations succeeded.
   Backticks, emphasis and parentheses around an operation preserve its name.
   Markdown wrappers are also stripped before matching the completion wording,
   and a coordinated completion verb can share an immediately preceding
