@@ -2825,3 +2825,312 @@ mod tests {
         pairing_diagnostics::assert_positive_control(&mut capture);
     }
 }
+
+/// WI#1209: job updates belong to the job owner, and a failed tool's upstream
+/// error must not reach subscribers or the stored job timeline.
+#[cfg(all(test, feature = "libsql"))]
+mod owner_scope_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio_stream::StreamExt;
+
+    use crate::channels::web::sse::SseManager;
+    use crate::channels::web::types::SseEvent;
+    use crate::config::SafetyConfig;
+    use crate::context::{ContextManager, JobContext};
+    use crate::db::recording::RecordingDb;
+    use crate::db::{Database, JobStore, SandboxStore};
+    use crate::llm::{ReasoningContext, ToolSelection};
+    use crate::safety::SafetyLayer;
+    use crate::tools::{Tool, ToolError as ToolExecError, ToolOutput, ToolRegistry};
+
+    use super::{Worker, WorkerDeps};
+
+    const OWNER: &str = "wi1209-owner";
+    const OTHER: &str = "wi1209-other";
+    const TOOL_NAME: &str = "wi1209_failing_job_tool";
+    /// An ordinary private marker: no credential shape for any scrubber to match.
+    const PRIVATE_MARKER: &str = "wi1209-private-upstream-detail";
+    /// A second, token-shaped control, asserted independently of the plain marker.
+    const TOKEN_MARKER: &str = "sk-wi1209-abcdef0123456789abcdef0123456789";
+
+    struct StubLlm;
+
+    #[async_trait]
+    impl crate::llm::LlmProvider for StubLlm {
+        fn model_name(&self) -> &str {
+            "stub"
+        }
+        fn cost_per_token(&self) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+            (rust_decimal::Decimal::ZERO, rust_decimal::Decimal::ZERO)
+        }
+        async fn complete(
+            &self,
+            _req: crate::llm::CompletionRequest,
+        ) -> Result<crate::llm::CompletionResponse, crate::error::LlmError> {
+            unimplemented!("stub")
+        }
+        async fn complete_with_tools(
+            &self,
+            _req: crate::llm::ToolCompletionRequest,
+        ) -> Result<crate::llm::ToolCompletionResponse, crate::error::LlmError> {
+            unimplemented!("stub")
+        }
+    }
+
+    /// A tool whose failure body carries both markers.
+    struct LeakyTool;
+
+    #[async_trait]
+    impl Tool for LeakyTool {
+        fn name(&self) -> &str {
+            TOOL_NAME
+        }
+        fn description(&self) -> &str {
+            "Fails with a private upstream error body"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &JobContext,
+        ) -> Result<ToolOutput, ToolExecError> {
+            Err(ToolExecError::ExecutionFailed(format!(
+                "upstream rejected request: {PRIVATE_MARKER} {TOKEN_MARKER}"
+            )))
+        }
+        fn requires_sanitization(&self) -> bool {
+            false
+        }
+    }
+
+    fn selection() -> ToolSelection {
+        ToolSelection {
+            tool_name: TOOL_NAME.to_string(),
+            parameters: serde_json::json!({}),
+            reasoning: String::new(),
+            alternatives: vec![],
+            tool_call_id: "call-wi1209".to_string(),
+        }
+    }
+
+    /// A worker whose job is owned by `owner`, wired to `sse` and a recording store.
+    async fn scoped_worker(
+        owner: Option<&str>,
+        sse: Arc<SseManager>,
+        db: Arc<dyn Database>,
+    ) -> (Worker, Arc<RecordingDb>) {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(LeakyTool)).await;
+
+        let cm = Arc::new(ContextManager::new(5));
+        let job_id = match owner {
+            Some(owner) => cm.create_job_for_user(owner, "test", "test job").await,
+            None => cm.create_job("test", "test job").await,
+        }
+        .expect("create job"); // safety: test
+
+        let recording = Arc::new(RecordingDb::new(db));
+        // `job_events.job_id` has a foreign key to `agent_jobs`, so the job row
+        // must exist before any event can land.
+        let ctx = cm.get_context(job_id).await.expect("job context"); // safety: test
+        recording.save_job(&ctx).await.expect("save job"); // safety: test
+        let deps = WorkerDeps {
+            context_manager: cm,
+            llm: Arc::new(StubLlm),
+            safety: Arc::new(SafetyLayer::new(&SafetyConfig {
+                max_output_length: 100_000,
+                injection_check_enabled: false,
+            })),
+            tools: Arc::new(registry),
+            store: Some(recording.clone() as Arc<dyn Database>),
+            hooks: Arc::new(crate::hooks::HookRegistry::new()),
+            timeout: std::time::Duration::from_secs(30),
+            use_planning: false,
+            sse_tx: Some(sse),
+            approval_context: None,
+            http_interceptor: None,
+        };
+        (Worker::new(job_id, deps), recording)
+    }
+
+    /// Drive one failing tool call through the real result handler.
+    async fn run_failed_tool(worker: &Worker) {
+        let mut reason_ctx = ReasoningContext::new();
+        let outcome = worker.execute_tool(TOOL_NAME, &serde_json::json!({})).await;
+        assert!(
+            outcome.is_err(),
+            "the tool must fail for this test to mean anything"
+        );
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection(), outcome)
+            .await
+            .expect("process result"); // safety: test
+    }
+
+    fn is_job_event(event: &SseEvent) -> bool {
+        matches!(
+            event,
+            SseEvent::JobMessage { .. }
+                | SseEvent::JobToolUse { .. }
+                | SseEvent::JobToolResult { .. }
+                | SseEvent::JobStatus { .. }
+                | SseEvent::JobResult { .. }
+        )
+    }
+
+    fn events_mention(events: &[SseEvent], needle: &str) -> bool {
+        events
+            .iter()
+            .any(|e| serde_json::to_string(e).is_ok_and(|json| json.contains(needle)))
+    }
+
+    /// The live stream of one subscriber, drained without blocking.
+    async fn drain(stream: &mut (impl StreamExt<Item = SseEvent> + Unpin)) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await
+        {
+            events.push(event);
+        }
+        events
+    }
+
+    /// Wait for the fire-and-forget `save_job_event` tasks to land.
+    async fn stored_events(
+        recording: &RecordingDb,
+        job_id: uuid::Uuid,
+    ) -> Vec<crate::history::JobEventRecord> {
+        for _ in 0..50 {
+            if let Ok(events) = recording.list_job_events(job_id, Some(50)).await
+                && !events.is_empty()
+            {
+                return events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Vec::new()
+    }
+
+    #[tokio::test]
+    async fn owner_keeps_job_events_and_other_users_get_none() {
+        let (db, _dir) = crate::testing::test_db().await;
+        let sse = Arc::new(SseManager::new());
+        let mut owner_stream = Box::pin(
+            sse.subscribe_raw(Some(OWNER.to_string()))
+                .expect("owner subscribe"), // safety: test
+        );
+        let mut other_stream = Box::pin(
+            sse.subscribe_raw(Some(OTHER.to_string()))
+                .expect("other subscribe"), // safety: test
+        );
+        let mut unscoped_stream = Box::pin(sse.subscribe_raw(None).expect("unscoped subscribe")); // safety: test
+
+        let (worker, recording) = scoped_worker(Some(OWNER), sse.clone(), db).await;
+        let job_id = worker.job_id;
+        run_failed_tool(&worker).await;
+        // An ordinary global heartbeat must still reach everybody.
+        sse.broadcast(SseEvent::Heartbeat);
+
+        let owner_events = drain(&mut owner_stream).await;
+        let other_events = drain(&mut other_stream).await;
+        let unscoped_events = drain(&mut unscoped_stream).await;
+
+        // Positive owner control: the owner keeps both job events.
+        let owner_job_events: Vec<_> = owner_events.iter().filter(|e| is_job_event(e)).collect();
+        assert_eq!(
+            owner_job_events.len(),
+            2,
+            "owner must receive tool_use and tool_result: {owner_events:?}"
+        );
+        assert!(
+            owner_events
+                .iter()
+                .any(|e| matches!(e, SseEvent::Heartbeat))
+        );
+
+        // The other user and an unscoped subscriber get no job data at all.
+        assert!(
+            other_events.iter().all(|e| !is_job_event(e)),
+            "other user received job data: {other_events:?}"
+        );
+        assert!(
+            unscoped_events.iter().all(|e| !is_job_event(e)),
+            "unscoped subscriber received job data: {unscoped_events:?}"
+        );
+        assert!(
+            other_events
+                .iter()
+                .any(|e| matches!(e, SseEvent::Heartbeat))
+        );
+        assert!(
+            unscoped_events
+                .iter()
+                .any(|e| matches!(e, SseEvent::Heartbeat))
+        );
+
+        // Neither marker reaches the owner through the live stream.
+        for marker in [PRIVATE_MARKER, TOKEN_MARKER] {
+            assert!(
+                !events_mention(&owner_events, marker),
+                "live stream leaked {marker}"
+            );
+        }
+
+        // ...nor through what is handed to storage.
+        let stored = stored_events(&recording, job_id).await;
+        assert!(!stored.is_empty(), "job events must be persisted");
+        for record in &stored {
+            let json = record.data.to_string();
+            for marker in [PRIVATE_MARKER, TOKEN_MARKER] {
+                assert!(
+                    !json.contains(marker),
+                    "stored event leaked {marker}: {json}"
+                );
+            }
+        }
+        // The stored failure preview keeps the tool identity.
+        assert!(
+            stored
+                .iter()
+                .any(|r| r.event_type == "tool_result" && r.data.to_string().contains(TOOL_NAME)),
+            "stored failure preview must keep the tool identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn job_without_owner_broadcasts_nothing() {
+        let (db, _dir) = crate::testing::test_db().await;
+        let sse = Arc::new(SseManager::new());
+        let mut unscoped_stream = Box::pin(sse.subscribe_raw(None).expect("subscribe")); // safety: test
+        let mut owner_stream = Box::pin(
+            sse.subscribe_raw(Some(OWNER.to_string()))
+                .expect("subscribe"), // safety: test
+        );
+
+        // A job created through the default-owner path, then emptied so the
+        // owner cannot be resolved at event time.
+        let (worker, _recording) = scoped_worker(None, sse.clone(), db).await;
+        worker
+            .context_manager()
+            .update_context(worker.job_id, |ctx| ctx.user_id.clear())
+            .await
+            .expect("update context"); // safety: test
+        run_failed_tool(&worker).await;
+        sse.broadcast(SseEvent::Heartbeat);
+
+        for (label, events) in [
+            ("unscoped", drain(&mut unscoped_stream).await),
+            ("owner", drain(&mut owner_stream).await),
+        ] {
+            assert!(
+                events.iter().all(|e| !is_job_event(e)),
+                "{label} subscriber received job data without a known owner: {events:?}"
+            );
+            assert!(events.iter().any(|e| matches!(e, SseEvent::Heartbeat)));
+        }
+    }
+}
