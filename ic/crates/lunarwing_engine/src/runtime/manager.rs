@@ -16,7 +16,8 @@ use crate::capability::policy::PolicyEngine;
 use crate::capability::registry::CapabilityRegistry;
 use crate::executor::ExecutionLoop;
 use crate::executor::loop_engine::{
-    INITIAL_PERSISTED_STATE_METADATA_KEY, RUNTIME_CHECKPOINT_METADATA_KEY,
+    INFLIGHT_EFFECT_METADATA_KEY, INITIAL_PERSISTED_STATE_METADATA_KEY,
+    RUNTIME_CHECKPOINT_METADATA_KEY, thread_has_safe_checkpoint,
 };
 use crate::executor::orchestrator::RECOVERY_STATE_KEY;
 use crate::runtime::messaging::{
@@ -944,6 +945,7 @@ impl ThreadManager {
             {
                 metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
                 metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+                metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
             }
             let terminal_event = exec.thread.events.iter().rev().find_map(|event| {
                 matches!(
@@ -1197,6 +1199,7 @@ impl ThreadManager {
         if let Some(metadata) = thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.store.save_thread(&thread).await?;
         if let Err(error) = self
@@ -1236,6 +1239,37 @@ impl ThreadManager {
         user_id: &str,
         reason: &str,
     ) -> Result<bool, EngineError> {
+        self.finalize_inactive_as_failed(thread_id, reason, |thread| {
+            thread.is_owned_by(user_id) && thread.state == ThreadState::Waiting
+        })
+        .await
+    }
+
+    /// A mission watcher recorded an interruption while both terminal thread
+    /// writes failed. Recheck the swept generation under the resume lock so
+    /// recovery cannot overwrite a later run or an answerable gate.
+    pub(super) async fn finalize_interrupted_mission_thread(
+        &self,
+        snapshot: &Thread,
+    ) -> Result<bool, EngineError> {
+        let reason = "mission recorded an interruption before restart";
+        self.finalize_inactive_as_failed(snapshot.id, reason, |thread| {
+            thread.id == snapshot.id
+                && thread.thread_type == ThreadType::Mission
+                && thread.state == ThreadState::Suspended
+                && thread.created_at == snapshot.created_at
+                && thread.user_id == snapshot.user_id
+                && thread.project_id == snapshot.project_id
+        })
+        .await
+    }
+
+    async fn finalize_inactive_as_failed(
+        &self,
+        thread_id: ThreadId,
+        reason: &str,
+        eligible: impl FnOnce(&Thread) -> bool,
+    ) -> Result<bool, EngineError> {
         let resume_lock = self.resume_lock(thread_id).await;
         let _resume_guard = resume_lock.lock().await;
         if self.is_running(thread_id).await {
@@ -1246,7 +1280,7 @@ impl ThreadManager {
             Some(thread) => thread,
             None => return Ok(false),
         };
-        if !thread.is_owned_by(user_id) || thread.state != ThreadState::Waiting {
+        if !eligible(&thread) {
             return Ok(false);
         }
 
@@ -1255,6 +1289,7 @@ impl ThreadManager {
         if let Some(metadata) = thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.store.save_thread(&thread).await?;
         if let Err(error) = self
@@ -1645,6 +1680,7 @@ impl ThreadManager {
         if let Some(metadata) = thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.store.save_thread(thread).await?;
         if let Err(error) = self
@@ -1690,6 +1726,10 @@ impl ThreadManager {
     }
 
     /// Automatically resume checkpointed non-foreground threads.
+    ///
+    /// WI#1215: a spawn-seed checkpoint is not resumable progress, so a
+    /// suspended thread holding only a seed is left alone rather than
+    /// replayed.
     pub async fn resume_background_threads(
         &self,
         project_id: ProjectId,
@@ -1705,7 +1745,7 @@ impl ThreadManager {
             if thread.thread_type != ThreadType::Research {
                 continue;
             }
-            if thread.metadata.get("runtime_checkpoint").is_none() {
+            if !thread_has_safe_checkpoint(&thread.metadata) {
                 continue;
             }
             if thread.user_id.is_empty() {
@@ -1723,10 +1763,11 @@ impl ThreadManager {
     /// Reconcile persisted non-terminal threads after process startup,
     /// across every project (WI#301).
     ///
-    /// The engine does not support mid-thread replay/resume, so any thread
-    /// left in a non-terminal state is marked failed-safe. The sweep is
-    /// global: a per-project sweep left every non-owner project's in-flight
-    /// threads as permanent `Running` zombies no restart ever reconciled.
+    /// Suspend runs with a safe checkpoint for the appropriate manager to
+    /// reconcile. A mission can still veto continuation when its watcher
+    /// recorded an interruption after the last successful thread write.
+    /// The sweep covers all projects so a non-owner project's `Running`
+    /// threads are also reconciled.
     ///
     /// `Waiting` threads are spared unconditionally: pending-gate recovery
     /// owns them — `reconcile_pending_gate_state` (bridge router) restores
@@ -1736,8 +1777,13 @@ impl ThreadManager {
     /// with [`crate::types::thread::RESTART_FAILURE_METADATA_KEY`] so
     /// recovery/refire policy can distinguish "interrupted by restart"
     /// from "failed by error".
+    ///
+    /// WI#1215: only a checkpoint a live run wrote is treated as resumable.
+    /// A spawn-time seed (`{trigger_payload: ...}`) describes work that had
+    /// not started when the process died, so a thread holding nothing else
+    /// is failed as interrupted instead of suspended — resuming it would
+    /// replay every action the run had already performed.
     pub async fn recover_all_threads_global(&self) -> Result<Vec<ThreadId>, EngineError> {
-        const RUNTIME_CHECKPOINT_METADATA_KEY: &str = "runtime_checkpoint";
         // System operation: recover all non-terminal threads regardless of user.
         let threads = self.store.list_all_threads_global().await?;
         let mut recovered = Vec::new();
@@ -1753,10 +1799,7 @@ impl ThreadManager {
                 continue;
             }
 
-            if thread
-                .metadata
-                .get(RUNTIME_CHECKPOINT_METADATA_KEY)
-                .is_some()
+            if thread_has_safe_checkpoint(&thread.metadata)
                 && matches!(thread.state, ThreadState::Running | ThreadState::Suspended)
             {
                 if thread.state == ThreadState::Running {
@@ -4446,7 +4489,8 @@ mod tests {
                 "persisted_state": {"last_return": 7},
                 "nudge_count": 0,
                 "consecutive_errors": 0,
-                "compaction_count": 0
+                "compaction_count": 0,
+                "origin": "in_run"
             }
         });
         store.save_thread(&running).await.unwrap();
@@ -4461,6 +4505,75 @@ mod tests {
             !saved.is_failed_by_restart(),
             "checkpoint-resumable threads are not restart failures"
         );
+    }
+
+    // WI#1215: a thread whose only checkpoint is the spawn seed never
+    // recorded any progress. Resuming it would replay whatever the dead
+    // process had already done, so the sweep must fail it as interrupted.
+    #[tokio::test]
+    async fn recover_all_threads_global_fails_a_payload_seed_instead_of_resuming_it() {
+        let store = Arc::new(MockStore::new());
+        let project = ProjectId::new();
+
+        let mut seeded = Thread::new(
+            "seeded",
+            ThreadType::Mission,
+            project,
+            "test-user",
+            ThreadConfig::default(),
+        );
+        seeded.transition_to(ThreadState::Running, None).unwrap();
+        seeded.metadata = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+                "nudge_count": 0,
+                "consecutive_errors": 0,
+                "compaction_count": 0
+            }
+        });
+        store.save_thread(&seeded).await.unwrap();
+
+        let mgr = make_manager_with_store(MockLlm::text("ignored"), Arc::clone(&store));
+        let recovered = mgr.recover_all_threads_global().await.unwrap();
+
+        assert_eq!(recovered, vec![seeded.id]);
+        let saved = store.load_thread(seeded.id).await.unwrap().unwrap();
+        assert_eq!(saved.state, ThreadState::Failed);
+        assert!(saved.is_failed_by_restart());
+    }
+
+    // WI#1215: an effect that started but was never recorded leaves the
+    // thread's outcome unknown. Even a run-progress checkpoint must not
+    // resume such a thread.
+    #[tokio::test]
+    async fn recover_all_threads_global_fails_a_thread_with_an_unrecorded_effect() {
+        let store = Arc::new(MockStore::new());
+        let project = ProjectId::new();
+
+        let mut in_flight = Thread::new(
+            "in flight",
+            ThreadType::Mission,
+            project,
+            "test-user",
+            ThreadConfig::default(),
+        );
+        in_flight.transition_to(ThreadState::Running, None).unwrap();
+        in_flight.metadata = serde_json::json!({
+            "inflight_effect": true,
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run"
+            }
+        });
+        store.save_thread(&in_flight).await.unwrap();
+
+        let mgr = make_manager_with_store(MockLlm::text("ignored"), Arc::clone(&store));
+        let recovered = mgr.recover_all_threads_global().await.unwrap();
+
+        assert_eq!(recovered, vec![in_flight.id]);
+        let saved = store.load_thread(in_flight.id).await.unwrap().unwrap();
+        assert_eq!(saved.state, ThreadState::Failed);
+        assert!(saved.is_failed_by_restart());
     }
 
     #[tokio::test]
@@ -4479,10 +4592,11 @@ mod tests {
         research.metadata = serde_json::json!({
             "user_id": "owner",
             "runtime_checkpoint": {
-                "persisted_state": {},
+                "persisted_state": {"last_return": 3},
                 "nudge_count": 0,
                 "consecutive_errors": 0,
-                "compaction_count": 0
+                "compaction_count": 0,
+                "origin": "in_run"
             }
         });
         research
@@ -4499,6 +4613,36 @@ mod tests {
 
         let outcome = mgr.join_thread(research.id).await.unwrap();
         assert!(matches!(outcome, ThreadOutcome::Completed { .. }));
+    }
+
+    // WI#1215: a suspended research thread holding only a spawn seed has no
+    // recorded progress to continue from.
+    #[tokio::test]
+    async fn resume_background_threads_skips_a_suspended_seed_only_thread() {
+        let store = Arc::new(MockStore::new());
+        let project = ProjectId::new();
+
+        let mut research = Thread::new(
+            "background research",
+            ThreadType::Research,
+            project,
+            "test-user",
+            ThreadConfig::default(),
+        );
+        research.transition_to(ThreadState::Running, None).unwrap();
+        research.metadata = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+            }
+        });
+        research
+            .transition_to(ThreadState::Suspended, None)
+            .unwrap();
+        store.save_thread(&research).await.unwrap();
+
+        let mgr = make_manager_with_store(MockLlm::text("done"), Arc::clone(&store));
+        let resumed = mgr.resume_background_threads(project).await.unwrap();
+        assert!(resumed.is_empty());
     }
 
     // Skill selection and injection tests are in tests/engine_v2_skill_codeact.rs

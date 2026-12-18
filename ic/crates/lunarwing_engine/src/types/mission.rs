@@ -4,6 +4,7 @@
 //! threads to make progress. Missions can run on a schedule (cron),
 //! in response to events, or be triggered manually.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -170,6 +171,11 @@ pub struct Mission {
     /// History of threads spawned by this mission.
     #[serde(default)]
     pub thread_history: Vec<ThreadId>,
+    /// Interruptions already reported by the watcher, pending confirmation
+    /// of a durable Failed thread. The bounded approach history can roll
+    /// over before the next boot, so it cannot be the sole recovery guard.
+    #[serde(default)]
+    pub pending_interrupted_threads: HashSet<ThreadId>,
     /// Optional criteria for declaring the mission complete.
     #[serde(default)]
     pub success_criteria: Option<String>,
@@ -477,6 +483,7 @@ impl Mission {
             current_focus: None,
             approach_history: Vec::new(),
             thread_history: Vec::new(),
+            pending_interrupted_threads: HashSet::new(),
             success_criteria: None,
             notify_channels: Vec::new(),
             max_threads_per_day: DEFAULT_MAX_THREADS_PER_DAY,
@@ -638,6 +645,7 @@ mod tests {
             "current_focus",
             "approach_history",
             "thread_history",
+            "pending_interrupted_threads",
             "success_criteria",
             "max_threads_per_day",
             "threads_today",
@@ -653,6 +661,7 @@ mod tests {
         assert!(restored.current_focus.is_none());
         assert!(restored.approach_history.is_empty());
         assert!(restored.thread_history.is_empty());
+        assert!(restored.pending_interrupted_threads.is_empty());
         assert!(restored.success_criteria.is_none());
         assert_eq!(restored.max_threads_per_day, DEFAULT_MAX_THREADS_PER_DAY);
         assert_eq!(restored.threads_today, 0);

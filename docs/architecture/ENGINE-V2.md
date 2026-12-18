@@ -1074,6 +1074,93 @@ carry no dedup key, so an automatic re-fire could duplicate real work.
 Refiring is an operator decision — manual re-fire, or the next cadence tick
 for cron missions.
 
+### What a restart may safely resume (WI#1215)
+
+A checkpoint's existence never proved that the work it describes had
+happened. `__save_checkpoint__` updated only the in-memory `Thread`, so the
+store kept whatever the spawn wrote: the seed
+`{"trigger_payload": ...}`. A thread killed mid-run was therefore swept to
+`Suspended` and resumed from that seed — replaying every action the dead
+process had already performed, including a successful one and a forced
+text-only request whose result was unknown. Disabling retries or capping
+`max_threads_per_day` does not help: the sweep reuses the original thread id
+and consumes neither a retry nor a new fire.
+
+Boot checks both the source of the checkpoint and any work still in flight:
+
+- **Checkpoints are durable.** `__save_checkpoint__` stamps the checkpoint
+  with `"origin": "in_run"` and writes the thread to the store before the
+  host call returns. A write that fails ends the run as an interruption
+  (`ThreadFailureKind::Interrupted`) rather than continuing on progress no
+  later reader can see.
+- **An in-flight effect is recorded before it runs.** The orchestrator
+  stamps `inflight_effect` on the thread and persists it before dispatching
+  an action; the checkpoint that records the action's result clears it. A
+  thread found carrying the stamp had an effect whose outcome was never
+  observed, so it is never resumed — regardless of what its checkpoint says.
+  If the stamp itself cannot be written, the run stops *before* the action
+  executes.
+- **A spawn seed is not resumable.** `ThreadManager::recover_all_threads_global`,
+  `resume_recoverable_threads` and `resume_background_threads` only treat a
+  checkpoint as resumable when it records run progress and passes the
+  in-flight checks.
+- **A spent forced request has an unknown result.** Before each forced
+  text-only inference the interpreter checkpoints an `active_terminal` with
+  `final_text_used: true`. The sweep fails that fire as interrupted. Resuming
+  it could turn a no-progress stop into a fresh mission after the retry delay.
+  A known provider error can re-arm the request by clearing `final_text_used`
+  and charging the recovery budget. The next request spends the flag again;
+  `pending_model_error` still describes the previous attempt.
+- **A gate requires resolution.** The interpreter checkpoints `gate_paused`
+  before saving `Waiting`. If the process dies in between, boot interrupts
+  the outstanding run. A durable `Waiting` row belongs to gate reconciliation.
+
+A failed `Running` write on resume or a failed `Waiting` write at a gate
+ends the run as `Interrupted`. The same rule applies to an unsaved completion.
+The execution loop preserves an existing interruption if its terminal write
+fails. The thread manager still attempts its generation-checked final write.
+
+If both thread writes fail after an ordinary answer, the last durable row
+can still hold a valid checkpoint from an earlier action. Before notifying
+the operator, the watcher saves the thread ID in `pending_interrupted_threads`
+alongside the mission history entry. Boot checks that set before resuming a
+suspended mission thread or arming a retry. It finalizes the stale thread as
+`Failed` without another model call, history entry or notice. If that write
+fails, the ID remains pending for the next boot, even if the bounded history
+rolls over. The restart bookkeeping pass removes the ID once it confirms the
+failure on the thread. Older mission records default to an empty set; boot
+also recognizes the earlier thread-specific interruption entry.
+
+An interrupted outcome never earns an automatic mission retry: the prior
+effects are unknown, so a re-fire could duplicate them, and a second
+interruption during that re-fire would duplicate them again. The mission
+records the interruption, notifies its channels once, and leaves the re-fire
+to the operator. Retries for *known* recoverable failures (a transient
+provider error, a lost join handle, a signal stop) are unchanged. Normal
+terminal cleanup clears the in-flight marker alongside the checkpoint.
+The restart sweep retains the last durable state on restart-failed threads.
+
+Payload delivery, owner/project parity checks and approval recovery are
+untouched: a thread whose checkpoint is genuine still resumes with its
+`trigger_payload` intact, and a gate-paused (`Waiting`) thread is still
+spared by the sweep.
+
+**Pre-upgrade records.** Checkpoints written before this change carry no
+`origin` field. They are classified by content: a persisted state holding
+anything beyond `trigger_payload` — an orchestrator transcript, recovery
+accounting, a step return — can only have been produced by a run that reached
+a model call, so it is treated as run progress. A payload-only or empty state
+is treated as a seed and is not resumed. An unrecognised `origin` value fails
+closed. This is deliberately conservative: a payload-only checkpoint from
+before the upgrade could describe a run that had already performed work, and
+there is no record that would let a boot reader tell the two cases apart.
+
+The marker records no action name and no parameters — only that an effect
+was in flight. It therefore adds nothing to the persisted transcript and
+carries none of the sensitive inputs the existing sanitization paths handle;
+checkpoints keep passing through `sanitize_checkpoint_state` before their
+first model call as before.
+
 A graceful daemon shutdown while a mission thread is mid-run follows the
 retry path instead (WI#276). The outcome watcher waits with
 `ThreadManager::wait_thread_or_stop`, which keeps the thread registered in
