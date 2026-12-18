@@ -2,13 +2,13 @@
 
 use std::sync::atomic::AtomicUsize;
 
-use super::tests::TestStore;
+use super::tests::{OutcomeReadFault, TestStore, ThreadReadFault};
 use super::*;
 use crate::executor::loop_engine::thread_has_safe_checkpoint;
 use crate::{
     ActionCall, ActionDef, ActionResult, CapabilityLease, CapabilityRegistry, EffectExecutor,
-    EffectType, LlmBackend, LlmCallConfig, LlmOutput, LlmResponse, ModelFailureKind, PolicyEngine,
-    ResumeKind, ThreadExecutionContext, ThreadMessage, TokenUsage,
+    EffectType, LlmBackend, LlmCallConfig, LlmOutput, LlmResponse, MessageRole, ModelFailureKind,
+    PolicyEngine, ResumeKind, ThreadExecutionContext, ThreadMessage, TokenUsage,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,9 +48,8 @@ enum Scenario {
     OrdinaryFinish(usize),
     Gate(Pause, usize),
     TransientThenSuccess,
-    /// WI#1221: every run fails the same way — four dispatched actions (three
-    /// of them failing), an intent-only warning reply, then a transient model
-    /// failure on the forced answer.
+    /// WI#1221: each thread runs four probes, then gives an intent-only
+    /// response to both the warning and the forced answer request.
     AlwaysFail,
     Finish,
 }
@@ -86,7 +85,7 @@ impl Script {
 impl LlmBackend for Script {
     async fn complete(
         &self,
-        _: &[ThreadMessage],
+        messages: &[ThreadMessage],
         actions: &[ActionDef],
         config: &LlmCallConfig,
     ) -> Result<LlmOutput, EngineError> {
@@ -100,6 +99,16 @@ impl LlmBackend for Script {
             self.paused.notify_one();
             return futures::future::pending().await;
         }
+        // Every retry starts with its own transcript. Both text requests
+        // see the same four results, including on the second and later fires.
+        let call = if self.scenario == Scenario::AlwaysFail {
+            1 + messages
+                .iter()
+                .filter(|message| message.role == MessageRole::ActionResult)
+                .count()
+        } else {
+            call
+        };
         let response = match (self.scenario, call) {
             (Scenario::Finish, _) => LlmResponse::Text("Finished.".into()),
             (Scenario::OrdinaryFinish(n), 2) => {
@@ -116,15 +125,6 @@ impl LlmBackend for Script {
             },
             (_, 5) => LlmResponse::Text("Let me check the workspace path first.".into()),
             (Scenario::DuringCall(7) | Scenario::TransientThenSuccess, 6) => {
-                return Err(EngineError::Llm {
-                    kind: ModelFailureKind::Transient,
-                    reason: "temporary outage".into(),
-                });
-            }
-            // WI#1221: every request of every run fails transiently, so each
-            // thread fails and the outcome watcher plans a retry. Keyed off no
-            // call number on purpose — the shared counter runs across threads.
-            (Scenario::AlwaysFail, _) => {
                 return Err(EngineError::Llm {
                     kind: ModelFailureKind::Transient,
                     reason: "temporary outage".into(),
@@ -187,10 +187,10 @@ impl EffectExecutor for Script {
             self.fail_outcome_saves(ThreadState::Waiting, n).await;
             return Err(pause.error());
         }
-        let index = self.totals.actions.fetch_add(1, Ordering::SeqCst) + 1;
-        if index == 1
-            && let Scenario::FailResultSaves(n) = self.scenario
-        {
+        self.totals.actions.fetch_add(1, Ordering::SeqCst);
+        let call_id = context.current_call_id.clone().unwrap();
+        let success = call_id == "call-1";
+        if success && let Scenario::FailResultSaves(n) = self.scenario {
             // The in-flight stamp already landed. Fail the result checkpoint
             // and, optionally, the terminal writes immediately following it.
             self.store
@@ -200,10 +200,10 @@ impl EffectExecutor for Script {
                 .extend(vec![context.thread_id; n]);
         }
         Ok(ActionResult {
-            call_id: format!("call-{index}"),
+            call_id,
             action_name: "probe".into(),
-            output: serde_json::json!({"ok": index == 1}),
-            is_error: index != 1,
+            output: serde_json::json!({"ok": success}),
+            is_error: !success,
             duration: Duration::from_millis(1),
         })
     }
@@ -253,7 +253,12 @@ impl Run {
         daily_limit: u32,
     ) -> Self {
         let run = Self::new(Arc::new(TestStore::new()), Arc::default(), scenario).await;
-        let id = run
+        run.start_mission(payload, retries, daily_limit).await;
+        run
+    }
+
+    async fn start_mission(&self, payload: bool, retries: u32, daily_limit: u32) {
+        let id = self
             .manager
             .create_mission(
                 ProjectId::new(),
@@ -267,31 +272,32 @@ impl Run {
             )
             .await
             .unwrap();
-        let mut mission = run.manager.get_mission(id).await.unwrap().unwrap();
+        let mut mission = self.manager.get_mission(id).await.unwrap().unwrap();
         mission.retry_policy.max_retries = retries;
         mission.max_threads_per_day = daily_limit;
-        run.manager.store.save_mission(&mission).await.unwrap();
+        self.manager.store.save_mission(&mission).await.unwrap();
         let payload = payload.then(|| serde_json::json!({"source_thread_id":"src-1"}));
-        run.manager
+        self.manager
             .fire_mission(id, "alice", payload)
             .await
             .unwrap()
             .unwrap();
-        run
     }
 
-    async fn rows(&self) -> (Mission, Thread) {
+    async fn saved_rows(&self) -> (Mission, Vec<Thread>) {
         let missions = self.manager.store.list_all_missions_global().await.unwrap();
         let threads = self.manager.store.list_all_threads_global().await.unwrap();
         assert_eq!(missions.len(), 1);
+        (missions.into_iter().next().unwrap(), threads)
+    }
+
+    async fn rows(&self) -> (Mission, Thread) {
+        let (mission, threads) = self.saved_rows().await;
         assert_eq!(threads.len(), 1, "a retry spawned another thread");
-        assert_eq!(missions[0].thread_history, [threads[0].id]);
-        assert_eq!(missions[0].threads_today, 1);
+        assert_eq!(mission.thread_history, [threads[0].id]);
+        assert_eq!(mission.threads_today, 1);
         assert!(RetryState::from_metadata(&threads[0].metadata).is_none());
-        (
-            missions.into_iter().next().unwrap(),
-            threads.into_iter().next().unwrap(),
-        )
+        (mission, threads.into_iter().next().unwrap())
     }
 
     async fn reboot(self, scenario: Scenario) -> Self {
@@ -299,20 +305,33 @@ impl Run {
     }
 
     async fn reboot_with_fault(self, scenario: Scenario, fail: Option<ThreadState>) -> Self {
-        // Only the two durable rows survive. Stopping the old tasks after
+        let (mission, thread) = self.rows().await;
+        self.restart_from_rows((mission, vec![thread]), scenario, fail)
+            .await
+    }
+
+    async fn restart_from_rows(
+        self,
+        rows: (Mission, Vec<Thread>),
+        scenario: Scenario,
+        fail: Option<ThreadState>,
+    ) -> Self {
+        // Only durable rows survive. Stopping the old tasks after
         // taking the snapshot cannot feed their teardown writes into boot.
-        let snapshot = serde_json::to_vec(&self.rows().await).unwrap();
+        let snapshot = serde_json::to_vec(&rows).unwrap();
         self.manager.shutdown().await;
-        let (mission, thread): (Mission, Thread) = serde_json::from_slice(&snapshot).unwrap();
+        let (mission, threads): (Mission, Vec<Thread>) = serde_json::from_slice(&snapshot).unwrap();
         let store = Arc::new(TestStore::new());
         store.save_mission(&mission).await.unwrap();
-        store.save_thread(&thread).await.unwrap();
-        if let Some(state) = fail {
-            store
-                .fail_states
-                .write()
-                .await
-                .push_back((thread.id, state));
+        for thread in threads {
+            store.save_thread(&thread).await.unwrap();
+            if let Some(state) = fail {
+                store
+                    .fail_states
+                    .write()
+                    .await
+                    .push_back((thread.id, state));
+            }
         }
         let boot = Self::new(store, self.script.totals.clone(), scenario).await;
         let mgr = &boot.manager;
@@ -635,173 +654,114 @@ async fn repeated_recovery_keeps_the_first_action_with_retries_disabled() {
 // ── WI#1221: the retry chain must stay capped across the whole lineage ──
 
 impl Run {
-    /// The full lineage of a single manual fire that fails every time, with
-    /// the daily allowance raised above `max_retries + 1` so only the retry
-    /// cap can stop the chain.
-    async fn capped_lineage(retries: u32, payload: bool) -> Self {
-        let run = Self::fire_with_limits(Scenario::AlwaysFail, payload, retries, 8).await;
-        // The default backoff is 60s, then 120s, 240s ...; let the watcher
-        // arm its real sleep before the paused clock advances past it.
-        let mut expected = 1;
-        for attempt in 1..=retries {
-            tokio::time::sleep(Duration::from_secs(61 * 2u64.pow(attempt - 1))).await;
-            expected += 1;
-            let threads = run.manager.store.list_all_threads_global().await.unwrap();
-            assert_eq!(
-                threads.len(),
-                expected,
-                "attempt {attempt} of {retries} must spawn exactly one more thread"
-            );
-        }
-        // Let the last spawned thread finish its run and settle its outcome,
-        // and give a wrongly-armed retry a full backoff window to wake.
-        tokio::time::sleep(Duration::from_secs(301)).await;
-        run
+    fn assert_work(&self, fires: usize) {
+        let totals = &self.script.totals;
+        assert_eq!(totals.calls.load(Ordering::SeqCst), 6 * fires);
+        assert_eq!(totals.forced.load(Ordering::SeqCst), fires);
+        assert_eq!(totals.actions.load(Ordering::SeqCst), 4 * fires);
     }
 
-    /// Assert the chain stopped at the cap, that every spawn drew a distinct
-    /// attempt number with a growing backoff, and that nothing is left
-    /// pending to re-arm on another boot.
-    async fn check_capped(self, retries: u32) -> usize {
-        let threads = self.manager.store.list_all_threads_global().await.unwrap();
-        let mission = self
-            .manager
-            .store
-            .list_all_missions_global()
-            .await
-            .unwrap()
-            .remove(0);
-        assert_eq!(mission.thread_history.len(), (retries + 1) as usize);
-        assert_eq!(mission.threads_today, retries + 1);
-
-        // The stamp rides the record from birth, so it survives the
-        // executor's own initial, running, checkpoint and terminal writes.
-        let mut attempts = Vec::new();
-        for thread in &threads {
-            attempts.push(
-                thread
-                    .metadata
-                    .get(super::RETRY_ATTEMPT_METADATA_KEY)
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as u32,
-            );
-            assert!(
-                RetryState::from_metadata(&thread.metadata).is_none(),
-                "no thread of an exhausted chain may keep a pending retry"
-            );
+    /// Check both the persisted deadline and the live timer. Just before
+    /// each wake there must still be only the previous fires, then the
+    /// watcher must report exactly one more failure within a few seconds.
+    async fn follow_retries(&mut self, retries: u32) {
+        for spent in 0..=retries {
+            let notice = tokio::time::timeout(Duration::from_secs(5), self.notices.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(notice.is_error);
+            self.assert_work(spent as usize + 1);
+            if spent == retries {
+                break;
+            }
+            let delay = 60_u64 << spent;
+            tokio::time::sleep(Duration::from_secs(delay - 1)).await;
+            let (mission, threads) = self.saved_rows().await;
+            assert_eq!(threads.len(), spent as usize + 1, "retry woke early");
+            let source = threads.iter().find(|t| t.id == notice.thread_id).unwrap();
+            let marker = RetryState::from_metadata(&source.metadata).unwrap();
+            assert_eq!(marker.attempt, spent + 1);
+            assert_eq!(marker.payload, mission.last_trigger_payload);
+            let seconds = (marker.not_before - mission.updated_at).num_seconds();
+            assert!((delay as i64 - 1..=delay as i64).contains(&seconds));
         }
-        attempts.sort_unstable();
-        assert_eq!(
-            attempts,
-            (0..=retries).collect::<Vec<_>>(),
-            "each fire must draw a distinct attempt number"
-        );
-        assert!(
-            threads.iter().all(|t| t.state == ThreadState::Failed),
-            "every thread in the reproduction fails"
-        );
+    }
 
-        // The reported overrun spawned four threads for an intended two and
-        // spent 24 requests against an intended 12. Work now tracks the retry
-        // cap, never the daily allowance raised above it.
-        let calls = self.script.totals.calls.load(Ordering::SeqCst);
-        assert!(calls > 0, "the reproduction must spend model requests");
-        self.manager.shutdown().await;
-        calls
+    async fn assert_stopped(&self, retries: u32) {
+        let (mission, threads) = self.saved_rows().await;
+        let fires = retries as usize + 1;
+        assert_eq!(threads.len(), fires);
+        assert_eq!(mission.thread_history.len(), fires);
+        assert_eq!(mission.threads_today, retries + 1);
+        self.assert_work(fires);
+        for (attempt, id) in mission.thread_history.iter().enumerate() {
+            let thread = threads.iter().find(|thread| thread.id == *id).unwrap();
+            assert_eq!(thread.state, ThreadState::Failed);
+            let stamp = thread.metadata.get(RETRY_ATTEMPT_METADATA_KEY);
+            if attempt == 0 {
+                assert!(stamp.is_none());
+            } else {
+                assert_eq!(stamp.unwrap(), attempt);
+            }
+            assert!(RetryState::from_metadata(&thread.metadata).is_none());
+        }
     }
 }
 
-/// The reported reproduction: with the daily allowance above every limit, a
-/// single manual fire must spawn `max_retries + 1` threads — not the four the
-/// release engine spawned for `max_retries=1` — and spend work in proportion.
+/// The daily allowance exceeds every tested cap. Include a third retry as
+/// the healthy control for the 240-second backoff after two spent attempts.
 #[tokio::test(start_paused = true)]
 async fn retry_chain_stops_at_max_retries() {
     for payload in [false, true] {
-        let mut previous = 0;
-        for retries in 0..=2 {
-            let calls = Run::capped_lineage(retries, payload)
-                .await
-                .check_capped(retries)
-                .await;
-            assert!(
-                calls > previous,
-                "a higher cap must spend strictly more requests ({previous} -> {calls})"
-            );
-            previous = calls;
+        for delay in [Duration::ZERO, Duration::from_millis(2)] {
+            for retries in 0..=3 {
+                let store = Arc::new(TestStore::with_thread_save_delay(delay));
+                let mut run = Run::new(store, Arc::default(), Scenario::AlwaysFail).await;
+                run.start_mission(payload, retries, 8).await;
+                run.follow_retries(retries).await;
+                tokio::time::sleep(Duration::from_secs(481)).await;
+                run.assert_stopped(retries).await;
+                run.manager.shutdown().await;
+            }
         }
     }
 }
 
-/// WI#1221 run 776: a transient store read failure must not reopen an
-/// exhausted lineage even when the attempt counter survived every save.
-#[tokio::test]
+/// WI#1221 runs 776–777: lose the attempt lookup alone or also the following
+/// marker read. Neither a live wake nor a boot may restart at attempt one.
+#[tokio::test(start_paused = true)]
 async fn a_failed_read_never_reopens_an_exhausted_retry() {
-    let store = Arc::new(TestStore::new());
-    let project_id = ProjectId::new();
-    let mut mission = Mission::new(
-        project_id,
-        "alice",
-        "probe",
-        "Inspect the workspace.",
-        MissionCadence::Manual,
-    );
-    mission.retry_policy.max_retries = 1;
-    let mut thread = Thread::new(
-        "goal",
-        ThreadType::Mission,
-        project_id,
-        "alice",
-        ThreadConfig::default(),
-    );
-    thread
-        .transition_to(ThreadState::Running, None)
-        .expect("created -> running");
-    thread
-        .transition_to(ThreadState::Failed, Some("provider cut".into()))
-        .expect("running -> failed");
-    // The counter survived every save: this fire already spent attempt 1,
-    // so the cap allows no further retry.
-    thread.metadata[super::RETRY_ATTEMPT_METADATA_KEY] = serde_json::json!(1);
-    store.save_thread(&thread).await.unwrap();
-    store.save_mission(&mission).await.unwrap();
-    let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+    for payload in [false, true] {
+        for fault in [ThreadReadFault::Missing, ThreadReadFault::Error] {
+            for (spent, cap, misses) in [(1, 1, 1), (1, 1, 2), (2, 3, 1)] {
+                let store = Arc::new(TestStore::new());
+                *store.outcome_read_fault.lock().await = Some(OutcomeReadFault {
+                    fire: spent as usize + 1,
+                    thread_id: None,
+                    reads: vec![fault; misses].into(),
+                });
+                let mut run = Run::new(store.clone(), Arc::default(), Scenario::AlwaysFail).await;
+                run.start_mission(payload, cap, 8).await;
+                run.follow_retries(spent).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let rows = run.saved_rows().await;
+                let injected = store.outcome_read_fault.lock().await.take().unwrap();
+                assert_eq!(injected.thread_id, rows.0.thread_history.last().copied());
+                assert!(injected.reads.is_empty());
 
-    store.failing_thread_loads.write().await.push(thread.id);
-    assert!(
-        plan_outcome_retry(&store_dyn, &mission, thread.id, "read failure")
-            .await
-            .is_none(),
-        "an unreadable counter must not rent a fresh allowance"
-    );
-    store
-        .failing_thread_loads
-        .write()
-        .await
-        .retain(|id| *id != thread.id);
-
-    assert!(
-        plan_outcome_retry(&store_dyn, &mission, thread.id, "intact counter")
-            .await
-            .is_none(),
-        "attempt 1 of max_retries 1 leaves no allowance"
-    );
-
-    // A legitimate first fire keeps its eligibility.
-    let fresh = Thread::new(
-        "goal",
-        ThreadType::Mission,
-        project_id,
-        "alice",
-        ThreadConfig::default(),
-    );
-    store.save_thread(&fresh).await.unwrap();
-    assert_eq!(
-        plan_outcome_retry(&store_dyn, &mission, fresh.id, "first fire")
-            .await
-            .expect("a first fire still rents attempt 1")
-            .attempt,
-        1
-    );
+                // Snapshot before even an incorrect 60s timer can consume
+                // its marker. Exercise the live timer and that boot separately.
+                tokio::time::sleep(Duration::from_secs(241)).await;
+                run.assert_stopped(spent).await;
+                let boot = run.restart_from_rows(rows, Scenario::Finish, None).await;
+                tokio::time::sleep(Duration::from_secs(241)).await;
+                boot.assert_stopped(spent).await;
+                assert!(boot.notices.is_empty());
+                boot.manager.shutdown().await;
+            }
+        }
+    }
 }
 
 /// WI#1221 run 775: an exhausted chain must leave no pending work that a

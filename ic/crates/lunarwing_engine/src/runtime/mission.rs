@@ -5138,12 +5138,9 @@ fn send_outcome_notification(
 /// exponential schedule (1m → 2m → 4m … capped at 1h by default); the
 /// daily budget is re-checked at re-fire time inside `fire_mission_inner`.
 ///
-/// WI#1221: an unreadable attempt counter is **not** zero. The counter is
-/// what caps the whole chain, so a transient store read failure must never
-/// hand the planner a fresh allowance and re-open an exhausted lineage. A
-/// read error yields no retry this round; the fire stays durably recorded
-/// and the operator can re-run it manually. A thread with no attempt stamp
-/// at all is a legitimate first fire and stays eligible.
+/// WI#1221: require the failing thread's record before scheduling another
+/// attempt. If the record is unavailable, the mission still records the
+/// outcome and the operator can re-run it manually.
 async fn plan_outcome_retry(
     store: &Arc<dyn Store>,
     mission: &Mission,
@@ -5175,20 +5172,20 @@ async fn plan_outcome_retry(
 /// (stamped on the spawned record by the re-fire path, so it survives every
 /// executor write).
 ///
-/// `None` when the counter cannot be read because the store failed: the
-/// counter is what caps the whole chain, so a transient read error must never
-/// be laundered into a fresh allowance (WI#1221). A thread with no stamp —
-/// including one whose row is absent, a first fire — reads as 0 and stays
-/// eligible.
+/// A loaded first fire has no stamp and starts at zero. A missing row can
+/// hide a spent retry, so both a miss and a read error return `None`.
 async fn current_attempt(store: &Arc<dyn Store>, thread_id: ThreadId) -> Option<u32> {
     let thread = match store.load_thread(thread_id).await {
         Ok(Some(thread)) => thread,
-        Ok(None) => return Some(0),
+        Ok(None) => {
+            warn!(%thread_id, "mission thread missing; skipping automatic retry");
+            return None;
+        }
         Err(error) => {
             warn!(
                 %thread_id,
                 %error,
-                "failed to read the mission retry attempt counter; not renting a retry"
+                "failed to load mission thread; skipping automatic retry"
             );
             return None;
         }
@@ -5608,6 +5605,20 @@ mod tests {
         Thread(ThreadId),
     }
 
+    #[derive(Clone, Copy)]
+    pub(super) enum ThreadReadFault {
+        Missing,
+        Error,
+    }
+
+    // The watcher loads the mission after joining its thread. Arm the faults
+    // there so the final generation check and join still see the saved row.
+    pub(super) struct OutcomeReadFault {
+        pub(super) fire: usize,
+        pub(super) thread_id: Option<ThreadId>,
+        pub(super) reads: VecDeque<ThreadReadFault>,
+    }
+
     pub(super) struct TestStore {
         threads: tokio::sync::RwLock<HashMap<ThreadId, Thread>>,
         missions: tokio::sync::RwLock<HashMap<MissionId, Mission>>,
@@ -5618,6 +5629,7 @@ mod tests {
         failing_mission_saves: tokio::sync::RwLock<Vec<MissionId>>,
         pub(super) failing_thread_loads: tokio::sync::RwLock<Vec<ThreadId>>,
         pub(super) failing_thread_saves: tokio::sync::RwLock<Vec<ThreadId>>,
+        pub(super) outcome_read_fault: tokio::sync::Mutex<Option<OutcomeReadFault>>,
         // Skip intervening checkpoint saves and fail just the listed transitions.
         pub(super) fail_states: RwLock<VecDeque<(ThreadId, ThreadState)>>,
         /// CJ-4 test hook: when set, `list_all_missions` waits on this
@@ -5666,6 +5678,7 @@ mod tests {
                 failing_mission_saves: tokio::sync::RwLock::new(Vec::new()),
                 failing_thread_loads: tokio::sync::RwLock::new(Vec::new()),
                 failing_thread_saves: tokio::sync::RwLock::new(Vec::new()),
+                outcome_read_fault: tokio::sync::Mutex::new(None),
                 fail_states: RwLock::new(VecDeque::new()),
                 list_all_missions_barrier: None,
                 list_all_missions_global_gate: None,
@@ -5683,7 +5696,7 @@ mod tests {
         /// A store whose `save_thread` waits `delay` before landing (WI#341
         /// AE-T-4): the run task's final save then outlives the watcher's
         /// stop grace, driving the grace-expired arm end-to-end.
-        fn with_thread_save_delay(delay: Duration) -> Self {
+        pub(super) fn with_thread_save_delay(delay: Duration) -> Self {
             Self {
                 thread_save_delay: delay,
                 ..Self::new()
@@ -5722,6 +5735,17 @@ mod tests {
             Ok(())
         }
         async fn load_thread(&self, id: ThreadId) -> Result<Option<Thread>, EngineError> {
+            if let Some(fault) = self.outcome_read_fault.lock().await.as_mut()
+                && fault.thread_id == Some(id)
+                && let Some(read) = fault.reads.pop_front()
+            {
+                return match read {
+                    ThreadReadFault::Missing => Ok(None),
+                    ThreadReadFault::Error => Err(EngineError::Store {
+                        reason: format!("injected outcome thread read failure for {id}"),
+                    }),
+                };
+            }
             if self.failing_thread_loads.read().await.contains(&id) {
                 return Err(EngineError::Store {
                     reason: format!("injected thread load failure for {id}"),
@@ -5838,6 +5862,12 @@ mod tests {
                 });
             }
             let mission = self.missions.read().await.get(&id).cloned();
+            if let Some(fault) = self.outcome_read_fault.lock().await.as_mut()
+                && let Some(mission) = &mission
+                && mission.thread_history.len() == fault.fire
+            {
+                fault.thread_id = mission.thread_history.last().copied();
+            }
             if !self.mission_load_delay.is_zero() {
                 tokio::time::sleep(self.mission_load_delay).await;
             }
@@ -12450,14 +12480,17 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
             Some(serde_json::json!({"source_thread_id": "src-thread-1"}));
         mission.record_processed_trigger("src:src-thread-1".to_string());
         let id = mission.id;
-        let store: Arc<dyn Store> = Arc::new(TestStore::new());
+        let store = Arc::new(TestStore::new());
         store.save_mission(&mission).await.unwrap();
+        let thread =
+            push_history_thread(&store, &mission, ThreadState::Failed, "provider cut").await;
+        let store: Arc<dyn Store> = store;
 
         let failed = ThreadOutcome::Failed {
             kind: ThreadFailureKind::Model(ModelFailureKind::Transient),
             error: "provider cut".into(),
         };
-        let pending = process_mission_outcome(&store, id, ThreadId::new(), &failed)
+        let pending = process_mission_outcome(&store, id, thread.id, &failed)
             .await
             .unwrap();
         assert!(
@@ -12582,24 +12615,6 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
         // max_retries return no pending retry, leaving the fire lost but
         // durably recorded (the pre-WI#188 behavior after the lineage is spent).
         let project_id = ProjectId::new();
-        let mission = Mission::new(
-            project_id,
-            "test-user",
-            "capped",
-            "goal",
-            MissionCadence::Manual,
-        );
-        let store: Arc<dyn Store> = Arc::new(TestStore::new());
-        store.save_mission(&mission).await.unwrap();
-
-        // Failure 1 against a fresh mission: attempt lineage has no prior
-        // retry_attempts marker, so the planner rents attempt 1.
-        let first = plan_outcome_retry(&store, &mission, ThreadId::new(), "seed").await;
-        let first = first.expect("failure with spendable attempts rents attempt 1");
-        assert_eq!(first.attempt, 1, "first failure rents attempt 1");
-
-        // max_retries=0 disables the retry lineage — the fire stays lost
-        // (the pre-WI#188 behavior when the lineage opts out).
         let mut mission = Mission::new(
             project_id,
             "test-user",
@@ -12607,9 +12622,27 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
             "goal",
             MissionCadence::Manual,
         );
+        let store = Arc::new(TestStore::new());
+        store.save_mission(&mission).await.unwrap();
+        let thread =
+            push_history_thread(&store, &mission, ThreadState::Failed, "provider cut").await;
+        let store: Arc<dyn Store> = store;
+
+        // A saved first fire has no retry_attempt stamp.
+        let first = plan_outcome_retry(&store, &mission, thread.id, "seed").await;
+        let first = first.expect("failure with spendable attempts rents attempt 1");
+        assert_eq!(first.attempt, 1, "first failure rents attempt 1");
+
+        assert!(
+            plan_outcome_retry(&store, &mission, ThreadId::new(), "missing thread")
+                .await
+                .is_none(),
+            "a missing thread cannot establish how many retries were spent"
+        );
+
+        // Disable retries for the same otherwise eligible fire.
         mission.retry_policy.max_retries = 0;
-        let store: Arc<dyn Store> = Arc::new(TestStore::new());
-        let pending = plan_outcome_retry(&store, &mission, ThreadId::new(), "must be capped").await;
+        let pending = plan_outcome_retry(&store, &mission, thread.id, "must be capped").await;
         assert!(
             pending.is_none(),
             "max_retries=0 disables the lineage (pre-WI#188 behavior)"

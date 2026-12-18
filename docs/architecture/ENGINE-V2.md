@@ -1033,16 +1033,23 @@ non-completion (`Failed`, `Stopped`, or `MaxIterations`) releases its trigger
 dedup key so an external redelivery of the same event/webhook payload can fire
 the mission again (at-least-once for
 `event:`/webhook cadences). `GatePaused` retains the key while approval is
-pending, preventing a duplicate fire on redelivery. Retry attempt numbers
-are stored on the spawned thread's metadata, not in model-visible trigger
-payloads. If the daemon restarts mid-backoff, the pending retry marker on the
+pending, preventing a duplicate fire on redelivery.
+
+`max_retries` limits the entire chain from one initial fire (WI#1221).
+Each retry carries its attempt number in thread metadata from the first
+save, keeping it out of model-visible trigger payloads. A loaded thread
+without a `retry_attempt` stamp counts as the initial fire. If the retry
+planner cannot load the thread because the record is missing or the read
+fails, the manager records the outcome and skips automatic retry.
+
+If the daemon restarts mid-backoff, the pending retry marker on the
 failed thread's metadata lets the post-restart sweep enumerate persisted
 missions (even ones missing from the in-memory active index) and re-arm the
 re-fire with a fresh full backoff window (work items #188 and goal #38).
-Recovery considers only the latest mission fire: older markers cannot replay
-work after a newer success. Timer admission retains the durable marker until
-spawn and is deduplicated within the process, so another restart during backoff
-does not silently lose the retry.
+Recovery considers only the latest mission fire and requires its marker to
+name the next attempt within the policy limit. The manager arms each timer
+once per process and keeps the durable marker until the retry spawns, so
+another restart during backoff preserves the retry.
 
 Budget exhaustion (tokens, time, or cost) produces `Failed(BudgetExhausted)`,
 never completion, and does not schedule a fresh-budget mission retry. Missing
