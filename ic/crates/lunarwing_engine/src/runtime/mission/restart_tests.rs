@@ -2,8 +2,8 @@
 
 use std::sync::atomic::AtomicUsize;
 
-use super::*;
 use super::tests::TestStore;
+use super::*;
 use crate::executor::loop_engine::thread_has_safe_checkpoint;
 use crate::{
     ActionCall, ActionDef, ActionResult, CapabilityLease, CapabilityRegistry, EffectExecutor,
@@ -295,7 +295,11 @@ impl Run {
         store.save_mission(&mission).await.unwrap();
         store.save_thread(&thread).await.unwrap();
         if let Some(state) = fail {
-            store.fail_states.write().await.push_back((thread.id, state));
+            store
+                .fail_states
+                .write()
+                .await
+                .push_back((thread.id, state));
         }
         let boot = Self::new(store, self.script.totals.clone(), scenario).await;
         let mgr = &boot.manager;
