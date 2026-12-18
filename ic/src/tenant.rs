@@ -660,6 +660,21 @@ impl AdminScope {
         self.inner.list_job_events(job_id, limit).await
     }
 
+    /// One bounded page of job events, oldest-first within the page.
+    ///
+    /// `before` is an exclusive cursor on the database row `id`; `None` starts
+    /// at the newest rows (WI#1223).
+    pub async fn list_job_events_before(
+        &self,
+        job_id: Uuid,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<crate::history::JobEventRecord>, DatabaseError> {
+        self.inner
+            .list_job_events_before(job_id, before, limit)
+            .await
+    }
+
     // === Job persistence (scheduler, worker) ===
 
     pub async fn get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError> {
