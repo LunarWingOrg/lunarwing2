@@ -588,7 +588,8 @@ mod jobs_isolation {
         );
 
         // The cursor is exclusive: the next page continues right below it.
-        let second = get_job_endpoint(app.clone(), &format!("{base}?limit=3&before={cursor}")).await;
+        let second =
+            get_job_endpoint(app.clone(), &format!("{base}?limit=3&before={cursor}")).await;
         assert_eq!(
             second["events"]
                 .as_array()
