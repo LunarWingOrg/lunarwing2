@@ -5353,7 +5353,10 @@ function clearJobActivity() {
 //              that produced it.
 function newActivityView(jobId) {
   activityViewSeq += 1;
-  return { token: activityViewSeq, jobId: jobId, rendered: 0, prompt: null, historyCursor: null };
+  return {
+    token: activityViewSeq, jobId: jobId, rendered: 0, prompt: null,
+    historyCursor: null, loadingOlder: false, firstStored: null, leadingLegacyCount: 0,
+  };
 }
 
 function isActivityViewCurrent(view) {
@@ -5394,11 +5397,6 @@ function insertActivityRow(terminal, id, type, data, stored) {
   if (duplicate) {
     if (before.innerHTML === row.innerHTML) return false;
     if (before.querySelector('details[open]')) row.querySelector('details')?.setAttribute('open', '');
-    // Keep the replaced row's event_id so an anchor captured before the
-    // replacement can still find it by id.
-    const keptId = before.getAttribute('data-activity-id');
-    if (id) row.setAttribute('data-activity-id', id);
-    else if (keptId) row.setAttribute('data-activity-id', keptId);
     terminal.replaceChild(row, before);
   } else if (before) {
     terminal.insertBefore(target, before);
@@ -5414,7 +5412,7 @@ function scrollActivityToEnd(terminal) {
 }
 
 // Consume live events in arrival order; each row takes its place by ID.
-function appendNewLiveEvents(terminal, view) {
+function appendNewLiveEvents(terminal, view, follow = true) {
   let changed = false;
   for (const evt of jobEvents.get(view.jobId) || []) {
     if (evt.seq <= view.rendered) continue;
@@ -5423,25 +5421,64 @@ function appendNewLiveEvents(terminal, view) {
     }
     view.rendered = evt.seq;
   }
-  if (changed) scrollActivityToEnd(terminal);
+  if (changed && follow) scrollActivityToEnd(terminal);
 }
 
-// Older releases did not stamp events. Keep those history rows in database
-// order before the stamped stream; matching on content could hide a failure.
-// A page fetched with a cursor is strictly older than everything already in
-// the terminal, so its unstamped rows are prepended ahead of what is there —
-// including rows an earlier page placed at the front (WI#1223).
+// Database order determines each legacy run's neighbors, not the order of
+// the stamped stream. Prefer the preceding stamp when the two orders disagree.
+// Until that stamp loads, park the leading run before its saved successor.
+function placeLegacyActivityRows(terminal, view, events) {
+  if (!events.length) return;
+  let i = 0;
+  function readRun() {
+    const fragment = document.createDocumentFragment();
+    while (i < events.length && !events[i].event_id) {
+      const event = events[i++];
+      appendActivityEvent(fragment, event.event_type, event.data);
+    }
+    return fragment;
+  }
+
+  const leading = readRun();
+  const leadingCount = i;
+  if (i === events.length) {
+    // A legacy-only page extends the unresolved run across another seam.
+    const first = leading.firstChild;
+    terminal.insertBefore(leading, view.firstStored || terminal.firstChild);
+    view.firstStored = first;
+    view.leadingLegacyCount += leadingCount;
+    return;
+  }
+  const firstStamp = activityInsertionPoint(terminal, events[i].event_id);
+  while (i < events.length) {
+    const id = events[i++].event_id;
+    if (i < events.length && events[i].event_id) continue;
+    const run = readRun();
+    if (i === events.length) {
+      // The previous page's leading run now has a known predecessor. Move
+      // the nodes, preserving expanded details and any captured scroll anchor.
+      let row = view.firstStored;
+      for (let n = 0; n < view.leadingLegacyCount; n++) {
+        const next = row.nextSibling;
+        run.appendChild(row);
+        row = next;
+      }
+    }
+    if (run.firstChild) terminal.insertBefore(run, activityInsertionPoint(terminal, id).nextSibling);
+  }
+  view.firstStored = leading.firstChild || firstStamp;
+  view.leadingLegacyCount = leadingCount;
+  if (leading.firstChild) terminal.insertBefore(leading, firstStamp);
+}
+
 function settleActivityHistory(terminal, view, events, olderPage) {
-  const legacy = document.createDocumentFragment();
   for (const row of events) {
     if (row.event_id) {
       insertActivityRow(terminal, row.event_id, row.event_type, row.data, true);
-    } else {
-      appendActivityEvent(legacy, row.event_type, row.data);
     }
   }
-  if (legacy.firstChild) terminal.insertBefore(legacy, terminal.firstChild);
-  appendNewLiveEvents(terminal, view);
+  placeLegacyActivityRows(terminal, view, events);
+  appendNewLiveEvents(terminal, view, false);
   if (!olderPage) scrollActivityToEnd(terminal);
 }
 
@@ -5479,9 +5516,12 @@ function findActivityRow(terminal, id) {
 
 function captureActivityAnchor(terminal) {
   const edge = terminal.getBoundingClientRect().top;
+  const top = edge + terminal.clientTop;
+  const bottom = top + terminal.clientHeight;
   for (const row of terminal.children) {
+    if (row.style.display === 'none') continue;
     const box = row.getBoundingClientRect();
-    if (box.bottom > edge) {
+    if (Math.min(box.bottom, bottom) > Math.max(box.top, top)) {
       return { row: row, id: row.getAttribute('data-activity-id'), offset: box.top - edge };
     }
   }
@@ -5494,17 +5534,17 @@ function restoreActivityAnchor(terminal, anchor) {
   // event_id rather than by the detached element.
   let row = anchor.row;
   if (!terminal.contains(row)) row = anchor.id ? findActivityRow(terminal, anchor.id) : null;
-  if (!row || !terminal.contains(row)) return;
+  if (!row || !terminal.contains(row) || row.style.display === 'none') return;
   terminal.scrollTop += activityRowOffset(terminal, row) - anchor.offset;
 }
 
 function loadOlderActivityHistory(view, terminal) {
   const before = view.historyCursor;
-  if (before == null) return;
+  if (before == null || view.loadingOlder) return;
+  view.loadingOlder = true;
   const button = document.getElementById('activity-older-btn');
   if (button) button.disabled = true;
   apiFetch(activityHistoryUrl(view.jobId, before)).then((data) => {
-    if (button) button.disabled = false;
     if (!isActivityViewCurrent(view)) return;
     if (data && data.job_id && data.job_id !== view.jobId) return;
     const events = (data && Array.isArray(data.events)) ? data.events : [];
@@ -5513,9 +5553,10 @@ function loadOlderActivityHistory(view, terminal) {
     restoreActivityAnchor(terminal, anchor);
     updateActivityOlderControl(view, !!(data && data.has_more), data ? data.next_before : null);
   }).catch(() => {
+    if (isActivityViewCurrent(view)) refreshActivityTab(view.jobId);
+  }).finally(() => {
+    view.loadingOlder = false;
     if (button) button.disabled = false;
-    if (!isActivityViewCurrent(view)) return;
-    appendNewLiveEvents(terminal, view);
   });
 }
 
@@ -5702,7 +5743,11 @@ function refreshActivityTab(jobId) {
   if (!isActivityViewCurrent(view)) return;
   const terminal = document.getElementById('activity-terminal');
   if (!terminal) return;
-  appendNewLiveEvents(terminal, view);
+  // Keep rendering ticks during a slow request (the live buffer is capped),
+  // but pin the reader rather than following the tail until the page settles.
+  const anchor = view.loadingOlder ? captureActivityAnchor(terminal) : null;
+  appendNewLiveEvents(terminal, view, !view.loadingOlder);
+  if (anchor) restoreActivityAnchor(terminal, anchor);
 }
 
 // A rejection stays readable beside the input, whatever the Activity filter is

@@ -345,6 +345,11 @@ result can be persisted before rows that display earlier: a silent cutoff by
 row id would hide it from a returning user. Ownership is re-checked on every
 page, so a cursor cannot be replayed against another user's job. The browser
 shows the newest page and offers **Load older events** when `has_more` is set.
+Stamped events display in `event_id` order. Each run of unstamped events
+stays in database order immediately after its preceding saved stamp. Until
+that stamp loads, the run appears before the next saved stamp. While an older
+page loads, live events still render, but auto-scroll pauses so the first
+visible row matching the current filter keeps its position.
 
 For `job_result` and `job_tool_result`, an explicit `success` boolean takes
 precedence over `status`. Missing or unrecognized outcomes display as unknown.
