@@ -984,6 +984,10 @@ mod tests {
                 .collect();
             let mut cursor = MessageCursor::oldest(&first);
             let mut pages = 1;
+            let mut page_of_recovered: Option<Vec<(String, String)>> = None;
+            if first.iter().any(|m| m.content == "recovered question") {
+                page_of_recovered = Some(collected.clone());
+            }
 
             while has_more {
                 let cursor_value = cursor.expect("a page with has_more must expose a cursor");
@@ -994,6 +998,13 @@ mod tests {
                 assert!(
                     !page.is_empty(),
                     "newer={newer}: a page with has_more must not be empty"
+                );
+                // A page that still has older rows behind it must end on a turn
+                // boundary, or the turn it splits loses its question.
+                assert_eq!(
+                    page.first().map(|m| m.role.as_str()),
+                    Some(USER_ROLE),
+                    "newer={newer}: a page with older rows must start at a user row"
                 );
                 let next = MessageCursor::oldest(&page);
                 assert_ne!(
@@ -1009,7 +1020,25 @@ mod tests {
                     .iter()
                     .map(|m| (m.role.clone(), m.content.clone()))
                     .collect();
+                if older.iter().any(|(_, c)| c == "recovered question") {
+                    page_of_recovered = Some(older.clone());
+                }
                 collected.splice(0..0, older);
+            }
+
+            let recovered_page = page_of_recovered.expect("the recovered turn must be reachable");
+            for content in [
+                "recovered question",
+                r#"{"state":"Retrying"}"#,
+                r#"{"state":"Processing"}"#,
+                r#"{"state":"Completed"}"#,
+                "[]",
+                "Complete.",
+            ] {
+                assert!(
+                    recovered_page.iter().any(|(_, c)| c == content),
+                    "newer={newer}: {content:?} must stay on the recovered turn's page"
+                );
             }
 
             assert_eq!(
@@ -1160,6 +1189,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert_eq!(
+                page.first().map(|m| m.role.as_str()),
+                Some(USER_ROLE),
+                "a page with older rows must start at a user row"
+            );
             cursor = MessageCursor::oldest(&page);
             has_more = more;
             let older: Vec<(String, String)> = page
