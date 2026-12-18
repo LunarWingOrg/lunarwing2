@@ -1001,6 +1001,18 @@ def schedule_terminal_warning(state, kind, limit=None, repeated_failures=None):
         "limit": limit,
         "repeated_failures": repeated_failures,
     }
+    # Every terminal class owns exactly one forced final-text turn, so the
+    # per-class final-text accounting is re-armed here (WI#1206). A blob that
+    # already spent another class's turn must not deny this class its own:
+    # without the reset the top of the loop reads the sticky flag, refuses the
+    # forced turn and terminalises with `pending_final_text` left set on an
+    # instruction nobody answered. A stale pending marker naming an earlier
+    # class would block the same turn for the same reason, so it is dropped
+    # too. This is not a replay guard: scheduling requires `active_terminal`
+    # to be clear, while the WI#1196 guard resumes a spent checkpoint with its
+    # terminal still active and returns before any warning can be scheduled.
+    recovery["pending_final_text"] = None
+    recovery["final_text_used"] = False
     return True
 
 
