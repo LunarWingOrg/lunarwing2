@@ -85,12 +85,18 @@ The client generates one id per user turn and per control (`/interrupt`,
    client sends the owning turn's `client_turn_id` with the approval or the
    credential, and the continuation's events carry it (with the
    continuation's own `message_id`).
-4. An event without ids is out of band: proactive `broadcast` replies,
+4. An event without message-correlation ids is out of band: proactive `broadcast` replies,
    `message`-tool sends, routine and job notices, `gate_resolved`, extension
    status. Clients show it as a background item and must not FIFO-match it to
-   a pending turn.
+   a pending turn. Mission notices carry a separate optional `notice_id` UUID:
+   it identifies their standalone history row, never a user turn. Their optional
+   `conversation_id` UUID identifies the destination Assistant conversation;
+   `thread_id` retains the originating mission thread. For independent responses,
+   clients use `conversation_id` (falling back to `thread_id` when absent) for
+   display, unread counts and history reconciliation, never the selected view.
 5. Events are scoped to the authenticated user (plus global events such as
-   `heartbeat`); the client filters by `thread_id`.
+   `heartbeat`); the client filters by `thread_id`, or the notice destination
+   `conversation_id` described above.
 
 ### Turn outcomes
 
@@ -293,7 +299,7 @@ stamped message caused it.
 | --- | --- | --- | --- |
 | `turn_started` | `thread_id` | lifecycle `Started` | yes |
 | `turn_finished` | `thread_id`, `outcome` | lifecycle `Finished`, after the reply | yes |
-| `response` | `content`, `thread_id`, `emotes?` | the reply (`respond`); proactive `broadcast`, mission results | yes for replies, no for proactive |
+| `response` | `content`, `thread_id`, `emotes?`, `notice_id?`, `conversation_id?` | the reply (`respond`); proactive `broadcast`, mission results | yes for replies, no for proactive |
 | `thinking` | `message`, `thread_id?` | V1 and V2 status text | yes |
 | `stream_chunk` | `content`, `thread_id?` | V2 only; the final `response.content` is canonical | yes |
 | `tool_started` / `tool_result` / `tool_completed` | `name` / `name, preview` / `name, success, error?, parameters?` | V1 and V2 (V2 previews at most 1000 bytes; on V2 `parameters` is the duration, for example `"8123ms"`) | yes |
@@ -513,6 +519,36 @@ are omitted when absent. Each tool call includes `name`, `has_result`, and
 Durable V2 history shows an in-flight turn as `Failed`; `user_input` is the
 effective content (with an `<attachment>` block for images); history carries
 no `message_id` or `client_turn_id`.
+
+The browser reconciles foreground progress from the newest question's server
+state, independently of reply deduplication. The known pre-send question cannot
+settle a queued local send. A different question, or an observed transition of
+the same server question, restores pending progress or clears terminal progress
+even when server clocks differ or attachments augment the submitted text.
+
+A local send's ID alone cannot associate it with a history answer. Reply
+deduplication requires matching response text plus either the submitted question
+with a new `started_at` at or after the local send, or an observed
+pending-to-answered transition of the same question (excluding the known
+pre-send question). Without that evidence SSE is rendered rather than discarded.
+
+Uncorrelated notices neither finish foreground progress nor consume a pending
+reply's deduplication guard. Since notices can be broadcast before persistence,
+the browser retains each live occurrence across history refreshes until its
+standalone row arrives. Mission-notice rows include `notice_id`, the same UUID
+allocated before the live broadcast and used for persistence after acceptance.
+The first accepting channel determines the Assistant history destination. The
+gateway resolves that destination before its live push and carries it in
+`conversation_id`; external-channel deliveries use the same field on the
+fallback web push. A gateway that accepts later in the channel list uses the
+already chosen destination and prevents a second fallback push. No notice row
+is written until delivery is accepted. Without a resolvable database destination,
+delivery retains its originating thread and no durable destination is claimed.
+This also deduplicates history-before-event delivery without confusing older
+equal-text notices, including on the first page. Other rows omit `notice_id`.
+For legacy events without identity, the first observed page establishes a
+baseline; only subsequently observed new rows can account for the overlay.
+An ambiguous legacy event is retained rather than silently lost.
 
 ## Inputs a client must not send as chat
 

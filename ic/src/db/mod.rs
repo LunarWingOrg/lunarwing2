@@ -389,6 +389,15 @@ pub trait ConversationStore: Send + Sync {
         role: &str,
         content: &str,
     ) -> Result<Uuid, DatabaseError>;
+    /// Insert using a preallocated row identity, e.g. a notice already broadcast
+    /// to clients. Duplicate identities fail rather than replacing history.
+    async fn add_conversation_message_with_id(
+        &self,
+        conversation_id: Uuid,
+        id: Uuid,
+        role: &str,
+        content: &str,
+    ) -> Result<Uuid, DatabaseError>;
     /// Insert a message only if the conversation has zero messages.
     /// Returns `Ok(true)` if the message was inserted, `Ok(false)` if skipped.
     async fn add_conversation_message_if_empty(

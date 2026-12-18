@@ -124,8 +124,19 @@ impl Store {
         role: &str,
         content: &str,
     ) -> Result<Uuid, DatabaseError> {
+        self.add_conversation_message_with_id(conversation_id, Uuid::new_v4(), role, content)
+            .await
+    }
+
+    /// Add a message whose identity was allocated before delivery.
+    pub async fn add_conversation_message_with_id(
+        &self,
+        conversation_id: Uuid,
+        id: Uuid,
+        role: &str,
+        content: &str,
+    ) -> Result<Uuid, DatabaseError> {
         let conn = self.conn().await?;
-        let id = Uuid::new_v4();
 
         conn.execute(
             "INSERT INTO conversation_messages (id, conversation_id, role, content) VALUES ($1, $2, $3, $4)",
