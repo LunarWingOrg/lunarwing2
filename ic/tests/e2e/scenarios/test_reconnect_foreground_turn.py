@@ -119,7 +119,6 @@ async (spec) => {
   _liveEpochByThread.clear();
   _pendingClientTurnByThread.clear();
   _pageSettledReply = null;
-  _historyStaleRetries = 0;
   container.replaceChildren();
   currentThreadId = 'T1';
 

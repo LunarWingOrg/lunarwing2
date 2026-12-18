@@ -2450,7 +2450,6 @@ const _pendingClientTurnByThread = new Map();
 let _pageSettledReply = null;
 const PAGE_SETTLED_REPLY_WINDOW_MS = 30000;
 const HISTORY_STALE_RETRY_LIMIT = 2;
-let _historyStaleRetries = 0;
 
 function isPendingTurn(turn) {
   return !!turn && !turn.response && (turn.state === 'Processing' || turn.state === 'Retrying');
@@ -2556,6 +2555,9 @@ function loadHistory(before, beforeId, options) {
   // A refresh of what is already on screen must not blank it: the replacement
   // page arrives in one mutation, and nothing is lost if it never does.
   const preserveDom = !!(options && options.preserveDom);
+  // Depth of this request in the stale-page refresh chain, so a chain cannot
+  // outlive its own limit however many times it is restarted.
+  const staleDepth = (options && options.staleDepth) || 0;
   let historyUrl = '/api/chat/history?limit=50';
   if (currentThreadId) {
     historyUrl += '&thread_id=' + encodeURIComponent(currentThreadId);
@@ -2602,9 +2604,8 @@ function loadHistory(before, beforeId, options) {
       // Ask again for a page that describes the turn as it is now, so a reply
       // rendered while this page was in flight is neither erased nor doubled.
       // Keep the DOM until that page lands.
-      if (_historyStaleRetries >= HISTORY_STALE_RETRY_LIMIT) return;
-      _historyStaleRetries += 1;
-      loadHistory(undefined, undefined, { preserveDom: true });
+      if (staleDepth >= HISTORY_STALE_RETRY_LIMIT) return;
+      loadHistory(undefined, undefined, { preserveDom: true, staleDepth: staleDepth + 1 });
       return;
     }
     const container = document.getElementById('chat-messages');
@@ -2647,7 +2648,6 @@ function loadHistory(before, beforeId, options) {
       // from its tail: a trailing notice must not discard the live work of a
       // question that is still running (WI#1216).
       const question = newestQuestionTurn(data.turns);
-      _historyStaleRetries = 0;
       recordForegroundQuestion(requestedThreadId, question, data.has_more);
       armPageSettledReply(requestedThreadId, question);
       reconcileForegroundTurn(requestedThreadId);
