@@ -3748,8 +3748,12 @@ body {
   color: var(--success);
 }
 
-.activity-result-status[data-success="false"] {
+.activity-result-status[data-outcome="failure"] {
   color: var(--danger);
+}
+
+.activity-result-status[data-outcome="unknown"] {
+  color: var(--text-secondary);
 }
 
 .activity-session-id {
@@ -3785,8 +3789,20 @@ body {
   color: var(--success);
 }
 
+.activity-tool-result .activity-tool-icon[data-outcome="failure"] {
+  color: var(--danger);
+}
+
+.activity-tool-result .activity-tool-icon[data-outcome="unknown"] {
+  color: var(--text-secondary);
+}
+
 .activity-tool-error .activity-tool-icon {
   color: var(--danger);
+}
+
+.activity-tool-unknown summary {
+  color: var(--text-secondary);
 }
 
 .activity-tool-error summary {

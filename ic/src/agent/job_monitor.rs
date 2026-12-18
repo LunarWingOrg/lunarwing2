@@ -376,6 +376,7 @@ mod tests {
                 SseEvent::JobResult {
                     job_id: job_id.to_string(),
                     status: "completed".to_string(),
+                    success: Some(true),
                     session_id: None,
                     fallback_deliverable: None,
                 },
@@ -498,6 +499,7 @@ mod tests {
                 SseEvent::JobResult {
                     job_id: job_id.to_string(),
                     status: "completed".to_string(),
+                    success: Some(true),
                     session_id: None,
                     fallback_deliverable: None,
                 },
@@ -548,6 +550,7 @@ mod tests {
                 SseEvent::JobResult {
                     job_id: job_id.to_string(),
                     status: "failed".to_string(),
+                    success: Some(false),
                     session_id: None,
                     fallback_deliverable: None,
                 },
@@ -593,6 +596,7 @@ mod tests {
                 SseEvent::JobResult {
                     job_id: job_id.to_string(),
                     status: "stuck".to_string(),
+                    success: Some(false),
                     session_id: None,
                     fallback_deliverable: None,
                 },
@@ -638,6 +642,7 @@ mod tests {
                 SseEvent::JobResult {
                     job_id: job_id.to_string(),
                     status: "completed".to_string(),
+                    success: Some(true),
                     session_id: None,
                     fallback_deliverable: None,
                 },

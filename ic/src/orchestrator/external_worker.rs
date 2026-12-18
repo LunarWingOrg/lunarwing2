@@ -3408,7 +3408,7 @@ async fn run_external_task(
     }
 
     // Persist final event
-    persist_event(store, job_id, "result", &final_msg).await;
+    persist_result_event(store, job_id, status_str, success, &final_msg).await;
 
     // Emit final SSE event
     emit_event(
@@ -3418,6 +3418,9 @@ async fn run_external_task(
         SseEvent::JobResult {
             job_id: job_id.to_string(),
             status: status_str.to_string(),
+            // WI#1214: the outcome is derived above from the worker's own
+            // `ExternalTaskStatus`; state it explicitly for the live stream.
+            success: Some(success),
             session_id: None,
             fallback_deliverable: None,
         },
@@ -3752,6 +3755,35 @@ async fn persist_event(
             tracing::warn!(
                 %job_id,
                 event_type,
+                "Failed to persist external worker event: {error}"
+            );
+        }
+    }
+}
+
+/// Persist an external-worker `result` event with a structured outcome (WI#1214).
+///
+/// History rendering needs the outcome to be a field, not prose: `content` is
+/// kept for readers that only know the free-form shape, and `status`/`success`
+/// carry the explicit outcome. Legacy rows that hold `content` alone stay
+/// unknown rather than being read as success.
+async fn persist_result_event(
+    store: Option<&Arc<dyn Database>>,
+    job_id: Uuid,
+    status: &str,
+    success: bool,
+    message: &str,
+) {
+    if let Some(db) = store {
+        let value = serde_json::json!({
+            "content": message,
+            "status": status,
+            "success": success,
+        });
+        if let Err(error) = db.save_job_event(job_id, "result", &value).await {
+            tracing::warn!(
+                %job_id,
+                event_type = "result",
                 "Failed to persist external worker event: {error}"
             );
         }
@@ -5118,7 +5150,7 @@ async fn record_external_task_error(
             .await;
     }
 
-    persist_event(store, job_id, "result", &format!("{status}: {reason}")).await;
+    persist_result_event(store, job_id, status, false, &format!("{status}: {reason}")).await;
     emit_event(
         event_tx,
         job_id,
@@ -5126,6 +5158,8 @@ async fn record_external_task_error(
         SseEvent::JobResult {
             job_id: job_id.to_string(),
             status: status.to_string(),
+            // WI#1214: this path only runs for a failed external task.
+            success: Some(false),
             session_id: None,
             fallback_deliverable: None,
         },
@@ -5167,7 +5201,7 @@ async fn record_external_task_cancelled(
             })
             .await;
     }
-    persist_event(store, job_id, "result", reason.as_ref()).await;
+    persist_result_event(store, job_id, "cancelled", false, reason.as_ref()).await;
     emit_event(
         event_tx,
         job_id,
@@ -5175,6 +5209,8 @@ async fn record_external_task_cancelled(
         SseEvent::JobResult {
             job_id: job_id.to_string(),
             status: "cancelled".to_string(),
+            // WI#1214: a cancelled task is an unsuccessful outcome.
+            success: Some(false),
             session_id: None,
             fallback_deliverable: None,
         },

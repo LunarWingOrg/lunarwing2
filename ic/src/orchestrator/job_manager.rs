@@ -1276,6 +1276,8 @@ impl ContainerJobManager {
                     crate::channels::web::types::SseEvent::JobResult {
                         job_id: job_id.to_string(),
                         status: "failed".to_string(),
+                        // WI#1214: a watcher-detected failure is unsuccessful.
+                        success: Some(false),
                         session_id: None,
                         fallback_deliverable: None,
                     },
