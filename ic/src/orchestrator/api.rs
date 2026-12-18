@@ -1898,4 +1898,196 @@ mod tests {
         // this mutant. No persisted-status write is observed without a store.
         // Run-221 review of !1932 verified this mutant is killed.
     }
+
+    // -- WI#1214: live outcome mapping --
+
+    /// Every terminal outcome the Activity UI must be able to tell apart, as
+    /// the payload a producer sends and the outcome the mapper must carry.
+    fn result_outcome_cases() -> Vec<(&'static str, serde_json::Value, Option<bool>)> {
+        vec![
+            (
+                "explicit success",
+                serde_json::json!({"status": "completed", "success": true}),
+                Some(true),
+            ),
+            (
+                "explicit failure",
+                serde_json::json!({"status": "error", "success": false}),
+                Some(false),
+            ),
+            (
+                "stuck",
+                serde_json::json!({"status": "stuck", "success": false}),
+                Some(false),
+            ),
+            (
+                "cancelled without flag",
+                serde_json::json!({"status": "cancelled"}),
+                Some(false),
+            ),
+            (
+                "timed out without flag",
+                serde_json::json!({"status": "timed_out"}),
+                Some(false),
+            ),
+            (
+                "completed without flag",
+                serde_json::json!({"status": "completed"}),
+                Some(true),
+            ),
+            (
+                "failure with no status at all",
+                serde_json::json!({"success": false}),
+                Some(false),
+            ),
+            (
+                "absent outcome",
+                serde_json::json!({}),
+                None,
+            ),
+            (
+                "unrecognised status",
+                serde_json::json!({"status": "weird"}),
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn job_result_success_carries_explicit_outcome() {
+        // WI#1214: the live event must carry the producer's outcome so the
+        // Activity stream agrees with the persisted event.
+        for (label, data, expected) in result_outcome_cases() {
+            assert_eq!(
+                job_result_success(&data),
+                expected,
+                "outcome mismatch for {label}: {data}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_result_success_never_infers_from_message_text() {
+        // The preview text is not a contract: a failure message on a successful
+        // run must not flip the outcome, and vice versa.
+        let success_with_error_text =
+            serde_json::json!({"status": "completed", "success": true, "message": "Error: boom"});
+        assert_eq!(job_result_success(&success_with_error_text), Some(true));
+
+        let failure_with_success_text =
+            serde_json::json!({"status": "failed", "success": false, "message": "all good"});
+        assert_eq!(job_result_success(&failure_with_success_text), Some(false));
+    }
+
+    #[tokio::test]
+    async fn live_tool_result_event_carries_failure_flag() {
+        // WI#1214: a failed tool call must reach the live stream as a failure
+        // while the same payload stays safe (no raw error body is added).
+        let mut state = test_state();
+        let (event_tx, mut rx) = broadcast::channel(4);
+        state.job_event_tx = Some(event_tx);
+        let job_id = Uuid::new_v4();
+        let token = state.token_store.create_token(job_id).await;
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let router = OrchestratorApi::router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "event_type": "tool_result",
+                    "data": {
+                        "tool_name": "shell",
+                        "output": "Tool 'shell' failed (execution failed). Details are not included in this preview.",
+                        "success": false,
+                    },
+                })
+                .to_string(),
+            ))
+            .unwrap(); // safety: test
+
+        assert!(router.oneshot(req).await.unwrap().status().is_success());
+        let (_, _, event) = rx.recv().await.unwrap(); // safety: test
+        let crate::channels::web::types::SseEvent::JobToolResult { success, output, .. } = event
+        else {
+            panic!("expected JobToolResult event, got {event:?}"); // safety: test
+        };
+        assert_eq!(success, Some(false), "failed tool must stay a failure live");
+        assert!(
+            output.contains("Details are not included in this preview."),
+            "the safe preview must be preserved unchanged: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_result_event_carries_failure_flag() {
+        // WI#1214: an unsuccessful terminal result must not reach the live
+        // stream without its outcome.
+        let mut state = test_state();
+        let (event_tx, mut rx) = broadcast::channel(4);
+        state.job_event_tx = Some(event_tx);
+        let job_id = Uuid::new_v4();
+        let token = state.token_store.create_token(job_id).await;
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let router = OrchestratorApi::router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "event_type": "result",
+                    "data": {"status": "error", "success": false, "message": "boom"},
+                })
+                .to_string(),
+            ))
+            .unwrap(); // safety: test
+
+        assert!(router.oneshot(req).await.unwrap().status().is_success());
+        let (_, _, event) = rx.recv().await.unwrap(); // safety: test
+        let crate::channels::web::types::SseEvent::JobResult { success, status, .. } = event else {
+            panic!("expected JobResult event, got {event:?}"); // safety: test
+        };
+        assert_eq!(status, "error");
+        assert_eq!(success, Some(false), "failed job must stay a failure live");
+    }
+
+    #[tokio::test]
+    async fn live_result_event_without_outcome_stays_unknown() {
+        // WI#1214: an older payload with no outcome must not become a success.
+        let mut state = test_state();
+        let (event_tx, mut rx) = broadcast::channel(4);
+        state.job_event_tx = Some(event_tx);
+        let job_id = Uuid::new_v4();
+        let token = state.token_store.create_token(job_id).await;
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let router = OrchestratorApi::router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "event_type": "result",
+                    "data": {"message": "finished"},
+                })
+                .to_string(),
+            ))
+            .unwrap(); // safety: test
+
+        assert!(router.oneshot(req).await.unwrap().status().is_success());
+        let (_, _, event) = rx.recv().await.unwrap(); // safety: test
+        let crate::channels::web::types::SseEvent::JobResult { success, status, .. } = event else {
+            panic!("expected JobResult event, got {event:?}"); // safety: test
+        };
+        assert_eq!(status, "unknown");
+        assert_eq!(success, None, "an absent outcome must stay unknown");
+    }
 }

@@ -752,6 +752,7 @@ async fn emit_out_of_band(gateway: &GatewayChannel) -> usize {
             job_id: job.into(),
             tool_name: "shell".into(),
             output: "added 120 packages".into(),
+            success: Some(true),
         },
         SseEvent::JobStatus {
             job_id: job.into(),
@@ -760,6 +761,7 @@ async fn emit_out_of_band(gateway: &GatewayChannel) -> usize {
         SseEvent::JobResult {
             job_id: job.into(),
             status: "completed".into(),
+            success: Some(true),
             session_id: Some("s-1".into()),
             fallback_deliverable: None,
         },
