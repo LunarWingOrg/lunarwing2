@@ -28,12 +28,8 @@ pub(crate) const INITIAL_PERSISTED_STATE_METADATA_KEY: &str = "initial_persisted
 /// Checkpoint field recording that the run durably wrote its progress
 /// before starting the work the checkpoint describes (WI#1215).
 ///
-/// A checkpoint that carries it was written by a live run, so everything
-/// it describes already happened and resuming from it repeats nothing. A
-/// checkpoint without it is only the pre-execution seed a spawn wrote
-/// (`ThreadManager::spawn_thread_with_history_and_message`) — a boot
-/// reader cannot tell from it whether any of the run's work ran, so it
-/// must not resume from it.
+/// A live run can checkpoint both completed work and a request it is
+/// about to issue. Check the in-flight guards as well as the origin.
 pub(crate) const CHECKPOINT_ORIGIN_FIELD: &str = "origin";
 
 /// Value of [`CHECKPOINT_ORIGIN_FIELD`] for a checkpoint a live run wrote.
@@ -77,14 +73,30 @@ fn legacy_checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
 /// Whether a thread's metadata holds a checkpoint a boot reader may resume
 /// from without repeating work whose outcome it cannot see (WI#1215).
 ///
-/// A thread carrying [`INFLIGHT_EFFECT_METADATA_KEY`] is never safe to
-/// resume: an effect it started was never recorded, so the stored
-/// checkpoint describes less than the run actually did.
+/// An unconfirmed action or forced inference is unsafe even with a durable
+/// checkpoint. Resuming a spent inference can return a retryable terminal
+/// failure without calling the provider, starting a fresh mission thread.
 pub(crate) fn thread_has_safe_checkpoint(metadata: &serde_json::Value) -> bool {
+    let Some(checkpoint) = metadata.get(RUNTIME_CHECKPOINT_METADATA_KEY) else {
+        return false;
+    };
     !has_inflight_effect(metadata)
-        && metadata
-            .get(RUNTIME_CHECKPOINT_METADATA_KEY)
-            .is_some_and(checkpoint_is_run_progress)
+        && checkpoint_is_run_progress(checkpoint)
+        && !has_unconfirmed_final_text(checkpoint)
+}
+
+fn has_unconfirmed_final_text(checkpoint: &serde_json::Value) -> bool {
+    let Some(recovery) = checkpoint
+        .get("persisted_state")
+        .and_then(|state| state.get(super::orchestrator::RECOVERY_STATE_KEY))
+    else {
+        return false;
+    };
+    // A known provider failure clears final_text_used to authorize a bounded
+    // retry. The retry spends it again *before* inference, while the previous
+    // pending_model_error is still present. That error proves nothing about
+    // the outcome of the new request.
+    !recovery["active_terminal"].is_null() && recovery["final_text_used"] == true
 }
 
 /// Metadata key marking that a run started an external effect whose result
@@ -619,6 +631,41 @@ impl ExecutionLoop {
         Ok(())
     }
 
+    /// A failed final save must never turn an interruption or an accepted
+    /// answer into `Unknown`, which would let the mission watcher retry.
+    /// The manager still makes its generation-checked terminal write.
+    async fn persist_outcome(
+        &mut self,
+        outcome: ThreadOutcome,
+        persisted_event_count: &mut usize,
+    ) -> Result<ThreadOutcome, EngineError> {
+        if matches!(outcome, ThreadOutcome::GatePaused { .. }) {
+            self.persist_runtime_state(None, persisted_event_count)
+                .await?;
+            return Ok(outcome);
+        }
+        self.clear_runtime_checkpoint();
+        if let Err(error) = self
+            .persist_runtime_state(None, persisted_event_count)
+            .await
+        {
+            tracing::warn!(thread_id = %self.thread.id, %error, "failed to persist terminal outcome");
+            if matches!(outcome, ThreadOutcome::Completed { .. }) {
+                let reason = "interrupted: the completed result could not be durably recorded";
+                if !self.thread.state.is_terminal() {
+                    self.thread
+                        .transition_to(ThreadState::Failed, Some(reason.into()))?;
+                }
+                return Ok(ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::Interrupted,
+                    error: reason.into(),
+                });
+            }
+            // Retain the original failure classification, including Interrupted.
+        }
+        Ok(outcome)
+    }
+
     /// Run the execution loop to completion.
     pub async fn run(&mut self) -> Result<ThreadOutcome, EngineError> {
         let mut persisted_event_count = self.thread.events.len();
@@ -939,12 +986,8 @@ impl ExecutionLoop {
                 }
                 let _ = &orch_result.tokens_used;
 
-                if !matches!(orch_result.outcome, ThreadOutcome::GatePaused { .. }) {
-                    self.clear_runtime_checkpoint();
-                }
-                self.persist_runtime_state(None, &mut persisted_event_count)
-                    .await?;
-                Ok(orch_result.outcome)
+                self.persist_outcome(orch_result.outcome, &mut persisted_event_count)
+                    .await
             }
             Err(e) => {
                 debug!(
@@ -6110,6 +6153,27 @@ mod tests {
             }
         });
         assert!(thread_has_safe_checkpoint(&settled));
+    }
+
+    #[test]
+    fn a_known_final_text_failure_permits_only_the_unspent_retry() {
+        for terminal in ["iteration_limit", "no_progress", "consecutive_errors"] {
+            // Origin-less checkpoints must pass the same guard as current ones.
+            let mut metadata = serde_json::json!({
+                "runtime_checkpoint": {"persisted_state": {"_failure_recovery": {
+                    "active_terminal": terminal,
+                    "pending_final_text": terminal,
+                    "final_text_used": false,
+                    "pending_model_error": {"kind": "transient"}
+                }}}
+            });
+            assert!(thread_has_safe_checkpoint(&metadata));
+            let recovery =
+                &mut metadata["runtime_checkpoint"]["persisted_state"]["_failure_recovery"];
+            recovery["pending_final_text"] = serde_json::Value::Null;
+            recovery["final_text_used"] = serde_json::json!(true);
+            assert!(!thread_has_safe_checkpoint(&metadata));
+        }
     }
 
     // WI#1215: the marker a run stamps before an effect must reach the

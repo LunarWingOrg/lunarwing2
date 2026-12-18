@@ -12620,6 +12620,87 @@ pub(crate) mod tests {
         }
     }
 
+    // WI#1215: exercise the workspace serializer and global sweep across
+    // cold HybridStore instances. The engine tests capture the live provider
+    // cuts; here the spent retry must survive a durable round trip.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn workspace_recovery_refuses_spent_forced_request() {
+        use lunarwing_engine::{Mission, MissionCadence, Thread, ThreadState, ThreadType};
+
+        let (db, _dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(crate::workspace::Workspace::new_with_db("alice", db));
+        let project = lunarwing_engine::ProjectId::new();
+        let mut mission = Mission::new(project, "alice", "probe", "probe", MissionCadence::Manual);
+        let mut thread = Thread::new(
+            "probe",
+            ThreadType::Mission,
+            project,
+            "alice",
+            ThreadConfig::default(),
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        thread.metadata = serde_json::json!({
+            "runtime_checkpoint": {
+                "origin": "in_run",
+                "persisted_state": {
+                    "trigger_payload": {"source_thread_id": "src-1"},
+                    "_failure_recovery": {
+                        "schema_version": 1,
+                        "active_terminal": "no_progress",
+                        "final_text_used": true,
+                        "pending_final_text": null,
+                        "model_recovery_total_attempts": 1,
+                        "pending_model_error": {"kind": "transient"}
+                    }
+                }
+            }
+        });
+        mission.record_thread(thread.id);
+        let writer = HybridStore::new(Some(workspace.clone()));
+        writer.save_mission(&mission).await.unwrap();
+        writer.save_thread(&thread).await.unwrap();
+        drop(writer);
+
+        for first_boot in [true, false] {
+            let store = Arc::new(HybridStore::new(Some(workspace.clone())));
+            store.load_state_from_workspace().await.unwrap();
+            let before = store.list_all_threads_global().await.unwrap();
+            assert_eq!(before.len(), 1);
+            if first_boot {
+                assert_eq!(before[0].metadata, thread.metadata);
+            }
+            let tm = Arc::new(ThreadManager::new(
+                Arc::new(InterruptTestLlm),
+                Arc::new(InterruptTestEffects),
+                store.clone(),
+                Arc::new(CapabilityRegistry::new()),
+                Arc::new(LeaseManager::new()),
+                Arc::new(PolicyEngine::new()),
+            ));
+            let mgr = Arc::new(MissionManager::new(store.clone(), tm.clone()));
+            mgr.arm_retry_wake().await;
+            tm.recover_all_threads_global().await.unwrap();
+            mgr.bootstrap_project(project).await.unwrap();
+            mgr.bootstrap_all_projects().await.unwrap();
+            assert!(mgr.resume_recoverable_threads().await.unwrap().is_empty());
+            assert!(
+                mgr.recover_pending_mission_retries()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let recorded = mgr.record_restart_interrupted_missions().await.unwrap();
+            assert_eq!(recorded.len(), usize::from(first_boot));
+            let saved = store.load_thread(thread.id).await.unwrap().unwrap();
+            assert!(saved.is_failed_by_restart() && saved.is_restart_failure_recorded());
+            let saved = store.load_mission(mission.id).await.unwrap().unwrap();
+            assert_eq!(saved.thread_history, [thread.id]);
+            assert_eq!(saved.approach_history.len(), 1);
+            mgr.shutdown().await;
+        }
+    }
+
     fn make_interrupt_test_state(store: Arc<TestStore>) -> EngineState {
         let store_dyn: Arc<dyn Store> = store;
         let effect_adapter = Arc::new(EffectBridgeAdapter::new(

@@ -1585,8 +1585,8 @@ impl MissionManager {
                     continue;
                 }
                 // WI#1215: only a checkpoint a live run wrote describes work
-                // that is safe to continue from. A spawn seed, or a thread
-                // left with an effect in flight, would replay prior actions.
+                // that is safe to continue from. A seed or an unconfirmed
+                // action or forced request could replay prior work.
                 if !crate::executor::loop_engine::thread_has_safe_checkpoint(&thread.metadata) {
                     continue;
                 }
@@ -3765,6 +3765,17 @@ impl MissionManager {
         {
             return Ok(false);
         }
+        // Both terminal thread saves can fail while the watcher successfully
+        // saves the interruption on the mission. The sweep then finds the old
+        // Running row. Acknowledge that fire without a second history/notice.
+        if mission
+            .approach_history
+            .contains(&interrupted_progress_entry(thread_id))
+        {
+            thread.mark_restart_failure_recorded();
+            self.store.save_thread(&thread).await?;
+            return Ok(false);
+        }
         let entry = format!(
             "INTERRUPTED: engine restart before thread completion ({thread_id}; fire lost; not auto-refired)"
         );
@@ -4916,9 +4927,12 @@ async fn completed_outcome_effects(
     }
 }
 
-/// The `Failed` arm: budget exhaustion is recorded and notified but never
-/// retried (WI#302); every other failure gets a retry slot when the policy
-/// has attempts left (WI#188).
+fn interrupted_progress_entry(thread_id: ThreadId) -> String {
+    format!("INTERRUPTED: progress could not be durably recorded ({thread_id}; not auto-refired)")
+}
+
+/// The `Failed` arm: budget exhaustion and uncertain progress are recorded
+/// and notified without retry. Other failures follow the retry policy.
 async fn failed_outcome_effects(
     store: &Arc<dyn Store>,
     mission: &mut Mission,
@@ -4926,6 +4940,16 @@ async fn failed_outcome_effects(
     error: &str,
     kind: &ThreadFailureKind,
 ) -> OutcomeEffects {
+    if matches!(kind, ThreadFailureKind::Interrupted) {
+        mission.record_approach(interrupted_progress_entry(thread_id));
+        return OutcomeEffects {
+            notify_response: Some(format!(
+                "Mission interrupted: {error} Not retrying automatically; prior effects are unknown, so re-run it manually once you know they are safe to repeat"
+            )),
+            is_error: true,
+            pending_retry: None,
+        };
+    }
     mission.record_approach(format!("FAILED: {error}"));
     if matches!(kind, ThreadFailureKind::BudgetExhausted) {
         // WI#302: budget exhaustion is deliberate work exhaustion,
@@ -4935,20 +4959,6 @@ async fn failed_outcome_effects(
         return OutcomeEffects {
             notify_response: Some(format!(
                 "Mission stopped: {error} Not retrying automatically; retry with a narrower scope or a higher budget"
-            )),
-            is_error: true,
-            pending_retry: None,
-        };
-    }
-    if matches!(kind, ThreadFailureKind::Interrupted) {
-        // WI#1215: the run's own progress could not be recorded, so what
-        // it already did is unknown. An automatic retry would repeat those
-        // effects, and a second interruption during that retry would repeat
-        // them again. Record it, notify once, and leave the re-fire to the
-        // operator.
-        return OutcomeEffects {
-            notify_response: Some(format!(
-                "Mission interrupted: {error} Not retrying automatically; prior effects are unknown, so re-run it manually once you know they are safe to repeat"
             )),
             is_error: true,
             pending_retry: None,
@@ -5423,6 +5433,8 @@ const SEED_FIX_PATTERNS: &str = "\
 mod tests {
     use super::*;
 
+    mod restart;
+
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -5582,6 +5594,10 @@ mod tests {
             Ok(self.threads.read().await.get(&id).cloned())
         }
         async fn list_threads(&self, _: ProjectId, _: &str) -> Result<Vec<Thread>, EngineError> {
+            Ok(self.threads.read().await.values().cloned().collect())
+        }
+        async fn list_all_threads_global(&self) -> Result<Vec<Thread>, EngineError> {
+            // Match HybridStore's boot sweep, including rows without a project file.
             Ok(self.threads.read().await.values().cloned().collect())
         }
         async fn update_thread_state(

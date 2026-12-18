@@ -1074,8 +1074,7 @@ text-only request whose result was unknown. Disabling retries or capping
 `max_threads_per_day` does not help: the sweep reuses the original thread id
 and consumes neither a retry nor a new fire.
 
-Three changes make resume mean "continue recorded work" instead of "start
-over":
+Boot checks both the source of the checkpoint and any work still in flight:
 
 - **Checkpoints are durable.** `__save_checkpoint__` stamps the checkpoint
   with `"origin": "in_run"` and writes the thread to the store before the
@@ -1091,18 +1090,32 @@ over":
   executes.
 - **A spawn seed is not resumable.** `ThreadManager::recover_all_threads_global`,
   `resume_recoverable_threads` and `resume_background_threads` only treat a
-  checkpoint as resumable when it is run progress and no effect is in flight.
-  Everything else is failed as interrupted, exactly as a thread with no
-  checkpoint at all.
+  checkpoint as resumable when it records run progress and passes the
+  in-flight checks.
+- **A spent forced request has an unknown result.** Before each forced
+  text-only inference the interpreter checkpoints an `active_terminal` with
+  `final_text_used: true`. The sweep fails that fire as interrupted. Resuming
+  it could turn a no-progress stop into a fresh mission after the retry delay.
+  A known provider error can re-arm the request by clearing `final_text_used`
+  and charging the recovery budget. The next request spends the flag again;
+  `pending_model_error` still describes the previous attempt.
+
+If the terminal save fails, the execution loop preserves an interruption and
+reports an unsaved completion as interrupted. The thread manager still tries
+its final write. If both writes fail, boot sees the last durable checkpoint:
+an in-flight action when the result checkpoint failed, or a spent request
+when the forced answer could not be saved. The watcher includes the thread
+ID in the mission's interruption entry. If that entry reached the store, the
+next boot acknowledges the fire without duplicating the entry or the notice.
 
 An interrupted outcome never earns an automatic mission retry: the prior
 effects are unknown, so a re-fire could duplicate them, and a second
 interruption during that re-fire would duplicate them again. The mission
 records the interruption, notifies its channels once, and leaves the re-fire
 to the operator. Retries for *known* recoverable failures (a transient
-provider error, a lost join handle, a signal stop) are unchanged, as are gate
-resume, pending-gate reconciliation and normal terminal cleanup — every
-terminal path clears the in-flight marker alongside the checkpoint.
+provider error, a lost join handle, a signal stop) are unchanged. Normal
+terminal cleanup clears the in-flight marker alongside the checkpoint.
+The restart sweep retains the last durable state on restart-failed threads.
 
 Payload delivery, owner/project parity checks and approval recovery are
 untouched: a thread whose checkpoint is genuine still resumes with its
