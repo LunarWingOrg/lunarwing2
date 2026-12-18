@@ -49,7 +49,10 @@ pub(crate) const CHECKPOINT_ORIGIN_PROGRESS: &str = "in_run";
 /// Anything else is treated as unsafe: a reader that cannot prove the
 /// checkpoint describes completed work must not replay from it.
 pub(crate) fn checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
-    match checkpoint.get(CHECKPOINT_ORIGIN_FIELD).and_then(|v| v.as_str()) {
+    match checkpoint
+        .get(CHECKPOINT_ORIGIN_FIELD)
+        .and_then(|v| v.as_str())
+    {
         Some(CHECKPOINT_ORIGIN_PROGRESS) => true,
         Some(_) => false,
         None => legacy_checkpoint_is_run_progress(checkpoint),
@@ -59,7 +62,10 @@ pub(crate) fn checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool
 /// Origin-less checkpoint classification for records written before
 /// WI#1215 stamped the field.
 fn legacy_checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
-    let Some(state) = checkpoint.get("persisted_state").and_then(|v| v.as_object()) else {
+    let Some(state) = checkpoint
+        .get("persisted_state")
+        .and_then(|v| v.as_object())
+    else {
         return false;
     };
     if state.is_empty() {
@@ -5974,7 +5980,10 @@ mod tests {
             self.inner.update_mission_status(id, status).await
         }
 
-        async fn list_all_threads(&self, project_id: ProjectId) -> Result<Vec<Thread>, EngineError> {
+        async fn list_all_threads(
+            &self,
+            project_id: ProjectId,
+        ) -> Result<Vec<Thread>, EngineError> {
             self.inner.list_all_threads(project_id).await
         }
 
@@ -6150,7 +6159,8 @@ mod tests {
             action_response("test_tool", "call-1"),
             text_response("FINAL(done)"),
         ]));
-        let (exec, _tx) = make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
+        let (exec, _tx) =
+            make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
         let mut exec = exec.with_store(Arc::clone(&store_dyn));
         exec.effects = Arc::new(CountingEffects {
             executed: Arc::clone(&executed),
@@ -6193,7 +6203,8 @@ mod tests {
             action_response("test_tool", "call-1"),
             text_response("FINAL(done)"),
         ]));
-        let (exec, _tx) = make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
+        let (exec, _tx) =
+            make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
         let mut exec = exec.with_store(Arc::clone(&store_dyn));
         exec.effects = Arc::new(CountingEffects {
             executed: Arc::clone(&executed),

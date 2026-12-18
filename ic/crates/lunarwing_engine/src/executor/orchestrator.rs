@@ -3250,6 +3250,7 @@ fn parse_thread_failure_kind(result: &serde_json::Value) -> ThreadFailureKind {
         "no_progress" => ThreadFailureKind::NoProgress,
         "consecutive_errors" => ThreadFailureKind::ConsecutiveErrors,
         "budget_exhausted" => ThreadFailureKind::BudgetExhausted,
+        "interrupted" => ThreadFailureKind::Interrupted,
         "orchestrator" => ThreadFailureKind::Orchestrator,
         _ => ThreadFailureKind::Unknown,
     }
