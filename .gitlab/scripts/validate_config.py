@@ -1235,6 +1235,7 @@ def validate_test_shapes(merged: dict, errors: list[str]) -> None:
             # depends on must run against real PostgreSQL, not only the
             # libSQL lane where the generic target is auto-discovered.
             "--test postgres_cron_retention",
+            "--test postgres_history_pagination",
             "--test job_estimate_postgres",
             # WI#1083: the PostgreSQL TLS KEX wire proof self-skipped through
             # the whole job. The bootstrap installs the PG 18 server (and the
@@ -1992,6 +1993,7 @@ WORKER_TS_LANE_SCRIPTS = {
             "bun scripts/lunarwing_tool_plugin_test.ts",
             "bun test scripts/task_runner_test.ts",
             "bun scripts/opencode_task_executor_test.ts",
+            "bun ../.gitlab/tests/worker_tool_proxy_frame_sync_test.ts",
             "./node_modules/.bin/tsc --noEmit -p scripts/tsconfig.json",
         ),
     ),
@@ -2010,6 +2012,7 @@ WORKER_TS_LANE_SCRIPTS = {
             "bun scripts/sdk_surface_assert_test.ts",
             "bun scripts/lunarwing_tool_proxy_test.ts",
             "bun scripts/lunarwing_tool_plugin_test.ts",
+            "bun ../.gitlab/tests/worker_tool_proxy_frame_sync_test.ts",
         ),
     ),
     # TUI design 11.3.6 (M1a, F10): the multimodal TUI client lane. Same shape

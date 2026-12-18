@@ -385,10 +385,14 @@ host's concurrent builds before retrying manually.
   a manifest may declare `patches_ahead` in `verify_release_version.py` when
   it is deliberately bumped mid-cycle — multica runs one patch ahead per
   WI#1015 — and any other skew fails the job.
-- `worker-opencode-ts`: the five OpenCode worker Bun self-tests (including
+- `worker-opencode-ts`: the OpenCode worker Bun self-tests (including
   bridge-to-executor control-channel regressions) and strict `tsc --noEmit`.
-  Runs on every MR/branch push and protected release tag to catch cross-file
-  protocol drift; it intentionally has no path-only `changes:` filter.
+  Both OpenCode lanes run `.gitlab/tests/worker_tool_proxy_frame_sync_test.ts`.
+  For each of the eleven v1 and v2 requests, the harness checks that a delayed
+  write succeeds, a missing frame times out, and a duplicate triggers that
+  request's exact-count assertion. This includes v2 task B before task A closes.
+  The job runs on every MR/branch push and protected release tag to catch
+  cross-file protocol drift; it intentionally has no path-only `changes:` filter.
   Dependencies use `bun install --frozen-lockfile`; this MR validation job
   publishes no shared cache, preserving the protected-cache-writer policy.
   Override `CI_BUN_IMAGE` with a mirror of the pinned digest to avoid
@@ -521,8 +525,8 @@ host's concurrent builds before retrying manually.
   YAML the validator cannot parse at all (e.g. a `!reference` tag, which
   `yaml.safe_load` rejects) fails closed with a clean one-line error naming
   the file, not a traceback (MR !1647 review HP-5).
-- `worker-opencode2-ts`: the opencode2 worker's dependency-free Bun suites
-  (`path_expand_test.ts`, `task_prompt_test.ts`, `opencode_result_test.ts`).
+- `worker-opencode2-ts`: the opencode2 worker's dependency-free Bun suites,
+  including the shared tool-proxy frame checks described above.
   The executor suite needs the image's built `@opencode/client` and stays
   gated at the (protected) worker image build. Runs on the same digest-pinned
   `CI_BUN_IMAGE` as the v1 lane on every MR/branch push and protected release

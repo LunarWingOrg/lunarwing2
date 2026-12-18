@@ -7,6 +7,8 @@
 
 #[cfg(feature = "postgres")]
 mod analytics;
+#[cfg(any(feature = "postgres", feature = "libsql"))]
+pub(crate) mod pagination;
 /// Durable conversation-role census shared by every history reader and writer.
 pub mod roles;
 mod store;
@@ -17,5 +19,5 @@ pub use analytics::{JobStats, ToolStats};
 pub use store::Store;
 pub use store::{
     AgentJobRecord, AgentJobSummary, ConversationMessage, ConversationSummary, JobEventRecord,
-    LlmCallRecord, SandboxJobRecord, SandboxJobSummary, SettingRow,
+    LlmCallRecord, MessageCursor, SandboxJobRecord, SandboxJobSummary, SettingRow,
 };

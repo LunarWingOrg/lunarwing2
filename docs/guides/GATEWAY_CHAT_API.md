@@ -471,9 +471,23 @@ would arrive twice.
 
 ## History
 
-`GET /api/chat/history?thread_id=<uuid>&limit=50&before=<rfc3339>` returns
-`thread_id`, `turns`, and `has_more`. `oldest_timestamp` (the pagination cursor)
-and `pending_approval` are omitted when absent. Each turn includes `turn_number`,
+`GET /api/chat/history?thread_id=<uuid>&limit=50&before=<rfc3339>&before_id=<uuid>`
+returns `thread_id`, `turns`, and `has_more`. `oldest_timestamp` and
+`oldest_message_id` (the pagination cursor) and `pending_approval` are omitted
+when absent.
+
+When `has_more` is true, send `oldest_timestamp` as `before` and
+`oldest_message_id` as `before_id` on the next request. The server looks up
+the message's write order within that conversation and timestamp. This keeps
+equal-time messages in order, including tools written just before their answer.
+Legacy requests with `before` alone return only rows strictly earlier than the
+timestamp and can skip older rows tied with it (WI#1211).
+
+`limit` targets a number of stored rows (default 50, clamped to 1–1000).
+The server reads additional batches as needed to keep the oldest turn's
+question, recovery markers, tools and answer together. Standalone assistant
+rows can start a page. Each page is chronological; prepend older pages.
+Each turn includes `turn_number`,
 `user_input`, `response`, `state`, `started_at`, `completed_at`, and `tool_calls`.
 `response` and `completed_at` can be `null`; `reasoning` and the flattened
 recovery fields (`failure_kind`, `recovery_state`, `recovery_attempt`, `error`)

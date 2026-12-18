@@ -38,8 +38,8 @@ use crate::extensions::naming::legacy_extension_alias;
 use crate::gate::pending::{PendingGate, PendingGateKey};
 use crate::gate::wait_analytics::GateWaitOutcome;
 use crate::history::roles::{
-    ASSISTANT_ROLE, EngineRole, INTERRUPTED_ROLE, USER_ROLE, classify_engine_role,
-    is_bookkeeping_role,
+    ASSISTANT_ROLE, EngineRole, INTERRUPTED_ROLE, MISSION_NOTICE_ROLE, USER_ROLE,
+    classify_engine_role, is_bookkeeping_role,
 };
 use crate::tools::builtin::image_gen::{GeneratedImage, is_image_tool_name};
 
@@ -4571,13 +4571,19 @@ async fn handle_mission_notification(
     // Write to v1 DB so the history API shows the mission result.
     // Use the "assistant" conversation for the user on the first channel that
     // accepted the broadcast (WI#1060: history mirrors actual acceptance).
+    //
+    // WI#1210: the notice is an independent event, never the answer to a
+    // pending question on this conversation, so it gets its own durable role.
+    // An `assistant` row here would be adopted by adjacency as the response
+    // of whatever turn is still running, orphaning that turn's real answer and
+    // tool transcript.
     if let Some(db) = db
         && let Ok(conv_id) = db
             .get_or_create_assistant_conversation(&notif.user_id, &history_channel)
             .await
     {
         let _ = db
-            .add_conversation_message(conv_id, ASSISTANT_ROLE, &accepted_text)
+            .add_conversation_message(conv_id, MISSION_NOTICE_ROLE, &accepted_text)
             .await;
     }
 }
@@ -10267,6 +10273,142 @@ pub(crate) mod tests {
             saved.metadata.get("pending_outcome_notification").is_none(),
             "a delivered notice must not be owed at the next boot"
         );
+    }
+
+    /// WI#1210: an accepted notice persisted next to a pending foreground turn
+    /// must not become that turn's answer, and the turn's own tool transcript
+    /// and reply must stay with the question across a history reload.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn accepted_notice_does_not_answer_a_pending_foreground_turn() {
+        use crate::testing::RecordingBroadcastChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        let (channel, _captures) = RecordingBroadcastChannel::new("gateway");
+        manager.add(Box::new(channel)).await;
+        let (db, _temp) = crate::testing::test_db().await;
+        let conv_id = db
+            .get_or_create_assistant_conversation("owner-scope", "gateway")
+            .await
+            .expect("assistant conversation");
+
+        // 1. The user's foreground question is already durable.
+        db.add_conversation_message(conv_id, USER_ROLE, "What is the queue length?")
+            .await
+            .expect("user row");
+
+        // 2. A mission reports on the same conversation before the answer.
+        let notification = lunarwing_engine::MissionNotification {
+            mission_id: lunarwing_engine::MissionId::new(),
+            mission_name: "daily-review".to_string(),
+            thread_id: lunarwing_engine::ThreadId::new(),
+            user_id: "owner-scope".to_string(),
+            notify_channels: vec!["gateway".to_string()],
+            response: Some("mission complete".to_string()),
+            is_error: false,
+        };
+        let hooks = Arc::new(crate::hooks::HookRegistry::new());
+        handle_mission_notification(&notification, &manager, &hooks, None, Some(&db), None).await;
+
+        let turns = crate::channels::web::util::build_turns_from_db_messages(
+            &db.list_conversation_messages(conv_id)
+                .await
+                .expect("history"),
+        );
+        assert_eq!(turns.len(), 2, "notice must stay an independent event");
+        assert!(turns[0].response.is_none(), "notice answered a question");
+        assert_eq!(
+            turns[1].response.as_deref(),
+            Some("**[daily-review]** mission complete")
+        );
+
+        // 3. The foreground turn lands its own tools and reply.
+        db.add_conversation_message(
+            conv_id,
+            crate::history::roles::TOOL_CALLS_ROLE,
+            r#"[{"name":"list_jobs","result_preview":"3 jobs"}]"#,
+        )
+        .await
+        .expect("tool row");
+        db.add_conversation_message(conv_id, ASSISTANT_ROLE, "There are three.")
+            .await
+            .expect("assistant row");
+
+        // 4. Reload: the question owns the answer and the tools.
+        let turns = crate::channels::web::util::build_turns_from_db_messages(
+            &db.list_conversation_messages(conv_id)
+                .await
+                .expect("history"),
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].user_input, "What is the queue length?");
+        assert_eq!(turns[0].response.as_deref(), Some("There are three."));
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(turns[0].tool_calls[0].name, "list_jobs");
+        assert_eq!(turns[0].state, "Completed");
+        assert_eq!(
+            turns[1].response.as_deref(),
+            Some("**[daily-review]** mission complete")
+        );
+        assert!(turns[1].tool_calls.is_empty());
+        assert_eq!(
+            turns
+                .iter()
+                .filter(
+                    |turn| turn.response.as_deref() == Some("**[daily-review]** mission complete")
+                )
+                .count(),
+            1,
+            "the notice must be visible exactly once"
+        );
+    }
+
+    /// WI#1210: a rejected delivery still creates no delivered history.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn rejected_notice_writes_no_history_and_keeps_the_turn_pairing() {
+        use crate::testing::StubChannel;
+
+        let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
+        // `StubChannel` has no broadcast override, so the trait default errors.
+        let (channel, _sender) = StubChannel::new("xmpp");
+        manager.add(Box::new(channel)).await;
+        let (db, _temp) = crate::testing::test_db().await;
+        let conv_id = db
+            .get_or_create_assistant_conversation("owner-scope", "xmpp")
+            .await
+            .expect("assistant conversation");
+        db.add_conversation_message(conv_id, USER_ROLE, "question")
+            .await
+            .expect("user row");
+
+        let notification = lunarwing_engine::MissionNotification {
+            mission_id: lunarwing_engine::MissionId::new(),
+            mission_name: "daily-review".to_string(),
+            thread_id: lunarwing_engine::ThreadId::new(),
+            user_id: "owner-scope".to_string(),
+            notify_channels: vec!["xmpp".to_string()],
+            response: Some("mission complete".to_string()),
+            is_error: false,
+        };
+        let hooks = Arc::new(crate::hooks::HookRegistry::new());
+        handle_mission_notification(&notification, &manager, &hooks, None, Some(&db), None).await;
+
+        let messages = db
+            .list_conversation_messages(conv_id)
+            .await
+            .expect("history");
+        assert_eq!(messages.len(), 1, "a rejected notice wrote history");
+        db.add_conversation_message(conv_id, ASSISTANT_ROLE, "answer")
+            .await
+            .expect("assistant row");
+        let turns = crate::channels::web::util::build_turns_from_db_messages(
+            &db.list_conversation_messages(conv_id)
+                .await
+                .expect("history"),
+        );
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].response.as_deref(), Some("answer"));
     }
 
     /// WI#1060: a failed broadcast must not look delivered. No channel accepts

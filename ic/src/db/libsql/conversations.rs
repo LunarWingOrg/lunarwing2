@@ -1,14 +1,83 @@
 //! Conversation-related ConversationStore implementation for LibSqlBackend.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use libsql::params;
 use uuid::Uuid;
 
-use super::{LibSqlBackend, fmt_ts, get_i64, get_json, get_opt_text, get_text, get_ts, opt_text};
+use super::{
+    LibSqlBackend, fmt_ts, get_i64, get_json, get_opt_text, get_text, get_ts, opt_text,
+    opt_text_owned,
+};
 use crate::db::ConversationStore;
 use crate::error::DatabaseError;
-use crate::history::{ConversationMessage, ConversationSummary};
+use crate::history::{ConversationMessage, ConversationSummary, MessageCursor};
+
+/// Use the full reader's rowid tie-breaker. The UUID locates the anchor
+/// inside this conversation; no matching anchor means strictly earlier times.
+async fn message_batch(
+    conn: &libsql::Connection,
+    conversation_id: Uuid,
+    before: Option<MessageCursor>,
+    limit: i64,
+) -> Result<Vec<ConversationMessage>, DatabaseError> {
+    let cid = conversation_id.to_string();
+    let mut rows = match before {
+        Some(cursor) => {
+            conn.query(
+                r#"
+                SELECT id, role, content, created_at
+                FROM conversation_messages
+                WHERE conversation_id = ?1
+                  AND (created_at, rowid) < (?2, (
+                      SELECT rowid FROM conversation_messages
+                      WHERE conversation_id = ?1 AND created_at = ?2 AND id = ?3
+                  ))
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?4
+                "#,
+                params![
+                    cid,
+                    fmt_ts(&cursor.created_at),
+                    opt_text_owned(cursor.id.map(|id| id.to_string())),
+                    limit
+                ],
+            )
+            .await
+        }
+        None => {
+            conn.query(
+                r#"
+                SELECT id, role, content, created_at
+                FROM conversation_messages
+                WHERE conversation_id = ?1
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?2
+                "#,
+                params![cid, limit],
+            )
+            .await
+        }
+    }
+    .map_err(|e| DatabaseError::Query(e.to_string()))?;
+
+    let mut messages = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| DatabaseError::Query(e.to_string()))?
+    {
+        messages.push(ConversationMessage {
+            id: get_text(&row, 0).parse().map_err(|_| {
+                DatabaseError::Serialization("Invalid conversation message UUID".into())
+            })?,
+            role: get_text(&row, 1),
+            content: get_text(&row, 2),
+            created_at: get_ts(&row, 3),
+        });
+    }
+    Ok(messages)
+}
 
 #[async_trait]
 impl ConversationStore for LibSqlBackend {
@@ -480,58 +549,14 @@ impl ConversationStore for LibSqlBackend {
     async fn list_conversation_messages_paginated(
         &self,
         conversation_id: Uuid,
-        before: Option<DateTime<Utc>>,
+        before: Option<MessageCursor>,
         limit: i64,
     ) -> Result<(Vec<ConversationMessage>, bool), DatabaseError> {
         let conn = self.connect().await?;
-        let fetch_limit = limit + 1;
-        let cid = conversation_id.to_string();
-
-        let mut rows = if let Some(before_ts) = before {
-            conn.query(
-                r#"
-                    SELECT id, role, content, created_at
-                    FROM conversation_messages
-                    WHERE conversation_id = ?1 AND created_at < ?2
-                    ORDER BY created_at DESC, rowid DESC
-                    LIMIT ?3
-                    "#,
-                params![cid, fmt_ts(&before_ts), fetch_limit],
-            )
-            .await
-        } else {
-            conn.query(
-                r#"
-                    SELECT id, role, content, created_at
-                    FROM conversation_messages
-                    WHERE conversation_id = ?1
-                    ORDER BY created_at DESC, rowid DESC
-                    LIMIT ?2
-                    "#,
-                params![cid, fetch_limit],
-            )
-            .await
-        }
-        .map_err(|e| DatabaseError::Query(e.to_string()))?;
-
-        let mut all = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .await
-            .map_err(|e| DatabaseError::Query(e.to_string()))?
-        {
-            all.push(ConversationMessage {
-                id: get_text(&row, 0).parse().unwrap_or_default(),
-                role: get_text(&row, 1),
-                content: get_text(&row, 2),
-                created_at: get_ts(&row, 3),
-            });
-        }
-
-        let has_more = all.len() as i64 > limit;
-        all.truncate(limit as usize);
-        all.reverse(); // oldest first
-        Ok((all, has_more))
+        crate::history::pagination::message_page(before, limit, |cursor, size| {
+            message_batch(&conn, conversation_id, cursor, size)
+        })
+        .await
     }
 
     async fn update_conversation_metadata_field(
@@ -654,8 +679,45 @@ impl ConversationStore for LibSqlBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::channels::web::test_helpers::history_pagination as history;
     use crate::db::Database;
+
+    /// A file-backed database shares migrations and fixtures across connections.
+    async fn pagination_backend() -> (tempfile::TempDir, Arc<LibSqlBackend>) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LibSqlBackend::new_local(&dir.path().join("history.db"))
+            .await
+            .unwrap();
+        backend.run_migrations().await.unwrap();
+        (dir, Arc::new(backend))
+    }
+
+    async fn seed(backend: &LibSqlBackend, rows: &[ConversationMessage]) -> Uuid {
+        let conv = backend
+            .create_conversation("gateway", "test-user", None)
+            .await
+            .unwrap();
+        let conn = backend.connect().await.unwrap();
+        for row in rows {
+            conn.execute(
+                "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    row.id.to_string(),
+                    conv.to_string(),
+                    row.role.as_str(),
+                    row.content.as_str(),
+                    fmt_ts(&row.created_at)
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        conv
+    }
 
     #[tokio::test]
     async fn test_get_or_create_routine_conversation_is_idempotent() {
@@ -835,5 +897,49 @@ mod tests {
             );
             assert_eq!(summary.title.as_deref(), Some("real question"));
         }
+    }
+
+    #[tokio::test]
+    async fn test_paginated_messages_reaches_older_turns_across_boundary() {
+        let (_dir, db) = pagination_backend().await;
+        for rows in history::recovery_cases() {
+            let conv = seed(&db, &rows).await;
+            history::assert_recovery_pages(db.clone(), conv, &rows).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_paginated_messages_does_not_skip_equal_timestamp_rows() {
+        let (_dir, db) = pagination_backend().await;
+        let rows = history::tied_questions();
+        let conv = seed(&db, &rows).await;
+        assert_eq!(
+            history::assert_pages(db.as_ref(), conv, &rows, 50).await,
+            [50, 3]
+        );
+        let foreign = db
+            .create_conversation("gateway", "other", None)
+            .await
+            .unwrap();
+        history::assert_gateway_cursors(db, conv, foreign).await;
+    }
+
+    #[tokio::test]
+    async fn test_paginated_messages_reaches_below_standalone_rows() {
+        let (_dir, db) = pagination_backend().await;
+        let rows = history::standalone();
+        let conv = seed(&db, &rows).await;
+        assert_eq!(
+            history::assert_pages(db.as_ref(), conv, &rows, 50).await,
+            [50, 33]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_paginated_messages_keeps_conversation_isolation() {
+        let (_dir, db) = pagination_backend().await;
+        let rows = history::interrupted();
+        let conv = seed(&db, &rows).await;
+        history::assert_isolation(db.as_ref(), conv, &rows).await;
     }
 }

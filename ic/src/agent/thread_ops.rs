@@ -2206,7 +2206,11 @@ fn rebuild_chat_messages_from_db(
     for msg in db_messages {
         match classify_conversation_role(&msg.role) {
             ConversationRole::User => result.push(ChatMessage::user(&msg.content)),
-            ConversationRole::Assistant => result.push(ChatMessage::assistant(&msg.content)),
+            // A mission notice is assistant-authored text that was replayed as
+            // such before WI#1210 gave it its own durable role.
+            ConversationRole::Assistant | ConversationRole::Notice => {
+                result.push(ChatMessage::assistant(&msg.content))
+            }
             ConversationRole::ToolCalls => {
                 // Try to parse the enriched JSON and rebuild tool messages.
                 if let Ok(calls) = serde_json::from_str::<Vec<serde_json::Value>>(&msg.content) {
@@ -2592,7 +2596,7 @@ mod tests {
 
     #[test]
     fn test_rebuild_chat_messages_classifies_every_census_role() {
-        use crate::history::roles::{ALL_ROLES, ASSISTANT_ROLE, USER_ROLE};
+        use crate::history::roles::{ALL_ROLES, ASSISTANT_ROLE, MISSION_NOTICE_ROLE, USER_ROLE};
 
         // One row per census role. A new durable role either classifies as
         // conversation (this test fails until the expectation is updated) or
@@ -2614,12 +2618,16 @@ mod tests {
 
         let result = rebuild_chat_messages_from_db(&messages);
 
-        // user + assistant + assistant_with_tool_calls + tool_result.
-        assert_eq!(result.len(), 4);
+        // user + assistant + assistant_with_tool_calls + tool_result + notice.
+        assert_eq!(result.len(), 5);
         assert_eq!(result[0].content, format!("{USER_ROLE} text"));
         assert_eq!(result[1].content, format!("{ASSISTANT_ROLE} text"));
         assert!(result[2].tool_calls.is_some());
         assert_eq!(result[3].role, crate::llm::Role::Tool);
+        // A notice is assistant text: WI#1210 changed its durable role, not
+        // whether it reaches restored context.
+        assert_eq!(result[4].content, format!("{MISSION_NOTICE_ROLE} text"));
+        assert_eq!(result[4].role, crate::llm::Role::Assistant);
         // Marker content must never reach the model.
         for marker in ["interrupted text", "turn_recovery text"] {
             assert!(
