@@ -179,6 +179,7 @@ async fn test_ws_broadcast_event_received() {
         content: "agent says hi".to_string(),
         thread_id: "t1".to_string(),
         notice_id: None,
+        conversation_id: None,
         emotes: Vec::new(),
     });
 
@@ -342,6 +343,7 @@ async fn test_ws_multiple_events_in_sequence() {
         content: "done".to_string(),
         thread_id: "t1".to_string(),
         notice_id: None,
+        conversation_id: None,
         emotes: Vec::new(),
     });
 

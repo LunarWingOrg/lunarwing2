@@ -461,6 +461,7 @@ impl Channel for GatewayChannel {
                 content: response.content,
                 thread_id,
                 notice_id: None,
+                conversation_id: None,
                 emotes,
             },
         );
@@ -534,12 +535,18 @@ impl Channel for GatewayChannel {
             .get("notice_id")
             .and_then(serde_json::Value::as_str)
             .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let conversation_id = response
+            .metadata
+            .get("conversation_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
         self.state.sse.broadcast_for_user(
             user_id,
             AppEvent::Response {
                 content: response.content,
                 thread_id,
                 notice_id,
+                conversation_id,
                 emotes,
             },
         );

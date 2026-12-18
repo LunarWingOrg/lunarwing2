@@ -655,16 +655,19 @@ function connectSSE() {
     // Emoting mascot: play the emotes parsed server-side from this reply.
     window.LunarMascot?.onAgentEvent?.('response', { emotes: data.emotes || [] });
     const independent = isIndependentReplyEvent(data);
-    if (independent && data.thread_id && !rememberLiveNotice(data.thread_id, data)) return;
-    if (!independent && data.thread_id) {
-      markResponseRendered(data.thread_id);
-      bumpLiveEpoch(data.thread_id);
-      _pendingClientTurnByThread.delete(data.thread_id);
+    // Mission thread IDs describe the origin, not the Assistant inbox where
+    // the notice is persisted. Use the destination for display and overlays.
+    const threadId = independent ? (data.conversation_id || data.thread_id) : data.thread_id;
+    if (independent && threadId && !rememberLiveNotice(threadId, data)) return;
+    if (!independent && threadId) {
+      markResponseRendered(threadId);
+      bumpLiveEpoch(threadId);
+      _pendingClientTurnByThread.delete(threadId);
     }
-    if (!isCurrentThread(data.thread_id)) {
-      if (!independent) clearStreamingSnapshot(data.thread_id);
-      if (data.thread_id) {
-        unreadThreads.set(data.thread_id, (unreadThreads.get(data.thread_id) || 0) + 1);
+    if (!isCurrentThread(threadId)) {
+      if (!independent) clearStreamingSnapshot(threadId);
+      if (threadId) {
+        unreadThreads.set(threadId, (unreadThreads.get(threadId) || 0) + 1);
         debouncedLoadThreads();
       }
       return;
@@ -673,12 +676,12 @@ function connectSSE() {
     // A notice is an independent event (WI#1210): it ends no turn, so the live
     // work of a question that is still running must survive it.
     if (!independent) {
-      finishStreamingWork(data.thread_id);
+      finishStreamingWork(threadId);
       finalizeActivityGroup();
     }
     // A fresh page may already have rendered this reply (history is written
     // before the reply is delivered); render it once.
-    if (!consumePageSettledReply(data.thread_id, data)) {
+    if (!consumePageSettledReply(threadId, data)) {
       addMessage('assistant', data.content);
     }
     enableChatInput();

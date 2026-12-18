@@ -253,6 +253,10 @@ pub enum SseEvent {
         /// Independent notice identity; never a user-message correlation.
         #[serde(skip_serializing_if = "Option::is_none")]
         notice_id: Option<Uuid>,
+        /// Destination of a notice's durable history row. `thread_id` remains
+        /// the originating mission thread, which can differ from this inbox.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<Uuid>,
         /// Emotes parsed from the agent's roleplay action phrases by
         /// [`crate::channels::web::emote`]; drives the mascot widget's sprite
         /// state machine. Skipped when the reply carries no action phrases.
@@ -535,6 +539,7 @@ impl From<lunarwing_common::AppEvent> for SseEvent {
                     content,
                     thread_id,
                     notice_id: None,
+                    conversation_id: None,
                     emotes,
                 }
             }
@@ -1969,6 +1974,7 @@ mod tests {
             content: "hello".to_string(),
             thread_id: "t1".to_string(),
             notice_id: None,
+            conversation_id: None,
             emotes: vec!["greet".to_string(), "walk".to_string()],
         };
         let ws = WsServerMessage::from_sse_event(&sse);
@@ -1989,6 +1995,7 @@ mod tests {
             content: "plain reply".to_string(),
             thread_id: "t1".to_string(),
             notice_id: None,
+            conversation_id: None,
             emotes: Vec::new(),
         };
         let json = serde_json::to_string(&sse).unwrap();
@@ -2025,6 +2032,7 @@ mod tests {
                     content: String::new(),
                     thread_id: "t1".to_string(),
                     notice_id: None,
+                    conversation_id: None,
                     emotes,
                 })
                 .unwrap();

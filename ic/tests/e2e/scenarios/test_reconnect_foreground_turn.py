@@ -165,6 +165,8 @@ async (spec) => {
     users: [...container.querySelectorAll('.message.user .message-content')].map((e) => e.textContent),
     snapshotKept: _streamSnapshots.has('T1'),
     responseRendered: didRenderResponse('T1'),
+    liveNoticeCounts: Object.fromEntries([..._liveNoticesByThread].map(([id, rows]) => [id, rows.length])),
+    unread: Object.fromEntries(unreadThreads),
   });
   const fire = (events) => {
     for (const ev of events || []) {
@@ -182,6 +184,7 @@ async (spec) => {
   _pendingClientTurnByThread.clear();
   _liveNoticesByThread.clear();
   _historyNoticeKeysByThread.clear();
+  unreadThreads.clear();
   _responseRenderedAt.clear();
   _pageSettledReply = null;
   container.replaceChildren();
@@ -243,8 +246,16 @@ async (spec) => {
     await settle(25);
     refreshed.push(read());
   }
+  const end = read();
+  const visited = [];
+  for (const visit of spec.visit || []) {
+    window.__pages = [visit.body];
+    switchThread(visit.threadId);
+    await settle(25);
+    visited.push(read());
+  }
   window.fetch = realFetch;
-  return { mid, loaded, end: read(), refreshed };
+  return { mid, loaded, end, refreshed, visited };
 }
 """
 
@@ -653,8 +664,9 @@ async def test_observed_question_transition_settles_progress_without_sse(
 @pytest.mark.parametrize("preload", [False, True])
 @pytest.mark.parametrize("stored_during_request", [False, True])
 @pytest.mark.parametrize("equal_timestamps", [False, True])
+@pytest.mark.parametrize("mission_thread", ["T1", "M"])
 async def test_notice_identity_survives_first_page_and_both_persistence_orders(
-    gateway_page, preload, stored_during_request, equal_timestamps,
+    gateway_page, preload, stored_during_request, equal_timestamps, mission_thread,
 ):
     old = _notice(1, notice_id="00000000-0000-0000-0000-000000000001")
     new = _notice(
@@ -671,7 +683,8 @@ async def test_notice_identity_survives_first_page_and_both_persistence_orders(
             "hold": True,
             "pages": [{"body": initial}],
             "duringLoad": [{"type": "response", "data": {
-                "thread_id": "T1", "content": "notice 1", "notice_id": new["notice_id"],
+                "thread_id": mission_thread, "conversation_id": "T1",
+                "content": "notice 1", "notice_id": new["notice_id"],
             }}],
             "refresh": [initial, persisted, persisted],
         },
@@ -681,22 +694,95 @@ async def test_notice_identity_survives_first_page_and_both_persistence_orders(
         assert snapshot["assistants"] == ["notice 1", "notice 1"]
         assert snapshot["thinking"] is not None
         assert snapshot["responseRendered"] is False
+    assert result["end"]["liveNoticeCounts"] == {}
 
 
-async def test_notice_already_in_history_does_not_duplicate_its_late_event(gateway_page):
+@pytest.mark.parametrize("mission_thread", ["T1", "M"])
+async def test_notice_already_in_history_does_not_duplicate_its_late_event(
+    gateway_page, mission_thread,
+):
     notice = _notice(1, notice_id="00000000-0000-0000-0000-000000000002")
     result = await gateway_page.evaluate(
         _DRIVER,
         {
             "pages": [{"body": _page([_question(), notice])}],
             "afterLoad": [{"type": "response", "data": {
-                "thread_id": "T1", "content": "notice 1", "notice_id": notice["notice_id"],
+                "thread_id": mission_thread, "conversation_id": "T1",
+                "content": "notice 1", "notice_id": notice["notice_id"],
             }}],
         },
     )
     assert result["end"]["assistants"] == ["notice 1"]
     assert result["end"]["thinking"] is not None
     assert result["end"]["responseRendered"] is False
+    assert result["end"]["liveNoticeCounts"] == {}
+
+
+@pytest.mark.parametrize("state", PENDING_STATES)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("preload", [False, True])
+async def test_distinct_mission_origins_share_their_destination_overlay(
+    gateway_page, state, stream, preload,
+):
+    old = _notice(1, notice_id="old-notice")
+    pending = _question(state)
+    stale = _page([pending, old])
+    notices = [_notice(1, notice_id=f"notice-{i}") for i in range(40)]
+    persisted = _page([pending, old, *notices])
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "stream": stream, "preload": stale if preload else None,
+            "hold": True, "pages": [{"body": stale}],
+            "duringLoad": [{"type": "response", "data": {
+                "thread_id": f"mission-{i}", "conversation_id": "T1",
+                "content": "notice 1", "notice_id": notice["notice_id"],
+            }} for i, notice in enumerate(notices)],
+            "refresh": [stale, persisted, persisted],
+        },
+    )
+    # A non-streaming fresh load shows a skeleton until its page returns.
+    assert result["mid"]["assistants"].count("notice 1") == 40 + int(preload and stream)
+    assert result["mid"]["liveNoticeCounts"] == {"T1": 40}
+    for snapshot in [result["loaded"], *result["refreshed"]]:
+        assert snapshot["assistants"] == ["notice 1"] * 41
+        assert snapshot["streaming"] is stream
+        assert (snapshot["thinking"] is not None) is (not stream)
+        assert snapshot["responseRendered"] is False
+    assert result["loaded"]["liveNoticeCounts"] == {"T1": 40}
+    assert result["refreshed"][0]["liveNoticeCounts"] == {"T1": 40}
+    assert result["end"]["liveNoticeCounts"] == {}
+
+
+@pytest.mark.parametrize("origin", ["T1", "M"])
+async def test_mission_notice_never_uses_the_visible_thread_as_destination(gateway_page, origin):
+    notice = _notice(1, notice_id="notice-in-assistant")
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "stream": True, "hold": True,
+            "pages": [{"body": _page([_question()])}],
+            "duringLoad": [{"type": "response", "data": {
+                "thread_id": origin, "conversation_id": "Assistant",
+                "content": "notice 1", "notice_id": notice["notice_id"],
+            }}],
+            "refresh": [_page([_question()])],
+            "visit": [
+                {"threadId": "Assistant", "body": _page([])},
+                {"threadId": "Assistant", "body": _page([notice])},
+            ],
+        },
+    )
+    for snapshot in [result["mid"], result["loaded"], result["end"]]:
+        assert snapshot["assistants"] == []
+        assert snapshot["streaming"] is True
+        assert snapshot["responseRendered"] is False
+        assert snapshot["unread"] == {"Assistant": 1}
+        assert snapshot["liveNoticeCounts"] == {"Assistant": 1}
+    for snapshot in result["visited"]:
+        assert snapshot["assistants"] == ["notice 1"]
+    assert result["visited"][-1]["liveNoticeCounts"] == {}
+    assert result["visited"][-1]["unread"] == {}
 
 
 async def test_uncorrelated_notice_does_not_end_the_foreground_turn(gateway_page):

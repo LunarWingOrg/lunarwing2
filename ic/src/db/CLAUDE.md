@@ -167,6 +167,10 @@ UUID allocated before a mission notice is broadcast. Both backends retain that
 UUID as the existing `conversation_messages.id`; no schema migration is needed.
 The gateway carries it as optional `notice_id` in SSE and standalone notice
 history rows so equal-text notices remain distinct during reconnect.
+The live event's optional `conversation_id` is the destination Assistant inbox
+chosen by the first accepting channel; its `thread_id` remains the originating
+mission thread. Resolve the destination before a gateway broadcast and reuse it
+for insertion, rather than looking up a different conversation afterward.
 Persistence still happens only after a channel accepts delivery. Duplicate IDs
 fail insertion, never overwrite an existing message. Older clients ignore the
 additive field; ordinary message insertion still allocates its own UUID.

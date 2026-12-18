@@ -675,6 +675,7 @@ mod tests {
             content: "hello".to_string(),
             thread_id: "t-1".to_string(),
             notice_id: None,
+            conversation_id: None,
             emotes: Vec::new(),
         };
         let payload = sse_payload(&event, None).expect("payload");
@@ -686,15 +687,19 @@ mod tests {
     #[test]
     fn notice_identity_survives_sse_and_websocket_serialization() {
         let notice_id = Uuid::new_v4();
+        let conversation_id = Uuid::new_v4();
         let event = SseEvent::Response {
             content: "notice".to_string(),
             thread_id: "t-1".to_string(),
             notice_id: Some(notice_id),
+            conversation_id: Some(conversation_id),
             emotes: Vec::new(),
         };
         let payload: serde_json::Value =
             serde_json::from_str(&sse_payload(&event, None).expect("payload")).expect("json");
         assert_eq!(payload["notice_id"], notice_id.to_string());
+        assert_eq!(payload["conversation_id"], conversation_id.to_string());
+        assert_eq!(payload["thread_id"], "t-1");
         assert!(payload.get("message_id").is_none());
         assert!(payload.get("client_turn_id").is_none());
         let crate::channels::web::types::WsServerMessage::Event { data, .. } =
@@ -703,6 +708,7 @@ mod tests {
             panic!("expected websocket event");
         };
         assert_eq!(data["notice_id"], payload["notice_id"]);
+        assert_eq!(data["conversation_id"], payload["conversation_id"]);
     }
 
     #[tokio::test]

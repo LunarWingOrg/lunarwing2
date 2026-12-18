@@ -78,6 +78,7 @@ async fn forward_events(
                         content: response.content,
                         thread_id,
                         notice_id: None,
+                        conversation_id: None,
                         emotes: Vec::new(),
                     },
                 )
