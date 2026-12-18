@@ -1364,23 +1364,26 @@ mod tests {
         .await
     }
 
-    // ── Tests ───────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn gate_pause_preserves_initial_trigger_payload() {
-        let gate_error = EngineError::GatePaused {
+    fn approval_gate(call_id: &str) -> EngineError {
+        EngineError::GatePaused {
             gate_name: "approval".into(),
             action_name: "test_tool".into(),
-            call_id: "call-1".into(),
+            call_id: call_id.into(),
             parameters: Box::new(serde_json::json!({})),
             resume_kind: Box::new(crate::gate::ResumeKind::Approval {
                 allow_always: false,
             }),
             resume_output: None,
-        };
+        }
+    }
+
+    // ── Tests ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn gate_pause_preserves_initial_trigger_payload() {
         let (mut exec, _signal_tx) = make_loop(
             vec![action_response("test_tool", "call-1")],
-            vec![Err(gate_error)],
+            vec![Err(approval_gate("call-1"))],
             ThreadConfig::default(),
         )
         .await;
@@ -3308,13 +3311,8 @@ mod tests {
         )));
     }
 
-    #[tokio::test]
-    async fn no_progress_warning_can_recover_with_final_text() {
-        let mut responses = (0..3)
-            .map(|index| action_response("test_tool", &format!("call_{index}")))
-            .collect::<Vec<_>>();
-        responses.push(text_response("changed approach"));
-        let results = (0..3)
+    fn three_failed_actions() -> Vec<Result<ActionResult, EngineError>> {
+        (0..3)
             .map(|index| {
                 Ok(ActionResult {
                     call_id: format!("call_{index}"),
@@ -3324,8 +3322,17 @@ mod tests {
                     duration: Duration::from_millis(1),
                 })
             })
-            .collect();
-        let (mut exec, _tx) = make_loop(responses, results, ThreadConfig::default()).await;
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn no_progress_warning_can_recover_with_final_text() {
+        let mut responses = (0..3)
+            .map(|index| action_response("test_tool", &format!("call_{index}")))
+            .collect::<Vec<_>>();
+        responses.push(text_response("changed approach"));
+        let (mut exec, _tx) =
+            make_loop(responses, three_failed_actions(), ThreadConfig::default()).await;
 
         let outcome = exec.run().await.unwrap();
 
@@ -3333,6 +3340,227 @@ mod tests {
             outcome,
             ThreadOutcome::Completed { response: Some(response) } if response == "changed approach"
         ));
+    }
+
+    // WI#1206: the last ordinary reply describes a tool instead of calling it.
+    // The warning must then give the model a text-only chance to answer.
+    fn final_text_replies(
+        actions: usize,
+        retry: bool,
+        answer: &str,
+    ) -> Vec<Result<LlmOutput, EngineError>> {
+        let mut replies: Vec<_> = (0..actions)
+            .map(|i| Ok(action_response("test_tool", &format!("call_{i}"))))
+            .collect();
+        replies.push(Ok(text_response("Let me check the workspace path first.")));
+        if retry {
+            replies.push(Err(EngineError::Llm {
+                kind: ModelFailureKind::Transient,
+                reason: "temporary outage".into(),
+            }));
+        }
+        replies.push(Ok(text_response(answer)));
+        replies
+    }
+
+    fn recovery_manager(
+        llm: Arc<dyn LlmBackend>,
+        store: Arc<dyn crate::Store>,
+        results: Vec<Result<ActionResult, EngineError>>,
+    ) -> crate::ThreadManager {
+        crate::ThreadManager::new(
+            llm,
+            Arc::new(MockEffects::new(vec![test_action()], results)),
+            store,
+            Arc::new(crate::CapabilityRegistry::new()),
+            Arc::new(LeaseManager::new()),
+            Arc::new(PolicyEngine::new()),
+        )
+    }
+
+    fn assert_completed_without_checkpoint(
+        thread: &Thread,
+        outcome: &ThreadOutcome,
+        expected: &str,
+    ) {
+        assert!(
+            matches!(outcome, ThreadOutcome::Completed { response: Some(answer) } if answer == expected),
+            "{outcome:?}"
+        );
+        assert_eq!(thread.state, ThreadState::Done);
+        for key in [
+            RUNTIME_CHECKPOINT_METADATA_KEY,
+            INITIAL_PERSISTED_STATE_METADATA_KEY,
+        ] {
+            assert!(thread.metadata.get(key).is_none(), "retained {key}");
+        }
+    }
+
+    fn assert_warning(request: &[ThreadMessage], warning: &str) {
+        assert!(
+            request
+                .iter()
+                .any(|m| m.role == MessageRole::System && m.content.contains(warning)),
+            "missing {warning}"
+        );
+    }
+
+    // ScriptedLlm records true only when force_text is set AND tools are absent.
+    fn assert_forced_after_warning(text_only: &[bool], warning_call: usize, retry: bool) {
+        assert_eq!(text_only.len(), warning_call + 1 + usize::from(retry));
+        for (i, &forced) in text_only.iter().enumerate() {
+            assert_eq!(forced, i >= warning_call, "call {}", i + 1);
+        }
+    }
+
+    fn assert_unspent_no_progress_gate(waiting: &Thread) {
+        use crate::executor::orchestrator::RECOVERY_STATE_KEY;
+
+        assert_eq!(waiting.state, ThreadState::Waiting);
+        assert_eq!(waiting.step_count, 4);
+        let recovery = &waiting.metadata[RUNTIME_CHECKPOINT_METADATA_KEY]["persisted_state"]
+            [RECOVERY_STATE_KEY];
+        assert_eq!(recovery["gate_paused"], true);
+        assert_eq!(recovery["active_terminal"], "no_progress");
+        assert_eq!(
+            recovery["terminal_attempted"],
+            serde_json::json!(["no_progress"])
+        );
+        assert!(matches!(
+            recovery.get("final_text_used"),
+            None | Some(serde_json::Value::Bool(false))
+        ));
+        assert!(recovery["pending_final_text"].is_null());
+    }
+
+    #[tokio::test]
+    async fn final_text_after_no_progress_gate_and_iteration_warning() {
+        let answer = "The last two probes succeeded.";
+        for retry in [false, true] {
+            let store: Arc<dyn crate::Store> = Arc::new(crate::tests::InMemoryStore::new());
+            let llm = Arc::new(ScriptedLlm::new(final_text_replies(6, retry, answer)));
+            let mut results = three_failed_actions();
+            results.push(Err(approval_gate("call_3")));
+            let manager = recovery_manager(llm.clone(), store.clone(), results);
+            let config = ThreadConfig {
+                max_iterations: 6,
+                ..ThreadConfig::default()
+            };
+            let id = manager
+                .spawn_thread(
+                    "Probe the workspace",
+                    ThreadType::Foreground,
+                    ProjectId::new(),
+                    config,
+                    None,
+                    "user",
+                )
+                .await
+                .unwrap();
+            let ThreadOutcome::GatePaused {
+                call_id,
+                action_name,
+                ..
+            } = manager.join_thread(id).await.unwrap()
+            else {
+                panic!("expected the warning action to pause for approval");
+            };
+            assert_eq!(call_id, "call_3");
+            drop(manager);
+            let waiting = store.load_thread(id).await.unwrap().unwrap();
+            assert_unspent_no_progress_gate(&waiting);
+
+            // A fresh manager reloads the Waiting row. Two successful actions
+            // after approval bring the thread to its six-step limit.
+            let resumed = recovery_manager(llm.clone(), store.clone(), vec![]);
+            let approved = ThreadMessage::action_result(&call_id, action_name, "approved");
+            resumed
+                .resume_thread(
+                    id,
+                    "user",
+                    Some(approved),
+                    Some((call_id.clone(), true)),
+                    Some(call_id),
+                )
+                .await
+                .unwrap();
+            let outcome = resumed.join_thread(id).await.unwrap();
+            let done = store.load_thread(id).await.unwrap().unwrap();
+            assert_completed_without_checkpoint(&done, &outcome, answer);
+            assert_forced_after_warning(&llm.text_only(), 7, retry);
+            let requests = llm.requests();
+            assert_warning(&requests[3], "Loop warning: no progress");
+            assert!(
+                requests[4]
+                    .iter()
+                    .any(|m| m.role == MessageRole::ActionResult
+                        && m.action_call_id.as_deref() == Some("call_3")
+                        && m.content == "approved")
+            );
+            assert_warning(&requests[6], "Loop warning: iteration limit 6");
+        }
+    }
+
+    // Reusing a UI thread ID after a forced answer carries conversation
+    // history into the next turn, without reusing the completed run's state.
+    #[tokio::test]
+    async fn final_text_on_a_new_turn_with_the_same_preferred_thread_id() {
+        let first = "All three probes failed.";
+        let second = "All six probes succeeded.";
+        for retry_first in [false, true] {
+            let mut replies = final_text_replies(3, retry_first, first);
+            let second_start = replies.len();
+            replies.extend(final_text_replies(6, false, second));
+            let llm = Arc::new(ScriptedLlm::new(replies));
+            let store: Arc<dyn crate::Store> = Arc::new(crate::tests::InMemoryStore::new());
+            let manager = Arc::new(recovery_manager(
+                llm.clone(),
+                store.clone(),
+                three_failed_actions(),
+            ));
+            let conversations = crate::ConversationManager::new(manager.clone(), store.clone());
+            let conversation = conversations
+                .get_or_create_conversation("web", "user")
+                .await
+                .unwrap();
+            let project = ProjectId::new();
+            let id = crate::ThreadId::new();
+
+            for (goal, expected, warning_call, retry) in [
+                ("Probe the workspace", first, 4, retry_first),
+                ("Try again", second, 7, false),
+            ] {
+                let start = llm.text_only().len();
+                let config = ThreadConfig {
+                    max_iterations: 6,
+                    ..ThreadConfig::default()
+                };
+                let spawned = conversations
+                    .handle_user_message(conversation, goal, project, "user", config, Some(id))
+                    .await
+                    .unwrap();
+                assert_eq!(spawned, id);
+                let outcome = manager.join_thread(id).await.unwrap();
+                conversations
+                    .record_thread_outcome(conversation, id, &outcome)
+                    .await
+                    .unwrap();
+                let done = store.load_thread(id).await.unwrap().unwrap();
+                assert_completed_without_checkpoint(&done, &outcome, expected);
+                assert_forced_after_warning(&llm.text_only()[start..], warning_call, retry);
+            }
+            let requests = llm.requests();
+            assert_warning(&requests[3], "Loop warning: no progress");
+            assert!(
+                requests[second_start]
+                    .iter()
+                    .any(|m| m.role == MessageRole::Assistant && m.content == first)
+            );
+            assert_warning(
+                &requests[second_start + 6],
+                "Loop warning: iteration limit 6",
+            );
+        }
     }
 
     // WI#1196: a tool-intent slip as the warning's recovery reply must not
