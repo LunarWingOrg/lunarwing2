@@ -73,30 +73,29 @@ fn legacy_checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
 /// Whether a thread's metadata holds a checkpoint a boot reader may resume
 /// from without repeating work whose outcome it cannot see (WI#1215).
 ///
-/// An unconfirmed action or forced inference is unsafe even with a durable
-/// checkpoint. Resuming a spent inference can return a retryable terminal
-/// failure without calling the provider, starting a fresh mission thread.
+/// A gate checkpoint can reach the store while the thread is still Running.
+/// Only a persisted Waiting thread can be resumed through gate resolution.
 pub(crate) fn thread_has_safe_checkpoint(metadata: &serde_json::Value) -> bool {
     let Some(checkpoint) = metadata.get(RUNTIME_CHECKPOINT_METADATA_KEY) else {
         return false;
     };
-    !has_inflight_effect(metadata)
-        && checkpoint_is_run_progress(checkpoint)
-        && !has_unconfirmed_final_text(checkpoint)
-}
-
-fn has_unconfirmed_final_text(checkpoint: &serde_json::Value) -> bool {
+    if has_inflight_effect(metadata) || !checkpoint_is_run_progress(checkpoint) {
+        return false;
+    }
     let Some(recovery) = checkpoint
         .get("persisted_state")
         .and_then(|state| state.get(super::orchestrator::RECOVERY_STATE_KEY))
     else {
-        return false;
+        return true;
     };
+    if recovery["gate_paused"] == true {
+        return false;
+    }
     // A known provider failure clears final_text_used to authorize a bounded
     // retry. The retry spends it again *before* inference, while the previous
     // pending_model_error is still present. That error proves nothing about
     // the outcome of the new request.
-    !recovery["active_terminal"].is_null() && recovery["final_text_used"] == true
+    recovery["active_terminal"].is_null() || recovery["final_text_used"] != true
 }
 
 /// Metadata key marking that a run started an external effect whose result
@@ -631,37 +630,43 @@ impl ExecutionLoop {
         Ok(())
     }
 
-    /// A failed final save must never turn an interruption or an accepted
-    /// answer into `Unknown`, which would let the mission watcher retry.
-    /// The manager still makes its generation-checked terminal write.
+    /// Once work may have run, returning a store error to the manager would
+    /// turn it into `Unknown` and let the mission watcher start over. The
+    /// manager still makes its generation-checked final write.
+    fn interrupt_unrecorded(&mut self, reason: &str) -> Result<ThreadOutcome, EngineError> {
+        if !self.thread.state.is_terminal() {
+            self.thread
+                .transition_to(ThreadState::Failed, Some(reason.into()))?;
+        }
+        self.clear_runtime_checkpoint();
+        Ok(ThreadOutcome::Failed {
+            kind: ThreadFailureKind::Interrupted,
+            error: reason.into(),
+        })
+    }
+
     async fn persist_outcome(
         &mut self,
         outcome: ThreadOutcome,
         persisted_event_count: &mut usize,
     ) -> Result<ThreadOutcome, EngineError> {
-        if matches!(outcome, ThreadOutcome::GatePaused { .. }) {
-            self.persist_runtime_state(None, persisted_event_count)
-                .await?;
-            return Ok(outcome);
+        if !matches!(outcome, ThreadOutcome::GatePaused { .. }) {
+            self.clear_runtime_checkpoint();
         }
-        self.clear_runtime_checkpoint();
         if let Err(error) = self
             .persist_runtime_state(None, persisted_event_count)
             .await
         {
-            tracing::warn!(thread_id = %self.thread.id, %error, "failed to persist terminal outcome");
-            if matches!(outcome, ThreadOutcome::Completed { .. }) {
-                let reason = "interrupted: the completed result could not be durably recorded";
-                if !self.thread.state.is_terminal() {
-                    self.thread
-                        .transition_to(ThreadState::Failed, Some(reason.into()))?;
+            tracing::warn!(thread_id = %self.thread.id, %error, "failed to persist thread outcome");
+            let reason = match outcome {
+                ThreadOutcome::GatePaused { .. } => "interrupted: failed to save the gate pause",
+                ThreadOutcome::Completed { .. } => {
+                    "interrupted: the completed result could not be durably recorded"
                 }
-                return Ok(ThreadOutcome::Failed {
-                    kind: ThreadFailureKind::Interrupted,
-                    error: reason.into(),
-                });
-            }
-            // Retain the original failure classification, including Interrupted.
+                // Retain the original failure classification, including Interrupted.
+                _ => return Ok(outcome),
+            };
+            return self.interrupt_unrecorded(reason);
         }
         Ok(outcome)
     }
@@ -711,7 +716,8 @@ impl ExecutionLoop {
         // listener, gateway SSE) observe the transition. Only a fresh start
         // transitions from `Created`; resume paths enter from
         // Waiting/Suspended, which thread-start consumers treat distinctly.
-        if self.thread.state != ThreadState::Running {
+        let prior_state = self.thread.state;
+        if prior_state != ThreadState::Running {
             self.transition_to_broadcast(ThreadState::Running, None)?;
         }
 
@@ -929,8 +935,16 @@ impl ExecutionLoop {
                 );
             }
         }
-        self.persist_runtime_state(None, &mut persisted_event_count)
-            .await?;
+        if let Err(error) = self
+            .persist_runtime_state(None, &mut persisted_event_count)
+            .await
+        {
+            if !matches!(prior_state, ThreadState::Waiting | ThreadState::Suspended) {
+                return Err(error);
+            }
+            tracing::warn!(thread_id = %self.thread.id, %error, "failed to persist resumed thread");
+            return self.interrupt_unrecorded("interrupted: the resumed run could not be saved");
+        }
 
         // Load versioned Python orchestrator using pre-fetched docs.
         // Self-modification is disabled by default — only the compiled-in v0

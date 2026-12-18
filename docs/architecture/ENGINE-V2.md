@@ -1099,14 +1099,25 @@ Boot checks both the source of the checkpoint and any work still in flight:
   A known provider error can re-arm the request by clearing `final_text_used`
   and charging the recovery budget. The next request spends the flag again;
   `pending_model_error` still describes the previous attempt.
+- **A gate requires resolution.** The interpreter checkpoints `gate_paused`
+  before saving `Waiting`. If the process dies in between, boot interrupts
+  the outstanding run. A durable `Waiting` row belongs to gate reconciliation.
 
-If the terminal save fails, the execution loop preserves an interruption and
-reports an unsaved completion as interrupted. The thread manager still tries
-its final write. If both writes fail, boot sees the last durable checkpoint:
-an in-flight action when the result checkpoint failed, or a spent request
-when the forced answer could not be saved. The watcher includes the thread
-ID in the mission's interruption entry. If that entry reached the store, the
-next boot acknowledges the fire without duplicating the entry or the notice.
+A failed `Running` write on resume or a failed `Waiting` write at a gate
+ends the run as `Interrupted`. The same rule applies to an unsaved completion.
+The execution loop preserves an existing interruption if its terminal write
+fails. The thread manager still attempts its generation-checked final write.
+
+If both thread writes fail after an ordinary answer, the last durable row
+can still hold a valid checkpoint from an earlier action. Before notifying
+the operator, the watcher saves the thread ID in `pending_interrupted_threads`
+alongside the mission history entry. Boot checks that set before resuming a
+suspended mission thread or arming a retry. It finalizes the stale thread as
+`Failed` without another model call, history entry or notice. If that write
+fails, the ID remains pending for the next boot, even if the bounded history
+rolls over. The restart bookkeeping pass removes the ID once it confirms the
+failure on the thread. Older mission records default to an empty set; boot
+also recognizes the earlier thread-specific interruption entry.
 
 An interrupted outcome never earns an automatic mission retry: the prior
 effects are unknown, so a re-fire could duplicate them, and a second

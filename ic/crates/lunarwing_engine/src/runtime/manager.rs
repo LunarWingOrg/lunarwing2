@@ -1239,6 +1239,37 @@ impl ThreadManager {
         user_id: &str,
         reason: &str,
     ) -> Result<bool, EngineError> {
+        self.finalize_inactive_as_failed(thread_id, reason, |thread| {
+            thread.is_owned_by(user_id) && thread.state == ThreadState::Waiting
+        })
+        .await
+    }
+
+    /// A mission watcher recorded an interruption while both terminal thread
+    /// writes failed. Recheck the swept generation under the resume lock so
+    /// recovery cannot overwrite a later run or an answerable gate.
+    pub(super) async fn finalize_interrupted_mission_thread(
+        &self,
+        snapshot: &Thread,
+    ) -> Result<bool, EngineError> {
+        let reason = "mission recorded an interruption before restart";
+        self.finalize_inactive_as_failed(snapshot.id, reason, |thread| {
+            thread.id == snapshot.id
+                && thread.thread_type == ThreadType::Mission
+                && thread.state == ThreadState::Suspended
+                && thread.created_at == snapshot.created_at
+                && thread.user_id == snapshot.user_id
+                && thread.project_id == snapshot.project_id
+        })
+        .await
+    }
+
+    async fn finalize_inactive_as_failed(
+        &self,
+        thread_id: ThreadId,
+        reason: &str,
+        eligible: impl FnOnce(&Thread) -> bool,
+    ) -> Result<bool, EngineError> {
         let resume_lock = self.resume_lock(thread_id).await;
         let _resume_guard = resume_lock.lock().await;
         if self.is_running(thread_id).await {
@@ -1249,7 +1280,7 @@ impl ThreadManager {
             Some(thread) => thread,
             None => return Ok(false),
         };
-        if !thread.is_owned_by(user_id) || thread.state != ThreadState::Waiting {
+        if !eligible(&thread) {
             return Ok(false);
         }
 
@@ -1732,10 +1763,11 @@ impl ThreadManager {
     /// Reconcile persisted non-terminal threads after process startup,
     /// across every project (WI#301).
     ///
-    /// The engine does not support mid-thread replay/resume, so any thread
-    /// left in a non-terminal state is marked failed-safe. The sweep is
-    /// global: a per-project sweep left every non-owner project's in-flight
-    /// threads as permanent `Running` zombies no restart ever reconciled.
+    /// Suspend runs with a safe checkpoint for the appropriate manager to
+    /// reconcile. A mission can still veto continuation when its watcher
+    /// recorded an interruption after the last successful thread write.
+    /// The sweep covers all projects so a non-owner project's `Running`
+    /// threads are also reconciled.
     ///
     /// `Waiting` threads are spared unconditionally: pending-gate recovery
     /// owns them — `reconcile_pending_gate_state` (bridge router) restores

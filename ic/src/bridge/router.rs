@@ -12622,7 +12622,8 @@ pub(crate) mod tests {
 
     // WI#1215: exercise the workspace serializer and global sweep across
     // cold HybridStore instances. The engine tests capture the live provider
-    // cuts; here the spent retry must survive a durable round trip.
+    // cuts; here a spent retry and a reported interruption on the same mission
+    // must remain separate across durable round trips.
     #[cfg(feature = "libsql")]
     #[tokio::test]
     async fn workspace_recovery_refuses_spent_forced_request() {
@@ -12657,18 +12658,35 @@ pub(crate) mod tests {
             }
         });
         mission.record_thread(thread.id);
+        // Another fire lost both terminal writes. Its interruption has rolled
+        // out of the history, leaving only the mission's per-thread record.
+        let mut stale = Thread::new(
+            "probe",
+            ThreadType::Mission,
+            project,
+            "alice",
+            ThreadConfig::default(),
+        );
+        stale.transition_to(ThreadState::Running, None).unwrap();
+        stale.metadata = serde_json::json!({
+            "runtime_checkpoint": {"origin": "in_run", "persisted_state": {"last_return": 7}}
+        });
+        mission.record_thread(stale.id);
+        mission.pending_interrupted_threads.insert(stale.id);
         let writer = HybridStore::new(Some(workspace.clone()));
         writer.save_mission(&mission).await.unwrap();
         writer.save_thread(&thread).await.unwrap();
+        writer.save_thread(&stale).await.unwrap();
         drop(writer);
 
         for first_boot in [true, false] {
             let store = Arc::new(HybridStore::new(Some(workspace.clone())));
             store.load_state_from_workspace().await.unwrap();
             let before = store.list_all_threads_global().await.unwrap();
-            assert_eq!(before.len(), 1);
+            assert_eq!(before.len(), 2);
             if first_boot {
-                assert_eq!(before[0].metadata, thread.metadata);
+                let spent = before.iter().find(|row| row.id == thread.id).unwrap();
+                assert_eq!(spent.metadata, thread.metadata);
             }
             let tm = Arc::new(ThreadManager::new(
                 Arc::new(InterruptTestLlm),
@@ -12694,9 +12712,14 @@ pub(crate) mod tests {
             assert_eq!(recorded.len(), usize::from(first_boot));
             let saved = store.load_thread(thread.id).await.unwrap().unwrap();
             assert!(saved.is_failed_by_restart() && saved.is_restart_failure_recorded());
+            let repaired = store.load_thread(stale.id).await.unwrap().unwrap();
+            assert_eq!(repaired.state, ThreadState::Failed);
+            assert!(repaired.metadata.get("runtime_checkpoint").is_none());
             let saved = store.load_mission(mission.id).await.unwrap().unwrap();
-            assert_eq!(saved.thread_history, [thread.id]);
+            assert_eq!(saved.thread_history, [thread.id, stale.id]);
+            assert!(saved.pending_interrupted_threads.is_empty());
             assert_eq!(saved.approach_history.len(), 1);
+            assert!(saved.approach_history[0].contains(&thread.id.to_string()));
             mgr.shutdown().await;
         }
     }
