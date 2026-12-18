@@ -1322,16 +1322,28 @@ impl MissionManager {
         user_id: &str,
         trigger_payload: Option<serde_json::Value>,
     ) -> Result<Option<ThreadId>, EngineError> {
-        self.fire_mission_inner(id, user_id, trigger_payload, false)
+        self.fire_mission_inner(id, user_id, trigger_payload, false, None)
             .await
     }
 
+    /// Fire a mission, optionally stamping `retry_attempt` on the spawned
+    /// thread's own metadata (WI#1221).
+    ///
+    /// The attempt number must ride the record the executor owns from birth:
+    /// the executor saves its own copy in full on every initial, running,
+    /// waiting, checkpoint and terminal write, so a post-spawn load-and-save
+    /// of a separate copy loses the marker on the very next executor save and
+    /// the next failure of this thread re-rents attempt 1.
+    ///
+    /// The stamp stays out of model-visible trigger data and out of the
+    /// mission's persisted `last_trigger_payload`.
     async fn fire_mission_inner(
         &self,
         id: MissionId,
         user_id: &str,
         mut trigger_payload: Option<serde_json::Value>,
         advance_schedule: bool,
+        retry_attempt: Option<u32>,
     ) -> Result<Option<ThreadId>, EngineError> {
         if self.task_cancel.is_cancelled() {
             return Ok(None);
@@ -1510,7 +1522,7 @@ impl MissionManager {
 
         let spawned = self
             .thread_manager
-            .spawn_thread_with_history(
+            .spawn_thread_with_history_and_metadata(
                 &meta_prompt,
                 ThreadType::Mission,
                 mission.project_id,
@@ -1520,6 +1532,18 @@ impl MissionManager {
                 Vec::new(),
                 Some(thread_id),
                 initial_state,
+                // WI#1221: the attempt number rides the thread record from
+                // birth. It is host-internal bookkeeping — never model-visible
+                // trigger data, never the mission's `last_trigger_payload`.
+                retry_attempt
+                    .map(|attempt| {
+                        (
+                            RETRY_ATTEMPT_METADATA_KEY.to_string(),
+                            serde_json::json!(attempt),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
             )
             .await;
         if let Err(error) = spawned {
@@ -2667,7 +2691,7 @@ impl MissionManager {
             // event's persistence, broadcast lag, and work accumulated at restart.
             if should_fire || is_conversation_insights_mission(&mission) {
                 match self
-                    .fire_mission_inner(mid, &mission.user_id, None, true)
+                    .fire_mission_inner(mid, &mission.user_id, None, true, None)
                     .await
                 {
                     Ok(Some(tid)) => spawned.push(tid),
@@ -2847,29 +2871,6 @@ impl MissionManager {
         self.track_task(handle).await;
     }
 
-    /// Stamp the retry attempt that spawned `thread_id` on the thread's own
-    /// metadata. The stamped value powers `current_attempt` so the next
-    /// failure of THIS thread rents attempt N+1 instead of restarting at 1
-    /// (WI#188 backoff budget carries forward across retries).
-    async fn persist_retry_attempt_marker(
-        &self,
-        thread_id: ThreadId,
-        attempt: u32,
-    ) -> Result<(), EngineError> {
-        let Some(mut thread) = self.store.load_thread(thread_id).await? else {
-            return Ok(());
-        };
-        if let serde_json::Value::Object(map) = &mut thread.metadata {
-            map.insert(
-                RETRY_ATTEMPT_METADATA_KEY.to_string(),
-                serde_json::json!(attempt),
-            );
-        } else {
-            thread.metadata = serde_json::json!({ RETRY_ATTEMPT_METADATA_KEY: attempt });
-        }
-        self.store.save_thread(&thread).await
-    }
-
     /// Execute a scheduled re-fire with the original trigger payload intact.
     /// The attempt counter belongs in thread metadata, never model-visible
     /// trigger data or the mission's persisted last_trigger_payload.
@@ -2883,7 +2884,7 @@ impl MissionManager {
             ..
         } = pending;
         let spawned = self
-            .fire_mission_inner(mission_id, &user_id, payload, false)
+            .fire_mission_inner(mission_id, &user_id, payload, false, Some(attempt))
             .await;
         match spawned {
             Ok(Some(thread_id)) => {
@@ -2900,13 +2901,6 @@ impl MissionManager {
                     && let Ok(Some(source)) = self.store.load_thread(source_thread_id).await
                 {
                     clear_retry_marker(&*self.store, &source).await;
-                }
-                // Record the attempt number on the retried thread's own
-                // metadata so a failure of THIS thread rents the NEXT attempt
-                // (lineage grows under the shared max_retries cap instead of
-                // restarting at 1 on every retried spawn).
-                if let Err(error) = self.persist_retry_attempt_marker(thread_id, attempt).await {
-                    debug!(%thread_id, %attempt, %error, "retry attempt marker not persisted");
                 }
             }
             Ok(None) => {
@@ -3007,8 +3001,29 @@ impl MissionManager {
                 let Some(pending) =
                     PendingMissionRetry::renew(&state, mission_id, &thread.user_id, &policy)
                 else {
+                    // WI#1221: `renew` refuses an attempt past the cap. Such a
+                    // marker can never fire, so drop it instead of leaving it
+                    // for every later boot to re-read.
+                    clear_retry_marker(&*self.store, &thread).await;
                     break;
                 };
+                // WI#1221: the marker describes the *next* attempt for THIS
+                // thread, whose own `retry_attempt` stamp records the attempts
+                // already spent. A marker that is not exactly one past the
+                // stamp is stale — the chain already consumed it, and re-arming
+                // would spend the lineage again on another boot, after a cap
+                // raise, or after a UTC date rollover. A thread with no stamp
+                // at all is a legitimate first fire and stays recoverable.
+                if !retry_marker_matches_lineage(&thread, state.attempt) {
+                    warn!(
+                        %mission_id,
+                        %thread_id,
+                        marker_attempt = state.attempt,
+                        "dropping a retry marker that does not continue this thread's lineage"
+                    );
+                    clear_retry_marker(&*self.store, &thread).await;
+                    break;
+                }
                 // Shutdown-abort heal (WI#276 review): markers persisted by
                 // older builds were written before the mission's dedup
                 // release, so an abort in between can leave a marker whose
@@ -3969,6 +3984,11 @@ async fn handle_mission_thread_interrupted(
     let pending = plan_outcome_retry(store, &mission, thread_id, "join handle lost").await;
     mission.updated_at = Utc::now();
     store.save_mission(&mission).await?;
+    if pending.is_none() {
+        // WI#1221: a lost join with no retry planned must not leave a marker
+        // another boot could re-arm.
+        clear_settled_retry_marker(store, thread_id).await;
+    }
     Ok(pending)
 }
 
@@ -4747,17 +4767,43 @@ async fn process_mission_outcome_and_notify(
                 debug!(%thread_id, %e, "failed to persist retry marker");
             }
         }
-        None if !notified => {
-            // No retry marker carries this owed notice (WI#339 AE-5): a
-            // completion, MaxIterations, budget exhaustion, or an exhausted
-            // retry chain settling while the broadcast consumer is already
-            // gone would otherwise never reach the mission's channels. Stamp
-            // it on the mission row; the boot sweep delivers it.
-            record_pending_outcome_notification(store, &mut mission, thread_id, &effects).await;
+        None => {
+            // WI#1221: this fire settled with no retry planned, so nothing on
+            // its thread may be re-armed later — not by another boot, not by a
+            // raised daily cap, not by a date rollover. An exhausted chain
+            // must leave no pending work behind.
+            clear_settled_retry_marker(store, thread_id).await;
+            if !notified {
+                // No retry marker carries this owed notice (WI#339 AE-5): a
+                // completion, MaxIterations, budget exhaustion, or an exhausted
+                // retry chain settling while the broadcast consumer is already
+                // gone would otherwise never reach the mission's channels. Stamp
+                // it on the mission row; the boot sweep delivers it.
+                record_pending_outcome_notification(store, &mut mission, thread_id, &effects).await;
+            }
         }
-        None => {}
     }
     Ok(effects.pending_retry)
+}
+
+/// Drop any retry marker left on a thread whose outcome settled with no retry
+/// planned (WI#1221).
+///
+/// The outcome watcher runs after the thread's join, so the executor's own
+/// final write has already landed and this load-and-save cannot race it. A
+/// marker surviving on a settled thread would be renewed by the post-restart
+/// sweep (`recover_pending_mission_retries`) and re-fire the chain after the
+/// daily cap is raised or the UTC date rolls over.
+async fn clear_settled_retry_marker(store: &Arc<dyn Store>, thread_id: ThreadId) {
+    let Ok(Some(thread)) = store.load_thread(thread_id).await else {
+        return;
+    };
+    // Only a settled thread can have its marker dropped: a Suspended row means
+    // checkpoint recovery still owns that fire's future.
+    if !thread.state.is_terminal() {
+        return;
+    }
+    clear_retry_marker(&**store, &thread).await;
 }
 
 /// Stamp an outcome notice owed but never delivered onto the mission row
@@ -5091,6 +5137,13 @@ fn send_outcome_notification(
 /// grows under the shared `max_retries` cap. Delay follows the policy's
 /// exponential schedule (1m → 2m → 4m … capped at 1h by default); the
 /// daily budget is re-checked at re-fire time inside `fire_mission_inner`.
+///
+/// WI#1221: an unreadable attempt counter is **not** zero. The counter is
+/// what caps the whole chain, so a transient store read failure must never
+/// hand the planner a fresh allowance and re-open an exhausted lineage. A
+/// read error yields no retry this round; the fire stays durably recorded
+/// and the operator can re-run it manually. A thread with no attempt stamp
+/// at all is a legitimate first fire and stays eligible.
 async fn plan_outcome_retry(
     store: &Arc<dyn Store>,
     mission: &Mission,
@@ -5101,7 +5154,7 @@ async fn plan_outcome_retry(
     if !policy.is_enabled() {
         return None;
     }
-    let attempt = current_attempt(store, thread_id).await.saturating_add(1);
+    let attempt = current_attempt(store, thread_id).await?.saturating_add(1);
     if attempt > policy.max_retries {
         return None;
     }
@@ -5119,19 +5172,52 @@ async fn plan_outcome_retry(
 }
 
 /// Read the retry attempt number recorded on the failing thread's metadata
-/// (set by the re-fire path for retried spawns). Falls back to 0 for a
-/// first-time failure, so a chain of retries counts up under the policy's
-/// `max_retries` cap instead of restarting the backoff sequence.
-async fn current_attempt(store: &Arc<dyn Store>, thread_id: ThreadId) -> u32 {
-    let Some(thread) = store.load_thread(thread_id).await.ok().flatten() else {
-        return 0;
+/// (stamped on the spawned record by the re-fire path, so it survives every
+/// executor write).
+///
+/// `None` when the counter cannot be read because the store failed: the
+/// counter is what caps the whole chain, so a transient read error must never
+/// be laundered into a fresh allowance (WI#1221). A thread with no stamp —
+/// including one whose row is absent, a first fire — reads as 0 and stays
+/// eligible.
+async fn current_attempt(store: &Arc<dyn Store>, thread_id: ThreadId) -> Option<u32> {
+    let thread = match store.load_thread(thread_id).await {
+        Ok(Some(thread)) => thread,
+        Ok(None) => return Some(0),
+        Err(error) => {
+            warn!(
+                %thread_id,
+                %error,
+                "failed to read the mission retry attempt counter; not renting a retry"
+            );
+            return None;
+        }
     };
-    thread
+    Some(
+        thread
+            .metadata
+            .get(RETRY_ATTEMPT_METADATA_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n.min(u32::MAX as u64) as u32)
+            .unwrap_or(0),
+    )
+}
+
+/// Whether a persisted retry marker continues the lineage recorded on
+/// `thread` itself (WI#1221).
+///
+/// `retry_attempt` counts the attempts this thread already spent; the marker
+/// must rent exactly the next one. An absent stamp is a legitimate first fire
+/// and accepts attempt 1. Any other combination means the chain already ran
+/// past what the marker describes, so the marker is stale and must not re-arm.
+fn retry_marker_matches_lineage(thread: &crate::types::thread::Thread, marker_attempt: u32) -> bool {
+    let spent = thread
         .metadata
         .get(RETRY_ATTEMPT_METADATA_KEY)
         .and_then(serde_json::Value::as_u64)
         .map(|n| n.min(u32::MAX as u64) as u32)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    spent.saturating_add(1) == marker_attempt
 }
 
 /// Persist the pending retry marker onto the failed thread's metadata so a
