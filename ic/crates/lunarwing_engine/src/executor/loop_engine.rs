@@ -4130,104 +4130,104 @@ mod tests {
     // retry of the text-only request.
     #[tokio::test]
     async fn nudged_warning_judges_bare_verbs_and_status_words_per_action() {
-        let bare = "Wrote the memory entry.";
-        let named = "memory_write completed.";
-        let separate = "I successfully read with memory_read. I wrote the memory entry.";
-        let negated = "I never wrote the memory entry.";
-        let without_errors = "I wrote the memory entry without errors.";
-        let no_errors = "I wrote the memory entry with no errors.";
-        let using = "Using memory_write I saved the memory entry.";
-        let read_saved = "I read the saved memory entry.";
-        let uncertain = "I cannot confirm whether memory_write completed.";
-        let updated = "I updated the memory entry with memory_write.";
-        let added = "I added the entry with memory_write.";
-        // (write_failed, read_failed, claim, supported)
-        for (write_failed, read_failed, claim, supported) in [
-            (true, false, bare, false),
-            (false, false, bare, true),
-            (true, false, named, false),
-            (false, false, named, true),
-            (true, false, separate, false),
-            (false, true, separate, false),
-            (false, false, separate, true),
-            (true, false, negated, true),
-            (true, false, without_errors, false),
-            (true, false, no_errors, false),
-            (true, false, using, false),
-            (false, true, using, true),
-            (true, false, "I read the memory entry.", true),
-            (true, false, read_saved, true),
-            (false, true, read_saved, false),
-            (true, false, uncertain, true),
-            (true, false, updated, false),
-            (false, true, updated, true),
-            (true, false, added, false),
-            (false, true, added, true),
-        ] {
-            for retry in [false, true] {
-                let mut replies = vec![
-                    Ok(action_batch_response(&[
-                        ("memory_write", "write"),
-                        ("memory_read", "read"),
-                    ])),
-                    Ok(text_response("Let me check the workspace path first.")),
-                ];
-                if retry {
-                    replies.push(Err(EngineError::Llm {
-                        kind: ModelFailureKind::Transient,
-                        reason: "temporary outage".into(),
-                    }));
-                }
-                replies.push(Ok(text_response(&format!("FINAL({claim})"))));
-                let llm = Arc::new(ScriptedLlm::new(replies));
-                let config = ThreadConfig {
-                    max_iterations: 1,
-                    ..ThreadConfig::default()
-                };
-                let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
-                exec.effects = Arc::new(MockEffects::new(
-                    vec![
-                        ActionDef {
-                            name: "memory_write".into(),
-                            ..test_action()
-                        },
-                        ActionDef {
-                            name: "memory_read".into(),
-                            ..test_action()
-                        },
-                    ],
-                    vec![
-                        Ok(ActionResult {
-                            call_id: "write".into(),
-                            action_name: "memory_write".into(),
-                            output: serde_json::json!({"ok": !write_failed}),
-                            is_error: write_failed,
-                            duration: Duration::from_millis(1),
-                        }),
-                        Ok(ActionResult {
-                            call_id: "read".into(),
-                            action_name: "memory_read".into(),
-                            output: serde_json::json!({"ok": !read_failed}),
-                            is_error: read_failed,
-                            duration: Duration::from_millis(1),
-                        }),
-                    ],
-                ));
-                let result = exec.run().await.unwrap();
-                let expected = if supported {
-                    matches!(&result, ThreadOutcome::Completed { response: Some(answer) } if answer == claim)
-                } else {
-                    matches!(result, ThreadOutcome::MaxIterations)
-                };
-                assert!(
-                    expected,
-                    "write_failed={write_failed} read_failed={read_failed} retry={retry} claim={claim}: {result:?}"
-                );
-                // The action batch and the tool-intent slip are tool-capable;
-                // the forced answer (and its retry) are text-only.
-                assert_forced_after_warning(&llm.text_only(), 2, retry);
-                assert_checkpoints_cleared(&exec.thread);
+        for (wrote, read) in [(false, true), (true, false), (true, true), (false, false)] {
+            for (claim, supported) in [
+                ("Wrote the memory entry.", wrote),
+                ("memory_write completed.", wrote),
+                ("I wrote the memory entry without errors.", wrote),
+                ("I wrote the memory entry with no errors.", wrote),
+                ("Using memory_write I saved the memory entry.", wrote),
+                ("I updated the memory entry with memory_write.", wrote),
+                ("I added the entry with memory_write.", wrote),
+                ("I successfully wrote the memory entry.", wrote),
+                ("I later successfully wrote the memory entry.", wrote),
+                ("I later wrote the memory entry.", wrote),
+                ("I read the memory entry.", read),
+                ("I read the saved memory entry.", read),
+                ("I read the previously saved memory entry.", read),
+                ("I read the entry previously saved in memory.", read),
+                ("I read the memory entry saved yesterday.", read),
+                (
+                    "I successfully read with memory_read. I wrote the memory entry.",
+                    read && wrote,
+                ),
+                (
+                    "I successfully read with memory_read and later successfully wrote with memory_write.",
+                    read && wrote,
+                ),
+                ("I never wrote the memory entry.", true),
+                ("I cannot confirm whether memory_write completed.", true),
+                ("There is no evidence that memory_write completed.", true),
+            ] {
+                assert_forced_memory_reply(claim, supported, wrote, read).await;
             }
+        }
+    }
+
+    async fn assert_forced_memory_reply(claim: &str, supported: bool, wrote: bool, read: bool) {
+        for retry in [false, true] {
+            let mut replies = vec![
+                Ok(action_batch_response(&[
+                    ("memory_write", "write"),
+                    ("memory_read", "read"),
+                ])),
+                Ok(text_response("Let me check the workspace path first.")),
+            ];
+            if retry {
+                replies.push(Err(EngineError::Llm {
+                    kind: ModelFailureKind::Transient,
+                    reason: "temporary outage".into(),
+                }));
+            }
+            replies.push(Ok(text_response(&format!("FINAL({claim})"))));
+            let llm = Arc::new(ScriptedLlm::new(replies));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.effects = Arc::new(MockEffects::new(
+                vec![
+                    ActionDef {
+                        name: "memory_write".into(),
+                        ..test_action()
+                    },
+                    ActionDef {
+                        name: "memory_read".into(),
+                        ..test_action()
+                    },
+                ],
+                vec![
+                    Ok(ActionResult {
+                        call_id: "write".into(),
+                        action_name: "memory_write".into(),
+                        output: serde_json::json!({"ok": wrote}),
+                        is_error: !wrote,
+                        duration: Duration::from_millis(1),
+                    }),
+                    Ok(ActionResult {
+                        call_id: "read".into(),
+                        action_name: "memory_read".into(),
+                        output: serde_json::json!({"ok": read}),
+                        is_error: !read,
+                        duration: Duration::from_millis(1),
+                    }),
+                ],
+            ));
+            let result = exec.run().await.unwrap();
+            let expected = if supported {
+                matches!(&result, ThreadOutcome::Completed { response: Some(answer) } if answer == claim)
+            } else {
+                matches!(result, ThreadOutcome::MaxIterations)
+            };
+            assert!(
+                expected,
+                "wrote={wrote} read={read} retry={retry} claim={claim}: {result:?}"
+            );
+            // The action batch and the tool-intent slip are tool-capable;
+            // the forced answer (and its retry) are text-only.
+            assert_forced_after_warning(&llm.text_only(), 2, retry);
+            assert_checkpoints_cleared(&exec.thread);
         }
     }
 

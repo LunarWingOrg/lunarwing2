@@ -313,11 +313,15 @@ MEMORY_NEGATION_WORDS = (
 MEMORY_AUXILIARIES = ("have", "has", "had", "having", "was", "were", "is", "are", "be", "been")
 MEMORY_NON_ASSERTING_WORDS = (
     "will", "would", "could", "should", "shall", "might", "may", "must",
-    "can", "you", "use", "try", "run", "call", "to", "next", "later", "soon",
+    "can", "you", "use", "try", "run", "call", "to",
 )
 MEMORY_CONDITIONAL_WORDS = (
     "once", "until", "unless", "if", "when", "whenever", "whether", "unsure", "uncertain",
 )
+MEMORY_DETERMINERS = (
+    "the", "a", "an", "this", "that", "these", "those", "my", "our", "your", "their",
+)
+MEMORY_READ_VERBS = ("read", "retrieved", "searched")
 
 
 def memory_claim_clauses(lower):
@@ -350,9 +354,11 @@ def memory_claim_clauses(lower):
 
 
 def before_adverbs(words, index):
+    """Look past timing words in both 'later wrote' and 'will later read'."""
     prev = index - 1
     while prev >= 0 and (words[prev].endswith("ly")
-                         or words[prev] in ("already", "ever", "even", "just")):
+                         or words[prev] in ("already", "ever", "even", "just",
+                                            "earlier", "later", "next", "soon")):
         prev -= 1
     return prev
 
@@ -388,20 +394,39 @@ def asserts_memory_result(words, index):
         return True
     if words[prev] in MEMORY_CONDITIONAL_WORDS:
         return False
-    # "I cannot confirm [that] memory_write completed."
+    # "I cannot confirm [that] ..." and "There is no evidence [that] ...".
     if words[prev] == "that":
         prev -= 1
-    return not (prev > 0 and words[prev] in ("confirm", "verify", "tell", "say", "know")
-                and words[prev - 1] in MEMORY_NEGATION_WORDS)
+    return not (prev > 0 and words[prev - 1] in MEMORY_NEGATION_WORDS
+                and words[prev] in ("confirm", "verify", "tell", "say", "know",
+                                    "evidence", "proof", "confirmation", "indication"))
+
+
+def describes_memory_object(words, index, prev):
+    """A participle can describe the object before or after its noun."""
+    if prev < 0:
+        return False
+    if words[prev] in MEMORY_DETERMINERS or words[prev] in MEMORY_READ_VERBS:
+        return True
+    # "read the [memory] entry [previously] saved ...". Require the read
+    # verb and its object together. A fresh subject ("I saved") or passive
+    # ("was saved") still needs its own evidence, as does "Memory written".
+    if words[index] not in ("saved", "written", "created", "updated", "added", "deleted"):
+        return False
+    before = prev - 1
+    if before >= 0 and words[before] == "memory":
+        before -= 1
+    if before >= 0 and words[before] in MEMORY_DETERMINERS:
+        before -= 1
+    elif words[prev] not in ("entry", "entries", "note", "notes", "document", "documents"):
+        return False
+    return before >= 0 and words[before] in MEMORY_READ_VERBS
 
 
 def asserts_memory_verb(words, index):
     """Exclude noun modifiers ("read the saved entry") and negative results."""
     prev = before_adverbs(words, index)
-    if prev >= 0 and words[prev] in (
-        "the", "a", "an", "this", "that", "these", "those", "my", "our", "your", "their",
-        "read", "retrieved", "searched",
-    ):
+    if describes_memory_object(words, index, prev):
         return False
     if index + 1 < len(words) and words[index + 1] in ("nothing", "none", "no"):
         return False

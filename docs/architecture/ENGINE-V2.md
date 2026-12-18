@@ -591,11 +591,15 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
 
   The heuristic checks the words around each verb or status. “I wrote the
   memory entry without errors” and “Using `memory_write` I saved the memory
-  entry” both claim a write. “I read the saved memory entry” claims only a
-  read. “I never wrote the memory entry”, “`memory_write` failed”, “I will
-  read the memory entry” and “I cannot confirm whether `memory_write`
-  completed” make no success claim. Each sentence is checked independently,
-  including after a transient retry. A swapped pairing such as “successfully
+  entry” both claim a write. Timing words such as “later”, “next” and “soon”
+  leave the verb's meaning intact. “I later successfully wrote the memory
+  entry” claims a write, while “I will soon read the memory entry” expresses
+  intent. “I read the saved memory entry” and “I read the entry previously
+  saved in memory” both claim only a read. “I never wrote the memory entry”,
+  “`memory_write` failed”, “I cannot confirm whether `memory_write` completed”
+  and “There is no evidence that `memory_write` completed” make no success
+  claim. Each sentence is checked independently, including after a transient
+  retry. A swapped pairing such as “successfully
   read with `memory_write`” stays unsupported even when both operations succeeded.
   Backticks, emphasis and parentheses around an operation preserve its name.
   Markdown wrappers are also stripped before matching the completion wording,

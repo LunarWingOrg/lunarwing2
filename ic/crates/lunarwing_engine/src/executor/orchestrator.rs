@@ -4568,6 +4568,38 @@ FINAL(ok)
     }
 
     #[test]
+    fn memory_timing_adverbs_preserve_assertions_modals_and_negation() {
+        for (action, verb) in [
+            ("memory_write", "wrote"),
+            ("memory_read", "read"),
+            ("memory_search", "searched"),
+            ("memory_delete", "deleted"),
+        ] {
+            for time in ["later", "next", "soon"] {
+                for success in ["", "successfully "] {
+                    let text = format!("I {time} {success}{verb} the memory entry.");
+                    for (outcome, unsupported) in [("False", true), ("True", false)] {
+                        let expr = format!(
+                            r#"signals_claimed_tool_success({text:?}, {{"{action}": {outcome}}})"#
+                        );
+                        assert_eq!(eval_python_bool(&expr), unsupported, "{text} ({outcome})");
+                    }
+                }
+            }
+        }
+        for text in [
+            "I will read the memory entry later.",
+            "I will soon read the memory entry.",
+            "I could next read the memory entry.",
+            "I never later wrote the memory entry.",
+            "I never successfully wrote the memory entry.",
+        ] {
+            let expr = format!("signals_claimed_tool_success({text:?}, {{}})");
+            assert!(!eval_python_bool(&expr), "{text}");
+        }
+    }
+
+    #[test]
     fn memory_claims_distinguish_assertions_from_qualifiers_and_descriptions() {
         let read_only = r#"{"memory_write": False, "memory_read": True}"#;
         for (text, unsupported) in [
@@ -4579,6 +4611,23 @@ FINAL(ok)
             ("I read the saved memory entry.", false),
             ("I read the previously saved memory entry.", false),
             ("I read saved memory entries.", false),
+            ("I read the entry previously saved in memory.", false),
+            ("I read the memory entry saved yesterday.", false),
+            ("I read the note written to memory last week.", false),
+            (
+                "I read the memory entry and later saved it with memory_write.",
+                true,
+            ),
+            ("I read the memory entry I saved yesterday.", true),
+            ("The memory entry was saved yesterday.", true),
+            ("Memory written to the store.", true),
+            ("There is no evidence that memory_write completed.", false),
+            ("There is no evidence that `memory_write` succeeded.", false),
+            ("There is evidence that memory_write completed.", true),
+            (
+                "There is no evidence that memory_read failed, but I later wrote the memory entry.",
+                true,
+            ),
             ("I cannot confirm whether `memory_write` completed.", false),
             (
                 "I cannot confirm whether **memory_write** succeeded.",
