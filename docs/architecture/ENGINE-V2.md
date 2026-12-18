@@ -619,21 +619,23 @@ that safe class and fixed recovery text, never provider-supplied diagnostics.
 - Missing/exhausted capability leases and policy denials return actionable model
   observations naming allowed next steps instead of opaque denial strings.
 
-One-shot accounting lives in `state["_failure_recovery"]` with pending and active
-warning states. It is written before recovery request, consumed only after
-successful model response, and retained when approval/authentication resume
-discards rest of live checkpoint. Terminal cleanup removes it with normal
-runtime checkpoint state.
+The default orchestrator tracks pending and active warnings in
+`state["_failure_recovery"]`. A pending warning becomes active after a
+successful model response. Before a forced text-only request, the orchestrator
+sets `final_text_used=true` while keeping the original `active_terminal`.
+`__save_checkpoint__` updates the thread in memory. If the host also writes
+that checkpoint to the store (WI#1215), the `Running` row can contain this
+spent guard. If a `Suspended` thread resumes from that checkpoint, the
+orchestrator skips the spent request. A known retryable failure can re-arm
+the same request within the retry limits above.
 
-The spent flag (`final_text_used`) has no persisted writer. The forced
-final-text turn spends it before its text-only request and resolves without
-dispatching actions, so it cannot reach a gate pause, and every non-gate
-outcome drops both checkpoint keys. A gate-paused row — the only recovery blob
-that outlives its turn, and the one `resume_thread` re-inserts verbatim under
-`initial_persisted_state` — therefore always carries the flag unspent, and a
-resume clears `gate_paused` and `active_terminal` alongside it. A thread
-consequently reaches a second terminal class from an unspent state, not a
-spent one. `spent_warning_turn_cannot_persist_a_resumable_row` pins this.
+When a `Waiting` thread resumes after approval or authentication, `resume_thread`
+copies `_failure_recovery` into `initial_persisted_state` and discards the live
+checkpoint. The orchestrator then clears `gate_paused` and `active_terminal`.
+A forced text-only reply cannot dispatch a tool call, so it cannot enter
+`Waiting` and carry a spent guard into a different warning class. Normal
+terminal cleanup removes both `runtime_checkpoint` and `initial_persisted_state`,
+even when the next turn reuses the thread ID.
 
 ## Capability Leases
 

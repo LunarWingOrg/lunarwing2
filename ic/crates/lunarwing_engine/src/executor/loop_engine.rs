@@ -961,6 +961,7 @@ mod tests {
         None
     }
     use super::*;
+    use crate::executor::orchestrator::RECOVERY_STATE_KEY;
     use crate::runtime::messaging::ThreadSignal;
     use crate::traits::effect::ThreadExecutionContext;
     use crate::traits::llm::{
@@ -3388,6 +3389,10 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(thread.state, ThreadState::Done);
+        assert_checkpoints_cleared(thread);
+    }
+
+    fn assert_checkpoints_cleared(thread: &Thread) {
         for key in [
             RUNTIME_CHECKPOINT_METADATA_KEY,
             INITIAL_PERSISTED_STATE_METADATA_KEY,
@@ -3414,8 +3419,6 @@ mod tests {
     }
 
     fn assert_unspent_no_progress_gate(waiting: &Thread) {
-        use crate::executor::orchestrator::RECOVERY_STATE_KEY;
-
         assert_eq!(waiting.state, ThreadState::Waiting);
         assert_eq!(waiting.step_count, 4);
         let recovery = &waiting.metadata[RUNTIME_CHECKPOINT_METADATA_KEY]["persisted_state"]
@@ -3563,16 +3566,10 @@ mod tests {
         }
     }
 
-    // WI#1206 writer invariant. `clear_runtime_checkpoint` drops both
-    // checkpoint keys on every non-gate outcome, so the only recovery blob
-    // that can outlive its turn is the one a gate pause saves. The forced
-    // final-text turn spends `final_text_used` before its text-only request
-    // and resolves without dispatching actions, so it can never reach a gate
-    // pause. This drives a spent warning turn to its worst reply — a
-    // gate-pausing action — and pins that no pause happens and no row
-    // survives: no supported writer can persist a spent flag.
+    // WI#1206: even if the model returns a tool call on the forced request,
+    // the turn must end without dispatching it. This loop has no backing store.
     #[tokio::test]
-    async fn spent_warning_turn_cannot_persist_a_resumable_row() {
+    async fn forced_final_text_rejects_actions_and_clears_checkpoints_on_exit() {
         let llm = Arc::new(ScriptedLlm::new(vec![
             Ok(text_response("Let me check the workspace path first.")),
             Ok(action_response("test_tool", "call_gate")),
@@ -3584,27 +3581,27 @@ mod tests {
         let (mut exec, _tx) =
             make_loop_with_llm(llm.clone(), vec![Err(approval_gate("call_gate"))], config).await;
         exec.thread.step_count = 2;
+        exec.thread.metadata[INITIAL_PERSISTED_STATE_METADATA_KEY] =
+            serde_json::json!({"trigger_payload": {"source_thread_id": "source-1"}});
 
         let outcome = exec.run().await.unwrap();
 
-        // Call 1 is the nudged warning turn; call 2 is the forced text-only
-        // turn. The scripted gate-pausing action was never dispatched, so the
-        // engine has no gate to pause on.
-        assert_eq!(llm.requests().len(), 2);
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 2);
+        assert_warning(&requests[0], "Loop warning: iteration limit 2");
         assert_eq!(llm.text_only(), [false, true]);
         assert!(
-            !matches!(outcome, ThreadOutcome::GatePaused { .. }),
+            matches!(outcome, ThreadOutcome::MaxIterations),
             "{outcome:?}"
         );
-        assert!(exec.thread.state.is_terminal(), "{:?}", exec.thread.state);
-        // The checkpoint that carried the spent flag dies with the turn, so
-        // no later turn can read a spent flag out of a saved row.
-        for key in [
-            RUNTIME_CHECKPOINT_METADATA_KEY,
-            INITIAL_PERSISTED_STATE_METADATA_KEY,
-        ] {
-            assert!(exec.thread.metadata.get(key).is_none(), "retained {key}");
-        }
+        assert_eq!(exec.thread.state, ThreadState::Failed);
+        assert!(!exec.thread.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::ApprovalRequested { .. }
+                | EventKind::ActionExecuted { .. }
+                | EventKind::ActionFailed { .. }
+        )));
+        assert_checkpoints_cleared(&exec.thread);
     }
 
     // WI#1196: a tool-intent slip as the warning's recovery reply must not
@@ -4042,6 +4039,10 @@ mod tests {
     async fn nudged_warning_replays_pending_but_not_spent_and_rechecks_each_budget() {
         let pending = run_until_final_checkpoint(450).await;
         let spent = run_until_final_checkpoint(850).await;
+        let recovery = &spent["persisted_state"][RECOVERY_STATE_KEY];
+        assert_eq!(recovery["active_terminal"], "iteration_limit");
+        assert_eq!(recovery["final_text_used"], true);
+        assert!(recovery["pending_final_text"].is_null());
         let messages = pending["persisted_state"]["working_messages"]
             .as_array()
             .unwrap();
