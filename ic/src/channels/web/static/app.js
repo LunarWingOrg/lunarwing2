@@ -5353,7 +5353,7 @@ function clearJobActivity() {
 //              that produced it.
 function newActivityView(jobId) {
   activityViewSeq += 1;
-  return { token: activityViewSeq, jobId: jobId, rendered: 0, prompt: null };
+  return { token: activityViewSeq, jobId: jobId, rendered: 0, prompt: null, historyCursor: null };
 }
 
 function isActivityViewCurrent(view) {
@@ -5423,7 +5423,10 @@ function appendNewLiveEvents(terminal, view) {
 
 // Older releases did not stamp events. Keep those history rows in database
 // order before the stamped stream; matching on content could hide a failure.
-function settleActivityHistory(terminal, view, events) {
+// A page fetched with a cursor is strictly older than everything already in
+// the terminal, so its unstamped rows are prepended ahead of what is there —
+// including rows an earlier page placed at the front (WI#1223).
+function settleActivityHistory(terminal, view, events, olderPage) {
   const legacy = document.createDocumentFragment();
   for (const row of events) {
     if (row.event_id) {
@@ -5434,7 +5437,47 @@ function settleActivityHistory(terminal, view, events) {
   }
   if (legacy.firstChild) terminal.insertBefore(legacy, terminal.firstChild);
   appendNewLiveEvents(terminal, view);
-  scrollActivityToEnd(terminal);
+  if (!olderPage) scrollActivityToEnd(terminal);
+}
+
+// The history endpoint serves one bounded page per request (WI#1223). A
+// terminal result can be persisted before rows that display earlier, so a
+// cutoff must never be silent: the cursor is the smallest database row id the
+// previous page returned, and the view offers to load the page behind it.
+function activityHistoryUrl(jobId, before) {
+  const path = '/api/jobs/' + jobId + '/events';
+  return before == null ? path : path + '?before=' + encodeURIComponent(before);
+}
+
+function updateActivityOlderControl(view, hasMore, nextBefore) {
+  const control = document.getElementById('activity-older-bar');
+  if (!control) return;
+  view.historyCursor = hasMore ? nextBefore : null;
+  control.hidden = !hasMore;
+}
+
+// Keep the reading position when older rows are prepended: the user asked for
+// history, not for the viewport to move under them.
+function loadOlderActivityHistory(view, terminal) {
+  const before = view.historyCursor;
+  if (before == null) return;
+  const control = document.getElementById('activity-older-bar');
+  const button = document.getElementById('activity-older-btn');
+  if (button) button.disabled = true;
+  apiFetch(activityHistoryUrl(view.jobId, before)).then((data) => {
+    if (button) button.disabled = false;
+    if (!isActivityViewCurrent(view)) return;
+    if (data && data.job_id && data.job_id !== view.jobId) return;
+    const events = (data && Array.isArray(data.events)) ? data.events : [];
+    const distance = terminal.scrollHeight - terminal.scrollTop;
+    settleActivityHistory(terminal, view, events, true);
+    terminal.scrollTop = terminal.scrollHeight - distance;
+    updateActivityOlderControl(view, !!(data && data.has_more), data ? data.next_before : null);
+  }).catch(() => {
+    if (button) button.disabled = false;
+    if (!isActivityViewCurrent(view)) return;
+    appendNewLiveEvents(terminal, view);
+  });
 }
 
 function renderJobActivity(container, job) {
@@ -5450,6 +5493,9 @@ function renderJobActivity(container, job) {
     + '<option value="tool_result">Results</option>'
     + '</select>'
     + '<label class="logs-checkbox"><input type="checkbox" id="activity-autoscroll" checked> Auto-scroll</label>'
+    + '</div>'
+    + '<div class="activity-older-bar" id="activity-older-bar" hidden>'
+    + '<button id="activity-older-btn" title="Load older events from this job\'s history">Load older events</button>'
     + '</div>'
     + '<div class="activity-terminal" id="activity-terminal"></div>';
 
@@ -5473,12 +5519,14 @@ function renderJobActivity(container, job) {
   const bar = document.getElementById('activity-input-bar');
   const sendBtn = document.getElementById('activity-send-btn');
   const doneBtn = document.getElementById('activity-done-btn');
+  const olderBtn = document.getElementById('activity-older-btn');
   // One submission handler for all three controls; the handler closes over the
   // nodes it rendered, so a later view can never be reached through a global ID.
   const submit = (done) => () => sendJobPrompt(view, { input: input, bar: bar, terminal: terminal }, done);
 
   if (sendBtn) sendBtn.addEventListener('click', submit(false));
   if (doneBtn) doneBtn.addEventListener('click', submit(true));
+  if (olderBtn) olderBtn.addEventListener('click', () => loadOlderActivityHistory(view, terminal));
   if (input) input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') submit(false)();
   });
@@ -5490,11 +5538,12 @@ function renderJobActivity(container, job) {
   appendNewLiveEvents(terminal, view);
   // Either callback may run long after the view was replaced; a detached view
   // must never move the visible job's progress.
-  apiFetch('/api/jobs/' + job.id + '/events').then((data) => {
+  apiFetch(activityHistoryUrl(job.id, null)).then((data) => {
     if (!isActivityViewCurrent(view)) return;
     if (data && data.job_id && data.job_id !== view.jobId) return;
     const events = (data && Array.isArray(data.events)) ? data.events : [];
-    settleActivityHistory(terminal, view, events);
+    settleActivityHistory(terminal, view, events, false);
+    updateActivityOlderControl(view, !!(data && data.has_more), data ? data.next_before : null);
   }).catch(() => {
     if (!isActivityViewCurrent(view)) return;
     appendNewLiveEvents(terminal, view);
