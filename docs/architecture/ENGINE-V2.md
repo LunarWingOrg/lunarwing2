@@ -1062,6 +1062,69 @@ carry no dedup key, so an automatic re-fire could duplicate real work.
 Refiring is an operator decision — manual re-fire, or the next cadence tick
 for cron missions.
 
+### What a restart may safely resume (WI#1215)
+
+A checkpoint's existence never proved that the work it describes had
+happened. `__save_checkpoint__` updated only the in-memory `Thread`, so the
+store kept whatever the spawn wrote: the seed
+`{"trigger_payload": ...}`. A thread killed mid-run was therefore swept to
+`Suspended` and resumed from that seed — replaying every action the dead
+process had already performed, including a successful one and a forced
+text-only request whose result was unknown. Disabling retries or capping
+`max_threads_per_day` does not help: the sweep reuses the original thread id
+and consumes neither a retry nor a new fire.
+
+Three changes make resume mean "continue recorded work" instead of "start
+over":
+
+- **Checkpoints are durable.** `__save_checkpoint__` stamps the checkpoint
+  with `"origin": "in_run"` and writes the thread to the store before the
+  host call returns. A write that fails ends the run as an interruption
+  (`ThreadFailureKind::Interrupted`) rather than continuing on progress no
+  later reader can see.
+- **An in-flight effect is recorded before it runs.** The orchestrator
+  stamps `inflight_effect` on the thread and persists it before dispatching
+  an action; the checkpoint that records the action's result clears it. A
+  thread found carrying the stamp had an effect whose outcome was never
+  observed, so it is never resumed — regardless of what its checkpoint says.
+  If the stamp itself cannot be written, the run stops *before* the action
+  executes.
+- **A spawn seed is not resumable.** `ThreadManager::recover_all_threads_global`,
+  `resume_recoverable_threads` and `resume_background_threads` only treat a
+  checkpoint as resumable when it is run progress and no effect is in flight.
+  Everything else is failed as interrupted, exactly as a thread with no
+  checkpoint at all.
+
+An interrupted outcome never earns an automatic mission retry: the prior
+effects are unknown, so a re-fire could duplicate them, and a second
+interruption during that re-fire would duplicate them again. The mission
+records the interruption, notifies its channels once, and leaves the re-fire
+to the operator. Retries for *known* recoverable failures (a transient
+provider error, a lost join handle, a signal stop) are unchanged, as are gate
+resume, pending-gate reconciliation and normal terminal cleanup — every
+terminal path clears the in-flight marker alongside the checkpoint.
+
+Payload delivery, owner/project parity checks and approval recovery are
+untouched: a thread whose checkpoint is genuine still resumes with its
+`trigger_payload` intact, and a gate-paused (`Waiting`) thread is still
+spared by the sweep.
+
+**Pre-upgrade records.** Checkpoints written before this change carry no
+`origin` field. They are classified by content: a persisted state holding
+anything beyond `trigger_payload` — an orchestrator transcript, recovery
+accounting, a step return — can only have been produced by a run that reached
+a model call, so it is treated as run progress. A payload-only or empty state
+is treated as a seed and is not resumed. An unrecognised `origin` value fails
+closed. This is deliberately conservative: a payload-only checkpoint from
+before the upgrade could describe a run that had already performed work, and
+there is no record that would let a boot reader tell the two cases apart.
+
+The marker records no action name and no parameters — only that an effect
+was in flight. It therefore adds nothing to the persisted transcript and
+carries none of the sensitive inputs the existing sanitization paths handle;
+checkpoints keep passing through `sanitize_checkpoint_state` before their
+first model call as before.
+
 A graceful daemon shutdown while a mission thread is mid-run follows the
 retry path instead (WI#276). The outcome watcher waits with
 `ThreadManager::wait_thread_or_stop`, which keeps the thread registered in
