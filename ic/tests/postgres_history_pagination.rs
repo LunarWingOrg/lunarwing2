@@ -3,12 +3,15 @@
 
 use std::sync::Arc;
 
-use lunarwing::channels::web::test_helpers::history_pagination as history;
+use lunarwing as app;
 use lunarwing::config::DatabaseConfig;
 use lunarwing::db::postgres::PgBackend;
 use lunarwing::db::{ConversationStore, Database};
 use lunarwing::history::ConversationMessage;
 use uuid::Uuid;
+
+#[path = "support/history_pagination.rs"]
+mod history;
 
 async fn test_backend() -> Arc<PgBackend> {
     let url = std::env::var("DATABASE_URL")

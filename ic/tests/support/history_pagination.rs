@@ -6,13 +6,16 @@ use chrono::{DateTime, Duration};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{MultiAuthState, TestGatewayBuilder, start_server};
-use crate::channels::web::util::build_turns_from_db_messages;
-use crate::db::Database;
-use crate::history::roles::{
+use super::app;
+use app::agent::SessionManager;
+use app::channels::web::auth::MultiAuthState;
+use app::channels::web::server::start_server;
+use app::channels::web::test_helpers::{TestGatewayBuilder, build_turns_from_db_messages};
+use app::db::Database;
+use app::history::roles::{
     ASSISTANT_ROLE, INTERRUPTED_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE,
 };
-use crate::history::{ConversationMessage, MessageCursor};
+use app::history::{ConversationMessage, MessageCursor};
 
 const TOOL: &str = r#"[{"name":"list_jobs","result_preview":"3 jobs"}]"#;
 const COMPLETED_AT: &str = "2026-12-17T00:00:00Z";
@@ -226,7 +229,7 @@ async fn history_client(db: Arc<dyn Database>) -> impl Fn(Uuid) -> reqwest::Requ
     let mut state = TestGatewayBuilder::new().build();
     let inner = Arc::get_mut(&mut state).unwrap();
     inner.store = Some(db);
-    inner.session_manager = Some(Arc::new(crate::agent::SessionManager::new()));
+    inner.session_manager = Some(Arc::new(SessionManager::new()));
     let token = Uuid::new_v4().to_string();
     let addr = start_server(
         "127.0.0.1:0".parse().unwrap(),
@@ -285,7 +288,7 @@ pub async fn assert_recovery_pages(
     let notices = rows.iter().filter(|m| m.role == "mission_notice").count();
     // WI#1210 adds notice projection on the release branch. Check the
     // complete raw turn and page/full parity even on pre-WI#1210 builds.
-    if notices == 0 || crate::history::roles::ALL_ROLES.contains(&"mission_notice") {
+    if notices == 0 || app::history::roles::ALL_ROLES.contains(&"mission_notice") {
         assert_eq!(turn["response"], "Complete.");
         assert_eq!(turn["tool_calls"][0]["result_preview"], "3 jobs");
         assert_eq!(first["turns"].as_array().unwrap().len(), 25 + notices);
