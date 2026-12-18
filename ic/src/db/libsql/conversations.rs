@@ -714,7 +714,6 @@ impl ConversationStore for LibSqlBackend {
 mod tests {
     use super::*;
     use crate::db::Database;
-    use crate::db::libsql::LibSqlBackend;
 
     #[tokio::test]
     async fn test_get_or_create_routine_conversation_is_idempotent() {
@@ -907,7 +906,11 @@ mod tests {
     /// report found lossy; every value must round-trip through the cursors.
     #[tokio::test]
     async fn test_paginated_messages_reaches_older_turns_across_boundary() {
-        use crate::history::roles::{ASSISTANT_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE};
+        use crate::db::Database;
+        use crate::db::libsql::LibSqlBackend;
+        use crate::history::roles::{
+            ASSISTANT_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE,
+        };
 
         for newer in 45..=51 {
             let backend = LibSqlBackend::new_memory().await.unwrap();
@@ -947,8 +950,8 @@ mod tests {
                     params![
                         Uuid::new_v4().to_string(),
                         conv.to_string(),
-                        role,
-                        content,
+                        role.as_str(),
+                        content.as_str(),
                         ts
                     ],
                 )
@@ -1003,6 +1006,8 @@ mod tests {
     /// cursor must not skip the tied row that is still older than the page.
     #[tokio::test]
     async fn test_paginated_messages_does_not_skip_equal_timestamp_rows() {
+        use crate::db::Database;
+        use crate::db::libsql::LibSqlBackend;
         use crate::history::roles::{ASSISTANT_ROLE, USER_ROLE};
 
         let backend = LibSqlBackend::new_memory().await.unwrap();
@@ -1035,8 +1040,8 @@ mod tests {
                 params![
                     Uuid::new_v4().to_string(),
                     conv.to_string(),
-                    role,
-                    content,
+                    role.as_str(),
+                    content.as_str(),
                     ts
                 ],
             )
@@ -1077,6 +1082,8 @@ mod tests {
     /// the page boundary must still report older rows and keep them reachable.
     #[tokio::test]
     async fn test_paginated_messages_reaches_below_standalone_rows() {
+        use crate::db::Database;
+        use crate::db::libsql::LibSqlBackend;
         use crate::history::roles::{ASSISTANT_ROLE, USER_ROLE};
 
         let backend = LibSqlBackend::new_memory().await.unwrap();
@@ -1103,8 +1110,8 @@ mod tests {
                 params![
                     Uuid::new_v4().to_string(),
                     conv.to_string(),
-                    role,
-                    content,
+                    role.as_str(),
+                    content.as_str(),
                     ts
                 ],
             )
@@ -1144,6 +1151,8 @@ mod tests {
     /// WI#1211: pagination stays scoped to its own conversation.
     #[tokio::test]
     async fn test_paginated_messages_keeps_conversation_isolation() {
+        use crate::db::Database;
+        use crate::db::libsql::LibSqlBackend;
         use crate::history::roles::USER_ROLE;
 
         let backend = LibSqlBackend::new_memory().await.unwrap();
