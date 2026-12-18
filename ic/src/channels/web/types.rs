@@ -366,6 +366,10 @@ pub enum SseEvent {
         job_id: String,
         tool_name: String,
         output: String,
+        /// Explicit tool outcome (WI#1214). `None` means the producer did not
+        /// report one; the Activity UI renders that as unknown, never success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success: Option<bool>,
     },
     #[serde(rename = "job_status")]
     JobStatus {
@@ -380,6 +384,10 @@ pub enum SseEvent {
         event_id: Option<ActivityId>,
         job_id: String,
         status: String,
+        /// Explicit terminal outcome (WI#1214). `None` means the producer did
+        /// not report one; the Activity UI renders that as unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -677,11 +685,13 @@ impl From<lunarwing_common::AppEvent> for SseEvent {
                 job_id,
                 tool_name,
                 output,
+                success,
             } => SseEvent::JobToolResult {
                 event_id: None,
                 job_id,
                 tool_name,
                 output,
+                success,
             },
             AE::JobStatus { job_id, message } => SseEvent::JobStatus {
                 event_id: None,
@@ -691,12 +701,14 @@ impl From<lunarwing_common::AppEvent> for SseEvent {
             AE::JobResult {
                 job_id,
                 status,
+                success,
                 session_id,
                 fallback_deliverable,
             } => SseEvent::JobResult {
                 event_id: None,
                 job_id,
                 status,
+                success,
                 session_id,
                 fallback_deliverable,
             },

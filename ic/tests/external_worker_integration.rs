@@ -6927,6 +6927,85 @@ async fn seed_agent_job(store: &Arc<dyn lunarwing::db::Database>, job_id: Uuid) 
     store.save_job(&ctx).await.expect("seed agent_jobs row");
 }
 
+/// WI#1217 / WI#1214: exercise each external result writer. A failed handshake
+/// and a cancellation before dispatch bypass the normal task_result handler.
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn external_results_share_activity_id_and_outcome_with_history() -> anyhow::Result<()> {
+    let (store, _guard) = test_store().await;
+    let success = MockBehavior::Success {
+        progress: vec![],
+        output: "done".into(),
+    };
+    let failure = MockBehavior::Failed {
+        error: "boom".into(),
+    };
+    for (behavior, expected, status) in [
+        (success, Some(ExternalTaskStatus::Success), "completed"),
+        (failure, Some(ExternalTaskStatus::Failed), "failed"),
+        (MockBehavior::CloseBeforeReady, None, "failed"),
+        (
+            MockBehavior::CloseBeforeReady,
+            Some(ExternalTaskStatus::Cancelled),
+            "cancelled",
+        ),
+    ] {
+        let (url, _count) = spawn_mock_worker_async(behavior).await;
+        let job_id = Uuid::new_v4();
+        seed_agent_job(&store, job_id).await;
+        let context_manager = Arc::new(ContextManager::new(1));
+        context_manager
+            .register_sandbox_job(job_id, "user", "task", "task")
+            .await?;
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        let mgr = ExternalWorkerManager::new(vec![config_for(&url)])
+            .with_event_deps(tx, context_manager)
+            .with_store(store.clone());
+        if expected == Some(ExternalTaskStatus::Cancelled) {
+            mgr.reserve_task(job_id, "mock", "user").await?;
+            assert!(mgr.cancel_task(job_id).await);
+        }
+        let context = TaskContext {
+            user_id: "user".into(),
+            ..Default::default()
+        };
+        let deadline = Some(MOCK_TASK_TIMEOUT_MS);
+        let task = mgr.execute_task(job_id, "mock", "task", deadline, true, context);
+        let result = timeout(TEST_BOUND, task).await?;
+        if expected.is_some() {
+            assert_eq!(result?.map(|r| r.status), expected);
+        } else {
+            assert!(matches!(
+                result,
+                Err(OrchestratorError::ExternalWorkerProtocolError { .. })
+            ));
+        }
+
+        // wait=true returns after persistence and broadcast on all three paths.
+        let mut live = Vec::new();
+        while let Ok((id, owner, event)) = rx.try_recv() {
+            if matches!(event, SseEvent::JobResult { .. }) {
+                assert_eq!(id, job_id);
+                assert_eq!(owner, "user");
+                live.push(serde_json::to_value(event)?);
+            }
+        }
+        let mut rows = store.list_job_events(job_id, None).await?;
+        rows.retain(|row| row.event_type == "result");
+        assert_eq!(rows.len(), 1, "{status}");
+        assert_eq!(live.len(), 1, "{status}");
+        let data = &rows[0].data;
+        assert!(data["content"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(live[0]["event_id"].is_string());
+        assert_eq!(data["_lw_activity_id"], live[0]["event_id"]);
+        assert_eq!(data["status"], status);
+        assert_eq!(data["success"], status == "completed");
+        assert_eq!(live[0]["status"], data["status"]);
+        assert_eq!(live[0]["success"], data["success"]);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "libsql")]
 #[tokio::test]
 async fn control_channel_persists_delivery_and_ack_rows() {

@@ -3425,6 +3425,9 @@ async fn run_external_task(
             event_id: Some(event_id),
             job_id: job_id.to_string(),
             status: status_str.to_string(),
+            // WI#1214: the outcome is derived above from the worker's own
+            // `ExternalTaskStatus`; state it explicitly for the live stream.
+            success: Some(success),
             session_id: None,
             fallback_deliverable: None,
         },
@@ -5159,6 +5162,8 @@ async fn record_external_task_error(
             event_id: Some(event_id),
             job_id: job_id.to_string(),
             status: status.to_string(),
+            // WI#1214: this path only runs for a failed external task.
+            success: Some(false),
             session_id: None,
             fallback_deliverable: None,
         },
@@ -5209,6 +5214,8 @@ async fn record_external_task_cancelled(
             event_id: Some(event_id),
             job_id: job_id.to_string(),
             status: "cancelled".to_string(),
+            // WI#1214: a cancelled task is an unsuccessful outcome.
+            success: Some(false),
             session_id: None,
             fallback_deliverable: None,
         },

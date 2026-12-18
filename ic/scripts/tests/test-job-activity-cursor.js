@@ -11,7 +11,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const APP_JS = path.join(__dirname, '..', '..', 'src', 'channels', 'web', 'static', 'app.js');
+// Both Activity shell entry points accept an optional renderer path.
+const APP_JS = process.argv[2] || path.join(__dirname, '..', '..', 'src', 'channels', 'web', 'static', 'app.js');
 const source = fs.readFileSync(APP_JS, 'utf8');
 
 function slice(startMarker, endMarker) {
@@ -215,10 +216,11 @@ function makeRig() {
       pending[index].resolve({ job_id: jobId, events });
     },
     rejectHistory(index) { pending[index].reject(new Error('boom')); },
-    visible() {
+    rows() {
       const terminal = sandbox.__byId.get('activity-terminal');
-      return terminal ? terminal.children.map(visibleText) : [];
+      return terminal ? terminal.children : [];
     },
+    visible() { return rig.rows().map(visibleText); },
     buffer(jobId) {
       return vm.runInContext('jobEvents.get(' + JSON.stringify(jobId) + ') || []', sandbox);
     },
@@ -653,7 +655,11 @@ async function main() {
   if (failures > 0) process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Keep the outcome tests on the same DOM, history transport and SSE listener.
+module.exports = { makeRig, eventId, storedRow };
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

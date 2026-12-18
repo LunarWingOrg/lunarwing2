@@ -5139,6 +5139,36 @@ function applyActivityFilter() {
   }
 }
 
+// --- Activity outcome (WI#1214) ---
+//
+// A tool result or terminal job result is shown as success, failure or unknown.
+// An explicit `success` boolean always wins. Producers that only name a terminal
+// `status` (ACP stop reasons, external workers) are read through the two
+// allowlists. An absent or unrecognised outcome stays unknown: the failure text
+// is a safe preview, not a contract, so the outcome is never inferred from it.
+
+const ACTIVITY_SUCCESS_STATUSES = ['completed', 'complete', 'success', 'succeeded', 'done'];
+const ACTIVITY_FAILURE_STATUSES = [
+  'error', 'failed', 'failure', 'stuck', 'cancelled', 'canceled',
+  'timed_out', 'timeout', 'refused',
+];
+
+function activityOutcome(data) {
+  if (!data || typeof data !== 'object') return 'unknown';
+  if (typeof data.success === 'boolean') return data.success ? 'success' : 'failure';
+  const status = typeof data.status === 'string' ? data.status.toLowerCase() : null;
+  if (status === null) return 'unknown';
+  if (ACTIVITY_SUCCESS_STATUSES.indexOf(status) !== -1) return 'success';
+  if (ACTIVITY_FAILURE_STATUSES.indexOf(status) !== -1) return 'failure';
+  return 'unknown';
+}
+
+function activityOutcomeIcon(outcome) {
+  if (outcome === 'success') return '&#10003;';
+  if (outcome === 'failure') return '&#10007;';
+  return '&#8211;';
+}
+
 function appendActivityEvent(terminal, eventType, data) {
   if (!terminal) return;
   // An empty worker payload must not interrupt replay of later events.
@@ -5167,13 +5197,14 @@ function appendActivityEvent(terminal, eventType, data) {
         + '</pre></details>';
       break;
     case 'tool_result': {
-      const trSuccess = data.success !== false;
-      const trIcon = trSuccess ? '&#10003;' : '&#10007;';
+      const trOutcome = activityOutcome(data);
+      const trIcon = activityOutcomeIcon(trOutcome);
       const trOutput = data.output || data.error || '';
       const trClass = 'activity-tool-block activity-tool-result'
-        + (trSuccess ? '' : ' activity-tool-error');
+        + (trOutcome === 'failure' ? ' activity-tool-error' : '')
+        + (trOutcome === 'unknown' ? ' activity-tool-unknown' : '');
       el.innerHTML = '<details class="' + trClass + '"><summary>'
-        + '<span class="activity-tool-icon">' + trIcon + '</span> '
+        + '<span class="activity-tool-icon" data-outcome="' + trOutcome + '">' + trIcon + '</span> '
         + escapeHtml(data.tool_name || 'result')
         + '</summary><pre class="activity-tool-output">'
         + escapeHtml(trOutput)
@@ -5183,15 +5214,16 @@ function appendActivityEvent(terminal, eventType, data) {
     case 'status':
       el.innerHTML = '<span class="activity-status">' + escapeHtml(data.message || '') + '</span>';
       break;
-    case 'result':
+    case 'result': {
       el.className += ' activity-final';
-      const success = data.success !== false;
-      el.innerHTML = '<span class="activity-result-status" data-success="' + success + '">'
-        + escapeHtml(data.message || data.error || data.status || 'done') + '</span>';
+      const outcome = activityOutcome(data);
+      el.innerHTML = '<span class="activity-result-status" data-outcome="' + outcome + '">'
+        + escapeHtml(data.message || data.error || data.content || data.status || outcome) + '</span>';
       if (data.session_id) {
         el.innerHTML += ' <span class="activity-session-id">session: ' + escapeHtml(data.session_id) + '</span>';
       }
       break;
+    }
     default:
       el.innerHTML = '<span class="activity-status">' + escapeHtml(JSON.stringify(data)) + '</span>';
   }

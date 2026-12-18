@@ -321,6 +321,12 @@ never establishes a match. The browser retains 500 live events per job and
 clears the buffer after 60 seconds of inactivity following a result. The
 visible rows keep their IDs until the view is replaced.
 
+For `job_result` and `job_tool_result`, an explicit `success` boolean takes
+precedence over `status`. Missing or unrecognized outcomes display as unknown.
+External-worker results persist `content`, `status` and `success` together.
+When history and a live result share an `event_id`, Activity shows one row
+with the stored detail, whichever arrives first.
+
 Live provider reasoning is off by default. Set `ENGINE_V2_STREAM_REASONING=true`
 (or `1`) to emit it on the gateway only; browser and TUI clients then receive
 an immediate snapshot followed by at most one snapshot every 300 ms per LLM

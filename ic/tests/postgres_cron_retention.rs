@@ -99,6 +99,73 @@ async fn cleanup_owner(db: &Arc<dyn Database>, owner: &str) {
     }
 }
 
+/// WI#1217: replay a tick spanning the Activity ID upgrade through the real
+/// gateway. Even a user with workspace read access cannot read another job.
+#[tokio::test]
+async fn tick_activity_keeps_legacy_and_stamped_results_owner_scoped() -> anyhow::Result<()> {
+    use std::collections::HashMap;
+
+    use lunarwing::channels::web::auth::{MultiAuthState, UserIdentity};
+    use lunarwing::channels::web::server::start_server;
+    use lunarwing::channels::web::test_helpers::TestGatewayBuilder;
+    use serde_json::json;
+
+    let db = test_backend().await;
+    let owner = fresh_owner("activity");
+    let job = tick_row(Uuid::new_v4(), &owner, "activity", 0);
+    db.save_sandbox_job(&job).await?;
+    let legacy = json!({"content": "done", "event_id": "worker"});
+    db.save_job_event(job.id, "result", &legacy).await?;
+    let id = format!("{:019}-{}", Utc::now().timestamp_micros(), Uuid::new_v4());
+    let result = json!({"content": "done", "status": "completed", "success": true});
+    let mut stamped = result.clone();
+    stamped["_lw_activity_id"] = json!(id);
+    db.save_job_event(job.id, "result", &stamped).await?;
+
+    let token = Uuid::new_v4().to_string();
+    let other_token = Uuid::new_v4().to_string();
+    let auth = MultiAuthState::multi(HashMap::from([
+        (
+            token.clone(),
+            UserIdentity {
+                user_id: owner.clone(),
+                workspace_read_scopes: vec![],
+            },
+        ),
+        (
+            other_token.clone(),
+            UserIdentity {
+                user_id: fresh_owner("other"),
+                workspace_read_scopes: vec![owner.clone()],
+            },
+        ),
+    ]));
+    let mut state = TestGatewayBuilder::new().user_id(owner.clone()).build();
+    Arc::get_mut(&mut state).expect("fresh gateway").store = Some(db.clone());
+    let addr = start_server("127.0.0.1:0".parse()?, state, auth.into()).await?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let url = format!("http://{addr}/api/jobs/{}/events", job.id);
+    let denied = client.get(&url).bearer_auth(other_token).send().await?;
+    assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);
+    let body: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    cleanup_owner(&db, &owner).await;
+    assert_eq!(body["job_id"], job.id.to_string());
+    let events = &body["events"];
+    assert_eq!(events.as_array().map(Vec::len), Some(2));
+    assert!(events[0]["event_id"].is_null());
+    assert_eq!(events[0]["data"], legacy);
+    assert_eq!(events[1]["event_id"], id);
+    assert_eq!(events[1]["data"], result);
+    Ok(())
+}
+
 /// The FK refuses an event for a job row that does not exist, and the
 /// cascade delete removes a tick row together with its events so the FK
 /// never dangles — the two invariants retention depends on (WI#370:
