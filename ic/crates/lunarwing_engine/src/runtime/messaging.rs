@@ -59,6 +59,11 @@ pub enum ThreadFailureKind {
     /// Treated like `MaxIterations` by retry policies: notify, never
     /// auto-retry — each retried fire would spend a fresh budget.
     BudgetExhausted,
+    /// A run was cut off by an engine restart while work it had already
+    /// performed could not be proven complete (WI#1215). Unlike a plain
+    /// interruption this never earns an automatic retry: the prior effects
+    /// are unknown, so re-running could duplicate them.
+    Interrupted,
     Orchestrator,
     Unknown,
 }
