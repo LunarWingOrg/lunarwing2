@@ -1332,6 +1332,11 @@
 9eb912c6951b8158daf96e8615692ff78c22002b:ic/src/orchestrator/harness.rs:private-key:2908
 9eb912c6951b8158daf96e8615692ff78c22002b:ic/src/orchestrator/harness.rs:private-key:2913
 9ee45274c4b22c88825526209339937a33c7c884:.gitlab/scripts/install-pg-tls-kex-test-server.sh:generic-api-key:24
+a869af343dc8a81399f1a3f11e58beea787f278d:ic/vendor/cranelift-assembler-x64/.cargo-checksum.json:generic-api-key:1
+a869af343dc8a81399f1a3f11e58beea787f278d:ic/vendor/cranelift-entity/.cargo-checksum.json:generic-api-key:1
+a869af343dc8a81399f1a3f11e58beea787f278d:ic/vendor/wasmtime-environ/.cargo-checksum.json:generic-api-key:1
+a869af343dc8a81399f1a3f11e58beea787f278d:ic/vendor/wasmtime-wasi/.cargo-checksum.json:generic-api-key:1
+a869af343dc8a81399f1a3f11e58beea787f278d:ic/vendor/wasmtime/.cargo-checksum.json:generic-api-key:1
 a930c5904555adcf9dc551e12dda807d5b35255b:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:22
 a930c5904555adcf9dc551e12dda807d5b35255b:ic/scripts/tests/test_darkirc_h3_analyzer.py:generic-api-key:23
 aa96ba405425255df91227faeb881e67b959e85b:lunarwing_mt_onboard/secrets_tests.py:generic-api-key:92
