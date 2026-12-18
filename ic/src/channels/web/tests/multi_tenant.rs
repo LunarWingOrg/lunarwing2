@@ -689,7 +689,11 @@ mod jobs_isolation {
     #[tokio::test]
     async fn default_activity_page_reports_has_more_exactly() -> anyhow::Result<()> {
         const DEFAULT_PAGE: usize = 500;
-        for (total, expect_more) in [(DEFAULT_PAGE - 1, false), (DEFAULT_PAGE, false), (DEFAULT_PAGE + 1, true)] {
+        for (total, expect_more) in [
+            (DEFAULT_PAGE - 1, false),
+            (DEFAULT_PAGE, false),
+            (DEFAULT_PAGE + 1, true),
+        ] {
             let (db, _dir) = test_db().await;
             let job = make_sandbox_job("alice", "job default page");
             db.save_sandbox_job(&job).await?;
@@ -1288,11 +1292,7 @@ mod jobs_isolation {
 
     /// Same as [`get_job_endpoint`], with a caller-chosen body cap: a default
     /// 500-row page does not fit the 16 KiB helper limit.
-    async fn get_job_endpoint_large(
-        app: Router,
-        uri: &str,
-        limit: usize,
-    ) -> serde_json::Value {
+    async fn get_job_endpoint_large(app: Router, uri: &str, limit: usize) -> serde_json::Value {
         let req = Request::builder()
             .uri(uri)
             .header("Authorization", "Bearer tok-alice")
