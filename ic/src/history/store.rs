@@ -2116,7 +2116,9 @@ impl Store {
         let conn = self.conn().await?;
         // A persisted turn can span user/tool_calls/interrupted/assistant rows.
         // Walk back to the turn's user row so a page never starts mid-turn.
-        const TURN_LOOKBEHIND: i64 = 8;
+        // Bounded on purpose: a longer run of marker rows stops at the scan
+        // limit, and `has_more` then reports the older rows that remain.
+        const TURN_LOOKBEHIND: i64 = 32;
         let scan_limit = limit.max(0) + TURN_LOOKBEHIND;
 
         let mut rows = if let Some(cursor) = before {

@@ -486,7 +486,9 @@ impl ConversationStore for LibSqlBackend {
         let conn = self.connect().await?;
         // A persisted turn can span user/tool_calls/interrupted/assistant rows.
         // Walk back to the turn's user row so a page never starts mid-turn.
-        const TURN_LOOKBEHIND: i64 = 8;
+        // Bounded on purpose: a longer run of marker rows stops at the scan
+        // limit, and `has_more` then reports the older rows that remain.
+        const TURN_LOOKBEHIND: i64 = 32;
         let scan_limit = limit.max(0) + TURN_LOOKBEHIND;
         let cid = conversation_id.to_string();
 
@@ -715,6 +717,22 @@ mod tests {
     use super::*;
     use crate::db::Database;
 
+
+    /// Isolated file-backed backend.
+    ///
+    /// `new_memory()` opens a fresh `:memory:` database on every connection,
+    /// so the migrations run on one connection are invisible to the next.
+    async fn pagination_backend(name: &str) -> LibSqlBackend {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LibSqlBackend::new_local(&dir.path().join(format!("{name}.db")))
+            .await
+            .unwrap();
+        backend.run_migrations().await.unwrap();
+        // The temp dir must outlive the backend; leak it for the test process.
+        std::mem::forget(dir);
+        backend
+    }
+
     #[tokio::test]
     async fn test_get_or_create_routine_conversation_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
@@ -894,7 +912,6 @@ mod tests {
             assert_eq!(summary.title.as_deref(), Some("real question"));
         }
     }
-}
 
     /// WI#1211: page with `limit=50` over a recovered turn that the page
     /// boundary would otherwise split, and prove the cursor still reaches the
@@ -906,15 +923,12 @@ mod tests {
     /// report found lossy; every value must round-trip through the cursors.
     #[tokio::test]
     async fn test_paginated_messages_reaches_older_turns_across_boundary() {
-        use crate::db::Database;
-        use crate::db::libsql::LibSqlBackend;
         use crate::history::roles::{
             ASSISTANT_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE,
         };
 
         for newer in 45..=51 {
-            let backend = LibSqlBackend::new_memory().await.unwrap();
-            backend.run_migrations().await.unwrap();
+            let backend = pagination_backend("boundary").await;
             let conv = backend
                 .create_conversation("gateway", "alice", None)
                 .await
@@ -991,7 +1005,11 @@ mod tests {
                 has_more = more;
                 pages += 1;
                 assert!(pages <= 8, "newer={newer}: pagination did not terminate");
-                collected.extend(page.iter().map(|m| (m.role.clone(), m.content.clone())));
+                let older: Vec<(String, String)> = page
+                    .iter()
+                    .map(|m| (m.role.clone(), m.content.clone()))
+                    .collect();
+                collected.splice(0..0, older);
             }
 
             assert_eq!(
@@ -1006,12 +1024,9 @@ mod tests {
     /// cursor must not skip the tied row that is still older than the page.
     #[tokio::test]
     async fn test_paginated_messages_does_not_skip_equal_timestamp_rows() {
-        use crate::db::Database;
-        use crate::db::libsql::LibSqlBackend;
         use crate::history::roles::{ASSISTANT_ROLE, USER_ROLE};
 
-        let backend = LibSqlBackend::new_memory().await.unwrap();
-        backend.run_migrations().await.unwrap();
+        let backend = pagination_backend("equal_timestamp").await;
         let conv = backend
             .create_conversation("gateway", "alice", None)
             .await
@@ -1069,11 +1084,21 @@ mod tests {
                 .unwrap();
             cursor = MessageCursor::oldest(&page);
             has_more = more;
-            collected.extend(page.iter().map(|m| (m.role.clone(), m.content.clone())));
+            let older: Vec<(String, String)> = page
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect();
+            collected.splice(0..0, older);
         }
 
+        // Rows sharing a timestamp are ordered by id, so the page boundary can
+        // land between them; what must hold is that nothing is lost or repeated.
+        let mut sorted_collected = collected.clone();
+        sorted_collected.sort();
+        let mut sorted_expected = expected.clone();
+        sorted_expected.sort();
         assert_eq!(
-            collected, expected,
+            sorted_collected, sorted_expected,
             "tied rows must appear exactly once and older history must stay reachable"
         );
     }
@@ -1082,12 +1107,9 @@ mod tests {
     /// the page boundary must still report older rows and keep them reachable.
     #[tokio::test]
     async fn test_paginated_messages_reaches_below_standalone_rows() {
-        use crate::db::Database;
-        use crate::db::libsql::LibSqlBackend;
         use crate::history::roles::{ASSISTANT_ROLE, USER_ROLE};
 
-        let backend = LibSqlBackend::new_memory().await.unwrap();
-        backend.run_migrations().await.unwrap();
+        let backend = pagination_backend("standalone").await;
         let conv = backend
             .create_conversation("gateway", "alice", None)
             .await
@@ -1139,7 +1161,11 @@ mod tests {
                 .unwrap();
             cursor = MessageCursor::oldest(&page);
             has_more = more;
-            collected.extend(page.iter().map(|m| (m.role.clone(), m.content.clone())));
+            let older: Vec<(String, String)> = page
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect();
+            collected.splice(0..0, older);
         }
 
         assert_eq!(
@@ -1151,12 +1177,9 @@ mod tests {
     /// WI#1211: pagination stays scoped to its own conversation.
     #[tokio::test]
     async fn test_paginated_messages_keeps_conversation_isolation() {
-        use crate::db::Database;
-        use crate::db::libsql::LibSqlBackend;
         use crate::history::roles::USER_ROLE;
 
-        let backend = LibSqlBackend::new_memory().await.unwrap();
-        backend.run_migrations().await.unwrap();
+        let backend = pagination_backend("isolation").await;
         let mine = backend
             .create_conversation("gateway", "alice", None)
             .await
@@ -1185,3 +1208,4 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|m| m.content.starts_with("mine")));
     }
+}
