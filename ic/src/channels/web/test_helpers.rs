@@ -15,6 +15,17 @@ use crate::channels::web::server::{GatewayState, PerUserRateLimiter, RateLimiter
 use crate::channels::web::sse::SseManager;
 use crate::channels::web::ws::WsConnectionTracker;
 
+#[cfg(any(test, feature = "integration"))]
+pub use crate::channels::web::util::build_turns_from_db_messages;
+
+// The libSQL unit tests and PostgreSQL integration target compile the same
+// fixtures in their test crates. Keep assertions out of the library build.
+#[cfg(all(test, feature = "libsql"))]
+use crate as app;
+#[cfg(all(test, feature = "libsql"))]
+#[path = "../../../tests/support/history_pagination.rs"]
+pub(crate) mod history_pagination;
+
 /// Builder for constructing a [`GatewayState`] with sensible test defaults.
 ///
 /// Every optional field defaults to `None` and can be overridden via builder

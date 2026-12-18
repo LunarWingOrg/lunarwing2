@@ -1709,6 +1709,38 @@ pub struct ConversationMessage {
     pub created_at: DateTime<Utc>,
 }
 
+/// Exclusive history boundary. The id identifies a row, not its sort position.
+///
+/// Both stores resolve the id to write order within this conversation and
+/// timestamp. Without an id the entire timestamp is excluded (legacy clients
+/// and the Engine V2 history import cutoff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: Option<Uuid>,
+}
+
+impl MessageCursor {
+    pub fn new(created_at: DateTime<Utc>, id: Uuid) -> Self {
+        Self {
+            created_at,
+            id: Some(id),
+        }
+    }
+
+    pub fn before_timestamp(created_at: DateTime<Utc>) -> Self {
+        Self {
+            created_at,
+            id: None,
+        }
+    }
+
+    /// Cursor of the oldest message of a page, i.e. where the next page starts.
+    pub fn oldest(messages: &[ConversationMessage]) -> Option<Self> {
+        messages.first().map(|m| Self::new(m.created_at, m.id))
+    }
+}
+
 #[cfg(feature = "postgres")]
 impl Store {
     /// Ensure a conversation row exists for a given UUID.
@@ -1762,7 +1794,7 @@ impl Store {
                     (SELECT LEFT(m2.content, 100)
                      FROM conversation_messages m2
                      WHERE m2.conversation_id = c.id AND m2.role = 'user'
-                     ORDER BY m2.created_at ASC
+                     ORDER BY m2.created_at ASC, m2.write_order ASC
                      LIMIT 1
                     ) AS title
                 FROM conversations c
@@ -1822,7 +1854,7 @@ impl Store {
                     (SELECT LEFT(m2.content, 100)
                      FROM conversation_messages m2
                      WHERE m2.conversation_id = c.id AND m2.role = 'user'
-                     ORDER BY m2.created_at ASC
+                     ORDER BY m2.created_at ASC, m2.write_order ASC
                      LIMIT 1
                     ) AS title
                 FROM conversations c
@@ -2070,31 +2102,42 @@ impl Store {
         Ok(row.and_then(|r| r.get::<_, Option<String>>(0)))
     }
 
-    /// Load messages for a conversation with cursor-based pagination.
-    ///
-    /// Returns `(messages_oldest_first, has_more)`.
-    /// Pass `before` as a cursor to load older messages.
+    /// Load a turn-aligned page, oldest first, and whether older rows exist.
     pub async fn list_conversation_messages_paginated(
         &self,
         conversation_id: Uuid,
-        before: Option<DateTime<Utc>>,
+        before: Option<MessageCursor>,
         limit: i64,
     ) -> Result<(Vec<ConversationMessage>, bool), DatabaseError> {
         let conn = self.conn().await?;
-        // A persisted turn can span user/tool_calls/interrupted/assistant rows.
-        // Fetch enough look-behind to avoid splitting its oldest boundary.
-        let fetch_limit = limit + 4;
+        crate::history::pagination::message_page(before, limit, |cursor, size| {
+            Self::message_batch(&conn, conversation_id, cursor, size)
+        })
+        .await
+    }
 
-        let rows = if let Some(before_ts) = before {
+    async fn message_batch(
+        conn: &deadpool_postgres::Client,
+        conversation_id: Uuid,
+        before: Option<MessageCursor>,
+        limit: i64,
+    ) -> Result<Vec<ConversationMessage>, DatabaseError> {
+        // The scalar subquery returns NULL for a timestamp-only or missing
+        // anchor: equal timestamps are then excluded, earlier ones still pass.
+        let rows = if let Some(cursor) = before {
             conn.query(
                 r#"
                 SELECT id, role, content, created_at
                 FROM conversation_messages
-                WHERE conversation_id = $1 AND created_at < $2
-                ORDER BY created_at DESC
-                LIMIT $3
+                WHERE conversation_id = $1
+                  AND (created_at, write_order) < ($2, (
+                      SELECT write_order FROM conversation_messages
+                      WHERE conversation_id = $1 AND created_at = $2 AND id = $3
+                  ))
+                ORDER BY created_at DESC, write_order DESC
+                LIMIT $4
                 "#,
-                &[&conversation_id, &before_ts, &fetch_limit],
+                &[&conversation_id, &cursor.created_at, &cursor.id, &limit],
             )
             .await?
         } else {
@@ -2103,38 +2146,23 @@ impl Store {
                 SELECT id, role, content, created_at
                 FROM conversation_messages
                 WHERE conversation_id = $1
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, write_order DESC
                 LIMIT $2
                 "#,
-                &[&conversation_id, &fetch_limit],
+                &[&conversation_id, &limit],
             )
             .await?
         };
 
-        let mut take_count = (rows.len() as i64).min(limit) as usize;
-        while take_count > 0 && take_count < rows.len() {
-            let oldest_role: String = rows[take_count - 1].get("role");
-            if oldest_role == crate::history::roles::USER_ROLE {
-                break;
-            }
-            take_count += 1;
-        }
-        let has_more = rows.len() > take_count;
-
-        // Rows come newest-first from DB; reverse so caller gets oldest-first
-        let mut messages: Vec<ConversationMessage> = rows
+        Ok(rows
             .iter()
-            .take(take_count)
             .map(|r| ConversationMessage {
                 id: r.get("id"),
                 role: r.get("role"),
                 content: r.get("content"),
                 created_at: r.get("created_at"),
             })
-            .collect();
-        messages.reverse();
-
-        Ok((messages, has_more))
+            .collect())
     }
 
     /// Merge a single key into a conversation's metadata JSONB.
@@ -2178,7 +2206,7 @@ impl Store {
                 SELECT id, role, content, created_at
                 FROM conversation_messages
                 WHERE conversation_id = $1
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, write_order ASC
                 "#,
                 &[&conversation_id],
             )

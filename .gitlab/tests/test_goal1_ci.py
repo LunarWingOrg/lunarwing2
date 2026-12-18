@@ -345,6 +345,7 @@ class FullValidationTests(unittest.TestCase):
         original = self.merged[job]["script"]
         for target in (
             "postgres_cron_retention",
+            "postgres_history_pagination",
             "job_estimate_postgres",
             "db_tls_kex_policy",
         ):

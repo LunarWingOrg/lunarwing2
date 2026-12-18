@@ -133,6 +133,11 @@ pub struct HistoryResponse {
     /// Cursor for the next page (ISO8601 timestamp of the oldest message returned).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_timestamp: Option<String>,
+    /// Id of the oldest message returned. Send it back as `before_id` together
+    /// with `oldest_timestamp` so rows sharing that timestamp stay reachable
+    /// (WI#1211).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_message_id: Option<String>,
     /// Pending tool approval that needs user action (re-rendered on thread switch).
     ///
     /// Populated from the legacy in-memory session turns, or from the Engine V2
