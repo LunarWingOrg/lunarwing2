@@ -1286,16 +1286,23 @@ def record_final_text_model_recovery(state, response, goal, context):
 
 
 def consume_final_text_recovery(state):
-    """Report a delivered ladder retry on the forced final-text turn."""
+    """Report a delivered ladder retry on the forced final-text turn.
+
+    Returns whether a pending retry was actually consumed, mirroring
+    activate_delivered_recovery, so the caller can gate the post-success
+    checkpoint on it (WI#1219). A value-less return made that guard dead
+    code: the side effects landed but the checkpoint never ran.
+    """
     recovery = ensure_failure_recovery(state)
     pending = recovery.get("pending_model_error")
     if not isinstance(pending, dict):
-        return
+        return False
     recovery["pending_model_error"] = None
     recovery["model_recovery_attempts"] = 0
     __emit_event__("model_recovery", failure_kind=pending.get("kind", "internal"),
                    recovery_state="recovered",
                    attempt=recovery.get("model_recovery_total_attempts", 0))
+    return True
 
 
 def model_failure_result(state, response):
