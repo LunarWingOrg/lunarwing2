@@ -197,9 +197,9 @@ fn importable_entries(rows: Vec<crate::history::ConversationMessage>) -> Vec<Con
                 &row.content,
                 row.created_at,
             )),
-            ConversationRole::Assistant | ConversationRole::Notice => {
-                Some(ConversationEntry::imported_agent(&row.content, row.created_at))
-            }
+            ConversationRole::Assistant | ConversationRole::Notice => Some(
+                ConversationEntry::imported_agent(&row.content, row.created_at),
+            ),
             ConversationRole::ToolCalls | ConversationRole::Marker | ConversationRole::Unknown => {
                 None
             }
@@ -248,7 +248,11 @@ mod tests {
         let contents: Vec<&str> = entries.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(
             contents,
-            ["user content", "assistant content", "mission_notice content"]
+            [
+                "user content",
+                "assistant content",
+                "mission_notice content"
+            ]
         );
         assert!(matches!(
             entries[0].sender,

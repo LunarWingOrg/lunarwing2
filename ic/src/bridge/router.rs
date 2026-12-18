@@ -10354,8 +10354,9 @@ pub(crate) mod tests {
         assert_eq!(
             turns
                 .iter()
-                .filter(|turn| turn.response.as_deref()
-                    == Some("**[daily-review]** mission complete"))
+                .filter(
+                    |turn| turn.response.as_deref() == Some("**[daily-review]** mission complete")
+                )
                 .count(),
             1,
             "the notice must be visible exactly once"
