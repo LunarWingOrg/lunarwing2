@@ -169,8 +169,10 @@ pgvector = { version = "0.4", features = ["postgres"], optional = true }
 # RUSTSEC-2026-0587 (>=48.0.10), and RUSTSEC-2026-0567/0573 (>=48.0.9).
 # WI#1048: 48.0.11 clears the 2026-12-04 wasmtime batch (RUSTSEC-2026-0633
 # through -0648). Keep wasmtime and wasmtime-wasi on the same release.
-wasmtime = { version = "48.0.11", features = ["component-model"] }
-wasmtime-wasi = "48.0.11"  # WASI support for component model
+# WI#1220: 48.0.12 clears the 2026-12-18 batch (RUSTSEC-2026-0691 through
+# -0693); 48.0.11 is the last affected release on the 48.x line.
+wasmtime = { version = "48.0.12", features = ["component-model"] }
+wasmtime-wasi = "48.0.12"  # WASI support for component model
 wasmparser = "0.220"  # WASM binary parsing for validation
 
 # Cryptography for secrets management
