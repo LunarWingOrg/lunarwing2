@@ -115,6 +115,10 @@ fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Op
             job_id: job_id.to_string(),
             tool_name: text("tool_name", "unknown"),
             output: text("output", ""),
+            // WI#1214: the emitter states the outcome explicitly; carry it so
+            // the live stream matches the persisted event. `None` stays
+            // unknown — never inferred from the output preview.
+            success: data.get("success").and_then(|v| v.as_bool()),
         }),
         "status" => Some(SseEvent::JobStatus {
             job_id: job_id.to_string(),
@@ -123,6 +127,7 @@ fn job_sse_event(job_id: &str, event_type: &str, data: &serde_json::Value) -> Op
         "result" => Some(SseEvent::JobResult {
             job_id: job_id.to_string(),
             status: text("status", "completed"),
+            success: data.get("success").and_then(|v| v.as_bool()),
             session_id: data
                 .get("session_id")
                 .and_then(|v| v.as_str())
