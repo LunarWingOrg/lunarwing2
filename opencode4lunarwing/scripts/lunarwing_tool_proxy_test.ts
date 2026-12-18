@@ -73,8 +73,27 @@ function restoreEnv(): void {
   else process.env.LUNARWING_TOOL_PROXY_TIMEOUT_MS = savedProxyTimeout
 }
 
-async function settle(ms = 100): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms))
+// WI#1212: a fixed timer races the request — the client writes in the async
+// connect callback, so a valid request can miss a 100 ms window and the suite
+// then asserts on zero frames (CI job 242836, line 320). Wait for the OWNING
+// fake hub to record the send with a bounded deadline instead. The wait is
+// `>= count`, so the exact-count assertions that follow still fail on a
+// duplicate frame, and a frame that never arrives fails here with a
+// diagnostic rather than silently.
+const FRAME_WAIT_DEADLINE_MS = 5_000
+const FRAME_WAIT_POLL_MS = 25
+
+async function waitForFrames(hub: FakeHubSocket, count: number, what: string): Promise<void> {
+  const deadline = Date.now() + FRAME_WAIT_DEADLINE_MS
+  while (hub.sent.length < count) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `timed out after ${FRAME_WAIT_DEADLINE_MS} ms waiting for ${what}: ` +
+          `hub recorded ${hub.sent.length} frame(s), expected at least ${count}`,
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, FRAME_WAIT_POLL_MS))
+  }
 }
 
 // ── call: emits a hub-bound tool_call frame and routes the reply by call_id ──
@@ -89,7 +108,7 @@ async function settle(ms = 100): Promise<void> {
     name: "memory_read",
     arguments: { path: "notes/x.md" },
   })
-  await settle()
+  await waitForFrames(hub, 1, "task-1's tool_call frame")
   assert.equal(hub.sent.length, 1)
   const frame = JSON.parse(hub.sent[0]) as { type: string; payload: Record<string, unknown> }
   assert.equal(frame.type, "tool_call")
@@ -130,7 +149,7 @@ async function settle(ms = 100): Promise<void> {
   assert.ok(handle)
 
   const responsePromise = ipcRequest(handle.socketPath, { op: "list" })
-  await settle()
+  await waitForFrames(hub, 1, "task-2's tool_list frame")
   assert.equal(hub.sent.length, 1)
   const frame = JSON.parse(hub.sent[0]) as { type: string; payload: Record<string, unknown> }
   assert.equal(frame.type, "tool_list")
@@ -224,7 +243,7 @@ async function settle(ms = 100): Promise<void> {
     name: "memory_read",
     arguments: {},
   })
-  await settle()
+  await waitForFrames(hubA, 1, "task-4's tool_call frame on the owning hub")
   assert.equal(hubA.sent.length, 1)
 
   // A reply arriving on the WRONG hub socket must not resolve the call.
@@ -254,7 +273,7 @@ async function settle(ms = 100): Promise<void> {
     name: "memory_read",
     arguments: {},
   })
-  await settle()
+  await waitForFrames(hub, 1, "task-5's tool_call frame before close")
   assert.equal(hub.sent.length, 1)
   handle.close()
   const response = await responsePromise
@@ -316,7 +335,7 @@ async function settle(ms = 100): Promise<void> {
       name: "memory_read",
       arguments: {},
     })
-    await settle()
+    await waitForFrames(hub, 1, "task-drop's tool_call frame before dropping the hub socket")
     assert.equal(hub.sent.length, 1)
     relay.dropHubSocket(hub)
     const response = await responsePromise
