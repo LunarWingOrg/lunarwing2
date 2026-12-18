@@ -4501,6 +4501,105 @@ FINAL(ok)
     }
 
     #[test]
+    fn bare_completion_verbs_and_status_words_claim_their_action() {
+        // WI#1218: a clause whose only completion signal is a bare past-tense
+        // verb, or a success status word after a named operation, must be
+        // judged against that action's recorded bit.
+        let all_false = r#"{"memory_write": False, "memory_read": False, "memory_search": False, "memory_list": False, "memory_tree": False, "memory_delete": False}"#;
+        let all_true = r#"{"memory_write": True, "memory_read": True, "memory_search": True, "memory_list": True, "memory_tree": True, "memory_delete": True}"#;
+        for text in [
+            "Memory written to the store.",
+            "Wrote the memory entry.",
+            "memory_write completed.",
+            "Memory read back fine.",
+            "Searched memory for the config.",
+            "Deleted the stale entry from memory.",
+        ] {
+            let failed = format!(r#"signals_claimed_tool_success({text:?}, {all_false})"#);
+            assert!(eval_python_bool(&failed), "{text:?} after every action failed");
+            let succeeded = format!(r#"signals_claimed_tool_success({text:?}, {all_true})"#);
+            assert!(!eval_python_bool(&succeeded), "{text:?} after every action succeeded");
+        }
+        // Every named operation asserts itself through a status word, with
+        // and without markdown wrappers around the name.
+        for (name, status) in [
+            ("memory_write", "completed"),
+            ("memory_read", "completed"),
+            ("memory_search", "completed"),
+            ("memory_list", "completed"),
+            ("memory_tree", "completed"),
+            ("memory_delete", "completed"),
+            ("memory_write", "succeeded"),
+            ("`memory_read`", "succeeded"),
+            ("**memory_write**", "completed"),
+        ] {
+            let action = name.trim_matches(|c| c == '`' || c == '*');
+            let text = format!("{name} {status}.");
+            let failed = format!(
+                r#"signals_claimed_tool_success({text:?}, {{"{action}": False}})"#
+            );
+            assert!(eval_python_bool(&failed), "{text:?} after its own action failed");
+            let succeeded = format!(
+                r#"signals_claimed_tool_success({text:?}, {{"{action}": True}})"#
+            );
+            assert!(!eval_python_bool(&succeeded), "{text:?} after its own action succeeded");
+        }
+        // A separate sentence is judged against its own operation, so a
+        // period or a newline can no longer hide a failed half of a
+        // two-operation answer.
+        for separator in [". ", "\n", "; ", ", "] {
+            let text = format!(
+                "I successfully read with memory_read{separator}I wrote the memory entry."
+            );
+            let expr = format!(
+                r#"signals_claimed_tool_success({text:?}, {{"memory_read": True, "memory_write": False}})"#
+            );
+            assert!(eval_python_bool(&expr), "{text:?} after the write failed");
+        }
+    }
+
+    #[test]
+    fn truthful_failure_and_intent_reports_stay_supported() {
+        // WI#1218: the bare-verb claim must not turn a truthful failure
+        // report, an intent or an instruction into an unsupported claim.
+        let write_failed = r#"{"memory_write": False}"#;
+        for text in [
+            "I never wrote the memory entry.",
+            "I did not write the memory entry.",
+            "I could not write the memory entry.",
+            "memory_write failed.",
+            "memory_write did not complete.",
+            "memory_write is available.",
+            "I will write the memory entry next.",
+            "I could not read the memory entry.",
+        ] {
+            let expr = format!(r#"signals_claimed_tool_success({text:?}, {write_failed})"#);
+            assert!(!eval_python_bool(&expr), "{text:?}");
+        }
+        // Ordinary-turn callers keep the stricter tool-mention gate.
+        for text in [
+            "Wrote the memory entry.",
+            "memory_write completed.",
+            "Deleted the stale entry from memory.",
+        ] {
+            let expr = format!(r#"signals_claimed_tool_success({text:?})"#);
+            assert!(!eval_python_bool(&expr), "{text:?}");
+        }
+        // A blanket verb match would reject truthful reports, so the bare
+        // verb still needs a memory mention.
+        for text in [
+            "Wrote the entry.",
+            "Deleted the stale entry.",
+            "Read the file.",
+        ] {
+            let expr = format!(
+                r#"signals_claimed_tool_success({text:?}, {{"memory_write": False, "memory_delete": False, "memory_read": False}})"#
+            );
+            assert!(!eval_python_bool(&expr), "{text:?}");
+        }
+    }
+
+    #[test]
     fn structured_action_result_normalizer_runs_in_monty() {
         assert!(eval_python_bool(
             r#"is_gate_result({"action_name": "null", "output": None}) == False"#

@@ -4124,6 +4124,98 @@ mod tests {
         }
     }
 
+    // WI#1218: a bare completion verb or a status word after a named
+    // operation is a claim of that action, so the forced answer must be
+    // judged against that action's own bit, including after a transient
+    // retry of the text-only request.
+    #[tokio::test]
+    async fn nudged_warning_judges_bare_verbs_and_status_words_per_action() {
+        let bare = "Wrote the memory entry.";
+        let named = "memory_write completed.";
+        let separate =
+            "I successfully read with memory_read. I wrote the memory entry.";
+        let negated = "I never wrote the memory entry.";
+        // (write_failed, read_failed, claim, supported)
+        for (write_failed, read_failed, claim, supported) in [
+            (true, false, bare, false),
+            (false, false, bare, true),
+            (true, false, named, false),
+            (false, false, named, true),
+            (false, true, separate, false),
+            (false, false, separate, true),
+            (true, false, negated, true),
+        ] {
+            for retry in [false, true] {
+                let mut replies = vec![
+                    Ok(action_batch_response(&[
+                        ("memory_write", "write"),
+                        ("memory_read", "read"),
+                    ])),
+                    Ok(text_response("Let me check the workspace path first.")),
+                ];
+                if retry {
+                    replies.push(Err(EngineError::Llm {
+                        kind: ModelFailureKind::Transient,
+                        reason: "temporary outage".into(),
+                    }));
+                }
+                replies.push(Ok(text_response(&format!("FINAL({claim})"))));
+                let llm = Arc::new(ScriptedLlm::new(replies));
+                let config = ThreadConfig {
+                    max_iterations: 1,
+                    ..ThreadConfig::default()
+                };
+                let (mut exec, _tx) =
+                    make_loop_with_llm(llm.clone(), vec![], config).await;
+                exec.effects = Arc::new(MockEffects::new(
+                    vec![
+                        ActionDef {
+                            name: "memory_write".into(),
+                            ..test_action()
+                        },
+                        ActionDef {
+                            name: "memory_read".into(),
+                            ..test_action()
+                        },
+                    ],
+                    vec![
+                        Ok(ActionResult {
+                            call_id: "write".into(),
+                            action_name: "memory_write".into(),
+                            output: serde_json::json!({"ok": !write_failed}),
+                            is_error: write_failed,
+                            duration: Duration::from_millis(1),
+                        }),
+                        Ok(ActionResult {
+                            call_id: "read".into(),
+                            action_name: "memory_read".into(),
+                            output: serde_json::json!({"ok": !read_failed}),
+                            is_error: read_failed,
+                            duration: Duration::from_millis(1),
+                        }),
+                    ],
+                ));
+                let result = exec.run().await.unwrap();
+                if supported {
+                    assert!(
+                        matches!(
+                            &result,
+                            ThreadOutcome::Completed { response: Some(answer) } if answer == claim
+                        ),
+                        "write_failed={write_failed} read_failed={read_failed} retry={retry} claim={claim}: {result:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(result, ThreadOutcome::MaxIterations),
+                        "write_failed={write_failed} read_failed={read_failed} retry={retry} claim={claim}: {result:?}"
+                    );
+                }
+                assert_forced_after_warning(&llm.text_only(), 1, retry);
+                assert_checkpoints_cleared(&exec.thread);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn nudged_warning_rejects_non_answers_without_reopening_work() {
         for reply in [
