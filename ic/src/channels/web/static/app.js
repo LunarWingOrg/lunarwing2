@@ -655,7 +655,7 @@ function connectSSE() {
     // Emoting mascot: play the emotes parsed server-side from this reply.
     window.LunarMascot?.onAgentEvent?.('response', { emotes: data.emotes || [] });
     const independent = isIndependentReplyEvent(data);
-    if (independent && data.thread_id) rememberLiveNotice(data.thread_id, data.content);
+    if (independent && data.thread_id && !rememberLiveNotice(data.thread_id, data)) return;
     if (!independent && data.thread_id) {
       markResponseRendered(data.thread_id);
       bumpLiveEpoch(data.thread_id);
@@ -2484,13 +2484,20 @@ function questionKey(question) {
 
 // History has no client_turn_id. An older question (even with the same answer)
 // cannot stand in for a local send. Require its submitted text and a new
-// question timestamp at/after the send; when evidence is absent, render SSE.
+// question timestamp at/after the send for direct reply-deduplication evidence.
+// Progress never depends on this browser/server text and clock comparison.
 function isPendingClientQuestion(threadId, question) {
   const pending = _pendingClientTurnByThread.get(threadId);
   return !!pending && !!question
     && question.user_input === pending.content
     && Date.parse(question.started_at) >= pending.sentAt
     && questionKey(question) !== questionKey(pending.previousQuestion);
+}
+
+function isEarlierClientQuestion(threadId, question) {
+  const pending = _pendingClientTurnByThread.get(threadId);
+  return !!pending?.previousQuestion
+    && questionKey(question) === questionKey(pending.previousQuestion);
 }
 
 // Remember what a fresh page says about the foreground turn. Only a fresh page
@@ -2512,9 +2519,10 @@ function recordForegroundQuestion(threadId, question, hasMore) {
 function reconcileForegroundTurn(threadId) {
   const question = _foregroundQuestionByThread.get(threadId);
   if (!question) return;
-  // A queued local send may not be in history yet. An older terminal row
-  // must not discard its live work.
-  if (_pendingClientTurnByThread.has(threadId) && !isPendingClientQuestion(threadId, question)) {
+  // Only the known pre-send question is too old to settle a queued local send.
+  // Progress follows the server question's state, independently of the stricter
+  // reply-deduplication check (server clocks and attachment text can differ).
+  if (isEarlierClientQuestion(threadId, question)) {
     if (_streamSnapshots.has(threadId)) getOrCreateStreamingMessage(threadId);
     return;
   }
@@ -2528,6 +2536,7 @@ function reconcileForegroundTurn(threadId) {
     return;
   }
   _streamSnapshots.delete(threadId);
+  _pendingClientTurnByThread.delete(threadId);
 }
 
 // Arm the single-shot guard when a page already shows the answer of the turn
@@ -2540,10 +2549,12 @@ function armPageSettledReply(threadId, question, previousQuestion) {
   _pageSettledReply = null;
   if (!question || !question.response) return;
   const pending = _pendingClientTurnByThread.get(threadId);
+  const observedTransition = isPendingTurn(previousQuestion)
+    && questionKey(previousQuestion) === questionKey(question)
+    && !isEarlierClientQuestion(threadId, question);
   if (pending) {
-    if (!isPendingClientQuestion(threadId, question)) return;
-  } else if (!isPendingTurn(previousQuestion)
-      || questionKey(previousQuestion) !== questionKey(question)) {
+    if (!isPendingClientQuestion(threadId, question) && !observedTransition) return;
+  } else if (!observedTransition) {
     return;
   }
   _pageSettledReply = {
@@ -2580,16 +2591,25 @@ function isIndependentReplyEvent(data) {
 }
 
 function noticeKey(turn) {
+  if (turn.notice_id) return 'id:' + turn.notice_id;
   return JSON.stringify([turn.started_at, turn.response]);
 }
 
-function rememberLiveNotice(threadId, content) {
+function rememberLiveNotice(threadId, data) {
   const notices = _liveNoticesByThread.get(threadId) || [];
+  const knownRows = _historyNoticeKeysByThread.get(threadId);
+  const noticeId = data.notice_id || null;
+  if (noticeId && (knownRows?.has(noticeKey(data))
+      || notices.some((notice) => notice.noticeId === noticeId))) return false;
   notices.push({
-    content,
-    knownRows: new Set(_historyNoticeKeysByThread.get(threadId) || []),
+    content: data.content,
+    noticeId,
+    // Unknown is different from an observed empty page. The first page may
+    // contain older equal-text rows that were never on screen (BEF-2).
+    knownRows: knownRows ? new Set(knownRows) : null,
   });
   _liveNoticesByThread.set(threadId, notices);
+  return true;
 }
 
 function reconcileLiveNotices(threadId, turns, fragment) {
@@ -2598,12 +2618,20 @@ function reconcileLiveNotices(threadId, turns, fragment) {
     const key = noticeKey(turn);
     const occurrence = occurrences.get(key) || 0;
     occurrences.set(key, occurrence + 1);
-    return { content: turn.response, key: JSON.stringify([key, occurrence]) };
+    return {
+      content: turn.response,
+      noticeId: turn.notice_id || null,
+      key: turn.notice_id ? key : JSON.stringify([key, occurrence]),
+    };
   });
   const claimed = new Set();
   const remaining = (_liveNoticesByThread.get(threadId) || []).filter((notice) => {
-    const row = rows.find((row) => row.content === notice.content
-      && !notice.knownRows.has(row.key) && !claimed.has(row.key));
+    // Shared identity is authoritative even on the very first page and when
+    // that page already contains a notice broadcast during the request.
+    const row = notice.noticeId
+      ? rows.find((row) => row.noticeId === notice.noticeId)
+      : notice.knownRows && rows.find((row) => !row.noticeId && row.content === notice.content
+        && !notice.knownRows.has(row.key) && !claimed.has(row.key));
     if (!row) return true;
     claimed.add(row.key);
     return false;
@@ -2613,6 +2641,7 @@ function reconcileLiveNotices(threadId, turns, fragment) {
   const knownRows = new Set(rows.map((row) => row.key));
   _historyNoticeKeysByThread.set(threadId, knownRows);
   remaining.forEach((notice) => {
+    if (!notice.knownRows) notice.knownRows = new Set();
     knownRows.forEach((key) => notice.knownRows.add(key));
     fragment.appendChild(createMessageElement('assistant', notice.content));
   });

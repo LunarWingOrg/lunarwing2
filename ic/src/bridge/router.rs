@@ -4475,6 +4475,9 @@ async fn handle_mission_notification(
     };
 
     let full_text = format_mission_notification(&notif.mission_name, text);
+    // Allocate before broadcast, persist only after acceptance. SSE and history
+    // can then distinguish identical notices regardless of arrival order.
+    let notice_id = uuid::Uuid::new_v4();
     let mut seen_channels = HashSet::new();
     let mut first_accepted: Option<(String, String)> = None;
 
@@ -4519,6 +4522,7 @@ async fn handle_mission_notification(
         // The gateway's broadcast requires a thread id and pushes the SSE
         // itself, unlike every other channel; other channels get plain text.
         let mut response = OutgoingResponse::text(outbound_text.clone());
+        response.metadata = serde_json::json!({ "notice_id": notice_id });
         if channel_name.eq_ignore_ascii_case("gateway") {
             response = response.in_thread(notif.thread_id.to_string());
         }
@@ -4561,9 +4565,11 @@ async fn handle_mission_notification(
     {
         sse.broadcast_for_user(
             &notif.user_id,
-            AppEvent::Response {
+            crate::channels::web::types::SseEvent::Response {
                 content: accepted_text.clone(),
                 thread_id: notif.thread_id.to_string(),
+                notice_id: Some(notice_id),
+                emotes: crate::channels::web::emote::emote_names(&accepted_text),
             },
         );
     }
@@ -4583,7 +4589,7 @@ async fn handle_mission_notification(
             .await
     {
         let _ = db
-            .add_conversation_message(conv_id, MISSION_NOTICE_ROLE, &accepted_text)
+            .add_conversation_message_with_id(conv_id, notice_id, MISSION_NOTICE_ROLE, &accepted_text)
             .await;
     }
 }
@@ -10284,7 +10290,7 @@ pub(crate) mod tests {
         use crate::testing::RecordingBroadcastChannel;
 
         let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
-        let (channel, _captures) = RecordingBroadcastChannel::new("gateway");
+        let (channel, captures) = RecordingBroadcastChannel::new("gateway");
         manager.add(Box::new(channel)).await;
         let (db, _temp) = crate::testing::test_db().await;
         let conv_id = db
@@ -10317,6 +10323,16 @@ pub(crate) mod tests {
         );
         assert_eq!(turns.len(), 2, "notice must stay an independent event");
         assert!(turns[0].response.is_none(), "notice answered a question");
+        let broadcasts = captures.lock().await;
+        assert_eq!(broadcasts.len(), 1);
+        let notice_id = uuid::Uuid::parse_str(
+            broadcasts[0].1.metadata["notice_id"]
+                .as_str()
+                .expect("broadcast notice identity"),
+        )
+        .expect("notice UUID");
+        assert_eq!(turns[1].notice_id, Some(notice_id));
+        drop(broadcasts);
         assert_eq!(
             turns[1].response.as_deref(),
             Some("**[daily-review]** mission complete")

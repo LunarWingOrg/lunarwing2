@@ -160,6 +160,17 @@ rollback build or restore a compatible backup: a V28-only binary can reject
 the newer migration in `refinery_schema_history` at startup.
 libSQL V29 indexes the existing order and leaves message rows unchanged.
 
+### Preallocated notice identities (WI#1216)
+
+`ConversationStore::add_conversation_message_with_id` inserts a server-generated
+UUID allocated before a mission notice is broadcast. Both backends retain that
+UUID as the existing `conversation_messages.id`; no schema migration is needed.
+The gateway carries it as optional `notice_id` in SSE and standalone notice
+history rows so equal-text notices remain distinct during reconnect.
+Persistence still happens only after a channel accepts delivery. Duplicate IDs
+fail insertion, never overwrite an existing message. Older clients ignore the
+additive field; ordinary message insertion still allocates its own UUID.
+
 ## Study-Notes knowledge store (v2.0.6)
 
 The `WorkspaceStore` sub-trait carries three multi-scope knowledge methods

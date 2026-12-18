@@ -176,6 +176,23 @@ async fn respond_carries_correlation_from_incoming_metadata() {
 }
 
 #[tokio::test]
+async fn broadcast_notice_identity_is_not_a_user_turn_correlation() {
+    let gateway = gateway();
+    let mut events = subscribe(&gateway.state().sse);
+    let notice_id = Uuid::new_v4();
+    let mut response = OutgoingResponse::text("same notice").in_thread(THREAD);
+    response.metadata = json!({ "notice_id": notice_id });
+    gateway.broadcast(USER, response).await.expect("broadcast");
+    let event = next_event(&mut events).await;
+    assert_eq!(event.correlation, None);
+    let payload = serde_json::to_value(&event.event).expect("payload");
+    assert_eq!(payload["notice_id"], notice_id.to_string());
+    assert_eq!(payload["type"], "response");
+    assert!(payload.get("message_id").is_none());
+    assert!(payload.get("client_turn_id").is_none());
+}
+
+#[tokio::test]
 async fn turn_finished_follows_correlated_response() {
     let gateway = gateway();
     let sse = Arc::clone(&gateway.state().sse);

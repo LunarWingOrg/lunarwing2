@@ -162,6 +162,7 @@ fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessag
         turn_number,
         user_input: msg.content.clone(),
         response: None,
+        notice_id: None,
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
         completed_at: None,
@@ -177,6 +178,7 @@ fn standalone_turn(turn_number: usize, msg: &crate::history::ConversationMessage
         turn_number,
         user_input: String::new(),
         response: Some(msg.content.clone()),
+        notice_id: is_notice_role(&msg.role).then_some(msg.id),
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
         completed_at: Some(msg.created_at.to_rfc3339()),
@@ -470,6 +472,8 @@ mod tests {
         // The notice is visible exactly once, as an independent event.
         assert_eq!(turns[1].user_input, "");
         assert_eq!(turns[1].response.as_deref(), Some(NOTICE_TEXT));
+        assert_eq!(turns[1].notice_id, Some(messages[1].id));
+        assert_eq!(turns[0].notice_id, None);
         assert!(turns[1].tool_calls.is_empty());
         assert_eq!(
             turns

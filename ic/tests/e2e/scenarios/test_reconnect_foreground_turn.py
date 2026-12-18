@@ -32,8 +32,8 @@ def _question(state="Processing", **overrides):
     return turn
 
 
-def _notice(number):
-    return {
+def _notice(number, **overrides):
+    turn = {
         "turn_number": number,
         "user_input": "",
         "response": f"notice {number}",
@@ -42,6 +42,8 @@ def _notice(number):
         "completed_at": "2026-12-18T10:00:05Z",
         "tool_calls": [],
     }
+    turn.update(overrides)
+    return turn
 
 
 def _page(turns, has_more=False):
@@ -127,6 +129,7 @@ _DRIVER = """
 async (spec) => {
   const container = document.getElementById('chat-messages');
   const realFetch = window.fetch;
+  const sending = spec.send !== undefined && spec.send !== null;
   let sentBody = null;
   window.__pages = spec.pages.map((p) => p.body);
   window.__heldOnce = false;
@@ -190,7 +193,7 @@ async (spec) => {
     flushStreamBuffer();
     _streamBuffer = 'suffix';
   };
-  if (spec.stream && !spec.send) startStream();
+  if (spec.stream && !sending) startStream();
 
   // A page that is already on screen before the scenario's own load.
   if (spec.preload) {
@@ -202,14 +205,20 @@ async (spec) => {
     window.__pages = spec.pages.map((p) => p.body);
   }
 
-  if (spec.send) {
+  if (sending) {
     document.getElementById('chat-input').value = spec.send;
+    if (spec.image) {
+      const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+      stagedImages = [{ media_type: 'image/png', data, dataUrl: 'data:image/png;base64,' + data }];
+    }
     const sentAt = Date.now();
     sendMessage();
-    // The server row is newer than the send; never guess the generated turn ID.
-    for (const body of window.__pages) {
+    // The browser and server clocks need not agree.
+    for (const body of [...window.__pages, ...(spec.refresh || [])]) {
       for (const turn of body.turns) {
-        if (turn.started_at === '$sent') turn.started_at = new Date(sentAt + 100).toISOString();
+        if (turn.started_at === '$sent') {
+          turn.started_at = new Date(sentAt + (spec.serverOffset ?? 100)).toISOString();
+        }
       }
     }
     if (spec.stream) startStream();
@@ -536,8 +545,9 @@ async def test_notice_preserves_history_only_pending_indicator(gateway_page, sta
 
 
 @pytest.mark.parametrize("equal_timestamps", [True, False])
+@pytest.mark.parametrize("preload", [True, False])
 async def test_live_notice_occurrences_survive_stale_pages_until_persisted(
-    gateway_page, equal_timestamps,
+    gateway_page, equal_timestamps, preload,
 ):
     old = _notice(1)
     first_new = {**old, "started_at": old["started_at"] if equal_timestamps else "2026-12-18T10:00:06Z"}
@@ -546,7 +556,7 @@ async def test_live_notice_occurrences_survive_stale_pages_until_persisted(
     result = await gateway_page.evaluate(
         _DRIVER,
         {
-            "preload": _page([pending, old]),
+            "preload": _page([pending, old]) if preload else None,
             "hold": True,
             "pages": [{"body": _page([pending, old])}],
             "duringLoad": [
@@ -567,6 +577,126 @@ async def test_live_notice_occurrences_survive_stale_pages_until_persisted(
         assert snapshot["assistants"] == ["notice 1"] * 3
         assert snapshot["thinking"] is not None
         assert snapshot["responseRendered"] is False
+
+
+def _server_question(state, image=False, content="the question"):
+    if image:
+        content += (
+            '\n\n<attachments>\n<attachment index="1" type="image" '
+            'filename="image.png" mime="image/png">\n'
+            '[Image attached — sent as visual content]\n</attachment>\n</attachments>'
+        )
+    return _question(
+        state, user_input=content, started_at="$sent",
+        response="the answer" if state == "Completed" else None,
+    )
+
+
+@pytest.mark.parametrize("state", PENDING_STATES + ["Completed", "Failed", "Interrupted"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("image,offset", [(False, 100), (False, -1000), (True, 100), (True, -1000)])
+async def test_progress_uses_server_state_without_later_sse(
+    gateway_page, state, stream, image, offset,
+):
+    history = _page([_server_question(state, image), _notice(1)])
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "send": "the question",
+            "image": image,
+            "serverOffset": offset,
+            "stream": stream,
+            "pages": [{"body": history}],
+            "refresh": [history, history],
+        },
+    )
+
+    for snapshot in [result["loaded"], *result["refreshed"]]:
+        assert snapshot["responseRendered"] is False
+        assert snapshot["assistants"].count("notice 1") == 1
+        if state in PENDING_STATES:
+            assert snapshot["streaming"] is stream
+            assert snapshot["live"] == ("rendered suffix" if stream else None)
+            assert (snapshot["thinking"] is not None) is (not stream)
+        else:
+            assert snapshot["live"] is None
+            assert snapshot["thinking"] is None
+            assert snapshot["streaming"] is False
+            assert snapshot["snapshotKept"] is False
+
+
+@pytest.mark.parametrize("state", ["Completed", "Failed", "Interrupted"])
+@pytest.mark.parametrize("image,offset,content", [
+    (False, -1000, "the question"), (True, 100, "the question"), (True, -1000, ""),
+])
+async def test_observed_question_transition_settles_progress_without_sse(
+    gateway_page, state, image, offset, content,
+):
+    terminal = _page([_server_question(state, image, content), _notice(1)])
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "send": content, "image": image, "serverOffset": offset, "stream": True,
+            "pages": [{"body": _page([_server_question("Processing", image, content), _notice(1)])}],
+            "refresh": [terminal, terminal],
+        },
+    )
+
+    assert result["loaded"]["streaming"] is True
+    for snapshot in result["refreshed"]:
+        assert snapshot["live"] is None
+        assert snapshot["thinking"] is None
+        assert snapshot["streaming"] is False
+        assert snapshot["snapshotKept"] is False
+
+
+@pytest.mark.parametrize("preload", [False, True])
+@pytest.mark.parametrize("stored_during_request", [False, True])
+@pytest.mark.parametrize("equal_timestamps", [False, True])
+async def test_notice_identity_survives_first_page_and_both_persistence_orders(
+    gateway_page, preload, stored_during_request, equal_timestamps,
+):
+    old = _notice(1, notice_id="00000000-0000-0000-0000-000000000001")
+    new = _notice(
+        1, notice_id="00000000-0000-0000-0000-000000000002",
+        started_at=old["started_at"] if equal_timestamps else "2026-12-18T10:00:06Z",
+    )
+    pending = _question()
+    initial = _page([pending, old] + ([new] if stored_during_request else []))
+    persisted = _page([pending, old, new])
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "preload": _page([pending, old]) if preload else None,
+            "hold": True,
+            "pages": [{"body": initial}],
+            "duringLoad": [{"type": "response", "data": {
+                "thread_id": "T1", "content": "notice 1", "notice_id": new["notice_id"],
+            }}],
+            "refresh": [initial, persisted, persisted],
+        },
+    )
+
+    for snapshot in [result["loaded"], *result["refreshed"]]:
+        assert snapshot["assistants"] == ["notice 1", "notice 1"]
+        assert snapshot["thinking"] is not None
+        assert snapshot["responseRendered"] is False
+
+
+async def test_notice_already_in_history_does_not_duplicate_its_late_event(gateway_page):
+    notice = _notice(1, notice_id="00000000-0000-0000-0000-000000000002")
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "pages": [{"body": _page([_question(), notice])}],
+            "afterLoad": [{"type": "response", "data": {
+                "thread_id": "T1", "content": "notice 1", "notice_id": notice["notice_id"],
+            }}],
+        },
+    )
+    assert result["end"]["assistants"] == ["notice 1"]
+    assert result["end"]["thinking"] is not None
+    assert result["end"]["responseRendered"] is False
 
 
 async def test_uncorrelated_notice_does_not_end_the_foreground_turn(gateway_page):
