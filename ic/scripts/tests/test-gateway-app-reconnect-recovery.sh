@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(process.argv[2], 'utf8');
 const names = ['connectSSE', 'isCurrentThread', 'loadHistory', 'loadPendingGates',
+  'liveEpoch', 'bumpLiveEpoch',
   'renderPendingGates', 'rememberPendingGate', 'forgetPendingGate',
   'showApproval', 'humanizeToolName', 'queryByDataAttribute', 'handleAuthRequired',
   'handleAuthCompleted', 'showAuthCard', 'removeAuthCard', 'getAuthOverlay', 'getAuthCard',
@@ -17,6 +18,13 @@ const functions = names.map(name => {
   assert(match, `missing shipped function ${name}`);
   return match[0];
 }).join('\n');
+// Load the production bookkeeping declarations and helpers together so history
+// recovery uses the same dependencies as the browser, rather than stubbed logic.
+const foreground = source.slice(
+  source.indexOf('const _foregroundQuestionByThread ='),
+  source.indexOf('function loadHistory('),
+);
+assert(foreground.includes('function removeHistorySkeleton('));
 
 class Element {
   constructor(fragment = false) {
@@ -84,6 +92,7 @@ function harness() {
     _pendingGateRequestSequence: 0, _pendingGateRevision: 0, _pendingGateRetryTimer: null, _pendingGates: new Map(),
     _resolvedGateRequests: new Set(), _historyRequestSequence: 0,
     _streamingThreadId: null, _streamSnapshots: new Map(), _chatAutoScroll: true, _responseRenderedAt: new Map(),
+    _liveEpochByThread: new Map(),
     _connectionLostTimer: null, _connectionLostAt: null, _reconnectAttempts: 0, isRestarting: false,
     hasMore: false, oldestTimestamp: null, loadingOlder: false, unreadThreads: new Map(),
     apiFetch(url, options) { return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })); },
@@ -97,7 +106,7 @@ function harness() {
     'scheduleChatScrollToBottom', 'removeScrollSpinner', 'finalizeActivityGroup',
     'debouncedLoadThreads', 'refreshCurrentSettingsTab', 'clearStreamingSnapshot',
     'enableChatInput', 'showToast', 'loadExtensions']) context[name] = () => {};
-  vm.runInContext(functions, context);
+  vm.runInContext(foreground + '\n' + functions, context);
   return { context, requests,
     authCard: () => document.querySelector('.auth-card'),
     cards: () => chat.children.filter(child => child.className === 'approval-card'),

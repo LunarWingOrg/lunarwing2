@@ -39,15 +39,16 @@ HEADED=1 pytest tests/e2e/scenarios/test_connection.py -v
 
 ## Architecture
 
-The prompt-editor browser regressions serve the committed static UI through
-Playwright routing and need no daemon build or LLM. Run them from `ic/` after
-the Python/Chromium setup above:
+The prompt-editor and foreground-reconnect browser regressions serve the
+committed static UI through Playwright routing and need no daemon build or LLM.
+Run them from `ic/` after the Python/Chromium setup above:
 
 ```bash
 pytest -c tests/e2e/pyproject.toml tests/e2e/scenarios/test_prompt_editor.py -q
+pytest -c tests/e2e/pyproject.toml tests/e2e/scenarios/test_reconnect_foreground_turn.py -q
 ```
 
-Their backend counterpart is the real authenticated router/database suite
+The prompt editor's backend counterpart is the real authenticated router/database suite
 `channels::web::tests::multi_tenant::prompt_handlers` in the Rust library tests.
 
 Tests start two subprocesses:

@@ -203,6 +203,7 @@ delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
         create_conversation( &self, channel: &str, user_id: &str, thread_id: Option<&str>, ) -> Result<Uuid, DatabaseError>;
         touch_conversation(&self, id: Uuid) -> Result<(), DatabaseError>;
         add_conversation_message( &self, conversation_id: Uuid, role: &str, content: &str, ) -> Result<Uuid, DatabaseError>;
+        add_conversation_message_with_id( &self, conversation_id: Uuid, id: Uuid, role: &str, content: &str, ) -> Result<Uuid, DatabaseError>;
         add_conversation_message_if_empty( &self, conversation_id: Uuid, role: &str, content: &str, ) -> Result<bool, DatabaseError>;
         ensure_conversation( &self, id: Uuid, channel: &str, user_id: &str, thread_id: Option<&str>, source_channel: Option<&str>, ) -> Result<bool, DatabaseError>;
         list_conversations_with_preview( &self, user_id: &str, channel: &str, limit: i64, ) -> Result<Vec<ConversationSummary>, DatabaseError>;
@@ -713,6 +714,22 @@ impl SandboxStore for FaultingSettingsDb {
 #[cfg(all(test, feature = "libsql"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn notice_identity_survives_every_database_decorator() {
+        let (inner, _dir) = crate::testing::test_db().await;
+        let decorators: [Box<dyn Database>; 3] = [
+            Box::new(RecordingDb::new(inner.clone())),
+            Box::new(FaultingSettingsDb::new(inner.clone(), "test:")),
+            Box::new(RecordingSettingsDb::new(inner)),
+        ];
+        for db in decorators {
+            crate::channels::web::test_helpers::history_pagination::assert_preallocated_notice_identity(
+                db.as_ref(),
+            )
+            .await;
+        }
+    }
 
     /// WI#375 DR-2 / MR !1669 review IK-6: an attempt is recorded even when
     /// the inner write fails (no agent_jobs row, so the job_events FK refuses

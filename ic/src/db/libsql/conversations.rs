@@ -117,8 +117,18 @@ impl ConversationStore for LibSqlBackend {
         role: &str,
         content: &str,
     ) -> Result<Uuid, DatabaseError> {
+        self.add_conversation_message_with_id(conversation_id, Uuid::new_v4(), role, content)
+            .await
+    }
+
+    async fn add_conversation_message_with_id(
+        &self,
+        conversation_id: Uuid,
+        id: Uuid,
+        role: &str,
+        content: &str,
+    ) -> Result<Uuid, DatabaseError> {
         let conn = self.connect().await?;
-        let id = Uuid::new_v4();
         let now = fmt_ts(&Utc::now());
         conn.execute(
                 "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -717,6 +727,12 @@ mod tests {
             .unwrap();
         }
         conv
+    }
+
+    #[tokio::test]
+    async fn test_preallocated_notice_identity_reaches_history() {
+        let (_dir, db) = pagination_backend().await;
+        history::assert_preallocated_notice_identity(db.as_ref()).await;
     }
 
     #[tokio::test]

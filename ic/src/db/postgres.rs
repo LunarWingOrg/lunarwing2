@@ -95,6 +95,18 @@ impl ConversationStore for PgBackend {
             .await
     }
 
+    async fn add_conversation_message_with_id(
+        &self,
+        conversation_id: Uuid,
+        id: Uuid,
+        role: &str,
+        content: &str,
+    ) -> Result<Uuid, DatabaseError> {
+        self.store
+            .add_conversation_message_with_id(conversation_id, id, role, content)
+            .await
+    }
+
     async fn add_conversation_message_if_empty(
         &self,
         conversation_id: Uuid,

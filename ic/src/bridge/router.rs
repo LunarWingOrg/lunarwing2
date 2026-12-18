@@ -3,6 +3,8 @@
 pub(crate) mod auth;
 #[cfg(test)]
 mod estimation_tests;
+#[cfg(all(test, feature = "libsql"))]
+mod mission_notice_tests;
 mod outcome;
 #[cfg(all(test, feature = "libsql"))]
 mod project_recovery_tests;
@@ -4461,6 +4463,70 @@ fn format_mission_notification(mission_name: &str, text: &str) -> String {
     }
 }
 
+async fn transform_mission_notification(
+    notif: &lunarwing_engine::MissionNotification,
+    hooks: &crate::hooks::HookRegistry,
+    channel_name: &str,
+    full_text: &str,
+) -> Option<String> {
+    let transform_event = crate::hooks::HookEvent::ResponseTransform {
+        user_id: notif.user_id.clone(),
+        thread_id: notif.thread_id.to_string(),
+        response: full_text.to_string(),
+        channel: Some(channel_name.to_string()),
+        policy_scope: Some(notif.user_id.clone()),
+    };
+    let transformed_text = match hooks.run(&transform_event).await {
+        Err(error) => {
+            tracing::warn!(channel = %channel_name, %error, "TransformResponse hook blocked mission notification");
+            return None;
+        }
+        Ok(crate::hooks::HookOutcome::Continue {
+            modified: Some(content),
+        }) => content,
+        _ => full_text.to_string(),
+    };
+    let event = crate::hooks::HookEvent::Outbound {
+        user_id: notif.user_id.clone(),
+        channel: channel_name.to_string(),
+        content: transformed_text.clone(),
+        thread_id: Some(notif.thread_id.to_string()),
+        policy_scope: Some(notif.user_id.clone()),
+    };
+    match hooks.run(&event).await {
+        Err(error) => {
+            tracing::warn!(channel = %channel_name, %error, "BeforeOutbound hook blocked mission notification");
+            None
+        }
+        Ok(crate::hooks::HookOutcome::Continue {
+            modified: Some(content),
+        }) => Some(content),
+        _ => Some(transformed_text),
+    }
+}
+
+async fn mission_notice_conversation(
+    db: Option<&Arc<dyn Database>>,
+    user_id: &str,
+    channel: &str,
+) -> Option<uuid::Uuid> {
+    match db?
+        .get_or_create_assistant_conversation(user_id, channel)
+        .await
+    {
+        Ok(id) => Some(id),
+        Err(error) => {
+            warn!(%channel, %error, "failed to resolve mission notice history destination");
+            None
+        }
+    }
+}
+
+struct AcceptedMissionNotice {
+    content: String,
+    conversation_id: Option<uuid::Uuid>,
+}
+
 /// Deliver a mission thread outcome to the mission's notify_channels.
 async fn handle_mission_notification(
     notif: &lunarwing_engine::MissionNotification,
@@ -4475,51 +4541,37 @@ async fn handle_mission_notification(
     };
 
     let full_text = format_mission_notification(&notif.mission_name, text);
+    // Allocate before broadcast, persist only after acceptance. SSE and history
+    // can then distinguish identical notices regardless of arrival order.
+    let notice_id = uuid::Uuid::new_v4();
     let mut seen_channels = HashSet::new();
-    let mut first_accepted: Option<(String, String)> = None;
+    let mut first_accepted: Option<AcceptedMissionNotice> = None;
+    let mut gateway_accepted = false;
 
     for channel_name in &notif.notify_channels {
         if !seen_channels.insert(channel_name.as_str()) {
             continue;
         }
-        let transform_event = crate::hooks::HookEvent::ResponseTransform {
-            user_id: notif.user_id.clone(),
-            thread_id: notif.thread_id.to_string(),
-            response: full_text.clone(),
-            channel: Some(channel_name.clone()),
-            policy_scope: Some(notif.user_id.clone()),
+        let Some(outbound_text) =
+            transform_mission_notification(notif, hooks, channel_name, &full_text).await
+        else {
+            continue;
         };
-        let transformed_text = match hooks.run(&transform_event).await {
-            Err(error) => {
-                tracing::warn!(channel = %channel_name, %error, "TransformResponse hook blocked mission notification");
-                continue;
+        let is_gateway = channel_name.eq_ignore_ascii_case("gateway");
+        // The first accepting channel owns history. Resolve a gateway's
+        // candidate inbox before it pushes SSE, but write no notice yet.
+        let conversation_id = match &first_accepted {
+            Some(accepted) => accepted.conversation_id,
+            None if is_gateway => {
+                mission_notice_conversation(db, &notif.user_id, channel_name).await
             }
-            Ok(crate::hooks::HookOutcome::Continue {
-                modified: Some(content),
-            }) => content,
-            _ => full_text.clone(),
+            None => None,
         };
-        let event = crate::hooks::HookEvent::Outbound {
-            user_id: notif.user_id.clone(),
-            channel: channel_name.clone(),
-            content: transformed_text.clone(),
-            thread_id: Some(notif.thread_id.to_string()),
-            policy_scope: Some(notif.user_id.clone()),
-        };
-        let outbound_text = match hooks.run(&event).await {
-            Err(error) => {
-                tracing::warn!(channel = %channel_name, %error, "BeforeOutbound hook blocked mission notification");
-                continue;
-            }
-            Ok(crate::hooks::HookOutcome::Continue {
-                modified: Some(content),
-            }) => content,
-            _ => transformed_text,
-        };
-        // The gateway's broadcast requires a thread id and pushes the SSE
-        // itself, unlike every other channel; other channels get plain text.
         let mut response = OutgoingResponse::text(outbound_text.clone());
-        if channel_name.eq_ignore_ascii_case("gateway") {
+        response.metadata = serde_json::json!({
+            "notice_id": notice_id, "conversation_id": conversation_id,
+        });
+        if is_gateway {
             response = response.in_thread(notif.thread_id.to_string());
         }
         match channels
@@ -4527,8 +4579,17 @@ async fn handle_mission_notification(
             .await
         {
             Ok(()) => {
+                gateway_accepted |= is_gateway;
                 if first_accepted.is_none() {
-                    first_accepted = Some((channel_name.clone(), outbound_text));
+                    let conversation_id = if is_gateway {
+                        conversation_id
+                    } else {
+                        mission_notice_conversation(db, &notif.user_id, channel_name).await
+                    };
+                    first_accepted = Some(AcceptedMissionNotice {
+                        content: outbound_text,
+                        conversation_id,
+                    });
                 }
             }
             Err(e) => {
@@ -4542,7 +4603,7 @@ async fn handle_mission_notification(
         }
     }
 
-    let Some((history_channel, accepted_text)) = first_accepted else {
+    let Some(accepted) = first_accepted else {
         // WI#1060: the bus delivered the notice but no channel accepted it.
         // Never record history/SSE as if delivered — hand the text back to the
         // engine's owed-notice stamp so the next boot sweep retries delivery.
@@ -4554,16 +4615,34 @@ async fn handle_mission_notification(
         return;
     };
 
-    // The gateway already pushed the SSE from its broadcast; any other channel
-    // needs the explicit web push so a browser sees the accepted result.
-    if let Some(sse) = sse
-        && !history_channel.eq_ignore_ascii_case("gateway")
-    {
+    finish_mission_notice(
+        notif,
+        notice_id,
+        accepted,
+        sse.filter(|_| !gateway_accepted),
+        db,
+    )
+    .await;
+}
+
+async fn finish_mission_notice(
+    notif: &lunarwing_engine::MissionNotification,
+    notice_id: uuid::Uuid,
+    accepted: AcceptedMissionNotice,
+    sse: Option<&Arc<SseManager>>,
+    db: Option<&Arc<dyn Database>>,
+) {
+    // A gateway anywhere in the accepted list already pushed SSE. Otherwise
+    // mirror the accepted delivery to the same inbox that owns its history.
+    if let Some(sse) = sse {
         sse.broadcast_for_user(
             &notif.user_id,
-            AppEvent::Response {
-                content: accepted_text.clone(),
+            crate::channels::web::types::SseEvent::Response {
+                content: accepted.content.clone(),
                 thread_id: notif.thread_id.to_string(),
+                notice_id: Some(notice_id),
+                conversation_id: accepted.conversation_id,
+                emotes: crate::channels::web::emote::emote_names(&accepted.content),
             },
         );
     }
@@ -4578,13 +4657,17 @@ async fn handle_mission_notification(
     // of whatever turn is still running, orphaning that turn's real answer and
     // tool transcript.
     if let Some(db) = db
-        && let Ok(conv_id) = db
-            .get_or_create_assistant_conversation(&notif.user_id, &history_channel)
+        && let Some(conv_id) = accepted.conversation_id
+        && let Err(error) = db
+            .add_conversation_message_with_id(
+                conv_id,
+                notice_id,
+                MISSION_NOTICE_ROLE,
+                &accepted.content,
+            )
             .await
     {
-        let _ = db
-            .add_conversation_message(conv_id, MISSION_NOTICE_ROLE, &accepted_text)
-            .await;
+        warn!(%conv_id, %notice_id, %error, "failed to persist accepted mission notice");
     }
 }
 
@@ -10284,7 +10367,7 @@ pub(crate) mod tests {
         use crate::testing::RecordingBroadcastChannel;
 
         let manager = std::sync::Arc::new(crate::channels::ChannelManager::new());
-        let (channel, _captures) = RecordingBroadcastChannel::new("gateway");
+        let (channel, captures) = RecordingBroadcastChannel::new("gateway");
         manager.add(Box::new(channel)).await;
         let (db, _temp) = crate::testing::test_db().await;
         let conv_id = db
@@ -10317,6 +10400,24 @@ pub(crate) mod tests {
         );
         assert_eq!(turns.len(), 2, "notice must stay an independent event");
         assert!(turns[0].response.is_none(), "notice answered a question");
+        let broadcasts = captures.lock().await;
+        assert_eq!(broadcasts.len(), 1);
+        assert_eq!(
+            broadcasts[0].1.thread_id.as_deref(),
+            Some(notification.thread_id.to_string().as_str())
+        );
+        assert_eq!(
+            broadcasts[0].1.metadata["conversation_id"],
+            conv_id.to_string()
+        );
+        let notice_id = uuid::Uuid::parse_str(
+            broadcasts[0].1.metadata["notice_id"]
+                .as_str()
+                .expect("broadcast notice identity"),
+        )
+        .expect("notice UUID");
+        assert_eq!(turns[1].notice_id, Some(notice_id));
+        drop(broadcasts);
         assert_eq!(
             turns[1].response.as_deref(),
             Some("**[daily-review]** mission complete")
