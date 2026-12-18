@@ -25,7 +25,7 @@ function slice(startMarker, endMarker) {
 
 const BUFFER_REGION = slice('const JOB_EVENTS_CAP = 500;', 'const MEMORY_SEARCH_QUERY_MAX_LENGTH');
 const OPEN_REGION = slice('let jobDetailRequestSeq = 0;', 'function closeJobDetail() {');
-const ACTIVITY_REGION = slice('let activityCurrentJobId = null;', 'function sendJobPrompt(jobId, done) {');
+const ACTIVITY_REGION = slice('let activityCurrentJobId = null;', '// --- Routines ---');
 const ESCAPE_REGION = slice('function escapeHtml(str) {', 'function escapeAttr(value) {');
 // The listener block ends with the enclosing function's closing brace.
 const LISTENER_REGION = slice('const jobEventTypes = [', '// Check if an SSE event belongs')

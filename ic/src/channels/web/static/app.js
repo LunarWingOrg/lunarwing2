@@ -4984,9 +4984,12 @@ function clearJobActivity() {
 //              sequence, not an array index, so evicting from the capped buffer
 //              or swapping in a fresh buffer after cleanup cannot make the view
 //              skip or repeat a row.
+//   prompt  - identity of the newest prompt submission made from this view
+//              (WI#1222). A response only acts on the view and the submission
+//              that produced it.
 function newActivityView(jobId) {
   activityViewSeq += 1;
-  return { token: activityViewSeq, jobId: jobId, rendered: 0 };
+  return { token: activityViewSeq, jobId: jobId, rendered: 0, prompt: null };
 }
 
 function isActivityViewCurrent(view) {
@@ -5091,7 +5094,10 @@ function renderJobActivity(container, job) {
       + '<input type="text" id="activity-prompt-input" placeholder="Send follow-up prompt..." />'
       + '<button id="activity-send-btn">Send</button>'
       + '<button id="activity-done-btn" title="Signal done">Done</button>'
-      + '</div>';
+      + '</div>'
+      // A rejection has to survive the Activity filter and a later re-render,
+      // so it lives beside the input rather than inside the terminal.
+      + '<div class="activity-prompt-error" id="activity-prompt-error" role="alert" hidden></div>';
   }
 
   container.innerHTML = html;
@@ -5100,13 +5106,17 @@ function renderJobActivity(container, job) {
 
   const terminal = document.getElementById('activity-terminal');
   const input = document.getElementById('activity-prompt-input');
+  const bar = document.getElementById('activity-input-bar');
   const sendBtn = document.getElementById('activity-send-btn');
   const doneBtn = document.getElementById('activity-done-btn');
+  // One submission handler for all three controls; the handler closes over the
+  // nodes it rendered, so a later view can never be reached through a global ID.
+  const submit = (done) => () => sendJobPrompt(view, { input: input, bar: bar, terminal: terminal }, done);
 
-  if (sendBtn) sendBtn.addEventListener('click', () => sendJobPrompt(job.id, false));
-  if (doneBtn) doneBtn.addEventListener('click', () => sendJobPrompt(job.id, true));
+  if (sendBtn) sendBtn.addEventListener('click', submit(false));
+  if (doneBtn) doneBtn.addEventListener('click', submit(true));
   if (input) input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') sendJobPrompt(job.id, false);
+    if (e.key === 'Enter') submit(false)();
   });
 
   if (!job || !job.id) return;
@@ -5243,25 +5253,60 @@ function refreshActivityTab(jobId) {
   appendNewLiveEvents(terminal, view);
 }
 
-function sendJobPrompt(jobId, done) {
-  const input = document.getElementById('activity-prompt-input');
+// A rejection stays readable beside the input, whatever the Activity filter is
+// set to. The terminal row is a local notice: it is not in /api/jobs/{id}/events
+// and the next re-render would drop it.
+function showActivityPromptError(view, nodes, message) {
+  if (!isActivityViewCurrent(view) || view.prompt !== nodes.submission) return;
+  const notice = document.getElementById('activity-prompt-error');
+  if (notice && notice.isConnected) {
+    notice.textContent = message;
+    notice.hidden = false;
+  }
+  if (nodes.terminal && nodes.terminal.isConnected) {
+    appendActivityEvent(nodes.terminal, 'status', { message: message });
+  }
+}
+
+// WI#1222: a prompt response may only touch the view and the submission that
+// produced it. Every node is captured when the control is activated, and each
+// callback re-checks both identities before it writes:
+//   - the view token rejects a response that arrives after another job, tab or
+//     re-render replaced the Activity view — including reopening the same job;
+//   - the submission rejects a response from a superseded request;
+//   - the draft is cleared only when it has not been edited since the submit,
+//     so a newer unsent draft survives, even one that retypes the same text.
+function sendJobPrompt(view, nodes, done) {
+  if (!view || !isActivityViewCurrent(view)) return;
+  const input = nodes.input;
   const content = input ? input.value.trim() : '';
   if (!content && !done) return;
 
-  apiFetch('/api/jobs/' + jobId + '/prompt', {
+  const submission = { edits: 0, cleared: false };
+  view.prompt = submission;
+  nodes.submission = submission;
+  // A new submission retires the previous notice; the input is never touched.
+  const notice = document.getElementById('activity-prompt-error');
+  if (notice) {
+    notice.textContent = '';
+    notice.hidden = true;
+  }
+  if (input) input.addEventListener('input', () => { submission.edits += 1; });
+
+  apiFetch('/api/jobs/' + view.jobId + '/prompt', {
     method: 'POST',
     body: { content: content || '(done)', done: done },
   }).then(() => {
-    if (input) input.value = '';
-    if (done) {
-      const bar = document.getElementById('activity-input-bar');
-      if (bar) bar.innerHTML = '<span class="activity-status">Done signal sent</span>';
+    if (!isActivityViewCurrent(view) || view.prompt !== submission) return;
+    if (input && input.isConnected && submission.edits === 0) {
+      input.value = '';
+      submission.cleared = true;
+    }
+    if (done && nodes.bar && nodes.bar.isConnected) {
+      nodes.bar.innerHTML = '<span class="activity-status">Done signal sent</span>';
     }
   }).catch((err) => {
-    const terminal = document.getElementById('activity-terminal');
-    if (terminal) {
-      appendActivityEvent(terminal, 'status', { message: 'Failed to send: ' + err.message });
-    }
+    showActivityPromptError(view, nodes, 'Failed to send: ' + err.message);
   });
 }
 
