@@ -241,8 +241,8 @@ async def test_engine_v2_stream_survives_reconnect_and_thread_switch(
     await engine_v2_page.wait_for_function(
         """
         () => {
-          const message = document.querySelector('#chat-messages .message.assistant[data-streaming="true"]');
-          return (message?.textContent || '').includes('engine-v2 long partial');
+          const live = document.querySelector('#chat-messages .activity-live-work[data-streaming="true"] .activity-live-work-output');
+          return (live?.textContent || '').includes('engine-v2 long partial');
         }
         """,
         timeout=2000,
@@ -256,8 +256,8 @@ async def test_engine_v2_stream_survives_reconnect_and_thread_switch(
     await engine_v2_page.wait_for_function(
         """
         () => {
-          const message = document.querySelector('#chat-messages .message.assistant[data-streaming="true"]');
-          return (message?.textContent || '').includes('engine-v2 long partial');
+          const live = document.querySelector('#chat-messages .activity-live-work[data-streaming="true"] .activity-live-work-output');
+          return (live?.textContent || '').includes('engine-v2 long partial');
         }
         """,
         timeout=3000,
