@@ -1940,11 +1940,7 @@ mod tests {
                 serde_json::json!({"success": false}),
                 Some(false),
             ),
-            (
-                "absent outcome",
-                serde_json::json!({}),
-                None,
-            ),
+            ("absent outcome", serde_json::json!({}), None),
             (
                 "unrecognised status",
                 serde_json::json!({"status": "weird"}),
@@ -2011,7 +2007,9 @@ mod tests {
 
         assert!(router.oneshot(req).await.unwrap().status().is_success());
         let (_, _, event) = rx.recv().await.unwrap(); // safety: test
-        let crate::channels::web::types::SseEvent::JobToolResult { success, output, .. } = event
+        let crate::channels::web::types::SseEvent::JobToolResult {
+            success, output, ..
+        } = event
         else {
             panic!("expected JobToolResult event, got {event:?}"); // safety: test
         };
@@ -2050,7 +2048,10 @@ mod tests {
 
         assert!(router.oneshot(req).await.unwrap().status().is_success());
         let (_, _, event) = rx.recv().await.unwrap(); // safety: test
-        let crate::channels::web::types::SseEvent::JobResult { success, status, .. } = event else {
+        let crate::channels::web::types::SseEvent::JobResult {
+            success, status, ..
+        } = event
+        else {
             panic!("expected JobResult event, got {event:?}"); // safety: test
         };
         assert_eq!(status, "error");
@@ -2084,7 +2085,10 @@ mod tests {
 
         assert!(router.oneshot(req).await.unwrap().status().is_success());
         let (_, _, event) = rx.recv().await.unwrap(); // safety: test
-        let crate::channels::web::types::SseEvent::JobResult { success, status, .. } = event else {
+        let crate::channels::web::types::SseEvent::JobResult {
+            success, status, ..
+        } = event
+        else {
             panic!("expected JobResult event, got {event:?}"); // safety: test
         };
         assert_eq!(status, "unknown");

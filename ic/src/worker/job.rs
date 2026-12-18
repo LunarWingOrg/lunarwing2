@@ -1764,11 +1764,16 @@ mod tests {
             "success": false,
             "output": "Tool 'shell' failed (execution failed). Details are not included in this preview.",
         });
-        let Some(SseEvent::JobToolResult { success, .. }) = job_sse_event("job", "tool_result", &failed)
+        let Some(SseEvent::JobToolResult { success, .. }) =
+            job_sse_event("job", "tool_result", &failed)
         else {
             panic!("expected JobToolResult"); // safety: test
         };
-        assert_eq!(success, Some(false), "a failed tool must stay a failure live");
+        assert_eq!(
+            success,
+            Some(false),
+            "a failed tool must stay a failure live"
+        );
 
         let succeeded = serde_json::json!({"tool_name": "shell", "success": true, "output": "ok"});
         let Some(SseEvent::JobToolResult { success, .. }) =
@@ -1782,10 +1787,22 @@ mod tests {
     #[test]
     fn job_sse_event_carries_result_outcome_and_keeps_unknown() {
         for (data, expected) in [
-            (serde_json::json!({"status": "completed", "success": true}), Some(true)),
-            (serde_json::json!({"status": "failed", "success": false}), Some(false)),
-            (serde_json::json!({"status": "stuck", "success": false}), Some(false)),
-            (serde_json::json!({"status": "cancelled", "success": false}), Some(false)),
+            (
+                serde_json::json!({"status": "completed", "success": true}),
+                Some(true),
+            ),
+            (
+                serde_json::json!({"status": "failed", "success": false}),
+                Some(false),
+            ),
+            (
+                serde_json::json!({"status": "stuck", "success": false}),
+                Some(false),
+            ),
+            (
+                serde_json::json!({"status": "cancelled", "success": false}),
+                Some(false),
+            ),
             // An older payload with no outcome must not become a success.
             (serde_json::json!({"status": "completed"}), None),
         ] {
@@ -1799,7 +1816,8 @@ mod tests {
 
     #[test]
     fn terminal_run_outcome_records_once_and_never_from_stuck() {
-        assert_eq!(terminal_run_outcome(JobState::Completed), Some(true));        assert_eq!(terminal_run_outcome(JobState::Failed), Some(false));
+        assert_eq!(terminal_run_outcome(JobState::Completed), Some(true));
+        assert_eq!(terminal_run_outcome(JobState::Failed), Some(false));
         assert_eq!(terminal_run_outcome(JobState::Cancelled), Some(false));
         // Stuck and still-active states defer to a possible recovered run.
         for state in [
