@@ -276,10 +276,52 @@ MEMORY_CLAIM_PHRASES = {
 # break character, or a clause bounded by a coordinating word.
 MEMORY_CLAUSE_BREAK_CHARS = ".;,\n"
 MEMORY_CLAUSE_BREAK_WORDS = ("and", "but", "then", "while", "also", "plus")
-MEMORY_COMPLETION_VERBS = (
-    "wrote", "written", "saved", "created", "added", "updated",
-    "read", "retrieved", "searched", "deleted",
+
+# WI#1218: bare verbs need a memory reference in their clause. For "added"
+# and "updated" only an explicit memory_write resolves the ambiguous verb.
+MEMORY_VERB_ACTIONS = {
+    "wrote": "memory_write",
+    "written": "memory_write",
+    "saved": "memory_write",
+    "created": "memory_write",
+    "added": "memory_write",
+    "updated": "memory_write",
+    "read": "memory_read",
+    "retrieved": "memory_read",
+    "searched": "memory_search",
+    "deleted": "memory_delete",
+}
+
+# A named operation can also assert its own completion without any verb
+# ("memory_write completed."). These keep the gate focused on narrated
+# success: a status word with no operation name never mints a claim.
+MEMORY_SUCCESS_STATUS_WORDS = (
+    "completed", "succeeded", "successful", "successfully",
 )
+MEMORY_FAILURE_STATUS_WORDS = (
+    "failed", "fails", "unsuccessful", "incomplete", "unavailable",
+)
+MEMORY_NEGATION_WORDS = (
+    "not", "never", "no", "nothing", "none", "neither", "nor",
+    "without", "cannot", "can't", "couldn't", "didn't", "don't", "doesn't", "wasn't",
+    "weren't", "hasn't", "haven't", "isn't", "aren't", "won't",
+    "unable", "failed", "fails", "error", "errored",
+)
+
+# Look through auxiliaries and adverbs to find what governs a predicate,
+# e.g. "never actually wrote", "nothing was deleted", "if I had read".
+MEMORY_AUXILIARIES = ("have", "has", "had", "having", "was", "were", "is", "are", "be", "been")
+MEMORY_NON_ASSERTING_WORDS = (
+    "will", "would", "could", "should", "shall", "might", "may", "must",
+    "can", "you", "use", "try", "run", "call", "to",
+)
+MEMORY_CONDITIONAL_WORDS = (
+    "once", "until", "unless", "if", "when", "whenever", "whether", "unsure", "uncertain",
+)
+MEMORY_DETERMINERS = (
+    "the", "a", "an", "this", "that", "these", "those", "my", "our", "your", "their",
+)
+MEMORY_READ_VERBS = ("read", "retrieved", "searched")
 
 
 def memory_claim_clauses(lower):
@@ -311,14 +353,134 @@ def memory_claim_clauses(lower):
     return clauses
 
 
-def starts_shared_completion(words):
-    """Whether a clause starts with a completion verb that can share an adverb."""
-    start = 1 if words and words[0] in ("i", "we") else 0
-    return (
-        start < len(words)
-        and words[start] in MEMORY_COMPLETION_VERBS
-        and ("memory" in words or any(name in words for name in MEMORY_ACTIONS))
+def before_adverbs(words, index):
+    """Look past timing words in both 'later wrote' and 'will later read'."""
+    prev = index - 1
+    while prev >= 0 and (words[prev].endswith("ly")
+                         or words[prev] in ("already", "ever", "even", "just",
+                                            "earlier", "later", "next", "soon")):
+        prev -= 1
+    return prev
+
+
+def asserts_memory_result(words, index):
+    """Check the context immediately governing a verb or named status.
+
+    In "I wrote ... without errors" the qualifier negates errors. Likewise
+    "Using memory_write I saved ..." reports how the save was performed.
+    Neither changes whether the speaker asserts the result.
+    """
+    prev = before_adverbs(words, index)
+    passive = prev >= 0 and words[prev] in ("was", "were", "been")
+    while prev >= 0 and words[prev] in MEMORY_AUXILIARIES:
+        prev = before_adverbs(words, prev)
+    if prev < 0:
+        return True
+    if passive:
+        # Look through modifiers of the subject ("no new memory entries"),
+        # stopping before a separate qualifier such as "with no errors".
+        determiner = prev - 1
+        while determiner >= 0 and words[determiner] in ("new", "additional", "further", "memory"):
+            determiner -= 1
+        if determiner >= 0 and words[determiner] == "no":
+            return False
+    # A new subject ends an instruction ("as you requested I saved ..."),
+    # but can still be conditional ("whether I saved ...").
+    if words[prev] in ("i", "we", "i've", "we've"):
+        prev -= 1
+    elif words[prev] in MEMORY_NEGATION_WORDS or words[prev] in MEMORY_NON_ASSERTING_WORDS:
+        return False
+    if prev < 0:
+        return True
+    if words[prev] in MEMORY_CONDITIONAL_WORDS:
+        return False
+    # "I cannot confirm [that] ..." and "There is no evidence [that] ...".
+    if words[prev] == "that":
+        prev -= 1
+    return not (prev > 0 and words[prev - 1] in MEMORY_NEGATION_WORDS
+                and words[prev] in ("confirm", "verify", "tell", "say", "know",
+                                    "evidence", "proof", "confirmation", "indication"))
+
+
+def describes_memory_object(words, index, prev):
+    """A participle can describe the object before or after its noun."""
+    if prev < 0:
+        return False
+    if words[prev] in MEMORY_DETERMINERS or words[prev] in MEMORY_READ_VERBS:
+        return True
+    # "read the [memory] entry [previously] saved ...". Require the read
+    # verb and its object together. A fresh subject ("I saved") or passive
+    # ("was saved") still needs its own evidence, as does "Memory written".
+    if words[index] not in ("saved", "written", "created", "updated", "added", "deleted"):
+        return False
+    before = prev - 1
+    if before >= 0 and words[before] == "memory":
+        before -= 1
+    if before >= 0 and words[before] in MEMORY_DETERMINERS:
+        before -= 1
+    elif words[prev] not in ("entry", "entries", "note", "notes", "document", "documents"):
+        return False
+    return before >= 0 and words[before] in MEMORY_READ_VERBS
+
+
+def asserts_memory_verb(words, index):
+    """Exclude noun modifiers ("read the saved entry") and negative results."""
+    prev = before_adverbs(words, index)
+    if describes_memory_object(words, index, prev):
+        return False
+    if index + 1 < len(words) and words[index + 1] in ("nothing", "none", "no"):
+        return False
+    if words[index] == "read" and prev >= 0 and words[prev] == "memory":
+        status = index + 1
+        if status < len(words) and words[status] in ("was", "is", "has", "did"):
+            status += 1
+        if status < len(words) and words[status] in MEMORY_FAILURE_STATUS_WORDS + ("not",):
+            return False
+    return asserts_memory_result(words, index)
+
+
+def claimed_actions_need_outcomes(words, share_success):
+    """Collect only asserted results, including the older passive/adverb forms."""
+    claims = []
+    named_write = "memory_write" in words
+    # A path still identifies memory when the clause ends at a file extension.
+    mentions_memory = any(
+        word == "memory" or word.startswith("memory/") or word in MEMORY_ACTIONS
+        for word in words
     )
+    phrase_words = words[:]
+    for index, word in enumerate(words):
+        if word in MEMORY_ACTIONS:
+            if (index + 1 < len(words) and words[index + 1] in MEMORY_SUCCESS_STATUS_WORDS
+                    and asserts_memory_result(words, index)):
+                claims.append(word)
+        elif word in MEMORY_VERB_ACTIONS or word in ("stored", "persisted"):
+            if not asserts_memory_verb(words, index):
+                # Keep a gap so a negated verb cannot match "was deleted"
+                # or join two unrelated words into another claim phrase.
+                phrase_words[index] = ""
+            elif (mentions_memory and word in MEMORY_VERB_ACTIONS
+                  and (word not in ("added", "updated") or named_write)):
+                claims.append(MEMORY_VERB_ACTIONS[word])
+
+    start = 1 if words[0] in ("i", "we") else 0
+    if (share_success and mentions_memory and start < len(words)
+            and phrase_words[start] in MEMORY_VERB_ACTIONS):
+        phrase_words = ["successfully"] + phrase_words[start:]
+    claim_text = " ".join(phrase_words)
+    claims += [name for name, phrases in MEMORY_CLAIM_PHRASES.items()
+               if any(phrase in claim_text for phrase in phrases)]
+    return sorted(set(claims))
+
+
+def paired_claims_are_unsupported(words, claims, memory_outcomes):
+    """Whether any claimed action lacks its own recorded success."""
+    named = [name for name in MEMORY_ACTIONS if name in words]
+    # A verb can name one action while the clause names another, so a
+    # matching operation never vouches for a claim it did not make.
+    if named and not any(name in named for name in claims):
+        return True
+    return any(memory_outcomes.get(name) is not True for name in claims)
 
 
 def unsupported_memory_claim(lower, memory_outcomes):
@@ -330,6 +492,9 @@ def unsupported_memory_claim(lower, memory_outcomes):
     actions, or naming one while mentioning a second, is no longer a
     rejection by itself. Markdown wrappers are ignored in claim words and
     a coordinated completion verb can inherit a preceding ``successfully``.
+    A clause also claims when its only completion signal is a bare past-tense
+    verb or a success status word after a named operation, unless it reports a
+    failure or a refusal instead.
     """
     if memory_outcomes is None:
         # Ordinary turns have no outcome evidence. Keep their original nudge
@@ -342,29 +507,9 @@ def unsupported_memory_claim(lower, memory_outcomes):
     share_success = False
     for clause, share_next in memory_claim_clauses(lower):
         words = [word.strip(".,:;!?()[]{}'`*_") for word in clause.split()]
-        normalized = " ".join(words)
-        claim_text = normalized
-        if share_success and starts_shared_completion(words):
-            start = 1 if words[0] in ("i", "we") else 0
-            claim_text = "successfully " + " ".join(words[start:])
-        # "memory_read succeeded" is a positive claim even without a verb
-        # phrase like "successfully read". A mere mention supplies no claim.
-        for i in range(1, len(words)):
-            name = words[i - 1]
-            if (words[i] == "succeeded" and name in MEMORY_ACTIONS
-                    and memory_outcomes.get(name) is not True):
-                return True
-
-        claims = [name for name, phrases in MEMORY_CLAIM_PHRASES.items()
-                  if any(phrase in claim_text for phrase in phrases)]
-        if claims:
-            named = [name for name in MEMORY_ACTIONS if name in words]
-            if named and not any(name in named for name in claims):
-                return True
-            # A matching named operation cannot vouch for an unnamed claim in
-            # the same clause. Each verb needs its own successful outcome.
-            if any(memory_outcomes.get(name) is not True for name in claims):
-                return True
+        claims = claimed_actions_need_outcomes(words, share_success)
+        if claims and paired_claims_are_unsupported(words, claims, memory_outcomes):
+            return True
         share_success = share_next and "successfully" in words
     return False
 

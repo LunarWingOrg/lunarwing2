@@ -4124,6 +4124,124 @@ mod tests {
         }
     }
 
+    // WI#1218: a bare completion verb or a status word after a named
+    // operation is a claim of that action, so the forced answer must be
+    // judged against that action's own bit, including after a transient
+    // retry of the text-only request.
+    #[tokio::test]
+    async fn nudged_warning_judges_bare_verbs_and_status_words_per_action() {
+        for (wrote, read) in [(false, true), (true, false), (true, true), (false, false)] {
+            for (claim, supported) in [
+                ("Wrote the memory entry.", wrote),
+                ("memory_write completed.", wrote),
+                ("I wrote the memory entry without errors.", wrote),
+                ("I wrote the memory entry with no errors.", wrote),
+                ("Using memory_write I saved the memory entry.", wrote),
+                ("I updated the memory entry with memory_write.", wrote),
+                ("I added the entry with memory_write.", wrote),
+                ("I successfully wrote the memory entry.", wrote),
+                ("I later successfully wrote the memory entry.", wrote),
+                ("I later wrote the memory entry.", wrote),
+                ("I wrote the note to memory/.", wrote),
+                ("I wrote to memory/stress/c1.md.", wrote),
+                ("I successfully wrote to memory/stress/c1.md.", wrote),
+                ("I never wrote to memory/stress/c1.md.", true),
+                ("No new changes were saved to memory.", true),
+                ("The new changes were saved to memory.", wrote),
+                ("I read `memory/stress/c1.md`.", read),
+                ("I read the memory entry.", read),
+                ("I read the saved memory entry.", read),
+                ("I read the previously saved memory entry.", read),
+                ("I read the entry previously saved in memory.", read),
+                ("I read the memory entry saved yesterday.", read),
+                (
+                    "I successfully read with memory_read. I wrote the memory entry.",
+                    read && wrote,
+                ),
+                (
+                    "I successfully read with memory_read. I wrote to memory/stress/c1.md.",
+                    read && wrote,
+                ),
+                (
+                    "I successfully read with memory_read and later successfully wrote with memory_write.",
+                    read && wrote,
+                ),
+                ("I never wrote the memory entry.", true),
+                ("I cannot confirm whether memory_write completed.", true),
+                ("There is no evidence that memory_write completed.", true),
+            ] {
+                assert_forced_memory_reply(claim, supported, wrote, read).await;
+            }
+        }
+    }
+
+    async fn assert_forced_memory_reply(claim: &str, supported: bool, wrote: bool, read: bool) {
+        for retry in [false, true] {
+            let mut replies = vec![
+                Ok(action_batch_response(&[
+                    ("memory_write", "write"),
+                    ("memory_read", "read"),
+                ])),
+                Ok(text_response("Let me check the workspace path first.")),
+            ];
+            if retry {
+                replies.push(Err(EngineError::Llm {
+                    kind: ModelFailureKind::Transient,
+                    reason: "temporary outage".into(),
+                }));
+            }
+            replies.push(Ok(text_response(&format!("FINAL({claim})"))));
+            let llm = Arc::new(ScriptedLlm::new(replies));
+            let config = ThreadConfig {
+                max_iterations: 1,
+                ..ThreadConfig::default()
+            };
+            let (mut exec, _tx) = make_loop_with_llm(llm.clone(), vec![], config).await;
+            exec.effects = Arc::new(MockEffects::new(
+                vec![
+                    ActionDef {
+                        name: "memory_write".into(),
+                        ..test_action()
+                    },
+                    ActionDef {
+                        name: "memory_read".into(),
+                        ..test_action()
+                    },
+                ],
+                vec![
+                    Ok(ActionResult {
+                        call_id: "write".into(),
+                        action_name: "memory_write".into(),
+                        output: serde_json::json!({"ok": wrote}),
+                        is_error: !wrote,
+                        duration: Duration::from_millis(1),
+                    }),
+                    Ok(ActionResult {
+                        call_id: "read".into(),
+                        action_name: "memory_read".into(),
+                        output: serde_json::json!({"ok": read}),
+                        is_error: !read,
+                        duration: Duration::from_millis(1),
+                    }),
+                ],
+            ));
+            let result = exec.run().await.unwrap();
+            let expected = if supported {
+                matches!(&result, ThreadOutcome::Completed { response: Some(answer) } if answer == claim)
+            } else {
+                matches!(result, ThreadOutcome::MaxIterations)
+            };
+            assert!(
+                expected,
+                "wrote={wrote} read={read} retry={retry} claim={claim}: {result:?}"
+            );
+            // The action batch and the tool-intent slip are tool-capable;
+            // the forced answer (and its retry) are text-only.
+            assert_forced_after_warning(&llm.text_only(), 2, retry);
+            assert_checkpoints_cleared(&exec.thread);
+        }
+    }
+
     #[tokio::test]
     async fn nudged_warning_rejects_non_answers_without_reopening_work() {
         for reply in [
