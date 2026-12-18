@@ -32,9 +32,9 @@
 {"event":"response","data":{"type":"response","content":"Reminder: stand-up in 5 minutes.","thread_id":"5f0e4a52-6a3e-4a8f-9a1e-2b9d6c1e7a10"}}
 {"event":"job_message","data":{"type":"job_message","job_id":"7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a","role":"assistant","content":"Installing dependencies."}}
 {"event":"job_tool_use","data":{"type":"job_tool_use","job_id":"7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a","tool_name":"shell","input":{"command":"npm ci"}}}
-{"event":"job_tool_result","data":{"type":"job_tool_result","job_id":"7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a","tool_name":"shell","output":"added 120 packages"}}
+{"event":"job_tool_result","data":{"type":"job_tool_result","job_id":"7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a","tool_name":"shell","output":"added 120 packages","success":true}}
 {"event":"job_status","data":{"type":"job_status","job_id":"7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a","message":"Running"}}
-{"event":"job_result","data":{"type":"job_result","job_id":"7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a","status":"completed","session_id":"s-1"}}
+{"event":"job_result","data":{"type":"job_result","job_id":"7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a","status":"completed","success":true,"session_id":"s-1"}}
 {"event":"extension_status","data":{"type":"extension_status","extension_name":"notion","status":"active"}}
 {"event":"skill_activated","data":{"type":"skill_activated","skill_names":["image-tools"],"thread_id":"5f0e4a52-6a3e-4a8f-9a1e-2b9d6c1e7a10"}}
 {"event":"error","data":{"type":"error","message":"Something went wrong.","thread_id":"5f0e4a52-6a3e-4a8f-9a1e-2b9d6c1e7a10"}}

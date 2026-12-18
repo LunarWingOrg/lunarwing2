@@ -59,6 +59,9 @@ pub enum ThreadFailureKind {
     /// Treated like `MaxIterations` by retry policies: notify, never
     /// auto-retry — each retried fire would spend a fresh budget.
     BudgetExhausted,
+    /// A restart or persistence failure left the run's progress uncertain
+    /// (WI#1215). Never retry automatically: doing so could duplicate work.
+    Interrupted,
     Orchestrator,
     Unknown,
 }

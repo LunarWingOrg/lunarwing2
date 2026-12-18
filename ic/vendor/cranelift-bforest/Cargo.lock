@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "cranelift-bforest"
-version = "0.135.11"
+version = "0.135.12"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -12,18 +12,18 @@ dependencies = [
 
 [[package]]
 name = "cranelift-bitset"
-version = "0.135.11"
+version = "0.135.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9787d9909b83e3285efd86d3bed3957ea93d8f5a6aedb0598fb474ea019ec187"
+checksum = "78d480b52a97ad8f60578acb36a9dcefad5c4210bd333ab19ab7dbff7b6867d7"
 dependencies = [
  "wasmtime-internal-core",
 ]
 
 [[package]]
 name = "cranelift-entity"
-version = "0.135.11"
+version = "0.135.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d76fca35f3d807525c4fbd84907641d20a148f4b4b498b25716feb2500aa8088"
+checksum = "8b55458bd6a0f6d43089074f08414fd4e95db6c972e649827d14f2f080fb4a0b"
 dependencies = [
  "cranelift-bitset",
  "wasmtime-internal-core",
@@ -52,9 +52,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "wasmtime-internal-core"
-version = "48.0.11"
+version = "48.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f3e8ce1ba03e2bb9514396f51c5379f01d3c8713664b3dc90f5484ed8c62eaf"
+checksum = "a2b1a3d30cbdf4f0a7acc07969f150d5d0a8e6bfe67a6a3e93a7f2fe40a33837"
 dependencies = [
  "hashbrown",
  "libm",

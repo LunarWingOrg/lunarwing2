@@ -926,18 +926,12 @@ async fn async_main() -> anyhow::Result<()> {
         }
 
         if let Some(ref tx) = job_event_tx {
-            let mut rx = tx.subscribe();
-            let gw_state = Arc::clone(gw.state());
-            tokio::spawn(async move {
-                while let Ok((_job_id, user_id, event)) = rx.recv().await {
-                    // Job events are per-owner data (WI#1209): never fall back to
-                    // a global broadcast when the owner is unknown, and never let
-                    // an unscoped subscriber see them.
-                    gw_state
-                        .sse
-                        .broadcast_owner_scoped(Some(user_id.as_str()), event);
-                }
-            });
+            // WI#1213: the relay keeps running after a lag on the shared job
+            // event channel; only a dropped sender stops it.
+            lunarwing::orchestrator::job_event_relay::spawn_job_event_relay(
+                tx.subscribe(),
+                Arc::clone(&gw.state().sse),
+            );
         }
 
         // Persist auto-generated auth token so it survives restarts.

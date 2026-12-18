@@ -2108,6 +2108,7 @@ const MISSION_SCHEMA_FIELDS: &[&str] = &[
     "current_focus",
     "approach_history",
     "thread_history",
+    "pending_interrupted_threads",
     "success_criteria",
     "notify_channels",
     "max_threads_per_day",
@@ -3464,6 +3465,14 @@ mod tests {
         let error = parse_failure(&bad_id);
         assert_eq!(mission_parse_field(&bad_id, &error), Some("id"));
 
+        let mut bad_pending = baseline_mission_value();
+        bad_pending["pending_interrupted_threads"] = serde_json::json!(["not-a-uuid"]);
+        let error = parse_failure(&bad_pending);
+        assert_eq!(
+            mission_parse_field(&bad_pending, &error),
+            Some("pending_interrupted_threads")
+        );
+
         // A missing required field is named by serde itself.
         let mut missing = baseline_mission_value();
         missing.as_object_mut().expect("object").remove("goal");
@@ -3605,6 +3614,7 @@ mod tests {
             "current_focus",
             "approach_history",
             "thread_history",
+            "pending_interrupted_threads",
             "success_criteria",
             "max_threads_per_day",
             "threads_today",
@@ -3632,6 +3642,7 @@ mod tests {
         assert_eq!(loaded.name, "safetylayer-watch");
         assert!(loaded.approach_history.is_empty());
         assert!(loaded.thread_history.is_empty());
+        assert!(loaded.pending_interrupted_threads.is_empty());
         assert_eq!(loaded.max_threads_per_day, 30);
         assert_eq!(loaded.metadata, serde_json::json!({}));
     }

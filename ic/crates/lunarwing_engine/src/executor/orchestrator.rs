@@ -50,6 +50,7 @@ use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
 use crate::types::thread::{Thread, ThreadState, ThreadType};
 
 use super::llm_stream::{LlmStreamDelta, collect_llm_stream};
+use super::loop_engine::RUNTIME_CHECKPOINT_METADATA_KEY;
 use super::prompt::{is_silent_reply, is_silent_reply_prefix};
 use super::scripting::{
     execute_code_with_action_limit, json_to_monty, monty_to_json, monty_to_string,
@@ -60,6 +61,11 @@ pub(crate) const DEFAULT_ORCHESTRATOR: &str = include_str!("../../orchestrator/d
 
 /// Persisted-state key for bounded model and terminal recovery accounting.
 pub(crate) const RECOVERY_STATE_KEY: &str = "_failure_recovery";
+
+/// Terminal reason recorded when a run ends because its progress could not
+/// be durably checkpointed (WI#1215).
+const CHECKPOINT_WRITE_FAILED_REASON: &str =
+    "interrupted: the run's progress could not be durably recorded";
 
 /// Opaque in-memory lookup key carried through the Python transcript.
 const TRANSIENT_CONTENT_ID_FIELD: &str = "__transient_content_id";
@@ -101,6 +107,56 @@ fn stopped_orchestrator_result(
         outcome: ThreadOutcome::Stopped,
         tokens_used,
     })
+}
+
+/// End a run whose progress can no longer be proven (WI#1215).
+///
+/// The run performed work this process cannot hand to a later reader — the
+/// durable checkpoint write failed, or the interpreter rejected the
+/// checkpoint call — so the thread must not be resumed and must not be
+/// retried automatically. It is failed with the `Interrupted` kind, which
+/// the mission retry policy never spends an attempt on.
+fn interrupted_orchestrator_result(
+    thread: &mut Thread,
+    tokens_used: TokenUsage,
+    reason: &str,
+) -> Result<OrchestratorResult, EngineError> {
+    if !thread.state.is_terminal() {
+        thread.transition_to(ThreadState::Failed, Some(reason.to_string()))?;
+    }
+    Ok(OrchestratorResult {
+        outcome: ThreadOutcome::Failed {
+            kind: ThreadFailureKind::Interrupted,
+            error: reason.to_string(),
+        },
+        tokens_used,
+    })
+}
+
+/// Record that an external effect is about to run, and fail the run when
+/// that record cannot be made durable (WI#1215).
+///
+/// A crash between the stamp and the checkpoint that records the effect's
+/// result leaves a thread whose stored state does not mention the effect
+/// at all. The stamp is what lets a boot reader tell that case apart from a
+/// run that simply never got that far — without it, the thread looks like
+/// a clean seed and every prior effect would be replayed.
+async fn mark_effect_inflight(
+    thread: &mut Thread,
+    store: Option<&Arc<dyn Store>>,
+) -> Result<(), EngineError> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let result = super::loop_engine::stamp_inflight_effect(&**store, thread).await;
+    if let Err(error) = &result {
+        tracing::warn!(
+            thread_id = %thread.id,
+            %error,
+            "failed to record an in-flight effect before executing it"
+        );
+    }
+    result
 }
 
 /// Extract source_channel from thread metadata (set by ConversationManager).
@@ -439,6 +495,10 @@ pub async fn execute_orchestrator(
     let mut final_result: Option<serde_json::Value> = None;
     let mut active_vm_duration = std::time::Duration::ZERO;
     let mut actions_this_step = 0usize;
+    // Set when a host call could not durably record the run's progress
+    // (WI#1215). The loop must then end the run instead of resuming Monty,
+    // which would continue on state no later reader can see.
+    let mut progress_unrecorded: Option<&'static str> = None;
 
     loop {
         match progress {
@@ -520,6 +580,15 @@ pub async fn execute_orchestrator(
 
                     // __execute_code_step__(code, state)
                     "__execute_code_step__" => {
+                        if let Err(error) = mark_effect_inflight(thread, store).await {
+                            return interrupted_orchestrator_result(
+                                thread,
+                                total_tokens,
+                                &format!(
+                                    "interrupted: an external effect could not be recorded before it ran ({error})"
+                                ),
+                            );
+                        }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_code_step(
                                 args,
@@ -548,6 +617,15 @@ pub async fn execute_orchestrator(
 
                     // __execute_action__(name, params, call_id=...)
                     "__execute_action__" => {
+                        if let Err(error) = mark_effect_inflight(thread, store).await {
+                            return interrupted_orchestrator_result(
+                                thread,
+                                total_tokens,
+                                &format!(
+                                    "interrupted: an external effect could not be recorded before it ran ({error})"
+                                ),
+                            );
+                        }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_action(
                                 HostCallArguments { args, kwargs },
@@ -573,6 +651,15 @@ pub async fn execute_orchestrator(
 
                     // __execute_actions_parallel__(calls)
                     "__execute_actions_parallel__" => {
+                        if let Err(error) = mark_effect_inflight(thread, store).await {
+                            return interrupted_orchestrator_result(
+                                thread,
+                                total_tokens,
+                                &format!(
+                                    "interrupted: an external effect could not be recorded before it ran ({error})"
+                                ),
+                            );
+                        }
                         let result = cancellation
                             .run_until_cancelled(handle_execute_actions_parallel(
                                 args,
@@ -603,7 +690,13 @@ pub async fn execute_orchestrator(
                     "__emit_event__" => handle_emit_event(args, kwargs, thread, event_tx),
 
                     // __save_checkpoint__(state, counters)
-                    "__save_checkpoint__" => handle_save_checkpoint(args, kwargs, thread),
+                    "__save_checkpoint__" => {
+                        let result = handle_save_checkpoint(args, kwargs, thread, store).await;
+                        if matches!(result, ExtFunctionResult::Error(_)) {
+                            progress_unrecorded = Some(CHECKPOINT_WRITE_FAILED_REASON);
+                        }
+                        result
+                    }
 
                     // __transition_to__(state, reason)
                     "__transition_to__" => handle_transition_to(args, kwargs, thread),
@@ -658,6 +751,14 @@ pub async fn execute_orchestrator(
                     // Unknown — let Monty resolve it (user-defined functions, builtins)
                     other => ExtFunctionResult::NotFound(other.to_string()),
                 };
+
+                // WI#1215: a checkpoint that never reached the store leaves
+                // the run's effects unrecorded. Continuing would perform more
+                // work on a thread whose saved state still describes nothing,
+                // so end it here rather than resuming Monty with the error.
+                if let Some(reason) = progress_unrecorded {
+                    return interrupted_orchestrator_result(thread, total_tokens, reason);
+                }
 
                 // Host I/O may take minutes. Bound active VM execution, not suspended time.
                 reset_orchestrator_phase_timeout(&mut call, active_vm_duration);
@@ -1741,6 +1842,11 @@ async fn handle_execute_actions_parallel(
     }
 
     let prompt_context = prompt_context_from_thread_messages(&thread.messages);
+    if runnable.is_empty() {
+        // Nothing reached an external effect (all preflight failures or a
+        // gate pause), so nothing is in flight (WI#1215).
+        super::loop_engine::clear_inflight_effect(thread);
+    }
     if runnable.len() == 1 {
         // Single call: execute directly
         let (idx, lease) = runnable.into_iter().next().unwrap(); // safety: len()==1 checked above
@@ -2338,10 +2444,19 @@ fn handle_model_recovery(
 }
 
 /// Handle `__save_checkpoint__(state, counters)`.
-fn handle_save_checkpoint(
+///
+/// The checkpoint is stamped with its origin and durably written to the
+/// store before the host call returns (WI#1215). An in-memory-only
+/// checkpoint is invisible to a restart, so the thread would fall back to
+/// its spawn seed and replay every action the run had already performed.
+/// A failed write leaves the previous checkpoint in the store and is
+/// reported back to the orchestrator, which ends the run as an
+/// interruption rather than continuing on progress no reader can see.
+async fn handle_save_checkpoint(
     args: &[MontyObject],
     _kwargs: &[(MontyObject, MontyObject)],
     thread: &mut Thread,
+    store: Option<&Arc<dyn Store>>,
 ) -> ExtFunctionResult {
     let state = args
         .first()
@@ -2353,21 +2468,42 @@ fn handle_save_checkpoint(
         .unwrap_or(serde_json::json!({}));
 
     sync_runtime_state(thread, Some(&state));
+    // The checkpoint records the results of every action executed so far,
+    // so nothing is in flight once it lands (WI#1215).
+    super::loop_engine::clear_inflight_effect(thread);
 
     if let Some(metadata) = thread.metadata.as_object_mut() {
         metadata.insert(
-            "runtime_checkpoint".into(),
+            RUNTIME_CHECKPOINT_METADATA_KEY.into(),
             serde_json::json!({
                 "persisted_state": state,
                 "nudge_count": counters.get("nudge_count").and_then(|v| v.as_u64()).unwrap_or(0),
                 "consecutive_errors": counters.get("consecutive_errors").and_then(|v| v.as_u64()).unwrap_or(0),
                 "compaction_count": counters.get("compaction_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                super::loop_engine::CHECKPOINT_ORIGIN_FIELD:
+                    super::loop_engine::CHECKPOINT_ORIGIN_PROGRESS,
             }),
         );
     }
     thread.updated_at = chrono::Utc::now();
 
-    ExtFunctionResult::Return(MontyObject::None)
+    let Some(store) = store else {
+        return ExtFunctionResult::Return(MontyObject::None);
+    };
+    match store.save_thread(thread).await {
+        Ok(()) => ExtFunctionResult::Return(MontyObject::None),
+        Err(error) => {
+            tracing::warn!(
+                thread_id = %thread.id,
+                %error,
+                "orchestrator checkpoint write failed"
+            );
+            ExtFunctionResult::Error(monty::MontyException::new(
+                monty::ExcType::RuntimeError,
+                Some("checkpoint write failed".to_string()),
+            ))
+        }
+    }
 }
 
 /// Handle `__transition_to__(state, reason)`.
@@ -3114,6 +3250,7 @@ fn parse_thread_failure_kind(result: &serde_json::Value) -> ThreadFailureKind {
         "no_progress" => ThreadFailureKind::NoProgress,
         "consecutive_errors" => ThreadFailureKind::ConsecutiveErrors,
         "budget_exhausted" => ThreadFailureKind::BudgetExhausted,
+        "interrupted" => ThreadFailureKind::Interrupted,
         "orchestrator" => ThreadFailureKind::Orchestrator,
         _ => ThreadFailureKind::Unknown,
     }

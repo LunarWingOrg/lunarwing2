@@ -38,6 +38,9 @@ use crate::types::thread::{
     MissionContext, Thread, ThreadConfig, ThreadId, ThreadState, ThreadType,
 };
 
+#[cfg(test)]
+mod restart_tests;
+
 type MissionExecutionLock = Mutex<()>;
 type MissionLockRegistry = Mutex<HashMap<MissionId, Weak<MissionExecutionLock>>>;
 
@@ -1563,8 +1566,9 @@ impl MissionManager {
                         continue;
                     }
                 };
-                if thread.thread_type != ThreadType::Mission
-                    || thread.state != crate::types::thread::ThreadState::Suspended
+                if thread.id != thread_id
+                    || thread.thread_type != ThreadType::Mission
+                    || thread.state != ThreadState::Suspended
                 {
                     continue;
                 }
@@ -1584,7 +1588,20 @@ impl MissionManager {
                     );
                     continue;
                 }
-                if thread.metadata.get("runtime_checkpoint").is_none() {
+                // An older checkpoint can look safe when both terminal writes
+                // failed. The watcher saved the interruption before notifying
+                // the operator. Never resume this fire, even if repair fails.
+                if progress_interruption_recorded(&mission, thread_id) {
+                    if let Err(error) = self
+                        .thread_manager
+                        .finalize_interrupted_mission_thread(&thread)
+                        .await
+                    {
+                        warn!(%mission_id, %thread_id, %error, "failed to finalize interrupted mission thread");
+                    }
+                    continue;
+                }
+                if !crate::executor::loop_engine::thread_has_safe_checkpoint(&thread.metadata) {
                     continue;
                 }
 
@@ -2977,12 +2994,13 @@ impl MissionManager {
                 let Some(state) = RetryState::from_metadata(&thread.metadata) else {
                     break; // a later fire supersedes older retry markers
                 };
-                if thread.state != ThreadState::Failed || thread.is_failed_by_restart() {
-                    // Checkpoint recovery owns anything still resumable.
-                    clear_retry_marker(&*self.store, &thread).await;
-                    break;
-                }
-                if !policy.is_enabled() {
+                // A stale retry cannot override checkpoint recovery or an
+                // interruption the watcher already recorded for this fire.
+                if thread.state != ThreadState::Failed
+                    || thread.is_failed_by_restart()
+                    || !policy.is_enabled()
+                    || progress_interruption_recorded(&mission, thread_id)
+                {
                     clear_retry_marker(&*self.store, &thread).await;
                     break;
                 }
@@ -3726,6 +3744,7 @@ impl MissionManager {
                 // Deleted between the candidate list and the lock.
                 continue;
             };
+            let pending_before = mission.pending_interrupted_threads.len();
             let history = mission.thread_history.clone();
             let mut changed = false;
             for thread_id in history {
@@ -3736,6 +3755,13 @@ impl MissionManager {
                     changed = true;
                 }
             }
+            // A failed cleanup leaves a redundant guard for the next boot.
+            // Continue recording other missions' lost fires.
+            if mission.pending_interrupted_threads.len() != pending_before
+                && let Err(error) = self.store.save_mission(&mission).await
+            {
+                warn!(mission_id = %mission.id, %error, "failed to clear confirmed interruptions");
+            }
             if changed {
                 recorded.push(mission.id);
             }
@@ -3744,7 +3770,7 @@ impl MissionManager {
     }
 
     /// Record one restart-failed thread on its mission before acknowledging it.
-    /// Returns true when the mission record was mutated.
+    /// Returns true when the restart pass recorded a lost fire.
     async fn record_restart_interrupted_thread(
         &self,
         mission: &mut Mission,
@@ -3753,13 +3779,28 @@ impl MissionManager {
         let Some(mut thread) = self.store.load_thread(thread_id).await? else {
             return Ok(false);
         };
-        if thread.thread_type != ThreadType::Mission
+        if thread.id != thread_id
+            || thread.thread_type != ThreadType::Mission
             || thread.state != ThreadState::Failed
             || thread.project_id != mission.project_id
             || (!mission.owner_id().is_shared() && thread.user_id != mission.user_id)
-            || !thread.is_failed_by_restart()
-            || thread.is_restart_failure_recorded()
         {
+            return Ok(false);
+        }
+        if !thread.is_failed_by_restart() || thread.is_restart_failure_recorded() {
+            // Keep the guard if an obsolete retry marker could not be cleared.
+            if thread.metadata.get(RetryState::METADATA_KEY).is_none() {
+                mission.pending_interrupted_threads.remove(&thread_id);
+            }
+            return Ok(false);
+        }
+        // Both terminal thread saves can fail while the watcher successfully
+        // saves the interruption on the mission. The sweep then finds the old
+        // Running row. Acknowledge that fire without a second history/notice.
+        if progress_interruption_recorded(mission, thread_id) {
+            thread.mark_restart_failure_recorded();
+            self.store.save_thread(&thread).await?;
+            mission.pending_interrupted_threads.remove(&thread_id);
             return Ok(false);
         }
         let entry = format!(
@@ -4913,9 +4954,20 @@ async fn completed_outcome_effects(
     }
 }
 
-/// The `Failed` arm: budget exhaustion is recorded and notified but never
-/// retried (WI#302); every other failure gets a retry slot when the policy
-/// has attempts left (WI#188).
+fn interrupted_progress_entry(thread_id: ThreadId) -> String {
+    format!("INTERRUPTED: progress could not be durably recorded ({thread_id}; not auto-refired)")
+}
+
+fn progress_interruption_recorded(mission: &Mission, thread_id: ThreadId) -> bool {
+    // Earlier WI#1215 records have only the exact, thread-specific history entry.
+    mission.pending_interrupted_threads.contains(&thread_id)
+        || mission
+            .approach_history
+            .contains(&interrupted_progress_entry(thread_id))
+}
+
+/// The `Failed` arm: budget exhaustion and uncertain progress are recorded
+/// and notified without retry. Other failures follow the retry policy.
 async fn failed_outcome_effects(
     store: &Arc<dyn Store>,
     mission: &mut Mission,
@@ -4923,6 +4975,19 @@ async fn failed_outcome_effects(
     error: &str,
     kind: &ThreadFailureKind,
 ) -> OutcomeEffects {
+    if matches!(kind, ThreadFailureKind::Interrupted) {
+        // This and the history entry land together before the notice. Keep
+        // each fire separate, including overlapping runs on the same mission.
+        mission.pending_interrupted_threads.insert(thread_id);
+        mission.record_approach(interrupted_progress_entry(thread_id));
+        return OutcomeEffects {
+            notify_response: Some(format!(
+                "Mission interrupted: {error} Not retrying automatically; prior effects are unknown, so re-run it manually once you know they are safe to repeat"
+            )),
+            is_error: true,
+            pending_retry: None,
+        };
+    }
     mission.record_approach(format!("FAILED: {error}"));
     if matches!(kind, ThreadFailureKind::BudgetExhausted) {
         // WI#302: budget exhaustion is deliberate work exhaustion,
@@ -5406,7 +5471,7 @@ const SEED_FIX_PATTERNS: &str = "\
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -5454,7 +5519,7 @@ mod tests {
         Thread(ThreadId),
     }
 
-    struct TestStore {
+    pub(super) struct TestStore {
         threads: tokio::sync::RwLock<HashMap<ThreadId, Thread>>,
         missions: tokio::sync::RwLock<HashMap<MissionId, Mission>>,
         docs: tokio::sync::RwLock<Vec<MemoryDoc>>,
@@ -5463,7 +5528,9 @@ mod tests {
         failing_mission_loads: tokio::sync::RwLock<Vec<MissionId>>,
         failing_mission_saves: tokio::sync::RwLock<Vec<MissionId>>,
         failing_thread_loads: tokio::sync::RwLock<Vec<ThreadId>>,
-        failing_thread_saves: tokio::sync::RwLock<Vec<ThreadId>>,
+        pub(super) failing_thread_saves: tokio::sync::RwLock<Vec<ThreadId>>,
+        // Skip intervening checkpoint saves and fail just the listed transitions.
+        pub(super) fail_states: RwLock<VecDeque<(ThreadId, ThreadState)>>,
         /// CJ-4 test hook: when set, `list_all_missions` waits on this
         /// barrier (bounded by a timeout) before answering, so two racing
         /// webhook-claim checks can be forced to both complete before
@@ -5499,7 +5566,7 @@ mod tests {
     }
 
     impl TestStore {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 threads: tokio::sync::RwLock::new(HashMap::new()),
                 missions: tokio::sync::RwLock::new(HashMap::new()),
@@ -5510,6 +5577,7 @@ mod tests {
                 failing_mission_saves: tokio::sync::RwLock::new(Vec::new()),
                 failing_thread_loads: tokio::sync::RwLock::new(Vec::new()),
                 failing_thread_saves: tokio::sync::RwLock::new(Vec::new()),
+                fail_states: RwLock::new(VecDeque::new()),
                 list_all_missions_barrier: None,
                 list_all_missions_global_gate: None,
                 write_log: tokio::sync::RwLock::new(Vec::new()),
@@ -5542,6 +5610,14 @@ mod tests {
                 .write()
                 .await
                 .push(TestStoreWrite::Thread(thread.id));
+            let mut targets = self.fail_states.write().await;
+            if targets.front() == Some(&(thread.id, thread.state)) {
+                targets.pop_front();
+                return Err(EngineError::Store {
+                    reason: format!("injected {:?} save failure for {}", thread.state, thread.id),
+                });
+            }
+            drop(targets);
             let mut failing = self.failing_thread_saves.write().await;
             if let Some(index) = failing.iter().position(|id| *id == thread.id) {
                 failing.swap_remove(index);
@@ -5565,6 +5641,10 @@ mod tests {
             Ok(self.threads.read().await.get(&id).cloned())
         }
         async fn list_threads(&self, _: ProjectId, _: &str) -> Result<Vec<Thread>, EngineError> {
+            Ok(self.threads.read().await.values().cloned().collect())
+        }
+        async fn list_all_threads_global(&self) -> Result<Vec<Thread>, EngineError> {
+            // Match HybridStore's boot sweep, including rows without a project file.
             Ok(self.threads.read().await.values().cloned().collect())
         }
         async fn update_thread_state(
@@ -8478,10 +8558,11 @@ mod tests {
         thread.transition_to(ThreadState::Running, None).unwrap();
         thread.metadata = serde_json::json!({
             "runtime_checkpoint": {
-                "persisted_state": {},
+                "persisted_state": {"last_return": 7},
                 "nudge_count": 0,
                 "consecutive_errors": 0,
-                "compaction_count": 0
+                "compaction_count": 0,
+                "origin": "in_run"
             }
         });
         thread.transition_to(ThreadState::Suspended, None).unwrap();
@@ -8499,6 +8580,37 @@ mod tests {
 
         let resumed = mgr.resume_recoverable_threads().await.unwrap();
         assert_eq!(resumed, vec![thread.id]);
+    }
+
+    // WI#1215: a suspended mission thread whose only checkpoint is the
+    // spawn seed cannot be resumed without replaying the dead run's work.
+    #[tokio::test]
+    async fn resume_recoverable_threads_skips_a_payload_seed_checkpoint() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let project = ProjectId::new();
+
+        let mut mission = Mission::new(project, "bob", "seeded", "goal", MissionCadence::Manual);
+        let mut thread = Thread::new(
+            "seeded",
+            ThreadType::Mission,
+            project,
+            "bob",
+            ThreadConfig::default(),
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        thread.metadata = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+            }
+        });
+        thread.transition_to(ThreadState::Suspended, None).unwrap();
+        mission.record_thread(thread.id);
+        store.save_thread(&thread).await.unwrap();
+        store.save_mission(&mission).await.unwrap();
+        mgr.bootstrap_project(project).await.unwrap();
+
+        assert!(mgr.resume_recoverable_threads().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -14876,7 +14988,10 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
             ThreadConfig::default(),
         );
         thread.state = ThreadState::Suspended;
-        thread.metadata = serde_json::json!({ "runtime_checkpoint": { "persisted_state": {} } });
+        thread.metadata = serde_json::json!({ "runtime_checkpoint": {
+            "persisted_state": { "last_return": 7 },
+            "origin": "in_run"
+        } });
         mission.thread_history.push(thread.id);
         mission.metadata = serde_json::json!({ PENDING_SHUTDOWN_INTERRUPTION_KEY: {
             "thread_id": thread.id,

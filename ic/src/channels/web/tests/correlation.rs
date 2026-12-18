@@ -739,27 +739,34 @@ async fn emit_out_of_band(gateway: &GatewayChannel) -> usize {
     let job = "7d3e9f1a-2b4c-4d5e-8f6a-1b2c3d4e5f6a";
     let scoped = [
         SseEvent::JobMessage {
+            event_id: None,
             job_id: job.into(),
             role: "assistant".into(),
             content: "Installing dependencies.".into(),
         },
         SseEvent::JobToolUse {
+            event_id: None,
             job_id: job.into(),
             tool_name: "shell".into(),
             input: json!({"command": "npm ci"}),
         },
         SseEvent::JobToolResult {
+            event_id: None,
             job_id: job.into(),
             tool_name: "shell".into(),
             output: "added 120 packages".into(),
+            success: Some(true),
         },
         SseEvent::JobStatus {
+            event_id: None,
             job_id: job.into(),
             message: "Running".into(),
         },
         SseEvent::JobResult {
+            event_id: None,
             job_id: job.into(),
             status: "completed".into(),
+            success: Some(true),
             session_id: Some("s-1".into()),
             fallback_deliverable: None,
         },

@@ -103,6 +103,27 @@ let _pendingGateRetryTimer = null;
 let _pendingGates = new Map();
 const _resolvedGateRequests = new Set();
 const JOB_EVENTS_CAP = 500;
+const JOB_EVENTS_CLEANUP_MS = 60000;
+const jobEventsCleanupTimers = new Map(); // job_id -> pending cleanup timer
+// Monotonic sequence shared by every buffered job event. The open Activity
+// view remembers the last sequence it rendered instead of an array index, so
+// eviction from the capped buffer (or a fresh buffer after cleanup) can never
+// make it skip or repeat a row.
+let jobEventSeq = 0;
+
+// Drop a finished job's buffer after a viewing window. A later result for the
+// same job re-arms the timer instead of stacking a second delete, so an older
+// timer can never clear a buffer that newer events already replaced.
+function scheduleJobEventsCleanup(jobId) {
+  const pending = jobEventsCleanupTimers.get(jobId);
+  if (pending) clearTimeout(pending);
+  const timer = setTimeout(() => {
+    if (jobEventsCleanupTimers.get(jobId) !== timer) return;
+    jobEventsCleanupTimers.delete(jobId);
+    jobEvents.delete(jobId);
+  }, JOB_EVENTS_CLEANUP_MS);
+  jobEventsCleanupTimers.set(jobId, timer);
+}
 const MEMORY_SEARCH_QUERY_MAX_LENGTH = 100;
 let stagedImages = [];
 let authFlowPending = false;
@@ -293,6 +314,7 @@ function handleAuthExpiry() {
   _resolvedGateRequests.clear();
   if (_pendingGateRetryTimer) { clearTimeout(_pendingGateRetryTimer); _pendingGateRetryTimer = null; }
   if (eventSource) { eventSource.close(); eventSource = null; }
+  clearJobActivity();
   if (logEventSource) { logEventSource.close(); logEventSource = null; }
   if (gatewayStatusInterval) { clearInterval(gatewayStatusInterval); gatewayStatusInterval = null; }
   stopPairingPoll();
@@ -869,7 +891,8 @@ function connectSSE() {
       if (!jobId) return;
       if (!jobEvents.has(jobId)) jobEvents.set(jobId, []);
       const events = jobEvents.get(jobId);
-      events.push({ type: evtType, data: data, ts: Date.now() });
+      jobEventSeq += 1;
+      events.push({ type: evtType, data: data, ts: Date.now(), seq: jobEventSeq });
       // Cap per-job events to prevent memory leak
       while (events.length > JOB_EVENTS_CAP) events.shift();
       // If the Activity tab is currently visible for this job, refresh it
@@ -880,8 +903,8 @@ function connectSSE() {
         jobListRefreshTimer = setTimeout(loadJobs, 200);
       }
       // Clean up finished job events after a viewing window
-      if (evtType === 'job_result') {
-        setTimeout(() => jobEvents.delete(jobId), 60000);
+      if (evtType === 'job_result' || jobEventsCleanupTimers.has(jobId)) {
+        scheduleJobEventsCleanup(jobId);
       }
     });
   }
@@ -4534,6 +4557,7 @@ let jobFilesTreeState = null;
 
 function loadJobs() {
   currentJobId = null;
+  activityView = null;
   jobFilesTreeState = null;
 
   // Rebuild DOM if renderJobDetail() destroyed it (it wipes .jobs-container innerHTML).
@@ -4639,24 +4663,31 @@ function restartJob(jobId) {
     });
 }
 
+let jobDetailRequestSeq = 0;
+
 function openJobDetail(jobId) {
+  // A list refresh scheduled just before a click must not close the detail.
+  clearTimeout(jobListRefreshTimer);
+  const request = ++jobDetailRequestSeq;
+  activityView = null;
   currentJobId = jobId;
   currentJobSubTab = 'activity';
   apiFetch('/api/jobs/' + jobId).then((job) => {
+    if (request !== jobDetailRequestSeq || currentJobId !== jobId) return;
     renderJobDetail(job);
   }).catch((err) => {
+    if (request !== jobDetailRequestSeq || currentJobId !== jobId) return;
     addMessage('system', 'Failed to load job: ' + err.message);
     closeJobDetail();
   });
 }
 
 function closeJobDetail() {
-  currentJobId = null;
-  jobFilesTreeState = null;
   loadJobs();
 }
 
 function renderJobDetail(job) {
+  activityView = null;
   const container = document.querySelector('.jobs-container');
   const stateClass = job.state.replace(' ', '_');
 
@@ -4928,13 +4959,121 @@ function readJobFile(path) {
 // --- Activity tab (unified for all sandbox jobs) ---
 
 let activityCurrentJobId = null;
-// Track how many live SSE events we've already rendered so refreshActivityTab
-// only appends new ones (avoids duplicates on each SSE tick).
-let activityRenderedLiveIndex = 0;
+// The view currently on screen. It is replaced wholesale on every render, so a
+// late history reply or a live tick belonging to a view that has since been
+// replaced (another job, another tab, a re-render) is recognised and dropped
+// instead of writing into the visible view.
+let activityView = null;
+let activityViewSeq = 0;
+
+// Authentication can change without reloading the page. Expire the visible
+// view, outstanding history callbacks and retained events together.
+function clearJobActivity() {
+  currentJobId = null;
+  activityView = null;
+  activityCurrentJobId = null;
+  jobEvents.clear();
+  for (const timer of jobEventsCleanupTimers.values()) clearTimeout(timer);
+  jobEventsCleanupTimers.clear();
+  const terminal = document.getElementById('activity-terminal');
+  if (terminal) terminal.textContent = '';
+}
+
+// State of one rendered Activity view (WI#1217).
+//   rendered - highest live sequence already rendered into this view. A
+//              sequence, not an array index, so evicting from the capped buffer
+//              or swapping in a fresh buffer after cleanup cannot make the view
+//              skip or repeat a row.
+function newActivityView(jobId) {
+  activityViewSeq += 1;
+  return { token: activityViewSeq, jobId: jobId, rendered: 0 };
+}
+
+function isActivityViewCurrent(view) {
+  return activityView !== null && activityView.token === view.token;
+}
+
+// The daemon assigns sortable IDs before storage and broadcast diverge. Keep
+// them on the visible rows: expiry/eviction cannot erase a match, and there
+// is no second unbounded buffer. Find the first stamped row >= id, skipping
+// legacy rows and local notices (e.g. a failed prompt).
+function activityInsertionPoint(terminal, id) {
+  const rows = terminal.children;
+  let lo = 0;
+  let hi = rows.length;
+  const last = hi && rows[hi - 1].getAttribute('data-activity-id');
+  if (last && last < id) return null;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    let i = mid;
+    while (i >= lo && !rows[i].getAttribute('data-activity-id')) i--;
+    if (i < lo || rows[i].getAttribute('data-activity-id') < id) lo = mid + 1;
+    else hi = i;
+  }
+  return rows[lo] || null;
+}
+
+function insertActivityRow(terminal, id, type, data, stored) {
+  const before = id ? activityInsertionPoint(terminal, id) : null;
+  const duplicate = before && before.getAttribute('data-activity-id') === id;
+  // History can supply an explicit outcome or a structured supervisor event
+  // whose live projection was a status. Keep the richer version either way.
+  if (duplicate && !stored) return false;
+  if (duplicate && type === before.getAttribute('data-event-type')
+      && type !== 'tool_result' && type !== 'result') return false;
+  const target = before ? document.createDocumentFragment() : terminal;
+  const row = appendActivityEvent(target, type, data);
+  if (id) row.setAttribute('data-activity-id', id);
+  if (duplicate) {
+    if (before.innerHTML === row.innerHTML) return false;
+    if (before.querySelector('details[open]')) row.querySelector('details')?.setAttribute('open', '');
+    terminal.replaceChild(row, before);
+  } else if (before) {
+    terminal.insertBefore(target, before);
+  }
+  return true;
+}
+
+function scrollActivityToEnd(terminal) {
+  const autoScroll = document.getElementById('activity-autoscroll');
+  if (!autoScroll || autoScroll.checked) {
+    terminal.scrollTop = terminal.scrollHeight;
+  }
+}
+
+// Consume live events in arrival order; each row takes its place by ID.
+function appendNewLiveEvents(terminal, view) {
+  let changed = false;
+  for (const evt of jobEvents.get(view.jobId) || []) {
+    if (evt.seq <= view.rendered) continue;
+    if (insertActivityRow(terminal, evt.data.event_id, evt.type.slice(4), evt.data, false)) {
+      changed = true;
+    }
+    view.rendered = evt.seq;
+  }
+  if (changed) scrollActivityToEnd(terminal);
+}
+
+// Older releases did not stamp events. Keep those history rows in database
+// order before the stamped stream; matching on content could hide a failure.
+function settleActivityHistory(terminal, view, events) {
+  const legacy = document.createDocumentFragment();
+  for (const row of events) {
+    if (row.event_id) {
+      insertActivityRow(terminal, row.event_id, row.event_type, row.data, true);
+    } else {
+      appendActivityEvent(legacy, row.event_type, row.data);
+    }
+  }
+  if (legacy.firstChild) terminal.insertBefore(legacy, terminal.firstChild);
+  appendNewLiveEvents(terminal, view);
+  scrollActivityToEnd(terminal);
+}
 
 function renderJobActivity(container, job) {
   activityCurrentJobId = job ? job.id : null;
-  activityRenderedLiveIndex = 0;
+  const view = newActivityView(activityCurrentJobId);
+  activityView = view;
 
   let html = '<div class="activity-toolbar">'
     + '<select id="activity-type-filter">'
@@ -4970,30 +5109,22 @@ function renderJobActivity(container, job) {
     if (e.key === 'Enter') sendJobPrompt(job.id, false);
   });
 
-  // Load persisted events from DB, then catch up with any live SSE events
-  apiFetch('/api/jobs/' + job.id + '/events').then((data) => {
-    if (data.events && data.events.length > 0) {
-      for (const evt of data.events) {
-        appendActivityEvent(terminal, evt.event_type, evt.data);
-      }
-    }
-    appendNewLiveEvents(terminal, job.id);
-  }).catch(() => {
-    appendNewLiveEvents(terminal, job.id);
-  });
-}
+  if (!job || !job.id) return;
 
-function appendNewLiveEvents(terminal, jobId) {
-  const live = jobEvents.get(jobId) || [];
-  for (let i = activityRenderedLiveIndex; i < live.length; i++) {
-    const evt = live[i];
-    appendActivityEvent(terminal, evt.type.replace('job_', ''), evt.data);
-  }
-  activityRenderedLiveIndex = live.length;
-  const autoScroll = document.getElementById('activity-autoscroll');
-  if (!autoScroll || autoScroll.checked) {
-    terminal.scrollTop = terminal.scrollHeight;
-  }
+  // Render the retained window now: a result timer or the very next arrival
+  // can remove the first buffered row while the history request is pending.
+  appendNewLiveEvents(terminal, view);
+  // Either callback may run long after the view was replaced; a detached view
+  // must never move the visible job's progress.
+  apiFetch('/api/jobs/' + job.id + '/events').then((data) => {
+    if (!isActivityViewCurrent(view)) return;
+    if (data && data.job_id && data.job_id !== view.jobId) return;
+    const events = (data && Array.isArray(data.events)) ? data.events : [];
+    settleActivityHistory(terminal, view, events);
+  }).catch(() => {
+    if (!isActivityViewCurrent(view)) return;
+    appendNewLiveEvents(terminal, view);
+  });
 }
 
 function applyActivityFilter() {
@@ -5008,8 +5139,40 @@ function applyActivityFilter() {
   }
 }
 
+// --- Activity outcome (WI#1214) ---
+//
+// A tool result or terminal job result is shown as success, failure or unknown.
+// An explicit `success` boolean always wins. Producers that only name a terminal
+// `status` (ACP stop reasons, external workers) are read through the two
+// allowlists. An absent or unrecognised outcome stays unknown: the failure text
+// is a safe preview, not a contract, so the outcome is never inferred from it.
+
+const ACTIVITY_SUCCESS_STATUSES = ['completed', 'complete', 'success', 'succeeded', 'done'];
+const ACTIVITY_FAILURE_STATUSES = [
+  'error', 'failed', 'failure', 'stuck', 'cancelled', 'canceled',
+  'timed_out', 'timeout', 'refused',
+];
+
+function activityOutcome(data) {
+  if (!data || typeof data !== 'object') return 'unknown';
+  if (typeof data.success === 'boolean') return data.success ? 'success' : 'failure';
+  const status = typeof data.status === 'string' ? data.status.toLowerCase() : null;
+  if (status === null) return 'unknown';
+  if (ACTIVITY_SUCCESS_STATUSES.indexOf(status) !== -1) return 'success';
+  if (ACTIVITY_FAILURE_STATUSES.indexOf(status) !== -1) return 'failure';
+  return 'unknown';
+}
+
+function activityOutcomeIcon(outcome) {
+  if (outcome === 'success') return '&#10003;';
+  if (outcome === 'failure') return '&#10007;';
+  return '&#8211;';
+}
+
 function appendActivityEvent(terminal, eventType, data) {
   if (!terminal) return;
+  // An empty worker payload must not interrupt replay of later events.
+  if (data == null) data = {};
   const el = document.createElement('div');
   el.className = 'activity-event activity-event-' + eventType;
   el.setAttribute('data-event-type', eventType);
@@ -5034,13 +5197,14 @@ function appendActivityEvent(terminal, eventType, data) {
         + '</pre></details>';
       break;
     case 'tool_result': {
-      const trSuccess = data.success !== false;
-      const trIcon = trSuccess ? '&#10003;' : '&#10007;';
+      const trOutcome = activityOutcome(data);
+      const trIcon = activityOutcomeIcon(trOutcome);
       const trOutput = data.output || data.error || '';
       const trClass = 'activity-tool-block activity-tool-result'
-        + (trSuccess ? '' : ' activity-tool-error');
+        + (trOutcome === 'failure' ? ' activity-tool-error' : '')
+        + (trOutcome === 'unknown' ? ' activity-tool-unknown' : '');
       el.innerHTML = '<details class="' + trClass + '"><summary>'
-        + '<span class="activity-tool-icon">' + trIcon + '</span> '
+        + '<span class="activity-tool-icon" data-outcome="' + trOutcome + '">' + trIcon + '</span> '
         + escapeHtml(data.tool_name || 'result')
         + '</summary><pre class="activity-tool-output">'
         + escapeHtml(trOutput)
@@ -5050,28 +5214,33 @@ function appendActivityEvent(terminal, eventType, data) {
     case 'status':
       el.innerHTML = '<span class="activity-status">' + escapeHtml(data.message || '') + '</span>';
       break;
-    case 'result':
+    case 'result': {
       el.className += ' activity-final';
-      const success = data.success !== false;
-      el.innerHTML = '<span class="activity-result-status" data-success="' + success + '">'
-        + escapeHtml(data.message || data.error || data.status || 'done') + '</span>';
+      const outcome = activityOutcome(data);
+      el.innerHTML = '<span class="activity-result-status" data-outcome="' + outcome + '">'
+        + escapeHtml(data.message || data.error || data.content || data.status || outcome) + '</span>';
       if (data.session_id) {
         el.innerHTML += ' <span class="activity-session-id">session: ' + escapeHtml(data.session_id) + '</span>';
       }
       break;
+    }
     default:
       el.innerHTML = '<span class="activity-status">' + escapeHtml(JSON.stringify(data)) + '</span>';
   }
 
   terminal.appendChild(el);
+  return el;
 }
 
 function refreshActivityTab(jobId) {
   if (activityCurrentJobId !== jobId) return;
   if (currentJobSubTab !== 'activity') return;
+  const view = activityView;
+  if (!view || view.jobId !== jobId) return;
+  if (!isActivityViewCurrent(view)) return;
   const terminal = document.getElementById('activity-terminal');
   if (!terminal) return;
-  appendNewLiveEvents(terminal, jobId);
+  appendNewLiveEvents(terminal, view);
 }
 
 function sendJobPrompt(jobId, done) {

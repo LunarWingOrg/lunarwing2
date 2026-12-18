@@ -245,6 +245,9 @@ pub struct ContainerHandle {
     pub last_worker_status: Option<String>,
     /// Which iteration the worker is on (updated via status reports).
     pub worker_iteration: u32,
+    /// The container's session-less result and its outcome. `/complete` echoes
+    /// that ID to the monitor and gateway; ACP prompt results are independent.
+    pub completion_event: Option<(bool, crate::history::ActivityId)>,
     /// Completion result from the worker (set when the worker reports done).
     pub completion_result: Option<CompletionResult>,
     /// Harness capability state (WI#326); `Some` only for harness-mode jobs.
@@ -913,6 +916,7 @@ impl ContainerJobManager {
             task_description: task,
             last_worker_status: None,
             worker_iteration: 0,
+            completion_event: None,
             completion_result: None,
             harness: harness.as_ref().map(|req| HarnessJobState {
                 staging_dir: req.staging_dir.clone(),
@@ -1274,8 +1278,11 @@ impl ContainerJobManager {
                     job_id,
                     watcher_owner_id,
                     crate::channels::web::types::SseEvent::JobResult {
+                        event_id: Some(crate::history::ActivityId::next()),
                         job_id: job_id.to_string(),
                         status: "failed".to_string(),
+                        // WI#1214: a watcher-detected failure is unsuccessful.
+                        success: Some(false),
                         session_id: None,
                         fallback_deliverable: None,
                     },
@@ -1709,22 +1716,21 @@ async fn finalize_harness_job_with_timeout(
 
     // CW-9: every promotion run — accepted, rejection-only, zero-accept, or
     // skipped — writes an audit event with the full write set and reasons.
-    if let Some(store) = &deps.store
-        && let Err(e) = store
-            .save_job_event(
-                job_id,
-                "harness_write_back",
-                &serde_json::json!({
-                    "promoted": summary.records,
-                    "rejected": summary.rejections,
-                    "dropped_rejections": summary.dropped_rejections,
-                    "skipped": summary.skipped,
-                    "skip_reason": summary.skip_reason,
-                }),
-            )
+    if let Some(store) = &deps.store {
+        let mut data = serde_json::json!({
+            "promoted": summary.records,
+            "rejected": summary.rejections,
+            "dropped_rejections": summary.dropped_rejections,
+            "skipped": summary.skipped,
+            "skip_reason": summary.skip_reason,
+        });
+        crate::history::ActivityId::stamp(&mut data);
+        if let Err(e) = store
+            .save_job_event(job_id, "harness_write_back", &data)
             .await
-    {
-        tracing::warn!(job_id = %job_id, "Failed to persist write-back audit event: {e}");
+        {
+            tracing::warn!(job_id = %job_id, "Failed to persist write-back audit event: {e}");
+        }
     }
 
     {
@@ -1994,6 +2000,7 @@ mod tests {
                     task_description: "test job".to_string(),
                     last_worker_status: None,
                     worker_iteration: 0,
+                    completion_event: None,
                     completion_result: None,
                     harness: None,
                 },
@@ -2211,6 +2218,7 @@ mod tests {
                     task_description: "harness test".to_string(),
                     last_worker_status: None,
                     worker_iteration: 0,
+                    completion_event: None,
                     completion_result: None,
                     harness: Some(HarnessJobState {
                         staging_dir: Some(staging.clone()),
@@ -2292,6 +2300,7 @@ mod tests {
                     task_description: "harness test".to_string(),
                     last_worker_status: None,
                     worker_iteration: 0,
+                    completion_event: None,
                     completion_result: None,
                     harness: Some(HarnessJobState {
                         staging_dir: Some(staging.clone()),

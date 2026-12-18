@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::channels::web::types::SseEvent;
 use crate::db::Database;
+use crate::history::ActivityId;
 use crate::llm::{CompletionRequest, LlmProvider, ToolCompletionRequest};
 use crate::orchestrator::auth::{TokenStore, worker_auth_middleware};
 use crate::orchestrator::job_manager::ContainerJobManager;
@@ -246,11 +247,11 @@ async fn report_complete(
     Path(job_id): Path<Uuid>,
     Json(report): Json<CompletionReport>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let owner_id = state
+    let (owner_id, completion_event) = state
         .job_manager
         .get_handle(job_id)
         .await
-        .map(|handle| handle.owner_id)
+        .map(|handle| (handle.owner_id, handle.completion_event))
         .ok_or(StatusCode::NOT_FOUND)?;
     // DG-1: the completion message reaches the parent agent's context, the
     // `agent_jobs` table, and the web UI. The worker scrubs before sending;
@@ -322,12 +323,22 @@ async fn report_complete(
     // event_rx.recv() would block indefinitely when the worker reports
     // completion via /complete instead of /event.
     if let Some(ref tx) = state.job_event_tx {
+        // A standard container awaits /event before posting /complete. Keep
+        // both broadcasts for monitors, but let Activity recognize the echo.
+        // A conflicting outcome must never hide a failure.
+        let event_id = completion_event
+            .filter(|(success, _)| *success == report.success)
+            .map_or_else(ActivityId::next, |(_, id)| id);
         let _ = tx.send((
             job_id,
             owner_id,
             SseEvent::JobResult {
+                event_id: Some(event_id),
                 job_id: job_id.to_string(),
                 status: status.to_string(),
+                // WI#1214: `completion_report_status` derives the status from
+                // `report.success`, so the completion path states it explicitly.
+                success: Some(report.success),
                 session_id: None,
                 fallback_deliverable: None,
             },
@@ -380,7 +391,7 @@ fn completion_requires_attention(message: Option<&str>) -> bool {
         || message.contains("not currently available for owner")
 }
 
-fn job_result_status(data: &serde_json::Value) -> String {
+pub(crate) fn job_result_status(data: &serde_json::Value) -> String {
     if let Some(status) = data.get("status").and_then(|v| v.as_str()) {
         status.to_string()
     } else if let Some(success) = data.get("success").and_then(|v| v.as_bool()) {
@@ -393,6 +404,50 @@ fn job_result_status(data: &serde_json::Value) -> String {
         }
     } else {
         "unknown".to_string()
+    }
+}
+
+/// Terminal `status` spellings that name a successful job (WI#1214).
+const JOB_RESULT_SUCCESS_STATUSES: [&str; 5] =
+    ["completed", "complete", "success", "succeeded", "done"];
+
+/// Terminal `status` spellings that name an unsuccessful job (WI#1214).
+const JOB_RESULT_FAILURE_STATUSES: [&str; 9] = [
+    "error",
+    "failed",
+    "failure",
+    "stuck",
+    "cancelled",
+    "canceled",
+    "timed_out",
+    "timeout",
+    "refused",
+];
+
+/// Shared outcome of `result` and `tool_result` payloads (WI#1214).
+///
+/// An explicit `success` boolean wins. Producers that only name a terminal
+/// `status` (ACP stop reasons, external workers) are read through the two
+/// allowlists above; anything unrecognised — including an absent outcome —
+/// stays `None` so the UI shows it as unknown instead of inferring success
+/// from free-form output.
+pub(crate) fn job_result_success(data: &serde_json::Value) -> Option<bool> {
+    if let Some(success) = data.get("success").and_then(|v| v.as_bool()) {
+        return Some(success);
+    }
+    let status = data.get("status").and_then(|v| v.as_str())?;
+    if JOB_RESULT_SUCCESS_STATUSES
+        .iter()
+        .any(|known| status.eq_ignore_ascii_case(known))
+    {
+        Some(true)
+    } else if JOB_RESULT_FAILURE_STATUSES
+        .iter()
+        .any(|known| status.eq_ignore_ascii_case(known))
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -420,6 +475,22 @@ async fn job_event_handler(
         redactor.scrub_json(&mut payload.data);
     }
 
+    let event_id = ActivityId::stamp(&mut payload.data);
+    // worker/container.rs posts a terminal result with an explicit outcome.
+    // ACP posts one result *per prompt*, each with a session_id, then reports
+    // completion of the whole session separately. Never coalesce those.
+    if payload.event_type == "result"
+        && payload
+            .data
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .is_none()
+        && let Some(success) = payload.data.get("success").and_then(|v| v.as_bool())
+        && let Some(handle) = state.job_manager.containers.write().await.get_mut(&job_id)
+    {
+        handle.completion_event = Some((success, event_id.clone()));
+    }
+
     // Persist to DB (fire-and-forget)
     if let Some(ref store) = state.store {
         let store = Arc::clone(store);
@@ -436,6 +507,7 @@ async fn job_event_handler(
     let job_id_str = job_id.to_string();
     let sse_event = match payload.event_type.as_str() {
         "message" => SseEvent::JobMessage {
+            event_id: Some(event_id),
             job_id: job_id_str,
             role: payload
                 .data
@@ -451,6 +523,7 @@ async fn job_event_handler(
                 .to_string(),
         },
         "tool_use" => SseEvent::JobToolUse {
+            event_id: Some(event_id),
             job_id: job_id_str,
             tool_name: payload
                 .data
@@ -465,6 +538,7 @@ async fn job_event_handler(
                 .unwrap_or(serde_json::Value::Null),
         },
         "tool_result" => SseEvent::JobToolResult {
+            event_id: Some(event_id),
             job_id: job_id_str,
             tool_name: payload
                 .data
@@ -478,10 +552,13 @@ async fn job_event_handler(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            success: job_result_success(&payload.data),
         },
         "result" => SseEvent::JobResult {
+            event_id: Some(event_id),
             job_id: job_id_str,
             status: job_result_status(&payload.data),
+            success: job_result_success(&payload.data),
             session_id: payload
                 .data
                 .get("session_id")
@@ -495,6 +572,7 @@ async fn job_event_handler(
             fallback_deliverable: payload.data.get("fallback_deliverable").cloned(),
         },
         _ => SseEvent::JobStatus {
+            event_id: Some(event_id),
             job_id: job_id_str,
             message: payload
                 .data
@@ -834,6 +912,7 @@ mod tests {
                 task_description: "test".to_string(),
                 last_worker_status: None,
                 worker_iteration: 0,
+                completion_event: None,
                 completion_result: None,
                 harness: None,
             },
@@ -1543,6 +1622,64 @@ mod tests {
     // -- Job event handler tests --
 
     #[tokio::test]
+    async fn activity_identity_links_only_matching_container_completions() {
+        for (prompt, completed_ok, should_match) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let mut state = test_state();
+            let (tx, mut rx) = broadcast::channel(4);
+            state.job_event_tx = Some(tx);
+            let job_id = Uuid::new_v4();
+            insert_test_handle(&state, job_id, "owner").await;
+            state
+                .job_owner_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(job_id, "owner".to_owned());
+            let mut data = serde_json::json!({
+                "success": false, "status": "error", "_lw_activity_id": "forged"
+            });
+            if prompt {
+                data["session_id"] = serde_json::json!("same-session");
+            }
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let payload = JobEventPayload {
+                    event_type: "result".to_string(),
+                    data: data.clone(),
+                };
+                let response =
+                    job_event_handler(State(state.clone()), Path(job_id), Json(payload)).await;
+                assert_eq!(response, Ok(StatusCode::OK));
+                let (job, owner, event) = rx.try_recv().expect("result broadcast"); // safety: test
+                assert_eq!((job, owner.as_str()), (job_id, "owner"));
+                let wire = serde_json::to_value(event).expect("result JSON"); // safety: test
+                assert!(wire["event_id"].is_string());
+                assert_ne!(wire["event_id"], "forged");
+                ids.push(wire["event_id"].clone());
+            }
+            assert_ne!(ids[0], ids[1]);
+            let report = CompletionReport {
+                success: completed_ok,
+                message: None,
+                iterations: 1,
+            };
+            assert!(
+                report_complete(State(state), Path(job_id), Json(report))
+                    .await
+                    .is_ok()
+            );
+            let (job, owner, event) = rx.try_recv().expect("completion broadcast"); // safety: test
+            assert_eq!((job, owner.as_str()), (job_id, "owner"));
+            let wire = serde_json::to_value(event).expect("completion JSON"); // safety: test
+            assert!(wire["event_id"].is_string());
+            assert_eq!(wire["event_id"] == ids[1], should_match);
+        }
+    }
+
+    #[tokio::test]
     async fn job_event_broadcasts_message() {
         let (tx, mut rx) = broadcast::channel(16);
         let token_store = TokenStore::new();
@@ -1592,7 +1729,9 @@ mod tests {
                 job_id: jid,
                 role,
                 content,
+                event_id,
             } => {
+                assert!(event_id.is_some());
                 assert_eq!(jid, job_id.to_string());
                 assert_eq!(role, "assistant");
                 assert_eq!(content, "Hello from worker");
@@ -1719,6 +1858,7 @@ mod tests {
                     task_description: "test".to_string(),
                     last_worker_status: None,
                     worker_iteration: 0,
+                    completion_event: None,
                     completion_result: None,
                     harness: None,
                 },
@@ -1845,5 +1985,228 @@ mod tests {
         // carry the regression pin; the handle assertions above do not detect
         // this mutant. No persisted-status write is observed without a store.
         // Run-221 review of !1932 verified this mutant is killed.
+    }
+
+    // -- WI#1214: live outcome mapping --
+
+    /// Every terminal outcome the Activity UI must be able to tell apart, as
+    /// the payload a producer sends and the outcome the mapper must carry.
+    fn result_outcome_cases() -> Vec<(&'static str, serde_json::Value, Option<bool>)> {
+        vec![
+            (
+                "explicit success",
+                serde_json::json!({"status": "completed", "success": true}),
+                Some(true),
+            ),
+            (
+                "explicit failure",
+                serde_json::json!({"status": "error", "success": false}),
+                Some(false),
+            ),
+            (
+                "stuck",
+                serde_json::json!({"status": "stuck", "success": false}),
+                Some(false),
+            ),
+            (
+                "cancelled without flag",
+                serde_json::json!({"status": "cancelled"}),
+                Some(false),
+            ),
+            (
+                "timed out without flag",
+                serde_json::json!({"status": "timed_out"}),
+                Some(false),
+            ),
+            (
+                "completed without flag",
+                serde_json::json!({"status": "completed"}),
+                Some(true),
+            ),
+            (
+                "failure with no status at all",
+                serde_json::json!({"success": false}),
+                Some(false),
+            ),
+            ("absent outcome", serde_json::json!({}), None),
+            (
+                "unrecognised status",
+                serde_json::json!({"status": "weird"}),
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn job_result_success_carries_explicit_outcome() {
+        // WI#1214: the live event must carry the producer's outcome so the
+        // Activity stream agrees with the persisted event.
+        for (label, data, expected) in result_outcome_cases() {
+            assert_eq!(
+                job_result_success(&data),
+                expected,
+                "outcome mismatch for {label}: {data}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_result_success_never_infers_from_message_text() {
+        // The preview text is not a contract: a failure message on a successful
+        // run must not flip the outcome, and vice versa.
+        let success_with_error_text =
+            serde_json::json!({"status": "completed", "success": true, "message": "Error: boom"});
+        assert_eq!(job_result_success(&success_with_error_text), Some(true));
+
+        let failure_with_success_text =
+            serde_json::json!({"status": "failed", "success": false, "message": "all good"});
+        assert_eq!(job_result_success(&failure_with_success_text), Some(false));
+    }
+
+    #[tokio::test]
+    async fn live_tool_result_event_carries_failure_flag() {
+        // WI#1214: a failed tool call must reach the live stream as a failure
+        // while the same payload stays safe (no raw error body is added).
+        let mut state = test_state();
+        let (event_tx, mut rx) = broadcast::channel(4);
+        state.job_event_tx = Some(event_tx);
+        let job_id = Uuid::new_v4();
+        let token = state.token_store.create_token(job_id).await;
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let router = OrchestratorApi::router(state);
+        let legacy = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"event_type":"tool_result","data":{"tool_name":"shell","status":"failed"}}"#,
+            ))
+            .unwrap();
+        assert!(
+            router
+                .clone()
+                .oneshot(legacy)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let (_, _, event) = rx.recv().await.unwrap();
+        assert!(matches!(
+            event,
+            crate::channels::web::types::SseEvent::JobToolResult {
+                success: Some(false),
+                ..
+            }
+        ));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "event_type": "tool_result",
+                    "data": {
+                        "tool_name": "shell",
+                        "output": "Tool 'shell' failed (execution failed). Details are not included in this preview.",
+                        "success": false,
+                    },
+                })
+                .to_string(),
+            ))
+            .unwrap(); // safety: test
+
+        assert!(router.oneshot(req).await.unwrap().status().is_success());
+        let (_, _, event) = rx.recv().await.unwrap(); // safety: test
+        let crate::channels::web::types::SseEvent::JobToolResult {
+            success, output, ..
+        } = event
+        else {
+            panic!("expected JobToolResult event, got {event:?}"); // safety: test
+        };
+        assert_eq!(success, Some(false), "failed tool must stay a failure live");
+        assert!(
+            output.contains("Details are not included in this preview."),
+            "the safe preview must be preserved unchanged: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_result_event_carries_failure_flag() {
+        // WI#1214: an unsuccessful terminal result must not reach the live
+        // stream without its outcome.
+        let mut state = test_state();
+        let (event_tx, mut rx) = broadcast::channel(4);
+        state.job_event_tx = Some(event_tx);
+        let job_id = Uuid::new_v4();
+        let token = state.token_store.create_token(job_id).await;
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let router = OrchestratorApi::router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "event_type": "result",
+                    "data": {"status": "error", "success": false, "message": "boom"},
+                })
+                .to_string(),
+            ))
+            .unwrap(); // safety: test
+
+        assert!(router.oneshot(req).await.unwrap().status().is_success());
+        let (_, _, event) = rx.recv().await.unwrap(); // safety: test
+        let crate::channels::web::types::SseEvent::JobResult {
+            success, status, ..
+        } = event
+        else {
+            panic!("expected JobResult event, got {event:?}"); // safety: test
+        };
+        assert_eq!(status, "error");
+        assert_eq!(success, Some(false), "failed job must stay a failure live");
+    }
+
+    #[tokio::test]
+    async fn live_result_event_without_outcome_stays_unknown() {
+        // WI#1214: an older payload with no outcome must not become a success.
+        let mut state = test_state();
+        let (event_tx, mut rx) = broadcast::channel(4);
+        state.job_event_tx = Some(event_tx);
+        let job_id = Uuid::new_v4();
+        let token = state.token_store.create_token(job_id).await;
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let router = OrchestratorApi::router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/worker/{job_id}/event"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "event_type": "result",
+                    "data": {"message": "finished"},
+                })
+                .to_string(),
+            ))
+            .unwrap(); // safety: test
+
+        assert!(router.oneshot(req).await.unwrap().status().is_success());
+        let (_, _, event) = rx.recv().await.unwrap(); // safety: test
+        let crate::channels::web::types::SseEvent::JobResult {
+            success, status, ..
+        } = event
+        else {
+            panic!("expected JobResult event, got {event:?}"); // safety: test
+        };
+        assert_eq!(status, "unknown");
+        assert_eq!(success, None, "an absent outcome must stay unknown");
     }
 }

@@ -176,6 +176,10 @@ pub enum AppEvent {
         job_id: String,
         tool_name: String,
         output: String,
+        /// Explicit tool outcome (WI#1214). `None` means the producer did not
+        /// report one; the Activity UI renders that as unknown, never success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success: Option<bool>,
     },
     #[serde(rename = "job_status")]
     JobStatus { job_id: String, message: String },
@@ -183,6 +187,10 @@ pub enum AppEvent {
     JobResult {
         job_id: String,
         status: String,
+        /// Explicit terminal outcome (WI#1214). `None` means the producer did
+        /// not report one; the Activity UI renders that as unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,6 +445,7 @@ mod tests {
                 job_id: String::new(),
                 tool_name: String::new(),
                 output: String::new(),
+                success: None,
             },
             AppEvent::JobStatus {
                 job_id: String::new(),
@@ -445,6 +454,7 @@ mod tests {
             AppEvent::JobResult {
                 job_id: String::new(),
                 status: String::new(),
+                success: None,
                 session_id: None,
                 fallback_deliverable: None,
             },

@@ -1,8 +1,8 @@
 # LunarWing patch: advisory-fixed zstd for Wasmtime's compilation cache
 
-Base: crates.io `wasmtime-internal-cache` 48.0.11, copied without source
+Base: crates.io `wasmtime-internal-cache` 48.0.12, copied without source
 changes. The upstream crate archive SHA-256 is
-`7e9f21d120dff5e8ad4adbdeebc6c71a9a51aa3db3d0ea30a95d4e101fe1c484`.
+`25099a61a98a8bcab41fb1a99ac06aba48138364831b22e71c22d0c822353ac5`.
 
 Change: the normalized `Cargo.toml` requires `zstd = "0.14.3"` instead of
 `zstd = "0.13.0"`. The v2.2.1.0 sweep resolved this to `zstd` 0.14.4 with
@@ -47,6 +47,13 @@ RUSTSEC-2026-0633..-0648 batch. `src/`, `tests/` and `build.rs` are
 byte-identical between 48.0.10 and 48.0.11, so only the version lines and the
 `=48.0.11` pin on `wasmtime-environ` change; the `zstd` requirement stays at
 0.14.3 (resolving to 0.14.5 / zstd-safe 8.4.0, which remains advisory-clear).
+
+The 2026-12-18 rebase (WI#1220) moves the base to 48.0.12 for the
+three-advisory RUSTSEC-2026-0691..-0693 batch. `src/`, `tests/` and `build.rs`
+are byte-identical between 48.0.11 and 48.0.12, so only the version line and
+the `=48.0.12` pin on `wasmtime-environ` change; upstream still requires
+`zstd = "0.13.0"`, so the patched `zstd = "0.14.3"` requirement stays
+(resolving to 0.14.5 / zstd-safe 8.4.0, which remains advisory-clear).
 
 The cache crate still uses only `zstd::encode_all`, `zstd::decode_all`, and
 `zstd::DEFAULT_COMPRESSION_LEVEL`; all three APIs are present with the same

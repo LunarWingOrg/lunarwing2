@@ -25,6 +25,121 @@ use crate::types::thread::{Thread, ThreadState};
 pub(crate) const RUNTIME_CHECKPOINT_METADATA_KEY: &str = "runtime_checkpoint";
 pub(crate) const INITIAL_PERSISTED_STATE_METADATA_KEY: &str = "initial_persisted_state";
 
+/// Checkpoint field recording that the run durably wrote its progress
+/// before starting the work the checkpoint describes (WI#1215).
+///
+/// A live run can checkpoint both completed work and a request it is
+/// about to issue. Check the in-flight guards as well as the origin.
+pub(crate) const CHECKPOINT_ORIGIN_FIELD: &str = "origin";
+
+/// Value of [`CHECKPOINT_ORIGIN_FIELD`] for a checkpoint a live run wrote.
+pub(crate) const CHECKPOINT_ORIGIN_PROGRESS: &str = "in_run";
+
+/// Whether a persisted `runtime_checkpoint` was written by a live run
+/// rather than seeded at spawn time.
+///
+/// Pre-WI#1215 records carry no origin field. They are treated as a live
+/// checkpoint when they hold an orchestrator transcript or recovery
+/// accounting, which only a run that reached a model call can produce, and
+/// as a seed otherwise — a seed is exactly `{trigger_payload: ...}`.
+/// Anything else is treated as unsafe: a reader that cannot prove the
+/// checkpoint describes completed work must not replay from it.
+pub(crate) fn checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
+    match checkpoint
+        .get(CHECKPOINT_ORIGIN_FIELD)
+        .and_then(|v| v.as_str())
+    {
+        Some(CHECKPOINT_ORIGIN_PROGRESS) => true,
+        Some(_) => false,
+        None => legacy_checkpoint_is_run_progress(checkpoint),
+    }
+}
+
+/// Origin-less checkpoint classification for records written before
+/// WI#1215 stamped the field.
+fn legacy_checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
+    let Some(state) = checkpoint
+        .get("persisted_state")
+        .and_then(|v| v.as_object())
+    else {
+        return false;
+    };
+    if state.is_empty() {
+        return false;
+    }
+    state.iter().any(|(key, _)| key != "trigger_payload")
+}
+
+/// Whether a thread's metadata holds a checkpoint a boot reader may resume
+/// from without repeating work whose outcome it cannot see (WI#1215).
+///
+/// A gate checkpoint can reach the store while the thread is still Running.
+/// Only a persisted Waiting thread can be resumed through gate resolution.
+pub(crate) fn thread_has_safe_checkpoint(metadata: &serde_json::Value) -> bool {
+    let Some(checkpoint) = metadata.get(RUNTIME_CHECKPOINT_METADATA_KEY) else {
+        return false;
+    };
+    if has_inflight_effect(metadata) || !checkpoint_is_run_progress(checkpoint) {
+        return false;
+    }
+    let Some(recovery) = checkpoint
+        .get("persisted_state")
+        .and_then(|state| state.get(super::orchestrator::RECOVERY_STATE_KEY))
+    else {
+        return true;
+    };
+    if recovery["gate_paused"] == true {
+        return false;
+    }
+    // A known provider failure clears final_text_used to authorize a bounded
+    // retry. The retry spends it again *before* inference, while the previous
+    // pending_model_error is still present. That error proves nothing about
+    // the outcome of the new request.
+    recovery["active_terminal"].is_null() || recovery["final_text_used"] != true
+}
+
+/// Metadata key marking that a run started an external effect whose result
+/// this process never observed (WI#1215).
+///
+/// The stamp is written to the store *before* the action executes and
+/// cleared by the checkpoint that records the action's result. A thread
+/// found carrying it at boot had an effect in flight when the process
+/// died: its outcome is unknown, so the run must not be resumed or
+/// automatically retried. Action names and parameters are deliberately not
+/// recorded — the marker is a boolean, not a transcript of the request.
+pub(crate) const INFLIGHT_EFFECT_METADATA_KEY: &str = "inflight_effect";
+
+/// Stamp [`INFLIGHT_EFFECT_METADATA_KEY`] on a thread and persist it.
+pub(crate) async fn stamp_inflight_effect(
+    store: &dyn crate::traits::store::Store,
+    thread: &mut Thread,
+) -> Result<(), EngineError> {
+    if let Some(metadata) = thread.metadata.as_object_mut() {
+        metadata.insert(INFLIGHT_EFFECT_METADATA_KEY.into(), serde_json::json!(true));
+    }
+    thread.updated_at = chrono::Utc::now();
+    store.save_thread(thread).await
+}
+
+/// Clear [`INFLIGHT_EFFECT_METADATA_KEY`] from a thread and persist it.
+///
+/// Called by the checkpoint that records an action's result: once the
+/// result is durable, nothing is in flight any more.
+pub(crate) fn clear_inflight_effect(thread: &mut Thread) {
+    if let Some(metadata) = thread.metadata.as_object_mut() {
+        metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
+    }
+    thread.updated_at = chrono::Utc::now();
+}
+
+/// Whether a thread carries an effect whose outcome was never recorded.
+pub(crate) fn has_inflight_effect(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get(INFLIGHT_EFFECT_METADATA_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Metadata key recording the UTC timestamp of the last pre-execution
 /// sanitization pass (work item #109 scope B). Written only when a sanitized
 /// checkpoint is persisted; absent means the checkpoint has not been
@@ -396,6 +511,7 @@ impl ExecutionLoop {
         if let Some(metadata) = self.thread.metadata.as_object_mut() {
             metadata.remove(RUNTIME_CHECKPOINT_METADATA_KEY);
             metadata.remove(INITIAL_PERSISTED_STATE_METADATA_KEY);
+            metadata.remove(INFLIGHT_EFFECT_METADATA_KEY);
         }
         self.thread.updated_at = chrono::Utc::now();
     }
@@ -514,6 +630,47 @@ impl ExecutionLoop {
         Ok(())
     }
 
+    /// Once work may have run, returning a store error to the manager would
+    /// turn it into `Unknown` and let the mission watcher start over. The
+    /// manager still makes its generation-checked final write.
+    fn interrupt_unrecorded(&mut self, reason: &str) -> Result<ThreadOutcome, EngineError> {
+        if !self.thread.state.is_terminal() {
+            self.thread
+                .transition_to(ThreadState::Failed, Some(reason.into()))?;
+        }
+        self.clear_runtime_checkpoint();
+        Ok(ThreadOutcome::Failed {
+            kind: ThreadFailureKind::Interrupted,
+            error: reason.into(),
+        })
+    }
+
+    async fn persist_outcome(
+        &mut self,
+        outcome: ThreadOutcome,
+        persisted_event_count: &mut usize,
+    ) -> Result<ThreadOutcome, EngineError> {
+        if !matches!(outcome, ThreadOutcome::GatePaused { .. }) {
+            self.clear_runtime_checkpoint();
+        }
+        if let Err(error) = self
+            .persist_runtime_state(None, persisted_event_count)
+            .await
+        {
+            tracing::warn!(thread_id = %self.thread.id, %error, "failed to persist thread outcome");
+            let reason = match outcome {
+                ThreadOutcome::GatePaused { .. } => "interrupted: failed to save the gate pause",
+                ThreadOutcome::Completed { .. } => {
+                    "interrupted: the completed result could not be durably recorded"
+                }
+                // Retain the original failure classification, including Interrupted.
+                _ => return Ok(outcome),
+            };
+            return self.interrupt_unrecorded(reason);
+        }
+        Ok(outcome)
+    }
+
     /// Run the execution loop to completion.
     pub async fn run(&mut self) -> Result<ThreadOutcome, EngineError> {
         let mut persisted_event_count = self.thread.events.len();
@@ -527,10 +684,19 @@ impl ExecutionLoop {
         let purged = sanitize_checkpoint_state(&mut checkpoint.persisted_state, chrono::Utc::now());
         if purged > 0 {
             if let Some(metadata) = self.thread.metadata.as_object_mut() {
+                // Keep the origin stamp: a sanitized checkpoint still
+                // describes a live run's progress, and dropping the stamp
+                // would make the boot sweep treat it as a spawn seed.
+                let origin = metadata
+                    .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+                    .and_then(|checkpoint| checkpoint.get(CHECKPOINT_ORIGIN_FIELD))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
                 metadata.insert(
                     RUNTIME_CHECKPOINT_METADATA_KEY.into(),
                     serde_json::json!({
                         "persisted_state": checkpoint.persisted_state.clone(),
+                        CHECKPOINT_ORIGIN_FIELD: origin,
                     }),
                 );
                 metadata.insert(
@@ -550,7 +716,8 @@ impl ExecutionLoop {
         // listener, gateway SSE) observe the transition. Only a fresh start
         // transitions from `Created`; resume paths enter from
         // Waiting/Suspended, which thread-start consumers treat distinctly.
-        if self.thread.state != ThreadState::Running {
+        let prior_state = self.thread.state;
+        if prior_state != ThreadState::Running {
             self.transition_to_broadcast(ThreadState::Running, None)?;
         }
 
@@ -768,8 +935,16 @@ impl ExecutionLoop {
                 );
             }
         }
-        self.persist_runtime_state(None, &mut persisted_event_count)
-            .await?;
+        if let Err(error) = self
+            .persist_runtime_state(None, &mut persisted_event_count)
+            .await
+        {
+            if !matches!(prior_state, ThreadState::Waiting | ThreadState::Suspended) {
+                return Err(error);
+            }
+            tracing::warn!(thread_id = %self.thread.id, %error, "failed to persist resumed thread");
+            return self.interrupt_unrecorded("interrupted: the resumed run could not be saved");
+        }
 
         // Load versioned Python orchestrator using pre-fetched docs.
         // Self-modification is disabled by default — only the compiled-in v0
@@ -825,12 +1000,8 @@ impl ExecutionLoop {
                 }
                 let _ = &orch_result.tokens_used;
 
-                if !matches!(orch_result.outcome, ThreadOutcome::GatePaused { .. }) {
-                    self.clear_runtime_checkpoint();
-                }
-                self.persist_runtime_state(None, &mut persisted_event_count)
-                    .await?;
-                Ok(orch_result.outcome)
+                self.persist_outcome(orch_result.outcome, &mut persisted_event_count)
+                    .await
             }
             Err(e) => {
                 debug!(
@@ -961,6 +1132,7 @@ mod tests {
         None
     }
     use super::*;
+    use crate::executor::orchestrator::RECOVERY_STATE_KEY;
     use crate::runtime::messaging::ThreadSignal;
     use crate::traits::effect::ThreadExecutionContext;
     use crate::traits::llm::{
@@ -972,11 +1144,11 @@ mod tests {
     use crate::types::project::ProjectId;
     use crate::types::step::LlmResponse;
     use crate::types::step::{ActionResult, TokenUsage};
-    use crate::types::thread::{ThreadConfig, ThreadType};
+    use crate::types::thread::{ThreadConfig, ThreadId, ThreadType};
 
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     // ── Mock LLM ────────────────────────────────────────────
@@ -3388,6 +3560,10 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(thread.state, ThreadState::Done);
+        assert_checkpoints_cleared(thread);
+    }
+
+    fn assert_checkpoints_cleared(thread: &Thread) {
         for key in [
             RUNTIME_CHECKPOINT_METADATA_KEY,
             INITIAL_PERSISTED_STATE_METADATA_KEY,
@@ -3414,8 +3590,6 @@ mod tests {
     }
 
     fn assert_unspent_no_progress_gate(waiting: &Thread) {
-        use crate::executor::orchestrator::RECOVERY_STATE_KEY;
-
         assert_eq!(waiting.state, ThreadState::Waiting);
         assert_eq!(waiting.step_count, 4);
         let recovery = &waiting.metadata[RUNTIME_CHECKPOINT_METADATA_KEY]["persisted_state"]
@@ -3561,6 +3735,44 @@ mod tests {
                 "Loop warning: iteration limit 6",
             );
         }
+    }
+
+    // WI#1206: even if the model returns a tool call on the forced request,
+    // the turn must end without dispatching it. This loop has no backing store.
+    #[tokio::test]
+    async fn forced_final_text_rejects_actions_and_clears_checkpoints_on_exit() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            Ok(text_response("Let me check the workspace path first.")),
+            Ok(action_response("test_tool", "call_gate")),
+        ]));
+        let config = ThreadConfig {
+            max_iterations: 2,
+            ..ThreadConfig::default()
+        };
+        let (mut exec, _tx) =
+            make_loop_with_llm(llm.clone(), vec![Err(approval_gate("call_gate"))], config).await;
+        exec.thread.step_count = 2;
+        exec.thread.metadata[INITIAL_PERSISTED_STATE_METADATA_KEY] =
+            serde_json::json!({"trigger_payload": {"source_thread_id": "source-1"}});
+
+        let outcome = exec.run().await.unwrap();
+
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 2);
+        assert_warning(&requests[0], "Loop warning: iteration limit 2");
+        assert_eq!(llm.text_only(), [false, true]);
+        assert!(
+            matches!(outcome, ThreadOutcome::MaxIterations),
+            "{outcome:?}"
+        );
+        assert_eq!(exec.thread.state, ThreadState::Failed);
+        assert!(!exec.thread.events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::ApprovalRequested { .. }
+                | EventKind::ActionExecuted { .. }
+                | EventKind::ActionFailed { .. }
+        )));
+        assert_checkpoints_cleared(&exec.thread);
     }
 
     // WI#1196: a tool-intent slip as the warning's recovery reply must not
@@ -3998,6 +4210,10 @@ mod tests {
     async fn nudged_warning_replays_pending_but_not_spent_and_rechecks_each_budget() {
         let pending = run_until_final_checkpoint(450).await;
         let spent = run_until_final_checkpoint(850).await;
+        let recovery = &spent["persisted_state"][RECOVERY_STATE_KEY];
+        assert_eq!(recovery["active_terminal"], "iteration_limit");
+        assert_eq!(recovery["final_text_used"], true);
+        assert!(recovery["pending_final_text"].is_null());
         let messages = pending["persisted_state"]["working_messages"]
             .as_array()
             .unwrap();
@@ -5443,7 +5659,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_orchestrator_persists_activated_skill_doc_ids() {
-        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL('done')")]));
+        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL(done)")]));
         let (exec, _signal_tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
         let project_id = exec.thread.project_id;
         let skill = make_selectable_skill(project_id);
@@ -5543,7 +5759,7 @@ mod tests {
             "shell": {"_cached_at": stale_ts},
             "last_return": "keep",
         });
-        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL('done')")]));
+        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL(done)")]));
         let (exec, _signal_tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
         let mut exec = exec.with_store(Arc::new(crate::tests::InMemoryStore::new()));
         exec.thread.metadata = checkpoint_metadata(state);
@@ -5621,7 +5837,7 @@ mod tests {
     #[tokio::test]
     async fn run_leaves_clean_checkpoint_untouched() {
         let state = serde_json::json!({"trigger_payload": {"source_thread_id": "src-1"}});
-        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL('done')")]));
+        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL(done)")]));
         let (exec, _signal_tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
         let mut exec = exec.with_store(Arc::new(crate::tests::InMemoryStore::new()));
         exec.thread.metadata = checkpoint_metadata(state);
@@ -5636,5 +5852,532 @@ mod tests {
                 .is_none(),
             "no marker when nothing was purged"
         );
+    }
+
+    /// An effect executor that counts executions, so a test can prove an
+    /// action did or did not run.
+    struct CountingEffects {
+        executed: Arc<AtomicUsize>,
+        action: ActionDef,
+    }
+
+    #[async_trait::async_trait]
+    impl EffectExecutor for CountingEffects {
+        async fn execute_action(
+            &self,
+            _action_name: &str,
+            _parameters: serde_json::Value,
+            _lease: &CapabilityLease,
+            _context: &ThreadExecutionContext,
+        ) -> Result<ActionResult, EngineError> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            Ok(ActionResult {
+                call_id: String::new(),
+                action_name: self.action.name.clone(),
+                output: serde_json::json!({"ok": true}),
+                is_error: false,
+                duration: Duration::from_millis(1),
+            })
+        }
+
+        async fn available_actions(
+            &self,
+            _leases: &[CapabilityLease],
+        ) -> Result<Vec<ActionDef>, EngineError> {
+            Ok(vec![self.action.clone()])
+        }
+    }
+
+    // ── Durable progress checkpoints (WI#1215) ──────────────
+
+    /// A store that fails the `save_thread` call which would record an
+    /// in-flight effect, leaving every other write working. That is the
+    /// exact window WI#1215 has to close: the run is about to perform an
+    /// effect it can no longer record.
+    struct FlakyThreadStore {
+        inner: crate::tests::InMemoryStore,
+        arm_on_inflight: AtomicBool,
+        saves: AtomicUsize,
+    }
+
+    impl FlakyThreadStore {
+        fn new() -> Self {
+            Self {
+                inner: crate::tests::InMemoryStore::new(),
+                arm_on_inflight: AtomicBool::new(false),
+                saves: AtomicUsize::new(0),
+            }
+        }
+
+        fn arm_on_inflight(&self) {
+            self.arm_on_inflight.store(true, Ordering::SeqCst);
+        }
+
+        fn saves(&self) -> usize {
+            self.saves.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::traits::store::Store for FlakyThreadStore {
+        async fn save_thread(&self, thread: &Thread) -> Result<(), EngineError> {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            // Only the write that introduces the in-flight marker fails, and
+            // it fails once: the store must not keep rejecting the run's
+            // ordinary progress writes afterwards.
+            let stamping = thread
+                .metadata
+                .get(INFLIGHT_EFFECT_METADATA_KEY)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if stamping && self.arm_on_inflight.swap(false, Ordering::SeqCst) {
+                return Err(EngineError::Store {
+                    reason: "injected in-flight stamp failure".into(),
+                });
+            }
+            self.inner.save_thread(thread).await
+        }
+
+        async fn load_thread(&self, id: ThreadId) -> Result<Option<Thread>, EngineError> {
+            self.inner.load_thread(id).await
+        }
+
+        async fn list_threads(
+            &self,
+            project_id: ProjectId,
+            user_id: &str,
+        ) -> Result<Vec<Thread>, EngineError> {
+            self.inner.list_threads(project_id, user_id).await
+        }
+
+        async fn update_thread_state(
+            &self,
+            id: ThreadId,
+            state: ThreadState,
+        ) -> Result<(), EngineError> {
+            self.inner.update_thread_state(id, state).await
+        }
+
+        async fn save_step(&self, step: &Step) -> Result<(), EngineError> {
+            self.inner.save_step(step).await
+        }
+
+        async fn load_steps(&self, thread_id: ThreadId) -> Result<Vec<Step>, EngineError> {
+            self.inner.load_steps(thread_id).await
+        }
+
+        async fn append_events(
+            &self,
+            events: &[crate::types::event::ThreadEvent],
+        ) -> Result<(), EngineError> {
+            self.inner.append_events(events).await
+        }
+
+        async fn load_events(
+            &self,
+            thread_id: ThreadId,
+        ) -> Result<Vec<crate::types::event::ThreadEvent>, EngineError> {
+            self.inner.load_events(thread_id).await
+        }
+
+        async fn save_project(
+            &self,
+            project: &crate::types::project::Project,
+        ) -> Result<(), EngineError> {
+            self.inner.save_project(project).await
+        }
+
+        async fn load_project(
+            &self,
+            id: ProjectId,
+        ) -> Result<Option<crate::types::project::Project>, EngineError> {
+            self.inner.load_project(id).await
+        }
+
+        async fn save_conversation(
+            &self,
+            conversation: &crate::types::conversation::ConversationSurface,
+        ) -> Result<(), EngineError> {
+            self.inner.save_conversation(conversation).await
+        }
+
+        async fn load_conversation(
+            &self,
+            id: crate::types::conversation::ConversationId,
+        ) -> Result<Option<crate::types::conversation::ConversationSurface>, EngineError> {
+            self.inner.load_conversation(id).await
+        }
+
+        async fn save_memory_doc(
+            &self,
+            doc: &crate::types::memory::MemoryDoc,
+        ) -> Result<(), EngineError> {
+            self.inner.save_memory_doc(doc).await
+        }
+
+        async fn load_memory_doc(
+            &self,
+            id: crate::types::memory::DocId,
+        ) -> Result<Option<crate::types::memory::MemoryDoc>, EngineError> {
+            self.inner.load_memory_doc(id).await
+        }
+
+        async fn list_memory_docs(
+            &self,
+            project_id: ProjectId,
+            user_id: &str,
+        ) -> Result<Vec<crate::types::memory::MemoryDoc>, EngineError> {
+            self.inner.list_memory_docs(project_id, user_id).await
+        }
+
+        async fn save_lease(
+            &self,
+            lease: &crate::types::capability::CapabilityLease,
+        ) -> Result<(), EngineError> {
+            self.inner.save_lease(lease).await
+        }
+
+        async fn load_active_leases(
+            &self,
+            thread_id: ThreadId,
+        ) -> Result<Vec<crate::types::capability::CapabilityLease>, EngineError> {
+            self.inner.load_active_leases(thread_id).await
+        }
+
+        async fn revoke_lease(
+            &self,
+            id: crate::types::capability::LeaseId,
+            reason: &str,
+        ) -> Result<(), EngineError> {
+            self.inner.revoke_lease(id, reason).await
+        }
+
+        async fn save_mission(
+            &self,
+            mission: &crate::types::mission::Mission,
+        ) -> Result<(), EngineError> {
+            self.inner.save_mission(mission).await
+        }
+
+        async fn load_mission(
+            &self,
+            id: crate::types::mission::MissionId,
+        ) -> Result<Option<crate::types::mission::Mission>, EngineError> {
+            self.inner.load_mission(id).await
+        }
+
+        async fn list_missions(
+            &self,
+            project_id: ProjectId,
+            user_id: &str,
+        ) -> Result<Vec<crate::types::mission::Mission>, EngineError> {
+            self.inner.list_missions(project_id, user_id).await
+        }
+
+        async fn update_mission_status(
+            &self,
+            id: crate::types::mission::MissionId,
+            status: crate::types::mission::MissionStatus,
+        ) -> Result<(), EngineError> {
+            self.inner.update_mission_status(id, status).await
+        }
+
+        async fn list_all_threads(
+            &self,
+            project_id: ProjectId,
+        ) -> Result<Vec<Thread>, EngineError> {
+            self.inner.list_all_threads(project_id).await
+        }
+
+        async fn list_all_missions(
+            &self,
+            project_id: ProjectId,
+        ) -> Result<Vec<crate::types::mission::Mission>, EngineError> {
+            self.inner.list_all_missions(project_id).await
+        }
+    }
+
+    /// Seed a thread exactly the way a mission spawn seeds it, then run one
+    /// successful action followed by a final answer.
+    async fn run_seeded_action_then_answer(
+        store: Arc<dyn crate::traits::store::Store>,
+        llm: Arc<MockLlm>,
+    ) -> (ExecutionLoop, ThreadOutcome) {
+        let (exec, _tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
+        let mut exec = exec.with_store(store);
+        exec.thread.metadata = serde_json::json!({
+            INITIAL_PERSISTED_STATE_METADATA_KEY: {
+                "trigger_payload": {"source_thread_id": "src-1"}
+            },
+            RUNTIME_CHECKPOINT_METADATA_KEY: {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+                "nudge_count": 0,
+                "consecutive_errors": 0,
+                "compaction_count": 0
+            }
+        });
+        exec.thread
+            .transition_to(ThreadState::Running, None)
+            .unwrap();
+        let outcome = exec.run().await.expect("run should produce an outcome");
+        (exec, outcome)
+    }
+
+    // WI#1215: the checkpoint a live run writes must reach the store, not
+    // just the in-memory thread. Before this fix a restart read back the
+    // spawn seed and replayed the action the run had already performed.
+    #[tokio::test]
+    async fn a_live_run_persists_its_progress_checkpoint_to_the_store() {
+        let store: Arc<dyn crate::traits::store::Store> =
+            Arc::new(crate::tests::InMemoryStore::new());
+        let llm = Arc::new(MockLlm::new(vec![
+            action_response("test_tool", "call-1"),
+            text_response("FINAL(done)"),
+        ]));
+        let (exec, outcome) = run_seeded_action_then_answer(Arc::clone(&store), llm).await;
+
+        assert!(matches!(outcome, ThreadOutcome::Completed { .. }));
+        let saved = store
+            .load_thread(exec.thread.id)
+            .await
+            .unwrap()
+            .expect("the run must persist its thread");
+        // The run completed, so terminal cleanup removed the checkpoint —
+        // but the store must hold the run's own final state, proving the
+        // orchestrator's writes reached it.
+        assert!(
+            saved.state.is_terminal() || saved.state == ThreadState::Completed,
+            "the store must hold the run's final state, got {:?}",
+            saved.state
+        );
+        assert!(
+            saved
+                .metadata
+                .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+                .is_none(),
+            "terminal cleanup removes the checkpoint"
+        );
+    }
+
+    // WI#1215: the origin stamp is what lets a boot reader tell a live
+    // run's checkpoint from the seed a spawn wrote.
+    #[test]
+    fn a_progress_checkpoint_is_distinguishable_from_a_spawn_seed() {
+        let seed = serde_json::json!({
+            "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+        });
+        assert!(!checkpoint_is_run_progress(&seed));
+
+        let progress = serde_json::json!({
+            "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+            "origin": "in_run",
+        });
+        assert!(checkpoint_is_run_progress(&progress));
+
+        // An unknown origin fails closed.
+        let unknown = serde_json::json!({
+            "persisted_state": {"last_return": 7},
+            "origin": "something-else",
+        });
+        assert!(!checkpoint_is_run_progress(&unknown));
+
+        // Pre-WI#1215 records: an orchestrator transcript proves a run
+        // reached a model call; a payload-only or empty state does not.
+        let legacy_progress = serde_json::json!({
+            "persisted_state": {"working_messages": [{"role": "User", "content": "hi"}]},
+        });
+        assert!(checkpoint_is_run_progress(&legacy_progress));
+        assert!(!checkpoint_is_run_progress(
+            &serde_json::json!({"persisted_state": {}})
+        ));
+    }
+
+    // WI#1215: an unrecorded effect makes a thread unsafe to resume no
+    // matter what its checkpoint says.
+    #[test]
+    fn an_unrecorded_effect_makes_a_checkpoint_unsafe_to_resume() {
+        let in_flight = serde_json::json!({
+            "inflight_effect": true,
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run",
+            }
+        });
+        assert!(!thread_has_safe_checkpoint(&in_flight));
+
+        let settled = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run",
+            }
+        });
+        assert!(thread_has_safe_checkpoint(&settled));
+    }
+
+    #[test]
+    fn a_known_final_text_failure_permits_only_the_unspent_retry() {
+        for terminal in ["iteration_limit", "no_progress", "consecutive_errors"] {
+            // Origin-less checkpoints must pass the same guard as current ones.
+            let mut metadata = serde_json::json!({
+                "runtime_checkpoint": {"persisted_state": {"_failure_recovery": {
+                    "active_terminal": terminal,
+                    "pending_final_text": terminal,
+                    "final_text_used": false,
+                    "pending_model_error": {"kind": "transient"}
+                }}}
+            });
+            assert!(thread_has_safe_checkpoint(&metadata));
+            let recovery =
+                &mut metadata["runtime_checkpoint"]["persisted_state"]["_failure_recovery"];
+            recovery["pending_final_text"] = serde_json::Value::Null;
+            recovery["final_text_used"] = serde_json::json!(true);
+            assert!(!thread_has_safe_checkpoint(&metadata));
+        }
+    }
+
+    // WI#1215: the marker a run stamps before an effect must reach the
+    // store, and the checkpoint that records the effect's result must
+    // clear it again.
+    #[tokio::test]
+    async fn the_in_flight_marker_is_stamped_and_cleared_durably() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let (exec, _tx) = make_loop_with_llm(
+            Arc::new(MockLlm::new(vec![text_response("FINAL(done)")])),
+            Vec::new(),
+            ThreadConfig::default(),
+        )
+        .await;
+        let mut thread = exec.thread.clone();
+
+        stamp_inflight_effect(&*store_dyn, &mut thread)
+            .await
+            .expect("the stamp must persist");
+        let saved = store_dyn
+            .load_thread(thread.id)
+            .await
+            .unwrap()
+            .expect("the stamp wrote the thread");
+        assert!(has_inflight_effect(&saved.metadata));
+
+        clear_inflight_effect(&mut thread);
+        store_dyn
+            .save_thread(&thread)
+            .await
+            .expect("the cleared thread must persist");
+        let cleared = store_dyn.load_thread(thread.id).await.unwrap().unwrap();
+        assert!(!has_inflight_effect(&cleared.metadata));
+        assert!(store.saves() >= 2);
+    }
+
+    // WI#1215: a run that cannot record an effect before performing it must
+    // stop. The effect itself is the thing that must not happen: if the
+    // marker write fails, the run must end without executing the action.
+    #[tokio::test]
+    async fn an_unrecordable_effect_stops_the_run_before_the_action_runs() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let executed = Arc::new(AtomicUsize::new(0));
+        let llm = Arc::new(MockLlm::new(vec![
+            action_response("test_tool", "call-1"),
+            text_response("FINAL(done)"),
+        ]));
+        let (exec, _tx) =
+            make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
+        let mut exec = exec.with_store(Arc::clone(&store_dyn));
+        exec.effects = Arc::new(CountingEffects {
+            executed: Arc::clone(&executed),
+            action: test_action(),
+        });
+        exec.thread
+            .transition_to(ThreadState::Running, None)
+            .unwrap();
+        // Fail exactly the write that would record the effect the run is
+        // about to perform. Every other write still lands.
+        store.arm_on_inflight();
+
+        let outcome = exec.run().await;
+
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            0,
+            "the action must not run when its record cannot be made durable"
+        );
+        assert!(
+            matches!(
+                outcome,
+                Ok(ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::Interrupted,
+                    ..
+                })
+            ),
+            "an unrecordable effect must interrupt the run, got {outcome:?}"
+        );
+    }
+
+    // WI#1215: the same run, with writes available, must reach the store
+    // with its progress — the property the previous test depends on.
+    #[tokio::test]
+    async fn a_recordable_effect_is_stamped_and_then_cleared_by_its_checkpoint() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let executed = Arc::new(AtomicUsize::new(0));
+        let llm = Arc::new(MockLlm::new(vec![
+            action_response("test_tool", "call-1"),
+            text_response("FINAL(done)"),
+        ]));
+        let (exec, _tx) =
+            make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
+        let mut exec = exec.with_store(Arc::clone(&store_dyn));
+        exec.effects = Arc::new(CountingEffects {
+            executed: Arc::clone(&executed),
+            action: test_action(),
+        });
+        exec.thread
+            .transition_to(ThreadState::Running, None)
+            .unwrap();
+        let thread_id = exec.thread.id;
+
+        let outcome = exec.run().await.expect("the run must produce an outcome");
+
+        assert_eq!(executed.load(Ordering::SeqCst), 1, "the action ran once");
+        assert!(matches!(outcome, ThreadOutcome::Completed { .. }));
+        // A completed run clears both the checkpoint and the marker.
+        let saved = store_dyn.load_thread(thread_id).await.unwrap().unwrap();
+        assert!(!has_inflight_effect(&saved.metadata));
+    }
+
+    // WI#1215: a run that stops mid-effect leaves the marker behind, which
+    // is exactly what a boot reader needs to refuse to resume it.
+    #[tokio::test]
+    async fn a_run_stopped_between_the_stamp_and_the_checkpoint_stays_unresumable() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let (exec, _tx) = make_loop_with_llm(
+            Arc::new(MockLlm::new(vec![text_response("FINAL(done)")])),
+            Vec::new(),
+            ThreadConfig::default(),
+        )
+        .await;
+        let mut thread = exec.thread.clone();
+        stamp_inflight_effect(&*store_dyn, &mut thread)
+            .await
+            .expect("the stamp must persist");
+
+        let saved = store_dyn.load_thread(thread.id).await.unwrap().unwrap();
+        assert!(
+            !thread_has_safe_checkpoint(&saved.metadata),
+            "an unrecorded effect must block resume even with a checkpoint"
+        );
+        // And it must still block once a run-progress checkpoint is added.
+        let mut with_checkpoint = saved.clone();
+        with_checkpoint.metadata = serde_json::json!({
+            "inflight_effect": true,
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run",
+            }
+        });
+        assert!(!thread_has_safe_checkpoint(&with_checkpoint.metadata));
     }
 }

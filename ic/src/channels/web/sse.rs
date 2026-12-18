@@ -567,6 +567,7 @@ mod tests {
         manager.broadcast_owner_scoped(
             Some("alice"),
             SseEvent::JobStatus {
+                event_id: Some(crate::history::ActivityId::next()),
                 job_id: "job-1".to_string(),
                 message: "alice only".to_string(),
             },
@@ -600,6 +601,7 @@ mod tests {
             manager.broadcast_owner_scoped(
                 missing,
                 SseEvent::JobMessage {
+                    event_id: Some(crate::history::ActivityId::next()),
                     job_id: "job-1".to_string(),
                     role: "assistant".to_string(),
                     content: "private".to_string(),
