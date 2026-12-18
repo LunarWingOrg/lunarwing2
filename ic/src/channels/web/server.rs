@@ -4153,6 +4153,18 @@ mod tests {
         assert!(!app_js.contains("finalizeStreamingMessage(data.thread_id, data.content)"));
     }
 
+    #[test]
+    fn activity_ui_pages_history_instead_of_reading_all_of_it() {
+        let app_js = include_str!("static/app.js");
+        // WI#1223: the first read is one bounded page, and the cutoff is
+        // surfaced as a cursor the user can follow — never a silent drop.
+        assert!(app_js.contains("function activityHistoryUrl(jobId, before)"));
+        assert!(app_js.contains("Load older events"));
+        assert!(app_js.contains("activityHistoryUrl(job.id, null)"));
+        assert!(app_js.contains("updateActivityOlderControl(view, !!(data && data.has_more)"));
+        assert!(app_js.contains("path + '?before=' + encodeURIComponent(before)"));
+    }
+
     /// Build a test router with just the OAuth callback route.
     fn test_oauth_router(state: Arc<GatewayState>) -> Router {
         Router::new()
