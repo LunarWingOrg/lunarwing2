@@ -42,6 +42,12 @@ async fn seed(db: &PgBackend, rows: &[ConversationMessage]) -> Uuid {
 }
 
 #[tokio::test]
+async fn test_preallocated_notice_identity_reaches_history() {
+    let db = test_backend().await;
+    history::assert_preallocated_notice_identity(db.as_ref()).await;
+}
+
+#[tokio::test]
 async fn test_history_pagination_reaches_older_turns_across_boundary() {
     let db = test_backend().await;
     for rows in history::recovery_cases() {

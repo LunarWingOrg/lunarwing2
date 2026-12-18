@@ -20,6 +20,42 @@ use app::history::{ConversationMessage, MessageCursor};
 const TOOL: &str = r#"[{"name":"list_jobs","result_preview":"3 jobs"}]"#;
 const COMPLETED_AT: &str = "2026-12-17T00:00:00Z";
 
+/// The identity allocated before broadcast must survive both stores and the
+/// history envelope; equal content must never collapse separate deliveries.
+pub async fn assert_preallocated_notice_identity(db: &dyn Database) {
+    let conv = db
+        .create_conversation("gateway", "notice-test-user", None)
+        .await
+        .unwrap();
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in ids {
+        assert_eq!(
+            db.add_conversation_message_with_id(conv, id, "mission_notice", "same notice")
+                .await
+                .unwrap(),
+            id
+        );
+    }
+    assert!(
+        db.add_conversation_message_with_id(conv, ids[0], "mission_notice", "replacement")
+            .await
+            .is_err(),
+        "duplicate identity must not overwrite a delivered notice"
+    );
+    let rows = db.list_conversation_messages(conv).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let turns = build_turns_from_db_messages(&rows);
+    for (turn, id) in turns.iter().zip(ids) {
+        assert_eq!(turn.notice_id, Some(id));
+        assert_eq!(turn.response.as_deref(), Some("same notice"));
+        assert!(turn.user_input.is_empty());
+        assert_eq!(
+            serde_json::to_value(turn).unwrap()["notice_id"],
+            id.to_string()
+        );
+    }
+}
+
 /// Descending UUIDs deliberately invert the insertion order on every tie.
 fn push(rows: &mut Vec<ConversationMessage>, role: &str, content: impl Into<String>) -> Uuid {
     let id = match rows.last() {

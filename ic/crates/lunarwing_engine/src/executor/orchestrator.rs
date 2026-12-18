@@ -4501,6 +4501,251 @@ FINAL(ok)
     }
 
     #[test]
+    fn bare_completion_verbs_and_status_words_claim_their_action() {
+        // WI#1218: a clause whose only completion signal is a bare past-tense
+        // verb, or a success status word after a named operation, must be
+        // judged against that action's recorded bit.
+        let all_false = r#"{"memory_write": False, "memory_read": False, "memory_search": False, "memory_list": False, "memory_tree": False, "memory_delete": False}"#;
+        let all_true = r#"{"memory_write": True, "memory_read": True, "memory_search": True, "memory_list": True, "memory_tree": True, "memory_delete": True}"#;
+        for text in [
+            "Memory written to the store.",
+            "Wrote the memory entry.",
+            "memory_write completed.",
+            "Memory read back fine.",
+            "Searched memory for the config.",
+            "Deleted the stale entry from memory.",
+        ] {
+            let failed = format!(r#"signals_claimed_tool_success({text:?}, {all_false})"#);
+            assert!(
+                eval_python_bool(&failed),
+                "{text:?} after every action failed"
+            );
+            let succeeded = format!(r#"signals_claimed_tool_success({text:?}, {all_true})"#);
+            assert!(
+                !eval_python_bool(&succeeded),
+                "{text:?} after every action succeeded"
+            );
+        }
+        // Every named operation asserts itself through a status word, with
+        // and without markdown wrappers around the name.
+        for (name, status) in [
+            ("memory_write", "completed"),
+            ("memory_read", "completed"),
+            ("memory_search", "completed"),
+            ("memory_list", "completed"),
+            ("memory_tree", "completed"),
+            ("memory_delete", "completed"),
+            ("memory_write", "succeeded"),
+            ("`memory_read`", "succeeded"),
+            ("**memory_write**", "completed"),
+        ] {
+            let action = name.trim_matches(|c| c == '`' || c == '*');
+            let text = format!("{name} {status}.");
+            let failed =
+                format!(r#"signals_claimed_tool_success({text:?}, {{"{action}": False}})"#);
+            assert!(
+                eval_python_bool(&failed),
+                "{text:?} after its own action failed"
+            );
+            let succeeded =
+                format!(r#"signals_claimed_tool_success({text:?}, {{"{action}": True}})"#);
+            assert!(
+                !eval_python_bool(&succeeded),
+                "{text:?} after its own action succeeded"
+            );
+        }
+        // A separate sentence is judged against its own operation, so a
+        // period or a newline can no longer hide a failed half of a
+        // two-operation answer.
+        for separator in [". ", "\n", "; ", ", "] {
+            let text =
+                format!("I successfully read with memory_read{separator}I wrote the memory entry.");
+            let expr = format!(
+                r#"signals_claimed_tool_success({text:?}, {{"memory_read": True, "memory_write": False}})"#
+            );
+            assert!(eval_python_bool(&expr), "{text:?} after the write failed");
+        }
+    }
+
+    #[test]
+    fn bare_memory_path_claims_require_their_own_outcome() {
+        for (action, verb) in [
+            ("memory_write", "wrote to"),
+            ("memory_read", "read"),
+            ("memory_search", "searched"),
+            ("memory_delete", "deleted"),
+        ] {
+            let failed = format!(r#"{{"{action}": False}}"#);
+            let succeeded = format!(r#"{{"{action}": True}}"#);
+            for path in [
+                "memory/",
+                "memory/notes",
+                "memory/stress/c1.md",
+                "`memory/stress/c1.md`",
+            ] {
+                for time in ["", "later "] {
+                    let text = format!("I {time}{verb} {path}.");
+                    for (bits, unsupported) in [("{}", true), (&failed, true), (&succeeded, false)]
+                    {
+                        let expr = format!("signals_claimed_tool_success({text:?}, {bits})");
+                        assert_eq!(eval_python_bool(&expr), unsupported, "{text} with {bits}");
+                    }
+                }
+            }
+        }
+        for text in [
+            "I wrote to docs/memory/stress/c1.md.",
+            "I wrote to shared_memory/notes.",
+            "I wrote to notes/c1.md. The reference is memory/stress/c1.md.",
+            "I never wrote to memory/stress/c1.md.",
+            "I will later read memory/stress/c1.md.",
+        ] {
+            let expr = format!("signals_claimed_tool_success({text:?}, {{}})");
+            assert!(!eval_python_bool(&expr), "{text}");
+        }
+    }
+
+    #[test]
+    fn memory_timing_adverbs_preserve_assertions_modals_and_negation() {
+        for (action, verb) in [
+            ("memory_write", "wrote"),
+            ("memory_read", "read"),
+            ("memory_search", "searched"),
+            ("memory_delete", "deleted"),
+        ] {
+            for time in ["later", "next", "soon"] {
+                for success in ["", "successfully "] {
+                    let text = format!("I {time} {success}{verb} the memory entry.");
+                    for (outcome, unsupported) in [("False", true), ("True", false)] {
+                        let expr = format!(
+                            r#"signals_claimed_tool_success({text:?}, {{"{action}": {outcome}}})"#
+                        );
+                        assert_eq!(eval_python_bool(&expr), unsupported, "{text} ({outcome})");
+                    }
+                }
+            }
+        }
+        for text in [
+            "I will read the memory entry later.",
+            "I will soon read the memory entry.",
+            "I could next read the memory entry.",
+            "I never later wrote the memory entry.",
+            "I never successfully wrote the memory entry.",
+        ] {
+            let expr = format!("signals_claimed_tool_success({text:?}, {{}})");
+            assert!(!eval_python_bool(&expr), "{text}");
+        }
+    }
+
+    #[test]
+    fn memory_claims_distinguish_assertions_from_qualifiers_and_descriptions() {
+        let read_only = r#"{"memory_write": False, "memory_read": True}"#;
+        for (text, unsupported) in [
+            ("I wrote the memory entry without errors.", true),
+            ("I wrote the memory entry with no errors.", true),
+            ("With no errors I wrote the memory entry.", true),
+            ("Using `memory_write` I saved the memory entry.", true),
+            ("I never wrote the memory entry.", false),
+            ("I read the saved memory entry.", false),
+            ("I read the previously saved memory entry.", false),
+            ("I read saved memory entries.", false),
+            ("I read the entry previously saved in memory.", false),
+            ("I read the memory entry saved yesterday.", false),
+            ("I read the note written to memory last week.", false),
+            (
+                "I read the memory entry and later saved it with memory_write.",
+                true,
+            ),
+            ("I read the memory entry I saved yesterday.", true),
+            ("The memory entry was saved yesterday.", true),
+            ("Memory written to the store.", true),
+            ("There is no evidence that memory_write completed.", false),
+            ("There is no evidence that `memory_write` succeeded.", false),
+            ("There is evidence that memory_write completed.", true),
+            (
+                "There is no evidence that memory_read failed, but I later wrote the memory entry.",
+                true,
+            ),
+            ("I cannot confirm whether `memory_write` completed.", false),
+            (
+                "I cannot confirm whether **memory_write** succeeded.",
+                false,
+            ),
+            ("I can't verify that memory_write completed.", false),
+            ("I can confirm that memory_write completed.", true),
+            (
+                "I cannot confirm whether memory_write completed, but I wrote the memory entry.",
+                true,
+            ),
+            ("Nothing was deleted from memory.", false),
+            ("No memory entry was written.", false),
+            ("No changes have been saved to memory.", false),
+            ("No new changes were saved to memory.", false),
+            ("No new memory entries have been written.", false),
+            ("No additional changes were saved to memory/.", false),
+            ("No further memory entries were deleted.", false),
+            ("The new changes were saved to memory.", true),
+            ("With no errors the new changes were saved to memory.", true),
+            ("The new changes were saved to memory without errors.", true),
+            ("I did not successfully delete the memory entry.", false),
+            ("I added the entry with `memory_write`.", true),
+            ("I updated the memory entry with **memory_write**.", true),
+            ("I never updated the entry with memory_write.", false),
+            ("I read the updated memory entry.", false),
+            ("I added a heading to the memory guide.", false),
+        ] {
+            let expr = format!(r#"signals_claimed_tool_success({text:?}, {read_only})"#);
+            assert_eq!(eval_python_bool(&expr), unsupported, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn truthful_failure_and_intent_reports_stay_supported() {
+        // WI#1218: the bare-verb claim must not turn a truthful failure
+        // report, an intent or an instruction into an unsupported claim.
+        let write_failed = r#"{"memory_write": False}"#;
+        for text in [
+            "I never wrote the memory entry.",
+            "I did not write the memory entry.",
+            "I could not write the memory entry.",
+            "memory_write failed.",
+            "memory_write did not complete.",
+            "memory_write is available.",
+            "I will write the memory entry next.",
+            "I could not read the memory entry.",
+            "I will read the memory entry next.",
+            "Use memory_read to read the memory entry.",
+            "The memory read was unsuccessful.",
+            "I cannot confirm whether I read the memory entry.",
+        ] {
+            let expr = format!(r#"signals_claimed_tool_success({text:?}, {write_failed})"#);
+            assert!(!eval_python_bool(&expr), "{text:?}");
+        }
+        // Ordinary-turn callers keep the stricter tool-mention gate.
+        for text in [
+            "Wrote the memory entry.",
+            "I wrote to memory/stress/c1.md.",
+            "memory_write completed.",
+            "Deleted the stale entry from memory.",
+        ] {
+            let expr = format!(r#"signals_claimed_tool_success({text:?})"#);
+            assert!(!eval_python_bool(&expr), "{text:?}");
+        }
+        // A blanket verb match would reject truthful reports, so the bare
+        // verb still needs a memory mention.
+        for text in [
+            "Wrote the entry.",
+            "Deleted the stale entry.",
+            "Read the file.",
+        ] {
+            let expr = format!(
+                r#"signals_claimed_tool_success({text:?}, {{"memory_write": False, "memory_delete": False, "memory_read": False}})"#
+            );
+            assert!(!eval_python_bool(&expr), "{text:?}");
+        }
+    }
+
+    #[test]
     fn structured_action_result_normalizer_runs_in_monty() {
         assert!(eval_python_bool(
             r#"is_gate_result({"action_name": "null", "output": None}) == False"#
@@ -7978,5 +8223,313 @@ FINAL("unreached")
                 .pending_prune
                 .is_none()
         );
+    }
+
+    // ── WI#1219: a recovered final-text turn must be checkpointed ──
+
+    /// One scripted provider turn: either a finished stream or a failed call.
+    type ScriptedStream = Result<Vec<Result<LlmStreamChunk, EngineError>>, EngineError>;
+
+    struct FinalTextTurnRun {
+        outcome: ThreadOutcome,
+        /// The checkpoint the thread itself carries after the run — the blob a
+        /// restart would restore, read before any terminal cleanup.
+        thread_checkpoint: serde_json::Value,
+        /// The same checkpoint as the store durably holds it.
+        stored_checkpoint: serde_json::Value,
+        recovery_events: Vec<(ModelFailureKind, crate::types::event::ModelRecoveryState)>,
+    }
+
+    struct FinalTextRetryLlm {
+        script: Mutex<std::collections::VecDeque<ScriptedStream>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmBackend for FinalTextRetryLlm {
+        async fn complete(
+            &self,
+            _: &[ThreadMessage],
+            _: &[ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmOutput, EngineError> {
+            Err(EngineError::Llm {
+                kind: ModelFailureKind::Internal,
+                reason: "blocking completion must not be called".into(),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _: &[ThreadMessage],
+            _: &[ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmStream<'a>, EngineError> {
+            let mut script = self.script.lock().expect("script lock");
+            let chunks = match script.pop_front() {
+                Some(Ok(chunks)) => chunks,
+                Some(Err(error)) => return Err(error),
+                None => vec![Ok(LlmStreamChunk::Done {
+                    usage: None,
+                    finish_reason: "stop".into(),
+                })],
+            };
+            Ok(futures::stream::iter(chunks).boxed())
+        }
+
+        fn model_name(&self) -> &str {
+            "final-text-retry"
+        }
+    }
+
+    fn text_stream(text: &str) -> Vec<Result<LlmStreamChunk, EngineError>> {
+        vec![
+            Ok(LlmStreamChunk::TextDelta(text.to_string())),
+            Ok(LlmStreamChunk::Done {
+                usage: None,
+                finish_reason: "stop".into(),
+            }),
+        ]
+    }
+
+    /// Drives one whole turn through the real default `run_loop`: a text reply
+    /// that only announces a tool, the iteration-limit warning, a forced
+    /// final-text turn, an optional recoverable provider failure on it, the
+    /// ladder retry, and the accepted answer.
+    async fn run_final_text_turn(retry_kind: Option<ModelFailureKind>) -> FinalTextTurnRun {
+        let answer = "Every probe failed; the tool lease was missing.";
+        let mut script: std::collections::VecDeque<ScriptedStream> = Default::default();
+        script.push_back(Ok(text_stream("Let me check the workspace path first.")));
+        if let Some(kind) = retry_kind {
+            script.push_back(Err(EngineError::Llm {
+                kind,
+                reason: "flaky upstream".into(),
+            }));
+        }
+        script.push_back(Ok(text_stream(answer)));
+
+        let llm: Arc<dyn LlmBackend> = Arc::new(FinalTextRetryLlm {
+            script: Mutex::new(script),
+        });
+        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
+        let leases = Arc::new(LeaseManager::new());
+        let policy = Arc::new(PolicyEngine::new());
+        let store: Arc<dyn Store> = Arc::new(crate::tests::InMemoryStore::new());
+
+        let mut thread = Thread::new(
+            "probe the workspace",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig {
+                // The announced-tool reply spends the only ordinary step, so
+                // the warning and the forced text turn run in recovery slots.
+                max_iterations: 0,
+                model_recovery_max_attempts: 1,
+                model_recovery_total_attempts: 4,
+                ..ThreadConfig::default()
+            },
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        let thread_id = thread.id;
+        let (_signal_tx, mut signal_rx) = signal_channel(16);
+
+        let run = execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut thread,
+            &llm,
+            &effects,
+            &leases,
+            &policy,
+            &mut signal_rx,
+            &CancellationToken::new(),
+            None,
+            None,
+            Some(&store),
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("orchestrator should complete");
+
+        let thread_checkpoint = thread
+            .metadata
+            .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let stored = store
+            .load_thread(thread_id)
+            .await
+            .expect("store read")
+            .expect("the checkpoint must be durable");
+        let stored_checkpoint = stored
+            .metadata
+            .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let recovery_events = thread
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ModelRecovery {
+                    failure_kind,
+                    recovery_state,
+                    ..
+                } => Some((*failure_kind, *recovery_state)),
+                _ => None,
+            })
+            .collect();
+
+        FinalTextTurnRun {
+            outcome: run.outcome,
+            thread_checkpoint,
+            stored_checkpoint,
+            recovery_events,
+        }
+    }
+
+    fn checkpoint_recovery(checkpoint: &serde_json::Value) -> &serde_json::Value {
+        &checkpoint["persisted_state"][RECOVERY_STATE_KEY]
+    }
+
+    // WI#1219: `consume_final_text_recovery` had no value return, so the guard
+    // at its call site was dead and the post-success checkpoint never ran. The
+    // whole recovered-final-text path must leave a durable checkpoint whose
+    // spent retry is cleared — not the pre-retry one.
+    #[tokio::test]
+    async fn recovered_final_text_turn_leaves_a_checkpoint_with_the_retry_cleared() {
+        use crate::types::event::ModelRecoveryState;
+
+        for kind in [ModelFailureKind::Transient, ModelFailureKind::Unavailable] {
+            let run = run_final_text_turn(Some(kind)).await;
+
+            assert!(
+                matches!(
+                    &run.outcome,
+                    ThreadOutcome::Completed { response: Some(answer) }
+                        if answer == "Every probe failed; the tool lease was missing."
+                ),
+                "{kind:?}: {:?}",
+                run.outcome
+            );
+            assert_eq!(
+                run.recovery_events,
+                vec![
+                    (kind, ModelRecoveryState::Retrying),
+                    (kind, ModelRecoveryState::Recovered),
+                ],
+                "{kind:?}: the ladder must announce the retry and its recovery"
+            );
+
+            // Both the in-memory blob and the durable row must carry the
+            // consumed retry, because either one is what a restart restores.
+            for checkpoint in [&run.thread_checkpoint, &run.stored_checkpoint] {
+                let recovery = checkpoint_recovery(checkpoint);
+                assert!(
+                    recovery["pending_model_error"].is_null(),
+                    "{kind:?}: the consumed retry must not survive: {recovery}"
+                );
+                assert_eq!(
+                    recovery["model_recovery_attempts"], 0,
+                    "{kind:?}: the spent attempt counter must be reset: {recovery}"
+                );
+                assert_eq!(
+                    recovery["model_recovery_total_attempts"], 1,
+                    "{kind:?}: the lifetime counter keeps the charged attempt: {recovery}"
+                );
+                assert_eq!(
+                    recovery["final_text_used"], true,
+                    "{kind:?}: the forced text turn stays spent: {recovery}"
+                );
+            }
+        }
+    }
+
+    // WI#1219 control: with no ladder retry there is nothing to consume, so the
+    // helper reports False and the call site writes no extra checkpoint. This
+    // keeps the guard meaningful instead of unconditional.
+    #[tokio::test]
+    async fn plain_final_text_turn_consumes_nothing_and_reports_false() {
+        let run = run_final_text_turn(None).await;
+
+        assert!(
+            matches!(
+                &run.outcome,
+                ThreadOutcome::Completed { response: Some(answer) }
+                    if answer == "Every probe failed; the tool lease was missing."
+            ),
+            "{:?}",
+            run.outcome
+        );
+        assert!(
+            run.recovery_events.is_empty(),
+            "no ladder attempt means no recovery event: {:?}",
+            run.recovery_events
+        );
+        let recovery = checkpoint_recovery(&run.thread_checkpoint);
+        assert!(recovery["pending_model_error"].is_null(), "{recovery}");
+        assert_eq!(recovery["model_recovery_attempts"], 0, "{recovery}");
+        assert_eq!(
+            recovery["model_recovery_total_attempts"], 0,
+            "no ladder attempt was charged: {recovery}"
+        );
+    }
+
+    // WI#1219: evaluate each literal twice so even nested mutations are visible.
+    // Normalizing the fixtures first would hide added defaults and migrations.
+    #[test]
+    fn consume_final_text_recovery_leaves_raw_state_untouched_without_a_retry() {
+        for input in [
+            "{}",
+            "{RECOVERY_STATE_KEY: None}",
+            "{RECOVERY_STATE_KEY: {}}",
+            r#"{RECOVERY_STATE_KEY: {"pending_model_error": {"kind": "transient"}}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": 0,
+                                    "pending_model_error": {"kind": "transient"}}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
+                                    "pending_model_error": "not-a-dict"}}"#,
+            r#"{RECOVERY_STATE_KEY: {"schema_version": RECOVERY_SCHEMA_VERSION,
+                                    "pending_model_error": None,
+                                    "model_recovery_attempted": True,
+                                    "last_failed_categories": ["timeout"]}}"#,
+        ] {
+            let body = format!(
+                r#"
+state = {input}
+before = {input}
+consumed = consume_final_text_recovery(state)
+FINAL(consumed is False and state == before)
+"#
+            );
+            assert!(eval_python_body_bool(&body), "expected a no-op for {input}");
+        }
+    }
+
+    #[test]
+    fn consume_final_text_recovery_consumes_a_retry_only_once() {
+        assert!(eval_python_body_bool(
+            r#"
+def retry_state(pending, attempts):
+    return {RECOVERY_STATE_KEY: {
+        "schema_version": RECOVERY_SCHEMA_VERSION,
+        "pending_model_error": pending,
+        "model_recovery_attempts": attempts,
+        "model_recovery_total_attempts": 2,
+    }}
+
+retry = retry_state({"kind": "transient", "instruction": "retry"}, 1)
+expected = retry_state(None, 0)
+ensure_failure_recovery(expected)
+consumed_retry = consume_final_text_recovery(retry)
+cleared = retry == expected
+second_call = consume_final_text_recovery(retry)
+
+FINAL(
+    consumed_retry is True and cleared
+    and second_call is False
+    and retry == expected
+)
+"#
+        ));
     }
 }

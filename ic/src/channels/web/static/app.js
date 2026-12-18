@@ -141,6 +141,15 @@ const CAVEPONY_MODES = {
   'tony-soprano': true,
 };
 
+function liveEpoch(threadId) {
+  return _liveEpochByThread.get(threadId) || 0;
+}
+
+function bumpLiveEpoch(threadId) {
+  if (!threadId) return;
+  _liveEpochByThread.set(threadId, liveEpoch(threadId) + 1);
+}
+
 // --- Frame-coalesced rendering state ---
 let _streamBuffer = '';
 let _streamParts = [];
@@ -148,6 +157,11 @@ let _streamRenderFrame = null;
 let _streamingMessage = null;
 let _streamingThreadId = null;
 const _streamSnapshots = new Map();
+// Per-thread counter bumped whenever an event ends or starts the foreground
+// turn (reply rendered, terminal status, stream gap, terminal recovery, error,
+// new send). History from before the bump cannot decide current progress
+// (WI#1216).
+const _liveEpochByThread = new Map();
 let _chatScrollFrame = null;
 let _chatAutoScroll = true;
 let _chatScrollForced = false;
@@ -661,19 +675,38 @@ function connectSSE() {
     const data = JSON.parse(e.data);
     // Emoting mascot: play the emotes parsed server-side from this reply.
     window.LunarMascot?.onAgentEvent?.('response', { emotes: data.emotes || [] });
-    if (data.thread_id) markResponseRendered(data.thread_id);
-    if (!isCurrentThread(data.thread_id)) {
-      clearStreamingSnapshot(data.thread_id);
-      if (data.thread_id) {
-        unreadThreads.set(data.thread_id, (unreadThreads.get(data.thread_id) || 0) + 1);
+    const independent = isIndependentReplyEvent(data);
+    // Mission thread IDs describe the origin, not the Assistant inbox where
+    // the notice is persisted. Use the destination for display and overlays.
+    const threadId = independent ? (data.conversation_id || data.thread_id) : data.thread_id;
+    const liveNotice = independent && threadId ? rememberLiveNotice(threadId, data) : null;
+    if (independent && threadId && !liveNotice) return;
+    if (!independent && threadId) {
+      markResponseRendered(threadId);
+      bumpLiveEpoch(threadId);
+      _pendingClientTurnByThread.delete(threadId);
+    }
+    if (!isCurrentThread(threadId)) {
+      if (!independent) clearStreamingSnapshot(threadId);
+      if (threadId) {
+        unreadThreads.set(threadId, (unreadThreads.get(threadId) || 0) + 1);
         debouncedLoadThreads();
       }
       return;
     }
 
-    finishStreamingWork(data.thread_id);
-    finalizeActivityGroup();
-    addMessage('assistant', data.content);
+    // A notice is an independent event (WI#1210): it ends no turn, so the live
+    // work of a question that is still running must survive it.
+    if (!independent) {
+      finishStreamingWork(threadId);
+      finalizeActivityGroup();
+    }
+    // A fresh page may already have rendered this reply (history is written
+    // before the reply is delivered); render it once.
+    if (!consumePageSettledReply(threadId, data)) {
+      const rendered = addMessage('assistant', data.content);
+      if (liveNotice) liveNotice.element = rendered;
+    }
     enableChatInput();
     // Refresh thread list so new titles appear after first message
     debouncedLoadThreads();
@@ -746,6 +779,7 @@ function connectSSE() {
   eventSource.addEventListener('stream_gap', () => {
     if (currentThreadId) {
       _responseRenderedAt.delete(currentThreadId);
+      bumpLiveEpoch(currentThreadId);
       clearStreamingSnapshot(currentThreadId);
       loadHistory();
     }
@@ -757,7 +791,9 @@ function connectSSE() {
     const data = JSON.parse(e.data);
     if (!isCurrentThread(data.thread_id)) {
       if (data.message === 'Done' || data.message === 'Awaiting approval' || data.message === 'Rejected') {
+        bumpLiveEpoch(data.thread_id);
         clearStreamingSnapshot(data.thread_id);
+        _pendingClientTurnByThread.delete(data.thread_id);
       }
       if (data.thread_id) debouncedLoadThreads();
       return;
@@ -768,6 +804,8 @@ function connectSSE() {
     // Status text is not displayed — inline activity cards handle visual feedback.
     if (data.message === 'Done' || data.message === 'Awaiting approval' || data.message === 'Rejected') {
       const isTerminal = data.message === 'Done' || data.message === 'Rejected';
+      // A page still in flight describes the turn this status just ended.
+      bumpLiveEpoch(data.thread_id);
       finishStreamingWork(data.thread_id);
       finalizeActivityGroup();
       enableChatInput();
@@ -790,6 +828,8 @@ function connectSSE() {
     if (!isCurrentThread(data.thread_id)) return;
     showActivityThinking(data.failure_kind + ': ' + data.message);
     if (data.recovery_state === 'failed') {
+      bumpLiveEpoch(data.thread_id);
+      _pendingClientTurnByThread.delete(data.thread_id);
       finishStreamingWork(data.thread_id);
       finalizeActivityGroup();
       addMessage('system', data.failure_kind + ': ' + data.message);
@@ -852,6 +892,10 @@ function connectSSE() {
     if (e.data) {
       const data = JSON.parse(e.data);
       window.LunarMascot?.onAgentEvent?.('error', {});
+      if (data.thread_id) {
+        bumpLiveEpoch(data.thread_id);
+        _pendingClientTurnByThread.delete(data.thread_id);
+      }
       if (!isCurrentThread(data.thread_id)) {
         clearStreamingSnapshot(data.thread_id);
         return;
@@ -992,13 +1036,31 @@ function sendMessage() {
   if (!content && stagedImages.length === 0) return;
 
   _responseRenderedAt.delete(currentThreadId);
+  // A new turn supersedes whatever an in-flight page was fetched for.
+  bumpLiveEpoch(currentThreadId);
+  _pageSettledReply = null;
   _chatAutoScroll = true;
   const userMsg = addMessage('user', content || '(images attached)');
   input.value = '';
   autoResizeTextarea(input);
   input.focus();
 
-  const body = { content, thread_id: currentThreadId || undefined, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  // The client's own id for this turn. The gateway echoes it on every event
+  // the message causes, which tells a turn's reply from an independent notice.
+  const clientTurnId = nextClientTurnId();
+  _pendingClientTurnByThread.set(currentThreadId, {
+    clientTurnId,
+    content,
+    sentAt: Date.now(),
+    previousQuestion: _foregroundQuestionByThread.get(currentThreadId),
+  });
+
+  const body = {
+    content,
+    thread_id: currentThreadId || undefined,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    client_turn_id: clientTurnId,
+  };
   if (stagedImages.length > 0) {
     body.images = stagedImages.map(img => ({ media_type: img.media_type, data: img.data }));
     stagedImages = [];
@@ -1006,6 +1068,12 @@ function sendMessage() {
   }
 
   sendChatPayload(body, userMsg);
+}
+
+// `^[A-Za-z0-9_-]{1,64}$`, the gateway's client-turn-id contract.
+function nextClientTurnId() {
+  const random = Math.random().toString(36).slice(2, 10);
+  return 't' + Date.now().toString(36) + random;
 }
 
 // The server refused the payload itself: an image it does not accept
@@ -1051,6 +1119,13 @@ function sendChatPayload(body, userMsg) {
     method: 'POST',
     body: body,
   }).catch((err) => {
+    // This turn never started, so its client-turn bookkeeping is void.
+    if (body.client_turn_id && body.thread_id) {
+      const pending = _pendingClientTurnByThread.get(body.thread_id);
+      if (pending?.clientTurnId === body.client_turn_id) {
+        _pendingClientTurnByThread.delete(body.thread_id);
+      }
+    }
     // Handle rate limiting (429)
     if (err.status === 429) {
       showToast(I18n.t('chat.rateLimited'), 'error');
@@ -2395,10 +2470,272 @@ function loadPendingGates() {
   });
 }
 
-function loadHistory(before, beforeId) {
+// --- Foreground-turn bookkeeping (WI#1216) ---------------------------------
+// The live turn belongs to a user question, never to the tail of a history
+// page: mission notices and orphan assistant rows are independent events
+// (WI#1210) and can trail a question that is still running. The pending state
+// is read from the newest question's own entry, so page order cannot decide it.
+const _foregroundQuestionByThread = new Map();
+// The displayed conversation has one history cursor. Keep the turn epoch of
+// its first page even as scrolling moves the cursor through more notices.
+let _historyCursorOrigin = null;
+// The turn this client sent and whose reply has not rendered yet.
+const _pendingClientTurnByThread = new Map();
+// Notices are broadcast before persistence. Keep an overlay until a new
+// standalone history row accounts for each occurrence, including equal texts.
+const _liveNoticesByThread = new Map();
+const _historyNoticeKeysByThread = new Map();
+// A fresh page that already carried the answer of the turn this client was
+// still watching, so the reply still in flight is not rendered a second time.
+let _pageSettledReply = null;
+const PAGE_SETTLED_REPLY_WINDOW_MS = 30000;
+const HISTORY_STALE_RETRY_LIMIT = 2;
+
+function isPendingTurn(turn) {
+  return !!turn && !turn.response && (turn.state === 'Processing' || turn.state === 'Retrying');
+}
+
+// Whether a page entry owns a user question. Standalone entries (notices,
+// orphan assistant rows) carry no user text and are always terminal.
+function turnOwnsQuestion(turn) {
+  return !!turn.user_input || turn.state !== 'Completed';
+}
+
+function newestQuestionTurn(turns) {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turnOwnsQuestion(turns[i])) return turns[i];
+  }
+  return null;
+}
+
+function questionKey(question) {
+  return question ? JSON.stringify([question.started_at, question.user_input]) : null;
+}
+
+// History has no client_turn_id. An older question (even with the same answer)
+// cannot stand in for a local send. Require its submitted text and a new
+// question timestamp at/after the send for direct reply-deduplication evidence.
+// Progress never depends on this browser/server text and clock comparison.
+function isPendingClientQuestion(threadId, question) {
+  const pending = _pendingClientTurnByThread.get(threadId);
+  return !!pending && !!question
+    && question.user_input === pending.content
+    && Date.parse(question.started_at) >= pending.sentAt
+    && questionKey(question) !== questionKey(pending.previousQuestion);
+}
+
+function isEarlierClientQuestion(threadId, question) {
+  const pending = _pendingClientTurnByThread.get(threadId);
+  return !!pending?.previousQuestion
+    && questionKey(question) === questionKey(pending.previousQuestion);
+}
+
+// If the fresh page contains only notices, an older page can reveal the
+// newest question while the same turn is still live.
+function recordForegroundQuestion(threadId, question, hasMore) {
+  _historyCursorOrigin = hasMore ? { threadId, epoch: liveEpoch(threadId) } : null;
+  if (question) {
+    _foregroundQuestionByThread.set(threadId, question);
+    return;
+  }
+  _foregroundQuestionByThread.delete(threadId);
+  // No question on this page. With no older rows the thread has no foreground
+  // turn at all, so a stashed stream is stale. Otherwise the state is unknown
+  // until we find the question: keep the snapshot for that page.
+  if (!hasMore) _streamSnapshots.delete(threadId);
+}
+
+// Restore the stashed live work, or drop it once the newest question ended.
+function reconcileForegroundTurn(threadId) {
+  const question = _foregroundQuestionByThread.get(threadId);
+  if (!question) return;
+  // Only the known pre-send question is too old to settle a queued local send.
+  // Progress follows the server question's state, independently of the stricter
+  // reply-deduplication check (server clocks and attachment text can differ).
+  if (isEarlierClientQuestion(threadId, question)) {
+    if (_streamSnapshots.has(threadId)) getOrCreateStreamingMessage(threadId);
+    return;
+  }
+  if (isPendingTurn(question)) {
+    if (hasActiveStreamForThread(threadId)) return;
+    if (_streamSnapshots.has(threadId)) {
+      getOrCreateStreamingMessage(threadId);
+    } else {
+      showActivityThinking(question.error || 'Processing...');
+    }
+    return;
+  }
+  _streamSnapshots.delete(threadId);
+  _pendingClientTurnByThread.delete(threadId);
+}
+
+// Arm the single-shot guard when a page already shows the answer of the turn
+// this client was still watching.
+function armPageSettledReply(threadId, question, previousQuestion) {
+  // Reloading the same page must not disarm a reply still in transit.
+  if (_pageSettledReply?.threadId === threadId
+      && _pageSettledReply.questionKey === questionKey(question)
+      && _pageSettledReply.content === question?.response) return;
+  _pageSettledReply = null;
+  if (!question || !question.response) return;
+  const pending = _pendingClientTurnByThread.get(threadId);
+  const observedTransition = isPendingTurn(previousQuestion)
+    && questionKey(previousQuestion) === questionKey(question)
+    && !isEarlierClientQuestion(threadId, question);
+  if (pending) {
+    if (!isPendingClientQuestion(threadId, question) && !observedTransition) return;
+  } else if (!observedTransition) {
+    return;
+  }
+  _pageSettledReply = {
+    threadId,
+    questionKey: questionKey(question),
+    content: question.response,
+    clientTurnId: pending?.clientTurnId || null,
+    expiresAt: Date.now() + PAGE_SETTLED_REPLY_WINDOW_MS,
+  };
+  _pendingClientTurnByThread.delete(threadId);
+}
+
+// True when this reply is the one a fresh page already rendered. An event with
+// no correlation to a user message never consumes the guard: notices and other
+// broadcasts carry no `message_id` and always render.
+function consumePageSettledReply(threadId, data) {
+  const settled = _pageSettledReply;
+  if (!settled || settled.threadId !== threadId) return false;
+  if (Date.now() > settled.expiresAt) {
+    _pageSettledReply = null;
+    return false;
+  }
+  if (!data.message_id || settled.content !== data.content) return false;
+  if (settled.clientTurnId && data.client_turn_id !== settled.clientTurnId) return false;
+  _pageSettledReply = null;
+  return true;
+}
+
+// A `response` event with no correlation to a user message is an independent
+// event — a mission notice or another thread's broadcast — never the answer to
+// the foreground question, including when only history knows it is pending.
+function isIndependentReplyEvent(data) {
+  return !data.message_id;
+}
+
+function noticeKey(turn) {
+  if (turn.notice_id) return 'id:' + turn.notice_id;
+  return JSON.stringify([turn.started_at, turn.response]);
+}
+
+function rememberLiveNotice(threadId, data) {
+  const notices = _liveNoticesByThread.get(threadId) || [];
+  const knownRows = _historyNoticeKeysByThread.get(threadId);
+  const noticeId = data.notice_id || null;
+  if (noticeId && (knownRows?.has(noticeKey(data))
+      || notices.some((notice) => notice.noticeId === noticeId))) return null;
+  const notice = {
+    content: data.content,
+    noticeId,
+    // The live copy on screen, so a page that later carries its persisted row
+    // can consume exactly that copy instead of showing the notice twice.
+    element: null,
+    // Unknown is different from an observed empty page. The first page may
+    // contain older equal-text rows that were never on screen (BEF-2).
+    knownRows: knownRows ? new Set(knownRows) : null,
+  };
+  notices.push(notice);
+  _liveNoticesByThread.set(threadId, notices);
+  return notice;
+}
+
+function noticeRows(turns) {
+  const occurrences = new Map();
+  return turns.filter((turn) => !turnOwnsQuestion(turn) && turn.response).map((turn) => {
+    const key = noticeKey(turn);
+    const occurrence = occurrences.get(key) || 0;
+    occurrences.set(key, occurrence + 1);
+    return {
+      content: turn.response,
+      noticeId: turn.notice_id || null,
+      key: turn.notice_id ? key : JSON.stringify([key, occurrence]),
+    };
+  });
+}
+
+function reconcileLiveNotices(threadId, turns, fragment) {
+  const rows = noticeRows(turns);
+  const claimed = new Set();
+  const remaining = (_liveNoticesByThread.get(threadId) || []).filter((notice) => {
+    // Shared identity is authoritative even on the very first page and when
+    // that page already contains a notice broadcast during the request.
+    const row = notice.noticeId
+      ? rows.find((row) => row.noticeId === notice.noticeId)
+      : notice.knownRows && rows.find((row) => !row.noticeId && row.content === notice.content
+        && !notice.knownRows.has(row.key) && !claimed.has(row.key));
+    if (!row) return true;
+    claimed.add(row.key);
+    return false;
+  });
+  if (remaining.length) _liveNoticesByThread.set(threadId, remaining);
+  else _liveNoticesByThread.delete(threadId);
+  const knownRows = new Set(rows.map((row) => row.key));
+  _historyNoticeKeysByThread.set(threadId, knownRows);
+  remaining.forEach((notice) => {
+    if (!notice.knownRows) notice.knownRows = new Set();
+    knownRows.forEach((key) => notice.knownRows.add(key));
+    notice.element = createMessageElement('assistant', notice.content);
+    fragment.appendChild(notice.element);
+  });
+}
+
+// An older page cannot re-render the whole conversation, so the notices it
+// carries are reconciled against what is already on screen: its row consumes
+// the matching live copy, and its ids join the known rows so a later delivery
+// of the same id stays suppressed. Distinct equal-text rows stay in history
+// order, because a page row is only ever matched to an overlay it accounts for.
+function reconcileOlderPageNotices(threadId, turns) {
+  const rows = noticeRows(turns);
+  // Remember this page's ids first: a delivery of one of them that arrives
+  // afterwards must stay suppressed even when no overlay is outstanding.
+  const knownRows = new Set(_historyNoticeKeysByThread.get(threadId) || []);
+  rows.forEach((row) => knownRows.add(row.key));
+  _historyNoticeKeysByThread.set(threadId, knownRows);
+  const notices = _liveNoticesByThread.get(threadId);
+  if (!notices || !notices.length) return;
+  const claimed = new Set();
+  const remaining = notices.filter((notice) => {
+    const row = notice.noticeId
+      ? rows.find((row) => row.noticeId === notice.noticeId)
+      : notice.knownRows && rows.find((row) => !row.noticeId && row.content === notice.content
+        && !notice.knownRows.has(row.key) && !claimed.has(row.key));
+    if (!row) return true;
+    claimed.add(row.key);
+    // The persisted row now sits at its place in history order.
+    if (notice.element?.isConnected) notice.element.remove();
+    return false;
+  });
+  if (remaining.length) _liveNoticesByThread.set(threadId, remaining);
+  else _liveNoticesByThread.delete(threadId);
+  remaining.forEach((notice) => {
+    if (!notice.knownRows) notice.knownRows = new Set();
+    knownRows.forEach((key) => notice.knownRows.add(key));
+  });
+}
+
+function removeHistorySkeleton() {
+  const container = document.getElementById('chat-messages');
+  if (!container) return;
+  container.querySelectorAll('.skeleton-container').forEach((el) => el.remove());
+}
+
+function loadHistory(before, beforeId, options) {
   clearSuggestionChips();
   const requestedThreadId = currentThreadId;
   const requestSequence = ++_historyRequestSequence;
+  // A refresh of what is already on screen must not blank it: the replacement
+  // page arrives in one mutation, and nothing is lost if it never does.
+  const preserveDom = !!(options && options.preserveDom);
+  // Depth of this request in the stale-page refresh chain, so a chain cannot
+  // outlive its own limit however many times it is restarted.
+  const staleDepth = (options && options.staleDepth) || 0;
   let historyUrl = '/api/chat/history?limit=50';
   if (currentThreadId) {
     historyUrl += '&thread_id=' + encodeURIComponent(currentThreadId);
@@ -2415,8 +2752,12 @@ function loadHistory(before, beforeId) {
   const preserveActiveStream = !isPaginating && hasActiveStreamForThread(requestedThreadId);
   if (isPaginating) loadingOlder = true;
 
+  // Fresh loads replace the conversation. Older pages only prepend rows and
+  // use the epoch of the original cursor to decide foreground progress.
+  const requestEpoch = liveEpoch(requestedThreadId);
+
   // Show skeleton while loading (only for fresh loads)
-  if (!isPaginating) {
+  if (!isPaginating && !preserveDom) {
     _lastMessageDate = null;
     if (!preserveActiveStream) {
       _chatAutoScroll = true;
@@ -2430,6 +2771,18 @@ function loadHistory(before, beforeId) {
 
   apiFetch(historyUrl).then((data) => {
     if (requestSequence !== _historyRequestSequence || requestedThreadId !== currentThreadId) return;
+    // The foreground turn ended or restarted while this page was in flight, so
+    // the page describes a turn that no longer exists. Rendering it would
+    // erase a reply that already arrived or revive progress that already ended.
+    if (!isPaginating && requestEpoch !== liveEpoch(requestedThreadId)) {
+      removeHistorySkeleton();
+      // Ask again for a page that describes the turn as it is now, so a reply
+      // rendered while this page was in flight is neither erased nor doubled.
+      // Keep the DOM until that page lands.
+      if (staleDepth >= HISTORY_STALE_RETRY_LIMIT) return;
+      loadHistory(undefined, undefined, { preserveDom: true, staleDepth: staleDepth + 1 });
+      return;
+    }
     const container = document.getElementById('chat-messages');
 
     if (!isPaginating) {
@@ -2460,23 +2813,21 @@ function loadHistory(before, beforeId) {
           fragment.appendChild(createMessageElement('assistant', turn.response, { timestamp: responseTs }));
         }
       }
+      reconcileLiveNotices(requestedThreadId, data.turns, fragment);
       resetActivityState();
       container.replaceChildren(fragment);
       // Show welcome card when history is empty
       if (data.turns.length === 0) {
         showWelcomeCard();
       }
-      // Show processing indicator if the last turn is still in-progress
-      var lastTurn = data.turns.length > 0 ? data.turns[data.turns.length - 1] : null;
-      if (lastTurn && !lastTurn.response && (lastTurn.state === 'Processing' || lastTurn.state === 'Retrying')) {
-        if (_streamSnapshots.has(requestedThreadId)) {
-          getOrCreateStreamingMessage(requestedThreadId);
-        } else {
-          showActivityThinking(lastTurn.error || 'Processing...');
-        }
-      } else {
-        _streamSnapshots.delete(requestedThreadId);
-      }
+      // Decide the foreground turn from the newest question on this page, not
+      // from its tail: a trailing notice must not discard the live work of a
+      // question that is still running (WI#1216).
+      const question = newestQuestionTurn(data.turns);
+      const previousQuestion = _foregroundQuestionByThread.get(requestedThreadId);
+      armPageSettledReply(requestedThreadId, question, previousQuestion);
+      recordForegroundQuestion(requestedThreadId, question, data.has_more);
+      reconcileForegroundTurn(requestedThreadId);
       // Re-render pending approval card if the thread is awaiting approval
       if (data.pending_approval) {
         showApproval(data.pending_approval);
@@ -2515,6 +2866,19 @@ function loadHistory(before, beforeId) {
       container.insertBefore(fragment, container.firstChild);
       // Restore scroll position so the user doesn't jump
       container.scrollTop = container.scrollHeight - savedHeight;
+      reconcileOlderPageNotices(requestedThreadId, data.turns);
+      // The exclusive cursor omits any answer written since the first page.
+      // A reply or new send before or during this scroll supersedes an older
+      // pending marker, but the history and notice IDs above still belong here.
+      if (!_foregroundQuestionByThread.has(requestedThreadId)
+          && _historyCursorOrigin?.threadId === requestedThreadId
+          && _historyCursorOrigin.epoch === liveEpoch(requestedThreadId)) {
+        const olderQuestion = newestQuestionTurn(data.turns);
+        if (olderQuestion) {
+          _foregroundQuestionByThread.set(requestedThreadId, olderQuestion);
+          reconcileForegroundTurn(requestedThreadId);
+        }
+      }
     }
 
     hasMore = data.has_more || false;
@@ -4984,9 +5348,12 @@ function clearJobActivity() {
 //              sequence, not an array index, so evicting from the capped buffer
 //              or swapping in a fresh buffer after cleanup cannot make the view
 //              skip or repeat a row.
+//   prompt  - identity of the newest prompt submission made from this view
+//              (WI#1222). A response only acts on the view and the submission
+//              that produced it.
 function newActivityView(jobId) {
   activityViewSeq += 1;
-  return { token: activityViewSeq, jobId: jobId, rendered: 0 };
+  return { token: activityViewSeq, jobId: jobId, rendered: 0, prompt: null };
 }
 
 function isActivityViewCurrent(view) {
@@ -5091,7 +5458,10 @@ function renderJobActivity(container, job) {
       + '<input type="text" id="activity-prompt-input" placeholder="Send follow-up prompt..." />'
       + '<button id="activity-send-btn">Send</button>'
       + '<button id="activity-done-btn" title="Signal done">Done</button>'
-      + '</div>';
+      + '</div>'
+      // A rejection has to survive the Activity filter and a later re-render,
+      // so it lives beside the input rather than inside the terminal.
+      + '<div class="activity-prompt-error" id="activity-prompt-error" role="alert" hidden></div>';
   }
 
   container.innerHTML = html;
@@ -5100,13 +5470,17 @@ function renderJobActivity(container, job) {
 
   const terminal = document.getElementById('activity-terminal');
   const input = document.getElementById('activity-prompt-input');
+  const bar = document.getElementById('activity-input-bar');
   const sendBtn = document.getElementById('activity-send-btn');
   const doneBtn = document.getElementById('activity-done-btn');
+  // One submission handler for all three controls; the handler closes over the
+  // nodes it rendered, so a later view can never be reached through a global ID.
+  const submit = (done) => () => sendJobPrompt(view, { input: input, bar: bar, terminal: terminal }, done);
 
-  if (sendBtn) sendBtn.addEventListener('click', () => sendJobPrompt(job.id, false));
-  if (doneBtn) doneBtn.addEventListener('click', () => sendJobPrompt(job.id, true));
+  if (sendBtn) sendBtn.addEventListener('click', submit(false));
+  if (doneBtn) doneBtn.addEventListener('click', submit(true));
   if (input) input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') sendJobPrompt(job.id, false);
+    if (e.key === 'Enter') submit(false)();
   });
 
   if (!job || !job.id) return;
@@ -5243,25 +5617,60 @@ function refreshActivityTab(jobId) {
   appendNewLiveEvents(terminal, view);
 }
 
-function sendJobPrompt(jobId, done) {
-  const input = document.getElementById('activity-prompt-input');
+// A rejection stays readable beside the input, whatever the Activity filter is
+// set to. The terminal row is a local notice: it is not in /api/jobs/{id}/events
+// and the next re-render would drop it.
+function showActivityPromptError(view, nodes, message) {
+  if (!isActivityViewCurrent(view) || view.prompt !== nodes.submission) return;
+  const notice = document.getElementById('activity-prompt-error');
+  if (notice && notice.isConnected) {
+    notice.textContent = message;
+    notice.hidden = false;
+  }
+  if (nodes.terminal && nodes.terminal.isConnected) {
+    appendActivityEvent(nodes.terminal, 'status', { message: message });
+  }
+}
+
+// WI#1222: a prompt response may only touch the view and the submission that
+// produced it. Every node is captured when the control is activated, and each
+// callback re-checks both identities before it writes:
+//   - the view token rejects a response that arrives after another job, tab or
+//     re-render replaced the Activity view — including reopening the same job;
+//   - the submission rejects a response from a superseded request;
+//   - the draft is cleared only when it has not been edited since the submit,
+//     so a newer unsent draft survives, even one that retypes the same text.
+function sendJobPrompt(view, nodes, done) {
+  if (!view || !isActivityViewCurrent(view)) return;
+  const input = nodes.input;
   const content = input ? input.value.trim() : '';
   if (!content && !done) return;
 
-  apiFetch('/api/jobs/' + jobId + '/prompt', {
+  const submission = { edits: 0, cleared: false };
+  view.prompt = submission;
+  nodes.submission = submission;
+  // A new submission retires the previous notice; the input is never touched.
+  const notice = document.getElementById('activity-prompt-error');
+  if (notice) {
+    notice.textContent = '';
+    notice.hidden = true;
+  }
+  if (input) input.addEventListener('input', () => { submission.edits += 1; });
+
+  apiFetch('/api/jobs/' + view.jobId + '/prompt', {
     method: 'POST',
     body: { content: content || '(done)', done: done },
   }).then(() => {
-    if (input) input.value = '';
-    if (done) {
-      const bar = document.getElementById('activity-input-bar');
-      if (bar) bar.innerHTML = '<span class="activity-status">Done signal sent</span>';
+    if (!isActivityViewCurrent(view) || view.prompt !== submission) return;
+    if (input && input.isConnected && submission.edits === 0) {
+      input.value = '';
+      submission.cleared = true;
+    }
+    if (done && nodes.bar && nodes.bar.isConnected) {
+      nodes.bar.innerHTML = '<span class="activity-status">Done signal sent</span>';
     }
   }).catch((err) => {
-    const terminal = document.getElementById('activity-terminal');
-    if (terminal) {
-      appendActivityEvent(terminal, 'status', { message: 'Failed to send: ' + err.message });
-    }
+    showActivityPromptError(view, nodes, 'Failed to send: ' + err.message);
   });
 }
 
