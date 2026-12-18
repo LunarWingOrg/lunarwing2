@@ -5613,7 +5613,7 @@ mod tests {
         thread_save_delay: Duration,
         failing_mission_loads: tokio::sync::RwLock<Vec<MissionId>>,
         failing_mission_saves: tokio::sync::RwLock<Vec<MissionId>>,
-        failing_thread_loads: tokio::sync::RwLock<Vec<ThreadId>>,
+        pub(super) failing_thread_loads: tokio::sync::RwLock<Vec<ThreadId>>,
         pub(super) failing_thread_saves: tokio::sync::RwLock<Vec<ThreadId>>,
         // Skip intervening checkpoint saves and fail just the listed transitions.
         pub(super) fail_states: RwLock<VecDeque<(ThreadId, ThreadState)>>,
@@ -5984,7 +5984,7 @@ mod tests {
 
     // ── Helper to build a MissionManager with its dependencies ──
 
-    fn make_mission_manager(store: Arc<dyn Store>) -> MissionManager {
+    pub(super) fn make_mission_manager(store: Arc<dyn Store>) -> MissionManager {
         let caps = CapabilityRegistry::new();
         let thread_manager = Arc::new(ThreadManager::new(
             MockLlm::text("done"),

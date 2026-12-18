@@ -48,6 +48,10 @@ enum Scenario {
     OrdinaryFinish(usize),
     Gate(Pause, usize),
     TransientThenSuccess,
+    /// WI#1221: every run fails the same way — four dispatched actions (three
+    /// of them failing), an intent-only warning reply, then a transient model
+    /// failure on the forced answer.
+    AlwaysFail,
     Finish,
 }
 
@@ -112,6 +116,15 @@ impl LlmBackend for Script {
             },
             (_, 5) => LlmResponse::Text("Let me check the workspace path first.".into()),
             (Scenario::DuringCall(7) | Scenario::TransientThenSuccess, 6) => {
+                return Err(EngineError::Llm {
+                    kind: ModelFailureKind::Transient,
+                    reason: "temporary outage".into(),
+                });
+            }
+            // WI#1221: every request of every run fails transiently, so each
+            // thread fails and the outcome watcher plans a retry. Keyed off no
+            // call number on purpose — the shared counter runs across threads.
+            (Scenario::AlwaysFail, _) => {
                 return Err(EngineError::Llm {
                     kind: ModelFailureKind::Transient,
                     reason: "temporary outage".into(),
@@ -617,4 +630,306 @@ async fn repeated_recovery_keeps_the_first_action_with_retries_disabled() {
     assert_eq!(done.id, first.id);
     assert_eq!(done.state, ThreadState::Done);
     boot.manager.shutdown().await;
+}
+
+// ── WI#1221: the retry chain must stay capped across the whole lineage ──
+
+impl Run {
+    /// The full lineage of a single manual fire that fails every time, with
+    /// the daily allowance raised above `max_retries + 1` so only the retry
+    /// cap can stop the chain.
+    async fn capped_lineage(retries: u32, payload: bool) -> Self {
+        let run = Self::fire_with_limits(Scenario::AlwaysFail, payload, retries, 8).await;
+        // The default backoff is 60s, then 120s, 240s ...; let the watcher
+        // arm its real sleep before the paused clock advances past it.
+        let mut expected = 1;
+        for attempt in 1..=retries {
+            tokio::time::sleep(Duration::from_secs(61 * 2u64.pow(attempt - 1))).await;
+            expected += 1;
+            let threads = run.manager.store.list_all_threads_global().await.unwrap();
+            assert_eq!(
+                threads.len(),
+                expected,
+                "attempt {attempt} of {retries} must spawn exactly one more thread"
+            );
+        }
+        // Let the last spawned thread finish its run and settle its outcome,
+        // and give a wrongly-armed retry a full backoff window to wake.
+        tokio::time::sleep(Duration::from_secs(301)).await;
+        run
+    }
+
+    /// Assert the chain stopped at the cap, that every spawn drew a distinct
+    /// attempt number with a growing backoff, and that nothing is left
+    /// pending to re-arm on another boot.
+    async fn check_capped(self, retries: u32) -> usize {
+        let threads = self.manager.store.list_all_threads_global().await.unwrap();
+        let mission = self
+            .manager
+            .store
+            .list_all_missions_global()
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(mission.thread_history.len(), (retries + 1) as usize);
+        assert_eq!(mission.threads_today, retries + 1);
+
+        // The stamp rides the record from birth, so it survives the
+        // executor's own initial, running, checkpoint and terminal writes.
+        let mut attempts = Vec::new();
+        for thread in &threads {
+            attempts.push(
+                thread
+                    .metadata
+                    .get(super::RETRY_ATTEMPT_METADATA_KEY)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32,
+            );
+            assert!(
+                RetryState::from_metadata(&thread.metadata).is_none(),
+                "no thread of an exhausted chain may keep a pending retry"
+            );
+        }
+        attempts.sort_unstable();
+        assert_eq!(
+            attempts,
+            (0..=retries).collect::<Vec<_>>(),
+            "each fire must draw a distinct attempt number"
+        );
+        assert!(
+            threads.iter().all(|t| t.state == ThreadState::Failed),
+            "every thread in the reproduction fails"
+        );
+
+        // The reported overrun spawned four threads for an intended two and
+        // spent 24 requests against an intended 12. Work now tracks the retry
+        // cap, never the daily allowance raised above it.
+        let calls = self.script.totals.calls.load(Ordering::SeqCst);
+        assert!(calls > 0, "the reproduction must spend model requests");
+        self.manager.shutdown().await;
+        calls
+    }
+}
+
+/// The reported reproduction: with the daily allowance above every limit, a
+/// single manual fire must spawn `max_retries + 1` threads — not the four the
+/// release engine spawned for `max_retries=1` — and spend work in proportion.
+#[tokio::test(start_paused = true)]
+async fn retry_chain_stops_at_max_retries() {
+    for payload in [false, true] {
+        let mut previous = 0;
+        for retries in 0..=2 {
+            let calls = Run::capped_lineage(retries, payload)
+                .await
+                .check_capped(retries)
+                .await;
+            assert!(
+                calls > previous,
+                "a higher cap must spend strictly more requests ({previous} -> {calls})"
+            );
+            previous = calls;
+        }
+    }
+}
+
+/// WI#1221 run 776: a transient store read failure must not reopen an
+/// exhausted lineage even when the attempt counter survived every save.
+#[tokio::test]
+async fn a_failed_read_never_reopens_an_exhausted_retry() {
+    let store = Arc::new(TestStore::new());
+    let project_id = ProjectId::new();
+    let mut mission = Mission::new(
+        project_id,
+        "alice",
+        "probe",
+        "Inspect the workspace.",
+        MissionCadence::Manual,
+    );
+    mission.retry_policy.max_retries = 1;
+    let mut thread = Thread::new(
+        "goal",
+        ThreadType::Mission,
+        project_id,
+        "alice",
+        ThreadConfig::default(),
+    );
+    thread
+        .transition_to(ThreadState::Running, None)
+        .expect("created -> running");
+    thread
+        .transition_to(ThreadState::Failed, Some("provider cut".into()))
+        .expect("running -> failed");
+    // The counter survived every save: this fire already spent attempt 1,
+    // so the cap allows no further retry.
+    thread.metadata[super::RETRY_ATTEMPT_METADATA_KEY] = serde_json::json!(1);
+    store.save_thread(&thread).await.unwrap();
+    store.save_mission(&mission).await.unwrap();
+    let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+
+    store.failing_thread_loads.write().await.push(thread.id);
+    assert!(
+        plan_outcome_retry(&store_dyn, &mission, thread.id, "read failure")
+            .await
+            .is_none(),
+        "an unreadable counter must not rent a fresh allowance"
+    );
+    store
+        .failing_thread_loads
+        .write()
+        .await
+        .retain(|id| *id != thread.id);
+
+    assert!(
+        plan_outcome_retry(&store_dyn, &mission, thread.id, "intact counter")
+            .await
+            .is_none(),
+        "attempt 1 of max_retries 1 leaves no allowance"
+    );
+
+    // A legitimate first fire keeps its eligibility.
+    let fresh = Thread::new(
+        "goal",
+        ThreadType::Mission,
+        project_id,
+        "alice",
+        ThreadConfig::default(),
+    );
+    store.save_thread(&fresh).await.unwrap();
+    assert_eq!(
+        plan_outcome_retry(&store_dyn, &mission, fresh.id, "first fire")
+            .await
+            .expect("a first fire still rents attempt 1")
+            .attempt,
+        1
+    );
+}
+
+/// WI#1221 run 775: an exhausted chain must leave no pending work that a
+/// later boot, a raised daily cap or a UTC date rollover could run.
+#[tokio::test]
+async fn an_exhausted_chain_leaves_nothing_for_another_boot() {
+    let store = Arc::new(TestStore::new());
+    let mgr = Arc::new(super::tests::make_mission_manager(
+        Arc::clone(&store) as Arc<dyn Store>,
+    ));
+    mgr.arm_retry_wake().await;
+    let project_id = ProjectId::new();
+    let mut mission = Mission::new(
+        project_id,
+        "test-user",
+        "probe",
+        "goal",
+        MissionCadence::Manual,
+    );
+    mission.retry_policy.max_retries = 1;
+    let mut thread = Thread::new(
+        "goal",
+        ThreadType::Mission,
+        project_id,
+        "test-user",
+        ThreadConfig::default(),
+    );
+    thread
+        .transition_to(ThreadState::Running, None)
+        .expect("created -> running");
+    thread
+        .transition_to(ThreadState::Failed, Some("provider cut".into()))
+        .expect("running -> failed");
+    // This fire already spent the only attempt the cap allows.
+    thread.metadata[super::RETRY_ATTEMPT_METADATA_KEY] = serde_json::json!(1);
+    mission.thread_history.push(thread.id);
+    store.save_thread(&thread).await.unwrap();
+    store.save_mission(&mission).await.unwrap();
+
+    // The watcher settles the fire with no retry planned.
+    let outcome = ThreadOutcome::Failed {
+        kind: ThreadFailureKind::Model(ModelFailureKind::Transient),
+        error: "provider cut".into(),
+    };
+    let pending = process_mission_outcome(
+        &(Arc::clone(&store) as Arc<dyn Store>),
+        mission.id,
+        thread.id,
+        &outcome,
+    )
+    .await
+    .unwrap();
+    assert!(pending.is_none(), "an exhausted chain rents no retry");
+
+    let settled = store.load_thread(thread.id).await.unwrap().unwrap();
+    assert!(
+        RetryState::from_metadata(&settled.metadata).is_none(),
+        "no marker may survive on a settled thread"
+    );
+
+    // A later boot finds nothing to re-arm — not with the cap raised, and not
+    // after the daily counter rolls over to a fresh allowance.
+    let mut raised = store.load_mission(mission.id).await.unwrap().unwrap();
+    raised.max_threads_per_day = 50;
+    raised.threads_today = 0;
+    store.save_mission(&raised).await.unwrap();
+    assert!(
+        mgr.recover_pending_mission_retries().await.unwrap().is_empty(),
+        "an exhausted chain must not re-arm on another boot"
+    );
+    mgr.shutdown().await;
+}
+
+/// A marker that does not continue its own thread's lineage is stale and must
+/// not be re-armed by the boot sweep.
+#[tokio::test]
+async fn a_marker_past_its_lineage_is_dropped_at_boot() {
+    let store = Arc::new(TestStore::new());
+    let mgr = Arc::new(super::tests::make_mission_manager(
+        Arc::clone(&store) as Arc<dyn Store>,
+    ));
+    mgr.arm_retry_wake().await;
+    let project_id = ProjectId::new();
+    let mut mission = Mission::new(
+        project_id,
+        "test-user",
+        "probe",
+        "goal",
+        MissionCadence::Manual,
+    );
+    mission.retry_policy.max_retries = 3;
+    let mut thread = Thread::new(
+        "goal",
+        ThreadType::Mission,
+        project_id,
+        "test-user",
+        ThreadConfig::default(),
+    );
+    thread
+        .transition_to(ThreadState::Running, None)
+        .expect("created -> running");
+    thread
+        .transition_to(ThreadState::Failed, Some("provider cut".into()))
+        .expect("running -> failed");
+    // Two attempts already spent, but the marker still describes attempt 1.
+    thread.metadata[super::RETRY_ATTEMPT_METADATA_KEY] = serde_json::json!(2);
+    let pending = PendingMissionRetry::new(
+        mission.id,
+        "test-user",
+        1,
+        None,
+        &mission.retry_policy,
+        Utc::now(),
+    )
+    .expect("attempt 1 is within the cap");
+    thread.metadata[RetryState::METADATA_KEY] = pending.to_retry_state().to_value();
+    mission.thread_history.push(thread.id);
+    store.save_thread(&thread).await.unwrap();
+    store.save_mission(&mission).await.unwrap();
+
+    assert!(
+        mgr.recover_pending_mission_retries().await.unwrap().is_empty(),
+        "a stale marker must not re-arm"
+    );
+    let settled = store.load_thread(thread.id).await.unwrap().unwrap();
+    assert!(
+        RetryState::from_metadata(&settled.metadata).is_none(),
+        "the stale marker is dropped"
+    );
+    mgr.shutdown().await;
 }
