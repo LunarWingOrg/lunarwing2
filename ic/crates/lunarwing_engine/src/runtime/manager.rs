@@ -424,8 +424,47 @@ impl ThreadManager {
         preferred_thread_id: Option<ThreadId>,
         initial_state: Option<serde_json::Value>,
     ) -> Result<ThreadId, EngineError> {
+        self.spawn_thread_with_history_and_metadata(
+            goal,
+            thread_type,
+            project_id,
+            config,
+            parent_id,
+            user_id,
+            initial_messages,
+            preferred_thread_id,
+            initial_state,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::spawn_thread_with_history`] plus caller-supplied top-level
+    /// thread metadata stamped on the record *before* its first persistence
+    /// (WI#1221).
+    ///
+    /// The executor owns the thread record it runs and saves its own copy on
+    /// every initial/running/waiting/checkpoint/terminal write. Metadata
+    /// written by a *separate* load-and-save after the spawn therefore races
+    /// those writes and is silently dropped by the executor's next save. A
+    /// stamp applied here rides the record from birth, so it survives every
+    /// later executor write and the whole thread lifecycle.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_thread_with_history_and_metadata(
+        &self,
+        goal: impl Into<String>,
+        thread_type: ThreadType,
+        project_id: ProjectId,
+        config: ThreadConfig,
+        parent_id: Option<ThreadId>,
+        user_id: impl Into<String>,
+        initial_messages: Vec<crate::types::message::ThreadMessage>,
+        preferred_thread_id: Option<ThreadId>,
+        initial_state: Option<serde_json::Value>,
+        initial_metadata: Vec<(String, serde_json::Value)>,
+    ) -> Result<ThreadId, EngineError> {
         let current_message = ThreadMessage::generated_goal(goal.into());
-        self.spawn_thread_with_history_and_message(
+        self.spawn_thread_with_history_and_message_seeded(
             current_message,
             thread_type,
             project_id,
@@ -435,6 +474,7 @@ impl ThreadManager {
             initial_messages,
             preferred_thread_id,
             initial_state,
+            initial_metadata,
         )
         .await
     }
@@ -452,6 +492,39 @@ impl ThreadManager {
         initial_messages: Vec<crate::types::message::ThreadMessage>,
         preferred_thread_id: Option<ThreadId>,
         initial_state: Option<serde_json::Value>,
+    ) -> Result<ThreadId, EngineError> {
+        self.spawn_thread_with_history_and_message_seeded(
+            current_message,
+            thread_type,
+            project_id,
+            config,
+            parent_id,
+            user_id,
+            initial_messages,
+            preferred_thread_id,
+            initial_state,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::spawn_thread_with_history_and_message`] plus caller-supplied
+    /// top-level thread metadata stamped on the record before its first
+    /// persistence (WI#1221) — see
+    /// [`Self::spawn_thread_with_history_and_metadata`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_thread_with_history_and_message_seeded(
+        &self,
+        current_message: ThreadMessage,
+        thread_type: ThreadType,
+        project_id: ProjectId,
+        config: ThreadConfig,
+        parent_id: Option<ThreadId>,
+        user_id: impl Into<String>,
+        initial_messages: Vec<crate::types::message::ThreadMessage>,
+        preferred_thread_id: Option<ThreadId>,
+        initial_state: Option<serde_json::Value>,
+        initial_metadata: Vec<(String, serde_json::Value)>,
     ) -> Result<ThreadId, EngineError> {
         if current_message.role != MessageRole::User {
             return Err(EngineError::Store {
@@ -535,6 +608,17 @@ impl ThreadManager {
             );
         }
         let thread_id = thread.id;
+
+        // WI#1221: caller-supplied top-level metadata rides the record from
+        // birth, so the executor's own initial/running/waiting/checkpoint/
+        // terminal saves — which persist this record in full — never drop it.
+        if !initial_metadata.is_empty()
+            && let Some(metadata) = thread.metadata.as_object_mut()
+        {
+            for (key, value) in initial_metadata {
+                metadata.insert(key, value);
+            }
+        }
 
         // Grant explicit capability leases based on thread type.
         for grant in self
