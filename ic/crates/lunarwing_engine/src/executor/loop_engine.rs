@@ -25,6 +25,57 @@ use crate::types::thread::{Thread, ThreadState};
 pub(crate) const RUNTIME_CHECKPOINT_METADATA_KEY: &str = "runtime_checkpoint";
 pub(crate) const INITIAL_PERSISTED_STATE_METADATA_KEY: &str = "initial_persisted_state";
 
+/// Checkpoint field recording that the run durably wrote its progress
+/// before starting the work the checkpoint describes (WI#1215).
+///
+/// A checkpoint that carries it was written by a live run, so everything
+/// it describes already happened and resuming from it repeats nothing. A
+/// checkpoint without it is only the pre-execution seed a spawn wrote
+/// (`ThreadManager::spawn_thread_with_history_and_message`) — a boot
+/// reader cannot tell from it whether any of the run's work ran, so it
+/// must not resume from it.
+pub(crate) const CHECKPOINT_ORIGIN_FIELD: &str = "origin";
+
+/// Value of [`CHECKPOINT_ORIGIN_FIELD`] for a checkpoint a live run wrote.
+pub(crate) const CHECKPOINT_ORIGIN_PROGRESS: &str = "in_run";
+
+/// Whether a persisted `runtime_checkpoint` was written by a live run
+/// rather than seeded at spawn time.
+///
+/// Pre-WI#1215 records carry no origin field. They are treated as a live
+/// checkpoint when they hold an orchestrator transcript or recovery
+/// accounting, which only a run that reached a model call can produce, and
+/// as a seed otherwise — a seed is exactly `{trigger_payload: ...}`.
+/// Anything else is treated as unsafe: a reader that cannot prove the
+/// checkpoint describes completed work must not replay from it.
+pub(crate) fn checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
+    match checkpoint.get(CHECKPOINT_ORIGIN_FIELD).and_then(|v| v.as_str()) {
+        Some(CHECKPOINT_ORIGIN_PROGRESS) => true,
+        Some(_) => false,
+        None => legacy_checkpoint_is_run_progress(checkpoint),
+    }
+}
+
+/// Origin-less checkpoint classification for records written before
+/// WI#1215 stamped the field.
+fn legacy_checkpoint_is_run_progress(checkpoint: &serde_json::Value) -> bool {
+    let Some(state) = checkpoint.get("persisted_state").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if state.is_empty() {
+        return false;
+    }
+    state.iter().any(|(key, _)| key != "trigger_payload")
+}
+
+/// Whether a thread's metadata holds a checkpoint a boot reader may resume
+/// from without repeating work whose outcome it cannot see (WI#1215).
+pub(crate) fn thread_has_safe_checkpoint(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+        .is_some_and(checkpoint_is_run_progress)
+}
+
 /// Metadata key recording the UTC timestamp of the last pre-execution
 /// sanitization pass (work item #109 scope B). Written only when a sanitized
 /// checkpoint is persisted; absent means the checkpoint has not been
