@@ -178,8 +178,8 @@ pub async fn setup_orchestrator(
     // Create broadcast channel for job events (shared by container and external workers).
     let has_external_workers = !config.external_workers.is_empty();
     let needs_event_tx = (config.sandbox.enabled && docker_status.is_ok()) || has_external_workers;
-    let job_event_tx: Option<broadcast::Sender<(Uuid, String, SseEvent)>> = if needs_event_tx {
-        let (tx, _) = broadcast::channel(256);
+    let job_event_tx: Option<broadcast::Sender<job_event_relay::JobEvent>> = if needs_event_tx {
+        let (tx, _) = broadcast::channel(job_event_relay::JOB_EVENT_CHANNEL_CAPACITY);
         Some(tx)
     } else {
         None
