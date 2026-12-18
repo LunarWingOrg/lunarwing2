@@ -4163,6 +4163,12 @@ mod tests {
         assert!(app_js.contains("activityHistoryUrl(job.id, null)"));
         assert!(app_js.contains("updateActivityOlderControl(view, !!(data && data.has_more)"));
         assert!(app_js.contains("path + '?before=' + encodeURIComponent(before)"));
+        // An older page can land rows below the reader as well as above, so the
+        // viewport is corrected by the first visible row's own offset change.
+        assert!(app_js.contains("function captureActivityAnchor(terminal)"));
+        assert!(app_js.contains("function restoreActivityAnchor(terminal, anchor)"));
+        assert!(app_js.contains("const anchor = captureActivityAnchor(terminal);"));
+        assert!(app_js.contains("restoreActivityAnchor(terminal, anchor);"));
     }
 
     /// Build a test router with just the OAuth callback route.

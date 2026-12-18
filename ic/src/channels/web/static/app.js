@@ -5394,6 +5394,11 @@ function insertActivityRow(terminal, id, type, data, stored) {
   if (duplicate) {
     if (before.innerHTML === row.innerHTML) return false;
     if (before.querySelector('details[open]')) row.querySelector('details')?.setAttribute('open', '');
+    // Keep the replaced row's event_id so an anchor captured before the
+    // replacement can still find it by id.
+    const keptId = before.getAttribute('data-activity-id');
+    if (id) row.setAttribute('data-activity-id', id);
+    else if (keptId) row.setAttribute('data-activity-id', keptId);
     terminal.replaceChild(row, before);
   } else if (before) {
     terminal.insertBefore(target, before);
@@ -5456,12 +5461,46 @@ function updateActivityOlderControl(view, hasMore, nextBefore) {
   control.hidden = !hasMore;
 }
 
-// Keep the reading position when older rows are prepended: the user asked for
-// history, not for the viewport to move under them.
+// Keep the reading position when older rows arrive: the user asked for
+// history, not for the viewport to move under them. Older rows are not all
+// prepended — stamped rows take their place by event_id — so part of an older
+// page can land below the reader, where total height growth overstates the
+// shift. Anchor on the first visible row and correct by its own offset change.
+function activityRowOffset(terminal, row) {
+  return row.getBoundingClientRect().top - terminal.getBoundingClientRect().top;
+}
+
+function findActivityRow(terminal, id) {
+  for (const row of terminal.children) {
+    if (row.getAttribute('data-activity-id') === id) return row;
+  }
+  return null;
+}
+
+function captureActivityAnchor(terminal) {
+  const edge = terminal.getBoundingClientRect().top;
+  for (const row of terminal.children) {
+    const box = row.getBoundingClientRect();
+    if (box.bottom > edge) {
+      return { row: row, id: row.getAttribute('data-activity-id'), offset: box.top - edge };
+    }
+  }
+  return null;
+}
+
+function restoreActivityAnchor(terminal, anchor) {
+  if (!anchor) return;
+  // A richer stored row can replace the captured node; reacquire it by its
+  // event_id rather than by the detached element.
+  let row = anchor.row;
+  if (!terminal.contains(row)) row = anchor.id ? findActivityRow(terminal, anchor.id) : null;
+  if (!row || !terminal.contains(row)) return;
+  terminal.scrollTop += activityRowOffset(terminal, row) - anchor.offset;
+}
+
 function loadOlderActivityHistory(view, terminal) {
   const before = view.historyCursor;
   if (before == null) return;
-  const control = document.getElementById('activity-older-bar');
   const button = document.getElementById('activity-older-btn');
   if (button) button.disabled = true;
   apiFetch(activityHistoryUrl(view.jobId, before)).then((data) => {
@@ -5469,9 +5508,9 @@ function loadOlderActivityHistory(view, terminal) {
     if (!isActivityViewCurrent(view)) return;
     if (data && data.job_id && data.job_id !== view.jobId) return;
     const events = (data && Array.isArray(data.events)) ? data.events : [];
-    const distance = terminal.scrollHeight - terminal.scrollTop;
+    const anchor = captureActivityAnchor(terminal);
     settleActivityHistory(terminal, view, events, true);
-    terminal.scrollTop = terminal.scrollHeight - distance;
+    restoreActivityAnchor(terminal, anchor);
     updateActivityOlderControl(view, !!(data && data.has_more), data ? data.next_before : null);
   }).catch(() => {
     if (button) button.disabled = false;
