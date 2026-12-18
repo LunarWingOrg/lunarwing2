@@ -3875,6 +3875,22 @@ body {
   background: var(--bg-secondary);
 }
 
+/* WI#1222: a rejected prompt stays readable next to the input, whatever the
+   Activity filter is set to. */
+.activity-prompt-error {
+  padding: 6px 12px;
+  margin-bottom: 8px;
+  font-size: var(--text-sm);
+  color: var(--danger);
+  background: var(--danger-error-bg);
+  border: 1px solid var(--danger-error-border);
+  border-radius: var(--radius);
+}
+
+.activity-prompt-error[hidden] {
+  display: none;
+}
+
 /* --- Copy button on code blocks --- */
 
 .code-block-wrapper {
