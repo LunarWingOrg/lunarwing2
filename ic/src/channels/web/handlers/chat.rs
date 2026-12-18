@@ -216,7 +216,7 @@ pub async fn chat_history_handler(
         .get_or_create_session(&identity.user_id)
         .await;
 
-    let limit = query.limit.unwrap_or(50);
+    let limit = crate::channels::web::server::history_limit(query.limit);
     let before_cursor = crate::channels::web::server::history_cursor(
         query.before.as_deref(),
         query.before_id.as_deref(),
@@ -253,7 +253,7 @@ pub async fn chat_history_handler(
         && let Some(ref store) = state.store
     {
         let (messages, has_more) = store
-            .list_conversation_messages_paginated(thread_id, before_cursor, limit as i64)
+            .list_conversation_messages_paginated(thread_id, before_cursor, limit)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -325,7 +325,7 @@ pub async fn chat_history_handler(
                 turns,
                 has_more: false,
                 oldest_timestamp: None,
-            oldest_message_id: None,
+                oldest_message_id: None,
                 pending_approval,
             }));
         }
@@ -334,7 +334,7 @@ pub async fn chat_history_handler(
     // Fall back to DB for historical threads not in memory (paginated)
     if let Some(ref store) = state.store {
         let (messages, has_more) = store
-            .list_conversation_messages_paginated(thread_id, None, limit as i64)
+            .list_conversation_messages_paginated(thread_id, None, limit)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 

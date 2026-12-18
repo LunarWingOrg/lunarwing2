@@ -476,13 +476,18 @@ returns `thread_id`, `turns`, and `has_more`. `oldest_timestamp` and
 `oldest_message_id` (the pagination cursor) and `pending_approval` are omitted
 when absent.
 
-The cursor is a pair. Send both `oldest_timestamp` as `before` and
-`oldest_message_id` as `before_id` on the next request: rows written in the
-same transaction share a `created_at`, and a timestamp-only cursor silently
-skips the tied rows that are still older than the page (WI#1211). `before` on
-its own is still accepted and degrades to the old strict-timestamp window.
-`has_more` is exact — following the cursor reaches every older turn, and a page
-never starts in the middle of a persisted turn. Each turn includes `turn_number`,
+When `has_more` is true, send `oldest_timestamp` as `before` and
+`oldest_message_id` as `before_id` on the next request. The server looks up
+the message's write order within that conversation and timestamp. This keeps
+equal-time messages in order, including tools written just before their answer.
+Legacy requests with `before` alone return only rows strictly earlier than the
+timestamp and can skip older rows tied with it (WI#1211).
+
+`limit` targets a number of stored rows (default 50, clamped to 1–1000).
+The server reads additional batches as needed to keep the oldest turn's
+question, recovery markers, tools and answer together. Standalone assistant
+rows can start a page. Each page is chronological; prepend older pages.
+Each turn includes `turn_number`,
 `user_input`, `response`, `state`, `started_at`, `completed_at`, and `tool_calls`.
 `response` and `completed_at` can be `null`; `reasoning` and the flattened
 recovery fields (`failure_kind`, `recovery_state`, `recovery_attempt`, `error`)

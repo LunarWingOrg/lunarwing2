@@ -1025,6 +1025,13 @@ WHERE key = 'tool_permissions.secret_delete'
   AND json_extract(value, '$') = 'always_allow';
 "#,
     ),
+    (
+        29,
+        "conversation_message_order",
+        // The implicit final index key is rowid, the write-order tie-breaker.
+        "CREATE INDEX IF NOT EXISTS idx_conversation_messages_history
+         ON conversation_messages (conversation_id, created_at);",
+    ),
 ];
 
 /// Migrations whose ADD COLUMN should be skipped when the column already

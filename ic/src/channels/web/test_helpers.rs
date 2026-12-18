@@ -15,6 +15,9 @@ use crate::channels::web::server::{GatewayState, PerUserRateLimiter, RateLimiter
 use crate::channels::web::sse::SseManager;
 use crate::channels::web::ws::WsConnectionTracker;
 
+#[cfg(any(test, feature = "integration"))]
+pub mod history_pagination;
+
 /// Builder for constructing a [`GatewayState`] with sensible test defaults.
 ///
 /// Every optional field defaults to `None` and can be overridden via builder

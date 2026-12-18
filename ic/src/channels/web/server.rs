@@ -2130,10 +2130,7 @@ struct HistoryQuery {
 
 /// Parse a history page cursor.
 ///
-/// `before` alone is the pre-WI#1211 contract and stays accepted: it resolves to
-/// the newest possible id at that instant, so the keyset window degrades to the
-/// old strict `created_at < before` behaviour rather than erroring for clients
-/// that have not been updated.
+/// Without an id, preserve the original strict `created_at < before` cutoff.
 pub(crate) fn history_cursor(
     before: Option<&str>,
     before_id: Option<&str>,
@@ -2149,16 +2146,24 @@ pub(crate) fn history_cursor(
                 "Invalid 'before' timestamp".to_string(),
             )
         })?;
-    let id = match before_id {
-        Some(raw) => Uuid::parse_str(raw).map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                "Invalid 'before_id' message id".to_string(),
-            )
-        })?,
-        None => Uuid::max(),
+    let Some(raw) = before_id else {
+        return Ok(Some(crate::history::MessageCursor::before_timestamp(
+            created_at,
+        )));
     };
+    let id = Uuid::parse_str(raw).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid 'before_id' message id".to_string(),
+        )
+    })?;
     Ok(Some(crate::history::MessageCursor::new(created_at, id)))
+}
+
+/// A zero-size page cannot advance its cursor. Bound the requested row count
+/// before converting it to the database's signed limit.
+pub(crate) fn history_limit(limit: Option<usize>) -> i64 {
+    limit.unwrap_or(50).clamp(1, 1000) as i64
 }
 
 /// Engine V2 approval gate for this thread, shaped for the history envelope
@@ -2200,7 +2205,7 @@ async fn chat_history_handler(
     let session = session_manager.get_or_create_session(&user.user_id).await;
     let sess = session.lock().await;
 
-    let limit = query.limit.unwrap_or(50);
+    let limit = history_limit(query.limit);
     let before_cursor = history_cursor(query.before.as_deref(), query.before_id.as_deref())?;
 
     // Find the thread
@@ -2235,7 +2240,7 @@ async fn chat_history_handler(
         && let Some(ref store) = state.store
     {
         let (messages, has_more) = store
-            .list_conversation_messages_paginated(thread_id, before_cursor, limit as i64)
+            .list_conversation_messages_paginated(thread_id, before_cursor, limit)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -2313,7 +2318,7 @@ async fn chat_history_handler(
     // Fall back to DB for historical threads not in memory (paginated)
     if let Some(ref store) = state.store {
         let (messages, has_more) = store
-            .list_conversation_messages_paginated(thread_id, None, limit as i64)
+            .list_conversation_messages_paginated(thread_id, None, limit)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 

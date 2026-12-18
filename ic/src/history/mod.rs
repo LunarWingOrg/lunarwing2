@@ -7,6 +7,8 @@
 
 #[cfg(feature = "postgres")]
 mod analytics;
+#[cfg(any(feature = "postgres", feature = "libsql"))]
+pub(crate) mod pagination;
 /// Durable conversation-role census shared by every history reader and writer.
 pub mod roles;
 mod store;

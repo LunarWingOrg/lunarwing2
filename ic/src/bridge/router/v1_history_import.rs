@@ -125,7 +125,7 @@ pub(crate) async fn import_v1_history_if_needed(
     let rows = match db
         .list_conversation_messages_paginated(
             v1_conversation_id,
-            Some(crate::history::MessageCursor::new(cutoff, Uuid::nil())),
+            Some(crate::history::MessageCursor::before_timestamp(cutoff)),
             limit,
         )
         .await

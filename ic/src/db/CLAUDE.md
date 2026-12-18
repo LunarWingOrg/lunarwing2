@@ -143,6 +143,23 @@ not abort startup. Live data selectivity and repeat execution are covered by
 the libSQL migration regression and `tests/postgres_settings_migrations.rs`,
 which runs in the PostgreSQL integration CI job against a session-local table.
 
+## Conversation history order (V29 / WI#1211)
+
+Use `(created_at, write_order)` on PostgreSQL and `(created_at, rowid)` on
+libSQL for full reads and cursor windows. Resolve the public message UUID
+within its conversation and timestamp. An absent or missing anchor excludes
+all rows at that timestamp. `history/pagination.rs` reads bounded batches and
+keeps each recovery marker with its owning user row across batch boundaries.
+
+PostgreSQL V29 adds an identity column and a composite index. Plan for an
+exclusive lock and table rewrite during upgrade. Existing rows get a stable
+tie order during the rewrite; the original order of historical ties cannot
+be guaranteed. Older insert statements that name their columns still work.
+Take a backup before upgrading. For rollback, keep V29 embedded in the
+rollback build or restore a compatible backup: a V28-only binary can reject
+the newer migration in `refinery_schema_history` at startup.
+libSQL V29 indexes the existing order and leaves message rows unchanged.
+
 ## Study-Notes knowledge store (v2.0.6)
 
 The `WorkspaceStore` sub-trait carries three multi-scope knowledge methods
