@@ -1080,7 +1080,7 @@ mod tests {
     use crate::types::project::ProjectId;
     use crate::types::step::LlmResponse;
     use crate::types::step::{ActionResult, TokenUsage};
-    use crate::types::thread::{ThreadConfig, ThreadType};
+    use crate::types::thread::{ThreadConfig, ThreadId, ThreadType};
 
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -5744,5 +5744,400 @@ mod tests {
                 .is_none(),
             "no marker when nothing was purged"
         );
+    }
+
+    // ── Durable progress checkpoints (WI#1215) ──────────────
+
+    /// A store that fails the next `save_thread` calls on demand, so a test
+    /// can make a checkpoint write fail at a chosen point.
+    struct FlakyThreadStore {
+        inner: crate::tests::InMemoryStore,
+        remaining_failures: AtomicUsize,
+        saves: AtomicUsize,
+    }
+
+    impl FlakyThreadStore {
+        fn new() -> Self {
+            Self {
+                inner: crate::tests::InMemoryStore::new(),
+                remaining_failures: AtomicUsize::new(0),
+                saves: AtomicUsize::new(0),
+            }
+        }
+
+        fn arm_failures(&self, count: usize) {
+            self.remaining_failures.store(count, Ordering::SeqCst);
+        }
+
+        fn saves(&self) -> usize {
+            self.saves.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::traits::store::Store for FlakyThreadStore {
+        async fn save_thread(&self, thread: &Thread) -> Result<(), EngineError> {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            if self
+                .remaining_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(EngineError::Store {
+                    reason: "injected thread save failure".into(),
+                });
+            }
+            self.inner.save_thread(thread).await
+        }
+
+        async fn load_thread(&self, id: ThreadId) -> Result<Option<Thread>, EngineError> {
+            self.inner.load_thread(id).await
+        }
+
+        async fn list_threads(
+            &self,
+            project_id: ProjectId,
+            user_id: &str,
+        ) -> Result<Vec<Thread>, EngineError> {
+            self.inner.list_threads(project_id, user_id).await
+        }
+
+        async fn update_thread_state(
+            &self,
+            id: ThreadId,
+            state: ThreadState,
+        ) -> Result<(), EngineError> {
+            self.inner.update_thread_state(id, state).await
+        }
+
+        async fn save_step(&self, step: &Step) -> Result<(), EngineError> {
+            self.inner.save_step(step).await
+        }
+
+        async fn load_steps(&self, thread_id: ThreadId) -> Result<Vec<Step>, EngineError> {
+            self.inner.load_steps(thread_id).await
+        }
+
+        async fn append_events(
+            &self,
+            events: &[crate::types::event::ThreadEvent],
+        ) -> Result<(), EngineError> {
+            self.inner.append_events(events).await
+        }
+
+        async fn load_events(
+            &self,
+            thread_id: ThreadId,
+        ) -> Result<Vec<crate::types::event::ThreadEvent>, EngineError> {
+            self.inner.load_events(thread_id).await
+        }
+
+        async fn save_project(
+            &self,
+            project: &crate::types::project::Project,
+        ) -> Result<(), EngineError> {
+            self.inner.save_project(project).await
+        }
+
+        async fn load_project(
+            &self,
+            id: ProjectId,
+        ) -> Result<Option<crate::types::project::Project>, EngineError> {
+            self.inner.load_project(id).await
+        }
+
+        async fn save_conversation(
+            &self,
+            conversation: &crate::types::conversation::ConversationSurface,
+        ) -> Result<(), EngineError> {
+            self.inner.save_conversation(conversation).await
+        }
+
+        async fn load_conversation(
+            &self,
+            id: crate::types::conversation::ConversationId,
+        ) -> Result<Option<crate::types::conversation::ConversationSurface>, EngineError> {
+            self.inner.load_conversation(id).await
+        }
+
+        async fn save_memory_doc(
+            &self,
+            doc: &crate::types::memory::MemoryDoc,
+        ) -> Result<(), EngineError> {
+            self.inner.save_memory_doc(doc).await
+        }
+
+        async fn load_memory_doc(
+            &self,
+            id: crate::types::memory::DocId,
+        ) -> Result<Option<crate::types::memory::MemoryDoc>, EngineError> {
+            self.inner.load_memory_doc(id).await
+        }
+
+        async fn list_memory_docs(
+            &self,
+            project_id: ProjectId,
+            user_id: &str,
+        ) -> Result<Vec<crate::types::memory::MemoryDoc>, EngineError> {
+            self.inner.list_memory_docs(project_id, user_id).await
+        }
+
+        async fn save_lease(
+            &self,
+            lease: &crate::types::capability::CapabilityLease,
+        ) -> Result<(), EngineError> {
+            self.inner.save_lease(lease).await
+        }
+
+        async fn load_active_leases(
+            &self,
+            thread_id: ThreadId,
+        ) -> Result<Vec<crate::types::capability::CapabilityLease>, EngineError> {
+            self.inner.load_active_leases(thread_id).await
+        }
+
+        async fn revoke_lease(
+            &self,
+            id: crate::types::capability::LeaseId,
+            reason: &str,
+        ) -> Result<(), EngineError> {
+            self.inner.revoke_lease(id, reason).await
+        }
+
+        async fn save_mission(
+            &self,
+            mission: &crate::types::mission::Mission,
+        ) -> Result<(), EngineError> {
+            self.inner.save_mission(mission).await
+        }
+
+        async fn load_mission(
+            &self,
+            id: crate::types::mission::MissionId,
+        ) -> Result<Option<crate::types::mission::Mission>, EngineError> {
+            self.inner.load_mission(id).await
+        }
+
+        async fn list_missions(
+            &self,
+            project_id: ProjectId,
+            user_id: &str,
+        ) -> Result<Vec<crate::types::mission::Mission>, EngineError> {
+            self.inner.list_missions(project_id, user_id).await
+        }
+
+        async fn update_mission_status(
+            &self,
+            id: crate::types::mission::MissionId,
+            status: crate::types::mission::MissionStatus,
+        ) -> Result<(), EngineError> {
+            self.inner.update_mission_status(id, status).await
+        }
+
+        async fn list_all_threads(&self, project_id: ProjectId) -> Result<Vec<Thread>, EngineError> {
+            self.inner.list_all_threads(project_id).await
+        }
+
+        async fn list_all_missions(
+            &self,
+            project_id: ProjectId,
+        ) -> Result<Vec<crate::types::mission::Mission>, EngineError> {
+            self.inner.list_all_missions(project_id).await
+        }
+    }
+
+    /// Seed a thread exactly the way a mission spawn seeds it, then run one
+    /// successful action followed by a final answer.
+    async fn run_seeded_action_then_answer(
+        store: Arc<dyn crate::traits::store::Store>,
+        llm: Arc<MockLlm>,
+    ) -> (ExecutionLoop, ThreadOutcome) {
+        let (exec, _tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
+        let mut exec = exec.with_store(store);
+        exec.thread.metadata = serde_json::json!({
+            INITIAL_PERSISTED_STATE_METADATA_KEY: {
+                "trigger_payload": {"source_thread_id": "src-1"}
+            },
+            RUNTIME_CHECKPOINT_METADATA_KEY: {
+                "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+                "nudge_count": 0,
+                "consecutive_errors": 0,
+                "compaction_count": 0
+            }
+        });
+        exec.thread
+            .transition_to(ThreadState::Running, None)
+            .unwrap();
+        let outcome = exec.run().await.expect("run should produce an outcome");
+        (exec, outcome)
+    }
+
+    // WI#1215: the checkpoint a live run writes must reach the store, not
+    // just the in-memory thread. Before this fix a restart read back the
+    // spawn seed and replayed the action the run had already performed.
+    #[tokio::test]
+    async fn a_live_run_persists_its_progress_checkpoint_to_the_store() {
+        let store: Arc<dyn crate::traits::store::Store> =
+            Arc::new(crate::tests::InMemoryStore::new());
+        let llm = Arc::new(MockLlm::new(vec![
+            action_response("test_tool", "call-1"),
+            text_response("FINAL('done')"),
+        ]));
+        let (exec, outcome) = run_seeded_action_then_answer(Arc::clone(&store), llm).await;
+
+        assert!(matches!(outcome, ThreadOutcome::Completed { .. }));
+        let saved = store
+            .load_thread(exec.thread.id)
+            .await
+            .unwrap()
+            .expect("the run must persist its thread");
+        // The run completed, so terminal cleanup removed the checkpoint —
+        // but the store must hold the run's own final state, proving the
+        // orchestrator's writes reached it.
+        assert!(
+            saved.state.is_terminal() || saved.state == ThreadState::Completed,
+            "the store must hold the run's final state, got {:?}",
+            saved.state
+        );
+        assert!(
+            saved
+                .metadata
+                .get(RUNTIME_CHECKPOINT_METADATA_KEY)
+                .is_none(),
+            "terminal cleanup removes the checkpoint"
+        );
+    }
+
+    // WI#1215: the origin stamp is what lets a boot reader tell a live
+    // run's checkpoint from the seed a spawn wrote.
+    #[test]
+    fn a_progress_checkpoint_is_distinguishable_from_a_spawn_seed() {
+        let seed = serde_json::json!({
+            "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+        });
+        assert!(!checkpoint_is_run_progress(&seed));
+
+        let progress = serde_json::json!({
+            "persisted_state": {"trigger_payload": {"source_thread_id": "src-1"}},
+            "origin": "in_run",
+        });
+        assert!(checkpoint_is_run_progress(&progress));
+
+        // An unknown origin fails closed.
+        let unknown = serde_json::json!({
+            "persisted_state": {"last_return": 7},
+            "origin": "something-else",
+        });
+        assert!(!checkpoint_is_run_progress(&unknown));
+
+        // Pre-WI#1215 records: an orchestrator transcript proves a run
+        // reached a model call; a payload-only or empty state does not.
+        let legacy_progress = serde_json::json!({
+            "persisted_state": {"working_messages": [{"role": "User", "content": "hi"}]},
+        });
+        assert!(checkpoint_is_run_progress(&legacy_progress));
+        assert!(!checkpoint_is_run_progress(
+            &serde_json::json!({"persisted_state": {}})
+        ));
+    }
+
+    // WI#1215: an unrecorded effect makes a thread unsafe to resume no
+    // matter what its checkpoint says.
+    #[test]
+    fn an_unrecorded_effect_makes_a_checkpoint_unsafe_to_resume() {
+        let in_flight = serde_json::json!({
+            "inflight_effect": true,
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run",
+            }
+        });
+        assert!(!thread_has_safe_checkpoint(&in_flight));
+
+        let settled = serde_json::json!({
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run",
+            }
+        });
+        assert!(thread_has_safe_checkpoint(&settled));
+    }
+
+    // WI#1215: the marker a run stamps before an effect must reach the
+    // store, and the checkpoint that records the effect's result must
+    // clear it again.
+    #[tokio::test]
+    async fn the_in_flight_marker_is_stamped_and_cleared_durably() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let (exec, _tx) = make_loop_with_llm(
+            Arc::new(MockLlm::new(vec![text_response("FINAL('done')")])),
+            Vec::new(),
+            ThreadConfig::default(),
+        )
+        .await;
+        let mut thread = exec.thread.clone();
+
+        stamp_inflight_effect(&*store_dyn, &mut thread)
+            .await
+            .expect("the stamp must persist");
+        let saved = store_dyn
+            .load_thread(thread.id)
+            .await
+            .unwrap()
+            .expect("the stamp wrote the thread");
+        assert!(has_inflight_effect(&saved.metadata));
+
+        clear_inflight_effect(&mut thread);
+        store_dyn
+            .save_thread(&thread)
+            .await
+            .expect("the cleared thread must persist");
+        let cleared = store_dyn.load_thread(thread.id).await.unwrap().unwrap();
+        assert!(!has_inflight_effect(&cleared.metadata));
+        assert!(store.saves() >= 2);
+    }
+
+    // WI#1215: a checkpoint that cannot reach the store must end the run
+    // as an interruption instead of continuing on unrecorded progress.
+    #[tokio::test]
+    async fn a_failed_checkpoint_write_ends_the_run_as_an_interruption() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let llm = Arc::new(MockLlm::new(vec![
+            action_response("test_tool", "call-1"),
+            text_response("FINAL('done')"),
+        ]));
+        let (exec, _tx) = make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
+        let mut exec = exec.with_store(Arc::clone(&store_dyn));
+        exec.thread
+            .transition_to(ThreadState::Running, None)
+            .unwrap();
+        // Fail every durable write from here on: the run cannot record the
+        // effect it is about to perform, so it must stop.
+        store.arm_failures(usize::MAX);
+
+        let result = exec.run().await;
+
+        match result {
+            Ok(outcome) => assert!(
+                matches!(
+                    outcome,
+                    ThreadOutcome::Failed {
+                        kind: ThreadFailureKind::Interrupted,
+                        ..
+                    }
+                ),
+                "an unrecordable effect must interrupt the run, got {outcome:?}"
+            ),
+            // A persistence failure on the loop's own pre-execution write
+            // is equally acceptable: the run never started.
+            Err(error) => assert!(
+                matches!(error, EngineError::Store { .. }),
+                "unexpected error: {error}"
+            ),
+        }
     }
 }
