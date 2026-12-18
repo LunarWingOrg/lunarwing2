@@ -120,6 +120,15 @@ const CAVEPONY_MODES = {
   'tony-soprano': true,
 };
 
+function liveEpoch(threadId) {
+  return _liveEpochByThread.get(threadId) || 0;
+}
+
+function bumpLiveEpoch(threadId) {
+  if (!threadId) return;
+  _liveEpochByThread.set(threadId, liveEpoch(threadId) + 1);
+}
+
 // --- Frame-coalesced rendering state ---
 let _streamBuffer = '';
 let _streamParts = [];
@@ -127,6 +136,12 @@ let _streamRenderFrame = null;
 let _streamingMessage = null;
 let _streamingThreadId = null;
 const _streamSnapshots = new Map();
+// Per-thread counter bumped whenever an event ends or starts the foreground
+// turn (reply rendered, terminal status, stream gap, terminal recovery, error,
+// new send). A history page requested before the bump describes a turn that no
+// longer exists, so applying it would erase a reply that already rendered or
+// revive progress that already ended (WI#1216).
+const _liveEpochByThread = new Map();
 let _chatScrollFrame = null;
 let _chatAutoScroll = true;
 let _chatScrollForced = false;
@@ -639,9 +654,14 @@ function connectSSE() {
     const data = JSON.parse(e.data);
     // Emoting mascot: play the emotes parsed server-side from this reply.
     window.LunarMascot?.onAgentEvent?.('response', { emotes: data.emotes || [] });
-    if (data.thread_id) markResponseRendered(data.thread_id);
+    const independent = isIndependentReplyEvent(data);
+    if (!independent && data.thread_id) {
+      markResponseRendered(data.thread_id);
+      bumpLiveEpoch(data.thread_id);
+      _pendingClientTurnByThread.delete(data.thread_id);
+    }
     if (!isCurrentThread(data.thread_id)) {
-      clearStreamingSnapshot(data.thread_id);
+      if (!independent) clearStreamingSnapshot(data.thread_id);
       if (data.thread_id) {
         unreadThreads.set(data.thread_id, (unreadThreads.get(data.thread_id) || 0) + 1);
         debouncedLoadThreads();
@@ -649,9 +669,17 @@ function connectSSE() {
       return;
     }
 
-    finishStreamingWork(data.thread_id);
-    finalizeActivityGroup();
-    addMessage('assistant', data.content);
+    // A notice is an independent event (WI#1210): it ends no turn, so the live
+    // work of a question that is still running must survive it.
+    if (!independent) {
+      finishStreamingWork(data.thread_id);
+      finalizeActivityGroup();
+    }
+    // A fresh page may already have rendered this reply (history is written
+    // before the reply is delivered); render it once.
+    if (!consumePageSettledReply(data.thread_id, data)) {
+      addMessage('assistant', data.content);
+    }
     enableChatInput();
     // Refresh thread list so new titles appear after first message
     debouncedLoadThreads();
@@ -724,6 +752,7 @@ function connectSSE() {
   eventSource.addEventListener('stream_gap', () => {
     if (currentThreadId) {
       _responseRenderedAt.delete(currentThreadId);
+      bumpLiveEpoch(currentThreadId);
       clearStreamingSnapshot(currentThreadId);
       loadHistory();
     }
@@ -735,7 +764,9 @@ function connectSSE() {
     const data = JSON.parse(e.data);
     if (!isCurrentThread(data.thread_id)) {
       if (data.message === 'Done' || data.message === 'Awaiting approval' || data.message === 'Rejected') {
+        bumpLiveEpoch(data.thread_id);
         clearStreamingSnapshot(data.thread_id);
+        _pendingClientTurnByThread.delete(data.thread_id);
       }
       if (data.thread_id) debouncedLoadThreads();
       return;
@@ -746,6 +777,8 @@ function connectSSE() {
     // Status text is not displayed — inline activity cards handle visual feedback.
     if (data.message === 'Done' || data.message === 'Awaiting approval' || data.message === 'Rejected') {
       const isTerminal = data.message === 'Done' || data.message === 'Rejected';
+      // A page still in flight describes the turn this status just ended.
+      bumpLiveEpoch(data.thread_id);
       finishStreamingWork(data.thread_id);
       finalizeActivityGroup();
       enableChatInput();
@@ -768,6 +801,8 @@ function connectSSE() {
     if (!isCurrentThread(data.thread_id)) return;
     showActivityThinking(data.failure_kind + ': ' + data.message);
     if (data.recovery_state === 'failed') {
+      bumpLiveEpoch(data.thread_id);
+      _pendingClientTurnByThread.delete(data.thread_id);
       finishStreamingWork(data.thread_id);
       finalizeActivityGroup();
       addMessage('system', data.failure_kind + ': ' + data.message);
@@ -830,6 +865,10 @@ function connectSSE() {
     if (e.data) {
       const data = JSON.parse(e.data);
       window.LunarMascot?.onAgentEvent?.('error', {});
+      if (data.thread_id) {
+        bumpLiveEpoch(data.thread_id);
+        _pendingClientTurnByThread.delete(data.thread_id);
+      }
       if (!isCurrentThread(data.thread_id)) {
         clearStreamingSnapshot(data.thread_id);
         return;
@@ -969,13 +1008,26 @@ function sendMessage() {
   if (!content && stagedImages.length === 0) return;
 
   _responseRenderedAt.delete(currentThreadId);
+  // A new turn supersedes whatever an in-flight page was fetched for.
+  bumpLiveEpoch(currentThreadId);
+  _pageSettledReply = null;
   _chatAutoScroll = true;
   const userMsg = addMessage('user', content || '(images attached)');
   input.value = '';
   autoResizeTextarea(input);
   input.focus();
 
-  const body = { content, thread_id: currentThreadId || undefined, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  // The client's own id for this turn. The gateway echoes it on every event
+  // the message causes, which tells a turn's reply from an independent notice.
+  const clientTurnId = nextClientTurnId();
+  _pendingClientTurnByThread.set(currentThreadId, clientTurnId);
+
+  const body = {
+    content,
+    thread_id: currentThreadId || undefined,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    client_turn_id: clientTurnId,
+  };
   if (stagedImages.length > 0) {
     body.images = stagedImages.map(img => ({ media_type: img.media_type, data: img.data }));
     stagedImages = [];
@@ -983,6 +1035,12 @@ function sendMessage() {
   }
 
   sendChatPayload(body, userMsg);
+}
+
+// `^[A-Za-z0-9_-]{1,64}$`, the gateway's client-turn-id contract.
+function nextClientTurnId() {
+  const random = Math.random().toString(36).slice(2, 10);
+  return 't' + Date.now().toString(36) + random;
 }
 
 // The server refused the payload itself: an image it does not accept
@@ -1028,6 +1086,13 @@ function sendChatPayload(body, userMsg) {
     method: 'POST',
     body: body,
   }).catch((err) => {
+    // This turn never started, so its client-turn bookkeeping is void.
+    if (body.client_turn_id && body.thread_id) {
+      const pending = _pendingClientTurnByThread.get(body.thread_id);
+      if (pending === body.client_turn_id) {
+        _pendingClientTurnByThread.delete(body.thread_id);
+      }
+    }
     // Handle rate limiting (429)
     if (err.status === 429) {
       showToast(I18n.t('chat.rateLimited'), 'error');
@@ -2372,6 +2437,118 @@ function loadPendingGates() {
   });
 }
 
+// --- Foreground-turn bookkeeping (WI#1216) ---------------------------------
+// The live turn belongs to a user question, never to the tail of a history
+// page: mission notices and orphan assistant rows are independent events
+// (WI#1210) and can trail a question that is still running. The pending state
+// is read from the newest question's own entry, so page order cannot decide it.
+const _foregroundQuestionByThread = new Map();
+// The turn this client sent and whose reply has not rendered yet.
+const _pendingClientTurnByThread = new Map();
+// A fresh page that already carried the answer of the turn this client was
+// still watching, so the reply still in flight is not rendered a second time.
+let _pageSettledReply = null;
+const PAGE_SETTLED_REPLY_WINDOW_MS = 30000;
+const HISTORY_STALE_RETRY_LIMIT = 2;
+let _historyStaleRetries = 0;
+
+function isPendingTurn(turn) {
+  return !!turn && !turn.response && (turn.state === 'Processing' || turn.state === 'Retrying');
+}
+
+// Whether a page entry owns a user question. Standalone entries (notices,
+// orphan assistant rows) carry no user text and are always terminal.
+function turnOwnsQuestion(turn) {
+  return !!turn.user_input || turn.state !== 'Completed';
+}
+
+function newestQuestionTurn(turns) {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turnOwnsQuestion(turns[i])) return turns[i];
+  }
+  return null;
+}
+
+// Remember what a fresh page says about the foreground turn. Only a fresh page
+// decides: an older page can hold a superseded marker for the same question,
+// so reviving progress from it is never safe.
+function recordForegroundQuestion(threadId, question, hasMore) {
+  if (question) {
+    _foregroundQuestionByThread.set(threadId, question);
+    return;
+  }
+  _foregroundQuestionByThread.delete(threadId);
+  // No question on this page. With no older rows the thread has no foreground
+  // turn at all, so a stashed stream is stale. Otherwise the state is unknown
+  // and must not be decided here: keep the snapshot for the next fresh page.
+  if (!hasMore) _streamSnapshots.delete(threadId);
+}
+
+// Restore the stashed live work, or drop it once the newest question ended.
+function reconcileForegroundTurn(threadId) {
+  const question = _foregroundQuestionByThread.get(threadId);
+  if (!question) return;
+  if (isPendingTurn(question)) {
+    if (hasActiveStreamForThread(threadId)) return;
+    if (_streamSnapshots.has(threadId)) {
+      getOrCreateStreamingMessage(threadId);
+    } else {
+      showActivityThinking(question.error || 'Processing...');
+    }
+    return;
+  }
+  _streamSnapshots.delete(threadId);
+}
+
+// Arm the single-shot guard when a page already shows the answer of the turn
+// this client was still watching.
+function armPageSettledReply(threadId, question) {
+  _pageSettledReply = null;
+  if (!question || !question.response) return;
+  const clientTurnId = _pendingClientTurnByThread.get(threadId) || null;
+  const watching = !!clientTurnId
+    || _streamSnapshots.has(threadId)
+    || hasActiveStreamForThread(threadId);
+  if (!watching) return;
+  _pageSettledReply = {
+    threadId,
+    content: question.response,
+    clientTurnId,
+    expiresAt: Date.now() + PAGE_SETTLED_REPLY_WINDOW_MS,
+  };
+  _pendingClientTurnByThread.delete(threadId);
+}
+
+// True when this reply is the one a fresh page already rendered. An event with
+// no correlation to a user message never consumes the guard: notices and other
+// broadcasts carry no `message_id` and always render.
+function consumePageSettledReply(threadId, data) {
+  const settled = _pageSettledReply;
+  _pageSettledReply = null;
+  if (!settled || settled.threadId !== threadId) return false;
+  if (!data.message_id || Date.now() > settled.expiresAt) return false;
+  if (settled.clientTurnId) return data.client_turn_id === settled.clientTurnId;
+  return settled.content === data.content;
+}
+
+// A `response` event with no correlation to a user message is an independent
+// event — a mission notice or another thread's broadcast — never the answer to
+// the foreground question (WI#1210, WI#1216). Only while a foreground turn is
+// actually live: an uncorrelated reply with nothing pending is just a reply.
+function isIndependentReplyEvent(data) {
+  if (data.message_id) return false;
+  if (!data.thread_id) return true;
+  return hasActiveStreamForThread(data.thread_id)
+    || _streamSnapshots.has(data.thread_id)
+    || _pendingClientTurnByThread.has(data.thread_id);
+}
+
+function removeHistorySkeleton() {
+  const container = document.getElementById('chat-messages');
+  if (!container) return;
+  container.querySelectorAll('.skeleton-container').forEach((el) => el.remove());
+}
+
 function loadHistory(before, beforeId) {
   clearSuggestionChips();
   const requestedThreadId = currentThreadId;
@@ -2392,6 +2569,12 @@ function loadHistory(before, beforeId) {
   const preserveActiveStream = !isPaginating && hasActiveStreamForThread(requestedThreadId);
   if (isPaginating) loadingOlder = true;
 
+  // Any event that ends or starts the foreground turn bumps this. A history
+  // page requested before the bump describes a turn that no longer exists, so
+  // applying it would erase a reply that already rendered or revive progress
+  // that already ended (WI#1216).
+  const requestEpoch = liveEpoch(requestedThreadId);
+
   // Show skeleton while loading (only for fresh loads)
   if (!isPaginating) {
     _lastMessageDate = null;
@@ -2407,6 +2590,19 @@ function loadHistory(before, beforeId) {
 
   apiFetch(historyUrl).then((data) => {
     if (requestSequence !== _historyRequestSequence || requestedThreadId !== currentThreadId) return;
+    // The foreground turn ended or restarted while this page was in flight, so
+    // the page describes a turn that no longer exists. Rendering it would
+    // erase a reply that already arrived or revive progress that already ended.
+    if (requestEpoch !== liveEpoch(requestedThreadId)) {
+      if (isPaginating) return;
+      removeHistorySkeleton();
+      // Ask again for a page that describes the turn as it is now, so a reply
+      // rendered while this page was in flight is neither erased nor doubled.
+      if (_historyStaleRetries >= HISTORY_STALE_RETRY_LIMIT) return;
+      _historyStaleRetries += 1;
+      loadHistory();
+      return;
+    }
     const container = document.getElementById('chat-messages');
 
     if (!isPaginating) {
@@ -2443,17 +2639,14 @@ function loadHistory(before, beforeId) {
       if (data.turns.length === 0) {
         showWelcomeCard();
       }
-      // Show processing indicator if the last turn is still in-progress
-      var lastTurn = data.turns.length > 0 ? data.turns[data.turns.length - 1] : null;
-      if (lastTurn && !lastTurn.response && (lastTurn.state === 'Processing' || lastTurn.state === 'Retrying')) {
-        if (_streamSnapshots.has(requestedThreadId)) {
-          getOrCreateStreamingMessage(requestedThreadId);
-        } else {
-          showActivityThinking(lastTurn.error || 'Processing...');
-        }
-      } else {
-        _streamSnapshots.delete(requestedThreadId);
-      }
+      // Decide the foreground turn from the newest question on this page, not
+      // from its tail: a trailing notice must not discard the live work of a
+      // question that is still running (WI#1216).
+      const question = newestQuestionTurn(data.turns);
+      _historyStaleRetries = 0;
+      recordForegroundQuestion(requestedThreadId, question, data.has_more);
+      armPageSettledReply(requestedThreadId, question);
+      reconcileForegroundTurn(requestedThreadId);
       // Re-render pending approval card if the thread is awaiting approval
       if (data.pending_approval) {
         showApproval(data.pending_approval);
@@ -2492,6 +2685,15 @@ function loadHistory(before, beforeId) {
       container.insertBefore(fragment, container.firstChild);
       // Restore scroll position so the user doesn't jump
       container.scrollTop = container.scrollHeight - savedHeight;
+      // An older page can only reveal the question the fresh page could not
+      // show. It never overrides a question the fresh page already settled.
+      if (!_foregroundQuestionByThread.has(requestedThreadId)) {
+        const olderQuestion = newestQuestionTurn(data.turns);
+        if (olderQuestion) {
+          _foregroundQuestionByThread.set(requestedThreadId, olderQuestion);
+          reconcileForegroundTurn(requestedThreadId);
+        }
+      }
     }
 
     hasMore = data.has_more || false;
