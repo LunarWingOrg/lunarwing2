@@ -3554,6 +3554,64 @@ FINAL(
     }
 
     #[test]
+    fn scheduling_a_new_terminal_class_re_arms_the_forced_final_text_turn() {
+        // WI#1206: a spent final-text turn belonged to the class that used it.
+        // A later class must still get its own forced turn, and the stale
+        // pending marker naming the earlier class must not outlive it.
+        assert!(eval_python_body_bool(
+            r#"
+state = {"_failure_recovery": {
+    "schema_version": 1,
+    "terminal_attempted": ["no_progress"],
+    "pending_terminal": None,
+    "active_terminal": None,
+    "pending_final_text": "no_progress",
+    "final_text_used": True,
+    "consecutive_failed_work": 0,
+    "last_failed_actions": [],
+}}
+ok = schedule_terminal_warning(state, "iteration_limit", limit=6) is True
+recovery = ensure_failure_recovery(state)
+ok = ok and recovery.get("final_text_used") is False
+ok = ok and recovery.get("pending_final_text") is None
+ok = ok and recovery["terminal_attempted"] == ["no_progress", "iteration_limit"]
+
+# The WI#1196 replay guard is untouched: a spent checkpoint whose terminal is
+# still active returns before any warning can be scheduled, so the reset
+# cannot mint a second turn for the same class.
+spent = {"_failure_recovery": {
+    "schema_version": 1,
+    "terminal_attempted": ["no_progress"],
+    "pending_terminal": None,
+    "active_terminal": "no_progress",
+    "pending_final_text": None,
+    "final_text_used": True,
+    "consecutive_failed_work": 0,
+    "last_failed_actions": [],
+}}
+ok = ok and schedule_terminal_warning(spent, "no_progress") is False
+ok = ok and ensure_failure_recovery(spent).get("final_text_used") is True
+
+# A class already attempted is still refused, and an already-spent turn of an
+# unrelated class is not re-armed by a refused scheduling.
+again = {"_failure_recovery": {
+    "schema_version": 1,
+    "terminal_attempted": ["no_progress"],
+    "pending_terminal": None,
+    "active_terminal": None,
+    "pending_final_text": None,
+    "final_text_used": True,
+    "consecutive_failed_work": 0,
+    "last_failed_actions": [],
+}}
+ok = ok and schedule_terminal_warning(again, "no_progress") is False
+ok = ok and ensure_failure_recovery(again).get("final_text_used") is True
+FINAL(ok)
+"#
+        ));
+    }
+
+    #[test]
     fn failing_code_steps_get_one_recovery_turn_at_every_error_limit() {
         // A code step that trips the no-progress counter and the consecutive
         // error counter on the same step must still deliver the scheduled
