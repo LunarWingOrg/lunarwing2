@@ -16,7 +16,8 @@ doc-only owner form removes the liveness question instead of polling it.
 
 WI#524 pinned the Wasmtime 36.x security floor and the advisory-fixed
 cache/zstd selection in both affected lockfiles. WI#936 moved that floor to
-the 48 LTS line at 48.0.10; the same policy shape is asserted below.
+the 48 LTS line at 48.0.10 and WI#1220 to 48.0.12 (RUSTSEC-2026-0691..-0693);
+the same policy shape is asserted below.
 """
 
 import importlib.util
@@ -48,7 +49,7 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
     def test_policy_bans_vulnerable_48_x_not_the_fixed_release(self):
         policy = tomllib.loads((ROOT / "ic/deny.toml").read_text(encoding="utf-8"))
         self.assertIn(
-            {"name": "wasmtime", "version": ">=48.0.0, <48.0.11"},
+            {"name": "wasmtime", "version": ">=48.0.0, <48.0.12"},
             policy["bans"]["deny"],
         )
         self.assertNotIn(
@@ -57,16 +58,39 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
         )
 
     def test_policy_bans_wasi_releases_below_the_sandbox_escape_fix(self):
-        # RUSTSEC-2026-0587 names wasmtime-wasi and is fixed in 48.0.10.
+        # RUSTSEC-2026-0587 names wasmtime-wasi and is fixed in 48.0.10;
+        # RUSTSEC-2026-0691..-0693 move the floor to 48.0.12 (WI#1220).
         policy = tomllib.loads((ROOT / "ic/deny.toml").read_text(encoding="utf-8"))
         self.assertIn(
-            {"name": "wasmtime-wasi", "version": ">=48.0.0, <48.0.11"},
+            {"name": "wasmtime-wasi", "version": ">=48.0.0, <48.0.12"},
             policy["bans"]["deny"],
         )
         self.assertNotIn(
             "RUSTSEC-2026-0587",
             [entry["id"] for entry in policy["advisories"]["ignore"]],
         )
+
+    def test_policy_bans_the_48_0_11_regression_both_ways(self):
+        # WI#1220: 48.0.11 is the last release affected by
+        # RUSTSEC-2026-0691..-0693, so the bans policy must reject it and no
+        # advisory acceptance may paper over the batch.
+        policy = tomllib.loads((ROOT / "ic/deny.toml").read_text(encoding="utf-8"))
+        deny = policy["bans"]["deny"]
+        for name in ("wasmtime", "wasmtime-wasi"):
+            floors = [
+                entry["version"]
+                for entry in deny
+                if entry.get("name") == name
+                and entry["version"].startswith(">=48.0.0, <")
+            ]
+            self.assertEqual(len(floors), 1, name)
+            upper = floors[0].split("<")[1].strip()
+            self.assertGreaterEqual(
+                tuple(map(int, upper.split("."))), (48, 0, 12), name
+            )
+        ignored = {entry["id"] for entry in policy["advisories"]["ignore"]}
+        for advisory in ("RUSTSEC-2026-0691", "RUSTSEC-2026-0692", "RUSTSEC-2026-0693"):
+            self.assertNotIn(advisory, ignored)
 
     def test_both_lockfiles_keep_the_patched_cache_and_zstd_chain(self):
         for relative in ("ic/Cargo.lock", "ic/bridges/xmpp-bridge/Cargo.lock"):
@@ -75,8 +99,8 @@ class WasmtimeSecurityFloorTests(unittest.TestCase):
                     (ROOT / relative).read_text(encoding="utf-8")
                 )["package"]
                 for name, floor in (
-                    ("wasmtime", (48, 0, 10)),
-                    ("wasmtime-wasi", (48, 0, 10)),
+                    ("wasmtime", (48, 0, 12)),
+                    ("wasmtime-wasi", (48, 0, 12)),
                     ("zstd", (0, 14, 3)),
                     ("zstd-safe", (8, 2, 0)),
                 ):
