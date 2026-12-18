@@ -1084,7 +1084,7 @@ mod tests {
 
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     // ── Mock LLM ────────────────────────────────────────────
@@ -5551,7 +5551,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_orchestrator_persists_activated_skill_doc_ids() {
-        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL('done')")]));
+        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL(done)")]));
         let (exec, _signal_tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
         let project_id = exec.thread.project_id;
         let skill = make_selectable_skill(project_id);
@@ -5651,7 +5651,7 @@ mod tests {
             "shell": {"_cached_at": stale_ts},
             "last_return": "keep",
         });
-        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL('done')")]));
+        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL(done)")]));
         let (exec, _signal_tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
         let mut exec = exec.with_store(Arc::new(crate::tests::InMemoryStore::new()));
         exec.thread.metadata = checkpoint_metadata(state);
@@ -5729,7 +5729,7 @@ mod tests {
     #[tokio::test]
     async fn run_leaves_clean_checkpoint_untouched() {
         let state = serde_json::json!({"trigger_payload": {"source_thread_id": "src-1"}});
-        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL('done')")]));
+        let llm = Arc::new(MockLlm::new(vec![text_response("FINAL(done)")]));
         let (exec, _signal_tx) = make_loop_with_llm(llm, Vec::new(), ThreadConfig::default()).await;
         let mut exec = exec.with_store(Arc::new(crate::tests::InMemoryStore::new()));
         exec.thread.metadata = checkpoint_metadata(state);
@@ -5746,13 +5746,49 @@ mod tests {
         );
     }
 
+    /// An effect executor that counts executions, so a test can prove an
+    /// action did or did not run.
+    struct CountingEffects {
+        executed: Arc<AtomicUsize>,
+        action: ActionDef,
+    }
+
+    #[async_trait::async_trait]
+    impl EffectExecutor for CountingEffects {
+        async fn execute_action(
+            &self,
+            _action_name: &str,
+            _parameters: serde_json::Value,
+            _lease: &CapabilityLease,
+            _context: &ThreadExecutionContext,
+        ) -> Result<ActionResult, EngineError> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            Ok(ActionResult {
+                call_id: String::new(),
+                action_name: self.action.name.clone(),
+                output: serde_json::json!({"ok": true}),
+                is_error: false,
+                duration: Duration::from_millis(1),
+            })
+        }
+
+        async fn available_actions(
+            &self,
+            _leases: &[CapabilityLease],
+        ) -> Result<Vec<ActionDef>, EngineError> {
+            Ok(vec![self.action.clone()])
+        }
+    }
+
     // ── Durable progress checkpoints (WI#1215) ──────────────
 
-    /// A store that fails the next `save_thread` calls on demand, so a test
-    /// can make a checkpoint write fail at a chosen point.
+    /// A store that fails the `save_thread` call which would record an
+    /// in-flight effect, leaving every other write working. That is the
+    /// exact window WI#1215 has to close: the run is about to perform an
+    /// effect it can no longer record.
     struct FlakyThreadStore {
         inner: crate::tests::InMemoryStore,
-        remaining_failures: AtomicUsize,
+        arm_on_inflight: AtomicBool,
         saves: AtomicUsize,
     }
 
@@ -5760,13 +5796,13 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: crate::tests::InMemoryStore::new(),
-                remaining_failures: AtomicUsize::new(0),
+                arm_on_inflight: AtomicBool::new(false),
                 saves: AtomicUsize::new(0),
             }
         }
 
-        fn arm_failures(&self, count: usize) {
-            self.remaining_failures.store(count, Ordering::SeqCst);
+        fn arm_on_inflight(&self) {
+            self.arm_on_inflight.store(true, Ordering::SeqCst);
         }
 
         fn saves(&self) -> usize {
@@ -5778,15 +5814,17 @@ mod tests {
     impl crate::traits::store::Store for FlakyThreadStore {
         async fn save_thread(&self, thread: &Thread) -> Result<(), EngineError> {
             self.saves.fetch_add(1, Ordering::SeqCst);
-            if self
-                .remaining_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                    remaining.checked_sub(1)
-                })
-                .is_ok()
-            {
+            // Only the write that introduces the in-flight marker fails, and
+            // it fails once: the store must not keep rejecting the run's
+            // ordinary progress writes afterwards.
+            let stamping = thread
+                .metadata
+                .get(INFLIGHT_EFFECT_METADATA_KEY)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if stamping && self.arm_on_inflight.swap(false, Ordering::SeqCst) {
                 return Err(EngineError::Store {
-                    reason: "injected thread save failure".into(),
+                    reason: "injected in-flight stamp failure".into(),
                 });
             }
             self.inner.save_thread(thread).await
@@ -5983,7 +6021,7 @@ mod tests {
             Arc::new(crate::tests::InMemoryStore::new());
         let llm = Arc::new(MockLlm::new(vec![
             action_response("test_tool", "call-1"),
-            text_response("FINAL('done')"),
+            text_response("FINAL(done)"),
         ]));
         let (exec, outcome) = run_seeded_action_then_answer(Arc::clone(&store), llm).await;
 
@@ -6073,7 +6111,7 @@ mod tests {
         let store = Arc::new(FlakyThreadStore::new());
         let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
         let (exec, _tx) = make_loop_with_llm(
-            Arc::new(MockLlm::new(vec![text_response("FINAL('done')")])),
+            Arc::new(MockLlm::new(vec![text_response("FINAL(done)")])),
             Vec::new(),
             ThreadConfig::default(),
         )
@@ -6100,44 +6138,112 @@ mod tests {
         assert!(store.saves() >= 2);
     }
 
-    // WI#1215: a checkpoint that cannot reach the store must end the run
-    // as an interruption instead of continuing on unrecorded progress.
+    // WI#1215: a run that cannot record an effect before performing it must
+    // stop. The effect itself is the thing that must not happen: if the
+    // marker write fails, the run must end without executing the action.
     #[tokio::test]
-    async fn a_failed_checkpoint_write_ends_the_run_as_an_interruption() {
+    async fn an_unrecordable_effect_stops_the_run_before_the_action_runs() {
         let store = Arc::new(FlakyThreadStore::new());
         let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let executed = Arc::new(AtomicUsize::new(0));
         let llm = Arc::new(MockLlm::new(vec![
             action_response("test_tool", "call-1"),
-            text_response("FINAL('done')"),
+            text_response("FINAL(done)"),
         ]));
         let (exec, _tx) = make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
         let mut exec = exec.with_store(Arc::clone(&store_dyn));
+        exec.effects = Arc::new(CountingEffects {
+            executed: Arc::clone(&executed),
+            action: test_action(),
+        });
         exec.thread
             .transition_to(ThreadState::Running, None)
             .unwrap();
-        // Fail every durable write from here on: the run cannot record the
-        // effect it is about to perform, so it must stop.
-        store.arm_failures(usize::MAX);
+        // Fail exactly the write that would record the effect the run is
+        // about to perform. Every other write still lands.
+        store.arm_on_inflight();
 
-        let result = exec.run().await;
+        let outcome = exec.run().await;
 
-        match result {
-            Ok(outcome) => assert!(
-                matches!(
-                    outcome,
-                    ThreadOutcome::Failed {
-                        kind: ThreadFailureKind::Interrupted,
-                        ..
-                    }
-                ),
-                "an unrecordable effect must interrupt the run, got {outcome:?}"
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            0,
+            "the action must not run when its record cannot be made durable"
+        );
+        assert!(
+            matches!(
+                outcome,
+                Ok(ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::Interrupted,
+                    ..
+                })
             ),
-            // A persistence failure on the loop's own pre-execution write
-            // is equally acceptable: the run never started.
-            Err(error) => assert!(
-                matches!(error, EngineError::Store { .. }),
-                "unexpected error: {error}"
-            ),
-        }
+            "an unrecordable effect must interrupt the run, got {outcome:?}"
+        );
+    }
+
+    // WI#1215: the same run, with writes available, must reach the store
+    // with its progress — the property the previous test depends on.
+    #[tokio::test]
+    async fn a_recordable_effect_is_stamped_and_then_cleared_by_its_checkpoint() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let executed = Arc::new(AtomicUsize::new(0));
+        let llm = Arc::new(MockLlm::new(vec![
+            action_response("test_tool", "call-1"),
+            text_response("FINAL(done)"),
+        ]));
+        let (exec, _tx) = make_loop_with_llm(llm.clone(), Vec::new(), ThreadConfig::default()).await;
+        let mut exec = exec.with_store(Arc::clone(&store_dyn));
+        exec.effects = Arc::new(CountingEffects {
+            executed: Arc::clone(&executed),
+            action: test_action(),
+        });
+        exec.thread
+            .transition_to(ThreadState::Running, None)
+            .unwrap();
+        let thread_id = exec.thread.id;
+
+        let outcome = exec.run().await.expect("the run must produce an outcome");
+
+        assert_eq!(executed.load(Ordering::SeqCst), 1, "the action ran once");
+        assert!(matches!(outcome, ThreadOutcome::Completed { .. }));
+        // A completed run clears both the checkpoint and the marker.
+        let saved = store_dyn.load_thread(thread_id).await.unwrap().unwrap();
+        assert!(!has_inflight_effect(&saved.metadata));
+    }
+
+    // WI#1215: a run that stops mid-effect leaves the marker behind, which
+    // is exactly what a boot reader needs to refuse to resume it.
+    #[tokio::test]
+    async fn a_run_stopped_between_the_stamp_and_the_checkpoint_stays_unresumable() {
+        let store = Arc::new(FlakyThreadStore::new());
+        let store_dyn: Arc<dyn crate::traits::store::Store> = Arc::clone(&store) as _;
+        let (exec, _tx) = make_loop_with_llm(
+            Arc::new(MockLlm::new(vec![text_response("FINAL(done)")])),
+            Vec::new(),
+            ThreadConfig::default(),
+        )
+        .await;
+        let mut thread = exec.thread.clone();
+        stamp_inflight_effect(&*store_dyn, &mut thread)
+            .await
+            .expect("the stamp must persist");
+
+        let saved = store_dyn.load_thread(thread.id).await.unwrap().unwrap();
+        assert!(
+            !thread_has_safe_checkpoint(&saved.metadata),
+            "an unrecorded effect must block resume even with a checkpoint"
+        );
+        // And it must still block once a run-progress checkpoint is added.
+        let mut with_checkpoint = saved.clone();
+        with_checkpoint.metadata = serde_json::json!({
+            "inflight_effect": true,
+            "runtime_checkpoint": {
+                "persisted_state": {"last_return": 7},
+                "origin": "in_run",
+            }
+        });
+        assert!(!thread_has_safe_checkpoint(&with_checkpoint.metadata));
     }
 }
