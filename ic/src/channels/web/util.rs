@@ -269,7 +269,10 @@ fn apply_recovery_marker(turn: &mut TurnInfo, status: Option<&HistoryRecovery>) 
         // response. Only the owning marker can end recovery (WI#1208).
         turn.completed_at = match status.state.as_str() {
             "Retrying" | "Processing" => None,
-            _ => status.completed_at.clone().or_else(|| turn.completed_at.take()),
+            _ => status
+                .completed_at
+                .clone()
+                .or_else(|| turn.completed_at.take()),
         };
     }
     turn.recovery = Some(status.recovery.clone());
@@ -571,21 +574,15 @@ mod tests {
 
         let turns = build_turns_from_db_messages(&messages);
 
-        let texts: Vec<_> = turns
-            .iter()
-            .map(|turn| turn.response.as_deref().unwrap_or(turn.user_input.as_str()))
-            .collect();
-        assert_eq!(
-            texts,
-            [
-                "first notice",
-                "question",
-                "answer",
-                "second notice",
-                "third notice"
-            ]
-        );
+        assert_eq!(turns.len(), 4, "one turn per event, notices standalone");
+        assert_eq!(turns[0].user_input, "");
+        assert_eq!(turns[0].response.as_deref(), Some("first notice"));
+        assert_eq!(turns[1].user_input, "question");
         assert_eq!(turns[1].response.as_deref(), Some("answer"));
+        assert_eq!(turns[2].user_input, "");
+        assert_eq!(turns[2].response.as_deref(), Some("second notice"));
+        assert_eq!(turns[3].user_input, "");
+        assert_eq!(turns[3].response.as_deref(), Some("third notice"));
     }
 
     #[test]
