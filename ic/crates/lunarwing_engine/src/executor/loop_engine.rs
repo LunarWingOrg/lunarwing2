@@ -4210,7 +4210,9 @@ mod tests {
                         "write_failed={write_failed} read_failed={read_failed} retry={retry} claim={claim}: {result:?}"
                     );
                 }
-                assert_forced_after_warning(&llm.text_only(), 1, retry);
+                // The action batch and the tool-intent slip are tool-capable;
+                // the forced answer (and its retry) are text-only.
+                assert_forced_after_warning(&llm.text_only(), 2, retry);
                 assert_checkpoints_cleared(&exec.thread);
             }
         }
