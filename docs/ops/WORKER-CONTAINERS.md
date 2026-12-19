@@ -7051,6 +7051,16 @@ and the lane builds and runs on the pinned
 2.9.0 and 2.9.1 both declare `>=22.19.0`; 2.10.0 and 2.10.1 both declare
 `>=24.15.0`.
 
+Stated precisely: the lane sets **no `engine-strict`** (no `.npmrc` in
+`kimicode4lunarwing/`, no `engine-strict` anywhere in the lane or `.gitlab/`),
+so npm treats `engines` as advisory and an install on Node 22 would warn
+rather than abort. The block is therefore **not** a demonstrated install
+failure — it is that upstream declares 2.10.x unsupported below Node 24.15.0,
+so adopting it on the pinned 22.23.4 base would put an unsupported,
+unverified package into a protected worker image. **That was not tested and no
+runtime failure is claimed.** Resolving the base-image floor is a precondition
+of the bump, not a consequence of one.
+
 This is the same block WI#1159 recorded on 2026-12-14 for 2.10.0, and it still
 holds at 2.10.1. Moving the lane to Node 24 is **not a lane-local change** and
 this item does not make it:
