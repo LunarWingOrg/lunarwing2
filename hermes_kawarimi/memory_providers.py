@@ -115,11 +115,16 @@ def read_pickle_safely(blob: bytes) -> object:
     memo: dict[int, object] = {}
     marks: list[int] = []
 
-    for opcode, arg, _pos in pickletools.genops(blob):
-        name = opcode.name
-        if name not in _SAFE_OPCODES:
-            raise UnsafePickleError(f"opcode {name} is not allowed in a provider point")
-        _step(name, arg, stack, memo, marks)
+    try:
+        for opcode, arg, _pos in pickletools.genops(blob):
+            name = opcode.name
+            if name not in _SAFE_OPCODES:
+                raise UnsafePickleError(f"opcode {name} is not allowed in a provider point")
+            _step(name, arg, stack, memo, marks)
+    except (ValueError, IndexError, KeyError, TypeError) as exc:
+        # A truncated or malformed stream is not a reason to fail the import;
+        # the caller counts it as an unreadable point.
+        raise UnsafePickleError(f"malformed pickle stream: {exc}") from exc
 
     if len(stack) != 1:
         raise UnsafePickleError(f"pickle left {len(stack)} values on the stack")
