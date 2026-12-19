@@ -329,18 +329,19 @@ def _mem0_fact(point: object, raw_id: object, collection: str) -> ProviderFact |
         return None
 
     point_id = str(point.get("id") or _decode_point_id(raw_id))
+    # Promote the fields that have a home on ProviderFact; the rest stays in
+    # attributes so nothing the source stored is lost.
+    promoted = ("data", "text_lemmatized", "hash", "category", "tags", "created_at", "updated_at")
     attributes = {
-        key: value
-        for key, value in payload.items()
-        if key not in ("data", "text_lemmatized", "hash") and _is_scalar(value)
+        key: value for key, value in payload.items() if key not in promoted and _is_scalar(value)
     }
     attributes["collection"] = collection
     return ProviderFact(
         provider="mem0",
         source_id=point_id,
         content=content,
-        category=str(attributes.pop("category", "") or ""),
-        tags=_as_tags(attributes.pop("tags", None)),
+        category=str(payload.get("category") or ""),
+        tags=_as_tags(payload.get("tags")),
         created_at=str(payload.get("created_at") or ""),
         updated_at=str(payload.get("updated_at") or ""),
         attributes=attributes,
@@ -433,10 +434,13 @@ def _enfold_fact(row: sqlite3.Row) -> ProviderFact | None:
     if not isinstance(content, str) or not content.strip():
         return None
 
+    # Promote the fields that have a home on ProviderFact; the rest stays in
+    # attributes so nothing the source stored is lost.
+    promoted = (
+        "content", "hrr_vector", "fact_id", "category", "tags", "created_at", "updated_at",
+    )
     attributes = {
-        key: value
-        for key, value in data.items()
-        if key not in ("content", "hrr_vector") and _is_scalar(value)
+        key: value for key, value in data.items() if key not in promoted and _is_scalar(value)
     }
     return ProviderFact(
         provider="enfold",

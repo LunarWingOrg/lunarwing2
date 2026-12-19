@@ -65,6 +65,7 @@ _SECRET_HINTS = (
 def map_agent(snap: HermesAgentSnapshot) -> MappedAgent:
     out = MappedAgent(warnings=list(snap.warnings))
     _map_memory(snap, out)
+    _map_provider_memory(snap, out)
     _map_conversations(snap, out)
     _map_secrets(snap, out)
     _map_settings(snap, out)
@@ -98,6 +99,65 @@ def _map_memory(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
                 metadata={"imported_from": "hermes", "kind": "config"},
             )
         )
+
+
+# --------------------------------------------------------------------------- #
+# memory providers (Mem0 / Enfold)
+# --------------------------------------------------------------------------- #
+
+# Facts land as one memory document each, under a per-provider prefix. The path
+# is derived from the source id so a re-import updates the same row instead of
+# appending a second copy, matching how the rest of the adapter stays idempotent.
+PROVIDER_DOC_PREFIX = "imported/hermes-memory"
+
+
+def _map_provider_memory(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
+    """Map every provider fact into its own ``memory_documents`` row.
+
+    One document per fact, not one blob per provider: LunarWing searches and
+    chunks per document, so a single concatenated file would bury every fact
+    behind one path and lose the per-fact identity the source store has.
+    """
+    for store in snap.memory_providers:
+        out.warnings.extend(f"{store.provider}: {w}" for w in store.warnings)
+        out.provider_facts[store.provider] = store.count
+        if not store.facts:
+            continue
+
+        seen: set[str] = set()
+        for fact in store.facts:
+            path = f"{PROVIDER_DOC_PREFIX}/{store.provider}/{_fact_slug(fact.source_id)}"
+            if path in seen:
+                out.warnings.append(
+                    f"{store.provider}: duplicate fact id {fact.source_id!r} — "
+                    f"only the first copy is imported"
+                )
+                continue
+            seen.add(path)
+            out.memory_docs.append(
+                MappedMemoryDoc(
+                    path=path,
+                    content=fact.content,
+                    metadata=_clean(
+                        {
+                            "imported_from": "hermes",
+                            "provider": store.provider,
+                            "source_id": fact.source_id,
+                            "category": fact.category or None,
+                            "tags": fact.tags or None,
+                            "created_at": fact.created_at or None,
+                            "updated_at": fact.updated_at or None,
+                            "attributes": fact.attributes or None,
+                        }
+                    ),
+                )
+            )
+
+
+def _fact_slug(source_id: str) -> str:
+    """A filesystem-safe, collision-free document name for a source id."""
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", source_id).strip("-.")
+    return slug[:120] or "fact"
 
 
 # --------------------------------------------------------------------------- #
