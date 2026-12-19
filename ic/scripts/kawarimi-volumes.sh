@@ -65,6 +65,7 @@ KAWARIMI_VOLUMES_SOURCED=1
 # so the exporter and the importer's allowlist cannot drift.
 KAWARIMI_VOLUME_MEMBER_PREFIX="volume-"
 KAWARIMI_VOLUME_MEMBER_SUFFIX=".tar.gz"
+# shellcheck disable=SC2034  # consumed by the scripts that source this file
 KAWARIMI_VOLUME_MANIFEST_NAME="manifest-volumes.env"
 
 # Catalog: <name>|<path relative to the tenant's lunarwing root>|<kind>

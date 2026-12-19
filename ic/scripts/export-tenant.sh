@@ -178,8 +178,7 @@ read_env_value() {  # <file> <key>
     index($0, prefix) == 1 {
       if (++seen > 1) exit 2
       value = substr($0, length(prefix) + 1)
-      sub(/
-$/, "", value)
+      sub(/$/, "", value)
     }
     END { if (seen == 1) printf "%s", value }
   ' "$file")" || die "duplicate or unreadable environment key '$key' in $file"

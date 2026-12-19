@@ -389,7 +389,7 @@ echo "=== the excluded marker NEVER entered the archive ==="
 # absent from the whole sealed bundle.
 excluded_found=0
 while IFS= read -r member; do
-  if tar -tzf "$member" 2>/dev/null | grep -q 'leave-me-behind\|kimi-workspace'; then
+  if grep -q 'leave-me-behind\|kimi-workspace' < <(tar -tzf "$member" 2>/dev/null); then
     excluded_found=1
     printf '        %s leaks the excluded volume\n' "$member"
   fi

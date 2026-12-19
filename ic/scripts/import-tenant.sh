@@ -55,7 +55,6 @@ KAWARIMI_ARCHIVE_PASS=""
 # top-level members, so an unknown or malformed volume member is refused before
 # anything is extracted or restored.
 BUNDLE_HAS_VOLUME_MANIFEST=false
-BUNDLE_VOLUME_MANIFEST_MEMBER=""
 BUNDLE_VOLUME_MEMBERS=()
 
 # Import treats the bundle as untrusted input. Only the keys below are accepted.
@@ -270,7 +269,6 @@ validate_bundle_member_name() {
     meta.txt|db.dump|manifest-lunarwing.env|manifest-bridge.env|manifest-vision.env|state.tar.gz) ;;
     "$KAWARIMI_VOLUME_MANIFEST_NAME")
       BUNDLE_HAS_VOLUME_MANIFEST=true
-      BUNDLE_VOLUME_MANIFEST_MEMBER="$1"
       ;;
     "$KAWARIMI_VOLUME_MEMBER_PREFIX"*"$KAWARIMI_VOLUME_MEMBER_SUFFIX")
       # WI#312: a volume member is accepted only when its name maps to a catalog
