@@ -82,6 +82,12 @@ downgrade is still visible:
   `classical-fallback`. That is gate G4 of
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
   It is a rule, not a capability: no policy value makes this path post-quantum.
+  `OmemoKexStartup` resolves the variable once per manager in
+  `OmemoManager::new` and `log_omemo_kex_startup` reports it, so a set but
+  unparseable value warns with the value the operator wrote instead of
+  defaulting invisibly — the same treatment `TlsKexStartup` gives
+  `LUNARWING_TLS_KEX_POLICY` (WI#1092). A typo still resolves to the default
+  and is never promoted to a stricter policy.
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
   handshake's group at `info` and appends it to the in-process observation sink,
@@ -180,11 +186,14 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
   set. (No advisory drives a rosenpass version floor here: see the audit table.)
 - **OMEMO** — versioned hybrid X3DH extension, namespace + bundle format, no
   local protocol fork. #1154 took the compatibility and test plan for it;
-  #1240 discharged gate G4 (the fail-closed downgrade rule) as code and
-  recorded the current gate status. Real second implementations now exist
-  (monocles chat's `urn:monocles:omemo-pq:1` profile; ResonChat), but the
+  #1240 discharged gate G4 (the fail-closed downgrade rule) as code, wrote the
+  designs for G1, G3, G5 and G6 against the monocles proto-XEP at revision
+  0.0.16, and recorded the current gate status. Real second implementations now
+  exist (monocles chat's `urn:monocles:omemo-pq:1` profile; ResonChat), but the
   session library this repository vendors has no KEM, so G2 and G7 stay blocked.
-  The gates and their status are in
+  The namespace choice (G1) and the hybrid-identity decision (G6) are maintainer
+  decisions, not defaults. The gates, their status and the peer's transcripts
+  are in
   [`docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 
 ## Telemetry
@@ -196,6 +205,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
 | OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/pq.rs`) | `policy`, `verdict`, `namespace`, `key_agreement`, `curve` |
+| OMEMO (startup) | `pq::log_omemo_kex_startup`, from `OmemoManager::new` | `env`, `policy`, and `value` only when the variable was set but unparseable |
 
 The OMEMO row is *classification* telemetry, not negotiated telemetry:
 libsignal-protocol-c exposes a session version but no algorithm identifier, so
