@@ -1250,9 +1250,10 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{
-        SEARCH_MAX_PER_PAGE, SEARCH_SNIPPET_MAX_CHARS, SearchHit, annotate_mr_changes, cap_chars,
-        merge_requests_endpoint, project_search_endpoint, require_changes, search_blobs_endpoint,
-        search_page, validate_choice, validate_file_path, work_items_endpoint,
+        IssueUpdate, SEARCH_MAX_PER_PAGE, SEARCH_SNIPPET_MAX_CHARS, SearchHit, annotate_mr_changes,
+        cap_chars, merge_requests_endpoint, project_search_endpoint, require_changes,
+        search_blobs_endpoint, search_page, update_issue_payload, validate_choice,
+        validate_file_path, work_items_endpoint,
     };
 
     #[test]
@@ -1365,6 +1366,83 @@ mod tests {
     #[test]
     fn update_requires_a_change() {
         assert!(require_changes("update_issue", &Map::new()).is_err());
+    }
+
+    /// WI#1241: assigning an existing issue must not need a quick-action note.
+    /// The three states the acceptance criteria name — set, clear, untouched —
+    /// are three different payload shapes, and only one of them may omit the
+    /// key.
+    #[test]
+    fn update_issue_payload_sets_clears_or_omits_assignees() {
+        let assigned = update_issue_payload(IssueUpdate {
+            title: None,
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: Some(&[18]),
+        })
+        .expect("an assignee change is a change");
+        assert_eq!(assigned["assignee_ids"], json!([18]));
+
+        // Empty is not the same as absent: GitLab clears assignees only when
+        // the key is present and empty.
+        let cleared = update_issue_payload(IssueUpdate {
+            title: None,
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: Some(&[]),
+        })
+        .expect("clearing every assignee is a change");
+        assert_eq!(cleared["assignee_ids"], json!([]));
+
+        // An edit that never mentions assignees must leave them alone, and an
+        // empty payload is still refused.
+        let untouched = update_issue_payload(IssueUpdate {
+            title: Some("renamed"),
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: None,
+        })
+        .expect("a title change is a change");
+        assert!(
+            !untouched.contains_key("assignee_ids"),
+            "an omitted field must not reach the payload: {untouched:?}"
+        );
+        let nothing = update_issue_payload(IssueUpdate {
+            title: None,
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: None,
+        });
+        assert!(nothing.is_err(), "an empty change set must stay refused");
+    }
+
+    /// WI#1241: assignees reach the request as their own PUT, with every other
+    /// field left out, so the dispatched call is pinned end to end.
+    #[test]
+    fn update_issue_assignees_reach_the_request() {
+        let recorded = crate::gitlab::recorder();
+        let client = crate::gitlab::GitlabClient::recording(recorded.clone());
+        super::update_issue(
+            &client,
+            "group/project",
+            1240,
+            IssueUpdate {
+                title: None,
+                description: None,
+                state_event: None,
+                labels: None,
+                assignee_ids: Some(&[18]),
+            },
+        )
+        .expect_err("the recording client errors instead of sending");
+        let requests = recorded.lock().expect("recorder lock");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "PUT");
+        assert_eq!(requests[0].1, "/projects/group%2Fproject/issues/1240");
     }
 
     /// WI#315: the branch/tag filter must reach the request URL, and stay
