@@ -191,6 +191,7 @@ def map_skill(skill: HermesSkill) -> MappedSkill | None:
         sidecars=sidecars,
         keywords=list(activation["keywords"]),
         warnings=warnings,
+        source_frontmatter=fm or None,
     )
 
 
