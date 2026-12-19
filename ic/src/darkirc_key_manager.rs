@@ -1638,7 +1638,9 @@ fn ensure_migration_settled(workspace: &Workspace) -> Result<()> {
 // never exported (export carries contacts_toml + the ledger, never
 // key-exchange/pending) and the source keeps its own copy, so a completed
 // Stage A exchange must not wedge upgrade, export, baseline rewrite, or
-// adoption. Anything else in the directory stays RecoveryRequired.
+// adoption. Everything else in the directory — a live exchange, a record that
+// merely claims `Installed`, an unreadable or oversized file, a ledger that no
+// longer reserves the exchange — keeps the pre-existing RecoveryRequired gate.
 fn ensure_pending_directory_settled(workspace: &Workspace) -> Result<()> {
     let names = match workspace.open_relative_dir(PENDING_DIR) {
         Ok(_) => secure_directory_files(workspace, PENDING_DIR)?,
@@ -1649,13 +1651,17 @@ fn ensure_pending_directory_settled(workspace: &Workspace) -> Result<()> {
         return Ok(());
     }
     let scope_id = pending_scope_id(workspace)?;
-    let inventory = pending_inventory_from_names(workspace, &scope_id, names)?;
     let Some(ledger_bytes) = workspace.read_optional(LEDGER_FILE)? else {
         return Err(KeyManagerError::RecoveryRequired);
     };
     let ledger = parse_ledger(&ledger_bytes, &scope_id)?;
-    for entry in &inventory.entries {
-        if !installed_pending_record_is_settled(workspace, &entry.secret, &ledger)? {
+    for name in names {
+        let offer_id = name
+            .strip_suffix(".json")
+            .ok_or(KeyManagerError::RecoveryRequired)?;
+        let secret = read_pending_secret(workspace, offer_id, &scope_id)
+            .map_err(|_| KeyManagerError::RecoveryRequired)?;
+        if !installed_pending_record_is_settled(workspace, &secret, &ledger)? {
             return Err(KeyManagerError::RecoveryRequired);
         }
     }
@@ -1663,18 +1669,15 @@ fn ensure_pending_directory_settled(workspace: &Workspace) -> Result<()> {
 }
 
 // An `Installed` record is settled only when its durable reservation and the
-// active config both prove the exchange reached its terminal state. A record
-// that merely claims `Installed`, or whose ledger/config no longer match it,
-// keeps the pre-existing recovery requirement.
+// active config both prove the exchange reached its terminal state.
 fn installed_pending_record_is_settled(
     workspace: &Workspace,
     secret: &SecretExchange,
     ledger: &Ledger,
 ) -> Result<bool> {
-    if secret.state != ExchangeState::Installed.as_str() {
-        return Ok(false);
-    }
-    if !installed_reservation_matches(secret, ledger)? {
+    if secret.state != ExchangeState::Installed.as_str()
+        || !installed_reservation_matches(secret, ledger)?
+    {
         return Ok(false);
     }
     let Some(peer) = validate_pending_peer(secret)? else {
@@ -1683,23 +1686,28 @@ fn installed_pending_record_is_settled(
     installed_contact_matches(workspace, secret, &peer, ledger)
 }
 
+// Stage A writes the scope id into every pending record, so a readable record
+// is the authoritative source for it. Falling back to the ledger keeps the
+// settled path working for a tree whose ledger is the only scope carrier.
 fn pending_scope_id(workspace: &Workspace) -> Result<String> {
-    let bytes = workspace
-        .read_optional(LEDGER_FILE)?
-        .or_else(|| workspace.read_optional(CONFIG_FILE).ok().flatten())
-        .ok_or(KeyManagerError::RecoveryRequired)?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| KeyManagerError::RecoveryRequired)?;
-    if let Some(scope_id) = value.get("scope_id").and_then(serde_json::Value::as_str) {
-        return validate_scope_id(scope_id).map(|()| scope_id.to_owned());
+    if let Some(bytes) = workspace.read_optional(LEDGER_FILE)?
+        && let Ok(ledger) = parse_ledger_unscoped(&bytes)
+    {
+        return Ok(ledger.scope_id);
     }
-    let table: Table =
-        toml::from_slice(&bytes).map_err(|_| KeyManagerError::RecoveryRequired)?;
-    table
-        .get("scope_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or(KeyManagerError::RecoveryRequired)
+    let name = secure_directory_files(workspace, PENDING_DIR)?
+        .into_iter()
+        .next()
+        .ok_or(KeyManagerError::RecoveryRequired)?;
+    let offer_id = name
+        .strip_suffix(".json")
+        .ok_or(KeyManagerError::RecoveryRequired)?;
+    let path = format!("{PENDING_DIR}/{offer_id}.json");
+    let bytes = workspace.read_required(&path)?;
+    let secret: SecretExchange =
+        serde_json::from_slice(&bytes).map_err(|_| KeyManagerError::InvalidExchangeArtifact)?;
+    validate_scope_id(&secret.scope_id).map_err(|_| KeyManagerError::RecoveryRequired)?;
+    Ok(secret.scope_id)
 }
 
 fn ensure_snapshot_settled(workspace: &Workspace) -> Result<()> {
@@ -8173,7 +8181,7 @@ my_dm_chacha_secret = "{bob_private}"
     }
 
     #[test]
-    fn completed_stage_a_blocks_migration_until_installed_state_is_promoted() {
+    fn completed_stage_a_is_settled_for_migration_until_installed_state_is_promoted() {
         let pair = prepared_pair();
         let responder_fingerprint =
             PublicFingerprint::from_encoded_public_key(&pair.responder_public)
@@ -8199,14 +8207,24 @@ my_dm_chacha_secret = "{bob_private}"
         assert_eq!(inventory.active_bytes, 0);
         ensure_pending_capacity(&inventory, MAX_PENDING_EXCHANGES, 0)
             .expect("installed record does not consume active exchange count quota");
-        assert!(matches!(
-            migration_ready(&pair.initiator, SCOPE),
+
+        // Stage A's terminal state is settled: the durable reservation and the
+        // active config both match the pending record, so no caller of
+        // ensure_migration_settled may refuse it.
+        migration_ready(&pair.initiator, SCOPE).expect("completed stage A is migration-ready");
+        export_migration(&pair.initiator, SCOPE, &pair.attestation)
+            .expect("completed stage A exports");
+        update_baseline(&pair.initiator, SCOPE, baseline(24001).as_bytes())
+            .expect("completed stage A rewrites baseline");
+        // Adopt reaches the same gate; the completed contact is already
+        // ledger-owned, so it must get past settlement and stop at its own
+        // conflict check rather than at RecoveryRequired.
+        assert!(!matches!(
+            adopt_contacts(&pair.initiator, SCOPE),
             Err(KeyManagerError::RecoveryRequired)
         ));
-        assert!(matches!(
-            export_migration(&pair.initiator, SCOPE, &pair.attestation),
-            Err(KeyManagerError::RecoveryRequired)
-        ));
+        fs::remove_file(pair.initiator.darkirc_dir().join(MIGRATION_FILE))
+            .expect("remove exported manifest");
 
         // Stage B will remove this record only after health-gated activation.
         // Simulate that future promotion boundary to verify migration payloads.
@@ -8238,6 +8256,37 @@ my_dm_chacha_secret = "{bob_private}"
         }
         let config = fs::read(target.darkirc_dir().join(CONFIG_FILE)).expect("target config");
         assert_contact_field(&config, "bob", "dm_chacha_public", &pair.responder_public);
+    }
+
+    #[test]
+    fn unsettled_pending_records_still_block_every_migration_caller() {
+        let pair = prepared_pair();
+        // A live Prepared offer is genuine transaction state: every caller of
+        // ensure_migration_settled must still refuse it.
+        assert!(matches!(
+            migration_ready(&pair.initiator, SCOPE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            export_migration(&pair.initiator, SCOPE, &pair.attestation),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            update_baseline(&pair.initiator, SCOPE, baseline(24001).as_bytes()),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            adopt_contacts(&pair.initiator, SCOPE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+
+        // An unreadable pending record must not become a silent pass: the
+        // settlement check itself has to keep failing closed.
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        let path = format!("{PENDING_DIR}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json");
+        replace_file(&workspace, &path, b"{ not a pending record").expect("corrupt record");
+        assert!(migration_ready(&pair.initiator, SCOPE).is_err());
+        assert!(export_migration(&pair.initiator, SCOPE, &pair.attestation).is_err());
     }
 
     #[test]
