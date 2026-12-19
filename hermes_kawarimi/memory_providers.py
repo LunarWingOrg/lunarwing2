@@ -55,6 +55,28 @@ _SAFE_OPCODES = frozenset(
 MAX_PROVIDER_FACTS = 200_000
 MAX_PICKLE_BYTES = 64 * 1024 * 1024
 
+# Opcode families, so the interpreter dispatches on a set rather than a chain
+# of equality tests.
+_NOOP_OPCODES = frozenset({"PROTO", "FRAME", "STOP", "POP", "POP_MARK"})
+_MEMO_PUT = frozenset({"BINPUT", "LONG_BINPUT"})
+_MEMO_GET = frozenset({"BINGET", "LONG_BINGET"})
+_PUSH_ARG_OPCODES = frozenset(
+    {
+        "SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "BINSTRING",
+        "SHORT_BINSTRING", "BINBYTES", "SHORT_BINBYTES", "BINBYTES8",
+        "BININT", "BININT1", "BININT2", "LONG1", "LONG4", "BINFLOAT",
+    }
+)
+_PUSH_CONSTANTS: dict[str, object] = {"NONE": None, "NEWTRUE": True, "NEWFALSE": False}
+_PUSH_EMPTY: dict[str, type] = {
+    "EMPTY_DICT": dict,
+    "EMPTY_LIST": list,
+    "EMPTY_TUPLE": tuple,
+    "EMPTY_SET": set,
+}
+_INSTANCE_OPCODES = frozenset({"STACK_GLOBAL", "NEWOBJ", "BUILD"})
+_BULK_OPCODES = frozenset({"SETITEMS", "APPENDS", "ADDITEMS"})
+
 
 class UnsafePickleError(Exception):
     """Raised when a pickled point uses an opcode the reader does not allow."""
@@ -138,47 +160,23 @@ def _step(
     memo: dict[int, object],
     marks: list[int],
 ) -> None:
-    """Apply one allowed opcode. Kept flat so each branch is a single shape."""
-    if name in ("PROTO", "FRAME", "STOP", "POP", "POP_MARK"):
+    """Apply one allowed opcode, dispatching on its family."""
+    if name in _NOOP_OPCODES:
         return
-    if name == "MEMOIZE":
-        memo[len(memo)] = stack[-1]
-    elif name in ("BINPUT", "LONG_BINPUT"):
-        memo[int(arg)] = stack[-1]  # type: ignore[arg-type]
-    elif name in ("BINGET", "LONG_BINGET"):
+    if name in _MEMO_PUT or name == "MEMOIZE":
+        _memo_put(name, arg, stack, memo)
+    elif name in _MEMO_GET:
         stack.append(memo[int(arg)])  # type: ignore[arg-type]
     elif name == "MARK":
         marks.append(len(stack))
-    elif name in (
-        "SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "BINSTRING",
-        "SHORT_BINSTRING", "BINBYTES", "SHORT_BINBYTES", "BINBYTES8",
-        "BININT", "BININT1", "BININT2", "LONG1", "LONG4", "BINFLOAT",
-    ):
+    elif name in _PUSH_ARG_OPCODES:
         stack.append(arg)
-    elif name == "NONE":
-        stack.append(None)
-    elif name == "NEWTRUE":
-        stack.append(True)
-    elif name == "NEWFALSE":
-        stack.append(False)
-    elif name == "EMPTY_DICT":
-        stack.append({})
-    elif name == "EMPTY_LIST":
-        stack.append([])
-    elif name == "EMPTY_TUPLE":
-        stack.append(())
-    elif name == "EMPTY_SET":
-        stack.append(set())
-    elif name == "STACK_GLOBAL":
-        cls_name = stack.pop()
-        module = stack.pop()
-        stack.append({"__class__": f"{module}.{cls_name}"})
-    elif name == "NEWOBJ":
-        _args = stack.pop()
-        _cls = stack.pop()
-        stack.append({})
-    elif name == "BUILD":
-        _apply_build(stack.pop(), stack[-1])
+    elif name in _PUSH_CONSTANTS:
+        stack.append(_PUSH_CONSTANTS[name])
+    elif name in _PUSH_EMPTY:
+        stack.append(_PUSH_EMPTY[name]())
+    elif name in _INSTANCE_OPCODES:
+        _apply_instance(name, stack)
     elif name == "SETITEM":
         # Pop both operands before naming the target: taking stack[-1] first
         # would read the key, not the container it belongs to.
@@ -187,18 +185,47 @@ def _step(
         stack[-1][key] = value  # type: ignore[index]
     elif name == "APPEND":
         stack[-1].append(stack.pop())  # type: ignore[union-attr]
-    elif name in ("SETITEMS", "APPENDS", "ADDITEMS"):
+    elif name in _BULK_OPCODES:
         _apply_bulk(name, _pop_mark(stack, marks), stack[-1])
     elif name.startswith("TUPLE"):
-        if name == "TUPLE":
-            items = _pop_mark(stack, marks)
-        else:
-            count = int(name[-1])
-            items = stack[-count:]
-            del stack[-count:]
-        stack.append(tuple(items))
+        _apply_tuple(name, stack, marks)
     else:  # pragma: no cover - the allowlist above is exhaustive
         raise UnsafePickleError(f"unhandled opcode {name}")
+
+
+def _memo_put(
+    name: str, arg: object, stack: list[object], memo: dict[int, object]
+) -> None:
+    key = len(memo) if name == "MEMOIZE" else int(arg)  # type: ignore[arg-type]
+    memo[key] = stack[-1]
+
+
+def _apply_instance(name: str, stack: list[object]) -> None:
+    """Handle the three opcodes that describe a class instance.
+
+    The class is recorded as data and never called: ``NEWOBJ`` builds a plain
+    dict and ``BUILD`` copies state into it.
+    """
+    if name == "STACK_GLOBAL":
+        cls_name = stack.pop()
+        module = stack.pop()
+        stack.append({"__class__": f"{module}.{cls_name}"})
+    elif name == "NEWOBJ":
+        _args = stack.pop()
+        _cls = stack.pop()
+        stack.append({})
+    else:
+        _apply_build(stack.pop(), stack[-1])
+
+
+def _apply_tuple(name: str, stack: list[object], marks: list[int]) -> None:
+    if name == "TUPLE":
+        items = _pop_mark(stack, marks)
+    else:
+        count = int(name[-1])
+        items = stack[-count:]
+        del stack[-count:]
+    stack.append(tuple(items))
 
 
 def _pop_mark(stack: list[object], marks: list[int]) -> list[object]:

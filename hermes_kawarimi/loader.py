@@ -165,17 +165,10 @@ def run_import(
     except OSError as exc:
         result.error = f"could not read tenant env after add-tenant: {exc}"
         return result
-    backend = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
-    if backend != "postgres":
-        result.error = (
-            f"DATABASE_BACKEND={backend}: v1 supports postgres only "
-            "(libsql import is future work) — leaving tenant provisioned but unpopulated"
-        )
+    env_error = _check_tenant_env(env)
+    if env_error:
+        result.error = env_error
         return result
-    for key in ("DATABASE_URL", "SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
-        if not env.get(key):
-            result.error = f"tenant env missing {key} after provisioning"
-            return result
     db_url = env["DATABASE_URL"]
     master_key = env["SECRETS_MASTER_KEY"]
     owner_id = env["LUNARWING_OWNER_ID"]
@@ -211,18 +204,12 @@ def run_import(
     # leaves the tenant staged or transfers control to start-tenant.
     postgres_owned = True
     try:
-        # 4. populate (daemon down, PostgreSQL still up)
-        try:
-            counts = _populate(db_url, owner_id, mapped)
-            result.counts = counts  # set before _insert_secrets adds counts["secrets"]
-            _insert_secrets(db_url, master_key, owner_id, mapped, result)
-        except Exception as exc:  # psycopg2 / crypto errors
-            result.error = f"populate failed: {exc}"
+        populate_error = _populate_and_install(
+            env, plan, mapped, result, db_url, master_key, owner_id
+        )
+        if populate_error:
+            result.error = populate_error
             return result
-
-        # 4b. install skills (still daemon-down, so discovery cannot race a
-        # half-written tree).
-        _install_skills(env, plan, mapped, result)
 
         # 5. cut over or stage
         if plan.start:
@@ -237,6 +224,42 @@ def run_import(
     finally:
         if postgres_owned:
             _stop_owned_postgres(mt, plan.tenant, result, on_output)
+
+
+def _check_tenant_env(env: dict[str, str]) -> str | None:
+    """Return why this tenant cannot be populated, or ``None`` when it can."""
+    backend = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
+    if backend != "postgres":
+        return (
+            f"DATABASE_BACKEND={backend}: v1 supports postgres only "
+            "(libsql import is future work) — leaving tenant provisioned but unpopulated"
+        )
+    for key in ("DATABASE_URL", "SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
+        if not env.get(key):
+            return f"tenant env missing {key} after provisioning"
+    return None
+
+
+def _populate_and_install(
+    env: dict[str, str],
+    plan: ImportPlan,
+    mapped: MappedAgent,
+    result: ImportResult,
+    db_url: str,
+    master_key: str,
+    owner_id: str,
+) -> str | None:
+    """Write rows, secrets and skills while the daemon is down. Returns an error."""
+    try:
+        counts = _populate(db_url, owner_id, mapped)
+        result.counts = counts  # set before _insert_secrets adds counts["secrets"]
+        _insert_secrets(db_url, master_key, owner_id, mapped, result)
+    except Exception as exc:  # psycopg2 / crypto errors
+        return f"populate failed: {exc}"
+
+    # Still daemon-down, so discovery cannot race a half-written skill tree.
+    _install_skills(env, plan, mapped, result)
+    return None
 
 
 # --------------------------------------------------------------------------- #
