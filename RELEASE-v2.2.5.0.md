@@ -88,7 +88,7 @@ its accompanying text in [`docs/ops/v2.2.5.0_CODENAME.md`](docs/ops/v2.2.5.0_COD
 - Kimi Code stays at **2.9.0** by maintainer decision. The lane's
   source-commit pin and in-image verification were corrected without changing
   the installed package.
-- OpenCode 1 is **v1.19.6**; OpenCode 2 is **v2.5.1**.
+- OpenCode 1 is **v1.19.6**; OpenCode 2 is **v2.5.1**
 - Worker input manifests now record the previously unrecorded copied files.
   That widened the *recorded* input set without adding runtime files.
 - The shared Debian snapshot for the five worker Dockerfiles, the sandbox and
@@ -124,27 +124,26 @@ final publication gates.
    an identity column and a composite index, which takes an exclusive lock and
    rewrites `conversation_messages`. Existing rows get a stable tie order
    during the rewrite; the original order of historical ties cannot be
-   guaranteed. For details on V29 ordering, see
-   [`ic/src/db/CLAUDE.md`](ic/src/db/CLAUDE.md).
+   guaranteed
 2. **Plan the rollback before you start.** Keep V29 embedded in the rollback
    build or restore a compatible backup. A V28-only binary can reject the
    newer migration history at startup. libSQL V29 adds an index and leaves
-   message rows unchanged.
+   message rows unchanged
 3. **Upgrade writers and readers together** for the notice-history change. New
    mission notices get their own history entry. Existing `assistant` rows are
    ambiguous, an intervening notice can separate a tool from its answer, and
-   recovery of old pairings is not promised.
+   recovery of old pairings is not promised
 4. **Rebuild the daemon, XMPP bridge and enabled WASM extensions.** Use
    `ic/scripts/lunarwing-mt-admin.sh verify-extensions <tenant>` and
    `refresh-extensions <tenant>` as needed. A successful rollback does not mean
-   the forward upgrade completed.
+   the forward upgrade completed
 5. **Rebuild and verify worker images** through the protected candidate, scan
-   and promotion process.
+   and promotion process
 6. **Reconcile outstanding mission interruptions before any downgrade.** A
    downgrade can lose the per-thread interruption record introduced in this
-   cycle.
+   cycle
 7. **Keep the paired cursor fields together** when reading history. Older
-   clients using only `before` still exclude the entire boundary timestamp.
+   clients using only `before` still exclude the entire boundary timestamp
 
 ## Known limitations
 
