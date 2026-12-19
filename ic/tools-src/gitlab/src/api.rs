@@ -1742,6 +1742,13 @@ mod tests {
                 "project_id": 35,
                 "data": "OMEMO",
             },
+            {
+                "id": null,
+                "basename": "OMEMO_PQ_EXTENSION_PLAN.md",
+                "path": "docs/OMEMO_PQ_EXTENSION_PLAN.md",
+                "ref": "master",
+                "data": "Kyber768",
+            },
         ]);
         let hits: Vec<SearchHit> = serde_json::from_value(page).unwrap();
         let rendered = serde_json::to_value(&hits).unwrap();
@@ -1755,6 +1762,10 @@ mod tests {
         assert_eq!(rendered[1]["path"], "pq.rs");
         assert_eq!(rendered[1]["startline"], 12);
         assert_eq!(rendered[1]["data"], "OMEMO");
+
+        assert!(rendered[2].get("id").is_none(), "{rendered}");
+        assert_eq!(rendered[2]["path"], "docs/OMEMO_PQ_EXTENSION_PLAN.md");
+        assert_eq!(rendered[2]["data"], "Kyber768");
 
         // `id` is absent on a hit that does not carry one, never `null`.
         let bare: SearchHit = serde_json::from_value(json!({ "path": "README.md" })).unwrap();
