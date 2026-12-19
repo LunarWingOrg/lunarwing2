@@ -495,8 +495,7 @@ host's concurrent builds before retrying manually.
   exact pull-only Rust caches, and only `cargo-metadata` with
   `artifacts: false` — blocking both checkout-overwriting artifacts and
   higher-precedence dotenv variables from upstream jobs (MR !1688, IU-1).
-  `secret-history` has a separate blocking full-history contract; it is not an
-  advisory gate. Three limits of the YAML validator
+  Three limits of the YAML validator
   remain, by design: it cannot see repo files the pinned scripts still
   honour — a project `.npmrc`, a `bunfig.toml` `preload`, or the
   `package.json` `test` script in the worker script directories stay trust
@@ -900,126 +899,11 @@ A failed scan or allocation keeps its original exit status even if cleanup
 fails. A primary scan failure skips the vendor pass.
 `.gitlab/tests/test_scan_secrets.py` covers these outcomes and both retry limits.
 
-`secret-history` is a blocking schedule/protected-release-tag job. It sets
-`GIT_DEPTH: "0"` and refuses a shallow checkout before invoking Gitleaks. Its
-`--log-opts="--all"` scan covers HEAD and every branch, remote-branch, tag, and
-other ref present in the runner checkout: the schedule target's fetched refs or
-the protected tag's fetched refs, rather than only commits reachable from HEAD.
-The committed baseline is generated from a superset of those refs—a full mirror
-with all branches, tags, and `refs/merge-requests/*`.
+The `secret-history` blocking gate was removed (operator decision, 2026-12-19).
+The historical secret-leak scan no longer runs on schedules or release tags, and
+its baseline tooling and regressions were retired with it.
 
-A weekly schedule on a protected branch is recommended so a missing pin is found
-before a release tag. Pipeline schedules are GitLab project settings, not
-version-controlled job definitions, so creating a durable one remains a
-project-operator action under **CI/CD > Schedules**. The acceptance evidence in
-the dispositions log's closure section came from a temporary schedule that was
-removed after one green blocking run; no durable schedule exists as of
-2026-11-18. Until an operator adds and verifies one, protected release tags
-remain the only committed trigger.
-
-Historical suppressions live separately in
-`.gitlab/gitleaks-history-ignore` and must be exact
-`commit:path:rule:line` fingerprints. The scanner uses a temporary worktree view
-without the current-tree `/.gitleaksignore`, so a path-only current-tree pin
-cannot suppress the same secret introduced by a new commit. The baseline stores
-no secret values or matched content. `test-secret-history.sh` runs first in the
-same pinned Gitleaks image and proves that unchanged history passes, a new
-synthetic finding fails, a baselined finding repeated at the same path and line
-in a new commit fails, a shallow checkout fails closed, a path-only ignore is
-rejected before scanning, and a baseline that pins a pending finding, or a
-missing pending-findings file, is refused before scanning. Test secrets are
-constructed at runtime and scanner output is checked for complete redaction. The
-blocking `secret-history-regression` job runs this harness on merge-request
-pipelines so scanner or isolation regressions cannot first appear on a release
-tag. The group-level classification of the pre-rule historical pins is recorded
-under *Historical baseline triage closure* in
-`.gitlab/gitleaks-history-dispositions.md`.
-
-After `ic/scripts/refresh-vendor.sh` adds or moves vendor fixtures, regenerate
-the history baseline from a non-shallow full mirror. Fetch the complete ref
-superset, then use the draft/review/accept flow with Gitleaks v8.30.1 on `PATH`
-(or set `GITLEAKS_BIN`):
-
-```bash
-git fetch origin '+refs/heads/*:refs/remotes/origin/*' \
-  '+refs/tags/*:refs/tags/*' '+refs/merge-requests/*:refs/merge-requests/*'
-draft="$(git rev-parse --absolute-git-dir)/secret-history-accept.ignore"
-python3 .gitlab/scripts/refresh-secret-history-baseline.py --draft-accept "$draft"
-# Add every approved row's disposition to
-# .gitlab/gitleaks-history-dispositions.md.
-# Uncomment exactly those approved rows; leave every other row commented out.
-${EDITOR:-vi} "$draft"
-python3 .gitlab/scripts/refresh-secret-history-baseline.py --accept "$draft"
-```
-
-The first command's non-zero status is expected when it finds unclassified rows.
-The helper requires branch, tag, and merge-request refs, performs a fully
-redacted scan without either ignore file, and validates every fingerprint.
-Unclassified vendor rows are printed with counts grouped by crate and rule;
-non-vendor rows remain separate. `--draft-accept` writes all and only the
-unclassified rows as commented-out acceptance rows, excluding pending rows, so
-the reviewer edits a draft instead of copying terminal output. Passing an
-unchanged draft to `--accept` pins nothing; each approved row must be
-uncommented individually. The draft and cache are local mode-0600 files and
-contain no secret values or matched content.
-
-The first run saves the redacted fingerprint list. In a non-bare checkout the
-default cache is `.git/secret-history-baseline-cache.json`; for a bare mirror it
-is adjacent to the mirror as `<mirror-name>.secret-history-cache.json`. The
-second run reuses that list and says so when HEAD, every ref name/object ID, the
-scanner command, and Gitleaks v8.30.1 are unchanged. Thus the documented
-review/accept flow needs one history scan. Changing any ref or the scanner
-command forces a fresh scan; refs changing during a scan abort it. Use
-`--no-cache` to force a fresh scan without reading or writing the cache, or
-`--cache <file>` to choose another local cache path.
-
-The helper starts from the committed baseline and preserves every existing pin.
-Old pins are deliberately not auto-pruned as the mirror's refs change, because
-old refs can return. Every new fingerprint, including one under `ic/vendor/`, is
-left unpinned unless an explicit `--accept <file>` names its exact commit-bound
-fingerprint. Record each newly accepted row in
-`.gitlab/gitleaks-history-dispositions.md`, the durable non-confidential
-disposition log, before supplying that file. The helper refuses the entire
-refresh if any newly approved fingerprint lacks its own exact table row, and
-the error names every missing fingerprint. Every fingerprint row must have a
-non-empty disposition and a non-empty reason; `--accept` refuses a row with
-either field empty and names every incomplete row's fingerprint. The log
-defaults to `<repo>/.gitlab/gitleaks-history-dispositions.md`;
-`--dispositions <file>` reads it from another path, such as a working tree
-outside a bare mirror (where `--output` and `--pending` must also name their
-files explicitly). Pins already in the committed baseline predate this rule and
-do not need retroactive disposition rows. Do not copy confidential findings out
-of WI#575 into the log. Accepted vendor additions
-are printed by crate and rule for comparison with the refresh-vendor diff. An
-accepted entry that matches no scanned row produces a warning. Never suppress
-new vendor churn by adding a path or rule exclusion.
-
-Automatic vendor-path acceptance is deliberately forbidden. Comparing a file
-with its crate's `.cargo-checksum.json` cannot establish upstream provenance:
-a sanctioned in-place patch updates both the source and that metadata. Requiring
-classified acceptance for every new row avoids either silently pinning a newly
-introduced vendor credential or adding an upstream-tarball network dependency to
-the refresh path.
-
-Unclassified rows make the helper exit non-zero; explicitly accepted additions
-are still written. `.gitlab/gitleaks-history-pending` lists findings awaiting
-external disposition. The helper refuses those rows even when `--accept` names
-them; remove a pending row only after its required evidence is recorded in the
-confidential triage and its exact baseline pin is deliberate. The list is empty
-as of 2026-11-12: its last row, the `gitlab-pat`-shaped example at `59b4247c2`,
-was settled by an instance administrator (WI#599: `POST /api/v4/admin/token`
-returned 404, so it is not a token on this host) before its exact pin was added.
-Keep the file even when empty; the scanner refuses a missing pending list.
-
-The helper's exit status is 1 when a new unclassified finding was left unpinned,
-or when `--accept` named a pending row and was refused. A pending row that is
-merely still in history is reported on stderr and does not change the status, so
-status 0 means "nothing new". The pending list is enforced in two more places,
-because a hand edit of the baseline bypasses the helper:
-`scan-secret-history.sh` exits 2 before scanning when the baseline pins a
-pending row or the pending file is missing, and
-`test_secret_history_baseline.py` asserts on every merge request that the two
-committed files share no fingerprint. Worker-image
+Worker-image
 CRITICAL findings that Debian has not fixed for the pinned toolchain
 dependencies are listed by exact CVE with a rationale comment and an expiry
 date in Trivy's own syntax (`CVE-… exp:YYYY-MM-DD`, one entry per line) in
@@ -1125,8 +1009,7 @@ This runs with `allow_failure: true`:
   green, closing the plan §15.5 reconciliation.
 
 Formerly observational, now blocking: `rust-clippy-all` and
-`architecture-boundaries` (goals 2.1.1.0 item 23), plus `secret-history`
-(WI#590; exact historical baseline and real-scanner regressions landed).
+`architecture-boundaries` (goals 2.1.1.0 item 23).
 
 Each job names its owner and removal condition in `.gitlab/ci/*.yml`. Do not add
 new permanent `allow_failure` jobs.
@@ -1498,9 +1381,8 @@ Open **Build > Pipeline schedules > New schedule**:
 - Variables: none.
 - Owner: a maintained service/operator account, not a departing individual.
 
-Run it once manually. Confirm `rust-clippy-all`, `architecture-boundaries`, and
-`secret-history` appear as blocking jobs and only `rust-msrv-check` remains
-observational. This schedule must not receive production secrets or use
+Run it once manually. Confirm `rust-clippy-all` and `architecture-boundaries`
+appear as blocking jobs and only `rust-msrv-check` remains observational. This schedule must not receive production secrets or use
 deployment runners.
 
 ### 6. Activation evidence
