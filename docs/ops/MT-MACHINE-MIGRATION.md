@@ -87,7 +87,7 @@ scripts, so the exporter and importer cannot drift on which volumes exist.
 ### Selecting volumes
 
 ```bash
-# Nothing carried — the default, and the pre-WI#312 behaviour.
+# No mounted volumes carried (new default).
 sudo ic/scripts/export-tenant.sh <tenant>
 
 # One volume, repeatable.
@@ -98,8 +98,10 @@ sudo ic/scripts/export-tenant.sh <tenant> --with-volume kimi-workspace,pebble-wo
 sudo ic/scripts/export-tenant.sh <tenant> --with-volume all
 ```
 
-**There is no implicit "all".** A plain export carries no volumes at all, so
-existing bundles and existing operator habits are unchanged. An unknown name is
+**Compatibility change:** older exports included both skills directories in
+`state.tar.gz`. New exports always exclude them from generic state. To retain
+the previous behavior, add `--with-volume skills,installed-skills`. Import
+still restores skills embedded in older bundles without a flag. An unknown name is
 a hard error *before* the tenant's writers are stopped — a typo can never
 degrade into a silently smaller bundle after cutover has begun.
 
@@ -119,6 +121,11 @@ are reconciled by mt-admin's `prepare_worker_workspace` at `start-worker`, and
 the daemon reads the skills volumes as the tenant user.
 
 ### Safety
+
+Export stores hard-linked files as independent copies, which count separately
+toward the unpacked size limit. Sockets are omitted. If a selected volume
+archive contains a symbolic link, FIFO or device node, export stops rather
+than publishing a bundle that import would refuse.
 
 The bundle is untrusted input. Each volume archive is validated before anything
 is extracted:

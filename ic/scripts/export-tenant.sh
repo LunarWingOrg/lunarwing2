@@ -48,8 +48,9 @@
 #     --no-encrypt    testing only: write a sensitive legacy plaintext tar
 #     --with-volume SPEC  ALSO carry mounted volumes (WI#312). SPEC is `all`, one
 #                     catalog volume name, or a comma-separated list; repeatable.
-#                     NO volume is carried unless asked for, so a plain export is
-#                     unchanged. Known volumes:
+#                     A plain export now omits both skills trees. To retain
+#                     the old behavior use --with-volume skills,installed-skills.
+#                     Known volumes:
 #                       opencode-workspace opencode2-workspace kimi-workspace
 #                       pebble-workspace lunardepth-workspace
 #                       skills installed-skills
@@ -746,7 +747,7 @@ fi
 banner "4/7  State directory"
 if [[ -d "$STATE_DIR" ]]; then
   if $DRY_RUN; then
-    note "[dry-run] would: tar czf state.tar.gz -C $LWROOT state (excluding *.sock, state/config.toml, *.wasm, state/darkirc)"
+    note "[dry-run] would: tar czf state.tar.gz -C $LWROOT state (excluding *.sock, state/config.toml, *.wasm, state/darkirc, state/skills, state/installed_skills)"
     if [[ -d "$STATE_DIR/xmpp" ]]; then
       note "  includes OMEMO store state/xmpp"
     else
@@ -758,9 +759,11 @@ if [[ -d "$STATE_DIR" ]]; then
     # — carrying stale v1.1.0 artifacts would linger past the never-cleaning overlay);
     # and the complete DarkIRC subtree. DarkIRC contacts/private keys and its
     # transactional state have a separate structured migration contract.
+    # Skills travel only as selected volumes, never twice via generic state.
     tar czf "$WORK/state.tar.gz" -C "$LWROOT" \
       --exclude='*.sock' --exclude='state/config.toml' \
       --exclude='state/tools/*.wasm' --exclude='state/channels/*.wasm' \
+      --anchored --exclude='state/skills' --exclude='state/installed_skills' --no-anchored \
       --exclude='state/darkirc' --exclude='state/darkirc/**' state
     say "  state.tar.gz: $(du -h "$WORK/state.tar.gz" | cut -f1)$( [[ -d "$STATE_DIR/xmpp" ]] && echo ' (incl. OMEMO store)' )"
   fi
@@ -788,16 +791,17 @@ if (( ${#RESOLVED_VOLUMES[@]} > 0 )); then
       note "volume '$vname' is absent at $vsrc — not carried"
       continue
     fi
-    # A bind-mounted volume may legitimately contain sockets, devices, and
-    # hard links (a worker lane's scratch space). Exclude only what cannot be
-    # archived meaningfully — sockets and device nodes — and keep the rest.
-    # --numeric-owner preserves container uids so the importer can restore them.
+    # Store hard-linked files independently. Never follow symbolic links.
     if $DRY_RUN; then
-      note "[dry-run] would: tar czf $vmember -C $LWROOT $vrel (numeric-owner)"
+      note "[dry-run] would: tar czf $vmember -C $LWROOT $vrel (numeric-owner, hard-dereference)"
     else
       ( umask 077; tar czf "$WORK/$vmember" -C "$LWROOT" \
-        --numeric-owner --exclude='*.sock' -- "$vrel" ) \
+        --numeric-owner --hard-dereference --exclude='*.sock' -- "$vrel" ) \
         || die "failed to archive volume '$vname' from $vsrc"
+      # Check the actual archive, not a potentially stale source listing. Match
+      # validate_volume_archive: only directories and regular files can restore.
+      tar --numeric-owner -tvzf "$WORK/$vmember" | awk '/^[^d-]/ { bad=1 } END { exit bad }' \
+        || die "volume '$vname' contains a link or special file, or could not be inspected"
       say "  $vmember: $(du -h "$WORK/$vmember" | cut -f1) ($vrel)"
     fi
     VOLUMES_CARRIED+=("$vname")

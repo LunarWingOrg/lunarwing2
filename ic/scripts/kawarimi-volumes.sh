@@ -29,8 +29,8 @@
 # ## Optional, per-volume inclusion
 #
 # Selection is explicit and per volume. There is NO implicit "all": a plain
-# export (`export-tenant.sh <tenant>`) carries NO volumes at all, so existing
-# bundles and existing operator habits are unchanged.
+# export (`export-tenant.sh <tenant>`) carries NO volumes. Older bundles can
+# still restore both skills trees from their generic state archive.
 #
 #   --with-volume all          every catalog volume
 #   --with-volume <name>       one catalog volume (repeatable)

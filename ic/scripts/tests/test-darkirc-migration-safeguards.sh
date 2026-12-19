@@ -99,6 +99,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp" "$KAWARIMI_IMPORT_STAGE_ROOT"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/bin" "$tmp/bundle/state/darkirc"
 cp "$IMPORT_SRC" "$tmp/scripts/import-tenant.sh"
+cp "$IC_DIR/scripts/kawarimi-volumes.sh" "$tmp/scripts/"
 chmod +x "$tmp/scripts/import-tenant.sh"
 
 cat >"$tmp/scripts/lunarwing-mt-admin.sh" <<'MT'
@@ -287,6 +288,7 @@ mkdir -p "$export_tmp/bin" "$export_tmp/scripts" \
   "$export_tmp/home/alpha/lunarwing/state/darkirc" \
   "$export_tmp/home/alpha/lunarwing/state/xmpp"
 cp "$EXPORT_SRC" "$export_tmp/scripts/export-tenant.sh"
+cp "$IC_DIR/scripts/kawarimi-volumes.sh" "$export_tmp/scripts/"
 chmod +x "$export_tmp/scripts/export-tenant.sh"
 
 cat >"$export_tmp/scripts/lunarwing-mt-admin.sh" <<'MT'
@@ -601,6 +603,7 @@ chmod 0700 "$structured_tmp/home/alpha/lunarwing" \
   "$structured_tmp/home/alpha/lunarwing/env" \
   "$structured_tmp/home/alpha/lunarwing/state"
 cp "$IMPORT_SRC" "$structured_tmp/scripts/import-tenant.sh"
+cp "$IC_DIR/scripts/kawarimi-volumes.sh" "$structured_tmp/scripts/"
 chmod +x "$structured_tmp/scripts/import-tenant.sh"
 cat >"$structured_tmp/scripts/lunarwing-mt-admin.sh" <<'MT'
 #!/usr/bin/env bash

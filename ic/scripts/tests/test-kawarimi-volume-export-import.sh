@@ -96,6 +96,7 @@ ENV
 
   # INCLUDED volume: opencode-workspace carries a marker plus a nested tree.
   printf 'INCLUDED-VOLUME-MARKER\n' >"$root/opencode-workspace/keep-me.txt"
+  ln "$root/opencode-workspace/keep-me.txt" "$root/opencode-workspace/second.txt"
   mkdir -p "$root/opencode-workspace/nested/deep"
   printf 'nested payload\n' >"$root/opencode-workspace/nested/deep/file.txt"
 
@@ -112,6 +113,7 @@ description: A disposable skill used to prove sidecar restore.
 Demo skill body.
 SKILL
   printf 'sidecar payload\n' >"$root/state/skills/demo-skill/reference.md"
+  printf 'installed marker\n' >"$root/state/installed_skills/installed.txt"
 
   # State the generic archive already carries (must stay untouched by WI#312).
   printf 'OMEMO fixture\n' >"$root/state/xmpp/omemo-store.json"
@@ -324,6 +326,36 @@ extract_bundle() {  # <bundle> <dest>
   printf '%s\n' "volume-test-passphrase" | 7z x -o"$2" -y "$1" >/dev/null 2>&1
 }
 
+check_skills() {  # <case> <bundle> <extracted-dir> <skills:0|1> <installed:0|1>
+  local label="$1" bundle="$2" dir="$3" listing archive path expected
+  local DST_HOME="$tmp/$label-target/alpha"
+  local root="$DST_HOME/lunarwing"
+  if [[ "$label" != legacy ]]; then
+    listing="$(tar -tzf "$dir/state.tar.gz")"
+    assert_not_contains "$label: no user skills in state" "$listing" 'state/skills/'
+    assert_not_contains "$label: no installed skills in state" "$listing" 'state/installed_skills/'
+    listing="$(for archive in "$dir"/*.tar.gz; do tar -tzf "$archive" || exit 1; done)"
+  fi
+  make_target_tree
+  run_import "$bundle" >"$tmp/$label-import.log" 2>&1 || {
+    cat "$tmp/$label-import.log"; fail "$label import failed"; exit 1
+  }
+  assert_file_exists "$label: unrelated state restored" "$root/state/xmpp/omemo-store.json"
+  for path in state/skills/demo-skill/{SKILL.md,reference.md} state/installed_skills/installed.txt; do
+    expected="$4"
+    if [[ "$path" == state/installed_skills/* ]]; then expected="$5"; fi
+    if [[ "$label" != legacy ]]; then
+      assert_equals "$label: bundle copies of $path" "$(grep -Fxc "$path" <<<"$listing" || true)" "$expected"
+    fi
+    if [[ "$expected" == 1 ]]; then
+      if cmp -s "$SRC_HOME/lunarwing/$path" "$root/$path"; then pass "$label: restored $path"
+      else fail "$label: missing or changed $path"; fi
+    else
+      assert_file_absent "$label: omitted $path" "$root/$path"
+    fi
+  done
+}
+
 # ---------------------------------------------------------------------------
 echo "=== setup ==="
 make_bin
@@ -363,6 +395,30 @@ assert_file_absent "default export writes no volume manifest" \
 plain_meta="$(find "$tmp/plain-extracted" -name meta.txt -print -quit)"
 assert_contains "default export records an empty volumes= key" \
   "$(cat "$plain_meta")" "volumes="
+check_skills plain "$plain_bundle" "$tmp/plain-extracted" 0 0
+
+for spec in opencode-workspace skills installed-skills skills,installed-skills; do
+  run_export "$tmp/$spec-out" --with-volume "$spec" >"$tmp/$spec-export.log" 2>&1 || {
+    cat "$tmp/$spec-export.log"; fail "$spec export failed"; exit 1
+  }
+  bundle="$(printf '%s\n' "$tmp/$spec-out/"*.7z)"
+  extract_bundle "$bundle" "$tmp/$spec-extracted"
+  case "$spec" in
+    opencode-workspace) expected=(0 0) ;;
+    skills) expected=(1 0) ;;
+    installed-skills) expected=(0 1) ;;
+    skills,installed-skills) expected=(1 1) ;;
+  esac
+  check_skills "$spec" "$bundle" "$tmp/$spec-extracted" "${expected[@]}"
+done
+
+# Pre-WI#312 bundles carried both trees in generic state without volume metadata.
+cp -r "$tmp/plain-extracted" "$tmp/legacy"
+sed -i '/^volumes=/d' "$tmp/legacy/meta.txt"
+tar czf "$tmp/legacy/state.tar.gz" -C "$SRC_HOME/lunarwing" state
+tar cf "$tmp/legacy.tar" -C "$tmp/legacy" .
+chmod 0600 "$tmp/legacy.tar"
+check_skills legacy "$tmp/legacy.tar" "$tmp/legacy" 1 1
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -436,6 +492,26 @@ assert_contains "restored marker has the source content" \
   "$(cat "$dst_root/opencode-workspace/keep-me.txt" 2>/dev/null || true)" "INCLUDED-VOLUME-MARKER"
 assert_file_exists "import restored the nested tree" \
   "$dst_root/opencode-workspace/nested/deep/file.txt"
+if cmp -s "$dst_root/opencode-workspace/keep-me.txt" "$dst_root/opencode-workspace/second.txt" \
+    && [[ ! "$dst_root/opencode-workspace/keep-me.txt" -ef "$dst_root/opencode-workspace/second.txt" ]]; then
+  pass "hard-linked source files restored as independent copies"
+else
+  fail "hard-linked source files restored as independent copies"
+fi
+
+for kind in fifo symlink; do
+  entry="$SRC_HOME/lunarwing/opencode-workspace/$kind"
+  case "$kind" in
+    fifo) mkfifo "$entry" ;;
+    symlink) ln -s ../kimi-workspace/leave-me-behind.txt "$entry" ;;
+  esac
+  if run_export "$tmp/$kind-out" --with-volume opencode-workspace >"$tmp/$kind.log" 2>&1; then
+    fail "export accepted a $kind"
+  else
+    assert_contains "export refuses $kind" "$(cat "$tmp/$kind.log")" 'link or special file'
+  fi
+  rm "$entry"
+done
 
 echo ""
 echo "=== restored ownership is the TARGET tenant, not the source numbering ==="
