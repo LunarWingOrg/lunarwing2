@@ -74,6 +74,23 @@ results do not mean the file or symbol is absent from the repository. Pass
 supports `ref` for the repository search scopes (`blobs`, `commits`,
 `wiki_blobs`), so `search_issues` and `search_projects` have no `ref`.
 
+### Hit `id` shape
+
+GitLab does not type a search hit's `id` consistently across scopes. Issue,
+merge-request, and project hits carry a numeric global ID. Blob hits on an
+instance with advanced/exact code search carry the **git blob SHA** — a
+40-hex-character string — instead, and some versions send it as `blob_id`
+alongside `group_id`. All three are carried through: a numeric `id` stays an
+integer, a blob SHA `id` stays the string it is, and `blob_id`/`group_id` are
+kept rather than dropped. A blob hit's SHA is useful for follow-up reads.
+
+A single string-`id` hit used to make `serde` reject the **whole page**
+(`GitLab returned an unexpected shape: invalid type: string "<sha>", expected
+u64`) because the typed page path deserializes the entire array in one call.
+If you are debugging a shape error like that, note that serde's reported
+column lands on the closing brace of the offending hit object, not on the
+offending token.
+
 Invalid parameter names are rejected with the action's exact parameter set
 and a rename hint rather than a bare schema violation, for example
 `branch not valid for get_file_content; use ref. Valid: [project, path, ref, start_byte, max_bytes]`
