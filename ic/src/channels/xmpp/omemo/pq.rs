@@ -163,7 +163,12 @@ impl OmemoKexPolicy {
     /// message for the life of the process. An operator who wants the typo
     /// surfaced reads [`policy_from_env`]'s [`Result`] instead.
     pub fn from_env() -> Self {
-        policy_from_env().unwrap_or_default()
+        match policy_from_env() {
+            Ok(Some(policy)) => policy,
+            // Unset, or a typo: the default applies either way. A typo is not
+            // silently promoted to a stricter policy.
+            Ok(None) | Err(_) => Self::default(),
+        }
     }
 
     /// Whether this policy offers post-quantum key establishment at all.
