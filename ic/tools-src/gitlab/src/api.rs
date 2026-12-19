@@ -995,6 +995,28 @@ const SEARCH_MAX_PER_PAGE: u32 = 20;
 /// minified or generated line can be arbitrarily long.
 const SEARCH_SNIPPET_MAX_CHARS: usize = 2_000;
 
+/// A search hit's `id`, which GitLab does not type consistently across
+/// scopes (WI#1242).
+///
+/// Issue, merge-request and project hits carry a numeric global ID. Blob
+/// hits on an instance with advanced/exact code search carry the git blob
+/// SHA instead — a 40-hex-character string. The docs' blob examples show
+/// `"id": null`, which is what this type was originally modelled on, so a
+/// single string-`id` hit used to make `serde` reject the **whole page**
+/// (`request_typed_page` deserializes `Vec<T>` in one call) and the agent got
+/// "GitLab returned an unexpected shape" instead of any results.
+///
+/// Serialized as-is, so an issue hit keeps an integer `id` and a blob hit
+/// exposes its SHA for follow-up reads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(untagged)]
+enum HitId {
+    /// Issue / merge-request / project hits: the numeric global ID.
+    Number(u64),
+    /// Blob hits on advanced-search instances: the git blob SHA.
+    Sha(String),
+}
+
 /// One search hit as GitLab sends it, reduced to the fields an agent triages
 /// by (WI#891).
 ///
@@ -1005,10 +1027,12 @@ const SEARCH_SNIPPET_MAX_CHARS: usize = 2_000;
 /// their `Value` trees. Nested users keep only their `username`. Absent
 /// fields are left out of the output instead of being emitted as `null`.
 /// `web_url` is one hop to the full object.
+///
+/// Numeric fields stay numeric. `id` is the one exception — see [`HitId`].
 #[derive(Debug, serde::Serialize, Deserialize)]
 struct SearchHitFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    id: Option<u64>,
+    id: Option<HitId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     iid: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1057,6 +1081,13 @@ struct SearchHitFields {
     ref_: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startline: Option<u64>,
+    /// Blob hits: the git blob SHA, on GitLab versions that send it in this
+    /// field rather than in `id` (WI#1242). Kept so it is not dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blob_id: Option<String>,
+    /// Group hits (and some blob hits): the owning group's numeric ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_id: Option<u64>,
     /// Blob hits: the matched snippet as GitLab sent it. [`SearchHit`] takes
     /// it out and caps it, so it is never serialized from here.
     #[serde(default, skip_serializing)]
@@ -1687,6 +1718,67 @@ mod tests {
         assert_eq!((kept.as_str(), cut), ("ééééé", false));
         let (kept, cut) = cap_chars("aé日".to_string(), 2);
         assert_eq!((kept.as_str(), cut), ("aé", true));
+    }
+
+    /// WI#1242: on an instance with advanced/exact code search, blob hits
+    /// carry the git blob SHA — a 40-hex string — in `id`, not a number. One
+    /// such hit used to make `serde` reject the whole page, because
+    /// `request_typed_page` deserializes `Vec<SearchHit>` in a single call.
+    ///
+    /// This pins a mixed page (a numeric issue `id` and a string blob `id`)
+    /// so the whole-page fatality is what the test covers, and keeps the
+    /// numeric shape so issue/project hits still emit an integer `id`.
+    #[test]
+    fn search_page_keeps_a_blob_hit_with_a_string_id() {
+        let page = json!([
+            { "id": 35, "iid": 891, "title": "typed search page" },
+            {
+                "id": "08dc57e8eef1c7c63e5efd78d996fd610c3f2dfe",
+                "basename": "pq.rs",
+                "filename": "pq.rs",
+                "path": "pq.rs",
+                "ref": "master",
+                "startline": 12,
+                "project_id": 35,
+                "data": "OMEMO",
+            },
+        ]);
+        let hits: Vec<SearchHit> = serde_json::from_value(page).unwrap();
+        let rendered = serde_json::to_value(&hits).unwrap();
+
+        assert_eq!(rendered[0]["id"], 35, "a numeric id stays numeric");
+        assert_eq!(rendered[0]["iid"], 891);
+        assert_eq!(
+            rendered[1]["id"], "08dc57e8eef1c7c63e5efd78d996fd610c3f2dfe",
+            "a blob SHA id is kept as the string it is"
+        );
+        assert_eq!(rendered[1]["path"], "pq.rs");
+        assert_eq!(rendered[1]["startline"], 12);
+        assert_eq!(rendered[1]["data"], "OMEMO");
+
+        // `id` is absent on a hit that does not carry one, never `null`.
+        let bare: SearchHit = serde_json::from_value(json!({ "path": "README.md" })).unwrap();
+        let rendered = serde_json::to_value(&bare).unwrap();
+        assert!(rendered.get("id").is_none(), "{rendered}");
+    }
+
+    /// WI#1242: `blob_id` and `group_id` are carried by some GitLab versions
+    /// and must survive instead of being dropped as unknown fields.
+    #[test]
+    fn search_hit_keeps_blob_id_and_group_id() {
+        let summary: SearchHit = serde_json::from_value(json!({
+            "blob_id": "5056fe9572a5b97e86d9e9beb7e1f3669914edc4",
+            "group_id": 12,
+            "path": "README.md",
+        }))
+        .unwrap();
+        let rendered = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            rendered["blob_id"],
+            "5056fe9572a5b97e86d9e9beb7e1f3669914edc4"
+        );
+        assert_eq!(rendered["group_id"], 12);
+        assert!(rendered.get("id").is_none(), "{rendered}");
     }
 
     /// WI#891: project hits have no `title`/`iid` — they identify a project
