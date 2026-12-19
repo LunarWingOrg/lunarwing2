@@ -55,6 +55,14 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
     out(f"  secrets          : {counts['secrets']}")
     out(f"  settings         : {counts['settings']}")
     out(f"  skills           : {counts['skills']}")
+    out(f"  provider facts   : {counts['provider_facts']}")
+
+    if mapped.provider_facts:
+        out("")
+        out("[bold]Memory providers[/bold] (facts -> memory_documents, one row each):")
+        for provider in sorted(mapped.provider_facts):
+            out(f"  - {provider}: {mapped.provider_facts[provider]} fact(s)")
+        out("  [dim]Vectors are not imported; LunarWing re-embeds in-runtime.[/dim]")
 
     if mapped.memory_docs:
         out("")

@@ -1,0 +1,302 @@
+"""Tests for reading Hermes memory-provider stores.
+
+Two properties carry the weight here: the readers must never execute what the
+source home contains, and a store that exists but cannot be read must be
+reported rather than silently treated as empty.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pickle
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from hermes_kawarimi.memory_providers import (
+    UnsafePickleError,
+    read_enfold,
+    read_mem0,
+    read_pickle_safely,
+    read_providers,
+)
+
+
+class _Exploding:
+    """A pickle payload whose load would run a command."""
+
+    def __reduce__(self):
+        return (os.system, ("echo should-never-run",))
+
+
+def _write_qdrant(root: Path, collection: str, points: list[tuple[str, bytes]]) -> None:
+    db = root / "collection" / collection / "storage.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE points (id TEXT PRIMARY KEY, point BLOB)")
+        conn.executemany("INSERT INTO points (id, point) VALUES (?, ?)", points)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _point(point_id: str, data: str, **payload: object) -> bytes:
+    return pickle.dumps(
+        {
+            "__class__": "qdrant_client.http.models.models.PointStruct",
+            "id": point_id,
+            "vector": {"": [0.1, 0.2]},
+            "payload": {"data": data, **payload},
+        }
+    )
+
+
+def _write_enfold(db: Path, rows: list[dict]) -> None:
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE facts (
+                fact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content TEXT NOT NULL,
+                category TEXT DEFAULT 'general',
+                tags TEXT DEFAULT '',
+                trust_score REAL DEFAULT 0.5,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                hrr_vector BLOB,
+                valid_from TIMESTAMP,
+                invalid_at TIMESTAMP,
+                superseded_by INTEGER
+            )
+            """
+        )
+        for row in rows:
+            columns = ", ".join(row)
+            marks = ", ".join("?" for _ in row)
+            conn.execute(f"INSERT INTO facts ({columns}) VALUES ({marks})", tuple(row.values()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class PickleSafetyTest(unittest.TestCase):
+    def test_reduce_is_refused(self) -> None:
+        with self.assertRaises(UnsafePickleError) as ctx:
+            read_pickle_safely(pickle.dumps(_Exploding()))
+        self.assertIn("REDUCE", str(ctx.exception))
+
+    def test_global_and_inst_are_refused(self) -> None:
+        # Built by hand: a bare GLOBAL opcode is not on the allowlist.
+        for payload in (b"\x80\x04cos\nsystem\n.", b"\x80\x04cbuiltins\neval\n(S'1'\ntR."):
+            with self.assertRaises(UnsafePickleError):
+                read_pickle_safely(payload)
+
+    def test_containers_and_scalars_round_trip(self) -> None:
+        value = {"a": [1, 2.5, "three"], "b": {"c": (1, 2)}, "d": True, "e": None}
+        self.assertEqual(read_pickle_safely(pickle.dumps(value)), value)
+
+    def test_oversized_pickle_is_refused(self) -> None:
+        with self.assertRaises(UnsafePickleError):
+            read_pickle_safely(b"\x80\x04" + b"x" * (64 * 1024 * 1024 + 1))
+
+    def test_truncated_stream_is_refused(self) -> None:
+        with self.assertRaises(UnsafePickleError):
+            read_pickle_safely(pickle.dumps({"a": 1, "b": 2})[:-3])
+
+
+class Mem0Test(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_config(self, **overrides: object) -> None:
+        config = {
+            "mode": "oss",
+            "oss": {"vector_store": {"provider": "qdrant", "config": {"path": "mem0_qdrant"}}},
+        }
+        config.update(overrides)
+        (self.home / "mem0.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def test_no_config_means_no_store(self) -> None:
+        self.assertIsNone(read_mem0(self.home))
+
+    def test_reads_facts_from_the_local_collection(self) -> None:
+        self._write_config()
+        _write_qdrant(
+            self.home / "mem0_qdrant",
+            "mem0",
+            [
+                (
+                    "row-1",
+                    _point(
+                        "point-1",
+                        "Volta fixed the embedder",
+                        user_id="openjaw",
+                        agent_id="hermes",
+                        created_at="2026-07-20T12:26:30+00:00",
+                    ),
+                )
+            ],
+        )
+
+        store = read_mem0(self.home)
+        self.assertIsNotNone(store)
+        self.assertEqual(store.count, 1)
+        fact = store.facts[0]
+        self.assertEqual(fact.source_id, "point-1")
+        self.assertEqual(fact.content, "Volta fixed the embedder")
+        self.assertEqual(fact.created_at, "2026-07-20T12:26:30+00:00")
+        self.assertEqual(fact.attributes["user_id"], "openjaw")
+        self.assertEqual(fact.attributes["collection"], "mem0")
+
+    def test_hostile_point_is_skipped_and_counted(self) -> None:
+        self._write_config()
+        _write_qdrant(
+            self.home / "mem0_qdrant",
+            "mem0",
+            [
+                ("row-1", _point("point-1", "safe fact")),
+                ("row-2", pickle.dumps(_Exploding())),
+            ],
+        )
+
+        store = read_mem0(self.home)
+        self.assertEqual(store.count, 1)
+        self.assertEqual(store.facts[0].content, "safe fact")
+        self.assertTrue(any("could not be decoded safely" in w for w in store.warnings))
+
+    def test_points_without_text_are_skipped(self) -> None:
+        self._write_config()
+        _write_qdrant(
+            self.home / "mem0_qdrant",
+            "mem0",
+            [("row-1", pickle.dumps({"id": "p", "payload": {"user_id": "x"}}))],
+        )
+        store = read_mem0(self.home)
+        self.assertEqual(store.count, 0)
+        self.assertEqual(store.warnings, [])
+
+    def test_platform_mode_is_reported_not_imported(self) -> None:
+        self._write_config(mode="platform")
+        store = read_mem0(self.home)
+        self.assertEqual(store.count, 0)
+        self.assertTrue(any("behind an API" in w for w in store.warnings))
+
+    def test_non_qdrant_vector_store_is_reported(self) -> None:
+        self._write_config(
+            oss={"vector_store": {"provider": "chroma", "config": {"path": "x"}}}
+        )
+        store = read_mem0(self.home)
+        self.assertEqual(store.count, 0)
+        self.assertTrue(any("not a local Qdrant" in w for w in store.warnings))
+
+    def test_missing_collection_is_reported(self) -> None:
+        self._write_config()
+        (self.home / "mem0_qdrant").mkdir()
+        store = read_mem0(self.home)
+        self.assertEqual(store.count, 0)
+        self.assertTrue(any("no Qdrant collections" in w for w in store.warnings))
+
+    def test_source_is_never_written(self) -> None:
+        self._write_config()
+        _write_qdrant(self.home / "mem0_qdrant", "mem0", [("row-1", _point("p", "fact"))])
+        db = self.home / "mem0_qdrant" / "collection" / "mem0" / "storage.sqlite"
+        before = db.read_bytes()
+
+        read_mem0(self.home)
+        self.assertEqual(db.read_bytes(), before)
+
+
+class EnfoldTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_no_database_means_no_store(self) -> None:
+        self.assertIsNone(read_enfold(self.home))
+
+    def test_reads_current_facts_only(self) -> None:
+        _write_enfold(
+            self.home / "memory_store.db",
+            [
+                {"fact_id": 1, "content": "current fact", "category": "general", "tags": "a,b"},
+                {"fact_id": 2, "content": "invalidated", "invalid_at": "2026-01-01"},
+                {"fact_id": 3, "content": "superseded", "superseded_by": 1},
+            ],
+        )
+
+        store = read_enfold(self.home)
+        self.assertEqual(store.count, 1)
+        fact = store.facts[0]
+        self.assertEqual(fact.content, "current fact")
+        self.assertEqual(fact.category, "general")
+        self.assertEqual(fact.tags, ["a", "b"])
+        self.assertEqual(fact.source_id, "1")
+
+    def test_hrr_vector_is_not_carried(self) -> None:
+        _write_enfold(
+            self.home / "memory_store.db",
+            [{"fact_id": 1, "content": "fact", "hrr_vector": b"\x00\x01"}],
+        )
+        store = read_enfold(self.home)
+        self.assertNotIn("hrr_vector", store.facts[0].attributes)
+
+    def test_database_without_facts_table_is_reported(self) -> None:
+        conn = sqlite3.connect(self.home / "memory_store.db")
+        conn.execute("CREATE TABLE other (id INTEGER)")
+        conn.commit()
+        conn.close()
+
+        store = read_enfold(self.home)
+        self.assertEqual(store.count, 0)
+        self.assertTrue(any("no facts table" in w for w in store.warnings))
+
+    def test_plugin_db_path_overrides_the_default(self) -> None:
+        custom = self.home / "custom" / "store.db"
+        custom.parent.mkdir()
+        _write_enfold(custom, [{"fact_id": 1, "content": "from custom path"}])
+
+        store = read_enfold(self.home, {"plugins": {"enfold": {"db_path": str(custom)}}})
+        self.assertEqual(store.count, 1)
+        self.assertEqual(store.facts[0].content, "from custom path")
+
+    def test_blank_content_is_skipped(self) -> None:
+        _write_enfold(
+            self.home / "memory_store.db",
+            [{"fact_id": 1, "content": "   "}, {"fact_id": 2, "content": "real"}],
+        )
+        self.assertEqual(read_enfold(self.home).count, 1)
+
+
+class ReadProvidersTest(unittest.TestCase):
+    def test_absent_stores_yield_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(read_providers(Path(tmp)), [])
+
+    def test_both_providers_are_returned_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "mem0.json").write_text(
+                json.dumps({"mode": "oss", "oss": {"vector_store": {"provider": "qdrant"}}}),
+                encoding="utf-8",
+            )
+            _write_qdrant(home / "mem0_qdrant", "mem0", [("r", _point("p", "mem0 fact"))])
+            _write_enfold(home / "memory_store.db", [{"fact_id": 1, "content": "enfold fact"}])
+
+            stores = {s.provider: s for s in read_providers(home)}
+            self.assertEqual(stores["mem0"].count, 1)
+            self.assertEqual(stores["enfold"].count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

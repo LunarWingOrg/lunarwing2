@@ -41,9 +41,16 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.model import MappedAgent
+from hermes_kawarimi.skills_install import (
+    SkillInstallError,
+    install_skills,
+    parse_installed_manifest,
+    verify_selection,
+)
 from lunarwing_mt_onboard import secrets_ops
 from lunarwing_mt_onboard.provisioner import (
     PhaseResult,
@@ -77,6 +84,9 @@ class ImportResult:
     warnings: list[str] = field(default_factory=list)
     staged: bool = True  # True => tenant left stopped (not started)
     error: str | None = None
+    # Per-skill selection checks: installed file vs source, one message that
+    # must select the skill and one that must not.
+    skill_checks: list[dict[str, object]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -155,17 +165,10 @@ def run_import(
     except OSError as exc:
         result.error = f"could not read tenant env after add-tenant: {exc}"
         return result
-    backend = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
-    if backend != "postgres":
-        result.error = (
-            f"DATABASE_BACKEND={backend}: v1 supports postgres only "
-            "(libsql import is future work) — leaving tenant provisioned but unpopulated"
-        )
+    env_error = _check_tenant_env(env)
+    if env_error:
+        result.error = env_error
         return result
-    for key in ("DATABASE_URL", "SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
-        if not env.get(key):
-            result.error = f"tenant env missing {key} after provisioning"
-            return result
     db_url = env["DATABASE_URL"]
     master_key = env["SECRETS_MASTER_KEY"]
     owner_id = env["LUNARWING_OWNER_ID"]
@@ -201,13 +204,11 @@ def run_import(
     # leaves the tenant staged or transfers control to start-tenant.
     postgres_owned = True
     try:
-        # 4. populate (daemon down, PostgreSQL still up)
-        try:
-            counts = _populate(db_url, owner_id, mapped)
-            result.counts = counts  # set before _insert_secrets adds counts["secrets"]
-            _insert_secrets(db_url, master_key, owner_id, mapped, result)
-        except Exception as exc:  # psycopg2 / crypto errors
-            result.error = f"populate failed: {exc}"
+        populate_error = _populate_and_install(
+            env, plan, mapped, result, db_url, master_key, owner_id
+        )
+        if populate_error:
+            result.error = populate_error
             return result
 
         # 5. cut over or stage
@@ -223,6 +224,151 @@ def run_import(
     finally:
         if postgres_owned:
             _stop_owned_postgres(mt, plan.tenant, result, on_output)
+
+
+def _check_tenant_env(env: dict[str, str]) -> str | None:
+    """Return why this tenant cannot be populated, or ``None`` when it can."""
+    backend = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
+    if backend != "postgres":
+        return (
+            f"DATABASE_BACKEND={backend}: v1 supports postgres only "
+            "(libsql import is future work) — leaving tenant provisioned but unpopulated"
+        )
+    for key in ("DATABASE_URL", "SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
+        if not env.get(key):
+            return f"tenant env missing {key} after provisioning"
+    return None
+
+
+def _populate_and_install(
+    env: dict[str, str],
+    plan: ImportPlan,
+    mapped: MappedAgent,
+    result: ImportResult,
+    db_url: str,
+    master_key: str,
+    owner_id: str,
+) -> str | None:
+    """Write rows, secrets and skills while the daemon is down. Returns an error."""
+    try:
+        counts = _populate(db_url, owner_id, mapped)
+        result.counts = counts  # set before _insert_secrets adds counts["secrets"]
+        _insert_secrets(db_url, master_key, owner_id, mapped, result)
+    except Exception as exc:  # psycopg2 / crypto errors
+        return f"populate failed: {exc}"
+
+    # Still daemon-down, so discovery cannot race a half-written skill tree.
+    _install_skills(env, plan, mapped, result)
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Skills
+# --------------------------------------------------------------------------- #
+
+
+def _skills_dir(env: dict[str, str], plan: ImportPlan) -> Path:
+    """Resolve the tenant's Trusted skills directory the way the daemon does.
+
+    ``ic/src/config/skills.rs`` reads ``SKILLS_DIR`` first and otherwise uses
+    ``<LUNARWING_BASE_DIR>/skills``; mt-admin sets ``LUNARWING_BASE_DIR`` to the
+    tenant state dir.
+    """
+    explicit = (env.get("SKILLS_DIR") or "").strip()
+    if explicit:
+        return Path(explicit)
+    base = (env.get("LUNARWING_BASE_DIR") or "").strip()
+    if base:
+        return Path(base) / "skills"
+    return Path(f"/home/{plan.tenant}/lunarwing/state/skills")
+
+
+def _install_skills(
+    env: dict[str, str], plan: ImportPlan, mapped: MappedAgent, result: ImportResult
+) -> None:
+    """Install mapped skills and verify each installed file against its source.
+
+    A rejected destination or a failed selection check is a warning, never a
+    hard error: the rest of the import is already committed, and the report
+    has to say what did not land rather than abort a populated tenant.
+    """
+    if not mapped.skills:
+        return
+
+    skills_dir = _skills_dir(env, plan)
+    try:
+        report = install_skills(mapped.skills, skills_dir, owner=plan.tenant)
+    except SkillInstallError as exc:
+        result.warnings.append(f"skills not installed: {exc}")
+        return
+
+    result.counts["skills"] = len(report.installed)
+    result.counts["skill_files"] = sum(i.files_written for i in report.installed)
+    result.warnings.extend(report.warnings)
+    result.warnings.extend(f"skill not installed: {r}" for r in report.rejected)
+
+    for installed in report.installed:
+        _verify_installed_skill(installed.name, installed.path, mapped, result)
+
+
+def _verify_installed_skill(
+    name: str, path: str, mapped: MappedAgent, result: ImportResult
+) -> None:
+    """Re-read the installed SKILL.md and score it against the mapped source."""
+    source = next((s for s in mapped.skills if s.name == name), None)
+    if source is None:
+        return
+    try:
+        intended = parse_installed_manifest(source.skill_md)
+        on_disk = parse_installed_manifest(Path(path, "SKILL.md").read_text(encoding="utf-8"))
+    except (OSError, SkillInstallError) as exc:
+        result.warnings.append(f"{name}: could not re-read installed SKILL.md: {exc}")
+        return
+
+    messages = _probe_messages(intended)
+    checks = verify_selection(intended, on_disk, messages)
+    result.skill_checks.append(
+        {
+            "name": name,
+            "path": path,
+            "checks": [
+                {
+                    "message": c.message,
+                    "expect_match": c.expect_match,
+                    "source_score": c.source_score,
+                    "installed_score": c.installed_score,
+                    "ok": c.ok,
+                }
+                for c in checks
+            ],
+        }
+    )
+    for check in checks:
+        if not check.ok:
+            result.warnings.append(
+                f"{name}: selection differs after install for {check.message!r} "
+                f"(source {check.source_score}, installed {check.installed_score})"
+            )
+
+
+def _probe_messages(manifest: dict) -> list[tuple[str, bool]]:
+    """One message that must select the skill and one that must not.
+
+    The veto probe only exists when the source actually declares an exclusion —
+    a skill with no veto has nothing to prove there.
+    """
+    activation = manifest.get("activation") or {}
+    if not isinstance(activation, dict):
+        activation = {}
+    keywords = [str(k) for k in activation.get("keywords") or []]
+    excludes = [str(e) for e in activation.get("exclude_keywords") or []]
+
+    probes: list[tuple[str, bool]] = []
+    if keywords:
+        probes.append((f"please use {keywords[0]} now", True))
+    if excludes:
+        probes.append((f"please use {keywords[0] if keywords else 'it'} {excludes[0]}", False))
+    return probes
 
 
 def _stop_owned_postgres(
