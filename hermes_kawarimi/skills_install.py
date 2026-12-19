@@ -191,7 +191,7 @@ def _install_one(
         _write_tree(staged, skill)
         # mkdtemp is 0700 and the files are root's: the daemon runs as the
         # tenant account and could not read either. Widen before publishing.
-        _normalize_modes(staged, uid, gid)
+        ownership_note = _normalize_modes(staged, uid, gid)
         if dest.exists():
             shutil.rmtree(dest)
         os.replace(staged, dest)
@@ -201,6 +201,8 @@ def _install_one(
 
     written = _tree_stats(dest)
     warnings: list[str] = []
+    if ownership_note:
+        warnings.append(ownership_note)
     size = len(skill.skill_md.encode("utf-8"))
     if size > MAX_PROMPT_FILE_SIZE:
         warnings.append(
@@ -217,12 +219,24 @@ def _install_one(
     )
 
 
-def _normalize_modes(root: Path, uid: int | None, gid: int | None) -> None:
-    """Make the staged tree readable by the tenant daemon, not just by root."""
+def _normalize_modes(root: Path, uid: int | None, gid: int | None) -> str | None:
+    """Make the staged tree readable by the tenant daemon, not just by root.
+
+    Returns a note when ownership could not be transferred. A non-root import
+    (a dry run into a scratch dir, a rehearsal) cannot give files away, and the
+    modes above already made the tree readable, so that is a warning rather than
+    a failed install.
+    """
+    note: str | None = None
     for path in [root, *root.rglob("*")]:
         os.chmod(path, 0o755 if path.is_dir() else 0o644)
-        if uid is not None and gid is not None:
+        if uid is None or gid is None:
+            continue
+        try:
             os.chown(path, uid, gid)
+        except OSError as exc:
+            note = f"could not hand {path} to uid {uid}: {exc}"
+    return note
 
 
 def _write_tree(root: Path, skill: MappedSkill) -> None:
