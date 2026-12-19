@@ -83,9 +83,8 @@ every check in *Before tagging* against the new head and re-pin this section.
   the ID-keyed ignore already covered. That is one text correction, not a
   second dependency upgrade and not a new acceptance.
 - Worker `ws` copies: both bridges (Kimi and LunarDepth) and the separately
-  deployed LunarDepth application are pinned to `8.23.2` (WI#1168, WI#1167
-  candidate evidence). Wingtip is the desktop client and is tracked separately
-  (WI#1173).
+  deployed LunarDepth application are pinned to `8.23.2` (WI#1168). Wingtip is
+  the desktop client and is tracked separately (WI#1173).
 - OMEMO work in this cycle (WI#1154) is an interoperability plan, an inventory
   correction and regression tests. **The production wire protocol is still
   classical**; no negotiated post-quantum option was added, and the two
@@ -127,7 +126,7 @@ every check in *Before tagging* against the new head and re-pin this section.
 | WASM channel crates | `2.2.5` (XMPP, Multica, DarkIRC, WeeChat) |
 | Channel capabilities metadata | XMPP `0.1.32`, Multica `0.1.30`, DarkIRC `0.1.23`, WeeChat `0.2.24` |
 | Wasmtime / `wasmtime-wasi` | `48.0.12` |
-| Wasmtime cache patch | `wasmtime-internal-cache` `48.0.12`; `zstd` `0.14.5`, `zstd-safe` `8.4.0` |
+| Wasmtime cache patch | `wasmtime-internal-cache` `48.0.12`; resolved `zstd` `0.14.5`, `zstd-safe` `8.4.0` (the patch's requirement floor stays `0.14.3`) |
 | HTTP / TLS / SSH | reqwest `0.13.5` (patched), rustls `0.23.49` (a transitive `0.22.4` also resolves), russh `0.65.4` |
 | Kimi Code / OpenCode 1 / OpenCode 2 | `2.9.0` / `v1.19.6` / `v2.5.1` |
 | Shared Debian snapshot | `20261213T145723Z` |
