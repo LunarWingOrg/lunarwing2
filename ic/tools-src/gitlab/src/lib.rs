@@ -805,6 +805,53 @@ mod tests {
         assert!(parse_action(input).is_err());
     }
 
+    /// WI#1241: `update_issue` must accept `assignee_ids`, which the strict
+    /// schema rejected before this change. An empty array and an omitted field
+    /// are both valid and mean different things, so each is pinned here.
+    #[test]
+    fn update_issue_accepts_assignee_ids() {
+        let action = parse_action(
+            r#"{"action":"update_issue","project":"group/repo","iid":1240,"assignee_ids":[18]}"#,
+        )
+        .unwrap_or_else(|error| panic!("assignee_ids must be accepted: {error}"));
+        let GitlabAction::UpdateIssue {
+            project,
+            iid,
+            assignee_ids,
+            ..
+        } = action
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(project, "group/repo");
+        assert_eq!(iid, 1240);
+        assert_eq!(assignee_ids.as_deref(), Some(&[18u64][..]));
+
+        let cleared = parse_action(
+            r#"{"action":"update_issue","project":"group/repo","iid":1240,"assignee_ids":[]}"#,
+        )
+        .unwrap_or_else(|error| panic!("an empty array must be accepted: {error}"));
+        let GitlabAction::UpdateIssue { assignee_ids, .. } = cleared else {
+            panic!("wrong variant");
+        };
+        assert_eq!(assignee_ids.as_deref(), Some(&[][..]));
+
+        let untouched =
+            parse_action(r#"{"action":"update_issue","project":"group/repo","iid":1240}"#)
+                .unwrap_or_else(|error| panic!("an assignee-free update must parse: {error}"));
+        let GitlabAction::UpdateIssue { assignee_ids, .. } = untouched else {
+            panic!("wrong variant");
+        };
+        assert!(assignee_ids.is_none());
+
+        // The pre-validation pass must agree with the schema, or the field is
+        // rejected before serde ever sees it.
+        validated_action(
+            r#"{"action":"update_issue","project":"group/repo","iid":1240,"assignee_ids":[18]}"#,
+        )
+        .unwrap_or_else(|error| panic!("validation must accept assignee_ids: {error}"));
+    }
+
     #[test]
     fn search_blobs_accepts_optional_ref() {
         let action = parse_action(
