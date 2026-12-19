@@ -444,11 +444,7 @@ const KOKORO_V1_VOICES: &[&str] = &[
     "em_santa",
 ];
 
-const KOKORO_V1_VOICE_COUNT: usize = 54;
-
 fn default_voice_map() -> HashMap<String, i32> {
-    // `KOKORO_V1_VOICES` is a literal table whose length is asserted against
-    // `KOKORO_V1_VOICE_COUNT` by `default_voice_map_matches_kokoro_v1_table`.
     KOKORO_V1_VOICES
         .iter()
         .enumerate()
@@ -549,6 +545,7 @@ mod tests {
 
     #[test]
     fn default_voice_map_matches_kokoro_v1_table() {
+        const KOKORO_V1_VOICE_COUNT: usize = 54;
         assert_eq!(KOKORO_V1_VOICES.len(), KOKORO_V1_VOICE_COUNT);
         let voices = default_voice_map();
         assert_eq!(voices.len(), KOKORO_V1_VOICE_COUNT);
@@ -583,7 +580,10 @@ mod tests {
         unsafe { env::set_var("VOICE_TTS_VOICES_JSON", custom) };
         assert_eq!(
             parse_voice_map().ok(),
-            Some(HashMap::from([("af_heart".into(), 3), ("af_bella".into(), 2)]))
+            Some(HashMap::from([
+                ("af_heart".into(), 3),
+                ("af_bella".into(), 2)
+            ]))
         );
 
         unsafe { env::set_var("VOICE_TTS_VOICES_JSON", "not-json") };
