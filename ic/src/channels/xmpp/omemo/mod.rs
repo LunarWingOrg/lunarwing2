@@ -108,13 +108,25 @@ pub struct OmemoManager {
 
 impl OmemoManager {
     pub async fn new(config: &XmppConfig) -> Result<Self, OmemoError> {
+        let policy = pq::OmemoKexPolicy::from_env();
+        Self::with_kex_policy(config, policy).await
+    }
+
+    /// Build a manager with an explicit key-establishment policy.
+    ///
+    /// [`Self::new`] resolves the policy from `LUNARWING_OMEMO_KEX_POLICY`;
+    /// this constructor takes it directly, so a caller can enforce a policy
+    /// without mutating the process environment.
+    pub async fn with_kex_policy(
+        config: &XmppConfig,
+        policy: pq::OmemoKexPolicy,
+    ) -> Result<Self, OmemoError> {
         let store_dir = config.omemo_store_dir.clone();
         let requested_device_id = config.device_id;
         let metadata = run_blocking(store_dir.clone(), requested_device_id, move |store| {
             Ok(store.initialize(requested_device_id)?)
         })
         .await?;
-        let policy = pq::OmemoKexPolicy::from_env();
 
         Ok(Self {
             store_dir,
@@ -1170,13 +1182,16 @@ mod tests {
         .unwrap();
 
         let verdict = alice
-            .enforce_kex_policy(alice.kex_policy())
+            .enforce_kex_policy(pq::OmemoKexPolicy::HybridFirst)
             .await
-            .expect("the default policy tolerates a classical session");
+            .expect("hybrid-first tolerates a classical session");
         assert_eq!(verdict, pq::OmemoKexVerdict::ClassicalFallback);
 
         let diagnostics = alice.diagnostics().await;
-        assert_eq!(diagnostics.kex_policy, "hybrid-first");
+        assert_eq!(
+            diagnostics.kex_policy,
+            pq::OmemoKexPolicy::HybridFirst.to_string()
+        );
         assert_eq!(
             diagnostics.last_kex_verdict.as_deref(),
             Some("classical-fallback")
@@ -1204,15 +1219,12 @@ mod tests {
         let bob_device_id = bob.device_id().await;
         let bob_bundle = bob.bundle().await.unwrap();
 
-        // SAFETY: single-threaded test process; no other test reads this var.
-        unsafe { std::env::set_var(pq::OMEMO_KEX_POLICY_ENV, "hybrid-required") };
-        let alice = OmemoManager::new(&config_for(
-            "alice@example.com/laptop",
-            alice_dir.path().to_path_buf(),
-        ))
+        let alice = OmemoManager::with_kex_policy(
+            &config_for("alice@example.com/laptop", alice_dir.path().to_path_buf()),
+            pq::OmemoKexPolicy::HybridRequired,
+        )
         .await
         .unwrap();
-        unsafe { std::env::remove_var(pq::OMEMO_KEX_POLICY_ENV) };
 
         assert_eq!(alice.kex_policy(), pq::OmemoKexPolicy::HybridRequired);
 

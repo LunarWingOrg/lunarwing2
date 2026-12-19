@@ -177,6 +177,19 @@ impl OmemoKexPolicy {
     }
 }
 
+/// Parse one policy name.
+///
+/// Kept separate from [`policy_from_env`] so the vocabulary can be tested
+/// without touching the process environment, which several tests share.
+pub fn parse_policy(value: &str) -> Result<OmemoKexPolicy, ()> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "hybrid-first" | "hybrid-preferred" => Ok(OmemoKexPolicy::HybridFirst),
+        "hybrid-required" => Ok(OmemoKexPolicy::HybridRequired),
+        "classical-only" => Ok(OmemoKexPolicy::ClassicalOnly),
+        _ => Err(()),
+    }
+}
+
 /// Parse [`OMEMO_KEX_POLICY_ENV`], distinguishing "unset" from "typo".
 ///
 /// `Ok(None)` means unset or empty — not an error, the default applies.
@@ -185,16 +198,12 @@ pub fn policy_from_env() -> Result<Option<OmemoKexPolicy>, String> {
         Ok(raw) => raw,
         Err(_) => return Ok(None),
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Ok(None);
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "hybrid-first" | "hybrid-preferred" => Ok(Some(OmemoKexPolicy::HybridFirst)),
-        "hybrid-required" => Ok(Some(OmemoKexPolicy::HybridRequired)),
-        "classical-only" => Ok(Some(OmemoKexPolicy::ClassicalOnly)),
-        other => Err(other.to_string()),
-    }
+    parse_policy(&raw)
+        .map(Some)
+        .map_err(|()| raw.trim().to_string())
 }
 
 impl std::fmt::Display for OmemoKexPolicy {
@@ -445,32 +454,37 @@ mod tests {
     }
 
     #[test]
-    fn env_parsing_distinguishes_unset_from_a_typo() {
-        // Unset is not an error: the default applies.
-        assert_eq!(policy_from_env(), Ok(None));
-
-        // SAFETY: single-threaded test process; no other test reads this var.
-        unsafe { std::env::set_var(OMEMO_KEX_POLICY_ENV, "hybrid-required") };
+    fn policy_vocabulary_is_parsed_without_touching_the_environment() {
+        // The process environment is shared with the manager tests, so the
+        // vocabulary is pinned here rather than through `set_var`.
+        assert_eq!(parse_policy("hybrid-first"), Ok(OmemoKexPolicy::HybridFirst));
         assert_eq!(
-            policy_from_env(),
-            Ok(Some(OmemoKexPolicy::HybridRequired))
+            parse_policy("hybrid-preferred"),
+            Ok(OmemoKexPolicy::HybridFirst)
         );
-        assert_eq!(OmemoKexPolicy::from_env(), OmemoKexPolicy::HybridRequired);
+        assert_eq!(
+            parse_policy("hybrid-required"),
+            Ok(OmemoKexPolicy::HybridRequired)
+        );
+        assert_eq!(
+            parse_policy("  CLASSICAL-ONLY "),
+            Ok(OmemoKexPolicy::ClassicalOnly)
+        );
 
         // An unrecognised value must not silently become a policy that passes.
-        unsafe { std::env::set_var(OMEMO_KEX_POLICY_ENV, "hybrid-requried") };
-        assert_eq!(policy_from_env(), Err("hybrid-requried".to_string()));
-        assert_eq!(OmemoKexPolicy::from_env(), OmemoKexPolicy::HybridFirst);
+        assert_eq!(parse_policy("hybrid-requried"), Err(()));
+        assert_eq!(parse_policy(""), Err(()));
+        assert_eq!(parse_policy("pq"), Err(()));
+    }
 
-        unsafe { std::env::set_var(OMEMO_KEX_POLICY_ENV, "  CLASSICAL-ONLY ") };
-        assert_eq!(
-            policy_from_env(),
-            Ok(Some(OmemoKexPolicy::ClassicalOnly))
-        );
-
-        unsafe { std::env::set_var(OMEMO_KEX_POLICY_ENV, "") };
-        assert_eq!(policy_from_env(), Ok(None));
-
-        unsafe { std::env::remove_var(OMEMO_KEX_POLICY_ENV) };
+    #[test]
+    fn unset_policy_is_not_an_error() {
+        // `policy_from_env` must not report "unset" as a typo. If another test
+        // has the variable set, this only asserts that a set value parses.
+        match policy_from_env() {
+            Ok(None) => assert_eq!(OmemoKexPolicy::from_env(), OmemoKexPolicy::HybridFirst),
+            Ok(Some(policy)) => assert_eq!(OmemoKexPolicy::from_env(), policy),
+            Err(other) => panic!("a set policy must parse, got {other}"),
+        }
     }
 }
