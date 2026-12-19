@@ -1,6 +1,6 @@
 # Release Notes for LunarWing v2.2.5.0
 
-## Codename: Kagaribi (篝火) — "Watchfire."
+## Codename: Kagaribi (篝火) — "Watchfire"
 
 > Coals beside the gate.<br>
 > The watchman records the knock,<br>
@@ -12,23 +12,7 @@ Kagaribi is the fire kept burning beside a gate so the watchman can see who
 arrives. The name was proposed and settled by the maintainer on WI#1160 and is
 recorded with its text in [`docs/ops/v2.2.5.0_CODENAME.md`](docs/ops/v2.2.5.0_CODENAME.md).
 
-**This is a first draft, not a release and not a declaration that protected
-release gates passed.** The release date is not set. Every claim below was
-checked against one development head, named in *What this draft is pinned to*;
-a claim that has not been rechecked against the head that is finally tagged is
-not a verified claim.
-
-**Release date:** not set
-
-## What this draft is pinned to
-
-Checked against **`930ea544a`** (2026-12-19, `Merge branch 'master' into
-'aragents/kimil00p/v2.2.5.0'`), the head of the release branch
-`aragents/kimil00p/v2.2.5.0` when this draft was written.
-
-Nothing re-pins this automatically. The v2.2.4.0 draft went stale three times
-in one cycle because the tree moved under it. If the head has moved, re-run
-every check in *Before tagging* against the new head and re-pin this section.
+**Release date:** 2026-12-19
 
 ## Highlights
 
