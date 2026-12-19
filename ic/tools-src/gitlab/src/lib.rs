@@ -60,7 +60,9 @@ impl exports::lunarwing::agent::tool::Guest for GitlabTool {
          large source file can be read in parts; content is plain text when the \
          window is UTF-8 and base64 otherwise. approve_merge_request requires the \
          current head sha; unapprove_merge_request removes only the token user's \
-         approval. Bad parameter \
+         approval. update_issue accepts assignee_ids: a list of numeric user \
+         IDs sets the assignees, an empty array clears them, and omitting the \
+         field leaves the current assignees untouched. Bad parameter \
          names are rejected with the action's valid set. Calls require approval unless \
          you choose to always allow this tool."
             .to_string()

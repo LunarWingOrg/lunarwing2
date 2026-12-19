@@ -92,6 +92,13 @@ habitually reuse); supplying both in one call is rejected. Note actions
 (`create_issue_note`, `create_mr_note`) keep `body` as their only field name
 for the note text itself.
 
+`update_issue` also accepts `assignee_ids` (WI#1241), so an existing issue
+can be assigned, reassigned, or unassigned without posting a `/assign`
+quick-action note. The three states are distinct: a list of numeric user IDs
+sets the assignees, an empty array clears them all, and omitting the field
+leaves the current assignees untouched. `create_issue` takes the same
+numeric IDs.
+
 ## Authentication
 
 Create a personal access token with `api` scope, then configure extension through
