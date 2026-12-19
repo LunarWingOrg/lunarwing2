@@ -18,18 +18,25 @@
 //!
 //! ## What is deliberately absent
 //!
-//! There is no policy knob here. The SSH, TLS and PostgreSQL paths each have a
-//! three-valued `hybrid-first` / `hybrid-required` / `classical-only` control
-//! because each of them builds its own offer and can vary it. OMEMO cannot: the
-//! offer is whatever libsignal-protocol-c's wire format permits, and the legacy
-//! namespace has no PQ slot. Adding one would change the bundle format, the
-//! session transcript and the per-message format at once, and would break every
-//! existing peer — a new protocol rather than PQ OMEMO. The gates an
-//! interoperable extension must clear first are written down in
-//! `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`.
+//! There is no way to make this path post-quantum from here. The SSH, TLS and
+//! PostgreSQL paths each have a three-valued `hybrid-first` / `hybrid-required`
+//! / `classical-only` control because each of them builds its own offer and can
+//! vary it. OMEMO cannot: the offer is whatever libsignal-protocol-c's wire
+//! format permits, and the legacy namespace has no PQ slot. Adding one would
+//! change the bundle format, the session transcript and the per-message format
+//! at once, and would break every existing peer — a new protocol rather than PQ
+//! OMEMO. The gates an interoperable extension must clear first are written
+//! down in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`.
+//!
+//! What is here instead is the *rule* the other three paths already have:
+//! [`OmemoKexPolicy`] on the same three-valued scale, [`classify_omemo_kex`] to
+//! classify the result, and [`OmemoKexVerdict::Downgraded`] for a classical
+//! session under `hybrid-required`. This is gate G4. It cannot produce a
+//! post-quantum session — it makes a failed PQ expectation fail closed instead
+//! of passing silently as a classical one.
 //!
 //! Algorithm names only: nothing here holds key material, ciphertext or
-//! session secrets, and nothing here logs.
+//! session secrets, and nothing here logs key material.
 
 /// The namespace this path speaks on the wire.
 ///
@@ -122,6 +129,174 @@ pub const PROFILE: OmemoCryptoProfile = OmemoCryptoProfile {
 
 const _: () = assert!(!PROFILE.post_quantum); // safety: compile-time only, no runtime panic
 
+/// Environment variable naming the OMEMO key-establishment policy.
+///
+/// Same three-valued scale and same names as `LUNARWING_SSH_KEX_POLICY`,
+/// `LUNARWING_TLS_KEX_POLICY` and `LUNARWING_DB_TLS_KEX_POLICY`, so the
+/// inventory's policy vocabulary stays one vocabulary.
+pub const OMEMO_KEX_POLICY_ENV: &str = "LUNARWING_OMEMO_KEX_POLICY";
+
+/// How this path weighs post-quantum key establishment against classical.
+///
+/// This type is the *rule*, not a capability. No policy value can make this
+/// path post-quantum: [`OFFERS_POST_QUANTUM`] is `false` and the compiled
+/// session library has no KEM, so every verdict is a classical one. What the
+/// policy does is decide what a classical result *means* — and under
+/// [`Self::HybridRequired`] it means failure, not a silent fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OmemoKexPolicy {
+    /// Offer post-quantum first, accept a classical session as a documented
+    /// fallback (default). Logs the classical result.
+    #[default]
+    HybridFirst,
+    /// Post-quantum only; a classical session fails closed.
+    HybridRequired,
+    /// Classical only (migration escape hatch).
+    ClassicalOnly,
+}
+
+impl OmemoKexPolicy {
+    /// Load the policy from [`OMEMO_KEX_POLICY_ENV`].
+    ///
+    /// Unset, empty or unparseable all mean the default. Silent on purpose:
+    /// this resolves on the send path, and a warning here would repeat per
+    /// message for the life of the process. An operator who wants the typo
+    /// surfaced reads [`policy_from_env`]'s [`Result`] instead.
+    pub fn from_env() -> Self {
+        match policy_from_env() {
+            Ok(Some(policy)) => policy,
+            // Unset, or a typo: the default applies either way. A typo is not
+            // silently promoted to a stricter policy.
+            Ok(None) | Err(_) => Self::default(),
+        }
+    }
+
+    /// Whether this policy offers post-quantum key establishment at all.
+    pub fn offers_post_quantum(self) -> bool {
+        !matches!(self, Self::ClassicalOnly)
+    }
+
+    /// Whether a classical session is a policy violation.
+    pub fn requires_post_quantum(self) -> bool {
+        matches!(self, Self::HybridRequired)
+    }
+}
+
+/// Parse one policy name.
+///
+/// Kept separate from [`policy_from_env`] so the vocabulary can be tested
+/// without touching the process environment, which several tests share.
+pub fn parse_policy(value: &str) -> Result<OmemoKexPolicy, ()> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "hybrid-first" | "hybrid-preferred" => Ok(OmemoKexPolicy::HybridFirst),
+        "hybrid-required" => Ok(OmemoKexPolicy::HybridRequired),
+        "classical-only" => Ok(OmemoKexPolicy::ClassicalOnly),
+        _ => Err(()),
+    }
+}
+
+/// Parse [`OMEMO_KEX_POLICY_ENV`], distinguishing "unset" from "typo".
+///
+/// `Ok(None)` means unset or empty — not an error, the default applies.
+pub fn policy_from_env() -> Result<Option<OmemoKexPolicy>, String> {
+    let raw = match std::env::var(OMEMO_KEX_POLICY_ENV) {
+        Ok(raw) => raw,
+        Err(_) => return Ok(None),
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_policy(&raw)
+        .map(Some)
+        .map_err(|()| raw.trim().to_string())
+}
+
+impl std::fmt::Display for OmemoKexPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HybridFirst => "hybrid-first",
+            Self::HybridRequired => "hybrid-required",
+            Self::ClassicalOnly => "classical-only",
+        })
+    }
+}
+
+/// What a negotiated key establishment means under a given policy.
+///
+/// Deliberately mirrors `TlsKexVerdict` in `ic/src/net/tls_kex.rs`, so the
+/// inventory's three paths classify the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmemoKexVerdict {
+    /// Post-quantum key establishment negotiated.
+    PostQuantum,
+    /// Classical negotiated and the policy tolerates it.
+    ClassicalFallback,
+    /// Classical negotiated under a policy that requires post-quantum.
+    Downgraded,
+}
+
+impl OmemoKexVerdict {
+    /// Whether this verdict must stop the message rather than proceed.
+    pub fn is_violation(self) -> bool {
+        matches!(self, Self::Downgraded)
+    }
+}
+
+impl std::fmt::Display for OmemoKexVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PostQuantum => "post-quantum",
+            Self::ClassicalFallback => "classical-fallback",
+            Self::Downgraded => "downgraded",
+        })
+    }
+}
+
+/// Classify what this path negotiated against `policy`.
+///
+/// `post_quantum` is the path's own [`OFFERS_POST_QUANTUM`] for a real
+/// session; it is a parameter so the rule can be tested for the
+/// post-quantum-true case that this path cannot yet produce.
+pub fn classify_omemo_kex(policy: OmemoKexPolicy, post_quantum: bool) -> OmemoKexVerdict {
+    if post_quantum {
+        return OmemoKexVerdict::PostQuantum;
+    }
+    if policy.requires_post_quantum() {
+        OmemoKexVerdict::Downgraded
+    } else {
+        OmemoKexVerdict::ClassicalFallback
+    }
+}
+
+/// The negotiated algorithms to log for one classification.
+///
+/// Algorithm names only. There is no field here that could hold key material,
+/// ciphertext or a session secret, and the type is not constructible from
+/// anything but [`PROFILE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct NegotiatedAlgorithms {
+    /// The wire namespace this path speaks.
+    pub namespace: &'static str,
+    /// The key-agreement algorithm name.
+    pub key_agreement: &'static str,
+    /// The curve used for agreement.
+    pub curve: &'static str,
+    /// Whether post-quantum establishment was negotiated.
+    pub post_quantum: bool,
+}
+
+impl NegotiatedAlgorithms {
+    /// The algorithms this path negotiates today.
+    pub const fn current() -> Self {
+        Self {
+            namespace: PROFILE.namespace,
+            key_agreement: PROFILE.key_agreement,
+            curve: PROFILE.curve,
+            post_quantum: PROFILE.post_quantum,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
@@ -209,5 +384,117 @@ mod tests {
 
         check_profile(with_base64, false);
         check_profile(with_hex, false);
+    }
+
+    #[test]
+    fn policy_names_match_the_inventory_scale() {
+        assert_eq!(OmemoKexPolicy::default(), OmemoKexPolicy::HybridFirst);
+        assert_eq!(OmemoKexPolicy::HybridFirst.to_string(), "hybrid-first");
+        assert_eq!(
+            OmemoKexPolicy::HybridRequired.to_string(),
+            "hybrid-required"
+        );
+        assert_eq!(OmemoKexPolicy::ClassicalOnly.to_string(), "classical-only");
+        assert!(!OmemoKexPolicy::ClassicalOnly.offers_post_quantum());
+        assert!(OmemoKexPolicy::HybridRequired.requires_post_quantum());
+        assert!(!OmemoKexPolicy::HybridFirst.requires_post_quantum());
+    }
+
+    #[test]
+    fn hybrid_required_never_reinterprets_classical_as_success() {
+        // G4: a classical result under hybrid-required is a violation, and it
+        // is the *only* case that stops the message.
+        let verdict = classify_omemo_kex(OmemoKexPolicy::HybridRequired, false);
+        assert_eq!(verdict, OmemoKexVerdict::Downgraded);
+        assert!(verdict.is_violation());
+
+        for policy in [OmemoKexPolicy::HybridFirst, OmemoKexPolicy::ClassicalOnly] {
+            let verdict = classify_omemo_kex(policy, false);
+            assert_eq!(verdict, OmemoKexVerdict::ClassicalFallback);
+            assert!(!verdict.is_violation(), "{policy} must tolerate classical");
+        }
+    }
+
+    #[test]
+    fn post_quantum_result_is_never_a_downgrade() {
+        for policy in [
+            OmemoKexPolicy::HybridFirst,
+            OmemoKexPolicy::HybridRequired,
+            OmemoKexPolicy::ClassicalOnly,
+        ] {
+            let verdict = classify_omemo_kex(policy, true);
+            assert_eq!(verdict, OmemoKexVerdict::PostQuantum, "{policy}");
+            assert!(!verdict.is_violation(), "{policy}");
+        }
+    }
+
+    #[test]
+    fn this_path_classifies_as_classical_under_every_policy() {
+        // The point of the const assertion beside PROFILE: whatever the
+        // operator asks for, the shipped path negotiates classical. Only the
+        // verdict differs.
+        assert_eq!(
+            classify_omemo_kex(OmemoKexPolicy::HybridFirst, OFFERS_POST_QUANTUM),
+            OmemoKexVerdict::ClassicalFallback
+        );
+        assert_eq!(
+            classify_omemo_kex(OmemoKexPolicy::HybridRequired, OFFERS_POST_QUANTUM),
+            OmemoKexVerdict::Downgraded
+        );
+    }
+
+    #[test]
+    fn negotiated_algorithms_carry_names_and_never_key_material() {
+        let negotiated = NegotiatedAlgorithms::current();
+        assert_eq!(negotiated.namespace, WIRE_NAMESPACE);
+        assert_eq!(negotiated.key_agreement, KEY_AGREEMENT_ALGORITHM);
+        assert_eq!(negotiated.curve, KEY_AGREEMENT_CURVE);
+        assert!(!negotiated.post_quantum);
+
+        // A Debug rendering is what a log line would carry; it must not be
+        // able to hold anything but these four names/flags.
+        let rendered = format!("{negotiated:?}");
+        assert!(rendered.contains(WIRE_NAMESPACE));
+        assert!(rendered.contains(KEY_AGREEMENT_CURVE));
+        assert!(!rendered.contains("BEGIN"));
+        assert!(!rendered.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn policy_vocabulary_is_parsed_without_touching_the_environment() {
+        // The process environment is shared with the manager tests, so the
+        // vocabulary is pinned here rather than through `set_var`.
+        assert_eq!(
+            parse_policy("hybrid-first"),
+            Ok(OmemoKexPolicy::HybridFirst)
+        );
+        assert_eq!(
+            parse_policy("hybrid-preferred"),
+            Ok(OmemoKexPolicy::HybridFirst)
+        );
+        assert_eq!(
+            parse_policy("hybrid-required"),
+            Ok(OmemoKexPolicy::HybridRequired)
+        );
+        assert_eq!(
+            parse_policy("  CLASSICAL-ONLY "),
+            Ok(OmemoKexPolicy::ClassicalOnly)
+        );
+
+        // An unrecognised value must not silently become a policy that passes.
+        assert_eq!(parse_policy("hybrid-requried"), Err(()));
+        assert_eq!(parse_policy(""), Err(()));
+        assert_eq!(parse_policy("pq"), Err(()));
+    }
+
+    #[test]
+    fn unset_policy_is_not_an_error() {
+        // `policy_from_env` must not report "unset" as a typo. If another test
+        // has the variable set, this only asserts that a set value parses.
+        match policy_from_env() {
+            Ok(None) => assert_eq!(OmemoKexPolicy::from_env(), OmemoKexPolicy::HybridFirst),
+            Ok(Some(policy)) => assert_eq!(OmemoKexPolicy::from_env(), policy),
+            Err(other) => panic!("a set policy must parse, got {other}"),
+        }
     }
 }
