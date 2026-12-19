@@ -1,4 +1,4 @@
-"""WI#1222 — Jobs -> Activity prompt responses with controlled ordering.
+"""Jobs -> Activity prompt and history responses with controlled ordering.
 
 Drives the shipped gateway assets and the real Send / Enter / Done handlers in
 headless Chromium, holding the response to POST /api/jobs/{id}/prompt. No
@@ -86,6 +86,10 @@ async def activity_ui(activity_browser):
     # response order is fully under the test's control.
     state = {
         "prompts": [],
+        "history": [],
+        "older_pages": [],
+        "older_requested": asyncio.Event(),
+        "release_older": asyncio.Event(),
         "terminals": [],
         "drafts": {},
         "errors": errors,
@@ -128,7 +132,19 @@ async def activity_ui(activity_browser):
             data = SUMMARY
         elif path.startswith("/api/jobs/") and path.endswith("/events"):
             job_id = path.split("/")[3]
-            data = {"job_id": job_id, "events": []}
+            pages = state["older_pages"]
+            if url.query:
+                state["older_requested"].set()
+                await state["release_older"].wait()
+                events = pages.pop(0)
+            else:
+                events = state["history"]
+            data = {
+                "job_id": job_id,
+                "events": events,
+                "has_more": bool(pages),
+                "next_before": sum(map(len, pages)) + 1 if pages else None,
+            }
         elif path.startswith("/api/jobs/"):
             job_id = path.split("/")[3]
             if job_id not in JOBS:
@@ -238,6 +254,97 @@ async def assert_job_b_intact(page, draft="B draft"):
         "rows": 0,
         "title": "Job B",
     }
+
+
+# --- WI#1223: save order differs from stamped display order ----------------
+
+
+def history_row(n, kind="message", legacy=False):
+    label = f"legacy {n}" if legacy else f"event {n}"
+    return {
+        "event_type": kind,
+        "event_id": None if legacy else f"{n:04}",
+        "data": {"content": label, "tool_name": label},
+    }
+
+
+async def test_history_keeps_legacy_neighbors_across_pages(activity_ui):
+    page, state = activity_ui
+    row = history_row
+    # The first legacy row's predecessor is on the older page. Its next
+    # database neighbor (9) is not the next logical stamp (7).
+    state["history"] = [row(6, legacy=True), row(9), row(7), row(7, legacy=True), row(8), row(0)]
+    state["older_pages"] = [
+        [row(5, legacy=True)],
+        [row(3), row(1), row(1, legacy=True), row(2), row(6), row(4, legacy=True)],
+    ]
+    await open_job(page, "job-a")
+    rows = page.locator("#activity-terminal .activity-content")
+    await expect(rows).to_have_text([
+        "event 0", "event 7", "legacy 7", "event 8", "legacy 6", "event 9",
+    ])
+    state["release_older"].set()
+    await page.locator("#activity-older-btn").click()
+    await expect(rows).to_have_text([
+        "event 0", "event 7", "legacy 7", "event 8", "legacy 5", "legacy 6", "event 9",
+    ])
+    await page.locator("#activity-older-btn").click()
+    await expect(rows).to_have_text([
+        "event 0", "event 1", "legacy 1", "event 2", "event 3", "event 6",
+        "legacy 4", "legacy 5", "legacy 6", "event 7", "legacy 7", "event 8", "event 9",
+    ])
+
+
+@pytest.mark.parametrize("kind", ["message", "tool_result"])
+@pytest.mark.parametrize("follow", [True, False])
+async def test_filtered_older_page_holds_partial_row_during_live_tick(activity_ui, kind, follow):
+    page, state = activity_ui
+    other = "tool_result" if kind == "message" else "message"
+    state["history"] = [history_row(19, other, legacy=True)] + [
+        history_row(n, kind) for n in range(20, 120)
+    ]
+    state["older_pages"] = [[
+        history_row(1, other), history_row(2, kind), history_row(2, kind, legacy=True),
+        history_row(3, other, legacy=True), history_row(125, kind),
+    ]]
+    await open_job(page, "job-a")
+    await expect(page.locator("#activity-older-btn")).to_be_visible()
+    await page.locator("#activity-type-filter").select_option(kind)
+    if not follow:
+        await page.locator("#activity-autoscroll").uncheck()
+    # Put the pane above the viewport origin so even a zero rect can pass
+    # a bottom-only check. Disable native scroll anchoring as a control.
+    await page.evaluate("""() => {
+        const pane = document.getElementById('activity-terminal');
+        pane.style.overflowAnchor = 'none';
+        pane.style.transform = `translateY(${-5 - pane.getBoundingClientRect().top}px)`;
+        const row = pane.querySelector('[data-activity-id="0040"]');
+        pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top + 7;
+        document.getElementById('activity-older-btn').click();
+    }""")
+    await asyncio.wait_for(state["older_requested"].wait(), timeout=5)
+    offset = """() => document.querySelector('[data-activity-id="0040"]').getBoundingClientRect().top
+        - document.getElementById('activity-terminal').getBoundingClientRect().top"""
+    assert await page.evaluate(offset) == pytest.approx(-7, abs=1)
+    await page.evaluate("""kind => {
+        jobEvents.set('job-a', [{seq: ++jobEventSeq, type: 'job_' + kind,
+            data: {event_id: '0130', content: 'live', tool_name: 'live'}}]);
+        refreshActivityTab('job-a');
+    }""", kind)
+    await expect(page.locator('[data-activity-id="0130"]')).to_have_count(1)
+    during = await page.evaluate(offset)
+    # A second tick is still buffered when the history callback runs.
+    await page.evaluate("""kind => jobEvents.get('job-a').push({
+        seq: ++jobEventSeq, type: 'job_' + kind, data: {event_id: '0131', content: 'queued'}
+    })""", kind)
+    state["release_older"].set()
+    await expect(page.locator("#activity-older-btn")).to_be_hidden()
+    assert during == pytest.approx(-7, abs=1)
+    assert await page.evaluate(offset) == pytest.approx(-7, abs=1)
+    await expect(page.locator("#activity-terminal .activity-event:visible")).to_have_count(105)
+    await expect(page.locator(f'#activity-terminal [data-event-type="{other}"]:visible')).to_have_count(0)
+    await page.locator("#activity-type-filter").select_option("all")
+    await expect(page.locator("#activity-terminal .activity-event:visible")).to_have_count(108)
 
 
 # --- cross-job: a delayed response for A must not reach B -------------------
